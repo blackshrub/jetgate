@@ -289,7 +289,10 @@ impl Reader<'_> {
     }
 }
 
-/// Says in our language what these lines of Apache say.
-pub fn translate(_lines: &[Line]) -> Translated {
-    Translated::default()
+/// Says in our language what these lines of Apache say. So far it only says that it cannot.
+pub fn translate(lines: &[Line]) -> Translated {
+    let at = lines.first().map(Line::at).unwrap_or_default();
+    let fix = Fix::Do("Write the sites in our own language for now. See all words with: jetgate words".to_owned());
+    let problem = Problem::new(at, "jetgate can read a configuration of Apache, but not translate it yet", fix);
+    Translated { problems: vec![problem], ..Translated::default() }
 }

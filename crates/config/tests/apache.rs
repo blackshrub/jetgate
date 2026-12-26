@@ -63,4 +63,31 @@ fn a_debian_folder_is_read_as_a_whole() {
     assert_eq!(checked.kind, Kind::Apache);
     let read: Vec<_> = checked.sources.paths().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(read, ["apache2.conf", "ports.conf", "shop.conf"]);
+    assert!(!checked.is_fine(), "nobody may believe that the sites work already");
+}
+
+#[test]
+fn mistakes_name_the_line_and_what_to_write() {
+    let cases = [
+        (
+            "<VirtualHost *:80>\n    <Directory /var/www/example>\n        Require all granted\n</VirtualHost>\n",
+            "4:2: the section that begins in line 2 has no end before this\n  4 | </VirtualHost>\n    |  ^^^^^^^^^^^^\n  \
+             Add this before line 4:\n    | </Directory>\n",
+        ),
+        (
+            "<VirtualHost *:80>\n    ServerName example.com\n",
+            "1:2: this section has no end\n  1 | <VirtualHost *:80>\n    |  ^^^^^^^^^^^\n  \
+             Add this after its last line:\n    | </VirtualHost>\n",
+        ),
+        (
+            "ServerName example.com\nErrorLog ${LOGS}/error.log\n",
+            "2:10: nothing says what ${LOGS} is\n  2 | ErrorLog ${LOGS}/error.log\n    |          ^^^^^^^^^^^^^^^^^\n  \
+             Write \"Define LOGS VALUE\" above this line, or the value itself in its place.\n",
+        ),
+    ];
+    for (number, (text, said)) in cases.into_iter().enumerate() {
+        let (folder, checked) = folder(&format!("mistake-{number}"), &[("httpd.conf", text)]);
+        let shown = checked.report(&folder, true);
+        assert!(shown.starts_with(&format!("{}/httpd.conf:{said}", folder.display())), "{shown}");
+    }
 }
