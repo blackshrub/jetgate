@@ -6,7 +6,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "brotli", "std", "tls12", "zlib"] }
-
-[dev-dependencies]
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "alloc"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "brotli", "std", "tls12", "zlib"] }

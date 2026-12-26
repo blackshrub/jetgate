@@ -3,7 +3,9 @@ use crate::{
     http1,
     known::Visitor,
     net,
+    part::Part,
     runtime::{self, Ask, Keep, here, sleep},
+    secure::Secure,
     setup::{Live, Setup},
     socket::Socket,
 };
@@ -170,10 +172,38 @@ impl Worker {
         };
         self.visitors.set(self.visitors.get() + 1);
         let number = self.visitors.get() * self.shared.loads.len() as u64 + self.number as u64;
-        let visitor = Visitor { peer, server, listener: door.listener, number, requests: Cell::new(0), is_secure: false };
+        let visitor = Visitor { peer, server, listener: door.listener, number, requests: Cell::new(0), secure: None };
         here().spawn(async move {
             let _counted = counted;
-            http1::serve(socket, visitor).await;
+            greet(socket, visitor).await;
         });
     }
+}
+
+/// Finds out what a new client speaks, and serves it.
+async fn greet(mut socket: Socket, mut visitor: Visitor) {
+    let port = |setup: Rc<Setup>| setup.live.ports.at(visitor.listener).cloned();
+    let mut first = Part::EMPTY;
+    if let Some(port) = current().and_then(port) {
+        // Most of this is over soon, and should not take memory from then on.
+        let shaken = Box::pin(async {
+            if let Some(setup) = current() {
+                here().limit(setup.times(visitor.listener).head);
+            }
+            let came = socket.receive().await?;
+            // Some speak HTTP at a port for HTTPS. They are told where to go.
+            if came.is_empty() || came[0].is_ascii_uppercase() {
+                return Ok(came);
+            }
+            let connection = port.tls.connection(Some(visitor.server.ip()));
+            socket.encrypt(connection, came).await
+        });
+        let Ok(came) = shaken.await as io::Result<Part> else { return };
+        first = came;
+        visitor.secure = socket.with_tls(|connection| Box::new(Secure::new(connection, &port)));
+        if first.is_empty() && visitor.secure.is_none() {
+            return;
+        }
+    }
+    http1::serve(socket, visitor, first).await;
 }

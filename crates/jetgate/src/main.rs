@@ -17,6 +17,7 @@ mod net;
 mod part;
 mod route;
 mod runtime;
+mod secure;
 mod server;
 mod setup;
 mod slab;
@@ -60,6 +61,7 @@ fn main() {
         fail(format_args!("the folder {} cannot be entered: {e}", base.display()));
     }
     let live = Live::new(config, &base, &|at| checked.sources.place(at)).unwrap_or_else(|e| fail(e.trim_end()));
+    live.ports.notes.iter().for_each(|note| eprintln!("{note}"));
     net::raise_file_limit();
     let (doors, mut sockets) = open(&live, &base, workers);
     live.lookup.keep_fresh();

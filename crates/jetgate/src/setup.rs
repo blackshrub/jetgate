@@ -7,9 +7,10 @@ use crate::{
     limits::Counter,
     log::{self, Log},
     runtime::{here, sleep},
+    secure::Ports,
 };
 use config::{
-    model::{Area, Change, Config, Expires, Hosts, Times},
+    model::{Area, Certificate, Change, Config, Expires, Hosts, Times},
     value::{Piece, Text, Value},
 };
 use firewall::{
@@ -29,6 +30,7 @@ use std::{
 /// What all workers use.
 pub struct Live {
     pub config: Config,
+    pub ports: Ports,
     firewalls: Vec<Firewall>,
     /// By the number of the block.
     ready: Vec<Ready>,
@@ -115,7 +117,11 @@ fn missing(config: &Config) -> Vec<(config::tree::At, &'static str)> {
     let mut all = Vec::new();
     for listener in &config.listeners {
         let at = listener.hosts.any().map_or_else(Default::default, |target| config.sites[target.site].at);
-        all.extend(listener.tls.then_some((at, "https")));
+        for target in listener.hosts.all().filter(|_| listener.tls) {
+            let site = &config.sites[target.site];
+            let is_automatic = matches!(site.tls.certificate, Certificate::Automatic { .. });
+            all.extend(is_automatic.then_some((site.at, "certificates by itself")));
+        }
         all.extend(listener.proxy.then_some((at, "listen with proxy")));
     }
     for area in config.sites.iter().flat_map(|site| site.areas()) {
@@ -146,8 +152,8 @@ impl Live {
         gaps.dedup();
         if !gaps.is_empty() {
             let lines = gaps.iter().fold(String::new(), |mut all, (at, what)| {
-                let advice = if *what == "https" {
-                    ". Write http:// in front of the name to do without it"
+                let advice = if *what == "certificates by itself" {
+                    ". Add a line \"certificate FILE KEY\" to the site, or write http:// in front of its name to do without"
                 } else {
                     ". Take the line out to do without it"
                 };
@@ -186,7 +192,8 @@ impl Live {
         let counters = config.counters.iter().map(|counter| Counter::new(counter.rate)).collect();
         let lookup = Lookup::new(&config);
         let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
-        Ok(Self { config, firewalls, ready, counters, logs, lookup, shelf: Shelf::default(), machine })
+        let ports = Ports::new(&config, base, place)?;
+        Ok(Self { config, ports, firewalls, ready, counters, logs, lookup, shelf: Shelf::default(), machine })
     }
 }
 

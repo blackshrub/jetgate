@@ -260,20 +260,22 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 
 ## Where it stands
 
-**Working today:** HTTP/1.1 with many sites and ports in one configuration, its own or that of nginx and Angie. Files with ranges and the
+**Working today:** TLS 1.2 and 1.3 with your certificates, with a key exchange that also holds against the quantum computers of the future,
+sessions that go on without another full handshake, and certificates of visitors. HTTP/1.1 with many sites and ports in one configuration,
+its own or that of nginx and Angie. Files with ranges and the
 compressed copies that lie beside them. Groups of applications over TCP or local sockets, with weights and a second try when one is down.
 WebSocket, uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
 and access by address. The complete OWASP rules with your exceptions, before your application sees a byte.
 
 **In the works, in this order:**
 
-- TLS with certificates that come by themselves. HTTP/2 and HTTP/3 are on with it, without a switch.
+- HTTP/2 and HTTP/3. Every site with TLS will have them, without a switch.
+- Certificates from Let's Encrypt and others that come and renew by themselves.
 - A cache, compression, PHP through FastCGI, and load balancing with health checks.
 - `jetgate check`, `convert` and `reload`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.
 
-What jetgate does not understand, it refuses: there is no free pass around the rules. Until TLS is in, let your present server do that part
-and put jetgate behind it. [`PRODUCT.md`](PRODUCT.md) has the whole plan.
+What jetgate does not understand, it refuses: there is no free pass around the rules. [`PRODUCT.md`](PRODUCT.md) has the whole plan.
 
 ## License
 

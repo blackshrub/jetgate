@@ -115,10 +115,18 @@ pub fn prepare<'s>(setup: &'s Setup, visitor: &'s Visitor, r: &http::Request) ->
     (plan.body, plan.in_chunks) = (r.body, r.body == Body::Chunked);
     plan.upgrade = r.upgrade.map(<[u8]>::to_vec);
     let is_path = plan.known.read(r);
+    let ports = &setup.live.ports;
+    // The rules of TLS that held for one site do not have to be enough for another one.
+    let is_misplaced = |target: Target| visitor.secure.as_ref().is_some_and(|secure| !ports.fits(secure.site, target.site));
+    let https = |target: Target| match ports.at(visitor.listener) {
+        Some(_) if visitor.secure.is_none() => Some(visitor.server.port()),
+        _ => target.to_https.then_some(443),
+    };
     plan.next = match found {
         None => Next::Refuse(421),
         Some(_) if !is_path => Next::Refuse(400),
-        Some(target) => route::begin(&mut plan.known, target.to_https)
+        Some(target) if is_misplaced(target) => Next::Refuse(421),
+        Some(target) => route::begin(&mut plan.known, https(target))
             .or_else(|| hold_back(&mut plan, r))
             .unwrap_or_else(|| route::answer(&mut plan.known)),
     };

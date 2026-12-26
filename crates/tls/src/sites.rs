@@ -7,8 +7,10 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, NoServerSessionStorage, ProducesTickets, ResolvesServerCert, ServerConfig, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::version::{TLS12, TLS13};
-use rustls::{ProtocolVersion, RootCertStore, SupportedCipherSuite};
+use rustls::{CipherSuite, ProtocolVersion, RootCertStore, SupportedCipherSuite};
 use std::collections::HashMap;
+use std::fmt;
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 const CHALLENGE: &str = "acme-tls/1";
@@ -53,57 +55,76 @@ impl Default for Rules {
     }
 }
 
+/// What a site shows to its visitors.
 #[derive(Debug, Clone)]
 pub struct Site {
-    /// `example.com`, or `*.example.com` for all names below it.
-    pub names: Vec<String>,
-    /// One is enough. With more, such as P-256 and RSA, the first that the visitor can check is used.
+    /// One is enough. With more, such as P-256 and RSA, the first that the visitor can check is used. A site without one
+    /// refuses its visitors.
     pub certificates: Vec<Certificate>,
     pub rules: Rules,
 }
 
-/// All sites of the server, ready for use. The first one also answers visitors that name no site or an unknown one.
-#[derive(Debug)]
+/// The rules of a site, ready for use.
+#[derive(Clone)]
+struct Config {
+    /// With the ciphers in our order: the fastest one that is safe comes first.
+    usual: Arc<ServerConfig>,
+    /// For visitors who do better with their own order.
+    theirs: Arc<ServerConfig>,
+}
+
+/// Which site belongs to a name, or to the address that a visitor without a name has reached.
+type Find = dyn Fn(&str) -> Option<usize> + Send + Sync;
+
+/// All sites of a port, ready for use.
 pub struct Sites {
-    lookup: Arc<Lookup>,
-    configs: Vec<Arc<ServerConfig>>,
+    find: Arc<Find>,
+    configs: Vec<Config>,
     quic: Arc<ServerConfig>,
 }
 
+impl fmt::Debug for Sites {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} sites", self.configs.len())
+    }
+}
+
 impl Sites {
-    pub fn new(sites: Vec<Site>) -> Result<Self, Problem> {
+    /// `find` gives the number of a site in the list. The first one gets all that it does not know. A problem comes with the
+    /// number of the site that has it.
+    pub fn new(sites: Vec<Site>, find: impl Fn(&str) -> Option<usize> + Send + Sync + 'static) -> Result<Self, (usize, Problem)> {
         if sites.is_empty() {
-            return Err(Problem::new("There is no site with a certificate", "Add a certificate and its key to a site"));
+            return Err((0, Problem::new("There is no site", "Add one with a certificate and its key")));
         }
-        let mut lookup = Lookup::default();
-        let mut rules: Vec<Rules> = Vec::new();
-        for site in sites {
-            if site.certificates.is_empty() {
-                let name = site.names.first().map_or("without a name", String::as_str);
-                return Err(Problem::new(format!("The site {name} has no certificate"), "Add a certificate and its key"));
-            }
-            for name in &site.names {
-                let name = name.to_ascii_lowercase();
-                let index = lookup.sites.len();
-                match name.strip_prefix("*.") {
-                    Some(parent) => lookup.stars.entry(parent.into()).or_insert(index),
-                    None => lookup.names.entry(name).or_insert(index),
-                };
-            }
-            let quic = fits_quic(&site.rules)?;
-            let config = rules.iter().position(|known| *known == site.rules).unwrap_or_else(|| {
-                rules.push(site.rules);
-                rules.len() - 1
-            });
-            lookup.sites.push(Entry { keys: site.certificates.into_iter().map(|certificate| certificate.key).collect(), config, quic });
-        }
-        let lookup = Arc::new(lookup);
+        let find: Arc<Find> = Arc::new(find);
         // Every certificate is compressed once per method, brotli and zlib.
-        let compressed = Arc::new(CompressionCache::new(2 * lookup.sites.iter().map(|site| site.keys.len()).sum::<usize>()));
-        let build = |rules: &Rules, quic| build(rules, Resolver { lookup: lookup.clone(), quic }, &compressed);
-        let configs = rules.iter().map(|rules| build(rules, false)).collect::<Result<_, _>>()?;
-        let quic = build(&Rules { oldest: Version::Tls13, protocols: vec!["h3".into()], ..Rules::default() }, true)?;
-        Ok(Self { lookup, configs, quic })
+        let compressed = Arc::new(CompressionCache::new(2 * sites.iter().map(|site| site.certificates.len()).sum::<usize>()));
+        // Most sites have the same rules, and what is the same is there once.
+        let mut known: Vec<(Rules, Config)> = Vec::new();
+        let (mut configs, mut open) = (Vec::new(), Vec::new());
+        for (number, site) in sites.into_iter().enumerate() {
+            let with_number = |problem| (number, problem);
+            let keys = Arc::new(Keys(site.certificates.into_iter().map(|certificate| certificate.key).collect()));
+            open.push(fits_quic(&site.rules).map_err(with_number)?.then(|| keys.clone()));
+            let same = known.iter().find(|(rules, _)| *rules == site.rules).map(|(_, config)| config.clone());
+            let mut config = match same {
+                Some(config) => config,
+                None => {
+                    let theirs = build(&site.rules, keys.clone(), &compressed).map_err(with_number)?;
+                    let mut usual = theirs.clone();
+                    Arc::make_mut(&mut usual).ignore_client_order = true;
+                    let config = Config { usual, theirs };
+                    known.push((site.rules, config.clone()));
+                    config
+                }
+            };
+            Arc::make_mut(&mut config.usual).cert_resolver = keys.clone();
+            Arc::make_mut(&mut config.theirs).cert_resolver = keys;
+            configs.push(config);
+        }
+        let quic = Rules { oldest: Version::Tls13, protocols: vec!["h3".into()], ..Rules::default() };
+        let quic = build(&quic, Arc::new(ByName { find: find.clone(), open }), &compressed).map_err(|problem| (0, problem))?;
+        Ok(Self { find, configs, quic })
     }
 }
 
@@ -114,7 +135,7 @@ fn fits_quic(rules: &Rules) -> Result<bool, Problem> {
     Ok(all && rules.newest == Version::Tls13 && rules.clients == Clients::NotAsked)
 }
 
-fn build(rules: &Rules, resolver: Resolver, compressed: &Arc<CompressionCache>) -> Result<Arc<ServerConfig>, Problem> {
+fn build(rules: &Rules, resolver: Arc<dyn ResolvesServerCert>, compressed: &Arc<CompressionCache>) -> Result<Arc<ServerConfig>, Problem> {
     let provider = CryptoProvider { cipher_suites: ciphers(&rules.ciphers)?, kx_groups: GROUPS.to_vec(), ..default_provider() };
     let provider = Arc::new(provider);
     let versions: &[_] = match (rules.oldest, rules.newest) {
@@ -142,7 +163,7 @@ fn build(rules: &Rules, resolver: Resolver, compressed: &Arc<CompressionCache>) 
         }
     };
     let builder = ServerConfig::builder_with_provider(provider).with_protocol_versions(versions).map_err(internal)?;
-    let mut config = builder.with_client_cert_verifier(verifier).with_cert_resolver(Arc::new(resolver));
+    let mut config = builder.with_client_cert_verifier(verifier).with_cert_resolver(resolver);
     config.alpn_protocols = rules.protocols.iter().map(|protocol| protocol.clone().into_bytes()).collect();
     config.session_storage = Arc::new(NoServerSessionStorage {});
     config.ticketer = ticketer(&rules.clients).map_err(internal)?;
@@ -151,6 +172,17 @@ fn build(rules: &Rules, resolver: Resolver, compressed: &Arc<CompressionCache>) 
     // Only a permission for `Connection::into_kernel`. Nothing changes for the visitor.
     config.enable_secret_extraction = true;
     Ok(Arc::new(config))
+}
+
+/// Small devices without hardware for AES put ChaCha20 first. For all others AES with the shorter key is the fastest.
+fn prefers_chacha(offered: &[CipherSuite]) -> bool {
+    use CipherSuite::{
+        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 as ECDSA, TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 as RSA,
+        TLS13_CHACHA20_POLY1305_SHA256 as NEW,
+    };
+    // Browsers begin with a number that nobody knows, so that servers get used to such numbers.
+    let first = offered.iter().find(|suite| u16::from(**suite) & 0x0f0f != 0x0a0a);
+    matches!(first, Some(&(ECDSA | RSA | NEW)))
 }
 
 fn ciphers(names: &[String]) -> Result<Vec<SupportedCipherSuite>, Problem> {
@@ -165,7 +197,10 @@ fn ciphers(names: &[String]) -> Result<Vec<SupportedCipherSuite>, Problem> {
     let restricted = |version| all.iter().any(|suite| suite.version().version == version && listed(suite));
     let (old, new) = (restricted(ProtocolVersion::TLSv1_2), restricted(ProtocolVersion::TLSv1_3));
     let keep = |suite: &SupportedCipherSuite| listed(suite) || !if suite.tls13().is_some() { new } else { old };
-    Ok(all.iter().copied().filter(keep).collect())
+    let mut kept: Vec<_> = all.iter().copied().filter(keep).collect();
+    // Both kinds of AES are safe, and this one needs four rounds less for each block.
+    kept.sort_by_key(|suite| !name(suite).contains("AES_128"));
+    Ok(kept)
 }
 
 /// The keys for tickets. All workers and all sites share them, so a visitor can resume anywhere, and rustls replaces
@@ -183,57 +218,33 @@ fn ticketer(clients: &Clients) -> Result<Arc<dyn ProducesTickets>, rustls::Error
     Ok(new)
 }
 
-#[derive(Debug, Default)]
-struct Lookup {
-    names: HashMap<String, usize>,
-    stars: HashMap<String, usize>,
-    sites: Vec<Entry>,
-}
-
+/// The certificates of one site.
 #[derive(Debug)]
-struct Entry {
-    keys: Vec<Arc<CertifiedKey>>,
-    config: usize,
-    quic: bool,
-}
+struct Keys(Vec<Arc<CertifiedKey>>);
 
-impl Lookup {
-    /// The exact name wins, then the longest name with a star, then the first site.
-    fn find(&self, name: Option<&str>) -> &Entry {
-        let mut index = name.and_then(|name| self.names.get(name));
-        let mut rest = name.filter(|_| !self.stars.is_empty());
-        while let (None, Some((_, parent))) = (index, rest.and_then(|rest| rest.split_once('.'))) {
-            index = self.stars.get(parent);
-            rest = Some(parent);
-        }
-        &self.sites[index.copied().unwrap_or(0)]
-    }
-}
-
-#[derive(Debug)]
-struct Resolver {
-    lookup: Arc<Lookup>,
-    quic: bool,
-}
-
-impl ResolvesServerCert for Resolver {
+impl ResolvesServerCert for Keys {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        let site = self.lookup.find(hello.server_name());
-        if self.quic && !site.quic {
-            return None;
-        }
         let fits = |key: &&Arc<CertifiedKey>| key.key.choose_scheme(hello.signature_schemes()).is_some();
-        site.keys.iter().find(fits).or(site.keys.first()).cloned()
+        self.0.iter().find(fits).or(self.0.first()).cloned()
     }
 }
 
-/// The one certificate that answers an ACME challenge.
-#[derive(Debug)]
-struct Single(Arc<CertifiedKey>);
+/// Those of all sites that HTTP/3 can serve.
+struct ByName {
+    find: Arc<Find>,
+    open: Vec<Option<Arc<Keys>>>,
+}
 
-impl ResolvesServerCert for Single {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.clone())
+impl fmt::Debug for ByName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} sites", self.open.len())
+    }
+}
+
+impl ResolvesServerCert for ByName {
+    fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let number = hello.server_name().and_then(|name| (self.find)(name)).unwrap_or(0);
+        self.open.get(number)?.as_ref()?.resolve(hello)
     }
 }
 
@@ -250,13 +261,18 @@ pub(crate) struct Current {
 }
 
 impl Current {
-    pub(crate) fn choose(&self, hello: &ClientHello<'_>) -> Arc<ServerConfig> {
+    /// The rules for a visitor, and the number of the site. `address` is what it has reached.
+    pub(crate) fn choose(&self, hello: &ClientHello<'_>, address: Option<IpAddr>) -> (Arc<ServerConfig>, usize) {
         let name = hello.server_name();
+        let find = &self.sites.find;
+        // Browsers send no name when the address in their address bar is a number.
+        let number = name.map_or_else(|| address.and_then(|address| find(&address.to_string())), |name| find(name));
+        let number = number.filter(|&number| number < self.sites.configs.len()).unwrap_or(0);
         let asked = hello.alpn().is_some_and(|mut protocols| protocols.any(|protocol| protocol == CHALLENGE.as_bytes()));
-        if let Some(challenge) = name.filter(|_| asked).and_then(|name| self.challenges.get(name)) {
-            return challenge.clone();
-        }
-        self.sites.configs[self.sites.lookup.find(name).config].clone()
+        let challenge = name.filter(|_| asked).and_then(|name| self.challenges.get(name));
+        let Config { usual, theirs } = &self.sites.configs[number];
+        let config = if prefers_chacha(hello.cipher_suites()) { theirs } else { usual };
+        (challenge.unwrap_or(config).clone(), number)
     }
 }
 
@@ -276,11 +292,9 @@ impl Tls {
         let key = PrivateKeyDer::try_from(key).map_err(damaged)?;
         let certificate = Certificate::from_der(vec![certificate.into()], &key)?;
         let rules = Rules { protocols: vec![CHALLENGE.into()], ..Rules::default() };
-        let lookup = Arc::default();
-        let mut config = Arc::unwrap_or_clone(build(&rules, Resolver { lookup, quic: false }, &Arc::new(CompressionCache::Disabled))?);
-        config.cert_resolver = Arc::new(Single(certificate.key));
+        let config = build(&rules, Arc::new(Keys(vec![certificate.key])), &Arc::new(CompressionCache::Disabled))?;
         self.change(|current| {
-            Arc::make_mut(&mut current.challenges).insert(name.to_ascii_lowercase(), Arc::new(config));
+            Arc::make_mut(&mut current.challenges).insert(name.to_ascii_lowercase(), config);
         });
         Ok(())
     }
@@ -291,9 +305,9 @@ impl Tls {
         });
     }
 
-    /// The TLS side for one new visitor.
-    pub fn connection(&self) -> Connection {
-        Connection::new(self.current.read().unwrap_or_else(PoisonError::into_inner).clone())
+    /// The TLS side for one new visitor, who has reached this address.
+    pub fn connection(&self, address: Option<IpAddr>) -> Connection {
+        Connection::new(self.current.read().unwrap_or_else(PoisonError::into_inner).clone(), address)
     }
 
     /// The configuration for HTTP/3: TLS 1.3 with the protocol `h3` and the certificates of all sites. The handshake

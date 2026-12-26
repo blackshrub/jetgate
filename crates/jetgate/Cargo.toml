@@ -10,3 +10,7 @@ config = { path = "../config" }
 firewall = { path = "../firewall" }
 io-uring = "0.7.17"
 libc = "0.2"
+tls = { path = "../tls" }
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }

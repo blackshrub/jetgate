@@ -31,8 +31,8 @@ const RECORD: usize = 16_384;
 
 fn main() {
     let sites = |kind: &[&str]| {
-        let site = Site { names: vec!["example.com".into()], certificates: vec![certificate(kind)], rules: Rules::default() };
-        Tls::new(Sites::new(vec![site]).unwrap())
+        let site = Site { certificates: vec![certificate(kind)], rules: Rules::default() };
+        Tls::new(Sites::new(vec![site], |_| Some(0)).unwrap())
     };
     let ecdsa = sites(&["ec", "-pkeyopt", "ec_paramgen_curve:P-256"]);
     // Browsers send both keys at once.
@@ -107,7 +107,7 @@ impl Default for Wire {
 
 fn handshake(tls: &Tls, visitor: &Arc<ClientConfig>, wire: &mut Wire, cost: &mut Cost) -> Connection {
     let mut client = ClientConnection::new(visitor.clone(), "example.com".try_into().unwrap()).unwrap();
-    let mut server = cost.of(|| tls.connection());
+    let mut server = cost.of(|| tls.connection(None));
     wire.input.clear();
     while client.wants_write() {
         client.write_tls(&mut wire.input).unwrap();

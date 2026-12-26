@@ -83,6 +83,12 @@ impl Hosts {
         self.other.or(self.first)
     }
 
+    /// All that a name can lead to.
+    pub fn all(&self) -> impl Iterator<Item = Target> {
+        let named = self.exact.values().chain(self.ends.iter().chain(&self.starts).map(|(_, target)| target));
+        named.chain(self.patterns.iter().map(|(_, target)| target)).chain(&self.other).chain(&self.first).copied()
+    }
+
     /// The site for a name in small letters.
     pub fn find(&self, host: &str) -> Option<Target> {
         if let Some(&target) = self.exact.get(host) {
@@ -120,6 +126,8 @@ pub struct Site {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tls {
+    /// Where the certificate was named.
+    pub at: At,
     pub certificate: Certificate,
     pub oldest: Version,
     pub newest: Version,
@@ -130,7 +138,14 @@ pub struct Tls {
 
 impl Default for Tls {
     fn default() -> Self {
-        Self { certificate: Certificate::None, oldest: Version::V12, newest: Version::V13, ciphers: Vec::new(), clients: None }
+        Self {
+            at: At::default(),
+            certificate: Certificate::None,
+            oldest: Version::V12,
+            newest: Version::V13,
+            ciphers: Vec::new(),
+            clients: None,
+        }
     }
 }
 

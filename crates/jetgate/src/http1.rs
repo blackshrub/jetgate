@@ -14,8 +14,6 @@ use std::{io, mem, ops::Range, os::fd::RawFd, time::Duration};
 
 /// The head of a request may be this long.
 const REQUEST_HEAD: usize = 8 * 1024;
-/// A body up to this size is copied behind its head and leaves with it.
-const SMALL: usize = 16 * 1024;
 /// A client has to take this much in the time of one step.
 const STEP: usize = 256 * 1024;
 /// So much of a body that nobody wants is read, so that the connection can go on.
@@ -76,11 +74,11 @@ pub struct Client {
     pub sent: (u64, u64),
 }
 
-/// Answers the requests of a client until it leaves.
-pub async fn serve(socket: Socket, visitor: Visitor) {
+/// Answers the requests of a client until it leaves. The start of the first one may have come already.
+pub async fn serve(socket: Socket, visitor: Visitor, held: Part) {
     let mut client = Client {
         socket,
-        held: Part::EMPTY,
+        held,
         coming: Coming::Left(0),
         expects: false,
         http11: true,
@@ -98,7 +96,7 @@ pub async fn serve(socket: Socket, visitor: Visitor) {
                 Ok(part) if part.is_empty() => return,
                 Ok(part) if client.held.is_empty() => client.held = part,
                 Ok(part) => client.held.append(&part),
-                Err(_) => return,
+                Err(_) => break,
             }
         }
         // Whoever waits for a request does not hold on to an old configuration.
@@ -204,12 +202,12 @@ impl Client {
         self.frame(&mut head, &mut first, last);
         self.sent = ((head.len() + first.len()) as u64, length);
         limit(self.times.send);
-        if first.len() <= SMALL || first.has_room(head.len()) {
-            first.prepend(&head);
-            return self.socket.send(first, false).await;
+        if first.len() <= STEP {
+            return self.socket.send_both(head, first, false).await;
         }
-        self.socket.send(head.into(), true).await?;
-        self.push(first).await
+        let (start, rest) = first.split(STEP);
+        self.socket.send_both(head, start, true).await?;
+        self.push(rest).await
     }
 
     /// Sends more of the answer's body.
@@ -249,18 +247,17 @@ impl Client {
     }
 
     /// Agrees to speak something else than HTTP. Returns what the client has already sent in it.
-    pub async fn start_tunnel(&mut self, mut head: Text, mut first: Part) -> io::Result<Part> {
+    pub async fn start_tunnel(&mut self, mut head: Text, first: Part) -> io::Result<Part> {
         self.keep_alive = false;
         head.extend_from_slice(b"\r\n");
         self.sent = ((head.len() + first.len()) as u64, head.len() as u64);
-        first.prepend(&head);
-        self.socket.send(first, false).await?;
+        self.socket.send_both(head, first, false).await?;
         Ok(mem::replace(&mut self.held, Part::EMPTY))
     }
 
     /// Whether the rest of the body can come straight from another connection.
     pub fn takes_a_pipe(&self) -> bool {
-        self.chunked.is_none()
+        self.chunked.is_none() && !self.socket.is_secure()
     }
 
     /// Sends the start of a long answer, and the rest right from the connection it comes from.
@@ -277,7 +274,21 @@ impl Client {
         self.end_head(&mut head);
         let left = range.end - range.start;
         self.sent = (head.len() as u64 + left, head.len() as u64);
-        self.pour(head.into(), Source::File(file, range.start), left).await
+        if !self.socket.is_secure() {
+            return self.pour(head.into(), Source::File(file, range.start), left).await;
+        }
+        let (mut at, mut head) = (range.start, Some(head));
+        while at < range.end {
+            // The next piece is read while the last one leaves.
+            let part = socket::read(file, at..range.end).await?;
+            at += part.len() as u64;
+            limit(self.times.send);
+            match head.take() {
+                Some(head) => self.socket.send_both(head, part, at < range.end).await?,
+                None => self.socket.send(part, at < range.end).await?,
+            }
+        }
+        Ok(())
     }
 
     async fn pour(&mut self, start: Part, from: Source<'_>, left: u64) -> io::Result<()> {
@@ -311,7 +322,7 @@ impl Client {
     /// Ends the connection, after the client had time to read the answer. Whoever still sends would otherwise lose it.
     async fn leave(&mut self) -> io::Result<()> {
         limit(self.times.send);
-        self.socket.flush().await?;
+        self.socket.finish().await?;
         if !self.lingers {
             return Ok(());
         }

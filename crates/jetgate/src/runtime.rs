@@ -4,7 +4,7 @@
 //! everything that can be waited for looks again.
 use crate::{
     buffers::{Buffers, Kind, Lent},
-    part::Part,
+    part::{Part, Text},
     slab::Slab,
 };
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
@@ -90,6 +90,13 @@ pub enum Ask {
         address: *const libc::sockaddr,
         length: u32,
     },
+    /// Reading a file from this place on.
+    Read {
+        file: RawFd,
+        at: u64,
+        room: *mut u8,
+        length: usize,
+    },
     /// The moment when a descriptor is ready for this.
     Ready {
         descriptor: RawFd,
@@ -103,6 +110,8 @@ pub enum Ask {
 pub enum Keep {
     Nothing,
     Part(Part),
+    /// Memory that it writes into.
+    Room(Text),
     Address(#[expect(dead_code, reason = "only kept")] Box<libc::sockaddr_storage>),
     Time(#[expect(dead_code, reason = "only kept")] Box<types::Timespec>),
 }
@@ -383,6 +392,7 @@ impl Runtime {
                 opcode::Send::new(types::Fd(to), bytes, length as u32).flags(flags).build()
             }
             Ask::Connect { socket, address, length } => opcode::Connect::new(types::Fd(socket), address, length).build(),
+            Ask::Read { file, at, room, length } => opcode::Read::new(types::Fd(file), room, length as u32).offset(at).build(),
             Ask::Ready { descriptor, events } => opcode::PollAdd::new(types::Fd(descriptor), events as u32).build(),
             Ask::Pass(time) => opcode::Timeout::new(time).build(),
         };
@@ -527,6 +537,17 @@ impl Asked {
             return Part::EMPTY;
         }
         if let Keep::Part(part) = mem::replace(&mut operation.keep, Keep::Nothing) { part } else { Part::EMPTY }
+    }
+
+    /// The memory that a finished operation has written this much into.
+    pub fn take_text(self, length: usize) -> Text {
+        let operation = &mut here().operations.borrow_mut()[self.number];
+        let Keep::Room(mut text) = mem::replace(&mut operation.keep, Keep::Nothing) else { return Text::new() };
+        if operation.finished && length <= text.capacity() {
+            // SAFETY: the kernel has written these bytes.
+            unsafe { text.set_len(length) };
+        }
+        text
     }
 
     /// Has a task called when a result comes.

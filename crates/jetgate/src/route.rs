@@ -8,6 +8,7 @@ use config::{
     value::{Piece, Text, Value},
 };
 use std::{
+    io::Write,
     net::{IpAddr, SocketAddr},
     rc::Rc,
 };
@@ -42,12 +43,17 @@ enum Turn<'s> {
 }
 
 /// Looks at a request for the first time. Returns nothing if the block that was found has to answer.
-pub fn begin<'s>(known: &mut Known<'s>, to_https: bool) -> Option<Next<'s>> {
+///
+/// `https` is the port to which everybody is sent.
+pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> {
     let site = known.site;
     believe(known, &site.area.settings);
-    if to_https {
+    if let Some(port) = https {
         let mut to = b"https://".to_vec();
         known.value(&Value::Host, &mut to);
+        if port != 443 {
+            let _ = write!(to, ":{port}");
+        }
         to.extend_from_slice(known.target());
         return Some(Next::Move(if known.is_safe() { 301 } else { 308 }, to));
     }

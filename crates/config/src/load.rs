@@ -951,6 +951,7 @@ impl Loader {
 
     fn certificate(&mut self, line: &Line, draft: &mut Draft) {
         draft.has_certificate = true;
+        draft.tls.at = line.at();
         let files: Vec<_> = line.words[1..].iter().map(|word| PathBuf::from(&word.text)).collect();
         match &files[..] {
             [off] if off.as_os_str() == "off" => draft.tls.certificate = Certificate::None,

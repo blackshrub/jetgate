@@ -2,7 +2,7 @@
 use crate::{
     buffers::Kind,
     net::{self, Address, Pipe},
-    part::Part,
+    part::{Part, Text},
     runtime::{Ask, Asked, Keep, give_way, here, received},
 };
 use io_uring::cqueue;
@@ -10,6 +10,8 @@ use std::{
     cell::{Cell, RefCell},
     future::{Future, poll_fn},
     io::{self, ErrorKind},
+    mem,
+    ops::Range,
     os::fd::{AsRawFd, IntoRawFd, RawFd},
     pin::{Pin, pin},
     task::Poll,
@@ -20,9 +22,76 @@ use std::{
 const TURN: usize = 1024 * 1024;
 /// How many pipes are kept for later.
 const KEPT: usize = 64;
+/// A body up to this size is copied behind its head and leaves with it.
+const SMALL: usize = 16 * 1024;
+/// This much of a file is read at once when it has to be encrypted: a few records.
+const PIECE: u64 = 64 * 1024;
 
 thread_local! {
     static PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
+    /// Where the text lies in what was received last.
+    static PLACES: RefCell<Vec<Range<usize>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The encryption of a connection.
+struct Secure {
+    connection: tls::Connection,
+    /// The start of a record that has not come completely.
+    pending: Vec<u8>,
+    /// Records that have to leave before all others.
+    waiting: Vec<u8>,
+    /// The other side does not go on without them.
+    is_urgent: bool,
+}
+
+impl Secure {
+    /// Decrypts what has come. The text stays where it is, as far as possible. Also returns whether it was the last.
+    fn open(&mut self, mut part: Part) -> io::Result<(Part, bool)> {
+        let mut joined = mem::take(&mut self.pending);
+        let is_joined = !joined.is_empty();
+        if is_joined {
+            joined.extend_from_slice(&part);
+            part = Part::EMPTY;
+        }
+        PLACES.with_borrow_mut(|places| {
+            let bytes = if is_joined { &mut joined[..] } else { part.bytes_mut().unwrap_or_default() };
+            let result = self.connection.receive(bytes, places, &mut self.waiting);
+            let received = result.map_err(|e| {
+                self.is_urgent = true;
+                io::Error::new(ErrorKind::InvalidData, e)
+            })?;
+            // The first ticket can leave with the first answer. All else is waited for.
+            self.is_urgent |= !(received.ready && self.connection.version_name() == "TLSv1.3");
+            let Some(first) = places.first().cloned() else {
+                if received.used == 0 && is_joined {
+                    self.pending = joined;
+                } else {
+                    self.pending.extend_from_slice(&bytes[received.used..]);
+                }
+                return Ok((Part::EMPTY, received.closed));
+            };
+            let mut end = first.end;
+            for place in &places[1..] {
+                bytes.copy_within(place.clone(), end);
+                end += place.len();
+            }
+            self.pending.extend_from_slice(&bytes[received.used..]);
+            if is_joined {
+                part = Text::from(joined).into();
+            }
+            part.shorten(end);
+            part.skip(first.start);
+            Ok((part, received.closed))
+        })
+    }
+
+    /// Encrypts these, behind what waits.
+    fn seal(&mut self, parts: &[&[u8]]) -> io::Result<Part> {
+        let mut text = Text::new();
+        text.append(&mut self.waiting);
+        self.connection.send(parts, &mut text).map_err(|e| io::Error::new(ErrorKind::BrokenPipe, e))?;
+        Ok(text.into())
+    }
 }
 
 pub struct Socket {
@@ -37,6 +106,7 @@ pub struct Socket {
     /// More has come than was received so far.
     more: Cell<bool>,
     ended: Cell<bool>,
+    secure: Option<Box<RefCell<Secure>>>,
 }
 
 impl Socket {
@@ -54,7 +124,61 @@ impl Socket {
             always,
             more: Cell::new(false),
             ended: Cell::new(false),
+            secure: None,
         }
+    }
+
+    /// Goes through the handshake of TLS, whose first bytes have come already. Returns what has come with its end.
+    pub async fn encrypt(&mut self, connection: tls::Connection, mut came: Part) -> io::Result<Part> {
+        let secure = Secure { connection, pending: Vec::new(), waiting: Vec::new(), is_urgent: false };
+        self.secure = Some(Box::new(RefCell::new(secure)));
+        loop {
+            let (part, is_last) = self.open(came)?;
+            if is_last {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            if self.with_tls(tls::Connection::ready) == Some(true) {
+                return Ok(part);
+            }
+            came = poll_fn(|_| {
+                self.say_waiting();
+                self.poll_bytes()
+            })
+            .await?;
+            if came.is_empty() {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+
+    /// Decrypts what has come, and answers what TLS itself has asked.
+    fn open(&self, part: Part) -> io::Result<(Part, bool)> {
+        let Some(secure) = &self.secure else { return Ok((part, false)) };
+        let opened = secure.borrow_mut().open(part);
+        self.say_waiting();
+        opened
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.secure.is_some()
+    }
+
+    /// Looks at the encryption, if there is any.
+    pub fn with_tls<T>(&self, look: impl FnOnce(&tls::Connection) -> T) -> Option<T> {
+        self.secure.as_ref().map(|secure| look(&secure.borrow().connection))
+    }
+
+    /// Sends what the other side waits for, once nothing else is on its way.
+    fn say_waiting(&self) {
+        let Some(mut secure) = self.secure.as_ref().map(|secure| secure.borrow_mut()) else { return };
+        if !secure.is_urgent || secure.waiting.is_empty() {
+            return;
+        }
+        if self.sending.borrow().as_ref().is_some_and(|(asked, _)| asked.next().is_none()) {
+            return;
+        }
+        secure.is_urgent = false;
+        self.start(Text::from(mem::take(&mut secure.waiting)).into(), false);
     }
 
     pub async fn connect(address: &Address) -> io::Result<Self> {
@@ -79,6 +203,26 @@ impl Socket {
 
     /// The next bytes that come in, or none at the end.
     pub fn poll_receive(&self) -> Poll<io::Result<Part>> {
+        if self.secure.is_none() {
+            return self.poll_bytes();
+        }
+        loop {
+            self.say_waiting();
+            let part = match self.poll_bytes() {
+                Poll::Ready(Ok(part)) if !part.is_empty() => part,
+                other => return other,
+            };
+            let opened = self.open(part);
+            self.ended.set(!matches!(opened, Ok((_, false))));
+            match opened {
+                Ok((part, _)) if part.is_empty() => {}
+                opened => return Poll::Ready(opened.map(|(part, _)| part)),
+            }
+        }
+    }
+
+    /// The next bytes as they come in.
+    fn poll_bytes(&self) -> Poll<io::Result<Part>> {
         let mut receiving = self.receiving.borrow_mut();
         while !self.ended.get() {
             let asked = receiving.get_or_insert_with(|| self.ask_to_receive(false));
@@ -122,12 +266,42 @@ impl Socket {
     /// Waits until what was sent before has left, then starts to send this. `more` says that something follows at once.
     pub async fn send(&self, part: Part, more: bool) -> io::Result<()> {
         self.flush().await?;
-        self.start_to_send(part, more);
+        if let Some(secure) = &self.secure {
+            if !part.is_empty() {
+                let sealed = secure.borrow_mut().seal(&[&part])?;
+                self.start(sealed, more);
+            }
+        } else {
+            self.start(part, more);
+        }
         Ok(())
     }
 
-    /// Starts to send, when nothing else is being sent.
+    /// Sends the head of an answer and the start of its body, in as few packets as possible.
+    pub async fn send_both(&self, head: Text, mut part: Part, more: bool) -> io::Result<()> {
+        self.flush().await?;
+        if let Some(secure) = &self.secure {
+            let sealed = secure.borrow_mut().seal(&[&head, &part])?;
+            self.start(sealed, more);
+        } else if part.len() <= SMALL || part.has_room(head.len()) {
+            part.prepend(&head);
+            self.start(part, more);
+        } else {
+            self.start(head.into(), true);
+            self.flush().await?;
+            self.start(part, more);
+        }
+        Ok(())
+    }
+
+    /// Starts to send something unencrypted, when nothing else is being sent.
     pub fn start_to_send(&self, part: Part, more: bool) {
+        debug_assert!(self.secure.is_none(), "it would leave as it is");
+        self.start(part, more);
+    }
+
+    /// Has the kernel send this.
+    fn start(&self, part: Part, more: bool) {
         let length = part.len();
         if length > 0 {
             let ask = Ask::Send { to: self.descriptor, bytes: part.as_ptr(), length, more };
@@ -166,7 +340,23 @@ impl Socket {
         here().ask(Ask::Ready { descriptor: self.descriptor, events }, Keep::Nothing).once().await.map(|_| ())
     }
 
-    /// Tells the other side that nothing more comes.
+    /// Waits until everything has left, and says that nothing follows if that has to be said.
+    pub async fn finish(&self) -> io::Result<()> {
+        self.flush().await?;
+        if let Some(secure) = &self.secure {
+            let mut text = Text::new();
+            {
+                let mut secure = secure.borrow_mut();
+                text.append(&mut secure.waiting);
+                secure.connection.close(&mut text);
+            }
+            self.start(text.into(), false);
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Closes the way out.
     pub fn end(&self) {
         net::shut(self.descriptor, false);
     }
@@ -195,6 +385,21 @@ impl Drop for Socket {
         self.receiving.take();
         self.sending.take();
         here().close(self.descriptor);
+    }
+}
+
+/// Reads a part of a file into memory, as much of it as is sent at once.
+pub async fn read(file: RawFd, range: Range<u64>) -> io::Result<Part> {
+    let length = (range.end - range.start).min(PIECE) as usize;
+    let mut text = Text::new();
+    text.reserve(length);
+    let ask = Ask::Read { file, at: range.start, room: text.as_mut_ptr(), length };
+    let asked = here().ask(ask, Keep::Room(text));
+    let (result, _) = poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await;
+    match result {
+        0 => Err(ErrorKind::UnexpectedEof.into()),
+        1.. => Ok(asked.take_text(result as usize).into()),
+        error => Err(io::Error::from_raw_os_error(-error)),
     }
 }
 
@@ -285,7 +490,7 @@ async fn pass_on(from: &Socket, to: &Socket, silence: Duration) -> io::Result<()
         let part = from.receive().await?;
         here().limit(silence);
         if part.is_empty() {
-            to.flush().await?;
+            to.finish().await?;
             to.end();
             return Ok(());
         }

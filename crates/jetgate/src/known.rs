@@ -5,6 +5,7 @@ use crate::{
     http::{self, Places, values},
     part::Text as Bytes,
     runtime::here,
+    secure::Secure,
     setup::Setup,
 };
 use config::{
@@ -19,6 +20,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     rc::Rc,
 };
+use tls::Identity;
 
 /// What is known about a connection.
 pub struct Visitor {
@@ -28,7 +30,8 @@ pub struct Visitor {
     pub listener: usize,
     pub number: u64,
     pub requests: Cell<u64>,
-    pub is_secure: bool,
+    /// What is known about its encryption.
+    pub secure: Option<Box<Secure>>,
 }
 
 /// What the last pattern found.
@@ -440,6 +443,16 @@ impl<'s> Known<'s> {
         self.id.get()
     }
 
+    /// Something about the encryption, or nothing without one.
+    fn secure(&self, what: impl FnOnce(&Secure) -> &str) -> &[u8] {
+        self.visitor.secure.as_deref().map_or(b"", |secure| what(secure).as_bytes())
+    }
+
+    /// Something about the certificate of the visitor.
+    fn identity(&self, what: impl FnOnce(&Identity) -> &String) -> &[u8] {
+        self.secure(|secure| secure.identity.as_deref().map_or("", |identity| what(identity)))
+    }
+
     pub fn value(&self, value: &Value, out: &mut Vec<u8>) {
         let part = match value {
             Value::Header(name) => return join(self.header(name.as_bytes()), between(name), out),
@@ -460,9 +473,18 @@ impl<'s> Known<'s> {
             }
             Value::Mark if self.query().is_some() => b"?",
             Value::Method => self.method(),
-            Value::Scheme if self.visitor.is_secure => b"https",
+            Value::Scheme if self.visitor.secure.is_some() => b"https",
             Value::Scheme => b"http",
-            Value::Https if self.visitor.is_secure => b"on",
+            Value::Https if self.visitor.secure.is_some() => b"on",
+            Value::Tls => self.secure(|secure| secure.version),
+            Value::TlsCipher => self.secure(|secure| secure.cipher),
+            Value::TlsName => self.secure(|secure| secure.name.as_deref().unwrap_or_default()),
+            Value::TlsResumed => self.secure(|secure| if secure.is_resumed { "r" } else { "." }),
+            Value::TlsClient => self.secure(|secure| if secure.identity.is_some() { "SUCCESS" } else { "NONE" }),
+            Value::TlsClientName => self.identity(|identity| &identity.subject),
+            Value::TlsClientIssuer => self.identity(|identity| &identity.issuer),
+            Value::TlsClientSerial => self.identity(|identity| &identity.serial),
+            Value::TlsClientPrint => self.identity(|identity| &identity.fingerprint),
             Value::Protocol => self.protocol(),
             Value::Request => self.head[..self.places.first()].trim_ascii_end(),
             Value::Client => return write_ip(self.client.ip(), out),

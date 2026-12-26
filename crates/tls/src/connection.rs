@@ -5,6 +5,7 @@ use rustls::server::{Acceptor, ServerConnectionData, UnbufferedServerConnection}
 use rustls::unbuffered::{ConnectionState, EncodeError, EncodeTlsData, EncryptError, UnbufferedStatus, WriteTraffic};
 use rustls::{CipherSuite, ExtractedSecrets, HandshakeKind, ProtocolVersion};
 use std::fmt;
+use std::net::IpAddr;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,9 @@ const HEADER: usize = 5;
 const LONGEST: usize = HEADER + 16_384 + 2_048;
 /// The most that a cipher adds to a record, the header included.
 const OVERHEAD: usize = 32;
+
+/// The alert for something that is no greeting, which rustls ends without a word.
+const UNEXPECTED: [u8; 7] = [21, 3, 3, 0, 2, 2, 10];
 
 /// A browser can only use a record when all of it has arrived. At the beginning of an answer each one therefore fits
 /// into one packet, also behind the smaller packets of DSL lines. Later, full records cost less.
@@ -55,7 +59,10 @@ pub struct Received {
 /// The TLS side of one visitor. After every call, what is in the output has to be sent, also after an error.
 pub struct Connection {
     state: State,
+    /// Where it has arrived.
+    address: Option<IpAddr>,
     name: Option<Box<str>>,
+    site: usize,
     /// The front of the input that rustls has read but still needs: a message that goes on in the next record.
     held: Vec<u8>,
     /// Bytes sent since the last pause.
@@ -72,9 +79,9 @@ enum State {
 }
 
 impl Connection {
-    pub(crate) fn new(current: Current) -> Self {
+    pub(crate) fn new(current: Current, address: Option<IpAddr>) -> Self {
         let state = State::Waiting(Box::new((current, Acceptor::default())));
-        Self { state, name: None, held: Vec::new(), sent: 0, last: None, closing: false }
+        Self { state, address, name: None, site: 0, held: Vec::new(), sent: 0, last: None, closing: false }
     }
 
     /// Takes what arrived. The text is decrypted in place, and `plain` says where in the input it lies. Handshake
@@ -151,13 +158,19 @@ impl Connection {
             Ok(Some(accepted)) => {
                 let hello = accepted.client_hello();
                 self.name = hello.server_name().map(Into::into);
-                let connection = UnbufferedServerConnection::new(current.choose(&hello)).map_err(Error::Tls)?;
+                let (config, site) = current.choose(&hello, self.address);
+                self.site = site;
+                let connection = UnbufferedServerConnection::new(config).map_err(Error::Tls)?;
                 self.state = State::Open(Box::new(connection));
                 Ok(true)
             }
             Err((error, mut alert)) => {
                 // Writing to memory does not fail.
+                let before = output.len();
                 let _ = alert.write_all(output);
+                if output.len() == before {
+                    output.extend_from_slice(&UNEXPECTED);
+                }
                 self.state = State::Failed(error.clone());
                 Err(Error::Tls(error))
             }
@@ -239,6 +252,11 @@ impl Connection {
         self.opened().is_some_and(|connection| !connection.is_handshaking())
     }
 
+    /// The number of the site whose certificate and rules hold for this visitor.
+    pub fn site(&self) -> usize {
+        self.site
+    }
+
     /// The name of the site that the visitor asked for, in lower case.
     pub fn server_name(&self) -> Option<&str> {
         self.name.as_deref()
@@ -255,6 +273,35 @@ impl Connection {
 
     pub fn cipher(&self) -> Option<CipherSuite> {
         Some(self.opened()?.negotiated_cipher_suite()?.suite())
+    }
+
+    /// As logs know it.
+    pub fn version_name(&self) -> &'static str {
+        match self.version() {
+            Some(ProtocolVersion::TLSv1_3) => "TLSv1.3",
+            Some(ProtocolVersion::TLSv1_2) => "TLSv1.2",
+            _ => "",
+        }
+    }
+
+    /// The name that openssl has for the cipher, which is the one in most logs.
+    pub fn cipher_name(&self) -> &'static str {
+        match self.cipher() {
+            Some(CipherSuite::TLS13_AES_128_GCM_SHA256) => "TLS_AES_128_GCM_SHA256",
+            Some(CipherSuite::TLS13_AES_256_GCM_SHA384) => "TLS_AES_256_GCM_SHA384",
+            Some(CipherSuite::TLS13_CHACHA20_POLY1305_SHA256) => "TLS_CHACHA20_POLY1305_SHA256",
+            Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256) => "ECDHE-ECDSA-AES128-GCM-SHA256",
+            Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384) => "ECDHE-ECDSA-AES256-GCM-SHA384",
+            Some(CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256) => "ECDHE-ECDSA-CHACHA20-POLY1305",
+            Some(CipherSuite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256) => "ECDHE-RSA-AES128-GCM-SHA256",
+            Some(CipherSuite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384) => "ECDHE-RSA-AES256-GCM-SHA384",
+            Some(CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256) => "ECDHE-RSA-CHACHA20-POLY1305",
+            _ => "",
+        }
+    }
+
+    pub fn is_resumed(&self) -> bool {
+        self.handshake() == Some(HandshakeKind::Resumed)
     }
 
     /// Whether the handshake was full, resumed, or needed a second round.

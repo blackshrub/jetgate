@@ -292,7 +292,10 @@ fn it_says_why_it_does_not_start() {
     let port = taken.local_addr().unwrap().port();
     let cases = [
         ("example.org {\n    fils /var/www\n}\n".to_owned(), vec!["jetgate.conf:2:5: ", "fils", "files", "jetgate check"]),
-        ("example.org {\n    respond 200\n}\n".to_owned(), vec!["jetgate.conf:1: ", "https", "Write http://"]),
+        (
+            "example.org {\n    respond 200\n}\n".to_owned(),
+            vec!["jetgate.conf:1: ", "certificates by itself", "certificate FILE KEY", "write http://"],
+        ),
         (format!("example.org {{ listen 127.0.0.1:{port}; respond 200 }}"), vec!["127.0.0.1", "Another program has this port"]),
     ];
     for (number, (config, expected)) in cases.into_iter().enumerate() {

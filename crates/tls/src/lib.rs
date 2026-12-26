@@ -8,14 +8,16 @@
 //! rules it cannot keep is not served over HTTP/3 at all (see [`Tls::quic`]).
 //!
 //! A visitor can name one site in the handshake and another in the request. For a site that asks for a certificate, the
-//! server has to compare the host of each request with [`Connection::server_name`].
+//! server has to compare the site of each request with [`Connection::site`].
 #![forbid(unsafe_code)]
 
 mod certificate;
 mod connection;
+mod identity;
 mod sites;
 
 pub use certificate::{Certificate, Problem, authorities};
 pub use connection::{Connection, Error, Received};
+pub use identity::Identity;
 pub use rustls;
 pub use sites::{Clients, Rules, Site, Sites, Tls, Version};

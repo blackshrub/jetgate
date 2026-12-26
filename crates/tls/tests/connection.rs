@@ -52,12 +52,22 @@ fn certificate(kind: &str) -> Certificate {
     Certificate::from_pem(&chain, &key).unwrap()
 }
 
-fn site(names: &[&str], certificate: Certificate, rules: Rules) -> Site {
-    Site { names: names.iter().map(|name| name.to_string()).collect(), certificates: vec![certificate], rules }
+fn site(names: &[&str], certificate: Certificate, rules: Rules) -> (Vec<String>, Site) {
+    (names.iter().map(|name| name.to_string()).collect(), Site { certificates: vec![certificate], rules })
 }
 
-fn server(sites: Vec<Site>) -> Tls {
-    Tls::new(Sites::new(sites).unwrap())
+/// Finds a name as it is written, or the longest one with a star.
+fn sites(list: Vec<(Vec<String>, Site)>) -> Result<Sites, (usize, Problem)> {
+    let (names, sites): (Vec<_>, Vec<_>) = list.into_iter().unzip();
+    Sites::new(sites, move |name| {
+        let has = |wanted: &str| names.iter().position(|names| names.iter().any(|name| name == wanted));
+        let above = |name: &str| Some(format!("*{}", &name[name.find('.')?..]));
+        has(name).or_else(|| std::iter::successors(above(name), |last| above(&last[2..])).find_map(|star| has(&star)))
+    })
+}
+
+fn server(list: Vec<(Vec<String>, Site)>) -> Tls {
+    Tls::new(sites(list).unwrap())
 }
 
 /// Takes any certificate, but checks the signatures.
@@ -130,7 +140,7 @@ impl Link {
         let mut client = ClientConnection::new(config.clone(), name.to_string().try_into().unwrap()).unwrap();
         client.set_buffer_limit(None);
         let (inbox, received, answer, flights) = Default::default();
-        Self { client, server: tls.connection(), step: usize::MAX, inbox, received, answer, flights, fault: None }
+        Self { client, server: tls.connection(None), step: usize::MAX, inbox, received, answer, flights, fault: None }
     }
 
     /// Carries bytes in both directions until nobody has more to say.
@@ -239,7 +249,7 @@ fn a_name_chooses_certificate_and_rules() {
     let old = Rules { newest: Version::Tls12, ..Rules::default() };
     let tls = server(vec![
         site(&["first.example"], one(0), Rules::default()),
-        site(&["Example.com"], one(1), old),
+        site(&["example.com"], one(1), old),
         site(&["*.example.net"], one(2), Rules::default()),
         site(&["*.deep.example.net"], one(3), Rules::default()),
     ]);
@@ -275,7 +285,7 @@ fn a_name_chooses_certificate_and_rules() {
     // New sites are for new visitors. The others go on.
     let mut old = Link::new(&config, "other.example", &tls);
     old.run().unwrap();
-    tls.replace(Sites::new(vec![site(&[], one(2), Rules::default())]).unwrap());
+    tls.replace(sites(vec![site(&[], one(2), Rules::default())]).unwrap());
     let mut new = Link::new(&Arc::new(client(&[], None, &[])), "other.example", &tls);
     new.run().unwrap();
     old.client.writer().write_all(b"still here").unwrap();
@@ -399,10 +409,10 @@ fn faults_in_the_settings_are_explained() {
         good.warning(now + day * 33).unwrap().contains("expired 3 days ago")
             || good.warning(now + day * 33).unwrap().contains("expired 2 days ago")
     );
-    let faulty = |rules| Sites::new(vec![site(&[], good.clone(), rules)]).unwrap_err().cause;
+    let faulty = |rules| sites(vec![site(&[], good.clone(), rules)]).unwrap_err().1.cause;
     assert!(faulty(Rules { ciphers: vec!["TLS_RSA_WITH_RC4_128_SHA".into()], ..Rules::default() }).contains("unknown or no longer safe"));
     assert!(faulty(Rules { oldest: Version::Tls13, newest: Version::Tls12, ..Rules::default() }).contains("above the newest"));
-    assert!(Sites::new(Vec::new()).is_err());
+    assert!(sites(Vec::new()).is_err());
 }
 
 #[test]
@@ -466,4 +476,31 @@ fn damaged_input_never_panics() {
     }
     println!("{failed} refused, {ready} went on");
     assert!(failed > 5_000 && ready > 1_000);
+}
+
+#[test]
+fn a_certificate_says_who_it_belongs_to() {
+    let folder = folder();
+    let subject = "/C=ID/O=A, B + \"C\"/OU=Größe/CN=#visitor/emailAddress=a@example.com";
+    fs::write(folder.join("conf"), "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
+    let run = |arguments: &[&str]| {
+        let result = process::Command::new("openssl").current_dir(&folder).args(arguments).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        result.stdout
+    };
+    let new = ["req", "-x509", "-nodes", "-config", "conf", "-utf8", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256"];
+    run(&[&new[..], &["-set_serial", "0xF012", "-subj", subject, "-keyout", "key", "-out", "certificate"]].concat());
+    // What openssl says is what other servers pass on.
+    let said =
+        run(&["x509", "-in", "certificate", "-noout", "-subject", "-issuer", "-serial", "-fingerprint", "-sha1", "-nameopt", "RFC2253"]);
+    let said = String::from_utf8(said).unwrap();
+    let after =
+        |start: &str| said.lines().find_map(|line| line.strip_prefix(start)).unwrap_or_else(|| panic!("{start} in {said}")).to_owned();
+    let found = Identity::of(&der(&fs::read(folder.join("certificate")).unwrap())).unwrap();
+    assert_eq!(found.subject, after("subject="));
+    assert_eq!(found.issuer, after("issuer="));
+    assert_eq!(found.serial, after("serial="));
+    let print = said.lines().find(|line| line.contains("ingerprint=")).unwrap().split_once('=').unwrap().1.replace(':', "");
+    assert_eq!(found.fingerprint, print.to_ascii_lowercase());
+    fs::remove_dir_all(folder).unwrap();
 }

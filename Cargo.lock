@@ -259,6 +259,8 @@ dependencies = [
  "firewall",
  "io-uring",
  "libc",
+ "rustls",
+ "tls",
 ]
 
 [[package]]

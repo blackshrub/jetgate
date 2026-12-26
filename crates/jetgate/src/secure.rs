@@ -1,0 +1,171 @@
+//! Which certificate and which rules of TLS hold at which port.
+use config::{
+    model::{self, Config, Hosts},
+    tree::At,
+};
+use std::{
+    collections::HashMap,
+    fmt::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::SystemTime,
+};
+use tls::{Certificate, Clients, Connection, Identity, Rules, Site, Sites, Tls, Version};
+
+/// A port that speaks TLS.
+pub struct Port {
+    pub tls: Tls,
+    /// The number that each of its sites has in the configuration.
+    sites: Vec<usize>,
+}
+
+/// All ports, and what is the same for them.
+pub struct Ports {
+    /// One place for each listener.
+    ports: Vec<Option<Arc<Port>>>,
+    /// Sites with the same number have the same rules.
+    rules: Vec<usize>,
+    /// What the owner should know.
+    pub notes: Vec<String>,
+}
+
+/// What is known about an encrypted connection.
+pub struct Secure {
+    /// The site whose certificate the visitor has seen.
+    pub site: usize,
+    pub name: Option<Box<str>>,
+    pub version: &'static str,
+    pub cipher: &'static str,
+    pub is_resumed: bool,
+    /// Who the visitor is, if it has shown a certificate.
+    pub identity: Option<Box<Identity>>,
+}
+
+impl Ports {
+    /// Reads all certificates. The problems come with the lines that name the files.
+    pub fn new(config: &Config, base: &Path, place: &dyn Fn(At) -> String) -> Result<Self, String> {
+        let mut reader = Reader { base, files: HashMap::new(), problems: String::new(), notes: Vec::new() };
+        let mut found: HashMap<usize, Site> = HashMap::new();
+        let mut kinds: Vec<Rules> = Vec::new();
+        let mut rules = vec![0; config.sites.len()];
+        for target in config.listeners.iter().filter(|listener| listener.tls).flat_map(|listener| listener.hosts.all()) {
+            let number = target.site;
+            found.entry(number).or_insert_with(|| {
+                let site = reader.site(&config.sites[number].tls, place);
+                rules[number] = kinds.iter().position(|known| *known == site.rules).unwrap_or(kinds.len());
+                if rules[number] == kinds.len() {
+                    kinds.push(site.rules.clone());
+                }
+                site
+            });
+        }
+        let mut ports: Vec<Option<Arc<Port>>> = Vec::new();
+        for (number, listener) in config.listeners.iter().enumerate() {
+            let hosts = &listener.hosts;
+            let Some(first) = hosts.any().filter(|_| listener.tls && reader.problems.is_empty()) else {
+                ports.push(None);
+                continue;
+            };
+            // Most sites listen at an address of each kind. Both then share all there is.
+            let same = config.listeners[..number].iter().zip(&ports).find(|(other, port)| port.is_some() && other.hosts == *hosts);
+            if let Some((_, port)) = same {
+                ports.push(port.clone());
+                continue;
+            }
+            let mut sites = vec![first.site];
+            let mut places = HashMap::from([(first.site, 0)]);
+            for target in hosts.all() {
+                places.entry(target.site).or_insert_with(|| {
+                    sites.push(target.site);
+                    sites.len() - 1
+                });
+            }
+            let list = sites.iter().map(|number| found[number].clone()).collect();
+            let by_name = finder(hosts.clone(), places);
+            match Sites::new(list, by_name) {
+                Ok(ready) => ports.push(Some(Arc::new(Port { tls: Tls::new(ready), sites }))),
+                Err((number, problem)) => {
+                    reader.say(place(config.sites[sites[number]].tls.at), &problem);
+                    ports.push(None);
+                }
+            }
+        }
+        if reader.problems.is_empty() { Ok(Self { ports, rules, notes: reader.notes }) } else { Err(reader.problems) }
+    }
+
+    /// What a listener needs, if it speaks TLS.
+    pub fn at(&self, listener: usize) -> Option<&Arc<Port>> {
+        self.ports[listener].as_ref()
+    }
+
+    /// Whether somebody who was let in at one site may also ask for the other one. The rules of the second could be stricter.
+    pub fn fits(&self, one: usize, other: usize) -> bool {
+        self.rules[one] == self.rules[other]
+    }
+}
+
+fn finder(hosts: Hosts, places: HashMap<usize, usize>) -> impl Fn(&str) -> Option<usize> + Send + Sync {
+    move |name| places.get(&hosts.find(name)?.site).copied()
+}
+
+/// Reads files. Each is read once, however many sites use it.
+struct Reader<'a> {
+    base: &'a Path,
+    files: HashMap<(&'a PathBuf, &'a PathBuf), Option<Certificate>>,
+    problems: String,
+    notes: Vec<String>,
+}
+
+impl<'a> Reader<'a> {
+    fn say(&mut self, place: String, problem: &tls::Problem) {
+        let _ = writeln!(self.problems, "{place}: {problem}");
+    }
+
+    fn site(&mut self, tls: &'a model::Tls, place: &dyn Fn(At) -> String) -> Site {
+        let mut certificates = Vec::new();
+        if let model::Certificate::Files(files) = &tls.certificate {
+            for (chain, key) in files {
+                let known = match self.files.get(&(chain, key)) {
+                    Some(known) => known.clone(),
+                    None => {
+                        let read = Certificate::from_files(&self.base.join(chain), &self.base.join(key));
+                        let read = read.map_err(|problem| self.say(place(tls.at), &problem)).ok();
+                        if let Some(warning) = read.as_ref().and_then(|read| read.warning(SystemTime::now())) {
+                            self.notes.push(format!("{}: {warning}", place(tls.at)));
+                        }
+                        self.files.insert((chain, key), read.clone());
+                        read
+                    }
+                };
+                certificates.extend(known);
+            }
+        }
+        let clients = match &tls.clients {
+            None => Clients::NotAsked,
+            Some((path, is_needed)) => match tls::authorities(&self.base.join(path)) {
+                Ok(roots) if *is_needed => Clients::Required(roots),
+                Ok(roots) => Clients::Optional(roots),
+                Err(problem) => {
+                    self.say(place(tls.at), &problem);
+                    Clients::NotAsked
+                }
+            },
+        };
+        let version = |version| if version == model::Version::V12 { Version::Tls12 } else { Version::Tls13 };
+        let (oldest, newest, ciphers) = (version(tls.oldest), version(tls.newest), tls.ciphers.clone());
+        Site { certificates, rules: Rules { oldest, newest, ciphers, clients, protocols: vec!["http/1.1".to_owned()] } }
+    }
+}
+
+impl Secure {
+    pub fn new(connection: &Connection, port: &Port) -> Self {
+        Self {
+            site: port.sites[connection.site()],
+            name: connection.server_name().map(Into::into),
+            version: connection.version_name(),
+            cipher: connection.cipher_name(),
+            is_resumed: connection.is_resumed(),
+            identity: connection.client_certificate().map(|certificate| Box::new(Identity::of(certificate).unwrap_or_default())),
+        }
+    }
+}
