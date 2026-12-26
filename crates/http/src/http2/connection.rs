@@ -424,8 +424,15 @@ impl Connection {
         }
     }
 
+    /// Clients number their streams one after the other, so the distance to the first one says where a stream is.
     fn find(&self, id: u32) -> Option<usize> {
-        self.streams.binary_search_by_key(&id, |stream| stream.id).ok()
+        let guess = id.checked_sub(self.streams.first()?.id)? as usize / 2;
+        if self.streams.get(guess).is_some_and(|stream| stream.id == id) {
+            return Some(guess);
+        }
+        // With gaps between the numbers it is further to the front.
+        let end = guess.min(self.streams.len());
+        self.streams[..end].binary_search_by_key(&id, |stream| stream.id).ok()
     }
 
     fn room(&self, index: usize) -> usize {
@@ -626,7 +633,7 @@ impl Connection {
 
     /// The fields of a request, or those after its body.
     fn fields(&mut self, id: u32, end: bool, block: &[u8], handler: &mut impl Handler) -> Result<(), Error> {
-        let open = self.find(id);
+        let open = if id > self.last { None } else { self.find(id) };
         let dropped = open.is_none() && self.is_dropped(id);
         if let Some(index) = open {
             if self.streams[index].ended {
