@@ -1,0 +1,1614 @@
+//! Runs compiled rules on requests and responses.
+use crate::{
+    bits::Bits,
+    body::{self, json, multipart, xml},
+    filter::{Filter, Known, Quick, Scratch, Views, What},
+    fold::{Fold, looks_at_last_match},
+    memo::Memo,
+    operator::Operator,
+    pattern::Pattern,
+    program::{Change, Control, Link, Mode, Name, Outcome, PHASES, Pick, Processor, Program, Rule, SetVar, Target},
+    template::{Names, Piece, Template, number},
+    transform::{Transform, percent_decode},
+    vars::{Source, Var, VarSet},
+};
+use std::{
+    borrow::Cow,
+    io::Write,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Deny(u16),
+    /// Close the connection without an answer.
+    Drop,
+    Redirect(u16, Vec<u8>),
+}
+
+pub struct Request<'a> {
+    pub method: &'a [u8],
+    /// The target as it was sent: `/path?query` or `http://host/path?query`.
+    pub target: &'a [u8],
+    /// `HTTP/1.1`
+    pub protocol: &'a [u8],
+    pub headers: &'a [(&'a [u8], &'a [u8])],
+    pub client: SocketAddr,
+    pub server: SocketAddr,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct Span {
+    start: u32,
+    end: u32,
+}
+
+impl Span {
+    fn range(self) -> std::ops::Range<usize> {
+        self.start as usize..self.end as usize
+    }
+
+    pub(crate) fn len(self) -> usize {
+        self.range().len()
+    }
+}
+
+pub(crate) struct Value {
+    pub source: Source,
+    pub name: Span,
+    /// Comes right after the name, or is the name.
+    pub data: Span,
+}
+
+impl Value {
+    /// The name and the data together.
+    pub fn whole(&self) -> Span {
+        Span { start: self.name.start, end: self.data.end }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Data {
+    None,
+    Number(i64),
+    Text(Span),
+}
+
+/// Something a rule can test: a value, a number of values, or a variable that rules set.
+#[derive(Clone, Copy)]
+struct Item {
+    var: Var,
+    name: Label,
+    data: Data,
+}
+
+#[derive(Clone, Copy)]
+enum Label {
+    None,
+    Text(Span),
+    Slot(u16),
+}
+
+/// A value that matches the first test of a rule, or may do so.
+struct Hit {
+    value: u32,
+    /// The text that was tested. `None` when nobody has needed it since.
+    text: Option<Span>,
+    next: u32,
+}
+
+const NONE: u32 = u32::MAX;
+const NOWHERE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+
+/// What the filter leaves for the rules to check.
+#[derive(Default)]
+pub(crate) struct Hits {
+    list: Vec<Hit>,
+    first: Vec<u32>,
+    last: Vec<u32>,
+    /// The rules with something in the list.
+    listed: Bits,
+    /// The rules that have to run.
+    pub rules: Bits,
+}
+
+impl Hits {
+    /// Added to the number of a rule: this value alone is no reason to run it.
+    pub const QUIET: u32 = 1 << 31;
+
+    fn reset(&mut self, rules: usize) {
+        self.list.clear();
+        self.first.resize(rules, NONE);
+        self.last.resize(rules, NONE);
+        self.listed.reset(rules);
+        self.rules.reset(rules);
+    }
+
+    pub fn push(&mut self, rule: u32, value: usize, text: Span) {
+        let (rule, quiet) = ((rule & !Self::QUIET) as usize, rule & Self::QUIET != 0);
+        let at = self.list.len() as u32;
+        self.list.push(Hit { value: value as u32, text: (!quiet).then_some(text), next: NONE });
+        if self.listed.has(rule) {
+            self.list[self.last[rule] as usize].next = at;
+        } else {
+            self.listed.set(rule);
+            self.first[rule] = at;
+        }
+        self.last[rule] = at;
+        if !quiet {
+            self.rules.set(rule);
+        }
+    }
+}
+
+/// A rule that matched and is to be logged.
+pub struct Event {
+    pub rule: usize,
+    message: Span,
+    data: Span,
+}
+
+/// What a thread keeps from one request to the next. It changes how long the work takes, never the result.
+#[derive(Default)]
+pub struct Worker {
+    /// What each phase does with values, with the short filters and the full ones.
+    views: [[Views; PHASES]; 2],
+    /// The firewall they belong to.
+    firewall: u64,
+    pub(crate) memo: Memo,
+    pub(crate) scratch: Scratch,
+}
+
+/// Everything known about one request. Meant to be used again for the next one.
+pub struct Inspection {
+    pub(crate) arena: Vec<u8>,
+    pub(crate) values: Vec<Value>,
+    pub(crate) slots: Vec<Data>,
+    /// Variables whose name was made up while the rules ran.
+    extra: Vec<(Var, Span, Data)>,
+    pub(crate) hits: Hits,
+    /// Rules that a `ctl` action turned off.
+    removed: Bits,
+    /// Targets that a `ctl` action hides: the rule, link and action that say so.
+    hidden: Vec<(u32, u16, u16)>,
+    has_hidden: Bits,
+    /// Rules that no guard skips.
+    active: Bits,
+    /// Whether `active` has to be worked out again.
+    stale: bool,
+    /// How many values went through the filter, and the rules they were tried on.
+    scanned: usize,
+    covered: Bits,
+    mode: Mode,
+    content_type: Span,
+    /// How many more arguments the request may have, and the size of those it had.
+    arguments_left: usize,
+    arguments_size: usize,
+    processor: Option<Processor>,
+    force_body: bool,
+    request_body: bool,
+    response_body: bool,
+    /// The rules want to see a response of this type.
+    response_fits: bool,
+    /// Why the request was refused without a rule.
+    refused: Option<&'static str>,
+    body_length: usize,
+    body_error: Option<&'static str>,
+    multipart: multipart::Report,
+    bad_url_encoding: bool,
+    highest_severity: u8,
+    pub(crate) rule: usize,
+    matched: Option<Item>,
+    matches: Vec<Item>,
+    events: Vec<Event>,
+    /// The first phase that runs again after an `allow`.
+    resume: usize,
+    started: Instant,
+    client: SocketAddr,
+    server: SocketAddr,
+    pub(crate) buffer: Vec<u8>,
+    items: Vec<Item>,
+    /// The request starts with the work that was done beforehand and did nothing yet that contradicts it.
+    folded: bool,
+    /// The request contradicts it now.
+    upset: bool,
+    /// The rules before this one had their turn.
+    at: usize,
+    /// The filter for the phases after the answer has taken over.
+    answered: bool,
+    /// Off only in tests, which check that the filter never changes a result.
+    pub use_filter: bool,
+}
+
+impl Default for Inspection {
+    fn default() -> Self {
+        Self {
+            arena: Vec::new(),
+            values: Vec::new(),
+            slots: Vec::new(),
+            extra: Vec::new(),
+            hits: Hits::default(),
+            removed: Bits::default(),
+            hidden: Vec::new(),
+            has_hidden: Bits::default(),
+            active: Bits::default(),
+            stale: true,
+            scanned: 0,
+            covered: Bits::default(),
+            mode: Mode::Off,
+            content_type: Span::default(),
+            arguments_left: 0,
+            arguments_size: 0,
+            processor: None,
+            force_body: false,
+            request_body: false,
+            response_body: false,
+            response_fits: false,
+            refused: None,
+            body_length: 0,
+            body_error: None,
+            multipart: multipart::Report::default(),
+            bad_url_encoding: false,
+            highest_severity: 255,
+            rule: 0,
+            matched: None,
+            matches: Vec::new(),
+            events: Vec::new(),
+            resume: 0,
+            started: Instant::now(),
+            client: NOWHERE,
+            server: NOWHERE,
+            buffer: Vec::new(),
+            items: Vec::new(),
+            folded: false,
+            upset: false,
+            at: 0,
+            answered: false,
+            use_filter: true,
+        }
+    }
+}
+
+/// Spans cannot reach further. The request is refused when its texts take this much.
+const FULL: usize = if cfg!(test) { 1 << 20 } else { u32::MAX as usize };
+/// What an inspection may hold on to for the next request.
+const KEPT: usize = 1 << 22;
+/// Longer messages are cut in the log.
+const LONGEST_MESSAGE: usize = 512;
+
+/// Adds a text to the others. There is no room beyond `FULL`.
+pub(crate) fn store(arena: &mut Vec<u8>, s: &[u8]) -> Span {
+    let start = arena.len();
+    arena.extend_from_slice(&s[..s.len().min(FULL.saturating_sub(start))]);
+    Span { start: start as u32, end: arena.len() as u32 }
+}
+
+pub struct Firewall {
+    pub program: Program,
+    pub(crate) fold: Fold,
+    /// Filters without the rules that were run beforehand, for phases 1 and 2 and for the others.
+    short: [Filter; 2],
+    /// Filters with all rules, for requests that leave what was foreseen.
+    full: [Filter; 2],
+    id: u64,
+}
+
+impl Firewall {
+    pub fn new(program: Program) -> Self {
+        static COUNT: AtomicU64 = AtomicU64::new(1);
+        let fold = Fold::none(&program);
+        // Only rules that run can be seen by one that asks for the last match.
+        let shortcuts = !program.rules.iter().any(looks_at_last_match);
+        let mut known = Known::new();
+        let mut filters = |p: &Program, fold: &Fold| {
+            [0..p.starts[2], p.starts[2]..p.starts[PHASES]].map(|rules| Filter::new(p, rules, fold, shortcuts, &mut known))
+        };
+        let full = filters(&program, &fold);
+        let mut f = Self { short: full.clone(), full, program, fold, id: COUNT.fetch_add(1, Relaxed) };
+        if shortcuts {
+            f.fold = Fold::new(&f);
+            f.short = filters(&f.program, &f.fold);
+        }
+        // This also compiles the patterns that ordinary requests need. All threads share them.
+        f.worker();
+        Pattern::forget();
+        f
+    }
+
+    /// A worker for the thread that asks. It has seen a few ordinary requests, so the first visitor does not wait for what is
+    /// built when it is needed.
+    pub fn worker(&self) -> Worker {
+        let browser: [(&[u8], &[u8]); 7] = [
+            (b"Host", b"www.example.org"),
+            (b"User-Agent", b"Mozilla/5.0 (X11; Linux x86_64; rv:145.0) Gecko/20100101 Firefox/145.0"),
+            (b"Accept", b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+            (b"Accept-Language", b"en-US,en;q=0.5"),
+            (b"Accept-Encoding", b"gzip, deflate, br"),
+            (b"Referer", b"https://www.example.com/search?q=a+b"),
+            (b"Cookie", b"session=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U; theme=dark"),
+        ];
+        let requests: [[&[u8]; 4]; 3] = [
+            [b"GET", b"/shop/search?q=glass+bottle&page=2", b"", b""],
+            [
+                b"POST",
+                b"/contact",
+                b"application/x-www-form-urlencoded",
+                b"name=Jane+Doe&email=jane%40example.org&message=Hello%2C+it%27s+me",
+            ],
+            [b"POST", b"/api/cart", b"application/json", b"{\"item\":17,\"note\":\"It's a gift, please wrap it\"}"],
+        ];
+        let (mut w, mut t) = (Worker::default(), Inspection::default());
+        for [method, target, kind, body] in requests {
+            let length = body.len().to_string();
+            let mut headers = browser.to_vec();
+            if !body.is_empty() {
+                headers.extend([(b"Content-Type".as_slice(), kind), (b"Content-Length", length.as_bytes())]);
+            }
+            let address = SocketAddr::from(([127, 0, 0, 1], 80));
+            self.request_head(
+                &mut w,
+                &mut t,
+                &Request { method, target, protocol: b"HTTP/1.1", headers: &headers, client: address, server: address },
+            );
+            self.request_body(&mut w, &mut t, body);
+            self.response_head(&mut w, &mut t, b"HTTP/1.1", 200, &[(b"Content-Type", b"text/html")]);
+            self.response_body(&mut w, &mut t, None);
+            self.finish(&mut w, &mut t);
+        }
+        w
+    }
+
+    /// Says what the filters are made of.
+    pub fn summary(&self) -> String {
+        let [request, response] = &self.short;
+        let fixed = self.fold.fixed.iter().count();
+        format!("{fixed} rules settled beforehand\nrequest: {}\nresponse: {}", request.summary(), response.summary())
+    }
+
+    /// Runs phase 1. The head of a request is always complete before this.
+    pub fn request_head(&self, w: &mut Worker, t: &mut Inspection, r: &Request) -> Verdict {
+        t.reset(self, t.use_filter);
+        if t.mode == Mode::Off {
+            return Verdict::Pass;
+        }
+        t.read_head(&self.program, r);
+        self.phase(w, t, 1)
+    }
+
+    /// Runs phase 2. `body` is the whole body, or more of its start than the limit allows.
+    pub fn request_body(&self, w: &mut Worker, t: &mut Inspection, body: &[u8]) -> Verdict {
+        if t.wants_request_body() {
+            let s = &self.program.settings;
+            let (seen, is_cut) = within(s.request_limit, body);
+            if is_cut && s.refuse_long_request && t.mode == Mode::On {
+                return t.refuse(413, "the request body is longer than SecRequestBodyLimit");
+            }
+            t.add(&self.program, Var::InboundDataError, b"", if is_cut { b"1" } else { b"0" });
+            t.read_body(&self.program, seen);
+        }
+        self.phase(w, t, 2)
+    }
+
+    /// Runs phase 3.
+    pub fn response_head(&self, w: &mut Worker, t: &mut Inspection, protocol: &[u8], status: u16, headers: &[(&[u8], &[u8])]) -> Verdict {
+        if t.mode == Mode::Off {
+            return Verdict::Pass;
+        }
+        t.read_response(&self.program, protocol, status, headers);
+        self.phase(w, t, 3)
+    }
+
+    /// Runs phase 4. `body` is the whole body, or more of its start than the limit allows, or nothing if the server did not hold it.
+    pub fn response_body(&self, w: &mut Worker, t: &mut Inspection, body: Option<&[u8]>) -> Verdict {
+        if let Some(body) = body.filter(|_| t.wants_response_body()) {
+            let s = &self.program.settings;
+            let (seen, is_cut) = within(s.response_limit, body);
+            if is_cut && s.refuse_long_response && t.mode == Mode::On {
+                return t.refuse(500, "the response body is longer than SecResponseBodyLimit");
+            }
+            t.add(&self.program, Var::OutboundDataError, b"", if is_cut { b"1" } else { b"0" });
+            t.add(&self.program, Var::ResponseContentLength, b"", seen.len().to_string().as_bytes());
+            t.add(&self.program, Var::ResponseBody, b"", seen);
+        }
+        self.phase(w, t, 4)
+    }
+
+    /// Runs phase 5, after the response was sent.
+    pub fn finish(&self, w: &mut Worker, t: &mut Inspection) {
+        self.phase(w, t, 5);
+    }
+
+    /// The filter for the phase a rule belongs to.
+    fn filter(&self, t: &Inspection, rule: usize) -> &Filter {
+        let filters = if t.folded { &self.short } else { &self.full };
+        &filters[usize::from(rule >= self.program.starts[2])]
+    }
+
+    /// Goes on without the work that was done beforehand: from `at` on, every rule runs.
+    fn unfold(&self, t: &mut Inspection, at: usize) {
+        if !t.folded {
+            return;
+        }
+        t.folded = false;
+        for (_, slot, before) in self.fold.changes.iter().rev().take_while(|c| c.0 >= at) {
+            t.slots[usize::from(*slot)] = *before;
+        }
+        t.hits.reset(self.program.rules.len());
+        t.forget_scans();
+    }
+
+    fn phase(&self, w: &mut Worker, t: &mut Inspection, phase: usize) -> Verdict {
+        if phase < t.resume || t.mode == Mode::Off {
+            return Verdict::Pass;
+        }
+        if w.firewall != self.id {
+            *w = Worker { firewall: self.id, ..Worker::default() };
+            Pattern::forget();
+        }
+        let [start, end] = [self.program.starts[phase - 1], self.program.starts[phase]];
+        if t.at != start {
+            // Phases were left out, and so were rules that ran beforehand.
+            self.unfold(t, t.at);
+        }
+        if phase > 2 && !t.answered {
+            t.answered = true;
+            t.forget_scans();
+        }
+        let verdict = self.rules(w, t, phase, start, end);
+        t.at = end;
+        if t.arena.len() < FULL || t.mode != Mode::On || phase == 5 {
+            return verdict;
+        }
+        t.refuse(if phase < 3 { 413 } else { 500 }, "the texts take more than 4 GB")
+    }
+
+    fn rules(&self, w: &mut Worker, t: &mut Inspection, phase: usize, mut at: usize, end: usize) -> Verdict {
+        loop {
+            let filter = self.filter(t, at);
+            let filtered = t.use_filter && at >= filter.settled;
+            let next = if filtered {
+                self.next(w, t, filter, phase, at)
+            } else {
+                (at..end).find(|i| !t.removed.has(*i) && !(t.folded && self.fold.fixed.has(*i)))
+            };
+            let Some(i) = next else { return Verdict::Pass };
+            let rule = &self.program.rules[i];
+            t.rule = i;
+            at = i + 1;
+            let by_filter = filtered && !filter.always.has(i);
+            if filtered && !by_filter && filter.quick[i].as_ref().is_some_and(|q| t.fails(q)) {
+                continue;
+            }
+            let matched = self.run(t, i, rule, rule.links.len(), by_filter);
+            if t.upset || matched && !matches!(rule.outcome, Outcome::Pass) && t.ends(&rule.outcome, phase) {
+                t.upset = false;
+                self.unfold(t, at);
+            }
+            if t.mode == Mode::Off {
+                return Verdict::Pass;
+            }
+            if !matched {
+                continue;
+            }
+            if rule.next != at {
+                // Guards on the way there did not run.
+                t.stale |= self.filter(t, i).guards.iter().any(|g| (at..rule.next).contains(&g.rule));
+                at = rule.next;
+            }
+            match &rule.outcome {
+                Outcome::Pass => {}
+                Outcome::AllowPhase => return Verdict::Pass,
+                Outcome::AllowRequest => {
+                    t.resume = 3;
+                    return Verdict::Pass;
+                }
+                Outcome::Allow => {
+                    t.resume = 5;
+                    return Verdict::Pass;
+                }
+                o if !t.ends(o, phase) => {}
+                Outcome::Deny(status) => return Verdict::Deny(*status),
+                Outcome::Drop => return Verdict::Drop,
+                Outcome::Redirect(status, to) => {
+                    let mut url = Vec::new();
+                    t.expand(&self.program, to, &mut url);
+                    return Verdict::Redirect(*status, url);
+                }
+            }
+        }
+    }
+
+    /// The next rule of the phase from `at` that has something to check.
+    fn next(&self, w: &mut Worker, t: &mut Inspection, filter: &Filter, phase: usize, at: usize) -> Option<usize> {
+        if t.stale || t.scanned < t.values.len() {
+            self.prepare(w, t, filter, phase, at);
+        }
+        let end = self.program.starts[phase];
+        let mut word = at >> 6;
+        let mut mask = !0u64 << (at & 63);
+        while word << 6 < end {
+            let wanted = filter.always.words()[word] | t.hits.rules.words()[word];
+            let bits = wanted & t.active.words()[word] & !t.removed.words()[word] & mask;
+            if bits != 0 {
+                let i = (word << 6) + bits.trailing_zeros() as usize;
+                return (i < end).then_some(i);
+            }
+            mask = !0;
+            word += 1;
+        }
+        None
+    }
+
+    /// Works out which rules the guards leave, and shows them the values they have not seen.
+    fn prepare(&self, w: &mut Worker, t: &mut Inspection, filter: &Filter, phase: usize, at: usize) {
+        let starts = &self.program.starts;
+        let last = if phase <= 2 { 2 } else { 5 };
+        if t.stale {
+            t.stale = false;
+            t.active.clear();
+            t.active.set_range(at..starts[last]);
+            let mut from = at;
+            for g in filter.guards.iter().filter(|g| g.rule >= at) {
+                let value = t.slots[usize::from(g.slot)];
+                let is_off = t.removed.has(g.rule) || t.hides(&self.program, g.rule, g.store, self.program.names.name(g.slot));
+                if g.rule >= from && value != Data::None && !is_off && g.test.holds(t.as_number(value)) {
+                    t.active.clear_range(g.rule + 1..g.next);
+                    from = g.next;
+                }
+            }
+        } else {
+            t.active.clear_range(0..at);
+        }
+        let mut open = t.active.clone();
+        open.remove(&t.removed);
+        let mut fresh = open.clone();
+        fresh.remove(&t.covered);
+        t.covered.add(&open);
+        let (seen, all) = (t.scanned, t.values.len());
+        for (rules, values) in [(fresh, 0..seen), (open, seen..all)] {
+            if !values.is_empty() && !rules.is_empty() {
+                let view = w.views[usize::from(t.folded)][phase - 1].find(&rules);
+                values.for_each(|v| filter.scan(t, self, v, view, &mut w.memo, &mut w.scratch));
+            }
+        }
+        t.scanned = all;
+    }
+
+    /// Runs the first `links` of a rule. Returns whether all of them matched.
+    pub(crate) fn run(&self, t: &mut Inspection, index: usize, rule: &Rule, links: usize, by_filter: bool) -> bool {
+        t.matches.clear();
+        let mut event = None;
+        // The link whose matches the filter knows.
+        let filtered = by_filter.then(|| if t.folded { self.fold.first[index] } else { 0 });
+        for (n, link) in rule.links[..links].iter().enumerate() {
+            let last = n + 1 == rule.links.len();
+            let mut matched = false;
+            let mut test = |t: &mut Inspection, item: Item| {
+                if !self.test(t, link, item, rule.looks_back) {
+                    return false;
+                }
+                matched = true;
+                if last && event.is_none() {
+                    event = Some(self.describe(t, index, rule));
+                }
+                // One match settles a rule that ends the request.
+                last && t.mode == Mode::On && !matches!(rule.outcome, Outcome::Pass)
+            };
+            if link.targets.is_empty() {
+                test(t, Item { var: Var::Rule, name: Label::None, data: Data::None });
+            } else if filtered == Some(n) {
+                let mut at = t.hits.first[index];
+                while at != NONE {
+                    let Hit { value, text, next } = t.hits.list[at as usize];
+                    at = next;
+                    if let Some(item) = self.covered(t, index, link, value as usize) {
+                        let text = text.unwrap_or_else(|| t.texts(&self.program, link, t.values[value as usize].data)[0]);
+                        if test(t, Item { data: Data::Text(text), ..item }) {
+                            break;
+                        }
+                    }
+                }
+            } else if n == 0 && !link.targets.iter().any(|t| t.count || t.var.is_live()) {
+                'values: for v in 0..t.values.len() {
+                    if let Some(item) = self.covered(t, index, link, v) {
+                        for text in t.texts(&self.program, link, t.values[v].data) {
+                            if test(t, Item { data: Data::Text(text), ..item }) {
+                                break 'values;
+                            }
+                        }
+                    }
+                }
+            } else {
+                let mut items = std::mem::take(&mut t.items);
+                items.clear();
+                for target in &link.targets {
+                    t.collect(&self.program, index, link, target, &mut items);
+                }
+                'items: for item in &items {
+                    if link.pipeline.is_empty() {
+                        if test(t, *item) {
+                            break;
+                        }
+                        continue;
+                    }
+                    let data = t.text(item.data);
+                    for text in t.texts(&self.program, link, data) {
+                        if test(t, Item { data: Data::Text(text), ..*item }) {
+                            break 'items;
+                        }
+                    }
+                }
+                t.items = items;
+            }
+            if !matched {
+                return false;
+            }
+        }
+        if let Some(severity) = rule.severity {
+            t.highest_severity = t.highest_severity.min(severity);
+        }
+        if rule.log
+            && let Some(e) = event
+        {
+            t.events.push(e);
+        }
+        true
+    }
+
+    /// The first target of `link` that covers a value.
+    fn covered(&self, t: &Inspection, rule: usize, link: &Link, value: usize) -> Option<Item> {
+        let v = &t.values[value];
+        let name = &t.arena[v.name.range()];
+        let target = link.covering(v.source, name).find(|target| !t.hides(&self.program, rule, target.var, name))?;
+        Some(Item { var: target.var, name: Label::Text(v.name), data: Data::Text(v.data) })
+    }
+
+    /// Tests one item and, on a match, runs the actions that come with every match.
+    fn test(&self, t: &mut Inspection, link: &Link, item: Item, keep: bool) -> bool {
+        let program = &self.program;
+        let mut captured: Vec<(usize, Vec<u8>)> = Vec::new();
+        let matched = match (&link.operator, item.data) {
+            (Operator::Always, _) => true,
+            (Operator::Number(order, param), Data::Number(n)) => order.holds(n, t.param(program, param)),
+            (operator, data) => {
+                let mut digits = [0u8; 20];
+                let value = t.bytes(data, &mut digits);
+                let mut keep = |n: usize, s: &[u8]| captured.push((n, s.to_vec()));
+                let capture: Option<&mut crate::operator::Capture> = if link.capture { Some(&mut keep) } else { None };
+                operator.matches(value, &|template, out| t.expand(program, template, out), capture)
+            }
+        };
+        if matched == link.negated {
+            return false;
+        }
+        t.matched = Some(item);
+        if keep {
+            t.matches.push(item);
+        }
+        if !captured.is_empty() {
+            t.slots[..Pattern::GROUPS].fill(Data::None);
+            for (n, s) in captured {
+                t.slots[n] = Data::Text(store(&mut t.arena, &s));
+            }
+            t.stale |= self.filter(t, t.rule).last_guard[..Pattern::GROUPS].iter().any(|g| *g > t.rule);
+        }
+        for s in &link.sets {
+            if let Some(slot) = t.set(program, s) {
+                t.stale |= self.filter(t, t.rule).last_guard[usize::from(slot)] > t.rule;
+            }
+        }
+        for (n, c) in link.controls.iter().enumerate() {
+            t.control(program, link, n, c);
+            if let Control::Remove(set) | Control::RemoveTargets(set, _) = c {
+                t.stale |= program.sets[*set].meets(&self.filter(t, t.rule).guard_rules);
+            }
+            t.upset |= t.folded && self.fold.is_upset_by(c);
+        }
+        true
+    }
+
+    fn describe(&self, t: &mut Inspection, index: usize, rule: &Rule) -> Event {
+        if !rule.log {
+            return Event { rule: index, message: Span::default(), data: Span::default() };
+        }
+        let mut write = |template: &Template| {
+            let mut buffer = std::mem::take(&mut t.buffer);
+            buffer.clear();
+            t.expand(&self.program, template, &mut buffer);
+            buffer.truncate(LONGEST_MESSAGE);
+            let span = store(&mut t.arena, &buffer);
+            t.buffer = buffer;
+            span
+        };
+        Event { rule: index, message: write(&rule.message), data: write(&rule.data) }
+    }
+}
+
+impl Link {
+    /// The targets that a value of this source and name belongs to.
+    pub(crate) fn covering(&self, source: Source, name: &[u8]) -> impl Iterator<Item = &Target> {
+        self.targets.iter().filter(move |t| source.is(t.var) && picks(t, name) && !lists(&self.hidden, t.var, name))
+    }
+}
+
+fn lists(targets: &[Target], var: Var, name: &[u8]) -> bool {
+    targets.iter().any(|t| t.var == var && picks(t, name))
+}
+
+/// Whether the key of a target allows `name`.
+fn picks(target: &Target, name: &[u8]) -> bool {
+    match &target.pick {
+        None => true,
+        Some(Pick::Exact(k)) => name.eq_ignore_ascii_case(k),
+        Some(Pick::Pattern(r) | Pick::Slots(r, _)) => r.is_match(name),
+        Some(Pick::Slot(_)) => false,
+    }
+}
+
+impl Inspection {
+    /// Gets ready for the next request. With `folded`, it starts with the work that was done beforehand.
+    pub(crate) fn reset(&mut self, f: &Firewall, folded: bool) {
+        let p = &f.program;
+        if self.arena.capacity() > KEPT {
+            *self = Self { use_filter: self.use_filter, ..Self::default() };
+        }
+        (self.folded, self.upset, self.at, self.answered) = (folded, false, 0, false);
+        self.values.clear();
+        if folded {
+            self.start_with(&f.fold);
+        } else {
+            self.arena.clear();
+            self.slots.clear();
+            self.slots.resize(p.names.len(), Data::None);
+        }
+        self.extra.clear();
+        self.hits.reset(p.rules.len());
+        self.removed.reset(p.rules.len());
+        self.active.reset(p.rules.len());
+        self.covered.reset(p.rules.len());
+        self.forget_scans();
+        self.hidden.clear();
+        self.has_hidden.reset(p.rules.len());
+        self.mode = p.settings.mode;
+        self.content_type = Span::default();
+        (self.arguments_left, self.arguments_size) = (p.settings.arguments, 0);
+        self.processor = None;
+        self.force_body = false;
+        self.request_body = p.settings.request_body;
+        self.response_body = p.settings.response_body;
+        self.response_fits = false;
+        self.refused = None;
+        self.body_length = 0;
+        self.body_error = None;
+        self.multipart = multipart::Report::default();
+        self.bad_url_encoding = false;
+        self.highest_severity = 255;
+        self.matched = None;
+        self.matches.clear();
+        self.events.clear();
+        self.resume = 0;
+        self.started = Instant::now();
+    }
+
+    /// Takes over what was worked out beforehand.
+    pub(crate) fn start_with(&mut self, fold: &Fold) {
+        self.arena.clear();
+        self.arena.extend_from_slice(&fold.texts);
+        self.slots.clear();
+        self.slots.extend_from_slice(&fold.slots);
+    }
+
+    /// Another filter takes over, which has not seen any value yet.
+    fn forget_scans(&mut self) {
+        (self.scanned, self.stale) = (0, true);
+        self.covered.clear();
+    }
+
+    /// Whether the request, or this phase of it, is over after a match.
+    fn ends(&self, o: &Outcome, phase: usize) -> bool {
+        match o {
+            Outcome::Pass => false,
+            Outcome::AllowPhase | Outcome::AllowRequest | Outcome::Allow => true,
+            _ => self.mode != Mode::DetectionOnly && phase != 5,
+        }
+    }
+
+    pub(crate) fn is_same(&self, a: Data, b: Data) -> bool {
+        match (a, b) {
+            (Data::Text(a), Data::Text(b)) => self.bytes_of(a) == self.bytes_of(b),
+            _ => a == b,
+        }
+    }
+
+    /// The value with its text moved to the end of `texts`.
+    pub(crate) fn move_text(&self, d: Data, texts: &mut Vec<u8>) -> Data {
+        if let Data::Text(s) = d { Data::Text(store(texts, self.bytes_of(s))) } else { d }
+    }
+
+    /// Whether the server has to hold the request until its body is here.
+    pub fn wants_request_body(&self) -> bool {
+        self.mode != Mode::Off && self.request_body
+    }
+
+    /// Whether the server has to hold the response until its body is here. Known after `response_head`.
+    pub fn wants_response_body(&self) -> bool {
+        self.mode != Mode::Off && self.response_body && self.response_fits
+    }
+
+    /// Refuses because of a limit and not because of a rule.
+    fn refuse(&mut self, status: u16, reason: &'static str) -> Verdict {
+        self.refused = Some(reason);
+        Verdict::Deny(status)
+    }
+
+    pub(crate) fn bytes_of(&self, s: Span) -> &[u8] {
+        &self.arena[s.range()]
+    }
+
+    fn add(&mut self, p: &Program, source: impl Into<Source>, name: &[u8], data: &[u8]) {
+        let source = source.into();
+        if !source.vars().meets(p.used) {
+            return;
+        }
+        let name = store(&mut self.arena, name);
+        let data = store(&mut self.arena, data);
+        self.values.push(Value { source, name, data });
+    }
+
+    /// Adds a value, and its name as a value of its own.
+    fn add_pair(&mut self, p: &Program, [values, names]: [Source; 2], name: &[u8], data: Option<&[u8]>) {
+        let data = data.filter(|_| values.vars().meets(p.used));
+        let wants_name = names.vars().meets(p.used);
+        if data.is_none() && !wants_name {
+            return;
+        }
+        let name = store(&mut self.arena, name);
+        if let Some(data) = data {
+            let data = store(&mut self.arena, data);
+            self.values.push(Value { source: values, name, data });
+        }
+        if wants_name {
+            self.values.push(Value { source: names, name, data: name });
+        }
+    }
+
+    /// Adds an argument, if the request may have more. The name of a JSON object or array comes without a value.
+    fn add_argument(&mut self, p: &Program, to: [Source; 2], name: &[u8], value: Option<&[u8]>) -> body::Result {
+        if let Some(value) = value {
+            self.arguments_left = self.arguments_left.checked_sub(1).ok_or(body::TOO_MANY)?;
+            self.arguments_size += name.len() + value.len();
+        }
+        self.add_pair(p, to, name, value);
+        Ok(())
+    }
+
+    fn read_arguments(&mut self, p: &Program, text: &[u8], to: [Source; 2]) {
+        match body::arguments(text, p.settings.separator, |name, value| self.add_argument(p, to, name, Some(value))) {
+            Ok(valid) => self.bad_url_encoding |= !valid,
+            Err(e) => self.complain(e),
+        }
+    }
+
+    /// Notes why something cannot be inspected. The first reason counts.
+    fn complain(&mut self, reason: &'static str) {
+        self.body_error.get_or_insert(reason);
+    }
+
+    fn read_head(&mut self, p: &Program, r: &Request) {
+        use Var::*;
+        (self.client, self.server) = (r.client, r.server);
+        if p.used.meets(VarSet::of(&[RemoteAddr])) {
+            self.add(p, RemoteAddr, b"", r.client.ip().to_string().as_bytes());
+        }
+        let line = [r.method, b" ", r.target, b" ", r.protocol].concat();
+        self.add(p, RequestLine, b"", &line);
+        self.add(p, RequestMethod, b"", r.method);
+        self.add(p, RequestProtocol, b"", r.protocol);
+        self.add(p, RequestUriRaw, b"", r.target);
+        let uri = &origin_form(r.target, r.method)[..];
+        self.add(p, RequestUri, b"", uri);
+        let (path, query) = match memchr::memchr(b'?', uri) {
+            Some(at) => (&uri[..at], &uri[at + 1..]),
+            None => (uri, &uri[uri.len()..]),
+        };
+        // Decoded, as the backend will read it.
+        let mut decoded = Vec::new();
+        percent_decode(path, &mut decoded);
+        let path = &decoded[..];
+        self.add(p, RequestFilename, b"", path);
+        let base = path.iter().rposition(|b| matches!(b, b'/' | b'\\')).map_or(0, |n| n + 1);
+        self.add(p, RequestBasename, b"", &path[base..]);
+        self.add(p, QueryString, b"", query);
+        self.read_arguments(p, query, Source::QUERY);
+        let mut typed = false;
+        for (name, value) in r.headers {
+            let value = trim_blanks(value);
+            self.add_pair(p, [RequestHeaders, RequestHeadersNames].map(Source::from), name, Some(value));
+            if name.eq_ignore_ascii_case(b"cookie") {
+                let to = [RequestCookies, RequestCookiesNames].map(Source::from);
+                body::cookies(value, |name, value| self.add_pair(p, to, name, Some(value)));
+            } else if name.eq_ignore_ascii_case(b"content-type") {
+                // The application may read either of two, so neither hides the other.
+                if typed {
+                    self.complain("More than one Content-Type header.");
+                }
+                let kind = processor(value);
+                if kind.is_some() || !typed {
+                    self.content_type = store(&mut self.arena, value);
+                    self.processor = kind;
+                }
+                typed = true;
+            } else if name.eq_ignore_ascii_case(b"host") {
+                // As a server compares it to choose a site.
+                let end = if value.starts_with(b"[") { memchr::memchr(b']', value).map(|n| n + 1) } else { memchr::memchr(b':', value) };
+                let mut host = value[..end.unwrap_or(value.len())].to_ascii_lowercase();
+                host.truncate(host.iter().rposition(|b| *b != b'.').map_or(0, |n| n + 1));
+                self.add(p, ServerName, b"", &host);
+            }
+        }
+    }
+
+    fn find(&self, var: Var, name: Option<&[u8]>) -> Option<Span> {
+        let fits = |v: &&Value| v.source.is(var) && name.is_none_or(|n| self.arena[v.name.range()].eq_ignore_ascii_case(n));
+        self.values.iter().find(fits).map(|v| v.data)
+    }
+
+    fn read_body(&mut self, p: &Program, body: &[u8]) {
+        use Var::*;
+        self.body_length = body.len();
+        if body.is_empty() {
+            return;
+        }
+        let limit = p.settings.request_limit_without_files;
+        let whole = body;
+        let body = &body[..body.len().min(limit)];
+        if whole.len() > limit && !matches!(self.processor, None | Some(Processor::Multipart)) {
+            self.complain(body::TOO_BIG);
+        }
+        let error = match self.processor {
+            Some(Processor::UrlEncoded) => {
+                self.add(p, RequestBody, b"", body);
+                self.read_arguments(p, body, Source::BODY);
+                None
+            }
+            Some(Processor::Json) => {
+                json::parse(body, p.settings.json_depth, &mut |name, value| self.add_argument(p, Source::BODY, name, value)).err()
+            }
+            Some(Processor::Xml) => {
+                let mut text = Vec::new();
+                let result = xml::parse(body, 512, &mut text, &mut |name, value| {
+                    self.add(p, XmlAttributes, name, value);
+                    Ok(())
+                });
+                self.add(p, XmlText, b"", &text);
+                result.err()
+            }
+            Some(Processor::Multipart) => {
+                let kind = self.arena[self.content_type.range()].to_vec();
+                self.multipart = multipart::parse(&kind, whole, limit, &mut |var, name, value| {
+                    if var == ArgsPost {
+                        return self.add_argument(p, Source::BODY, name, Some(value));
+                    }
+                    self.add(p, var, name, value);
+                    Ok(())
+                });
+                if self.multipart.file_names_differ {
+                    self.slots[usize::from(Names::MISMATCH)] = Data::Number(1);
+                    self.stale = true;
+                }
+                self.multipart.error
+            }
+            None if self.force_body => {
+                self.add(p, RequestBody, b"", whole);
+                None
+            }
+            None => None,
+        };
+        if let Some(e) = error {
+            self.complain(e);
+        }
+    }
+
+    fn read_response(&mut self, p: &Program, protocol: &[u8], status: u16, headers: &[(&[u8], &[u8])]) {
+        use Var::*;
+        self.add(p, ResponseProtocol, b"", protocol);
+        self.add(p, ResponseStatus, b"", status.to_string().as_bytes());
+        let mut kind = &b"null"[..];
+        for (name, value) in headers {
+            let value = trim_blanks(value);
+            self.add_pair(p, [ResponseHeaders, ResponseHeadersNames].map(Source::from), name, Some(value));
+            if name.eq_ignore_ascii_case(b"content-type") {
+                kind = media_type(value);
+                self.add(p, ResponseContentType, b"", kind);
+            }
+        }
+        self.response_fits = p.settings.response_types.iter().any(|t| t.as_bytes().eq_ignore_ascii_case(kind));
+    }
+
+    /// Writes the texts an operator has to see: the value after all transformations, or after each one.
+    fn texts(&mut self, p: &Program, link: &Link, data: Span) -> Vec<Span> {
+        let mut all = vec![data];
+        for step in &link.pipeline {
+            let last = all[all.len() - 1];
+            let next = self.apply(p, *step, last);
+            if next != last {
+                all.push(next);
+            }
+        }
+        if link.every_step { all } else { all.split_off(all.len() - 1) }
+    }
+
+    /// Transforms a text. The same span comes back when nothing changed.
+    pub(crate) fn apply(&mut self, p: &Program, step: Transform, data: Span) -> Span {
+        self.buffer.clear();
+        step.apply(&self.arena[data.range()], &mut self.buffer, p.settings.unicode.as_ref());
+        if self.buffer == self.arena[data.range()] {
+            return data;
+        }
+        store(&mut self.arena, &self.buffer)
+    }
+
+    /// Whether this request hides the variable from the rule. What a rule hides from itself comes too late for it.
+    fn hides(&self, p: &Program, rule: usize, var: Var, name: &[u8]) -> bool {
+        self.has_hidden.has(rule)
+            && self.hidden.iter().any(|(r, l, c)| match &p.rules[*r as usize].links[usize::from(*l)].controls[usize::from(*c)] {
+                Control::RemoveTargets(set, list) => *r as usize != rule && p.sets[*set].has(rule) && lists(list, var, name),
+                _ => false,
+            })
+    }
+
+    fn is_hidden(&self, p: &Program, rule: usize, link: &Link, var: Var, name: &[u8]) -> bool {
+        lists(&link.hidden, var, name) || self.hides(p, rule, var, name)
+    }
+
+    /// Whether a quick test says that its rule does not match.
+    fn fails(&self, q: &Quick) -> bool {
+        let count = |on: &dyn Fn(&Value) -> bool| self.values.iter().filter(|v| on(v)).count() as i64;
+        let n = match &q.what {
+            _ if self.has_hidden.has(q.rule) => return false,
+            What::Slot(s) if self.slots[usize::from(*s)] == Data::None => return true,
+            What::Slot(s) => self.as_number(self.slots[usize::from(*s)]),
+            What::IsSet(s) => i64::from(self.slots[usize::from(*s)] != Data::None),
+            What::Count(var, None) => count(&|v| v.source.is(*var)),
+            What::Count(var, Some(name)) => count(&|v| v.source.is(*var) && self.arena[v.name.range()].eq_ignore_ascii_case(name)),
+            What::Live(var) => match self.live_number(*var) {
+                Some(n) => n,
+                None => return false,
+            },
+        };
+        !q.test.holds(n)
+    }
+
+    /// Adds everything `target` stands for to `out`.
+    fn collect(&mut self, p: &Program, rule: usize, link: &Link, target: &Target, out: &mut Vec<Item>) {
+        let var = target.var;
+        let from = out.len();
+        let guarded = !link.hidden.is_empty() || self.has_hidden.has(rule);
+        if var.is_store() {
+            let mut slot = |i: u16| {
+                let data = self.slots[usize::from(i)];
+                if data != Data::None && !(guarded && self.is_hidden(p, rule, link, var, p.names.name(i))) {
+                    out.push(Item { var, name: Label::Slot(i), data });
+                }
+            };
+            match &target.pick {
+                Some(Pick::Slot(i)) => slot(*i),
+                Some(Pick::Slots(_, list)) => list.iter().for_each(|i| slot(*i)),
+                _ => p.names.iter().filter(|n| n.1 == var).for_each(|n| slot(n.0)),
+            }
+            for (store, name, data) in &self.extra {
+                let text = &self.arena[name.range()];
+                let fits = *store == var && !matches!(target.pick, Some(Pick::Slot(_))) && picks(target, text);
+                if fits && !(guarded && self.is_hidden(p, rule, link, var, text)) {
+                    out.push(Item { var, name: Label::Text(*name), data: *data });
+                }
+            }
+        } else if matches!(var, Var::MatchedVars | Var::MatchedVarsNames) {
+            for i in 0..self.matches.len() {
+                let m = self.matches[i];
+                self.buffer.clear();
+                let mut name = std::mem::take(&mut self.buffer);
+                self.write_name(p, m, &mut name);
+                let name = store(&mut self.arena, &name);
+                let data = if var == Var::MatchedVars { m.data } else { Data::Text(name) };
+                if picks(target, &self.arena[name.range()]) {
+                    out.push(Item { var, name: Label::Text(name), data });
+                }
+            }
+        } else if var.is_live() {
+            let data = self.live(p, var);
+            if data != Data::None {
+                out.push(Item { var, name: Label::None, data });
+            }
+        } else {
+            for v in self.values.iter().filter(|v| v.source.is(var)) {
+                let name = &self.arena[v.name.range()];
+                if picks(target, name) && !(guarded && self.is_hidden(p, rule, link, var, name)) {
+                    out.push(Item { var, name: Label::Text(v.name), data: Data::Text(v.data) });
+                }
+            }
+        }
+        if target.count {
+            let n = out.len() - from;
+            out.truncate(from);
+            out.push(Item { var, name: Label::None, data: Data::Number(n as i64) });
+        }
+    }
+
+    /// The value of a variable that is worked out on demand.
+    fn live(&mut self, p: &Program, var: Var) -> Data {
+        match (var, self.matched) {
+            (Var::MatchedVar, m) => return m.map_or(Data::None, |m| m.data),
+            (Var::MatchedVarName, None) => return Data::None,
+            _ => {}
+        }
+        if let Some(n) = self.live_number(var) {
+            return Data::Number(n);
+        }
+        let mut text = Vec::new();
+        self.live_text(p, var, &mut text);
+        Data::Text(store(&mut self.arena, &text))
+    }
+
+    fn live_number(&self, var: Var) -> Option<i64> {
+        use Var::*;
+        Some(match var {
+            ArgsCombinedSize => self.arguments_size as i64,
+            FilesCombinedSize => self.multipart.files_size as i64,
+            Duration => self.started.elapsed().as_micros() as i64,
+            HighestSeverity => i64::from(self.highest_severity),
+            RemotePort => i64::from(self.client.port()),
+            ServerPort => i64::from(self.server.port()),
+            TimeEpoch => now().as_secs() as i64,
+            ReqbodyError | ReqbodyProcessorError => i64::from(self.body_error.is_some()),
+            RequestBodyLength => self.body_length as i64,
+            UrlencodedError => i64::from(self.bad_url_encoding),
+            MultipartStrictError => i64::from(self.multipart.is_strict_error()),
+            MultipartUnmatchedBoundary => i64::from(self.multipart.unmatched_boundary),
+            v if v.name().starts_with("MULTIPART_") => i64::from(self.multipart.flags.has(v)),
+            _ => return None,
+        })
+    }
+
+    fn live_text(&self, p: &Program, var: Var, out: &mut Vec<u8>) {
+        match var {
+            Var::MatchedVar => out.extend_from_slice(self.bytes(self.matched.map_or(Data::None, |m| m.data), &mut [0; 20])),
+            Var::MatchedVarName => {
+                if let Some(m) = self.matched {
+                    self.write_name(p, m, out);
+                }
+            }
+            Var::ReqbodyErrorMsg => {
+                let error = self.body_error.unwrap_or_default();
+                // Rules written for ModSecurity 3 look for the reader twice: `JSON parsing error: JSON: ...`.
+                if let Some((reader, _)) = error.split_once(": ") {
+                    out.extend_from_slice(reader.as_bytes());
+                    out.extend_from_slice(b" parsing error: ");
+                }
+                out.extend_from_slice(error.as_bytes());
+            }
+            Var::ReqbodyProcessor => out.extend_from_slice(self.processor.map_or("", Processor::name).as_bytes()),
+            Var::ServerAddr => out.extend_from_slice(self.server.ip().to_string().as_bytes()),
+            Var::UniqueId => out.extend_from_slice(format!("{:x}{:04x}", now().as_nanos(), self.client.port()).as_bytes()),
+            _ => {}
+        }
+    }
+
+    /// Changes a variable. Returns its slot if it has one.
+    fn set(&mut self, p: &Program, s: &SetVar) -> Option<u16> {
+        let place = match &s.name {
+            Name::Slot(i) => Ok(*i),
+            Name::Template(t) => {
+                let mut name = Vec::new();
+                self.expand(p, t, &mut name);
+                name.make_ascii_lowercase();
+                p.names.find(s.store, &name).ok_or(name)
+            }
+        };
+        let old = match &place {
+            Ok(i) => self.slots[usize::from(*i)],
+            Err(name) => self.extra.iter().find(|e| e.0 == s.store && self.arena[e.1.range()] == name[..]).map_or(Data::None, |e| e.2),
+        };
+        let new = match &s.change {
+            Change::Unset => Data::None,
+            Change::Number(n) => Data::Number(*n),
+            Change::Add(t) => Data::Number(self.as_number(old).saturating_add(self.evaluate(p, t))),
+            Change::Subtract(t) => Data::Number(self.as_number(old).saturating_sub(self.evaluate(p, t))),
+            Change::Set(t) => match &t.0[..] {
+                [Piece::Slot(i)] if self.slots[usize::from(*i)] != Data::None => self.slots[usize::from(*i)],
+                _ => {
+                    let mut text = Vec::new();
+                    self.expand(p, t, &mut text);
+                    Data::Text(store(&mut self.arena, &text))
+                }
+            },
+        };
+        match place {
+            Ok(i) => {
+                self.slots[usize::from(i)] = new;
+                Some(i)
+            }
+            Err(name) => {
+                self.extra.retain(|e| !(e.0 == s.store && self.arena[e.1.range()] == name[..]));
+                if new != Data::None {
+                    let name = store(&mut self.arena, &name);
+                    self.extra.push((s.store, name, new));
+                }
+                None
+            }
+        }
+    }
+
+    fn control(&mut self, p: &Program, link: &Link, n: usize, c: &Control) {
+        match c {
+            Control::Mode(m) => self.mode = *m,
+            Control::Processor(k) => self.processor = Some(*k),
+            Control::ForceRequestBody => self.force_body = true,
+            Control::RequestBody(on) => self.request_body = *on,
+            Control::ResponseBody(on) => self.response_body = *on,
+            Control::Remove(set) => self.removed.add(&p.sets[*set]),
+            Control::RemoveTargets(set, _) => {
+                let at = p.rules[self.rule].links.iter().position(|l| std::ptr::eq(l, link)).unwrap_or(0);
+                self.hidden.push((self.rule as u32, at as u16, n as u16));
+                self.has_hidden.add(&p.sets[*set]);
+            }
+        }
+    }
+
+    fn as_number(&self, d: Data) -> i64 {
+        match d {
+            Data::None => 0,
+            Data::Number(n) => n,
+            Data::Text(s) => number(&self.arena[s.range()]),
+        }
+    }
+
+    fn param(&self, p: &Program, param: &crate::operator::Param) -> i64 {
+        match param {
+            crate::operator::Param::Fixed(n) => *n,
+            crate::operator::Param::Template(t) => self.evaluate(p, t),
+        }
+    }
+
+    /// The number a template stands for.
+    fn evaluate(&self, p: &Program, t: &Template) -> i64 {
+        if let [Piece::Slot(i)] = &t.0[..] {
+            return self.as_number(self.slots[usize::from(*i)]);
+        }
+        let mut text = Vec::new();
+        self.expand(p, t, &mut text);
+        number(&text)
+    }
+
+    fn bytes<'a>(&'a self, d: Data, digits: &'a mut [u8; 20]) -> &'a [u8] {
+        match d {
+            Data::None => b"",
+            Data::Text(s) => &self.arena[s.range()],
+            Data::Number(n) => {
+                let mut rest = &mut digits[..];
+                let _ = write!(rest, "{n}");
+                let left = rest.len();
+                &digits[..20 - left]
+            }
+        }
+    }
+
+    fn text(&mut self, d: Data) -> Span {
+        match d {
+            Data::Text(s) => s,
+            _ => {
+                let mut digits = [0; 20];
+                let text = self.bytes(d, &mut digits).to_vec();
+                store(&mut self.arena, &text)
+            }
+        }
+    }
+
+    fn write_name(&self, p: &Program, item: Item, out: &mut Vec<u8>) {
+        let var = match item.var {
+            Var::XmlText | Var::XmlAttributes => "XML",
+            v => v.name(),
+        };
+        out.extend_from_slice(var.as_bytes());
+        let key = match item.name {
+            Label::None => return,
+            Label::Text(s) => &self.arena[s.range()],
+            Label::Slot(i) => p.names.name(i),
+        };
+        if !key.is_empty() {
+            out.push(b':');
+            out.extend_from_slice(key);
+        }
+    }
+
+    pub(crate) fn expand(&self, p: &Program, t: &Template, out: &mut Vec<u8>) {
+        let mut digits = [0; 20];
+        for piece in &t.0 {
+            match piece {
+                Piece::Text(s) => out.extend_from_slice(s),
+                Piece::Slot(i) => out.extend_from_slice(self.bytes(self.slots[usize::from(*i)], &mut digits)),
+                Piece::Var(Var::Rule, key) => {
+                    let rule = &p.rules[self.rule];
+                    match key.as_deref().unwrap_or_default() {
+                        b"id" => out.extend_from_slice(rule.id.to_string().as_bytes()),
+                        b"ver" => out.extend_from_slice(rule.version.as_bytes()),
+                        b"severity" => out.extend_from_slice(rule.severity.map(|s| s.to_string()).unwrap_or_default().as_bytes()),
+                        _ => {}
+                    }
+                }
+                Piece::Var(v, _) if v.is_live() => match self.live_number(*v) {
+                    Some(n) => out.extend_from_slice(self.bytes(Data::Number(n), &mut digits)),
+                    None => self.live_text(p, *v, out),
+                },
+                Piece::Var(v, key) => {
+                    if let Some(s) = self.find(*v, key.as_deref()) {
+                        out.extend_from_slice(&self.arena[s.range()]);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Says how much work the request was.
+    pub fn summary(&self, p: &Program) -> String {
+        let ids: Vec<_> = self.events.iter().map(|e| p.rules[e.rule].id.to_string()).collect();
+        let bytes: usize = self.values.iter().map(|v| v.data.len()).sum();
+        format!(
+            "{} values, {bytes} bytes, {} checks of {} rules, matched {ids:?}",
+            self.values.len(),
+            self.hits.list.len(),
+            self.hits.rules.iter().count()
+        )
+    }
+
+    /// Prints every value the rules can see. For people who write rules.
+    pub fn dump(&self) {
+        for v in &self.values {
+            let names: Vec<_> = v.source.vars().indices().map(|i| Var::ALL[i].name()).collect();
+            println!("{}:{} = {}", names.join("+"), self.bytes_of(v.name).escape_ascii(), self.bytes_of(v.data).escape_ascii());
+        }
+        println!("body: {:?} {:?}", self.body_error, self.multipart);
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+
+    /// Why the request was refused, when it was not a rule that did it.
+    pub fn refused(&self) -> Option<&'static str> {
+        self.refused
+    }
+
+    /// Writes an event as one line in the format of the ModSecurity error log.
+    pub fn write_event(&self, p: &Program, e: &Event, out: &mut Vec<u8>) {
+        const SEVERITIES: [&str; 8] = ["EMERGENCY", "ALERT", "CRITICAL", "ERROR", "WARNING", "NOTICE", "INFO", "DEBUG"];
+        let rule = &p.rules[e.rule];
+        let mut field = |name: &str, value: &[u8]| {
+            if !value.is_empty() {
+                out.extend_from_slice(b" [");
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(b" \"");
+                for b in value {
+                    match b {
+                        b'"' | b'\\' => out.extend_from_slice(&[b'\\', *b]),
+                        0x20..=0x7e => out.push(*b),
+                        _ => out.extend_from_slice(format!("\\x{b:02x}").as_bytes()),
+                    }
+                }
+                out.extend_from_slice(b"\"]");
+            }
+        };
+        field("file", rule.place.file.display().to_string().as_bytes());
+        field("line", rule.place.line.to_string().as_bytes());
+        field("id", rule.id.to_string().as_bytes());
+        field("msg", &self.arena[e.message.range()]);
+        field("data", &self.arena[e.data.range()]);
+        field("severity", rule.severity.map_or("", |s| SEVERITIES[usize::from(s)]).as_bytes());
+        field("ver", rule.version.as_bytes());
+        for tag in &rule.tags {
+            field("tag", tag.as_bytes());
+        }
+    }
+}
+
+fn now() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
+fn processor(content_type: &[u8]) -> Option<Processor> {
+    let is = |kind: &[u8]| content_type.get(..kind.len()).is_some_and(|c| c.eq_ignore_ascii_case(kind));
+    if is(b"application/x-www-form-urlencoded") {
+        Some(Processor::UrlEncoded)
+    } else if is(b"multipart/form-data") {
+        Some(Processor::Multipart)
+    } else {
+        None
+    }
+}
+
+/// The part of a body that the rules see, and whether that is not all of it.
+fn within(limit: usize, body: &[u8]) -> (&[u8], bool) {
+    if limit == 0 || body.len() <= limit { (body, false) } else { (&body[..limit], true) }
+}
+
+/// Blanks around the value of a header do not belong to it.
+fn trim_blanks(mut value: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t', rest @ ..] | [rest @ .., b' ' | b'\t'] = value {
+        value = rest;
+    }
+    value
+}
+
+/// A content type without its parameters.
+fn media_type(value: &[u8]) -> &[u8] {
+    trim_blanks(value.split(|b| *b == b';').next().unwrap_or_default())
+}
+
+/// The target of a request without a fragment and without `http://host` or a lone `http:` before the path.
+fn origin_form<'a>(target: &'a [u8], method: &[u8]) -> Cow<'a, [u8]> {
+    let target = &target[..memchr::memchr(b'#', target).unwrap_or(target.len())];
+    let Some(colon) = memchr::memchr(b':', target) else { return target.into() };
+    let (scheme, rest) = (&target[..colon], &target[colon + 1..]);
+    if !scheme.first().is_some_and(u8::is_ascii_alphabetic) || !scheme.iter().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(b)) {
+        return target.into();
+    }
+    let Some(origin) = rest.strip_prefix(b"//") else {
+        return if matches!(rest.first(), None | Some(b'/' | b'?')) { rest.into() } else { target.into() };
+    };
+    let path = &origin[origin.iter().position(|b| matches!(b, b'/' | b'?')).unwrap_or(origin.len())..];
+    if path.starts_with(b"/") {
+        return path.into();
+    }
+    // An origin alone asks for its root, or for the whole server.
+    [if method == b"OPTIONS" { b"*" } else { b"/" }, path].concat().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::program::load_text;
+    use std::path::Path;
+
+    /// The verdicts of the first four phases, the ids of the rules that matched and the inspection.
+    fn send(rules: &str, target: &str, body: &[u8], answer: &[u8]) -> (Vec<Verdict>, Vec<u32>, Inspection) {
+        send_as(&["application/x-www-form-urlencoded"], rules, target, body, answer)
+    }
+
+    fn send_as(kinds: &[&str], rules: &str, target: &str, body: &[u8], answer: &[u8]) -> (Vec<Verdict>, Vec<u32>, Inspection) {
+        let program = load_text(&format!("SecRuleEngine On\n{rules}"), Path::new("t.conf"));
+        let f = Firewall::new(program.unwrap_or_else(|e| panic!("{}", e[0])));
+        let (mut w, mut t) = (f.worker(), Inspection::default());
+        let mut headers = vec![(b"Host".as_slice(), b"Example.ORG.:80".as_slice())];
+        headers.extend(kinds.iter().map(|k| (b"Content-Type".as_slice(), k.as_bytes())));
+        let head = Request {
+            method: b"POST",
+            target: target.as_bytes(),
+            protocol: b"HTTP/1.1",
+            headers: &headers,
+            client: NOWHERE,
+            server: NOWHERE,
+        };
+        let verdicts = vec![
+            f.request_head(&mut w, &mut t, &head),
+            f.request_body(&mut w, &mut t, body),
+            f.response_head(&mut w, &mut t, b"HTTP/1.1", 200, &[(b"Content-Type", b"text/html; charset=utf-8")]),
+            f.response_body(&mut w, &mut t, Some(answer)),
+        ];
+        let ids = t.events().iter().map(|e| f.program.rules[e.rule].id).collect();
+        (verdicts, ids, t)
+    }
+
+    #[test]
+    fn reads_every_form_of_a_target() {
+        for (target, method, uri) in [
+            ("/a?b#c", "GET", "/a?b"),
+            ("//h/a", "GET", "//h/a"),
+            ("http://h:80/a?b", "GET", "/a?b"),
+            ("http://h", "GET", "/"),
+            ("http://h?a", "GET", "/?a"),
+            ("http://h", "OPTIONS", "*"),
+            ("http:/a", "GET", "/a"),
+            ("http:a", "GET", "http:a"),
+            ("h:80", "CONNECT", "h:80"),
+            ("1a:/b", "GET", "1a:/b"),
+            ("*", "OPTIONS", "*"),
+        ] {
+            assert_eq!(origin_form(target.as_bytes(), method.as_bytes()), uri.as_bytes(), "{target}");
+        }
+    }
+
+    #[test]
+    fn knows_the_host() {
+        let (_, ids, _) = send("SecRule SERVER_NAME \"@streq example.org\" \"id:1,pass\"", "/", b"", b"");
+        assert_eq!(ids, [1]);
+    }
+
+    #[test]
+    fn keeps_bodies_within_their_limits() {
+        let rules = "SecRequestBodyLimit 4\nSecResponseBodyAccess On\nSecResponseBodyLimit 4\n\
+                     SecRule ARGS:a \"@streq 12\" \"id:1,phase:2,pass\"\n\
+                     SecRule INBOUND_DATA_ERROR|OUTBOUND_DATA_ERROR \"@eq 1\" \"id:2,phase:4,pass\"\n\
+                     SecRule RESPONSE_BODY \"@streq abcd\" \"id:3,phase:4,pass\"\n";
+        let (verdicts, ids, t) = send(rules, "/", b"a=123", b"abcde");
+        assert_eq!((&verdicts[1], &verdicts[3], &ids[..]), (&Verdict::Deny(413), &Verdict::Deny(500), &[][..]));
+        assert_eq!(t.refused(), Some("the response body is longer than SecResponseBodyLimit"));
+        for more in ["SecRequestBodyLimitAction ProcessPartial\nSecResponseBodyLimitAction ProcessPartial", "SecRuleEngine DetectionOnly"] {
+            let (verdicts, ids, t) = send(&format!("{rules}{more}"), "/", b"a=123", b"abcde");
+            assert_eq!((&verdicts[..], &ids[..]), (&[const { Verdict::Pass }; 4][..], &[1, 2, 3][..]));
+            assert_eq!(t.refused(), None);
+        }
+        let (verdicts, ids, _) = send(rules, "/", b"a=12", b"abcd");
+        assert_eq!((&verdicts[..], &ids[..]), (&[const { Verdict::Pass }; 4][..], &[1, 3][..]));
+    }
+
+    #[test]
+    fn a_second_content_type_hides_nothing() {
+        let rules = "SecRule ARGS:a \"@streq 1\" \"id:1,phase:2,pass\"\nSecRule REQBODY_ERROR \"@eq 1\" \"id:2,phase:2,pass\"";
+        let (form, parts) = ("application/x-www-form-urlencoded", "multipart/form-data; boundary=x");
+        let part = "--x\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1\r\n--x--\r\n";
+        for (kind, body) in [(form, "a=1"), (parts, part)] {
+            let ids = |kinds: &[&str]| send_as(kinds, rules, "/", body.as_bytes(), b"").1;
+            assert_eq!(ids(&[kind]), [1]);
+            assert_eq!(ids(&[kind, "text/plain"]), [1, 2]);
+            assert_eq!(ids(&["text/plain", kind]), [1, 2]);
+        }
+    }
+
+    #[test]
+    fn keeps_ten_groups() {
+        let rules = "SecAction \"id:1,phase:1,pass,nolog,setvar:tx.a=5,setvar:tx.b=5\"\n\
+                     SecRule ARGS \"@rx (1)(2)(3)(4)(5)(6)(7)(8)(9)(a)(b)(c)(d)\" \"id:2,phase:1,pass,capture\"\n\
+                     SecRule TX:a|TX:b \"!@eq 5\" \"id:3,phase:1,pass\"\nSecRule TX:9 \"@streq 9\" \"id:4,phase:1,pass\"";
+        assert_eq!(send(rules, "/?x=123456789abcd", b"", b"").1, [2, 4]);
+    }
+
+    #[test]
+    fn a_chain_runs_only_for_texts_that_decide_it() {
+        let rules = "SecAction \"id:1,phase:1,pass,nolog,setvar:'tx.bad=/proxy/ /lock/'\"\n\
+                     SecRule ARGS_NAMES \"@rx ^.*$\" \"id:2,phase:1,pass,capture,t:lowercase,setvar:'tx.n_%{tx.0}=/%{tx.0}/',chain\"\n\
+                     SecRule TX:/^n_/ \"@within %{tx.bad}\"\n\
+                     SecRule ARGS \"@rx ^.*$\" \"id:3,phase:1,pass,capture,setvar:'tx.last=%{tx.0}',chain\"\n\
+                     SecRule TX:last \"@streq 2\"\n\
+                     SecRule TX:/parts*/ \"@rx .\" \"id:4,phase:1,pass\"";
+        for (target, ids, runs) in [
+            ("/?Host=1&Accept=1", &[][..], 0),
+            ("/?Host=1&PROXY=1&Accept=1", &[2], 1),
+            // The last value counts.
+            ("/?a=1&b=2", &[3], 1),
+            ("/?a=2&b=1", &[], 1),
+            // Another rule finds the variable.
+            ("/?Host=1&my_Parts=1", &[4], 1),
+        ] {
+            let (_, found, t) = send(rules, target, b"", b"");
+            assert_eq!((&found[..], t.hits.rules.iter().count()), (ids, runs), "{target}");
+        }
+    }
+
+    #[test]
+    fn a_jump_that_sees_nothing_skips_nothing() {
+        let rules = "SecAction \"id:1,phase:1,pass,nolog,setvar:tx.a=0\"\n\
+                     SecRule ARGS:x \"@eq 1\" \"id:2,phase:1,pass,nolog,ctl:ruleRemoveTargetById=3;TX:a\"\n\
+                     SecRule TX:a \"@eq 0\" \"id:3,phase:2,pass,nolog,skipAfter:END\"\n\
+                     SecRule ARGS:x \"@ge 0\" \"id:4,phase:2,pass\"\nSecMarker END";
+        assert_eq!(send(rules, "/?x=1", b"", b"").1, [4]);
+        assert_eq!(send(rules, "/?x=2", b"", b"").1, []);
+    }
+
+    #[test]
+    fn refuses_more_text_than_it_can_hold() {
+        let body = [b"a=".to_vec(), vec![b'x'; FULL * 2 / 3]].concat();
+        let rules = "SecRequestBodyNoFilesLimit 100000000\nSecRule REQUEST_BODY|ARGS nothing \"id:1,phase:2,pass\"\n";
+        assert_eq!(send(rules, "/", &body, b"").0[1], Verdict::Deny(413));
+        assert_eq!(send(&rules.replace("REQUEST_BODY|", ""), "/", &body, b"").0[1], Verdict::Pass);
+    }
+
+    #[test]
+    fn answers_with_the_status_of_a_chain() {
+        let rules = "SecRule ARGS a \"id:1,phase:1,status:404,redirect:/b,chain\"\nSecRule ARGS b";
+        assert_eq!(send(rules, "/?x=ab", b"", b"").0[0], Verdict::Redirect(302, b"/b".to_vec()));
+        assert_eq!(send(&format!("{rules} \"status:308\""), "/?x=ab", b"", b"").0[0], Verdict::Redirect(308, b"/b".to_vec()));
+    }
+}

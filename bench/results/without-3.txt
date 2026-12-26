@@ -1,0 +1,70 @@
+
+every request different       requests/s    99% within   CPU/request
+Angie                             52,017       2.51 ms       38.1 us
+nginx                             52,356       2.76 ms       38.0 us
+OpenResty                         54,129       3.00 ms       36.6 us
+H2O                               37,384       4.70 ms       51.4 us
+HAProxy                           36,138       3.74 ms       54.8 us
+Envoy                             12,460      15.18 ms      130.6 us
+Pingora                           23,508       6.77 ms       83.5 us
+Zentinel                          17,613       7.11 ms      112.5 us
+Caddy                              9,942      19.67 ms      187.5 us
+Traefik                           16,589      14.00 ms      118.3 us
+Apache                            17,546      14.67 ms      114.0 us
+lighttpd                          14,139       9.63 ms      136.9 us
+OpenLiteSpeed                     41,180       3.42 ms       47.9 us
+Varnish                            9,686      21.11 ms      200.1 us
+jetgate                           88,197       1.68 ms       22.5 us
+
+same request                  requests/s    99% within   CPU/request
+Angie                             51,538       2.17 ms       38.1 us
+nginx                             50,688       2.31 ms       39.3 us
+OpenResty                         46,980       3.21 ms       40.1 us
+H2O                               40,473       3.76 ms       48.7 us
+HAProxy                           33,427       4.05 ms       59.0 us
+Envoy                             14,520       6.85 ms      136.5 us
+Pingora                           23,408       5.64 ms       82.7 us
+Zentinel                          18,595       6.33 ms      106.1 us
+Caddy                             10,199      17.76 ms      187.2 us
+Traefik                           17,781      12.09 ms      105.3 us
+Apache                            17,715      12.06 ms      110.8 us
+lighttpd                          15,194       7.33 ms      128.8 us
+OpenLiteSpeed                     36,202       5.38 ms       49.7 us
+Varnish                           46,639       8.39 ms       42.5 us
+jetgate                           81,524       1.48 ms       24.3 us
+
+same request, 8 connections   requests/s    99% within   CPU/request
+Angie                             52,695       0.99 ms       37.3 us
+nginx                             46,571       1.10 ms       42.0 us
+OpenResty                         38,621       2.04 ms       48.4 us
+H2O                               32,365       1.43 ms       60.8 us
+HAProxy                           33,214       2.11 ms       58.3 us
+Envoy                             10,626       4.93 ms      175.5 us
+Pingora                           18,716       3.75 ms       98.2 us
+Zentinel                          12,311       4.18 ms      153.2 us
+Caddy                              7,195       8.53 ms      208.5 us
+Traefik                           10,521       6.29 ms      124.4 us
+Apache                            13,189       2.99 ms      144.0 us
+lighttpd                          11,749       4.40 ms      153.3 us
+OpenLiteSpeed                     21,509       4.16 ms       64.0 us
+Varnish                           37,545       2.16 ms       48.6 us
+jetgate                           54,845       2.71 ms       31.7 us
+
+same request, 64 KB answer    requests/s    99% within   CPU/request
+Angie                             13,260      11.19 ms      147.4 us
+nginx                             13,623       9.09 ms      145.7 us
+OpenResty                         14,384       9.02 ms      136.5 us
+H2O                               17,199       7.43 ms      114.7 us
+HAProxy                           13,712      17.15 ms      135.9 us
+Envoy                              8,925      13.75 ms      219.9 us
+Pingora                           10,072      13.99 ms      195.9 us
+Zentinel                          10,121      11.77 ms      196.0 us
+Caddy                              7,051      27.42 ms      269.7 us
+Traefik                           10,518      16.91 ms      185.9 us
+Apache                             6,922      80.51 ms      288.9 us
+lighttpd                           6,468      17.49 ms      300.7 us
+OpenLiteSpeed                     12,228      10.31 ms      162.9 us
+Varnish                           29,367      12.77 ms       66.6 us
+jetgate                           28,610       7.85 ms       66.2 us
+
+memory after the test: Angie 19.0 MB, nginx 18.5 MB, OpenResty 18.7 MB, H2O 11.3 MB, HAProxy 20.7 MB, Envoy 37.8 MB, Pingora 12.0 MB, Zentinel 34.7 MB, Caddy 43.4 MB, Traefik 65.5 MB, Apache 26.7 MB, lighttpd 3.3 MB, OpenLiteSpeed 11.6 MB, Varnish 128.0 MB, jetgate 7.5 MB

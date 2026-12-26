@@ -1,0 +1,19 @@
+//! A web application firewall that reads ModSecurity rules and is cheap enough to leave on.
+#![forbid(unsafe_code)]
+pub mod bits;
+pub mod body;
+pub mod bytes;
+mod chain;
+pub mod engine;
+mod filter;
+mod fold;
+pub mod injection;
+mod literals;
+mod memo;
+pub mod operator;
+pub mod pattern;
+pub mod program;
+pub mod seclang;
+pub mod template;
+pub mod transform;
+pub mod vars;

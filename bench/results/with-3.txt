@@ -1,0 +1,33 @@
+all 11 servers answered 403 to the 4 attacks
+
+every request different       requests/s    99% within   CPU/request
+Angie                                664     423.95 ms     2992.2 us
+nginx                                618     523.65 ms     3222.3 us
+OpenResty                            588     470.56 ms     3381.1 us
+OpenLiteSpeed                        503     205.31 ms     3991.2 us
+Apache                               320     626.96 ms     6047.2 us
+HAProxy                              374     401.50 ms     4703.2 us
+Envoy                                466     289.63 ms     4062.8 us
+Zentinel                           2,441      52.67 ms      812.6 us
+Caddy                                443     256.48 ms     4395.5 us
+jetgate                           28,553       4.82 ms       69.4 us
+
+same request                  requests/s    99% within   CPU/request
+Angie                              1,004     235.32 ms     1974.9 us
+nginx                                972     262.52 ms     2043.7 us
+OpenResty                          1,070     179.91 ms     1855.6 us
+OpenLiteSpeed                        882     136.98 ms     2261.0 us
+Apache                               537     362.63 ms     3570.1 us
+HAProxy                            1,259     144.95 ms     1381.2 us
+Envoy                                815     150.39 ms     2372.0 us
+Zentinel                           3,955      33.03 ms      498.0 us
+Caddy                              1,290      97.94 ms     1530.5 us
+jetgate                           54,609       2.71 ms       36.0 us
+
+every request different       requests/s    99% within   CPU/request
+Traefik                              247      61.46 ms     8040.4 us
+
+same request                  requests/s    99% within   CPU/request
+Traefik                              318      55.89 ms     6240.2 us
+
+memory after the test: Angie 70.5 MB, nginx 66.8 MB, OpenResty 68.8 MB, OpenLiteSpeed 52.0 MB, Apache 73.5 MB, HAProxy 107.5 MB, Envoy 155.8 MB, Zentinel 63.3 MB, Caddy 133.7 MB, Traefik 2417.4 MB, jetgate 24.3 MB

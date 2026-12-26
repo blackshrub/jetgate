@@ -1,0 +1,20 @@
+# The smallest proxy that Pingora allows, for bench/proxy.py. bench/sources.sh builds it.
+[package]
+name = "pingora-proxy-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "pingora"
+path = "src/main.rs"
+
+[dependencies]
+pingora = { version = "0.9.1", features = ["proxy"] }
+async-trait = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+
+[workspace]
