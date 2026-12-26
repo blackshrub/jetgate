@@ -1,6 +1,7 @@
 //! Configurations of Apache, and what they become.
 use config::{
     apache,
+    load::load,
     report::{Checked, Kind, check},
     tree::{Sources, write},
 };
@@ -481,4 +482,103 @@ fn headers_that_cannot_be_translated_say_what_to_write() {
          6 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
          Change the lines above, then look again with: jetgate check\n"
     );
+}
+
+/// A site in /var/www with these lines.
+fn site(lines: &str) -> String {
+    format!("Listen 80\n<VirtualHost *:80>\nServerName example.com\nDocumentRoot /var/www\n{lines}\n</VirtualHost>\n")
+}
+
+/// The rules for visitors that hold for an address, as the server reads them.
+fn rules(text: &str, path: &str) -> String {
+    let mut sources = Sources::default();
+    let file = sources.add("jetgate.conf".as_ref(), text.to_owned());
+    let (config, _) = load(&config::tree::parse(&sources, file).ok().unwrap()).ok().unwrap();
+    format!("{:?}", config.sites[0].find(path.as_bytes()).settings.access)
+}
+
+const CLOSED: &str = "[(false, None)]";
+
+#[test]
+fn the_usual_sections_of_debian_become_blocks() {
+    let text = "ServerRoot /etc/apache2\nListen 80\n\
+        <Directory />\nOptions FollowSymLinks\nAllowOverride None\nRequire all denied\n</Directory>\n\
+        <Directory /var/www/>\nOptions Indexes FollowSymLinks\nAllowOverride None\nRequire all granted\n</Directory>\n\
+        <FilesMatch \"^\\.ht\">\nRequire all denied\n</FilesMatch>\n\
+        <VirtualHost *:80>\nServerName example.com\nDocumentRoot /var/www/html\nAlias /manual /usr/share/manual\n</VirtualHost>\n";
+    let (text, notes) = said("sections", text);
+    // Nothing opens the folder of the alias, so Apache closes it.
+    let expected = "http://example.com, http://* {\n    files /var/www/html\n    list on\n\n    \
+        /manual {\n        redirect /manual/{?query}\n    }\n\n    \
+        /manual/* {\n        files /usr/share/manual\n        deny all\n        list off\n\n        \
+        ~ /\\.ht[^/]*$ {\n            deny all\n        }\n    }\n\n    \
+        ~ /\\.ht[^/]*$ {\n        deny all\n    }\n}\n";
+    assert_eq!(text, expected);
+    assert_eq!(notes, [""; 0]);
+}
+
+#[test]
+fn no_file_gets_past_a_rule_because_another_block_won() {
+    let closed = "<Files \"*.bak\">\nRequire all denied\n</Files>\n<Files \"a+b.txt\">\nRequire all denied\n</Files>\n";
+    let (text, _) = said("escape", &site(&format!("{closed}<Location /docs>\nHeader set X-Part docs\n</Location>")));
+    for path in ["/docs/a.bak", "/docs/deep/a.bak", "/a.bak", "/docs/a+b.txt"] {
+        assert_eq!(rules(&text, path), CLOSED, "{path} in\n{text}");
+    }
+    assert_eq!(rules(&text, "/docs/a.html"), "[]");
+    // The section for one address is about files too.
+    let (text, _) = said("escape-one", &site(&format!("{closed}<Location /old.bak>\nHeader set X-Part old\n</Location>")));
+    assert_eq!(rules(&text, "/old.bak"), CLOSED, "{text}");
+    // An address has the last word over a folder, also if the folder is deeper.
+    let both = "<Directory /var/www/docs>\nRequire all granted\n</Directory>\n<Location />\nRequire all denied\n</Location>";
+    let (text, _) = said("escape-order", &site(both));
+    assert_eq!(rules(&text, "/docs/a.html"), CLOSED, "{text}");
+}
+
+#[test]
+fn a_folder_is_only_for_some_addresses() {
+    let text = site(
+        "<Directory /var/www/office>\nRequire ip 10.1 192.0.2.0/255.255.255.0\n</Directory>\n\
+         <Directory /var/www/old>\nOrder deny,allow\nDeny from all\nAllow from 192.0.2.7\n</Directory>\n\
+         <Location /shop>\n<RequireAll>\nRequire all granted\nRequire not ip 198.51.100.7\n</RequireAll>\n</Location>",
+    );
+    let (text, _) = said("addresses", &text);
+    let expected = "http://example.com, http://* {\n    files /var/www\n\n    \
+        /office/* {\n        allow 10.1.0.0/16 192.0.2.0/24\n    }\n\n    /old/* {\n        allow 192.0.2.7\n    }\n\n    \
+        /shop {\n        deny 198.51.100.7\n    }\n\n    /shop/* {\n        deny 198.51.100.7\n    }\n}\n";
+    assert_eq!(text, expected);
+}
+
+#[test]
+fn rules_that_would_leave_a_folder_open_are_refused() {
+    let cases = [
+        (
+            "<Directory /var/www/team>\nRequire valid-user\n</Directory>",
+            ":6:1: \"Require valid-user\" needs a login, which comes with a later step. Without it the folder would be open\n  \
+             6 | Require valid-user\n    | ^^^^^^^\n  \
+             Write this site in our own language with \"login\" for now. See: jetgate words login\n",
+        ),
+        (
+            "<Location /status>\nRequire host example.org\n</Location>",
+            ":6:1: \"Require host example.org\" goes by a name, and jetgate only goes by addresses\n  \
+             6 | Require host example.org\n    | ^^^^^^^\n  Write the addresses, such as Require ip 192.0.2.7\n",
+        ),
+        (
+            "<DirectoryMatch \"/private/\">\nRequire all denied\n</DirectoryMatch>",
+            ":5:2: this version cannot tell which addresses <DirectoryMatch /private/> is about, and its rules would be missing\n  \
+             5 | <DirectoryMatch \"/private/\">\n    |  ^^^^^^^^^^^^^^\n  \
+             Write one section for each folder, or <LocationMatch> with a pattern for the address\n",
+        ),
+    ];
+    for (number, (lines, expected)) in cases.into_iter().enumerate() {
+        let (folder, checked) = folder(&format!("refused-{number}"), &[("httpd.conf", &site(lines))]);
+        let report = checked.report(&folder, true);
+        let start = format!("{}/httpd.conf{expected}\n1 mistake in 1 file.", folder.display());
+        assert!(report.starts_with(&start), "{report}");
+    }
+    // The rules of a file .htaccess would be missing.
+    let root = env::temp_dir().join(format!("jetgate-apache-override-{}/www", std::process::id()));
+    let lines = format!("DocumentRoot {0}\n<Directory {0}>\nAllowOverride All\n</Directory>", root.display());
+    let (folder, checked) = folder("override", &[("httpd.conf", &site(&lines)), ("www/.htaccess", "Require all denied\n")]);
+    let report = checked.report(&folder, true);
+    assert!(report.contains(&format!("lets {}/.htaccess count, and this version does not read it", root.display())), "{report}");
 }

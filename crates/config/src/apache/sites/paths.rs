@@ -76,7 +76,7 @@ fn beginning(pattern: &str, to: &str) -> Option<(String, String)> {
     (!from.replace('.', "").contains(|sign| SPECIAL.contains(sign)) && !to.contains('$')).then(|| (from, to.to_owned()))
 }
 
-fn block(head: Vec<Word>, lines: Vec<Line>) -> Line {
+pub(super) fn block(head: Vec<Word>, lines: Vec<Line>) -> Line {
     Line { words: head, block: Some(lines), ..Line::default() }
 }
 

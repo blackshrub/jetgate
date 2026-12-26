@@ -11,6 +11,7 @@ mod headers;
 mod https;
 mod logs;
 mod paths;
+mod sections;
 
 /// What this version cannot translate yet, and what each group decides.
 /// Whoever translates one of these names takes it out of here.
@@ -18,29 +19,13 @@ const LATER: &[(&str, &[&str])] = &[
     (
         "It can decide who may see what, so nothing goes on without it",
         &[
-            "Directory",
-            "DirectoryMatch",
-            "Files",
-            "FilesMatch",
-            "Location",
-            "LocationMatch",
             "Limit",
             "LimitExcept",
             "If",
             "ElseIf",
             "Else",
-            "Require",
-            "RequireAll",
-            "RequireAny",
-            "RequireNone",
-            "Order",
-            "Allow",
-            "Deny",
             "Satisfy",
             "AllowMethods",
-            "AllowOverride",
-            "AllowOverrideList",
-            "Options",
             "AuthType",
             "AuthName",
             "AuthUserFile",
@@ -113,7 +98,9 @@ const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparet
 const DONE: &str = " customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
      virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
     sslcertificatekeyfile sslcertificatechainfile define undefine header requestheader \
-    expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset ";
+    expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset \
+    directory directorymatch files filesmatch location locationmatch require requireall requireany requirenone \
+    order allow deny allowoverride allowoverridelist options ";
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
@@ -419,6 +406,8 @@ impl<'a> Sites<'a> {
         self.leave_out_ways_to_https(&mut hosts);
         let mut top = Vec::new();
         self.settings(self.main, &mut top);
+        let mut shared = Vec::new();
+        self.sections(self.main, None, &mut shared);
         let mut sites = Vec::new();
         for host in &hosts {
             let mut lines = Vec::new();
@@ -433,18 +422,24 @@ impl<'a> Sites<'a> {
             self.settings(host.lines, &mut lines);
             // Nobody gets to the files of a site that sends everybody away.
             if let Some(blocks) = self.ways(host.lines, &mut lines) {
-                if let Some(root) = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot")) {
-                    let root = self.path(root);
-                    lines.push(make(host.line, "files", vec![root]));
-                }
+                let root = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot")).map(|root| self.path(root));
+                let folder = root.as_ref().map(|root| root.text.trim_end_matches('/').to_owned());
+                lines.extend(root.map(|root| make(host.line, "files", vec![root])));
                 self.kept(host.lines, &mut lines);
-                lines.extend(blocks);
+                let mut own = Vec::new();
+                if !std::ptr::eq(host.lines, self.main) {
+                    self.sections(host.lines, None, &mut own);
+                }
+                let all: Vec<_> = shared.iter().chain(&own).collect();
+                self.merge(&all, folder, blocks, host.line, &mut lines);
+                self.unused(&own);
             }
             if host.first && !host.names.is_empty() {
                 self.said.first_by_chance.push(host.line.at());
             }
             sites.push(Line { words: names, block: Some(lines), remarks: host.line.remarks.clone() });
         }
+        self.unused(&shared);
         self.said.lines = self.formats();
         self.said.lines.extend(top);
         self.said.lines.extend(sites);
