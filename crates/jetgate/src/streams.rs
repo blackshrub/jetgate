@@ -4,7 +4,7 @@ use crate::{
     http::{self, Body},
     known::Visitor,
     part::{Part, Text},
-    runtime::{Bell, here},
+    runtime::{Bell, Turn, here},
     server,
     socket::{self, End},
 };
@@ -108,6 +108,7 @@ pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, reque
 }
 
 async fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) {
+    Turn::to_begin(1).await;
     let Some(setup) = server::current() else { return };
     let plan = {
         visitor.requests.set(visitor.requests.get() + 1);

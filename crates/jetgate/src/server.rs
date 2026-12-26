@@ -4,8 +4,8 @@ use crate::{
     known::Visitor,
     net,
     part::Part,
-    runtime::{self, Ask, Keep, here, sleep},
-    secure::Secure,
+    runtime::{self, Ask, Keep, Turn, here, sleep},
+    secure::{Port, Secure},
     setup::{Live, Setup},
     socket::Socket,
 };
@@ -25,10 +25,13 @@ use std::{
     time::Duration,
 };
 
+/// How many requests take as long as a handshake.
+const HANDSHAKE: u32 = 16;
 /// More workers than this cannot tell each other about connections, nor can they do so for more doors.
 const WORKERS: u32 = 10;
 pub const MOST_WORKERS: usize = 1 << WORKERS;
-pub const MOST_DOORS: usize = 1 << (24 - WORKERS);
+/// The last number would mean something else to the runtime.
+pub const MOST_DOORS: usize = (1 << (24 - WORKERS)) - 1;
 
 /// Where visitors come in.
 pub struct Door {
@@ -95,8 +98,21 @@ pub fn run(number: usize, ears: Vec<Ear>, shared: &'static Shared, ready: impl F
             }
         }
         shared.loads[number].ring.store(here().ring(), Relaxed);
+        if number == 0 && !shared.live.stores.is_empty() {
+            here().spawn(tidy_stores());
+        }
         ready();
     })
+}
+
+/// Throws out pages that nobody has asked for in a long time.
+async fn tidy_stores() {
+    loop {
+        sleep(Duration::from_secs(5)).await;
+        if let Some(setup) = current() {
+            setup.live.stores.iter().for_each(|store| store.sweep(here().time()));
+        }
+    }
 }
 
 fn with_worker<T>(what: impl FnOnce(&Worker) -> T) -> Option<T> {
@@ -140,7 +156,7 @@ fn told(what: u32, descriptor: i32, heard: bool) {
 }
 
 /// Counts a client for as long as it is served.
-struct Counted(&'static Load);
+pub struct Counted(&'static Load);
 
 impl Drop for Counted {
     fn drop(&mut self) {
@@ -194,10 +210,10 @@ impl Worker {
             None => (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         };
         let visitor = self.visitor(door, peer, server, None);
-        here().spawn(async move {
-            let _counted = counted;
-            greet(socket, visitor).await;
-        });
+        match self.setup.live.ports.at(door.listener) {
+            Some(port) => here().spawn(greet(socket, visitor, port.clone(), counted)),
+            None => here().spawn(http1::serve(socket, visitor, Part::EMPTY, counted)),
+        };
     }
 }
 
@@ -221,34 +237,29 @@ pub fn guest(door: usize, arrival: Arrival) -> Guest {
     found.expect("only a worker has visitors")
 }
 
-/// Finds out what a new client speaks, and serves it.
-async fn greet(mut socket: Socket, mut visitor: Visitor) {
-    let port = |setup: Rc<Setup>| setup.live.ports.at(visitor.listener).cloned();
-    let mut first = Part::EMPTY;
-    if let Some(port) = current().and_then(port) {
-        // Most of this is over soon, and should not take memory from then on.
-        let shaken = Box::pin(async {
-            if let Some(setup) = current() {
-                here().limit(setup.times(visitor.listener).head);
-            }
-            let came = socket.receive().await?;
-            // Some speak HTTP at a port for HTTPS. They are told where to go.
-            if came.is_empty() || came[0].is_ascii_uppercase() {
-                return Ok(came);
-            }
-            let connection = port.tls.connection(Some(visitor.server.ip()));
-            socket.encrypt(connection, came).await
-        });
-        let Ok(came) = shaken.await as io::Result<Part> else { return };
-        first = came;
-        visitor.secure = socket.with_tls(|connection| Box::new(Secure::new(connection, &port)));
-        if first.is_empty() && visitor.secure.is_none() {
-            return;
+/// Goes through the handshake with a new client, and finds out what it speaks. All that is needed for it is given back then:
+/// another task serves the client.
+async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, counted: Counted) {
+    if let Some(setup) = current() {
+        here().limit(setup.times(visitor.listener).head);
+    }
+    let Ok(mut came) = socket.receive().await else { return };
+    // Some speak HTTP at a port for HTTPS. They are told where to go.
+    if !came.is_empty() && !came[0].is_ascii_uppercase() {
+        Turn::to_begin(HANDSHAKE).await;
+        let connection = port.tls.connection(Some(visitor.server.ip()));
+        match socket.encrypt(connection, came).await {
+            Ok(first) => came = first,
+            Err(_) => return,
         }
     }
-    if socket.with_tls(|connection| connection.alpn() == Some(b"h2")) == Some(true) {
-        // It takes more memory, which the others should not have to carry.
-        return Box::pin(http2::serve(socket, visitor, first)).await;
+    visitor.secure = socket.with_tls(|connection| Box::new(Secure::new(connection, &port)));
+    if came.is_empty() && visitor.secure.is_none() {
+        return;
     }
-    http1::serve(socket, visitor, first).await;
+    if socket.with_tls(|connection| connection.alpn() == Some(b"h2")) == Some(true) {
+        here().spawn(http2::serve(socket, visitor, came, counted));
+    } else {
+        here().spawn(http1::serve(socket, visitor, came, counted));
+    }
 }

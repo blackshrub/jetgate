@@ -70,8 +70,8 @@ fn a_fetch_that_takes_too_long_is_overtaken() {
     let site = Site::new(1 << 20, |_| ());
     let mut slow = site.fetch("/", "", NOW);
     slow.head(200, MINUTE.as_bytes(), NOW);
-    let (_ticket, calls) = site.wait("/", NOW + 5000);
-    let quick = site.fetch("/", "", NOW + 5001);
+    let (_ticket, calls) = site.wait("/", NOW + 4999);
+    let quick = site.fetch("/", "", NOW + 5000);
     assert!(complete(quick, 200, MINUTE, b"new", NOW + 5002).is_some());
     assert_eq!(calls.count(), 1);
     assert!(!slow.piece(b"old"[..].into(), NOW + 5003) && slow.commit(NOW + 5003).is_none());

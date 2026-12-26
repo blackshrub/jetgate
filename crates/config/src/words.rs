@@ -132,8 +132,19 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     // The cache.
     ("cache", Anywhere, "cache 10m\ncache 200 301 10m any 1m\ncache off", "Keeps answers this long if they do not say it themselves."),
     ("cache-key", Anywhere, "cache-key {host}{uri}", "What makes two requests the same."),
-    ("cache-skip", Anywhere, "cache-skip {cookie.session}", "Asks the application if one of these is there."),
-    ("cache-leave-out", Anywhere, "cache-leave-out {cookie.session}", "Does not keep the answer if one of these is there."),
+    (
+        "cache-private",
+        Anywhere,
+        "cache-private {cookie.session}",
+        "Visitors with one of these get answers of their own that nobody else sees.",
+    ),
+    ("cache-skip", Anywhere, "cache-skip {query.fresh}", "Asks the application if one of these is there, and keeps its answer for all."),
+    (
+        "cache-leave-out",
+        Anywhere,
+        "cache-leave-out {cookie.session}",
+        "Does not keep the answer if one of these is there. What is kept already is still sent.",
+    ),
     ("cache-stale", Anywhere, "cache-stale failure updating\ncache-stale off", "When an old answer is good enough."),
     ("cache-together", Anywhere, "cache-together 5s", "Lets those who want the same wait for one of them."),
     ("cache-ignore", Anywhere, "cache-ignore Set-Cookie", "Headers of the application that the cache does not listen to."),

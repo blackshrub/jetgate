@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+cache = { path = "../cache" }
 certificates = { path = "../certificates" }
 config = { path = "../config" }
 firewall = { path = "../firewall" }

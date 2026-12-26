@@ -2,10 +2,11 @@
 //! waits holds none.
 use crate::runtime::here;
 use io_uring::{Submitter, types::BufRingEntry};
-use std::{io, mem, ptr, slice};
+use std::{io, ptr, slice};
 
-/// The most there can be of any kind.
-const MOST: usize = 1024;
+/// The most there can be of any kind. They are used in turn, so all of them should fit into the cache of the processor. If more
+/// connections than this have something at once, the kernel keeps it until it is their turn.
+const MOST: usize = 128;
 /// How many there are of each kind at first.
 const FIRST: usize = 8;
 /// Bytes left free before those that arrive. The new head of an answer is written there.
@@ -25,7 +26,7 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Self; 3] = [Self::Short, Self::Long, Self::Wide];
 
-    const fn size(self) -> usize {
+    pub const fn size(self) -> usize {
         match self {
             Self::Short => 4 * 1024,
             Self::Long => 20 * 1024,
@@ -37,7 +38,6 @@ impl Kind {
     const fn most(self) -> usize {
         match self {
             Self::Short | Self::Long => MOST,
-            // Datagrams are dealt with at once.
             Self::Wide => 64,
         }
     }
@@ -54,11 +54,10 @@ struct Pool {
     tail: u16,
     memory: *mut u8,
     size: usize,
-    /// How many there are, and how many there can be.
+    /// How many there are, how many of them somebody has, and how many there can be.
     count: usize,
+    in_use: usize,
     most: usize,
-    /// One came back since this was last asked.
-    returned: bool,
 }
 
 pub struct Buffers {
@@ -70,17 +69,30 @@ impl Buffers {
     pub fn new(submitter: Option<&Submitter>, gets_datagrams: bool) -> io::Result<Self> {
         let pool = |kind| if kind != Kind::Wide || gets_datagrams { Pool::new(submitter, kind) } else { Ok(Pool::NONE) };
         let mut buffers = Self { pools: [pool(Kind::Short)?, pool(Kind::Long)?, pool(Kind::Wide)?] };
-        Kind::ALL.iter().for_each(|&kind| _ = buffers.grow(kind, FIRST));
+        for kind in Kind::ALL {
+            let pool = &mut buffers.pools[kind as usize];
+            pool.add(kind, FIRST.min(pool.most));
+        }
         Ok(buffers)
     }
 
-    /// Adds buffers for connections that found none. Returns whether asking again can help them.
-    pub fn grow(&mut self, kind: Kind, wanted: usize) -> bool {
+    #[cfg(test)]
+    pub fn made(&self, kind: Kind) -> usize {
+        self.pools[kind as usize].count
+    }
+
+    /// How many are free for those that found none. Each time there are a few more of them, up to the most there can be.
+    pub fn find(&mut self, kind: Kind, wanted: usize) -> usize {
         let pool = &mut self.pools[kind as usize];
-        let more = wanted.min(pool.most - pool.count);
-        (pool.count..pool.count + more).for_each(|n| pool.give_back(kind as usize * MOST + n));
-        pool.count += more;
-        mem::take(&mut pool.returned)
+        let free = pool.count - pool.in_use;
+        let more = wanted.saturating_sub(free).clamp(1, pool.count).min(pool.most - pool.count);
+        pool.add(kind, more);
+        free + more
+    }
+
+    /// Notes that the kernel has filled this one.
+    pub fn count(&mut self, id: u16) {
+        self.pools[usize::from(id) / MOST].in_use += 1;
     }
 
     /// Takes over a buffer that the kernel has filled with this much.
@@ -107,12 +119,14 @@ impl Buffers {
 
     /// Lets the kernel use a buffer again.
     pub fn give_back(&mut self, id: u16) {
-        self.pools[usize::from(id) / MOST].give_back(usize::from(id));
+        let pool = &mut self.pools[usize::from(id) / MOST];
+        pool.in_use -= 1;
+        pool.offer(usize::from(id));
     }
 }
 
 impl Pool {
-    const NONE: Self = Self { ring: ptr::null_mut(), tail: 0, memory: ptr::null_mut(), size: 0, count: 0, most: 0, returned: false };
+    const NONE: Self = Self { ring: ptr::null_mut(), tail: 0, memory: ptr::null_mut(), size: 0, count: 0, in_use: 0, most: 0 };
 
     fn new(submitter: Option<&Submitter>, kind: Kind) -> io::Result<Self> {
         let (size, most) = (kind.size(), kind.most());
@@ -131,7 +145,7 @@ impl Pool {
             if let Some(submitter) = submitter {
                 submitter.register_buf_ring_with_flags(ring as u64, most as u16, kind as u16, 0)?;
             }
-            Ok(Self { ring, tail: 0, memory, size, count: 0, most, returned: false })
+            Ok(Self { ring, tail: 0, memory, size, count: 0, in_use: 0, most })
         }
     }
 
@@ -140,7 +154,12 @@ impl Pool {
         unsafe { self.memory.add(id % MOST * self.size + ROOM) }
     }
 
-    fn give_back(&mut self, id: usize) {
+    fn add(&mut self, kind: Kind, more: usize) {
+        (self.count..self.count + more).for_each(|n| self.offer(kind as usize * MOST + n));
+        self.count += more;
+    }
+
+    fn offer(&mut self, id: usize) {
         let start = self.start(id);
         // SAFETY: the ring has a place for every buffer, and the kernel reads one only after its tail has moved past it.
         unsafe {
@@ -151,7 +170,6 @@ impl Pool {
             self.tail = self.tail.wrapping_add(1);
             BufRingEntry::publish_tail(self.ring, self.tail);
         }
-        self.returned = true;
     }
 }
 

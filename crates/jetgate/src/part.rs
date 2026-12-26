@@ -101,6 +101,11 @@ impl Part {
         *self = text.into();
     }
 
+    /// Whether it lies in a buffer that all connections of the worker share.
+    pub fn is_lent(&self) -> bool {
+        matches!(self.place, Place::Lent(_))
+    }
+
     /// Whether this much can be put right before the bytes without moving them.
     pub fn has_room(&self, length: usize) -> bool {
         matches!(&self.place, Place::Lent(lent) if length <= self.from + lent.room())

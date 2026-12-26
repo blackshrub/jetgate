@@ -643,6 +643,11 @@ pub fn response<'a>(b: &'a [u8], to_head: bool, fields: &'a mut Fields<'a>) -> H
 }
 
 impl Response<'_> {
+    /// The first value of a header.
+    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
+        self.headers.iter().find(|header| header.0.eq_ignore_ascii_case(name)).map(|header| header.1)
+    }
+
     /// Writes the head that goes to the client, up to the lines about the connection and the empty one at the end.
     pub fn write(&self, without: &Names, out: &mut Vec<u8>) {
         out.clear();

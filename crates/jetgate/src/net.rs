@@ -259,8 +259,10 @@ fn steer(socket: &OwnedFd, count: u32) -> io::Result<()> {
     checked(unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_REUSEPORT_CBPF, value, length) }).map(|_| ())
 }
 
-/// Allows as many open connections as the system lets this process ask for.
-pub fn raise_file_limit() {
+/// Allows as many open connections as the system lets this process ask for, and makes room for this many of them. Once there
+/// are several threads, all of them have to wait for up to a tenth of a second whenever the kernel makes more room, just when
+/// many visitors come at once.
+pub fn expect_connections(count: usize) {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: both calls get a valid struct. If they fail, the limit stays as it was.
     unsafe {
@@ -268,6 +270,14 @@ pub fn raise_file_limit() {
             limit.rlim_cur = limit.rlim_max;
             libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
         }
+    }
+    let last = count.min(limit.rlim_cur as usize).saturating_sub(1) as libc::c_int;
+    if let Ok((any, _)) = io::pipe()
+        // SAFETY: the call takes no pointer, and what it opens belongs to nobody else.
+        && let copy @ 0.. = unsafe { libc::fcntl(any.as_raw_fd(), libc::F_DUPFD_CLOEXEC, last) }
+    {
+        // The room stays.
+        drop(unsafe { OwnedFd::from_raw_fd(copy) });
     }
 }
 
@@ -316,6 +326,17 @@ pub fn send_start(to: RawFd, bytes: &[u8]) -> io::Result<usize> {
 pub fn shut(socket: RawFd, both: bool) {
     // SAFETY: the call takes no pointer.
     unsafe { libc::shutdown(socket, if both { libc::SHUT_RDWR } else { libc::SHUT_WR }) };
+}
+
+/// Receives what has come, at most this much. Returns how much that is.
+pub fn receive(from: RawFd, text: &mut Vec<u8>, most: usize) -> io::Result<usize> {
+    text.clear();
+    text.reserve(most);
+    // SAFETY: there is room for this much.
+    let count = moved(unsafe { libc::recv(from, text.as_mut_ptr().cast(), most, libc::MSG_DONTWAIT) })?;
+    // SAFETY: the kernel has written these bytes.
+    unsafe { text.set_len(count) };
+    Ok(count)
 }
 
 /// Whether something waits to be received, or the other side has closed.

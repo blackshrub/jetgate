@@ -103,6 +103,8 @@ pub struct Socket {
     pub kind: Cell<Kind>,
     /// The kernel receives without being asked each time.
     always: bool,
+    /// Slow connections have all buffers. The kernel only says when something has come, and memory is found for it then.
+    is_alone: Cell<bool>,
     /// More has come than was received so far.
     more: Cell<bool>,
     ended: Cell<bool>,
@@ -122,6 +124,7 @@ impl Socket {
             sending: RefCell::default(),
             kind: Cell::new(Kind::Short),
             always,
+            is_alone: Cell::new(false),
             more: Cell::new(false),
             ended: Cell::new(false),
             secure: None,
@@ -189,8 +192,9 @@ impl Socket {
         Ok(socket)
     }
 
-    /// Lets the kernel receive before anybody waits for it. Nothing can be there yet.
+    /// Lets the kernel receive before anybody waits for it. Nothing can be there yet, and what was sent is not wanted any more.
     pub fn receive_later(&self) {
+        self.sending.take();
         let mut receiving = self.receiving.borrow_mut();
         if receiving.is_none() {
             *receiving = Some(self.ask_to_receive(true));
@@ -198,6 +202,10 @@ impl Socket {
     }
 
     fn ask_to_receive(&self, later: bool) -> Asked {
+        if here().has_no_buffers() {
+            self.is_alone.set(true);
+            return here().ask(Ask::Ready { descriptor: self.descriptor, events: libc::POLLIN }, Keep::Nothing);
+        }
         here().ask(Ask::Receive { from: self.descriptor, kind: self.kind.get(), always: self.always, later }, Keep::Nothing)
     }
 
@@ -231,6 +239,19 @@ impl Socket {
             };
             if asked.is_over() {
                 *receiving = None;
+            }
+            if self.is_alone.take() && result >= 0 {
+                let (mut text, room) = (Text::new(), self.kind.get().size());
+                match net::receive(self.descriptor, &mut text, room) {
+                    Ok(0) => self.ended.set(true),
+                    Ok(count) => {
+                        self.more.set(count == room);
+                        return Poll::Ready(Ok(text.into()));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+                continue;
             }
             self.more.set(cqueue::sock_nonempty(flags));
             let part = received(result, flags);
@@ -305,7 +326,9 @@ impl Socket {
         let length = part.len();
         if length > 0 {
             let ask = Ask::Send { to: self.descriptor, bytes: part.as_ptr(), length, more };
-            *self.sending.borrow_mut() = Some((here().ask(ask, Keep::Part(part)), length));
+            // Only requests to applications may have to go again.
+            let keep = if self.always || part.is_lent() { Keep::Part(part) } else { Keep::Request(part) };
+            *self.sending.borrow_mut() = Some((here().ask(ask, keep), length));
         }
     }
 
@@ -338,7 +361,7 @@ impl Socket {
         Poll::Ready(if whole { Ok(()) } else { Err(ErrorKind::BrokenPipe.into()) })
     }
 
-    /// What was sent last, once the kernel is done with it.
+    /// The request that was sent last, once the kernel is done with it.
     pub async fn take_back(&self) -> Part {
         let Some((asked, _)) = self.sending.take() else { return Part::EMPTY };
         let _ = poll_fn(|_| if asked.next().is_some() { Poll::Ready(()) } else { Poll::Pending }).await;

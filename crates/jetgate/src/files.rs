@@ -284,12 +284,57 @@ fn range(text: &[u8], length: u64) -> Option<Result<Range<u64>, ()>> {
 }
 
 /// Whether the visitor names this very content.
-fn names(list: &[u8], file: &File, weak_too: bool) -> bool {
-    list.split(|&c| c == b',').map(<[u8]>::trim_ascii).any(|tag| {
-        // Whatever is in between may have marked the tag as weak, which makes no difference for a copy.
-        let tag = if weak_too { tag.strip_prefix(b"W/").unwrap_or(tag) } else { tag };
-        tag == b"*" || tag == file.etag.as_bytes()
-    })
+fn names(list: &[u8], own: Option<&[u8]>, weak_too: bool) -> bool {
+    // A tag may be marked as weak, by whoever made it or by somebody in between. That makes no difference for a copy.
+    let bare = |tag| if weak_too { <[u8]>::strip_prefix(tag, b"W/").unwrap_or(tag) } else { tag };
+    let own = own.map(bare).filter(|own| !own.starts_with(b"W/"));
+    list.split(|&c| c == b',').map(<[u8]>::trim_ascii).any(|tag| tag == b"*" || Some(bare(tag)) == own)
+}
+
+/// What there is, to compare it with what a visitor has or wants.
+pub struct Offer<'a> {
+    pub etag: Option<&'a [u8]>,
+    /// When it was changed, as its head says it and in seconds since 1970.
+    pub changed: Option<(&'a [u8], u64)>,
+    /// Nothing if nobody knows it yet.
+    pub length: Option<u64>,
+}
+
+/// Finds out whether a visitor has the content already, and which bytes of it are wanted. The status says the same. Or returns the
+/// error, for which there may be a line in `known.extra`.
+pub fn wanted(known: &mut Known, offer: &Offer) -> Result<(u16, Range<u64>), u16> {
+    let all = 0..offer.length.unwrap_or(u64::MAX);
+    if known.is_plain() {
+        return Ok((200, all));
+    }
+    let changed = offer.changed.map(|(_, when)| when);
+    let date = |text: &[u8]| if offer.changed.is_some_and(|(own, _)| own == text) { changed } else { clock::read_date(text) };
+    let first = |name: &'static [u8]| known.header(name).next();
+    let is_another = first(b"if-match").is_some() && !known.header(b"if-match").any(|list| names(list, offer.etag, false));
+    let is_newer = first(b"if-unmodified-since").and_then(date).is_some_and(|since| changed.is_some_and(|changed| since < changed));
+    if is_another || is_newer {
+        return Err(412);
+    }
+    let is_known = if first(b"if-none-match").is_some() {
+        known.header(b"if-none-match").any(|list| names(list, offer.etag, true))
+    } else {
+        changed.is_some() && first(b"if-modified-since").and_then(date) == changed
+    };
+    if is_known {
+        return Ok((304, 0..0));
+    }
+    let asked = first(b"range").filter(|_| known.method() == b"GET");
+    // Whoever has a part of another content gets the whole.
+    let fits = first(b"if-range").is_none_or(|which| names(which, offer.etag, false) || changed.is_some() && date(which) == changed);
+    let Some(length) = offer.length else { return Ok((200, all)) };
+    match asked.and_then(|asked| range(asked, length)).filter(|_| fits) {
+        Some(Ok(part)) => Ok((206, part)),
+        Some(Err(())) => {
+            write_field(b"content-range", format!("bytes */{length}").as_bytes(), &mut known.extra);
+            Err(416)
+        }
+        None => Ok((200, all)),
+    }
 }
 
 /// What is sent of a file.
@@ -312,33 +357,10 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     let accepted = |encoding: &str| known.header(b"accept-encoding").any(|list| accepts(list, encoding));
     let (encoding, file) = forms.iter().find(|(encoding, _)| accepted(encoding)).map_or(("", plain), |(encoding, file)| (*encoding, file));
 
-    let date = |text: &[u8]| if text == file.date.as_bytes() { Some(file.modified) } else { clock::read_date(text) };
-    let first = |name: &'static [u8]| known.header(name).next();
     let (mut status, mut all) = (known.page_status.unwrap_or(200), 0..file.length);
     if status == 200 {
-        let is_another = first(b"if-match").is_some() && !known.header(b"if-match").any(|list| names(list, file, false));
-        if is_another || first(b"if-unmodified-since").and_then(date).is_some_and(|since| since < file.modified) {
-            return Err(412);
-        }
-        let is_known = if first(b"if-none-match").is_some() {
-            known.header(b"if-none-match").any(|list| names(list, file, true))
-        } else {
-            first(b"if-modified-since").and_then(date) == Some(file.modified)
-        };
-        if is_known {
-            (status, all) = (304, 0..0);
-        } else if let Some(asked) = first(b"range").filter(|_| known.method() == b"GET") {
-            // Whoever has a part of another content gets the whole.
-            let fits = first(b"if-range").is_none_or(|which| names(which, file, false) || date(which) == Some(file.modified));
-            match range(asked, file.length).filter(|_| fits) {
-                Some(Ok(part)) => (status, all) = (206, part),
-                Some(Err(())) => {
-                    write_field(b"content-range", format!("bytes */{}", file.length).as_bytes(), &mut known.extra);
-                    return Err(416);
-                }
-                None => {}
-            }
-        }
+        let changed = Some((file.date.as_bytes(), file.modified));
+        (status, all) = wanted(known, &Offer { etag: Some(file.etag.as_bytes()), changed, length: Some(file.length) })?;
     }
 
     let _ = write!(head, "HTTP/1.1 {status} {}\r\n", reason(status));
@@ -394,6 +416,23 @@ mod tests {
             assert_eq!(range(text.as_bytes(), 10), expected, "{text}");
         }
         assert_eq!(range(b"bytes=0-", 0), Some(Err(())), "an empty file has no part");
+    }
+
+    #[test]
+    fn compares_tags() {
+        for (list, own, copy, same) in [
+            ("\"a\"", "\"a\"", true, true),
+            ("\"b\", W/\"a\"", "\"a\"", true, false),
+            ("\"a\"", "W/\"a\"", true, false),
+            ("W/\"a\"", "W/\"a\"", true, false),
+            ("\"b\"", "\"a\"", false, false),
+            ("*", "\"a\"", true, true),
+        ] {
+            let is = |weak_too| names(list.as_bytes(), Some(own.as_bytes()), weak_too);
+            assert_eq!((is(true), is(false)), (copy, same), "{list} and {own}");
+        }
+        assert!(!names(b"\"a\"", None, true));
+        assert!(names(b"*", None, true), "there is something, whatever its name is");
     }
 
     #[test]

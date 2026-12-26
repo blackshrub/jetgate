@@ -2,7 +2,7 @@
 //! when epoll says that it can go on. The results look like those of io_uring, so nothing else has to know.
 use crate::{
     buffers::{Buffers, Kind},
-    datagram,
+    datagram, net,
     runtime::{self, Ask},
 };
 use io_uring::{Probe, opcode};
@@ -201,7 +201,9 @@ impl Work {
             }
             Ask::Receive { from, kind, always, .. } => {
                 for _ in 0..AT_ONCE {
-                    let Some((id, start, room)) = buffers.next(kind) else { return Some((-libc::ENOBUFS, 0)) };
+                    let Some((id, start, room)) = buffers.next(kind) else {
+                        return net::more_has_come(from).then_some((-libc::ENOBUFS, 0));
+                    };
                     // SAFETY: the buffer is free and has this much room.
                     let result = match outcome(unsafe { libc::recv(from, start.cast(), room, 0) }) {
                         LATER => return None,

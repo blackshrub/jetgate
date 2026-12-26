@@ -22,6 +22,7 @@ mod limits;
 mod log;
 mod net;
 mod part;
+mod reuse;
 mod route;
 mod runtime;
 mod secure;
@@ -47,6 +48,8 @@ use std::{
 
 /// Where a configuration is if nobody says it.
 const USUAL: &str = "/etc/jetgate";
+/// So many open connections for each worker are nothing unusual. Room for them takes 32 KB.
+const CONNECTIONS: usize = 4096;
 
 fn fail(message: impl Display) -> ! {
     eprintln!("{message}");
@@ -57,7 +60,7 @@ fn main() {
     let (base, live, shown) = commands::run();
     let workers = live.config.workers.unwrap_or_else(|| net::cores().len()).clamp(1, server::MOST_WORKERS);
     live.ports.notes.iter().for_each(|note| eprintln!("{note}"));
-    net::raise_file_limit();
+    net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
     let (doors, mut ears) = open(&live, &base, workers);
     live.lookup.keep_fresh();
     let mut secret = [0; 32];

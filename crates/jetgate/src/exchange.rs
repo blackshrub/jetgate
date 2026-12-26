@@ -1,19 +1,22 @@
 //! What happens to a request, whichever protocol brought it.
 use crate::{
-    application::{self, Busy, Member},
+    application::{self, Busy, Group, Member},
     buffers::Kind,
-    files,
+    clock,
+    files::{self, Offer},
     http::{self, Body, Chunks, Head, write_field},
     http1,
-    known::{Known, Reply, Visitor, bare, encode, port},
+    known::{Known, Reply, Visitor, bare, encode, is_condition, port},
     limits::{self, Counter},
     part::{Part, Text},
+    reuse::Reused,
     route::{self, Next},
     runtime::{give_way, here, sleep},
     setup::Setup,
     socket::{Either, Socket, first_of, pump_both},
     streams,
 };
+use cache::{Fill, Stale, Stored};
 use config::model::{App, Hosts, NewPath, Settings, Target, To};
 use firewall::engine::{self, Inspection, Verdict};
 use std::{
@@ -21,11 +24,16 @@ use std::{
     io::{self, ErrorKind, Write},
     mem,
     net::SocketAddr,
+    ops::Range,
     pin::pin,
     rc::Rc,
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
+
+mod cached;
+pub use cached::Made;
 
 /// The head of an answer may be this long.
 const ANSWER_HEAD: usize = 64 * 1024;
@@ -54,6 +62,12 @@ pub struct Plan<'s> {
     inspection: Option<(usize, Box<Inspection>)>,
     /// The rules have refused it, so nobody asks them again.
     is_judged: bool,
+    /// Takes the answer into the store.
+    fill: Option<Fill>,
+    /// The page that is renewed. The application may say that it is still right.
+    old: Option<Arc<Stored>>,
+    /// The application is asked for the page as others may get it too. What this visitor wants of it is up to us.
+    asks_page: bool,
     /// It waits so long until it is its turn.
     wait: Duration,
     places: Vec<Place<'s>>,
@@ -69,8 +83,8 @@ impl Drop for Place<'_> {
 }
 
 impl<'s> Plan<'s> {
-    fn new(known: Known<'s>, next: Next<'s>) -> Box<Self> {
-        Box::new(Self {
+    fn new(known: Known<'s>, next: Next<'s>) -> Reused<Self> {
+        Reused::new(Self {
             known,
             next,
             text: None,
@@ -81,13 +95,16 @@ impl<'s> Plan<'s> {
             upgrade: None,
             inspection: None,
             is_judged: false,
+            fill: None,
+            old: None,
+            asks_page: false,
             wait: Duration::ZERO,
             places: Vec::new(),
         })
     }
 
     /// For a request that cannot be read.
-    pub fn refuse(setup: &'s Setup, visitor: &'s Visitor, status: u16) -> Box<Self> {
+    pub fn refuse(setup: &'s Rc<Setup>, visitor: &'s Visitor, status: u16) -> Reused<Self> {
         let target = setup.hosts(visitor.listener).any();
         let site = &setup.config().sites[target.map_or(0, |target| target.site)];
         Self::new(Known::nothing(setup, visitor, site), Next::Refuse(status))
@@ -95,6 +112,30 @@ impl<'s> Plan<'s> {
 
     pub fn settings(&self) -> &'s Settings {
         &self.known.area.settings
+    }
+
+    /// What is answered if the application fails: an old page that is good enough then, or the error.
+    fn failed(&mut self, app: &'s App, status: u16) -> Next<'s> {
+        let why = match status {
+            502 => Stale::Failure,
+            504 => Stale::Timeout,
+            _ => Stale::Status(status),
+        };
+        let now = here().time();
+        match self.fill.take().and_then(|mut fill| fill.fall_back(why, now).or_else(|| fill.fall_back(Stale::Status(status), now))) {
+            Some(page) => {
+                self.known.cache = "STALE";
+                Next::Stored(page, app)
+            }
+            None => Next::Refuse(status),
+        }
+    }
+
+    /// The answer is not for others.
+    fn keep_nothing(&mut self) {
+        if let Some(fill) = self.fill.take() {
+            fill.refuse();
+        }
     }
 }
 
@@ -109,7 +150,12 @@ fn site_for(hosts: &Hosts, name: &[u8]) -> Option<Target> {
 }
 
 /// Reads and judges a request head.
-pub fn prepare<'s>(setup: &'s Setup, visitor: &'s Visitor, r: &http::Request) -> Box<Plan<'s>> {
+pub fn prepare<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request) -> Reused<Plan<'s>> {
+    prepare_as(setup, visitor, r, false)
+}
+
+/// The same for a page that is only renewed. Nobody waits for it, so it counts for no limit.
+fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request, is_renewal: bool) -> Reused<Plan<'s>> {
     let hosts = setup.hosts(visitor.listener);
     // Only an old client says no name, and no other site can be mistaken for the first one then.
     let found = if r.host().is_empty() { hosts.any() } else { site_for(hosts, r.host()) };
@@ -140,11 +186,14 @@ pub fn prepare<'s>(setup: &'s Setup, visitor: &'s Visitor, r: &http::Request) ->
         Some(_) if !is_path => Next::Refuse(400),
         Some(target) if is_misplaced(target) => Next::Refuse(421),
         Some(target) => route::begin(&mut plan.known, https(target))
-            .or_else(|| hold_back(&mut plan, r))
+            .or_else(|| hold_back(&mut plan, r, is_renewal))
             .unwrap_or_else(|| route::answer(&mut plan.known)),
     };
-    if let Next::Forward(app) = plan.next {
-        plan.text = Some(request_for(&plan.known, r, app));
+    // If there is a store, it has the answer already or says what to ask for.
+    if let Next::Forward(app) = plan.next
+        && cached::store_for(&plan).is_none()
+    {
+        plan.text = Some(request_for(&plan.known, r, app, false));
     }
     plan
 }
@@ -156,13 +205,13 @@ fn challenge(setup: &Setup, visitor: &Visitor, r: &http::Request) -> Option<Vec<
 }
 
 /// Says what stands against a request before its body is here.
-fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s>> {
+fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Option<Next<'s>> {
     let (known, settings) = (&plan.known, plan.settings());
     let setup = known.setup;
     if matches!(r.body, Body::Length(length) if settings.upload > 0 && length > settings.upload) {
         return Some(Next::Refuse(413));
     }
-    for limit in &settings.limits {
+    for limit in settings.limits.iter().filter(|_| !is_renewal) {
         let (counter, key) = (&setup.live.counters[limit.counter], known.filled(&setup.config().counters[limit.counter].key));
         // Whoever has no key is not meant.
         if key.is_empty() {
@@ -217,10 +266,11 @@ impl<'s> Plan<'s> {
 }
 
 /// Writes a request as the application gets it, up to the lines about its body.
-fn request_for(known: &Known, r: &http::Request, app: &App) -> Text {
+fn request_for(known: &Known, r: &http::Request, app: &App, asks_page: bool) -> Text {
     let ready = known.setup.ready(known.area);
+    let replaced = if asks_page { &ready.replaced_for_all } else { &ready.replaced };
     let mut out = Text::new();
-    out.extend_from_slice(known.method());
+    out.extend_from_slice(if asks_page { b"GET" } else { known.method() });
     out.push(b' ');
     write_path(known, app, &mut out);
     out.extend_from_slice(b" HTTP/1.1\r\n");
@@ -230,15 +280,17 @@ fn request_for(known: &Known, r: &http::Request, app: &App) -> Text {
     }
     if known.gets && r.body != Body::NONE {
         // It goes without its body, so it must not announce one.
-        let mut without = ready.replaced.clone();
+        let mut without = replaced.clone();
         without.add("content-length");
         r.write(&without, &mut out);
     } else {
-        r.write(&ready.replaced, &mut out);
+        r.write(replaced, &mut out);
     }
     out.extend_from_slice(&ready.added);
     for (name, value) in &ready.added_filled {
-        known.header_line(name, value, &mut out);
+        if !asks_page || !is_condition(name) {
+            known.header_line(name, value, &mut out);
+        }
     }
     out
 }
@@ -285,6 +337,8 @@ pub enum Client<'a> {
     One(&'a mut http1::Client),
     /// One of many requests at once.
     Many(&'a streams::Client),
+    /// The answer is only for the store.
+    Nobody,
 }
 
 impl Client<'_> {
@@ -292,6 +346,7 @@ impl Client<'_> {
         match self {
             Self::One(client) => client.body().await,
             Self::Many(client) => client.body().await,
+            Self::Nobody => Ok(Part::EMPTY),
         }
     }
 
@@ -299,6 +354,7 @@ impl Client<'_> {
         match self {
             Self::One(client) => client.answer(head, body, first, last).await,
             Self::Many(client) => client.answer(head, first, last).await,
+            Self::Nobody => Ok(()),
         }
     }
 
@@ -306,6 +362,7 @@ impl Client<'_> {
         match self {
             Self::One(client) => client.send(part, last).await,
             Self::Many(client) => client.send(part, last).await,
+            Self::Nobody => Ok(()),
         }
     }
 
@@ -318,13 +375,14 @@ impl Client<'_> {
                 give_way().await;
                 Ok(())
             }
+            Self::Nobody => Ok(()),
         }
     }
 
     async fn finish(&mut self) -> io::Result<()> {
         match self {
             Self::One(client) => client.finish().await,
-            Self::Many(_) => Ok(()),
+            Self::Many(_) | Self::Nobody => Ok(()),
         }
     }
 
@@ -333,6 +391,7 @@ impl Client<'_> {
         match self {
             Self::One(client) => client.sent,
             Self::Many(client) => client.sent.get(),
+            Self::Nobody => (0, 0),
         }
     }
 
@@ -344,14 +403,14 @@ impl Client<'_> {
 }
 
 /// Answers a request. After an error the connection, or what belongs to this request in it, has to end.
-pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Box<Plan<'s>>) -> io::Result<()> {
+pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Reused<Plan<'s>>) -> io::Result<()> {
     if !plan.wait.is_zero() {
         sleep(plan.wait).await;
     }
     let mut result = Ok(());
     if plan.body != Body::NONE && !plan.is_judged && plan.inspection.is_some() {
         // Few requests have a body, and the others should not carry the memory for it.
-        result = Box::pin(inspect_body(client, &mut plan)).await;
+        result = Reused::new(inspect_body(client, &mut plan)).await;
     }
     if result.is_ok() {
         let gone = client.gone();
@@ -381,10 +440,20 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
     let mut next = mem::replace(&mut plan.next, Next::Drop);
     loop {
         next = match next {
-            Next::Forward(app) => match forward(client, plan, app).await? {
-                Some(next) => next,
-                None => return Ok(()),
-            },
+            Next::Forward(app) => {
+                let way = cached::look(plan, app);
+                match cached::go(client, plan, app, way).await? {
+                    Some(next) => next,
+                    None => return Ok(()),
+                }
+            }
+            Next::Stored(page, app) => {
+                let way = cached::at_hand(plan, app, &page, None);
+                match cached::go(client, plan, app, way).await? {
+                    Some(next) => next,
+                    None => return Ok(()),
+                }
+            }
             Next::File(entry) => {
                 let mut head = Text::new();
                 match files::choose(&mut plan.known, &entry, &mut head) {
@@ -447,6 +516,7 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
     match client {
         Client::One(client) => client.send_file(head, choice.file.descriptor(), choice.range.clone()).await,
         Client::Many(client) => client.send_file(head, choice.file.descriptor(), choice.range.clone()).await,
+        Client::Nobody => Ok(()),
     }
 }
 
@@ -587,13 +657,45 @@ fn fault_of_client(error: io::Error) -> io::Result<u16> {
 
 /// An answer of an application, once its head is read and judged.
 struct Answer {
-    head: Text,
+    sender: Sender,
     used: usize,
     body: Body,
     reusable: bool,
     upgrades: bool,
     /// The rules want to see the body before anybody gets it.
     is_watched: bool,
+}
+
+/// How the visitor gets an answer.
+struct Sender {
+    /// Nothing once it has been sent.
+    head: Option<Text>,
+    /// How the visitor finds the end.
+    body: Body,
+    /// What the visitor gets of the body, and how much of it has come so far.
+    range: Range<u64>,
+    at: u64,
+}
+
+impl Sender {
+    /// Sends what belongs to the visitor in this part. Returns whether that was all.
+    async fn send(&mut self, client: &mut Client<'_>, mut part: Part, is_end: bool) -> io::Result<bool> {
+        let (start, length) = (self.at, part.len() as u64);
+        self.at += length;
+        if self.range.end < self.at {
+            part.shorten(self.range.end.saturating_sub(start) as usize);
+        }
+        if self.range.start > start {
+            part.skip((self.range.start - start).min(length) as usize);
+        }
+        let is_last = is_end || self.at >= self.range.end;
+        match self.head.take() {
+            Some(head) => client.answer(head, self.body, part, is_last).await?,
+            None if part.is_empty() && !is_last => {}
+            None => client.send(part, is_last).await?,
+        }
+        Ok(is_last)
+    }
 }
 
 /// What the head of an answer says.
@@ -603,23 +705,26 @@ enum Read<'s> {
     Interim(usize),
     /// Another application may have a better one.
     Elsewhere(u16),
-    Stop(Next<'s>),
+    /// It is not for others, so the application has to say itself what it has for this visitor.
+    Again,
+    /// Something else is answered. Says whether this answer is complete, so that its connection can be used again.
+    Stop(Next<'s>, bool),
     Answer(Answer),
 }
 
-fn read_answer<'s>(plan: &mut Plan<'s>, app: &App, bytes: &[u8], has_others: bool) -> Read<'s> {
+fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: bool) -> Read<'s> {
     let mut fields = http::Fields::new();
-    let r = match http::response(bytes, plan.known.is_head(), &mut fields) {
+    let r = match http::response(bytes, plan.known.is_head() && !plan.asks_page, &mut fields) {
         Head::Ok(r) => r,
         Head::Partial if bytes.len() < ANSWER_HEAD => return Read::Partial,
-        _ => return Read::Stop(Next::Refuse(502)),
+        _ => return Read::Stop(plan.failed(app, 502), false),
     };
     let upgrades = r.status == 101;
     if r.status < 200 && !upgrades {
         return Read::Interim(r.head_len);
     }
     if upgrades && (plan.upgrade.is_none() || r.upgrade.is_none()) {
-        return Read::Stop(Next::Refuse(502));
+        return Read::Stop(plan.failed(app, 502), false);
     }
     let (setup, settings) = (plan.known.setup, plan.settings());
     if has_others && settings.retry.statuses.contains(&r.status) {
@@ -631,6 +736,10 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &App, bytes: &[u8], has_others: boo
         plan.known.reply.lines.clear();
         r.headers.iter().for_each(|(name, value)| write_field(name, value, &mut plan.known.reply.lines));
     }
+    let is_whole = r.reusable && r.body == Body::Length((bytes.len() - r.head_len) as u64);
+    if let Some(read) = cached::read(plan, app, &r, bytes, is_whole) {
+        return read;
+    }
     let mut is_watched = false;
     if let Some((number, t)) = plan.inspection.as_mut().filter(|_| !plan.is_judged) {
         let (firewall, watch) = setup.firewall(*number);
@@ -641,49 +750,113 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &App, bytes: &[u8], has_others: boo
             verdict = firewall.response_body(watch, t, None);
         }
         if let Some(next) = plan.follow(&verdict) {
-            return Read::Stop(next);
+            plan.keep_nothing();
+            return Read::Stop(next, is_whole);
         }
     }
-    let header = |name: &[u8]| r.headers.iter().find(|h| h.0.eq_ignore_ascii_case(name)).map(|h| h.1);
-    if let Some(to) = header(b"x-accel-redirect") {
+    if let Some(to) = r.header(b"x-accel-redirect") {
+        plan.keep_nothing();
         let is_wanted = |h: &&http::Field| WITH_A_FILE.iter().any(|name| h.0.eq_ignore_ascii_case(name));
         plan.known.extra.clear();
         r.headers.iter().filter(is_wanted).for_each(|(name, value)| write_field(name, value, &mut plan.known.extra));
-        return Read::Stop(Next::Inside(to.to_vec()));
+        return Read::Stop(Next::Inside(to.to_vec()), is_whole);
     }
-    if settings.errors_of_app && r.status >= 300 && !plan.known.is_page && route::has_page(settings, r.status) {
-        if let Some(how) = header(b"www-authenticate") {
-            write_field(b"www-authenticate", how, &mut plan.known.extra);
+    if is_replaced(&mut plan.known, &r) {
+        match plan.fill.take() {
+            // The next one who asks for it gets the same without the application.
+            Some(fill) if is_whole && !is_watched => cached::keep(fill, &bytes[r.head_len..]),
+            Some(fill) => fill.refuse(),
+            None => {}
         }
-        return Read::Stop(Next::Refuse(r.status));
+        return Read::Stop(Next::Refuse(r.status), is_whole);
     }
-    let mut head = Text::new();
-    r.write(&ready.dropped, &mut head);
-    if r.status == 204 {
-        // Whoever gets one knows that there is no body, and no length may be there.
-        without(&mut head, b"content-length");
+    let shape = Shape { is_page: plan.asks_page, is_kept: plan.fill.is_some(), age: None };
+    match shape.apply(&mut plan.known, app, &r) {
+        Ok(sender) => Read::Answer(Answer { sender, used: r.head_len, body: r.body, reusable: r.reusable, upgrades, is_watched }),
+        Err(status) => {
+            // Others ask for the page without the conditions of this visitor.
+            plan.fill = None;
+            Read::Stop(Next::Refuse(status), is_whole)
+        }
     }
-    if let Some(protocol) = r.upgrade.filter(|_| upgrades) {
-        head.extend_from_slice(b"connection: upgrade\r\n");
-        write_field(b"upgrade", protocol, &mut head);
+}
+
+/// Whether a page for errors is shown in place of this answer.
+fn is_replaced(known: &mut Known, r: &http::Response) -> bool {
+    let settings = &known.area.settings;
+    let is_so = settings.errors_of_app && r.status >= 300 && !known.is_page && route::has_page(settings, r.status);
+    if let Some(how) = r.header(b"www-authenticate").filter(|_| is_so) {
+        write_field(b"www-authenticate", how, &mut known.extra);
     }
-    if matches!(r.status, 201 | 300..=399)
-        && let Some(new) = header(b"location").and_then(|to| seen_from_outside(&plan.known, app, to))
-    {
-        without(&mut head, b"location");
-        write_field(b"location", &new, &mut head);
-    }
-    let status = match plan.known.page_status {
-        // The answer is the page for an error, and says so.
-        Some(status) => {
+    is_so
+}
+
+/// Where an answer comes from, which decides what its head has to say.
+struct Shape {
+    /// The visitor may have it already, or want only a part of it, and nobody has looked at that yet.
+    is_page: bool,
+    /// All of it will be in the store.
+    is_kept: bool,
+    /// How many seconds ago the application has made it, if it was in the store before.
+    age: Option<u64>,
+}
+
+impl Shape {
+    /// Writes the head that the visitor gets, and finds out which part of the body belongs to it.
+    fn apply(&self, known: &mut Known, app: &App, r: &http::Response) -> Result<Sender, u16> {
+        let ready = known.setup.ready(known.area);
+        let length = if let Body::Length(length) = r.body { length } else { u64::MAX };
+        let has_parts =
+            self.is_kept && length < u64::MAX && r.header(b"accept-ranges").is_none_or(|how| !how.eq_ignore_ascii_case(b"none"));
+        let (mut status, mut range) = (r.status, 0..length);
+        if self.is_page && status == 200 && known.page_status.is_none() && !known.is_plain() {
+            let changed = r.header(b"last-modified").and_then(|text| Some((text, clock::read_date(text)?)));
+            let offer = Offer { etag: r.header(b"etag"), changed, length: has_parts.then_some(length) };
+            (status, range) = files::wanted(known, &offer)?;
+        }
+        let (is_known, mut head) = (status == 304 && r.status == 200, Text::new());
+        r.write(if is_known { &ready.dropped_if_known } else { &ready.dropped }, &mut head);
+        match status {
+            // Whoever gets one knows that there is no body, and no length may be there.
+            204 => without(&mut head, b"content-length"),
+            206 if r.status == 200 => {
+                without(&mut head, b"content-length");
+                let (Range { start, end }, last) = (&range, range.end - 1);
+                let _ = write!(head, "content-length: {}\r\ncontent-range: bytes {start}-{last}/{length}\r\n", end - start);
+            }
+            200 if has_parts && r.header(b"accept-ranges").is_none() && !ready.dropped.has(b"accept-ranges") => {
+                head.extend_from_slice(b"accept-ranges: bytes\r\n");
+            }
+            _ => {}
+        }
+        if let Some(protocol) = r.upgrade {
+            head.extend_from_slice(b"connection: upgrade\r\n");
+            write_field(b"upgrade", protocol, &mut head);
+        }
+        if let Some(age) = self.age.filter(|_| !ready.dropped.has(b"age")) {
+            let _ = write!(head, "age: {age}\r\n");
+        }
+        if matches!(r.status, 201 | 300..=399)
+            && let Some(new) = r.header(b"location").and_then(|to| seen_from_outside(known, app, to))
+        {
+            without(&mut head, b"location");
+            write_field(b"location", &new, &mut head);
+        }
+        // An answer that is the page for an error says so.
+        let shown = known.page_status.unwrap_or(status);
+        if shown != r.status {
             let end = head.iter().position(|&c| c == b'\n').map_or(0, |end| end + 1);
-            head.splice(..end, format!("HTTP/1.1 {status} {}\r\n", http::reason(status)).into_bytes());
-            status
+            head.splice(..end, format!("HTTP/1.1 {shown} {}\r\n", http::reason(shown)).into_bytes());
         }
-        None => r.status,
-    };
-    add_lines(&mut plan.known, status, false, &mut head);
-    Read::Answer(Answer { head, used: r.head_len, body: r.body, reusable: r.reusable, upgrades, is_watched })
+        add_lines(known, shown, false, &mut head);
+        let has_body = !is_known && !(self.is_page && known.is_head());
+        let (body, range) = match r.body {
+            _ if !has_body => (Body::NONE, 0..0),
+            Body::Length(_) => (Body::Length(range.end.min(length) - range.start), range.start..range.end.min(length)),
+            other => (other, range),
+        };
+        Ok(Sender { head: Some(head), body, range, at: 0 })
+    }
 }
 
 /// Takes the lines of a header out of a head.
@@ -708,9 +881,12 @@ fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let rest = to.strip_prefix(b"http://")?;
-    let member = known.reply.member.as_ref().map(|member| member.name.as_bytes());
-    let group = if let To::Group(number) = &app.to { Some(known.setup.config().groups[*number].name.as_bytes()) } else { None };
-    let rest = [member, group].into_iter().flatten().find_map(|name| rest.strip_prefix(name).filter(|rest| rest.first() == Some(&b'/')))?;
+    let after = |name: &str| rest.strip_prefix(name.as_bytes()).filter(|rest| rest.first() == Some(&b'/'));
+    let member = known.reply.member.as_ref().and_then(|member| after(&member.name));
+    let group = || if let To::Group(number) = &app.to { after(&known.setup.config().groups[*number].name) } else { None };
+    // Nobody knows any more which of the applications has given an answer that comes from the store.
+    let others = || group_for(known, app).filter(|_| known.reply.member.is_none())?.members().iter().find_map(|member| after(&member.name));
+    let rest = member.or_else(group).or_else(others)?;
     match &app.path {
         Some(NewPath::Start { skip, by }) => {
             let start = known.path().get(..*skip)?;
@@ -767,18 +943,23 @@ enum Asked<'s> {
     Answer(Answer, Part),
     /// No answer, or one that another application may do better, and the status for it.
     Nothing(u16),
-    Stop(Next<'s>),
+    Again,
+    Stop(Next<'s>, bool),
+}
+
+/// The applications that may answer.
+fn group_for(known: &Known, app: &App) -> Option<Rc<Group>> {
+    match &app.to {
+        To::Group(number) => Some(known.setup.groups[*number].clone()),
+        To::Text(text) => application::split(&known.filled(text)).and_then(|(address, _)| known.setup.other(address)),
+    }
 }
 
 /// Has a request answered by an application. Returns what is to be done instead if that does not work.
 async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App) -> io::Result<Option<Next<'s>>> {
-    let (setup, settings) = (plan.known.setup, plan.settings());
+    let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
-    let group = match &app.to {
-        To::Group(number) => Some(setup.groups[*number].clone()),
-        To::Text(text) => application::split(&plan.known.filled(text)).and_then(|(address, _)| setup.other(address)),
-    };
-    let Some(group) = group else { return Ok(Some(Next::Refuse(502))) };
+    let Some(group) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
     // What is here as a whole goes at once, and can go again.
     let whole = plan.known.gets || plan.body == Body::Length(plan.held.len() as u64);
     let mut request = Part::from(complete(plan, app, whole));
@@ -791,7 +972,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     loop {
         let is_again = again.is_some();
         let chosen = again.take().or_else(|| group.choose(&key, tried).map(|(number, member)| (number, member.clone())));
-        let Some((number, member)) = chosen else { return Ok(Some(Next::Refuse(status))) };
+        let Some((number, member)) = chosen else { return Ok(Some(plan.failed(app, status))) };
         let busy = Busy::new(member);
         let member = &busy.0;
         plan.known.reply = Reply { member: Some(member.clone()), ..Reply::default() };
@@ -814,11 +995,21 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     Asked::Answer(answer, part) => {
                         member.has_answered();
                         plan.known.reply.head = here().now() - started;
-                        let result = deliver(client, plan, member, link, answer, part, whole).await;
+                        let result = deliver(client, plan, app, busy, link, answer, part, whole).await;
                         plan.known.reply.whole = here().now() - started;
                         return result;
                     }
-                    Asked::Stop(next) => return Ok(Some(next)),
+                    Asked::Again => {
+                        (plan.fill, plan.old, plan.asks_page) = (None, None, false);
+                        request = Part::from(complete(plan, app, whole));
+                        again = Some((number, member.clone()));
+                        continue;
+                    }
+                    Asked::Stop(next, is_whole) => {
+                        let is_free = is_whole && whole && !link.is_sending();
+                        give_back(member, link, is_free, None);
+                        return Ok(Some(next));
+                    }
                     Asked::Nothing(status) => {
                         request = link.take_back().await;
                         // It may have closed the connection before it saw the request.
@@ -836,7 +1027,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         let is_wanted = if status == 504 { retry.on_timeout } else { retry.on_failure || retry.statuses.contains(&status) };
         let has_time = retry.time.is_zero() || here().now() - started < retry.time.as_millis() as u64;
         if !is_wanted || !has_time || tries >= most || has_left && !is_repeatable {
-            return Ok(Some(Next::Refuse(status)));
+            return Ok(Some(plan.failed(app, status)));
         }
     }
 }
@@ -846,8 +1037,12 @@ fn complete(plan: &mut Plan<'_>, app: &App, whole: bool) -> Text {
     let mut text = plan.text.take().unwrap_or_else(|| {
         // It was meant for somebody else first.
         let mut fields = http::Fields::new();
-        http::request_again(&plan.known.head, &mut fields).map_or_else(Text::new, |r| request_for(&plan.known, &r, app))
+        http::request_again(&plan.known.head, &mut fields).map_or_else(Text::new, |r| request_for(&plan.known, &r, app, plan.asks_page))
     });
+    if let Some(old) = &plan.old {
+        let is_known = [(&b"if-none-match"[..], old.etag()), (b"if-modified-since", old.last_modified())];
+        is_known.iter().filter_map(|(name, value)| Some((name, (*value)?))).for_each(|(name, value)| write_field(name, value, &mut text));
+    }
     if let Some(protocol) = &plan.upgrade {
         text.extend_from_slice(b"connection: upgrade\r\n");
         write_field(b"upgrade", protocol, &mut text);
@@ -871,7 +1066,7 @@ fn complete(plan: &mut Plan<'_>, app: &App, whole: bool) -> Text {
 async fn ask<'s>(
     client: &mut Client<'_>,
     plan: &mut Plan<'s>,
-    app: &App,
+    app: &'s App,
     link: &Socket,
     whole: bool,
     has_others: bool,
@@ -881,12 +1076,12 @@ async fn ask<'s>(
         here().limit(time);
         link.receive().await.map_err(|e| status_of(&e))
     } else {
-        Box::pin(send_body(client, plan, link)).await?
+        Reused::new(send_body(client, plan, link)).await?
     };
     let mut part = match came {
         Ok(part) if part.is_empty() => return Ok(Asked::Nothing(502)),
         Ok(part) => part,
-        Err(status @ (400 | 408 | 413)) => return Ok(Asked::Stop(Next::Refuse(status))),
+        Err(status @ (400 | 408 | 413)) => return Ok(Asked::Stop(Next::Refuse(status), false)),
         Err(status) => return Ok(Asked::Nothing(status)),
     };
     loop {
@@ -895,8 +1090,9 @@ async fn ask<'s>(
                 part.skip(answer.used);
                 return Ok(Asked::Answer(answer, part));
             }
-            Read::Stop(next) => return Ok(Asked::Stop(next)),
+            Read::Stop(next, is_whole) => return Ok(Asked::Stop(next, is_whole)),
             Read::Elsewhere(status) => return Ok(Asked::Nothing(status)),
+            Read::Again => return Ok(Asked::Again),
             Read::Interim(used) => {
                 part.skip(used);
                 if !part.is_empty() {
@@ -914,100 +1110,152 @@ async fn ask<'s>(
     }
 }
 
+/// The rest of an answer, which is still coming from its application.
+struct Source {
+    busy: Busy,
+    link: Socket,
+    rest: Rest,
+    reusable: bool,
+    /// Of the whole answer with its head, as far as it says what kind of buffer the next one needs.
+    length: Option<u64>,
+    /// How long the application may be silent.
+    time: Duration,
+}
+
+impl Source {
+    /// Leaves in a part only what belongs to the body, and returns whether that is the end of it.
+    fn take(&mut self, part: &mut Part, with_head: bool) -> io::Result<bool> {
+        let (is_last, more) = self.rest.take(part, with_head)?;
+        self.reusable &= !more;
+        Ok(is_last)
+    }
+
+    /// The next part of the body, and whether it is the last one.
+    async fn next(&mut self) -> io::Result<(Part, bool)> {
+        here().limit(self.time);
+        let mut part = self.link.receive().await?;
+        let is_last = self.take(&mut part, false)?;
+        Ok((part, is_last))
+    }
+
+    fn give_back(self) {
+        give_back(&self.busy.0, self.link, self.reusable, self.length);
+    }
+}
+
 /// Passes on an answer whose head is here. Returns what is to be done instead if the rules do not let its body through.
+#[allow(clippy::too_many_arguments)]
 async fn deliver<'s>(
     client: &mut Client<'_>,
     plan: &mut Plan<'s>,
-    member: &Rc<Member>,
+    app: &'s App,
+    busy: Busy,
     link: Socket,
     answer: Answer,
     mut part: Part,
     whole: bool,
 ) -> io::Result<Option<Next<'s>>> {
     let time = plan.settings().times.answer;
-    let Answer { head, body, mut reusable, upgrades, is_watched, .. } = answer;
+    let Answer { mut sender, body, reusable, upgrades, is_watched, .. } = answer;
     if upgrades {
-        Box::pin(tunnel(client, head, part, &link, time.max(SILENCE))).await?;
+        let head = sender.head.take().unwrap_or_else(Text::new);
+        Reused::new(tunnel(client, head, part, &link, time.max(SILENCE))).await?;
         return Ok(None);
     }
-    // An answer that came before the whole request did ends the connection it came on.
-    reusable &= whole && !link.is_sending();
-    let mut rest = match body {
+    let rest = match body {
         Body::Length(length) => Rest::Left(length),
         Body::Chunked => Rest::Chunks(Chunks::default()),
         Body::UntilClose => Rest::UntilClose,
     };
     // The start of a large answer is short, so that the rest does not have to be copied.
     let length = if let Body::Length(length) = body { Some(length + 512).filter(|&whole| whole <= LARGE) } else { Some(0) };
-    let (mut last, more) = rest.take(&mut part, true)?;
-    reusable &= !more;
+    // An answer that came before the whole request did ends the connection it came on.
+    let reusable = reusable && whole && !link.is_sending();
+    let mut source = Source { busy, link, rest, reusable, length, time };
+    let mut last = source.take(&mut part, true)?;
     if is_watched {
-        match Box::pin(inspect_answer(plan, &link, &mut rest, &mut part, last)).await? {
-            Ok((is_last, more)) => (last, reusable) = (is_last, reusable && !more),
+        match Reused::new(inspect_answer(plan, app, &mut source, &mut part, last)).await? {
+            Ok(is_last) => last = is_last,
             Err(next) => return Ok(Some(next)),
         }
     }
     plan.known.reply.size = part.len() as u64;
+    let mut fill = plan.fill.take();
+    if fill.is_some() {
+        part = cached::add(&mut fill, part);
+    }
     if last {
-        give_back(member, link, reusable, length);
-        client.answer(head, body, part, true).await?;
+        source.give_back();
+        if let Some(fill) = fill {
+            fill.commit(here().time());
+        }
+        sender.send(client, part, true).await?;
+        return Ok(None);
+    }
+    if let Some(fill) = fill {
+        Reused::new(cached::pass_on(client, plan, source, fill, sender, part)).await?;
+        return Ok(None);
+    }
+    if sender.range.is_empty() || matches!(client, Client::Nobody) {
+        // Nobody wants the body. To end the connection costs less than to read all that is still coming.
+        sender.send(client, Part::EMPTY, true).await?;
         return Ok(None);
     }
     if let Client::One(one) = client
-        && let Rest::Left(left) = rest
+        && let Rest::Left(left) = source.rest
         && left > LARGE / 2
+        && sender.range == (0..part.len() as u64 + left)
         && one.takes_a_pipe()
     {
         plan.known.reply.size += left;
-        one.pump(head, part, &link, left).await?;
-        reusable &= link.is_empty();
-        give_back(member, link, reusable, length);
+        let head = sender.head.take().unwrap_or_else(Text::new);
+        one.pump(head, part, &source.link, left).await?;
+        source.reusable &= source.link.is_empty();
+        source.give_back();
         return Ok(None);
     }
-    link.kind.set(Kind::Long);
-    client.answer(head, body, part, false).await?;
+    source.link.kind.set(Kind::Long);
+    sender.send(client, part, false).await?;
     while !last {
-        here().limit(time);
-        let mut part = link.receive().await?;
-        let (is_last, more) = rest.take(&mut part, false)?;
-        (last, reusable) = (is_last, reusable && !more);
+        let (part, is_last) = source.next().await?;
         plan.known.reply.size += part.len() as u64;
-        if last || !part.is_empty() {
-            client.send(part, last).await?;
-        }
+        sender.send(client, part, is_last).await?;
+        last = is_last;
     }
-    give_back(member, link, reusable, length);
+    source.give_back();
     Ok(None)
 }
 
-/// Holds an answer until the rules have seen as much of its body as they want to. Returns whether that was all of it, and whether more
-/// came than belongs to it.
+/// Holds an answer until the rules have seen as much of its body as they want to. Returns whether that was all of it.
 async fn inspect_answer<'s>(
     plan: &mut Plan<'s>,
-    link: &Socket,
-    rest: &mut Rest,
+    app: &'s App,
+    source: &mut Source,
     part: &mut Part,
     mut last: bool,
-) -> io::Result<Result<(bool, bool), Next<'s>>> {
-    let (setup, time) = (plan.known.setup, plan.settings().times.answer);
-    let Some((number, t)) = &mut plan.inspection else { return Ok(Ok((last, false))) };
+) -> io::Result<Result<bool, Next<'s>>> {
+    let setup = plan.known.setup;
+    let Some((number, t)) = &mut plan.inspection else { return Ok(Ok(last)) };
     let (firewall, watch) = setup.firewall(*number);
     let limit = firewall.program.settings.response_limit;
-    let (mut whole, mut more) = (part.to_vec(), false);
+    let mut whole = part.to_vec();
     while !last && whole.len() <= limit {
-        here().limit(time);
-        let mut next = match link.receive().await {
-            Ok(next) => next,
-            Err(e) => return Ok(Err(Next::Refuse(status_of(&e)))),
-        };
-        // Nothing has been sent yet, so an answer that breaks off can still be told as an error.
-        let Ok(taken) = rest.take(&mut next, false) else { return Ok(Err(Next::Refuse(502))) };
-        (last, more) = taken;
-        whole.extend_from_slice(&next);
+        match source.next().await {
+            Ok((next, is_last)) => {
+                last = is_last;
+                whole.extend_from_slice(&next);
+            }
+            // Nothing has been sent yet, so an answer that breaks off can still be told as an error.
+            Err(e) => return Ok(Err(plan.failed(app, status_of(&e)))),
+        }
     }
     let verdict = firewall.response_body(&mut watch.borrow_mut(), t, Some(&whole));
     *part = Text::from(whole).into();
-    Ok(plan.follow(&verdict).map_or(Ok((last, more)), Err))
+    let next = plan.follow(&verdict);
+    if next.is_some() {
+        plan.keep_nothing();
+    }
+    Ok(next.map_or(Ok(last), Err))
 }
 
 /// Keeps a connection for the next request. The next answer will probably be as long as this one.
@@ -1088,5 +1336,6 @@ async fn tunnel(client: &mut Client<'_>, head: Text, first: Part, link: &Socket,
             client.start_tunnel(head, first, silence).await?;
             pump_both(*client, link, silence).await
         }
+        Client::Nobody => Ok(()),
     }
 }

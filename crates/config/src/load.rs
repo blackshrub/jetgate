@@ -1905,6 +1905,12 @@ impl Loader {
                 Some(word) => settings.cache.key = Some(self.text(word)),
                 None => self.needs(line, None, "a text").unwrap_or_default(),
             },
+            "cache-private" if is_off => (cache.skip, cache.leave_out) = (Vec::new(), Vec::new()),
+            "cache-private" => {
+                let texts = self.texts(words);
+                settings.cache.skip.extend_from_slice(&texts);
+                settings.cache.leave_out.extend(texts);
+            }
             "cache-skip" if is_off => cache.skip.clear(),
             "cache-skip" => {
                 let texts = self.texts(words);
@@ -2269,7 +2275,7 @@ mod tests {
     #[test]
     fn nobody_ignores_a_word() {
         // These take a text with spaces, or as many words as people like.
-        let free = "index type header set hide app-header rules respond user login cache-key cache-skip cache-leave-out cache-ignore";
+        let free = "index type header set hide app-header rules respond user login cache-key cache-private cache-skip cache-leave-out cache-ignore";
         let mut accepted = Vec::new();
         for (text, place) in
             LINES.iter().filter(|(name, ..)| *name != "include").flat_map(|(_, place, text, _)| text.lines().map(move |l| (l, *place)))

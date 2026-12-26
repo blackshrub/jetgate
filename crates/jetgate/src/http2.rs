@@ -5,7 +5,7 @@ use crate::{
     known::Visitor,
     part::Part,
     runtime::{Bell, here, keep_text},
-    server,
+    server::{self, Counted},
     socket::Socket,
     streams::{self, Carrier, Incoming, Stream},
 };
@@ -40,7 +40,7 @@ struct Shared {
 }
 
 /// Answers the requests of a client until it leaves. What it has said so far has come already.
-pub async fn serve(socket: Socket, visitor: Visitor, came: Part) {
+pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Counted) {
     let Some(times) = server::current().map(|setup| setup.times(visitor.listener).clone()) else { return };
     let shared = Rc::new(Shared {
         http: RefCell::new(Connection::new(LIMITS)),

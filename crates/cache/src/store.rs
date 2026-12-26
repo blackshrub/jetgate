@@ -364,7 +364,7 @@ impl Errand {
         let alone = noted || how == How::Alone;
         let together = self.settings.together.map(millis);
         let running = shard.running((self.number, form.number));
-        let running = running.filter(|fetching| now.saturating_sub(fetching.since) <= together.unwrap_or(u64::MAX)).cloned();
+        let running = running.filter(|fetching| now.saturating_sub(fetching.since) < together.unwrap_or(u64::MAX)).cloned();
         let usable = old.as_ref().filter(|old| how != How::New && old.good_enough(Stale::Updating, &self.settings, now));
         if let (Some(old), Some(_)) = (usable, &running) {
             store.lane().stale.fetch_add(1, Relaxed);

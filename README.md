@@ -185,7 +185,7 @@ The five lines above get you the certificate from Let's Encrypt and its renewal,
 `https://`, post-quantum encryption, the headers that tell your application who is asking, and the OWASP rules in front of all of it.
 
 <details>
-<summary><b>The same for nginx takes 38 lines, and three more things beside them</b></summary>
+<summary><b>The same for nginx takes 39 lines, and three more things beside them</b></summary>
 
 ```nginx
 load_module modules/ngx_http_modsecurity_module.so;
@@ -219,6 +219,7 @@ http {
         add_header          Alt-Svc 'h3=":443"; ma=86400' always;
 
         root /var/www/example;
+        rewrite ^/old/(.*)$ /new/$1 permanent;
         location /api/ {
             proxy_pass http://127.0.0.1:3000;
             proxy_http_version 1.1;
@@ -386,13 +387,14 @@ Certificates from Let's Encrypt, or the issuer that you name, come and renew by 
 another full handshake, and certificates of visitors. Many sites and ports in one configuration,
 its own or that of nginx and Angie. Files with ranges and the
 compressed copies that lie beside them. Groups of applications over TCP or local sockets, with weights and a second try when one is down.
-Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
+[A cache](docs/cache.md) that asks your application once however many visitors come, and shows the last good page when the application
+is down. Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
 and access by address. The complete OWASP rules with your exceptions, before your application sees a byte. `jetgate check` for the
 configuration, before you start it.
 
 **In the works, in this order:**
 
-- A cache, compression, PHP through FastCGI, and load balancing with health checks.
+- Compression with gzip, Brotli and Zstandard, PHP through FastCGI, and load balancing with health checks.
 - `jetgate reload` and `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.
 

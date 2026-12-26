@@ -42,8 +42,8 @@ pub struct Draft {
 }
 
 /// Pages in smaller pieces than this are put together in larger ones.
-const SMALL: u64 = 16 * 1024;
-const LARGE: usize = 64 * 1024;
+const SMALL: u64 = 64 * 1024;
+const LARGE: usize = 256 * 1024;
 
 impl Fill {
     pub(crate) fn new(job: Job) -> Self {
@@ -68,18 +68,16 @@ impl Fill {
     pub fn head(&mut self, status: u16, lines: &[u8], now: u64) -> bool {
         let Some(job) = &mut self.job else { return false };
         job.draft = job.draft(status, lines, now);
-        let Some(draft) = &job.draft else {
+        if job.draft.is_none() {
             // After an error one tries at a time. All at once would not help an application in trouble.
             self.end(if status < 500 { End::NotKept } else { End::GivenUp });
             return false;
-        };
-        if let Some(growing) = &draft.growing {
-            job.fetching.show(growing.clone());
         }
         true
     }
 
-    /// The next piece of the body. False: the page is not kept, and nobody else sends it.
+    /// The next piece of the body. With the first one, those who wait can start to send the page. False: the page is not kept, and
+    /// nobody else sends it.
     pub fn piece(&mut self, piece: Arc<[u8]>, now: u64) -> bool {
         let Some(job) = &mut self.job else { return false };
         let kept = job.add(piece, now).is_some();
@@ -186,6 +184,9 @@ impl Job {
                     return None;
                 }
                 growing.add(piece.clone());
+                if draft.pieces.is_empty() {
+                    self.fetching.show(growing.clone());
+                }
             }
             _ => {
                 if is_over || draft.room.bytes() + draft.body.bytes() + bytes + PIECE > store.page_limit {

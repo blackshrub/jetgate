@@ -2,15 +2,18 @@
 use crate::{
     application::{self, Group, Names as Lookup},
     clock,
+    exchange::Made,
     files::{Entry, Files, Shelf},
     http::{Names, write_field},
+    known::CONDITIONS,
     limits::Counter,
     log::{self, Log},
     runtime::{here, sleep},
     secure::Ports,
 };
+use cache::{Near, Store};
 use config::{
-    model::{Area, Change, Config, Expires, Hosts, Times},
+    model::{self, Area, Change, Config, Expires, Hosts, Times},
     value::{Piece, Text, Value},
 };
 use firewall::{
@@ -18,7 +21,7 @@ use firewall::{
     program, source,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     fmt::Write,
     path::Path,
@@ -37,6 +40,7 @@ pub struct Live {
     pub counters: Vec<Counter>,
     pub logs: Vec<Log>,
     pub lookup: Lookup,
+    pub stores: Vec<Store>,
     shelf: Shelf,
     /// The name of this machine.
     pub machine: String,
@@ -65,6 +69,52 @@ pub struct Ready {
     pub trusts_others: bool,
     /// The configuration names a path whose name begins with a dot, so it is there to be seen.
     pub shows_hidden: bool,
+    /// What is dropped from an answer if the visitor has it already.
+    pub dropped_if_known: Names,
+    /// The number of the store for the answers of the application, and how they are kept there.
+    pub cache: Option<(usize, Arc<cache::Settings>)>,
+    /// Headers that the application does not get when it is asked for a page that others may get too.
+    pub replaced_for_all: Names,
+    /// One of these says before anybody is asked that the answer will not be kept.
+    pub left_out: Vec<Text>,
+}
+
+/// With these a visitor can have an application answer for another path, method or address than the one it was asked for. If such an
+/// answer were kept, everybody would get it.
+const MISLEADING: [&str; 9] = [
+    "forwarded",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "x-forwarded-scheme",
+    "x-forwarded-server",
+    "x-host",
+];
+
+/// Whether nobody knows a value before the application has answered.
+fn comes_later(value: &Value) -> bool {
+    matches!(value, Value::Answer(_) | Value::AppHeader(_) | Value::AppStatus | Value::AppSize | Value::Status | Value::Map(_))
+}
+
+/// How a block wants to have its answers kept.
+fn keeping(cache: &model::Cache) -> Option<(usize, Arc<cache::Settings>)> {
+    let stale = cache.stale.iter().map(|why| match why {
+        model::Stale::Failure => cache::Stale::Failure,
+        model::Stale::Timeout => cache::Stale::Timeout,
+        model::Stale::Updating => cache::Stale::Updating,
+        model::Stale::Status(status) => cache::Stale::Status(*status),
+    });
+    let settings = cache::Settings {
+        times: cache.times.clone(),
+        ignore: cache.ignore.clone(),
+        stale: stale.collect(),
+        together: cache.together,
+        uses: cache.uses,
+        obey_visitor: false,
+    };
+    Some((cache.store?, Arc::new(settings)))
 }
 
 impl Ready {
@@ -90,6 +140,8 @@ impl Ready {
             ["expires", "cache-control"].iter().for_each(|name| ready.dropped.add(name));
         }
         settings.hidden.iter().for_each(|name| ready.dropped.add(name));
+        ready.dropped_if_known = ready.dropped.clone();
+        ["content-length", "content-type", "content-encoding", "accept-ranges"].iter().for_each(|name| ready.dropped_if_known.add(name));
         for (name, value) in &settings.app_headers {
             let host = Piece::Value(Value::Header("host".to_owned()));
             if name.eq_ignore_ascii_case("host") && value.as_ref().is_some_and(|value| value.0 == [host]) {
@@ -106,7 +158,13 @@ impl Ready {
         let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
         let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
         ready.wants_answer = later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
-        ready.wants_reply = later.iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));
+        ready.cache = keeping(&settings.cache);
+        let left_out = if ready.cache.is_some() { &settings.cache.leave_out[..] } else { &[] };
+        let later = later.into_iter().chain(left_out.iter().flat_map(Text::values));
+        ready.wants_reply = later.into_iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));
+        ready.left_out = left_out.iter().filter(|text| !text.values().any(comes_later)).cloned().collect();
+        ready.replaced_for_all = ready.replaced.clone();
+        CONDITIONS.iter().chain(&MISLEADING).for_each(|name| ready.replaced_for_all.add(name));
         ready
     }
 }
@@ -124,7 +182,6 @@ fn missing(config: &Config) -> Vec<(config::tree::At, &'static str)> {
         let mut say = |is_so: bool, what| all.extend(is_so.then_some((area.at, what)));
         say(settings.login.is_some(), "login");
         say(settings.ask.is_some(), "ask");
-        say(settings.cache.store.is_some(), "cache");
         say(settings.list, "list");
         say(settings.speed > 0, "speed");
         say(settings.app_certificate != Checked::No, "app-certificate");
@@ -183,9 +240,10 @@ impl Live {
         }
         let counters = config.counters.iter().map(|counter| Counter::new(counter.rate)).collect();
         let lookup = Lookup::new(&config);
+        let stores = config.caches.iter().map(|store| Store::new(store.size, store.idle)).collect();
         let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
         let ports = Ports::new(&config, base, place)?;
-        Ok(Self { config, ports, firewalls, ready, counters, logs, lookup, shelf: Shelf::default(), machine })
+        Ok(Self { config, ports, firewalls, ready, counters, logs, lookup, stores, shelf: Shelf::default(), machine })
     }
 }
 
@@ -207,6 +265,8 @@ pub struct Setup {
     /// Applications whose address is only known when the request is.
     others: RefCell<HashMap<String, Rc<Group>>>,
     files: Files,
+    /// The pages of each store that this worker is asked for again and again.
+    near: Vec<OnceCell<Near<Made>>>,
     watches: Vec<RefCell<engine::Worker>>,
     #[expect(clippy::vec_box, reason = "each of them moves twice for every request")]
     pub inspections: RefCell<Vec<Box<Inspection>>>,
@@ -223,6 +283,7 @@ impl Setup {
             groups: live.config.groups.iter().map(|group| Rc::new(Group::new(group, &live.lookup))).collect(),
             others: RefCell::default(),
             files: Files::default(),
+            near: live.stores.iter().map(|_| OnceCell::new()).collect(),
             watches: live.firewalls.iter().map(|firewall| RefCell::new(firewall.worker())).collect(),
             inspections: RefCell::default(),
             log_lines: log::Lines::default(),
@@ -260,6 +321,11 @@ impl Setup {
         self.files.look(path, &self.live.shelf)
     }
 
+    /// A store of pages, and those of them that this worker holds.
+    pub fn store(&self, number: usize) -> (&Store, &Near<Made>) {
+        (&self.live.stores[number], self.near[number].get_or_init(Near::default))
+    }
+
     /// The group for an address that is written in a request or worked out from it.
     pub fn other(&self, address: String) -> Option<Rc<Group>> {
         if let Some(number) = self.config().groups.iter().position(|group| group.name == address) {
@@ -289,6 +355,9 @@ impl Setup {
                 sleep(Duration::from_secs(1)).await;
                 setup.log_lines.flush(&setup.live.logs);
                 let mut is_done = setup.files.tidy(here().now());
+                for near in setup.near.iter().filter_map(OnceCell::get) {
+                    is_done &= near.tidy(here().time());
+                }
                 let others: Vec<_> = setup.others.borrow().values().cloned().collect();
                 for member in setup.groups.iter().chain(&others).flat_map(|group| group.members()) {
                     is_done &= !member.look_after();

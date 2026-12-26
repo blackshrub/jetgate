@@ -22,24 +22,25 @@ fn those_who_wait_get_a_page_while_it_comes_in() {
     let site = Site::new(1 << 20, |_| ());
     let mut fill = site.fetch("/", "", NOW);
     let (ticket, calls) = site.wait("/", NOW);
-    assert!(ticket.coming(NOW).is_none());
-    assert!(fill.head(200, &head(8, ""), NOW));
-    assert_eq!(calls.count(), 1, "its first part is there");
+    assert!(fill.head(200, &head(12, ""), NOW));
+    assert!(ticket.coming(NOW).is_none() && calls.count() == 0, "there is nothing to send yet");
+    assert!(fill.piece(b"one "[..].into(), NOW));
+    assert_eq!(calls.count(), 1);
     let mut coming = ticket.coming(NOW).unwrap();
-    assert_eq!((coming.status(), coming.length(), coming.age(NOW + 3000)), (200, 8, 3));
-    assert!(coming.head().ends_with(b"Content-Length: 8\r\n"));
+    assert_eq!((coming.status(), coming.length(), coming.age(NOW + 3000)), (200, 12, 3));
+    assert!(coming.head().ends_with(b"Content-Length: 12\r\n"));
     let more = Calls::default();
-    coming.on_more(0, more.hook());
-    assert_eq!((text(&coming, 0), more.count()), ("later".into(), 0));
-    assert!(fill.piece(b"half"[..].into(), NOW));
-    assert_eq!((text(&coming, 0), text(&coming, 1), more.count()), ("half".into(), "later".into(), 1));
+    coming.on_more(1, more.hook());
+    assert_eq!((text(&coming, 0), text(&coming, 1), more.count()), ("one ".into(), "later".into(), 0));
+    assert!(fill.piece(b"two "[..].into(), NOW));
+    assert_eq!((text(&coming, 1), text(&coming, 2), more.count()), ("two ".into(), "later".into(), 1));
     // One who comes later sees all of it.
     let (late, _) = site.wait("/", NOW);
-    assert_eq!(text(&late.coming(NOW).unwrap(), 0), "half");
-    coming.on_more(1, more.hook());
-    assert!(fill.piece(b"rest"[..].into(), NOW));
+    assert_eq!(text(&late.coming(NOW).unwrap(), 0), "one ");
+    coming.on_more(2, more.hook());
+    assert!(fill.piece(b"last"[..].into(), NOW));
     assert!(fill.commit(NOW).is_some());
-    assert_eq!((text(&coming, 1), text(&coming, 2), more.count()), ("rest".into(), "end".into(), 2));
+    assert_eq!((text(&coming, 2), text(&coming, 3), more.count()), ("last".into(), "end".into(), 2));
     assert_eq!(kind(&ticket.again(NOW)), "fresh");
 }
 
@@ -68,9 +69,10 @@ fn a_purge_does_not_cut_off_those_who_send_a_page_already() {
     let site = Site::new(1 << 20, |_| ());
     let (mut fill, ticket) = (site.fetch("/", "", NOW), site.wait("/", NOW).0);
     fill.head(200, &head(8, ""), NOW);
+    assert!(fill.piece(b"half"[..].into(), NOW));
     let coming = ticket.coming(NOW).unwrap();
     site.store.purge(b"/");
-    assert!(fill.piece(b"half"[..].into(), NOW) && fill.piece(b"rest"[..].into(), NOW));
+    assert!(fill.piece(b"rest"[..].into(), NOW));
     assert!(fill.commit(NOW).is_none(), "it may be from before the purge");
     assert_eq!((text(&coming, 1), text(&coming, 2)), ("rest".into(), "end".into()));
     // Without them there is no reason to go on.
@@ -82,11 +84,12 @@ fn a_purge_does_not_cut_off_those_who_send_a_page_already() {
 
 #[test]
 fn another_form_or_an_unknown_length_is_waited_for_or_fetched() {
-    let site = Site::new(1 << 20, |_| ());
+    let site = Site::new(4 << 20, |_| ());
     let mut fill = site.fetch("/", "Accept-Language: de\r\n", NOW);
     let Found::Wait(german) = site.ask("/", "Accept-Language: de\r\n", NOW) else { panic!() };
     let Found::Wait(french) = site.ask("/", "Accept-Language: fr\r\n", NOW) else { panic!() };
     fill.head(200, &head(1, "Vary: Accept-Language\r\n"), NOW);
+    assert!(fill.piece(b"x"[..].into(), NOW));
     assert!(german.coming(NOW).is_some() && french.coming(NOW).is_none());
     assert_eq!(kind(&french.again(NOW)), "fetch", "not one to wait for");
     let mut fill = site.fetch("/chunks", "", NOW);
@@ -94,9 +97,9 @@ fn another_form_or_an_unknown_length_is_waited_for_or_fetched() {
     assert!(fill.head(200, MINUTE.as_bytes(), NOW) && fill.coming().is_none());
     assert_eq!((calls.count(), ticket.coming(NOW).is_none()), (0, true));
     // Many small pieces become a few large ones.
-    (0..100).for_each(|_| assert!(fill.piece([b'x'; 1000][..].into(), NOW)));
+    (0..100).for_each(|_| assert!(fill.piece([b'x'; 3000][..].into(), NOW)));
     let page = fill.commit(NOW).unwrap();
-    assert_eq!((page.pieces().len(), page.length(), calls.count()), (2, 100_000, 1));
+    assert_eq!((page.pieces().len(), page.length(), calls.count()), (2, 300_000, 1));
 }
 
 #[test]

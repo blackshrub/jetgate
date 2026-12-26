@@ -479,3 +479,30 @@ fn without_the_port_there_is_no_http3() {
     has(&said, &[&line, &format!("listening on {address}\n")]);
     assert_eq!(told(&server, "site.test", &["site.test"]), [None]);
 }
+
+#[test]
+fn pages_from_the_cache_come_over_http3_too() {
+    let application = Application::start();
+    let lines = format!("cache 1m\nheader X-Cache {{cache}}\napp http://{}", application.address);
+    let server = two_sites(&lines, "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    let sizes = [("/bytes/0", 0), ("/bytes/500", 500), ("/bytes/900000", 900_000), ("/chunks/300000", 300_000)];
+    for (path, size) in sizes {
+        for wanted in ["MISS", "HIT"] {
+            let stream = client.get(path);
+            let answer = client.answer(stream);
+            assert_eq!((answer.status(), answer.field("x-cache"), answer.body.len()), ("200", wanted, size), "{path}");
+            assert!(answer.body == body(size) && answer.is_over && answer.reset.is_none());
+        }
+        let stream = client.ask("HEAD", path, &[], true);
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), answer.field("content-length"), answer.body.len()), ("200", &*size.to_string(), 0));
+        if size > 0 {
+            let stream = client.ask("GET", path, &[("range", "bytes=100-299")], true);
+            let answer = client.answer(stream);
+            assert_eq!((answer.status(), answer.field("content-length")), ("206", "200"));
+            assert!(answer.body == body(size)[100..300]);
+        }
+    }
+    assert_eq!(application.seen.lock().unwrap().len(), sizes.len());
+}

@@ -38,6 +38,7 @@ pub struct Ports {
 }
 
 /// What is known about an encrypted connection.
+#[derive(Clone)]
 pub struct Secure {
     /// The site whose certificate the visitor has seen.
     pub site: usize,

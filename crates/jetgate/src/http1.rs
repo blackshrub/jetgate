@@ -5,13 +5,14 @@ use crate::{
     http2,
     known::Visitor,
     part::{Part, Text},
-    runtime::here,
-    server,
+    reuse::Reused,
+    runtime::{Turn, here},
+    server::{self, Counted},
     setup::Setup,
     socket::{self, Socket, Source},
 };
 use config::model;
-use std::{io, mem, ops::Range, os::fd::RawFd, time::Duration};
+use std::{io, mem, ops::Range, os::fd::RawFd, rc::Rc, time::Duration};
 
 /// What a client says first that speaks HTTP/2.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n";
@@ -78,7 +79,7 @@ pub struct Client {
 }
 
 /// Answers the requests of a client until it leaves. The start of the first one may have come already.
-pub async fn serve(socket: Socket, visitor: Visitor, held: Part) {
+pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> impl Future<Output = ()> {
     let mut client = Client {
         socket,
         held,
@@ -91,42 +92,47 @@ pub async fn serve(socket: Socket, visitor: Visitor, held: Part) {
         times: server::current().map_or_else(Times::default, |setup| Times::new(setup.times(visitor.listener))),
         sent: (0, 0),
     };
-    let mut seen = 0;
-    limit(client.times.idle.max(client.times.head));
-    while client.keep_alive {
-        if client.held.len() <= seen {
-            match client.socket.receive().await {
-                Ok(part) if part.is_empty() => return,
-                Ok(part) if client.held.is_empty() => client.held = part,
-                Ok(part) => client.held.append(&part),
-                Err(_) => break,
+    // There may be very many who only wait, so this holds just what has to last from one request to the next.
+    async move {
+        let mut seen = 0;
+        limit(client.times.idle.max(client.times.head));
+        while client.keep_alive {
+            if client.held.len() <= seen {
+                match client.socket.receive().await {
+                    Ok(part) if part.is_empty() => return,
+                    Ok(part) if client.held.is_empty() => client.held = part,
+                    Ok(part) => client.held.append(&part),
+                    Err(_) => break,
+                }
             }
-        }
-        if client.held.starts_with(PREFACE) && visitor.requests.get() == 0 {
-            // It speaks HTTP/2 without having asked. That takes more memory, which the others should not have to carry.
-            return Box::pin(http2::serve(client.socket, visitor, client.held)).await;
-        }
-        // Whoever waits for a request does not hold on to an old configuration.
-        let Some(setup) = server::current() else { return };
-        let Some(plan) = client.read_head(&setup, &visitor) else {
-            if mem::replace(&mut seen, client.held.len()) == 0 {
-                limit(client.times.head);
+            Turn::to_begin(1).await;
+            if client.held.starts_with(PREFACE) && visitor.requests.get() == 0 {
+                // It speaks HTTP/2 without having asked.
+                here().spawn(http2::serve(client.socket, visitor, client.held, counted));
+                return;
             }
-            continue;
-        };
-        seen = 0;
-        if exchange::run(&setup, &mut exchange::Client::One(&mut client), plan).await.is_err() {
-            // An answer that ends early must not look complete.
-            return;
+            // Whoever waits for a request does not hold on to an old configuration.
+            let Some(setup) = server::current() else { return };
+            let Some(plan) = client.read_head(&setup, &visitor) else {
+                if mem::replace(&mut seen, client.held.len()) == 0 {
+                    limit(client.times.head);
+                }
+                continue;
+            };
+            seen = 0;
+            if Reused::new(exchange::run(&setup, &mut exchange::Client::One(&mut client), plan)).await.is_err() {
+                // An answer that ends early must not look complete.
+                return;
+            }
+            limit(client.times.idle);
         }
-        limit(client.times.idle);
+        let _ = Reused::new(client.leave()).await;
     }
-    let _ = client.leave().await;
 }
 
 impl Client {
     /// Reads a head if it is complete, and has it judged.
-    fn read_head<'s>(&mut self, setup: &'s Setup, visitor: &'s Visitor) -> Option<Box<Plan<'s>>> {
+    fn read_head<'s>(&mut self, setup: &'s Rc<Setup>, visitor: &'s Visitor) -> Option<Reused<Plan<'s>>> {
         visitor.requests.set(visitor.requests.get() + 1);
         let mut fields = http::Fields::new();
         let status = match http::request(&self.held, &mut fields) {
@@ -338,5 +344,18 @@ impl Client {
         here().limit(LINGER);
         while !self.socket.receive().await?.is_empty() {}
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_that_waits_is_small() {
+        fn size<F: Future>(_: impl Fn(Socket, Visitor, Part, Counted) -> F) -> usize {
+            size_of::<F>()
+        }
+        assert!(size(serve) <= 352, "{}", size(serve));
     }
 }

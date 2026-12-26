@@ -23,6 +23,7 @@ use std::{
 use tls::Identity;
 
 /// What is known about a connection.
+#[derive(Clone)]
 pub struct Visitor {
     /// Where it comes from, and the address that it reached.
     pub peer: SocketAddr,
@@ -59,7 +60,7 @@ pub struct Reply {
 }
 
 pub struct Known<'s> {
-    pub setup: &'s Setup,
+    pub setup: &'s Rc<Setup>,
     pub visitor: &'s Visitor,
     pub site: &'s Site,
     pub area: &'s Area,
@@ -107,8 +108,26 @@ pub struct Known<'s> {
     /// Header lines that belong to the answer, whoever gives it.
     pub extra: Vec<u8>,
     pub reply: Reply,
+    /// What the store of pages has done for it, in the words that nginx uses.
+    pub cache: &'static str,
     depth: Cell<u8>,
 }
+
+/// With these a visitor asks for a part, or only for something that is new.
+pub const CONDITIONS: [&str; 6] = ["range", "if-range", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since"];
+
+pub fn is_condition(name: &str) -> bool {
+    CONDITIONS.iter().any(|condition| condition.eq_ignore_ascii_case(name))
+}
+
+const CONDITION_MARKS: u64 = {
+    let (mut marks, mut n) = (0, 0);
+    while n < CONDITIONS.len() {
+        marks |= http::mark(CONDITIONS[n].as_bytes());
+        n += 1;
+    }
+    marks
+};
 
 /// The path without `//`, `/./`, `/../` and `%XX`. The inner one is nothing if it was like that. Nothing at all: it leads out of the
 /// site, or has something in it that no path may have.
@@ -201,7 +220,7 @@ pub fn host(name: &[u8]) -> Vec<u8> {
 
 impl<'s> Known<'s> {
     /// A request of which nothing can be read.
-    pub fn nothing(setup: &'s Setup, visitor: &'s Visitor, site: &'s Site) -> Self {
+    pub fn nothing(setup: &'s Rc<Setup>, visitor: &'s Visitor, site: &'s Site) -> Self {
         let mut head = Bytes::new();
         head.extend_from_slice(b"  \r\n\r\n");
         Self {
@@ -238,6 +257,7 @@ impl<'s> Known<'s> {
             answer_lines: Vec::new(),
             extra: Vec::new(),
             reply: Reply::default(),
+            cache: "",
             depth: Cell::new(0),
         }
     }
@@ -262,6 +282,16 @@ impl<'s> Known<'s> {
 
     pub fn method(&self) -> &[u8] {
         if self.gets && !self.is_head() { b"GET" } else { &self.head[..self.method] }
+    }
+
+    /// The visitor wants the whole, whatever has become of it.
+    pub fn is_plain(&self) -> bool {
+        self.names & CONDITION_MARKS == 0 || CONDITIONS.iter().all(|name| self.header(name.as_bytes()).next().is_none())
+    }
+
+    /// All header lines, and the empty one at the end.
+    pub fn lines(&self) -> &[u8] {
+        &self.head[self.places.first()..]
     }
 
     /// The path and the query as the visitor has sent them.
@@ -551,6 +581,7 @@ impl<'s> Known<'s> {
             Value::TimeUnix => return seconds(clock::since_1970(), out),
             Value::Connection => return write(out, self.visitor.number),
             Value::ConnectionRequests => return write(out, self.visitor.requests.get()),
+            Value::Cache => self.cache.as_bytes(),
             Value::App | Value::AppAddress => self.reply.name().as_bytes(),
             Value::AppPort => self.reply.name().rsplit_once(':').map_or("", |(_, port)| port).as_bytes(),
             Value::AppStatus if self.reply.status > 0 => return write(out, self.reply.status),

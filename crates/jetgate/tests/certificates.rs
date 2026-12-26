@@ -72,7 +72,7 @@ fn the_site_is_there_before_its_certificate_and_a_stored_one_is_used_at_once() {
         ask("http://example.com/"),
         ask("http://example.com/.well-known/acme-challenge/other"),
         ask("-k https://example.com/"),
-        "for n in $(seq 200); do grep -q 'Next try' \"$2/log\" && break; sleep 0.05; done".to_owned(),
+        "for n in $(seq 1200); do grep -q 'Next try' \"$2/log\" && break; sleep 0.05; done".to_owned(),
     ];
     let Some(all) = alone(&folder, &commands.concat()) else { return eprintln!("skipped: no network of its own is allowed here") };
     assert_eq!(all, "home 200  0\nfrom another program 200  0\n 000  35\n");

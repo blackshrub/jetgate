@@ -7,10 +7,12 @@ use crate::{
     datagram::Message,
     epoll::{self, Epoll, Job},
     part::{Part, Text},
+    reuse::Reused,
     slab::Slab,
 };
 use io_uring::{IoUring, cqueue, opcode, squeue, types};
 use std::{
+    alloc::{self, Layout},
     cell::{Cell, RefCell},
     collections::VecDeque,
     future::{Future, poll_fn},
@@ -20,6 +22,14 @@ use std::{
     os::fd::{AsRawFd, RawFd},
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{
+            AtomicBool,
+            Ordering::{Acquire, Release},
+        },
+    },
     task::{Context, Poll, Waker},
     time::Duration,
 };
@@ -32,12 +42,23 @@ const AHEAD: usize = 8;
 /// How many pieces of memory for texts are kept for later, and how large they may be.
 const KEPT: usize = 64;
 const KEPT_SIZE: usize = 32 * 1024;
+/// The same for all other memory. Its sizes are rounded up to the next step, so that few of them are enough for everything.
+const STEP: usize = 64;
+const STEPS: usize = 96;
+/// So much that is new may begin before the kernel is called again. An answer costs one, a handshake much more. With fewer at a
+/// time, the application falls asleep between them, and to wake it costs more than the wait saves.
+const NEW: u32 = 128;
+/// How many rounds may pass without a free buffer.
+const PATIENCE: u8 = 2;
 /// How exact time limits are, in milliseconds.
 const TICK: u64 = 250;
 const SLOTS: u64 = 256;
 const NEVER: u64 = u64::MAX;
 /// `IORING_RECVSEND_POLL_FIRST`: nothing can be there yet, so wait without looking.
 const WAIT_FIRST: u16 = 1;
+
+/// Tells a worker that one of its tasks is called.
+const WAKE: u32 = 0xff_ffff;
 
 // What a completion is about. Zero stands for an operation, whose number follows.
 const IGNORED: u64 = 1;
@@ -69,6 +90,39 @@ pub fn keep_text(mut text: Vec<u8>) {
             texts.push(text);
         }
     }
+}
+
+/// The size that memory for this has, and where it is kept.
+fn rounded(layout: Layout) -> (Layout, Option<usize>) {
+    let steps = layout.size().div_ceil(STEP);
+    let place = (1..=STEPS).contains(&steps).then(|| steps - 1);
+    let size = if place.is_some() { steps * STEP } else { layout.size() };
+    // It only fails for sizes that no value can have.
+    (Layout::from_size_align(size.max(1), layout.align().max(16)).unwrap_or(layout), place.filter(|_| layout.align() <= 16))
+}
+
+/// Memory for anything else, used if there is some.
+pub fn spare_room(layout: Layout) -> NonNull<u8> {
+    let (layout, place) = rounded(layout);
+    let spare = HERE.get().zip(place).and_then(|(runtime, place)| runtime.rooms.borrow_mut()[place].pop());
+    // SAFETY: the size is not zero.
+    spare.unwrap_or_else(|| NonNull::new(unsafe { alloc::alloc(layout) }).unwrap_or_else(|| alloc::handle_alloc_error(layout)))
+}
+
+/// Keeps such memory for the next one that needs as much.
+///
+/// # Safety
+/// It must have come from `spare_room` with the same layout, and nobody may use it any more.
+pub unsafe fn keep_room(room: NonNull<u8>, layout: Layout) {
+    let (layout, place) = rounded(layout);
+    if let Some((runtime, place)) = HERE.get().zip(place) {
+        let mut rooms = runtime.rooms.borrow_mut();
+        if rooms[place].len() < KEPT {
+            return rooms[place].push(room);
+        }
+    }
+    // SAFETY: it was allocated with this layout.
+    unsafe { alloc::dealloc(room.as_ptr(), layout) };
 }
 
 /// What the kernel can be asked for.
@@ -117,7 +171,10 @@ pub enum Ask {
 /// What the kernel uses until an operation is finished.
 pub enum Keep {
     Nothing,
-    Part(Part),
+    /// Gone as soon as it was sent. The connection may wait for a long time then, and must not hold a buffer that others need.
+    Part(#[expect(dead_code, reason = "only kept")] Part),
+    /// Whoever sends it may want it back: see `take_back`.
+    Request(Part),
     /// Memory that it writes into.
     Room(Text),
     Address(#[expect(dead_code, reason = "only kept")] Box<libc::sockaddr_storage>),
@@ -127,7 +184,7 @@ pub enum Keep {
 
 struct Task {
     /// Not here while it runs.
-    future: Option<Pin<Box<dyn Future<Output = ()>>>>,
+    future: Option<Reused<dyn Future<Output = ()>>>,
     /// The tick at which its time is up.
     due: u64,
     /// The tick at which the wheel looks at it.
@@ -167,18 +224,26 @@ pub struct Runtime {
     spare: Cell<Vec<u32>>,
     /// The task that runs.
     current: Cell<u32>,
+    /// Those who wait for their turn to begin something new, the one whose turn it is, and what may still begin now.
+    newcomers: RefCell<VecDeque<u32>>,
+    called: Cell<u32>,
+    places: Cell<u32>,
     operations: RefCell<Slab<Operation>>,
     /// What the kernel is asked for with the next call.
     queue: RefCell<Vec<squeue::Entry>>,
     /// What epoll is asked for instead, where there is no io_uring.
     jobs: Option<&'static RefCell<Vec<Job>>>,
     buffers: RefCell<Buffers>,
-    /// Those that found no buffer, for each kind.
-    starving: [RefCell<Vec<u32>>; 3],
+    /// Those that found no buffer, for each kind, and for how many rounds there has been none.
+    starving: [RefCell<VecDeque<u32>>; 3],
+    hungry: [Cell<u8>; 3],
+    has_no_buffers: Cell<bool>,
     texts: RefCell<Vec<Vec<u8>>>,
-    /// Milliseconds since the system started, and seconds since 1970.
+    /// The first ones have one step, the next ones two, and so on.
+    rooms: RefCell<[Vec<NonNull<u8>>; STEPS]>,
+    /// Milliseconds since the system started, and since 1970.
     now: Cell<u64>,
-    second: Cell<u64>,
+    time: Cell<u64>,
     wheel: RefCell<Wheel>,
     pause: Cell<types::Timespec>,
     listen: fn(u32, i32, bool),
@@ -203,14 +268,20 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         later: RefCell::default(),
         spare: Cell::default(),
         current: Cell::new(NOBODY),
+        newcomers: RefCell::default(),
+        called: Cell::new(NOBODY),
+        places: Cell::new(NEW),
         operations: RefCell::default(),
         queue: RefCell::default(),
         jobs,
         buffers: RefCell::new(buffers),
         starving: Default::default(),
+        hungry: Default::default(),
+        has_no_buffers: Cell::new(false),
         texts: RefCell::default(),
+        rooms: RefCell::new([const { Vec::new() }; STEPS]),
         now: Cell::new(0),
-        second: Cell::new(0),
+        time: Cell::new(0),
         wheel: RefCell::new(Wheel { slots: (0..SLOTS).map(|_| Vec::new()).collect(), seen: 0, calls: Vec::new() }),
         pause: Cell::new(types::Timespec::new()),
         listen,
@@ -257,7 +328,6 @@ pub fn run(listen: Listen, gets_datagrams: bool, start: impl FnOnce()) -> io::Re
         for event in &mut completions {
             runtime.complete(event.user_data(), event.result(), event.flags());
         }
-        runtime.feed();
     }
 }
 
@@ -274,7 +344,6 @@ fn run_with_epoll(listen: Listen, gets_datagrams: bool, start: impl FnOnce()) ->
         runtime.resume();
         runtime.look_at_clocks();
         done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
-        runtime.feed();
     }
 }
 
@@ -291,9 +360,9 @@ pub fn clock(which: libc::clockid_t) -> libc::timespec {
 
 impl Runtime {
     fn look_at_clocks(&self) {
-        let since_start = clock(libc::CLOCK_MONOTONIC_COARSE);
-        self.now.set(since_start.tv_sec as u64 * 1000 + since_start.tv_nsec as u64 / 1_000_000);
-        self.second.set(clock(libc::CLOCK_REALTIME_COARSE).tv_sec as u64);
+        let millis = |time: libc::timespec| time.tv_sec as u64 * 1000 + time.tv_nsec as u64 / 1_000_000;
+        self.now.set(millis(clock(libc::CLOCK_MONOTONIC_COARSE)));
+        self.time.set(millis(clock(libc::CLOCK_REALTIME_COARSE)));
     }
 
     /// Milliseconds since some fixed time. Exact to a few of them.
@@ -301,9 +370,14 @@ impl Runtime {
         self.now.get()
     }
 
+    /// Milliseconds since 1970. Exact to a few of them.
+    pub fn time(&self) -> u64 {
+        self.time.get()
+    }
+
     /// Seconds since 1970.
     pub fn second(&self) -> u64 {
-        self.second.get()
+        self.time.get() / 1000
     }
 
     // Tasks.
@@ -320,7 +394,20 @@ impl Runtime {
                 break;
             }
         }
-        self.ready.borrow().is_empty() && self.later.borrow().is_empty()
+        while self.places.get() > 0
+            && let Some(task) = self.pop_newcomer()
+        {
+            self.called.set(task);
+            self.poll(task);
+        }
+        self.called.set(NOBODY);
+        self.places.set(NEW);
+        let is_done = self.feed() && self.newcomers.borrow().is_empty();
+        is_done && self.ready.borrow().is_empty() && self.later.borrow().is_empty()
+    }
+
+    fn pop_newcomer(&self) -> Option<u32> {
+        self.newcomers.borrow_mut().pop_front()
     }
 
     /// Lets those go on that have waited for a call of the kernel.
@@ -330,7 +417,7 @@ impl Runtime {
 
     /// Starts a task. It runs for the first time when the present one waits.
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> u32 {
-        let task = Task { future: Some(Box::pin(future)), due: NEVER, looked: NEVER, expired: false };
+        let task = Task { future: Some(Reused::new(future).into_task()), due: NEVER, looked: NEVER, expired: false };
         let number = self.tasks.borrow_mut().insert(task);
         self.ready.borrow_mut().push(number);
         number
@@ -339,7 +426,7 @@ impl Runtime {
     fn poll(&self, number: u32) {
         let Some(mut future) = self.tasks.borrow_mut().get_mut(number).and_then(|task| task.future.take()) else { return };
         let outer = self.current.replace(number);
-        let result = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut Context::from_waker(Waker::noop()))));
+        let result = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut future).poll(&mut Context::from_waker(Waker::noop()))));
         if matches!(result, Ok(Poll::Pending)) {
             self.tasks.borrow_mut()[number].future = Some(future);
         } else {
@@ -510,7 +597,7 @@ impl Runtime {
         self.ring
     }
 
-    /// Tells another worker something: 24 bits of `what`, and a value.
+    /// Tells another worker something: 24 bits of `what`, but not all of them ones, and a value.
     pub fn tell(&self, ring: RawFd, what: u32, value: i32) {
         let (heard, unheard) = (tag(HEARD, what, value as u32), tag(UNHEARD, what, value as u32));
         if let Some(jobs) = self.jobs {
@@ -524,11 +611,17 @@ impl Runtime {
         match tag >> 56 {
             0 => {}
             TIME if result == -libc::ETIME => return self.turn(),
+            HEARD if tag >> 32 & 0xff_ffff == u64::from(WAKE) => return self.wake(tag as u32),
+            // The worker is gone, and its tasks with it.
+            UNHEARD if tag >> 32 & 0xff_ffff == u64::from(WAKE) => return,
             HEARD => return (self.listen)((tag >> 32) as u32 & 0xff_ffff, tag as i32, true),
             UNHEARD => return (self.listen)((tag >> 32) as u32 & 0xff_ffff, tag as i32, false),
             _ => return,
         }
         let number = tag as u32;
+        if let Some(id) = cqueue::buffer_select(flags) {
+            self.buffers.borrow_mut().count(id);
+        }
         let mut operations = self.operations.borrow_mut();
         let Some(operation) = operations.get_mut(number) else { return };
         operation.finished = !cqueue::more(flags);
@@ -548,7 +641,10 @@ impl Runtime {
             }
         }
         let waiting = mem::replace(&mut operation.waiting, NOBODY);
+        let is_sent = operation.finished && matches!(operation.keep, Keep::Part(_));
+        let sent = if is_sent { mem::replace(&mut operation.keep, Keep::Nothing) } else { Keep::Nothing };
         drop(operations);
+        drop(sent);
         if waiting != NOBODY {
             self.poll(waiting);
         }
@@ -569,22 +665,73 @@ impl Runtime {
         self.buffers.borrow_mut().give_back(id);
     }
 
-    /// Has the current task called again when there may be a buffer for it.
+    /// Has the current task called again when there is a buffer for it, or when it has to go on without one.
     pub fn starve(&self, kind: Kind) {
-        self.starving[kind as usize].borrow_mut().push(self.current.get());
+        self.starving[kind as usize].borrow_mut().push_back(self.current.get());
     }
 
-    /// Lets those that found no buffer ask again. Their number is how many were missing.
-    fn feed(&self) {
+    /// Whether whoever wants to receive has to do so without a buffer.
+    pub fn has_no_buffers(&self) -> bool {
+        self.has_no_buffers.get()
+    }
+
+    /// Lets as many of those that found no buffer ask again as there are free ones. Returns whether none of them is left.
+    fn feed(&self) -> bool {
         for kind in Kind::ALL {
-            let missing = self.starving[kind as usize].borrow().len();
-            if missing == 0 || !self.buffers.borrow_mut().grow(kind, missing) {
+            let starving = &self.starving[kind as usize];
+            let count = starving.borrow().len();
+            if count == 0 {
                 continue;
             }
-            for task in self.starving[kind as usize].take() {
-                self.poll(task);
+            let free = self.buffers.borrow_mut().find(kind, count);
+            // Those in use come back in the next round, unless they belong to slow connections, for which nobody should wait.
+            let hungry = &self.hungry[kind as usize];
+            hungry.set(if free == 0 { hungry.get() + 1 } else { 0 });
+            let is_stuck = hungry.get() > PATIENCE;
+            if is_stuck {
+                hungry.set(0);
             }
+            self.has_no_buffers.set(is_stuck);
+            for _ in 0..if is_stuck { count } else { free.min(count) } {
+                let task = starving.borrow_mut().pop_front();
+                task.into_iter().for_each(|task| self.poll(task));
+            }
+            self.has_no_buffers.set(false);
         }
+        self.starving.iter().all(|starving| starving.borrow().is_empty())
+    }
+}
+
+/// Waits for the turn to begin something new that costs so much. What has begun before goes first: it is over sooner then, and
+/// others can have its memory and its connection to the application. However many come at once, only a few are under way.
+pub struct Turn {
+    cost: u32,
+    is_waiting: bool,
+}
+
+impl Turn {
+    pub fn to_begin(cost: u32) -> Self {
+        Self { cost, is_waiting: false }
+    }
+}
+
+impl Future for Turn {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, _: &mut Context) -> Poll<()> {
+        let runtime = here();
+        let current = runtime.current.get();
+        let mut newcomers = runtime.newcomers.borrow_mut();
+        let is_free = !self.is_waiting && runtime.places.get() > 0 && newcomers.is_empty();
+        if is_free || runtime.called.get() == current {
+            runtime.called.set(NOBODY);
+            runtime.places.set(runtime.places.get().saturating_sub(self.cost));
+            return Poll::Ready(());
+        }
+        if !mem::replace(&mut self.is_waiting, true) {
+            newcomers.push_back(current);
+        }
+        Poll::Pending
     }
 }
 
@@ -619,13 +766,13 @@ impl Asked {
         here().operations.borrow()[self.number].result.is_some()
     }
 
-    /// The part that a finished operation has kept.
+    /// The request that a finished operation has sent.
     pub fn take_back(self) -> Part {
         let operation = &mut here().operations.borrow_mut()[self.number];
         if !operation.finished {
             return Part::EMPTY;
         }
-        if let Keep::Part(part) = mem::replace(&mut operation.keep, Keep::Nothing) { part } else { Part::EMPTY }
+        if let Keep::Request(part) = mem::replace(&mut operation.keep, Keep::Nothing) { part } else { Part::EMPTY }
     }
 
     /// The memory that a finished operation has written this much into.
@@ -682,6 +829,37 @@ impl Drop for Asked {
         drop(operations);
         drop(done);
         first.into_iter().chain(more).for_each(|(result, flags)| runtime.waste(accepts, result, flags));
+    }
+}
+
+/// Something that any worker can call the task for that has made it.
+pub struct Call(Arc<AtomicBool>);
+
+/// A call, and what makes it.
+pub fn call() -> (Call, impl FnOnce() + Send + 'static) {
+    let has_come = Arc::new(AtomicBool::new(false));
+    let (ring, task, flag) = (here().ring, here().current(), has_come.clone());
+    let make = move || {
+        flag.store(true, Release);
+        // Whoever is no worker cannot wake anybody. Those who wait look again when their time is up.
+        match HERE.get() {
+            Some(runtime) if runtime.ring == ring => runtime.wake(task),
+            Some(runtime) => runtime.tell(ring, WAKE, task as i32),
+            None => {}
+        }
+    };
+    (Call(has_come), make)
+}
+
+impl Call {
+    /// Waits for it, as long as the task may wait.
+    pub async fn wait(&self) -> io::Result<()> {
+        poll_fn(|_| match self.0.load(Acquire) {
+            true => Poll::Ready(Ok(())),
+            false if here().is_late() => Poll::Ready(Err(ErrorKind::TimedOut.into())),
+            false => Poll::Pending,
+        })
+        .await
     }
 }
 
@@ -755,5 +933,79 @@ impl Bell {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::socket::Socket;
+    use std::{
+        io::Write,
+        os::{fd::IntoRawFd, unix::net::UnixStream},
+        sync::mpsc,
+        thread,
+    };
+
+    /// Has a worker of its own do this, first with a ring and then without, and returns what it says.
+    fn in_both<T: Send + 'static, F: Future<Output = T> + 'static>(what: fn() -> F) -> [T; 2] {
+        [true, false].map(|has_ring| {
+            let (say, heard) = mpsc::channel();
+            let start = move || _ = here().spawn(async move { say.send(what().await).unwrap() });
+            // It runs until the process ends.
+            thread::spawn(move || if has_ring { run(|_, _, _| (), false, start) } else { run_with_epoll(|_, _, _| (), false, start) });
+            heard.recv_timeout(Duration::from_secs(60)).expect("nothing was said in time")
+        })
+    }
+
+    fn pair() -> (UnixStream, Socket) {
+        let (other, own) = UnixStream::pair().unwrap();
+        own.set_nonblocking(true).unwrap();
+        (other, Socket::accepted(own.into_raw_fd()))
+    }
+
+    #[test]
+    fn a_connection_that_waits_holds_no_buffer() {
+        async fn answer_all() -> bool {
+            let before = here().buffers.borrow().made(Kind::Short);
+            let mut pairs: Vec<_> = (0..5 * before).map(|_| pair()).collect();
+            for (other, own) in &mut pairs {
+                other.write_all(b"What?").unwrap();
+                let part = own.receive().await.unwrap();
+                assert!(part.is_lent());
+                own.send(part, false).await.unwrap();
+                while own.is_sending() {
+                    give_way().await;
+                }
+            }
+            here().buffers.borrow().made(Kind::Short) == before
+        }
+        assert_eq!(in_both(answer_all), [true; 2]);
+    }
+
+    #[test]
+    fn receives_when_all_buffers_are_in_use() {
+        async fn keep_all() -> (bool, bool, bool) {
+            const LENGTH: usize = 6 << 20;
+            let (mut other, own) = pair();
+            let bytes: Vec<u8> = (0..LENGTH as u32 / 4).flat_map(u32::to_le_bytes).collect();
+            let sent = bytes.clone();
+            thread::spawn(move || {
+                other.write_all(&sent).unwrap();
+                other
+            });
+            let (mut parts, mut came) = (Vec::new(), 0);
+            while came < LENGTH {
+                parts.push(own.receive().await.unwrap());
+                came += parts.last().map_or(0, |part| part.len());
+            }
+            let had_own_memory = parts.iter().any(|part| !part.is_lent());
+            let is_whole = parts.iter().flat_map(|part| part.iter()).eq(&bytes);
+            drop(parts);
+            let (mut other, own) = pair();
+            other.write_all(b"What?").unwrap();
+            (had_own_memory, is_whole, own.receive().await.unwrap().is_lent())
+        }
+        assert_eq!(in_both(keep_all), [(true, true, true); 2]);
     }
 }
