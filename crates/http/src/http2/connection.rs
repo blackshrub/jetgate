@@ -1164,4 +1164,200 @@ mod tests {
         client.server.respond(3, 200, NONE, true);
         assert!(client.server.is_finished());
     }
+
+    #[test]
+    fn ends_the_connection_after_an_error() {
+        let mut headers = Client::new(LIMITS).request(7, "GET", &[]);
+        headers[4] = 0;
+        use Code::*;
+        let cases = [
+            (frame(DATA, 0, 0, b"a"), Protocol),
+            (frame(DATA, 0, 7, b"a"), Protocol),
+            (frame(DATA, 0, 3, b"a"), StreamClosed),
+            (frame(DATA, 0, 5, b"a"), StreamClosed),
+            (frame(DATA, PADDED, 1, &[1]), Protocol),
+            (frame(DATA, PADDED, 1, &[]), FrameSize),
+            (frame(DATA, 0, 1, &[0; MAX_FRAME + 1]), FrameSize),
+            (frame(HEADERS, 5, 0, &[0x82]), Protocol),
+            (frame(HEADERS, 5, 2, &[0x82]), Protocol),
+            (frame(HEADERS, 5, 3, &[0x82]), StreamClosed),
+            (frame(HEADERS, 5, 5, &[0x82]), StreamClosed),
+            (frame(HEADERS, 5, 7, &[0x80]), Compression),
+            (frame(HEADERS, 5 | PADDED, 7, &[]), FrameSize),
+            (frame(HEADERS, 5 | PADDED, 7, &[2, 0x82]), Protocol),
+            (frame(HEADERS, 5 | WITH_PRIORITY, 7, &[0; 4]), FrameSize),
+            (frame(HEADERS, 5 | WITH_PRIORITY, 7, &[0, 0, 0, 7, 0]), Protocol),
+            ([headers.clone(), frame(PING, 0, 0, &[0; 8])].concat(), Protocol),
+            ([headers, frame(CONTINUATION, END_HEADERS, 9, &[])].concat(), Protocol),
+            (frame(CONTINUATION, END_HEADERS, 1, &[]), Protocol),
+            (frame(PRIORITY, 0, 7, &[0; 4]), FrameSize),
+            (frame(PRIORITY, 0, 7, &[0, 0, 0, 7, 0]), Protocol),
+            (frame(RST_STREAM, 0, 1, &[0; 3]), FrameSize),
+            (frame(RST_STREAM, 0, 7, &[0; 4]), Protocol),
+            (frame(SETTINGS, 0, 1, &[]), Protocol),
+            (frame(SETTINGS, 0, 0, &[0; 5]), FrameSize),
+            (frame(SETTINGS, ACK, 0, &[0; 6]), FrameSize),
+            (setting(ENABLE_PUSH, 2), Protocol),
+            (setting(INITIAL_WINDOW_SIZE, MAX_WINDOW + 1), FlowControl),
+            (setting(MAX_FRAME_SIZE, 1 << 24), Protocol),
+            (frame(PUSH_PROMISE, 4, 1, &[0; 5]), Protocol),
+            (frame(PING, 0, 0, &[0; 7]), FrameSize),
+            (frame(PING, 0, 1, &[0; 8]), Protocol),
+            (frame(GOAWAY, 0, 0, &[0; 7]), FrameSize),
+            (frame(WINDOW_UPDATE, 0, 1, &[0; 3]), FrameSize),
+            (window_update(1, 0), Protocol),
+            (window_update(7, 1), Protocol),
+            (window_update(0, MAX_WINDOW), FlowControl),
+            ([window_update(1, MAX_WINDOW - FIRST_WINDOW), setting(INITIAL_WINDOW_SIZE, FIRST_WINDOW + 1)].concat(), FlowControl),
+        ];
+        for (number, (input, code)) in cases.into_iter().enumerate() {
+            let mut client = Client::new(LIMITS);
+            client.open(1, "POST", &[]);
+            client.open(3, "GET", &[]);
+            client.open(5, "GET", &[]);
+            client.server.respond(5, 200, NONE, true);
+            let error = client.receive(&input).unwrap_err();
+            assert_eq!(error.code, code, "case {number}: {}", error.reason);
+            assert!(client.output().last().unwrap().ends_with(&format!(" {}", code as u32)));
+            assert_eq!((client.receive(&input), client.server.is_finished(), client.output()), (Err(error), true, vec![]));
+        }
+    }
+
+    #[test]
+    fn resets_broken_requests() {
+        let mut client = Client::new(Limits { streams: 3, ..LIMITS });
+        client.give(&frame(HEADERS, 5, 1, &[0x82]));
+        client.open(3, "GET", &[("content-length", "3")]);
+        assert!(client.events().is_empty());
+        let cases = [
+            frame(DATA, 0, 5, b"abcd"),
+            frame(DATA, END_STREAM, 7, b"ab"),
+            [frame(DATA, 0, 9, b"abc"), frame(HEADERS, END_HEADERS, 9, &[])].concat(),
+            [frame(DATA, 0, 11, b"abc"), frame(HEADERS, 5, 11, &[0x82])].concat(),
+        ];
+        for (rest, stream) in cases.iter().zip([5, 7, 9, 11]) {
+            client.open(stream, "POST", &[("content-length", "3")]);
+            client.give(rest);
+            assert_eq!(*client.events().last().unwrap(), format!("reset {stream}"));
+        }
+        assert_eq!(client.output(), [1, 3, 5, 7, 9, 11].map(|stream| format!("RST_STREAM {stream} 0 1")));
+
+        client.open(13, "POST", &[]);
+        client.give(&frame(DATA, 0, 13, &[0; 16_000]).repeat(5));
+        // All that these streams took goes back to the connection.
+        assert_eq!(client.output(), ["WINDOW_UPDATE 0 0 80012", "RST_STREAM 13 0 3"]);
+        assert_eq!(client.credit(), 100_000);
+        (15..=19).step_by(2).for_each(|stream| client.open(stream, "GET", &[]));
+        client.events();
+        client.open(21, "GET", &[]);
+        assert_eq!((client.output(), client.events()), (vec!["RST_STREAM 21 0 7".to_string()], vec![]));
+        client.server.respond(15, 200, NONE, true);
+        client.output();
+        client.open(23, "POST", &[("x", &"~".repeat(5000))]);
+        assert_eq!(
+            (client.output(), client.events()),
+            (vec!["HEADERS 23 5 :status=431".to_string(), "RST_STREAM 23 0 0".to_string()], vec![])
+        );
+    }
+
+    #[test]
+    fn a_flood_ends_the_connection() {
+        let frames = [
+            frame(DATA, 0, 1, &[]),
+            frame(DATA, PADDED, 1, &[0]),
+            frame(PRIORITY, 0, 1, &[0; 5]),
+            frame(RST_STREAM, 0, 3, &[0; 4]),
+            frame(SETTINGS, 0, 0, &[]),
+            frame(SETTINGS, ACK, 0, &[]),
+            frame(PING, 0, 0, &[0; 8]),
+            frame(PING, ACK, 0, &[0; 8]),
+            frame(GOAWAY, 0, 0, &[0; 8]),
+            window_update(0, 1),
+            window_update(1, 1),
+            frame(0xaa, 0, 0, &[]),
+        ];
+        for bytes in frames {
+            let mut client = Client::new(LIMITS);
+            client.open(1, "POST", &[]);
+            client.open(3, "GET", &[]);
+            client.server.respond(3, 200, NONE, true);
+            client.give(&bytes.repeat(900));
+            assert_eq!(client.receive(&bytes.repeat(200)).unwrap_err().code, Code::EnhanceYourCalm, "{bytes:?}");
+        }
+        for (part, times) in [(&[0x82; 1000][..], 5), (&[], 2000)] {
+            let mut client = Client::new(LIMITS);
+            client.give(&frame(HEADERS, END_STREAM, 1, &[0x82]));
+            assert_eq!(client.receive(&frame(CONTINUATION, 0, 1, part).repeat(times)).unwrap_err().code, Code::EnhanceYourCalm);
+        }
+
+        // Updates are fine while they let much through, and not if they open a window byte by byte.
+        for (step, fine) in [(2000, true), (1, false)] {
+            let mut client = Client::new(LIMITS);
+            client.give(&[setting(INITIAL_WINDOW_SIZE, 0), window_update(0, 1 << 30)].concat());
+            client.open(1, "GET", &[]);
+            client.server.respond(1, 200, NONE, false);
+            let mut updates = (0..1000).map(|_| {
+                client.server.send(1, &[0; 50_000], false);
+                client.receive(&window_update(1, step).repeat(10))
+            });
+            assert_eq!(updates.all(|result| result.is_ok()), fine);
+        }
+    }
+
+    #[test]
+    fn many_resets_end_the_connection() {
+        let mut client = Client::new(LIMITS);
+        let mut reset = |stream, answered: bool| {
+            client.open(stream, "GET", &[]);
+            if answered {
+                client.server.respond(stream, 200, NONE, true);
+            }
+            client.receive(&frame(RST_STREAM, 0, stream, &[0; 4])).map_err(|error| error.code)
+        };
+        // An answer allows one more.
+        (1..80).step_by(2).for_each(|stream| assert_eq!(reset(stream, false), Ok(())));
+        assert_eq!(
+            [(81, true), (83, false), (85, false)].map(|(stream, answered)| reset(stream, answered)),
+            [Ok(()), Ok(()), Err(Code::EnhanceYourCalm)]
+        );
+        // The same if the client makes us reset them.
+        let mut client = Client::new(LIMITS);
+        let failed = (1..999).step_by(2).find(|&stream| client.receive(&frame(HEADERS, 5, stream, &[0x82])).is_err());
+        assert_eq!(failed, Some(81));
+    }
+
+    #[test]
+    fn no_input_is_a_problem() {
+        let mut state = 1u32;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % below
+        };
+        for _ in 0..20_000 {
+            let mut client = Client::new(LIMITS);
+            let mut input = mixed(&mut client);
+            for _ in 0..=random(4) {
+                let place = random(input.len());
+                input[place] = random(256) as u8;
+            }
+            for part in input.chunks(random(60) + 1) {
+                if client.receive(part).is_err() {
+                    break;
+                }
+                let stream = random(4) as u32 * 2 + 1;
+                match random(6) {
+                    0 => client.server.respond(stream, 200, NONE, random(4) == 0),
+                    1 => _ = client.server.send(stream, &[0; 40_000], random(2) == 0),
+                    2 => client.server.consumed(stream, random(20)),
+                    3 => client.server.reset(stream, Code::Internal),
+                    _ => {}
+                }
+                // No room gets lost.
+                let held: u32 = client.server.streams.iter().map(|stream| client.server.held(stream)).sum();
+                assert_eq!(client.credit() + held, 100_000);
+            }
+        }
+    }
 }
