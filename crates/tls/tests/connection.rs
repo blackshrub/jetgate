@@ -315,9 +315,9 @@ fn browsers_need_no_second_round() {
     assert_eq!(run(&[X25519MLKEM768, X25519, SECP256R1, SECP384R1]), Some(HandshakeKind::Full));
     assert_eq!(run(&[X25519, SECP256R1, SECP384R1]), Some(HandshakeKind::Full));
     assert_eq!(run(&[SECP256R1, SECP384R1]), Some(HandshakeKind::Full));
-    // No browser does this: a key for one group, and a better one only by name.
-    println!("P-256 sent, others named: {:?}", run(&[SECP256R1, X25519, X25519MLKEM768]));
-    println!("P-384 sent, P-256 named: {:?}", run(&[SECP384R1, SECP256R1]));
+    // For which group the client sends its key is its own choice, so these two are only shown.
+    println!("P-256, X25519, X25519MLKEM768 listed: {:?}", run(&[SECP256R1, X25519, X25519MLKEM768]));
+    println!("P-384, P-256 listed: {:?}", run(&[SECP384R1, SECP256R1]));
 }
 
 #[test]
