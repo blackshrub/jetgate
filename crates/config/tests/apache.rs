@@ -532,6 +532,11 @@ fn no_file_gets_past_a_rule_because_another_block_won() {
     let both = "<Directory /var/www/docs>\nRequire all granted\n</Directory>\n<Location />\nRequire all denied\n</Location>";
     let (text, _) = said("escape-order", &site(both));
     assert_eq!(rules(&text, "/docs/a.html"), CLOSED, "{text}");
+    // Only what the section names is opened, not the same ending in large letters.
+    let open = "<Directory /var/www>\nRequire all denied\n</Directory>\n<Files \"*.txt\">\nRequire all granted\n</Files>";
+    let (text, _) = said("escape-case", &site(open));
+    assert_ne!(rules(&text, "/a.txt"), CLOSED, "{text}");
+    assert_eq!(rules(&text, "/A.TXT"), CLOSED, "{text}");
 }
 
 #[test]

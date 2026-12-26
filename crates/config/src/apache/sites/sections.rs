@@ -455,6 +455,15 @@ impl<'a> Sites<'a> {
             self.answers(inner, &mut section.lines);
             self.pages(inner, &mut section.lines);
             self.kept(inner, &mut section.lines);
+            // `*.txt` is also about A.TXT here, so a rule that lets people in says it exactly.
+            let lets_in = [&section.new, &section.old].into_iter().flatten().any(|who| !who.is_nobody());
+            if let Place::Pattern(head, _) = &mut section.place
+                && lets_in
+                && head.len() == 1
+            {
+                let ending = head[0].text.trim_start_matches('*').replace('.', "\\.");
+                *head = vec![word(about, "~"), word(about, format!("{ending}$"))];
+            }
             // The address of a folder shows its start page without asking for the name again.
             if is_file && about.text.contains("index") && (section.new.is_some() || section.old.is_some()) {
                 let text = format!("<{}> is about a start page, which people also get with the address of its folder", self.shown(line));
