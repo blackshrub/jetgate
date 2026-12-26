@@ -128,8 +128,13 @@ pub fn prepare<'s>(setup: &'s Setup, visitor: &'s Visitor, r: &http::Request) ->
     };
     let https = |target: Target| match ports.at(visitor.listener) {
         Some(_) if visitor.secure.is_none() => Some(visitor.server.port()),
-        _ => target.to_https.then_some(443),
+        // Until the certificate is there, the site itself answers.
+        _ => (target.to_https && ports.covers(target.site, bare(r.host()))).then_some(443),
     };
+    if let Some(answer) = challenge(setup, visitor, r) {
+        plan.next = Next::Say(200, "application/octet-stream", answer);
+        return plan;
+    }
     plan.next = match found {
         None => Next::Refuse(421),
         Some(_) if !is_path => Next::Refuse(400),
@@ -142,6 +147,12 @@ pub fn prepare<'s>(setup: &'s Setup, visitor: &'s Visitor, r: &http::Request) ->
         plan.text = Some(request_for(&plan.known, r, app));
     }
     plan
+}
+
+/// What an issuer of certificates wants to read when it checks one of our names. Others may do the same behind this server.
+fn challenge(setup: &Setup, visitor: &Visitor, r: &http::Request) -> Option<Vec<u8>> {
+    let token = r.target.strip_prefix(b"/.well-known/acme-challenge/").filter(|_| visitor.secure.is_none())?;
+    setup.live.ports.answers.token(std::str::from_utf8(token).ok()?).map(String::into_bytes)
 }
 
 /// Says what stands against a request before its body is here.

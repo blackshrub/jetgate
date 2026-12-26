@@ -1,4 +1,5 @@
 //! Which certificate and which rules of TLS hold at which port.
+use certificates::Answers;
 use config::{
     model::{self, Config, Hosts},
     tree::At,
@@ -8,7 +9,7 @@ use std::{
     collections::HashMap,
     fmt::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, PoisonError, RwLock},
     time::SystemTime,
 };
 use tls::rustls::NamedGroup;
@@ -28,6 +29,10 @@ pub struct Ports {
     ports: Vec<Option<Arc<Port>>>,
     /// Sites with the same number have the same rules.
     rules: Vec<usize>,
+    /// The names of each site that its certificate does not have. Nothing as long as the server still waits for the certificate.
+    lacks: Vec<RwLock<Option<Vec<String>>>>,
+    /// What the server says when an issuer of certificates checks its names.
+    pub answers: Arc<Answers>,
     /// What the owner should know.
     pub notes: Vec<String>,
 }
@@ -66,6 +71,7 @@ impl Ports {
             });
         }
         let mut ports: Vec<Option<Arc<Port>>> = Vec::new();
+        let answers = Arc::<Answers>::default();
         for (number, listener) in config.listeners.iter().enumerate() {
             let hosts = &listener.hosts;
             let Some(first) = hosts.any().filter(|_| listener.tls && reader.problems.is_empty()) else {
@@ -91,7 +97,9 @@ impl Ports {
             match Sites::new(list, by_name) {
                 Ok(ready) => {
                     let areas = sites.iter().map(|&number| config.sites[number].area.number).collect();
-                    ports.push(Some(Arc::new(Port { tls: Tls::new(ready), sites, areas })));
+                    let answers = answers.clone();
+                    let tls = Tls::new(ready.answering(move |name| answers.name(name)));
+                    ports.push(Some(Arc::new(Port { tls, sites, areas })));
                 }
                 Err((number, problem)) => {
                     reader.say(place(config.sites[sites[number]].tls.at), &problem);
@@ -99,12 +107,30 @@ impl Ports {
                 }
             }
         }
-        if reader.problems.is_empty() { Ok(Self { ports, rules, notes: reader.notes }) } else { Err(reader.problems) }
+        let is_waiting = |site: &model::Site| matches!(site.tls.certificate, model::Certificate::Automatic { .. });
+        let lacks = config.sites.iter().map(|site| RwLock::new((!is_waiting(site)).then(Vec::new))).collect();
+        if reader.problems.is_empty() { Ok(Self { ports, rules, lacks, answers, notes: reader.notes }) } else { Err(reader.problems) }
     }
 
     /// What a listener needs, if it speaks TLS.
     pub fn at(&self, listener: usize) -> Option<&Arc<Port>> {
         self.ports[listener].as_ref()
+    }
+
+    /// New visitors of a site get this certificate from now on, however they come. It lacks these names.
+    pub fn renew(&self, site: usize, certificate: &Certificate, lacks: Vec<String>) {
+        for port in self.ports.iter().flatten() {
+            if let Some(place) = port.sites.iter().position(|&own| own == site) {
+                port.tls.renew(place, vec![certificate.clone()]);
+            }
+        }
+        *self.lacks[site].write().unwrap_or_else(PoisonError::into_inner) = Some(lacks);
+    }
+
+    /// Whether the site has a certificate for this name.
+    pub fn covers(&self, site: usize, name: &[u8]) -> bool {
+        let lacks = self.lacks[site].read().unwrap_or_else(PoisonError::into_inner);
+        lacks.as_ref().is_some_and(|lacks| !lacks.iter().any(|lack| lack.as_bytes().eq_ignore_ascii_case(name)))
     }
 
     /// Whether somebody who was let in at one site may also ask for the other one. The rules of the second could be stricter.

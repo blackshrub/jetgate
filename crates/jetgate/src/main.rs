@@ -5,6 +5,7 @@
 //! FILE is a configuration, and FOLDER one with configurations in it, or with files to show on http://localhost:8080.
 mod application;
 mod buffers;
+mod certificates;
 mod clock;
 mod datagram;
 mod epoll;
@@ -77,6 +78,7 @@ fn main() {
     // Used until the process ends.
     let shared: &Shared =
         Box::leak(Box::new(Shared { live: Arc::new(live), doors, loads: (0..workers).map(|_| Load::default()).collect(), secret }));
+    certificates::start(shared.live.clone());
     let cores = net::cores();
     let work = move |number: usize, ears: Vec<Ear>, ready: fn(&Shared)| {
         // With a core for each worker, the scheduler could only put two of them on the same one.

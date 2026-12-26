@@ -10,7 +10,7 @@ use crate::{
     secure::Ports,
 };
 use config::{
-    model::{Area, Certificate, Change, Config, Expires, Hosts, Times},
+    model::{Area, Change, Config, Expires, Hosts, Times},
     value::{Piece, Text, Value},
 };
 use firewall::{
@@ -117,11 +117,6 @@ fn missing(config: &Config) -> Vec<(config::tree::At, &'static str)> {
     let mut all = Vec::new();
     for listener in &config.listeners {
         let at = listener.hosts.any().map_or_else(Default::default, |target| config.sites[target.site].at);
-        for target in listener.hosts.all().filter(|_| listener.tls) {
-            let site = &config.sites[target.site];
-            let is_automatic = matches!(site.tls.certificate, Certificate::Automatic { .. });
-            all.extend(is_automatic.then_some((site.at, "certificates by itself")));
-        }
         all.extend(listener.proxy.then_some((at, "listen with proxy")));
     }
     for area in config.sites.iter().flat_map(|site| site.areas()) {
@@ -152,12 +147,8 @@ impl Live {
         gaps.dedup();
         if !gaps.is_empty() {
             let lines = gaps.iter().fold(String::new(), |mut all, (at, what)| {
-                let advice = if *what == "certificates by itself" {
-                    ". Add a line \"certificate FILE KEY\" to the site, or write http:// in front of its name to do without"
-                } else {
-                    ". Take the line out to do without it"
-                };
-                let _ = writeln!(all, "{}: this version of jetgate cannot do \"{what}\" yet{advice}", place(*at));
+                let advice = "Take the line out to do without it";
+                let _ = writeln!(all, "{}: this version of jetgate cannot do \"{what}\" yet. {advice}", place(*at));
                 all
             });
             return Err(lines);

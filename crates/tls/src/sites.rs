@@ -101,10 +101,15 @@ struct Config {
 /// Which site belongs to a name, or to the address that a visitor without a name has reached.
 type Find = dyn Fn(&str) -> Option<usize> + Send + Sync;
 
+/// The certificate that answers a challenge for a name.
+type Answer = dyn Fn(&str) -> Option<Arc<CertifiedKey>> + Send + Sync;
+
 /// All sites of a port, ready for use.
 pub struct Sites {
     find: Arc<Find>,
     configs: Vec<Config>,
+    keys: Vec<Arc<Keys>>,
+    answer: Option<Box<Answer>>,
     quic: Arc<ServerConfig>,
     /// Those that HTTP/3 can serve.
     in_quic: Vec<bool>,
@@ -125,13 +130,14 @@ impl Sites {
         }
         let find: Arc<Find> = Arc::new(find);
         // Every certificate is compressed once per method, brotli and zlib.
-        let compressed = Arc::new(CompressionCache::new(2 * sites.iter().map(|site| site.certificates.len()).sum::<usize>()));
+        let compressed = Arc::new(CompressionCache::new(2 * sites.iter().map(|site| site.certificates.len().max(1)).sum::<usize>()));
         // Most sites have the same rules, and what is the same is there once.
         let mut known: Vec<(Rules, Config)> = Vec::new();
-        let (mut configs, mut open) = (Vec::new(), Vec::new());
+        let (mut configs, mut open, mut all) = (Vec::new(), Vec::new(), Vec::new());
         for (number, mut site) in sites.into_iter().enumerate() {
             let with_number = |problem| (number, problem);
-            let keys = Arc::new(Keys(site.certificates.into_iter().map(|certificate| certificate.key).collect()));
+            let keys = Arc::new(Keys::new(site.certificates));
+            all.push(keys.clone());
             open.push(fits_quic(&site.rules).map_err(with_number)?.then(|| (keys.clone(), site.rules.quantum_safe)));
             site.rules.protocols.retain(|protocol| protocol != "h3");
             let same = known.iter().find(|(rules, _)| *rules == site.rules).map(|(_, config)| config.clone());
@@ -153,7 +159,18 @@ impl Sites {
         let in_quic = open.iter().map(Option::is_some).collect();
         let quic = Rules { oldest: Version::Tls13, protocols: vec!["h3".into()], ..Rules::default() };
         let quic = build(&quic, Arc::new(ByName { find: find.clone(), open }), &compressed).map_err(|problem| (0, problem))?;
-        Ok(Self { find, configs, quic, in_quic })
+        Ok(Self { find, configs, keys: all, answer: None, quic, in_quic })
+    }
+
+    /// Visitors with `acme-tls/1` get the certificate that this has for their name, before any site.
+    pub fn answering(self, answer: impl Fn(&str) -> Option<Arc<CertifiedKey>> + Send + Sync + 'static) -> Self {
+        Self { answer: Some(Box::new(answer)), ..self }
+    }
+
+    fn answer(&self, name: &str) -> Option<Arc<ServerConfig>> {
+        let key = self.answer.as_ref()?(name)?;
+        let rules = Rules { protocols: vec![CHALLENGE.into()], ..Rules::default() };
+        build(&rules, Arc::new(Keys(RwLock::new(vec![key]))), &Arc::new(CompressionCache::Disabled)).ok()
     }
 }
 
@@ -252,14 +269,21 @@ fn ticketer(clients: &Clients) -> Result<Arc<dyn ProducesTickets>, rustls::Error
     Ok(new)
 }
 
-/// The certificates of one site.
+/// The certificates of one site. TCP and HTTP/3 have the same ones, so a new one is in use everywhere at once.
 #[derive(Debug)]
-struct Keys(Vec<Arc<CertifiedKey>>);
+struct Keys(RwLock<Vec<Arc<CertifiedKey>>>);
+
+impl Keys {
+    fn new(certificates: Vec<Certificate>) -> Self {
+        Self(RwLock::new(certificates.into_iter().map(|certificate| certificate.key).collect()))
+    }
+}
 
 impl ResolvesServerCert for Keys {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let fits = |key: &&Arc<CertifiedKey>| key.key.choose_scheme(hello.signature_schemes()).is_some();
-        self.0.iter().find(fits).or(self.0.first()).cloned()
+        let keys = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        keys.iter().find(fits).or(keys.first()).cloned()
     }
 }
 
@@ -306,10 +330,10 @@ impl Current {
         let number = name.map_or_else(|| address.and_then(|address| find(&address.to_string())), |name| find(name));
         let number = number.filter(|&number| number < self.sites.configs.len()).unwrap_or(0);
         let asked = hello.alpn().is_some_and(|mut protocols| protocols.any(|protocol| protocol == CHALLENGE.as_bytes()));
-        let challenge = name.filter(|_| asked).and_then(|name| self.challenges.get(name));
+        let challenge = name.filter(|_| asked).and_then(|name| self.challenges.get(name).cloned().or_else(|| self.sites.answer(name)));
         let Config { usual, theirs } = &self.sites.configs[number];
         let config = if prefers_chacha(hello.cipher_suites()) { theirs } else { usual };
-        (challenge.unwrap_or(config).clone(), number)
+        (challenge.unwrap_or_else(|| config.clone()), number)
     }
 }
 
@@ -323,13 +347,21 @@ impl Tls {
         self.change(|current| current.sites = Arc::new(sites));
     }
 
+    /// New visitors of this site get these certificates from now on, also those with HTTP/3. Nobody has to ask for `quic` again.
+    pub fn renew(&self, site: usize, certificates: Vec<Certificate>) {
+        let new = Keys::new(certificates).0.into_inner().unwrap_or_else(PoisonError::into_inner);
+        if let Some(keys) = self.current.read().unwrap_or_else(PoisonError::into_inner).sites.keys.get(site) {
+            *keys.0.write().unwrap_or_else(PoisonError::into_inner) = new;
+        }
+    }
+
     /// Answers `acme-tls/1` for this name with a certificate and key in DER, before any site, until `end_challenge`.
     pub fn challenge(&self, name: &str, certificate: Vec<u8>, key: Vec<u8>) -> Result<(), Problem> {
         let damaged = |_| Problem::new("The key for the challenge cannot be read", "Give it in DER, as PKCS#8");
         let key = PrivateKeyDer::try_from(key).map_err(damaged)?;
         let certificate = Certificate::from_der(vec![certificate.into()], &key)?;
         let rules = Rules { protocols: vec![CHALLENGE.into()], ..Rules::default() };
-        let config = build(&rules, Arc::new(Keys(vec![certificate.key])), &Arc::new(CompressionCache::Disabled))?;
+        let config = build(&rules, Arc::new(Keys::new(vec![certificate])), &Arc::new(CompressionCache::Disabled))?;
         self.change(|current| {
             Arc::make_mut(&mut current.challenges).insert(name.to_ascii_lowercase(), config);
         });

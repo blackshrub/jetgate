@@ -235,20 +235,24 @@ impl Server {
 
     /// The same, but it may have to do without io_uring.
     pub fn begin(config: &str, files: &[(&str, &str)], has_ring: bool) -> Self {
+        Self::launch(config, files, if has_ring { &[] } else { &[("JETGATE_WITHOUT_IO_URING", "1")] })
+    }
+
+    /// The same with these variables in its environment.
+    pub fn launch(config: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-{}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        let workers = if config.contains("http {") { "worker_processes 2;" } else { "workers 2" };
+        // A site that gets its certificate by itself must not do so for a test.
+        let issuer = if config.contains("certificates ") { "" } else { "; certificates https://127.0.0.1:1/directory" };
+        let workers = if config.contains("http {") { "worker_processes 2;" } else { &format!("workers 2{issuer}") };
         for (name, text) in files.iter().chain([&("jetgate.conf", &*format!("{workers}\n{config}"))]) {
             let file = folder.join(name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, text).unwrap();
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_jetgate"));
-        if !has_ring {
-            command.env("JETGATE_WITHOUT_IO_URING", "1");
-        }
-        let mut process = command.arg(&folder).stderr(Stdio::piped()).spawn().unwrap();
+        let mut process = command.envs(variables.iter().copied()).arg(&folder).stderr(Stdio::piped()).spawn().unwrap();
         let mut stderr = BufReader::new(process.stderr.take().unwrap());
         let mut said = String::new();
         let address = loop {

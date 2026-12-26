@@ -160,12 +160,16 @@ download and nothing to switch on.
 **A site is a few lines.** Write them into `jetgate.conf` and start `jetgate jetgate.conf`:
 
 ```
-http://example.com {
+example.com {
   files /var/www/example
   /api/* app 127.0.0.1:3000
   /old/* redirect /new/
 }
 ```
+
+That is the whole file. The certificate comes from Let's Encrypt, and jetgate renews it. Visitors with `http://` are sent to
+`https://` and get HTTP/2 or HTTP/3. All it takes is that the name points to your server and that ports 80 and 443 are open. With
+`http://example.com` in the first line it works without a certificate.
 
 **Or keep the file you have.** `jetgate /etc/nginx` reads the configuration of nginx as it is, with every file it includes, and does the
 same for Angie. More than 700 directives that nginx lists for its web server have an answer in our tests: jetgate does the same, or does it
@@ -302,7 +306,8 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 **Working today:** HTTP/1.1, HTTP/2 and HTTP/3, without a switch. A site with TLS answers in all three, and browsers hear about
 HTTP/3 by themselves. Over TLS, jetgate passes all 147 checks of [h2spec](https://github.com/summerwind/h2spec), the test program for
 HTTP/2, and WebSocket works over HTTP/2 and HTTP/3 too.
-TLS 1.2 and 1.3 with your certificates, [post-quantum encryption](#recorded-today-read-tomorrow), sessions that go on without
+Certificates from Let's Encrypt, or the issuer that you name, come and renew by themselves, and your own work too. TLS 1.2 and 1.3,
+[post-quantum encryption](#recorded-today-read-tomorrow), sessions that go on without
 another full handshake, and certificates of visitors. Many sites and ports in one configuration,
 its own or that of nginx and Angie. Files with ranges and the
 compressed copies that lie beside them. Groups of applications over TCP or local sockets, with weights and a second try when one is down.
@@ -311,7 +316,6 @@ and access by address. The complete OWASP rules with your exceptions, before you
 
 **In the works, in this order:**
 
-- Certificates from Let's Encrypt and others that come and renew by themselves.
 - A cache, compression, PHP through FastCGI, and load balancing with health checks.
 - `jetgate check`, `convert` and `reload`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.

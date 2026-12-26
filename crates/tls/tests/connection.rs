@@ -292,6 +292,34 @@ fn a_name_chooses_certificate_and_rules() {
     old.client.writer().write_all(b"still here").unwrap();
     old.run().unwrap();
     assert!(old.received == b"still here" && old.shown() == der(&made[0].0) && new.shown() == der(&made[2].0));
+
+    // The same goes for a new certificate of one site, also where HTTP/3 already has its configuration.
+    let quic = tls.quic();
+    tls.renew(0, vec![one(0)]);
+    let mut newest = Link::new(&Arc::new(client(&[], None, &[])), "other.example", &tls);
+    newest.run().unwrap();
+    new.client.writer().write_all(b"still here").unwrap();
+    new.run().unwrap();
+    assert!(new.received == b"still here" && newest.shown() == der(&made[0].0));
+    let name = rustls::pki_types::ServerName::try_from("other.example").unwrap();
+    let mut visitor = rustls::ClientConnection::new(Arc::new(client(&[], None, &["h3"])), name).unwrap();
+    let mut server = rustls::ServerConnection::new(quic).unwrap();
+    while visitor.is_handshaking() {
+        let mut sent = Vec::new();
+        visitor.write_tls(&mut sent).unwrap();
+        server.read_tls(&mut &sent[..]).unwrap();
+        server.process_new_packets().unwrap();
+        sent.clear();
+        while server.wants_write() {
+            server.write_tls(&mut sent).unwrap();
+        }
+        let mut rest = &sent[..];
+        while !rest.is_empty() {
+            visitor.read_tls(&mut rest).unwrap();
+            visitor.process_new_packets().unwrap();
+        }
+    }
+    assert!(visitor.peer_certificates().unwrap()[0].to_vec() == der(&made[0].0));
 }
 
 #[test]
