@@ -333,7 +333,9 @@ impl Encoder {
             return integer::encode(index, 7, 0x80, to);
         }
 
-        let known = usize::from(NAMES[slot(by_name)]).checked_sub(1).filter(|&known| STATIC[known].0.eq_ignore_ascii_case(name));
+        let known = usize::from(NAMES[slot(by_name)]).checked_sub(1);
+        // Most applications write names in lower case, and equal bytes are found faster.
+        let known = known.filter(|&known| STATIC[known].0 == name || STATIC[known].0.eq_ignore_ascii_case(name));
         let index = match known {
             Some(known) => known as u64 + 1,
             None => self.find(by_name).filter(|found| found.1.0 == name).map_or(0, |found| found.0),
@@ -366,8 +368,18 @@ impl Encoder {
     }
 }
 
+/// Writes a text in the Huffman code if that is shorter.
 fn write(text: &[u8], to: &mut Vec<u8>) {
-    let short = huffman::length(text);
+    // Nearly every length fits into one byte, which is filled in at the end.
+    let start = to.len();
+    to.push(0);
+    huffman::encode(text, to);
+    let short = to.len() - start - 1;
+    if short < text.len().min(0x7f) {
+        to[start] = 0x80 | short as u8;
+        return;
+    }
+    to.truncate(start);
     if short < text.len() {
         integer::encode(short as u64, 7, 0x80, to);
         huffman::encode(text, to);
