@@ -280,3 +280,60 @@ http://example.org {
     }
     assert_eq!(notes.len(), wanted.len());
 }
+
+/// A site of port 80 with these lines, and the same names with HTTPS.
+fn with_https(names: &str, lines: &str) -> String {
+    let secure = "SSLEngine on\nSSLCertificateFile /etc/letsencrypt/live/example.com/fullchain.pem\nSSLCertificateKeyFile \
+         /etc/letsencrypt/live/example.com/privkey.pem\nDocumentRoot /var/www/example";
+    format!(
+        "Listen 80\nListen 443\n<VirtualHost *:80>\n{names}\nServerAdmin webmaster@example.com\nDocumentRoot /var/www/example\n{lines}\n\
+         </VirtualHost>\n<VirtualHost *:443>\n{names}\n{secure}\n</VirtualHost>\n"
+    )
+}
+
+#[test]
+fn a_site_that_only_sends_people_to_https_stays_out() {
+    let certbot = "RewriteEngine on\nRewriteCond %{SERVER_NAME} =www.example.com [OR]\nRewriteCond %{SERVER_NAME} =example.com\n\
+         RewriteRule ^ https://%{SERVER_NAME}%{REQUEST_URI} [END,NE,R=permanent]";
+    let by_hand = "RewriteEngine On\nRewriteCond %{HTTPS} !=on\nRewriteRule ^/?(.*)$ https://%{HTTP_HOST}/$1 [R=301,L]";
+    let one = "ServerName example.com";
+    let two = "ServerName example.com\nServerAlias www.example.com";
+    for (name, names, lines) in [
+        ("way-plain", one, "Redirect permanent / https://example.com/"),
+        ("way-match", one, "RedirectMatch ^/(.*)$ https://example.com/$1"),
+        ("way-certbot", two, certbot),
+        ("way-by-hand", two, by_hand),
+    ] {
+        let (lines, notes) = said(name, &with_https(names, lines));
+        let heads = if names == one { "example.com" } else { "example.com, www.example.com" };
+        assert_eq!(lines, format!("{heads}, https://* {{\n    files /var/www/example\n}}\n"), "{name}");
+        let needless = notes.iter().filter(|note| note.contains("not needed")).collect::<Vec<_>>();
+        assert_eq!(needless, ["\"<VirtualHost *:80>\" is not needed: visitors of port 80 are sent to HTTPS anyway"], "{name}");
+    }
+}
+
+#[test]
+fn a_site_that_does_more_than_send_people_to_https_stays() {
+    let one = "ServerName example.com";
+    let more = "Redirect permanent /blog https://blog.example.com\nRedirect permanent / https://example.com/";
+    let (lines, notes) = said("way-more", &with_https(one, more));
+    assert_eq!(
+        lines,
+        "http://example.com, http://* {\n    rewrite ^/blog(/.*)?$ https://blog.example.com{1} 301\n    \
+         redirect https://example.com{uri}\n}\n\nhttps://example.com, https://* {\n    files /var/www/example\n}\n"
+    );
+    assert!(!notes.iter().any(|note| note.contains("not needed")), "{notes:?}");
+    // Who asks for www still ends at the bare name.
+    let two = "ServerName example.com\nServerAlias www.example.com";
+    let (lines, notes) = said("way-www", &with_https(two, "Redirect permanent / https://example.com/"));
+    assert_eq!(
+        lines,
+        "http://www.example.com, http://* {\n    redirect https://example.com{uri}\n}\n\n\
+         example.com, https://www.example.com, https://* {\n    files /var/www/example\n}\n"
+    );
+    assert_eq!(notes[0], "\"http://example.com\" is not needed: visitors of port 80 are sent to HTTPS anyway");
+    // A part that stays on port 80 is not lost: the rule has to be written by hand.
+    let part = "RewriteEngine on\nRewriteCond %{REQUEST_URI} !^/api/\nRewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R,L]";
+    let (folder, checked) = folder("way-part", &[("httpd.conf", &with_https(one, part))]);
+    assert!(checked.report(&folder, true).contains("cannot translate \"RewriteCond %{REQUEST_URI} !^/api/\" yet"));
+}

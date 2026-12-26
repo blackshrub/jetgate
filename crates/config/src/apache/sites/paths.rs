@@ -11,15 +11,15 @@ use std::path::Path;
 const SPECIAL: &str = r"\.+*?()|[]{}^$";
 
 /// A Redirect in any of its forms.
-struct Redirect<'a> {
+pub(super) struct Redirect<'a> {
     code: &'a str,
-    from: &'a Word,
-    to: Option<&'a Word>,
-    is_pattern: bool,
+    pub(super) from: &'a Word,
+    pub(super) to: Option<&'a Word>,
+    pub(super) is_pattern: bool,
 }
 
 /// `permanent`, `302` and their like as a number.
-fn number(text: &str) -> Option<&str> {
+pub(super) fn number(text: &str) -> Option<&str> {
     Some(match &*text.to_ascii_lowercase() {
         "permanent" => "301",
         "temp" => "302",
@@ -31,7 +31,7 @@ fn number(text: &str) -> Option<&str> {
 }
 
 /// Nothing if the address is missing where one is needed.
-fn redirect(line: &Line) -> Option<Redirect<'_>> {
+pub(super) fn redirect(line: &Line) -> Option<Redirect<'_>> {
     let mut code = if line.name() == "redirectpermanent" { "301" } else { "302" };
     let mut words = &line.words[1..];
     if let Some(number) = number(&words.first()?.text) {

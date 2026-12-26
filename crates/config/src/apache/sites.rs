@@ -7,6 +7,7 @@ use crate::{
 };
 use std::collections::HashSet;
 
+mod https;
 mod paths;
 
 /// What this version cannot translate yet, and what each group decides.
@@ -143,6 +144,22 @@ struct Host<'a> {
     tls: bool,
     /// It takes what nobody else wants, because it comes first on its port.
     first: bool,
+}
+
+impl Host<'_> {
+    /// It answers at the usual port of all addresses, and nowhere else.
+    fn is_usual(&self) -> bool {
+        self.ports.iter().all(|port| *port == (None, if self.tls { 443 } else { 80 }))
+    }
+
+    fn has(&self, name: &Word) -> bool {
+        self.names.iter().any(|one| one.text == name.text)
+    }
+}
+
+/// Whether a site with HTTPS can write this name alone, so that jetgate sends people there from port 80.
+fn is_plain(name: &Word, hosts: &[Host]) -> bool {
+    !name.text.starts_with('~') && is_public(&name.text) && !hosts.iter().any(|host| !host.tls && host.has(name))
 }
 
 pub struct Sites<'a> {
@@ -285,15 +302,12 @@ impl<'a> Sites<'a> {
     /// `NAME` has HTTPS, and sends people there from port 80. `http://NAME` and `https://NAME` have only one of them.
     fn head(&mut self, host: &Host, hosts: &[Host], out: &mut Vec<Line>) -> Vec<Word> {
         let here = &host.line.words[0];
-        let usual = if host.tls { 443 } else { 80 };
         let mut names = Vec::new();
-        if host.ports.iter().all(|port| *port == (None, usual)) {
+        if host.is_usual() {
             for name in &host.names {
-                let is_open = hosts.iter().any(|other| !other.tls && other.names.iter().any(|one| one.text == name.text));
-                let is_plain = !name.text.starts_with('~') && is_public(&name.text) && !is_open;
                 let start = if !host.tls {
                     "http://"
-                } else if is_plain {
+                } else if is_plain(name, hosts) {
                     ""
                 } else {
                     "https://"
@@ -400,7 +414,8 @@ impl<'a> Sites<'a> {
     }
 
     pub fn translate(&mut self) {
-        let hosts = self.hosts();
+        let mut hosts = self.hosts();
+        self.leave_out_ways_to_https(&mut hosts);
         let mut top = Vec::new();
         self.settings(self.main, &mut top);
         let mut sites = Vec::new();
