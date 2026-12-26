@@ -68,12 +68,13 @@ impl Fields {
         self.text.len() + 32 * self.ends.len()
     }
 
-    /// Makes one field of all that have this name, at the end of the list.
-    fn join(&mut self, name: &[u8], between: &[u8]) {
+    /// Makes one field of all that have this name, at the end of the list. The first of them has the number `first`.
+    fn join(&mut self, first: usize, name: &[u8], between: &[u8]) {
         let joined = self.text.len();
         self.text.extend_from_slice(name);
-        let (mut start, mut kept, mut kept_end) = (0, 0, 0);
-        for i in 0..self.ends.len() {
+        let mut start = first.checked_sub(1).map_or(0, |before| self.ends[before].value as usize);
+        let (mut kept, mut kept_end) = (first, start);
+        for i in first..self.ends.len() {
             let End { name: name_end, value: end, checked } = self.ends[i];
             let (name_end, end) = (name_end as usize, end as usize);
             if &self.text[start..name_end] == name {
@@ -119,8 +120,8 @@ static NAME: [bool; 256] = {
 /// the list. What passes can go to an application that speaks HTTP/1.1: no part of it can be taken for the end of a line.
 pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Option<u64>, Invalid> {
     let [mut method, mut scheme, mut authority, mut path, mut protocol, mut host] = [None; 6];
-    let (mut length, mut cookies, mut regular) = (None, 0, false);
-    for ((name, value), end) in fields.iter().zip(&fields.ends) {
+    let (mut length, mut cookies, mut first_cookie, mut regular) = (None, 0, 0, false);
+    for (i, ((name, value), end)) in fields.iter().zip(&fields.ends).enumerate() {
         if !end.checked {
             check_field(name, value)?;
         }
@@ -146,6 +147,7 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
             b"host" => host.replace(value).is_some(),
             b"content-length" => length.replace(number(value).ok_or(Invalid("wrong content-length"))?).is_some(),
             b"cookie" => {
+                first_cookie = if cookies == 0 { i } else { first_cookie };
                 cookies += 1;
                 false
             }
@@ -189,7 +191,7 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
 
     // Browsers send every cookie on its own, because that is shorter with HPACK. Applications expect one field.
     if cookies > 1 {
-        fields.join(b"cookie", b"; ");
+        fields.join(first_cookie, b"cookie", b"; ");
     }
     Ok(length)
 }
