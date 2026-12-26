@@ -655,7 +655,7 @@ impl Connection {
             let complete = end && self.streams[index].count(0, true);
             if let Some(fields) = fields.filter(|fields| complete && check_trailers(fields).is_ok()) {
                 self.streams[index].ended = true;
-                handler.trailers(id, fields.clone());
+                handler.trailers(id, fields);
                 return Ok(());
             }
             self.remove(index);
@@ -667,18 +667,17 @@ impl Connection {
         if self.streams.len() >= self.limits.streams as usize {
             return self.refuse(id, end, Code::Refused);
         }
-        let Some(fields) = fields else {
+        let Some(mut fields) = fields else {
             self.write_fields(id, Some(431), [], true);
             if !end {
                 self.stop(id, false, Code::NoError);
             }
             return self.tire();
         };
-        let left = match check_request(fields, self.limits.extended_connect) {
+        let left = match check_request(&mut fields, self.limits.extended_connect) {
             Ok(length) if !end || length.unwrap_or(0) == 0 => length,
             _ => return self.refuse(id, end, Code::Protocol),
         };
-        let fields = fields.clone();
         self.earn(4);
         let credit = Credit { open: self.limits.stream_window, free: 0 };
         self.streams.push(Stream { id, credit, window: self.first_window, left, ended: end, wait: Wait::No, pieces: 0 });
@@ -1024,7 +1023,7 @@ mod tests {
                     HEADERS | CONTINUATION => {
                         block.extend_from_slice(payload);
                         if flags & END_HEADERS != 0 {
-                            line = line + " " + &show(self.decoder.decode(&mem::take(&mut block), 100_000).unwrap().unwrap());
+                            line = line + " " + &show(&self.decoder.decode(&mem::take(&mut block), 100_000).unwrap().unwrap());
                         }
                     }
                     _ => payload.as_chunks().0.iter().for_each(|number| line += &format!(" {}", u32::from_be_bytes(*number))),

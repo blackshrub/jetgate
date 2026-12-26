@@ -1,6 +1,6 @@
 //! HPACK, the way HTTP/2 writes header fields (RFC 7541). Both directions remember the last fields, so that a field that comes
 //! again takes one byte.
-use crate::fields::check_field;
+use crate::fields::{Size, check_field};
 use crate::{Fields, Invalid, huffman, integer};
 use std::collections::VecDeque;
 
@@ -85,6 +85,8 @@ struct Table {
     cut: u32,
     /// The oldest first.
     entries: VecDeque<Entry>,
+    /// How many entries were added so far.
+    added: u32,
     size: usize,
     max: usize,
 }
@@ -100,7 +102,7 @@ struct Entry {
 
 impl Default for Table {
     fn default() -> Self {
-        Self { text: Vec::new(), cut: 0, entries: VecDeque::new(), size: 0, max: MAX_TABLE }
+        Self { text: Vec::new(), cut: 0, entries: VecDeque::new(), added: 0, size: 0, max: MAX_TABLE }
     }
 }
 
@@ -144,26 +146,59 @@ impl Table {
         self.text.extend_from_slice(name);
         self.text.extend_from_slice(value);
         self.entries.push_back(Entry { start, name: name.len() as u16, value: value.len() as u16, checked });
+        self.added = self.added.wrapping_add(1);
         self.size += length + OVERHEAD;
     }
+
+    /// A number for an entry of the static table or of this one, by its place in a header block counted from 0. It stays the
+    /// same when others are added, and it is never 0.
+    fn id(&self, place: usize) -> u32 {
+        match place.checked_sub(STATIC.len()) {
+            None => place as u32 + 1,
+            Some(age) => 1 << 31 | self.added.wrapping_sub(age as u32),
+        }
+    }
 }
+
+const FAR: Invalid = Invalid("header list far over the limit");
 
 /// Reads the header blocks of the client.
 #[derive(Default)]
 pub struct Decoder {
     table: Table,
-    /// The field that is being read, first its name and then its value.
-    text: Vec<u8>,
-    fields: Fields,
+    /// The fields of the block before. Clients repeat most of them, and a row that comes again is copied in one go.
+    last: Fields,
 }
 
 impl Decoder {
     /// Reads a whole block. If its fields take more than `limit`, the rest is read as well, because later blocks build on the
     /// table, but nothing more is kept and the answer is `None`.
-    pub fn decode(&mut self, mut block: &[u8], limit: usize) -> Result<Option<&mut Fields>, Invalid> {
-        self.fields.clear();
+    pub fn decode(&mut self, mut block: &[u8], limit: usize) -> Result<Option<Fields>, Invalid> {
+        let mut fields =
+            Fields { text: Vec::with_capacity(self.last.text.len() + 128), sizes: Vec::with_capacity(self.last.sizes.len() + 8) };
         let (mut size, mut at_start) = (0, true);
+        // One byte can stand for 4 KB. A client that means well does not get this far.
+        let far = 8 * limit.max(MAX_TABLE);
+        // The fields of the block before that were not passed yet, and whether this one had the same entries so far.
+        let (mut text, mut sizes, mut same) = (&self.last.text[..], &self.last.sizes[..], true);
         while let Some(&first) = block.first() {
+            let (row, length) = row(&self.table, block, sizes);
+            if row > 0 {
+                let (copied, passed);
+                (copied, text) = text.split_at(length);
+                (passed, sizes) = sizes.split_at(row);
+                size += length + row * OVERHEAD;
+                if size <= limit {
+                    fields.text.extend_from_slice(copied);
+                    fields.sizes.extend_from_slice(passed);
+                }
+                block = &block[row..];
+                at_start = false;
+                if size > far {
+                    return Err(FAR);
+                }
+                continue;
+            }
             if first & 0xe0 == 0x20 {
                 let max = number(&mut block, 5)?;
                 if !at_start || max > MAX_TABLE {
@@ -173,38 +208,75 @@ impl Decoder {
                 continue;
             }
             at_start = false;
+            let mut from = 0;
             if first >= 0x80 {
-                let ((name, value), checked) = entry(&self.table, number(&mut block, 7)?)?;
+                let index = number(&mut block, 7)?;
+                let ((name, value), checked) = entry(&self.table, index)?;
+                from = self.table.id(index - 1);
                 size += name.len() + value.len() + OVERHEAD;
                 if size <= limit {
-                    self.fields.add(name, value, checked);
+                    fields.add(name, value, from, checked);
                 }
             } else {
                 let remember = first >= 0x40;
-                self.text.clear();
+                let start = fields.text.len();
                 match number(&mut block, if remember { 6 } else { 4 })? {
-                    0 => string(&mut block, &mut self.text)?,
-                    index => self.text.extend_from_slice(entry(&self.table, index)?.0.0),
+                    0 => string(&mut block, &mut fields.text)?,
+                    index => fields.text.extend_from_slice(entry(&self.table, index)?.0.0),
                 }
-                let name = self.text.len();
-                string(&mut block, &mut self.text)?;
-                let (name, value) = self.text.split_at(name);
+                let name = fields.text.len() - start;
+                string(&mut block, &mut fields.text)?;
+                let (name, value) = fields.text[start..].split_at(name);
                 let checked = remember && check_field(name, value).is_ok();
-                size += name.len() + value.len() + OVERHEAD;
-                if size <= limit {
-                    self.fields.add(name, value, checked);
-                }
                 if remember {
                     self.table.insert(name, value, checked);
                 }
+                let read = Size { name: name.len() as u32, value: value.len() as u32, entry: 0, checked };
+                size += read.both() + OVERHEAD;
+                if size <= limit {
+                    fields.sizes.push(read);
+                } else {
+                    fields.text.truncate(start);
+                }
             }
-            // One byte can stand for 4 KB. A client that means well does not get this far.
-            if size > 8 * limit.max(MAX_TABLE) {
-                return Err(Invalid("header list far over the limit"));
+            // Most of the time one field took the place of another, and the next row starts behind both.
+            if let Some((passed, others)) = sizes.split_first() {
+                (text, sizes) = (&text[passed.both()..], others);
+                same &= passed.entry == from;
+            } else {
+                same = false;
+            }
+            if size > far {
+                return Err(FAR);
             }
         }
-        Ok((size <= limit).then_some(&mut self.fields))
+        if size > limit {
+            self.last.clear();
+            return Ok(None);
+        }
+        if !same || !sizes.is_empty() {
+            self.last.clear();
+            self.last.text.extend_from_slice(&fields.text);
+            self.last.sizes.extend_from_slice(&fields.sizes);
+        }
+        Ok(Some(fields))
     }
+}
+
+/// How many fields at the start of the block are the same entries as in `sizes`, and how long they are together.
+fn row(table: &Table, block: &[u8], sizes: &[Size]) -> (usize, usize) {
+    // Later entries take more than one byte.
+    let places = (STATIC.len() + table.entries.len()).min(0x7e) as u8;
+    let (mut row, mut length) = (0, 0);
+    for (&byte, size) in block.iter().zip(sizes) {
+        let place = byte.wrapping_sub(0x81);
+        if place >= places || size.entry != table.id(place.into()) {
+            break;
+        }
+        row += 1;
+        length += size.both();
+    }
+    (row, length)
 }
 
 /// Takes the static table and ours as one list, as the numbers in a header block do.
@@ -521,7 +593,7 @@ mod tests {
             for (hex, fields, size) in *blocks {
                 let block = [std::mem::take(&mut update), bytes(hex)].concat();
                 let expected = fields.iter().map(|field| field[1..].find(": ").map(|at| (&field[..at + 1], &field[at + 3..])).unwrap());
-                let decoded = decoder.decode(&block, 1000).unwrap().cloned();
+                let decoded = decoder.decode(&block, 1000).unwrap();
                 assert_eq!(decoded, Some(list(&expected.collect::<Vec<_>>())), "{hex}");
                 assert_eq!(decoder.table.size, *size, "{hex}");
             }
@@ -557,7 +629,7 @@ mod tests {
                 encoder.field(name.as_bytes(), &value, &mut block);
                 expected.push(name.to_ascii_lowercase().as_bytes(), &value);
             }
-            assert_eq!(decoder.decode(&block, 100_000).unwrap(), Some(&mut expected), "{round}");
+            assert_eq!(decoder.decode(&block, 100_000).unwrap(), Some(expected), "{round}");
             assert_eq!((encoder.table.size, encoder.table.entries.len()), (decoder.table.size, decoder.table.entries.len()));
             assert!(decoder.table.size <= decoder.table.max && decoder.table.text.len() <= 2 * MAX_TABLE);
         }
@@ -640,11 +712,11 @@ mod tests {
         block.extend([b'x'; 1024]);
         block.extend([0xbe; 9]);
         assert_eq!(decoder.decode(&block, 4096), Ok(None));
-        assert!(decoder.fields.size() <= 4096);
+        assert!(decoder.last.is_empty());
         // The table has what came after the limit.
         block.extend(bytes("4001620163"));
         assert_eq!(decoder.decode(&block, 4096), Ok(None));
-        assert_eq!(decoder.decode(&[0xbe], 4096), Ok(Some(&mut list(&[("b", "c")]))));
+        assert_eq!(decoder.decode(&[0xbe], 4096), Ok(Some(list(&[("b", "c")]))));
         block.extend([0xbf; 1000]);
         assert!(decoder.decode(&block, 4096).is_err());
     }
@@ -655,9 +727,60 @@ mod tests {
             let mut decoder = Decoder::default();
             // The second block names the fields that the first one left in the table.
             for block in [&[0x82, 0x84, 0x87, 0x41, 1, b'a', 0x40, 1, name, 1, b'c'][..], &[0x82, 0x84, 0x87, 0xbf, 0xbe]] {
-                let fields = decoder.decode(block, 1000).unwrap().unwrap();
-                assert_eq!(crate::check_request(fields, false), result);
+                let mut fields = decoder.decode(block, 1000).unwrap().unwrap();
+                assert_eq!(crate::check_request(&mut fields, false), result);
             }
         }
+    }
+
+    #[test]
+    fn a_row_that_comes_again_is_the_same() {
+        let mut state = 7;
+        let (mut encoder, mut decoder) = (Encoder::default(), Decoder::default());
+        let mut fields: Vec<(String, String)> = (0..12).map(|i| (format!("name-{i}"), i.to_string())).collect();
+        for round in 0..20_000 {
+            // Most of the list stays as it was, so that rows of all lengths come again at old and at new places.
+            let (at, value) = (random(&mut state) % fields.len(), "v".repeat(random(&mut state) % 90));
+            match random(&mut state) % 12 {
+                0 => fields[at].1 = value + &round.to_string(),
+                1 if fields.len() < 20 => fields.insert(at, (":method".into(), "GET".into())),
+                2 if fields.len() < 20 => fields.insert(at, ("etag".into(), value)),
+                3 if fields.len() > 5 => drop(fields.remove(at)),
+                4 if at == 0 => encoder.resize(random(&mut state) % 1500),
+                5 => encoder.resize(MAX_TABLE),
+                _ => {}
+            }
+            let fields: Vec<_> = fields.iter().map(|(name, value)| (&name[..], &value[..])).collect();
+            let mut block = Vec::new();
+            encoder.start(&mut block);
+            fields.iter().for_each(|(name, value)| encoder.field(name.as_bytes(), value.as_bytes(), &mut block));
+            let decoded = decoder.decode(&block, 100_000).unwrap().unwrap();
+            assert_eq!(decoded, list(&fields), "{round}");
+            // The next block is always compared with this one.
+            let entries = |fields: &Fields| fields.sizes.iter().map(|size| size.entry).collect::<Vec<_>>();
+            assert_eq!(entries(&decoder.last), entries(&decoded), "{round}");
+        }
+    }
+
+    #[test]
+    fn a_row_ends_where_the_table_changed() {
+        let started = |blocks: &[&[u8]]| {
+            let mut decoder = Decoder::default();
+            blocks.iter().for_each(|block| drop(decoder.decode(block, 1000).unwrap()));
+            decoder
+        };
+        let (a, b): (&[u8], &[u8]) = (&[0x40, 1, b'a', 1, b'1'], &[0x40, 1, b'b', 1, b'2']);
+        // The same byte means another entry after one was added.
+        assert_eq!(started(&[a, &[0xbe], b]).decode(&[0xbe], 1000), Ok(Some(list(&[("b", "2")]))));
+        assert_eq!(started(&[a, &[0xbe], b, &[0xbe]]).decode(&[0xbf], 1000), Ok(Some(list(&[("a", "1")]))));
+        // An entry that is gone does not come back, and neither does a field that was in no table.
+        for gone in [&[0x20, 0xbe][..], &[0xbf], &[0x80], &[0xff, 0]] {
+            assert!(started(&[a, &[0xbe]]).decode(gone, 1000).is_err(), "{gone:?}");
+            assert!(started(&[&[0, 1, b'a', 1, b'1']]).decode(gone, 1000).is_err(), "{gone:?}");
+        }
+        // Rows count for the limits as well.
+        let mut decoder = started(&[a, &[0xbe; 20]]);
+        assert_eq!(decoder.decode(&[0xbe; 20], 679), Ok(None));
+        assert_eq!(decoder.decode(&[0xbe; 20], 680).unwrap().unwrap().len(), 20);
     }
 }

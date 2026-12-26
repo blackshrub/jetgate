@@ -3,17 +3,26 @@
 /// Header fields in one piece of memory, in the order they came. Whoever fills it limits the size.
 #[derive(Clone, Debug, Default)]
 pub struct Fields {
-    text: Vec<u8>,
-    ends: Vec<End>,
+    /// Names and values, one field after the other.
+    pub(crate) text: Vec<u8>,
+    pub(crate) sizes: Vec<Size>,
 }
 
-/// Where the name and where the value of a field ends. The next field starts there.
+/// How long a field is. It starts where the one before it ends, so a row of fields can be copied as it is.
 #[derive(Clone, Copy, Debug)]
-struct End {
-    name: u32,
-    value: u32,
+pub(crate) struct Size {
+    pub name: u32,
+    pub value: u32,
+    /// The entry in the tables of a decoder that the field came from, or 0.
+    pub entry: u32,
     /// The field passed `check_field` before.
-    checked: bool,
+    pub checked: bool,
+}
+
+impl Size {
+    pub fn both(&self) -> usize {
+        self.name as usize + self.value as usize
+    }
 }
 
 impl PartialEq for Fields {
@@ -24,24 +33,22 @@ impl PartialEq for Fields {
 
 impl Fields {
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
-        self.add(name, value, false);
+        self.add(name, value, 0, false);
     }
 
     /// `checked` spares a field that passed `check_field` before from the same check in `check_request`.
-    pub(crate) fn add(&mut self, name: &[u8], value: &[u8], checked: bool) {
+    pub(crate) fn add(&mut self, name: &[u8], value: &[u8], entry: u32, checked: bool) {
         self.text.extend_from_slice(name);
-        let name = self.text.len() as u32;
         self.text.extend_from_slice(value);
-        self.ends.push(End { name, value: self.text.len() as u32, checked });
+        self.sizes.push(Size { name: name.len() as u32, value: value.len() as u32, entry, checked });
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + Clone {
-        let mut start = 0;
-        self.ends.iter().map(move |end| {
-            let (name_end, end) = (end.name as usize, end.value as usize);
-            let field = (&self.text[start..name_end], &self.text[name_end..end]);
-            start = end;
-            field
+        let mut rest = &self.text[..];
+        self.sizes.iter().map(move |size| {
+            let (field, others) = rest.split_at(size.both());
+            rest = others;
+            field.split_at(size.name as usize)
         })
     }
 
@@ -51,32 +58,32 @@ impl Fields {
     }
 
     pub fn len(&self) -> usize {
-        self.ends.len()
+        self.sizes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.sizes.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
-        self.ends.clear();
+        self.sizes.clear();
     }
 
     /// The size as the limits of the protocols count it (RFC 9113, 6.5.2).
     pub fn size(&self) -> usize {
-        self.text.len() + 32 * self.ends.len()
+        self.text.len() + 32 * self.sizes.len()
     }
 
     /// Makes one field of all that have this name, at the end of the list. The first of them has the number `first`.
     fn join(&mut self, first: usize, name: &[u8], between: &[u8]) {
         let joined = self.text.len();
         self.text.extend_from_slice(name);
-        let mut start = first.checked_sub(1).map_or(0, |before| self.ends[before].value as usize);
+        let mut start = self.sizes[..first].iter().map(Size::both).sum();
         let (mut kept, mut kept_end) = (first, start);
-        for i in first..self.ends.len() {
-            let End { name: name_end, value: end, checked } = self.ends[i];
-            let (name_end, end) = (name_end as usize, end as usize);
+        for i in first..self.sizes.len() {
+            let size = self.sizes[i];
+            let (name_end, end) = (start + size.name as usize, start + size.both());
             if &self.text[start..name_end] == name {
                 if self.text.len() > joined + name.len() {
                     self.text.extend_from_slice(between);
@@ -84,17 +91,16 @@ impl Fields {
                 self.text.extend_from_within(name_end..end);
             } else {
                 self.text.copy_within(start..end, kept_end);
-                let moved = start - kept_end;
-                self.ends[kept] = End { name: (name_end - moved) as u32, value: (end - moved) as u32, checked };
-                (kept, kept_end) = (kept + 1, end - moved);
+                self.sizes[kept] = size;
+                (kept, kept_end) = (kept + 1, kept_end + size.both());
             }
             start = end;
         }
-        let end = kept_end + self.text.len() - joined;
+        let both = self.text.len() - joined;
         self.text.copy_within(joined.., kept_end);
-        self.text.truncate(end);
-        self.ends.truncate(kept);
-        self.ends.push(End { name: (kept_end + name.len()) as u32, value: end as u32, checked: false });
+        self.text.truncate(kept_end + both);
+        self.sizes.truncate(kept);
+        self.sizes.push(Size { name: name.len() as u32, value: (both - name.len()) as u32, entry: 0, checked: false });
     }
 }
 
@@ -121,8 +127,8 @@ static NAME: [bool; 256] = {
 pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Option<u64>, Invalid> {
     let [mut method, mut scheme, mut authority, mut path, mut protocol, mut host] = [None; 6];
     let (mut length, mut cookies, mut first_cookie, mut regular) = (None, 0, 0, false);
-    for (i, ((name, value), end)) in fields.iter().zip(&fields.ends).enumerate() {
-        if !end.checked {
+    for (i, ((name, value), size)) in fields.iter().zip(&fields.sizes).enumerate() {
+        if !size.checked {
             check_field(name, value)?;
         }
         if let [b':', pseudo @ ..] = name {
