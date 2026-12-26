@@ -1,0 +1,2502 @@
+//! Reads the configuration of nginx, Angie, OpenResty and Tengine, and says the same in our language.
+use crate::{
+    glob,
+    load::is_public,
+    tree::{At, Line, Problem, Sources, Word, nearest},
+    types,
+    value::VALUES,
+};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
+
+/// What came out.
+#[derive(Default)]
+pub struct Translated {
+    pub lines: Vec<Line>,
+    /// What would change what visitors get.
+    pub problems: Vec<Problem>,
+    /// What has no meaning here.
+    pub notes: Vec<Problem>,
+    /// Sites that get names which nobody has, only because they come first.
+    pub first_by_chance: Vec<At>,
+}
+
+/// Splits a file into the lines that nginx sees.
+pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
+    let text = sources.text(file).as_bytes();
+    let mut open: Vec<(Line, Vec<Line>)> = Vec::new();
+    let (mut lines, mut words, mut remarks) = (Vec::<Line>::new(), Vec::<Word>::new(), Vec::new());
+    let (mut at, mut line, mut start) = (0, 1, 0);
+    while let Some(&byte) = text.get(at) {
+        let here = At { file, line, column: (at - start) as u32, length: 1 };
+        match byte {
+            b'\n' => {
+                (line, at) = (line + 1, at + 1);
+                start = at;
+            }
+            b' ' | b'\t' | b'\r' => at += 1,
+            b'#' => {
+                let end = text[at..].iter().position(|&byte| byte == b'\n').map_or(text.len(), |end| at + end);
+                let remark = String::from_utf8_lossy(&text[at..end]).trim_start_matches('#').trim().to_owned();
+                at = end;
+                // Lines that are switched off, and what tools leave there, help nobody in the new file.
+                if remark.is_empty() || remark.ends_with([';', '{', '}']) || remark.contains("managed by Certbot") {
+                    continue;
+                }
+                match lines.last_mut().filter(|last| words.is_empty() && last.at().line == line) {
+                    Some(last) => last.remarks.push(remark),
+                    None => remarks.push(remark),
+                }
+            }
+            b';' | b'{' => {
+                at += 1;
+                if words.is_empty() {
+                    return Err(Problem::new(here, format!("nothing stands before this \"{}\"", char::from(byte))));
+                }
+                let new = Line { words: std::mem::take(&mut words), block: None, remarks: std::mem::take(&mut remarks) };
+                if byte == b';' {
+                    lines.push(new);
+                } else if new.name().ends_with("_by_lua_block") {
+                    // The inside is another language.
+                    at = end_of_lua(text, at).ok_or_else(|| Problem::new(here, "this block has no end"))?;
+                    line += text[start..at].iter().filter(|&&byte| byte == b'\n').count() as u32;
+                    start = text[..at].iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
+                    lines.push(new);
+                } else {
+                    open.push((new, std::mem::take(&mut lines)));
+                }
+            }
+            b'}' => {
+                at += 1;
+                if let Some(word) = words.first() {
+                    return Err(Problem::new(word.at, "a semicolon is missing at the end of this line"));
+                }
+                let Some((mut outer, before)) = open.pop() else {
+                    return Err(Problem::new(here, "this \"}\" closes nothing"));
+                };
+                outer.block = Some(std::mem::replace(&mut lines, before));
+                lines.push(outer);
+                remarks.clear();
+            }
+            _ => {
+                let end = end_of_word(text, at).ok_or_else(|| Problem::new(here, "this quotation mark is never closed"))?;
+                let quoted = matches!(byte, b'"' | b'\'');
+                let inner = if quoted { &text[at + 1..end - 1] } else { &text[at..end] };
+                let place = At { length: (end - at) as u32, ..here };
+                words.push(Word { text: plain(inner), at: place, quoted, comma: false });
+                line += text[at..end].iter().filter(|&&byte| byte == b'\n').count() as u32;
+                start = text[..end].iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
+                at = end;
+            }
+        }
+    }
+    if let Some(word) = words.first() {
+        return Err(Problem::new(word.at, "a semicolon is missing at the end of this line"));
+    }
+    match open.first() {
+        Some((line, _)) => Err(Problem::new(line.at(), "this block has no end")),
+        None => Ok(lines),
+    }
+}
+
+fn end_of_word(text: &[u8], from: usize) -> Option<usize> {
+    let quote = Some(text[from]).filter(|byte| matches!(byte, b'"' | b'\''));
+    let mut at = from + usize::from(quote.is_some());
+    while let Some(&byte) = text.get(at) {
+        match (byte, quote) {
+            (b'\\', _) => at += 1,
+            (_, Some(quote)) if byte == quote => return Some(at + 1),
+            (_, Some(_)) => {}
+            // `${name}`
+            (b'$', None) if text.get(at + 1) == Some(&b'{') => at += 1,
+            (b' ' | b'\t' | b'\r' | b'\n' | b';' | b'{', None) => return Some(at),
+            _ => {}
+        }
+        at += 1;
+    }
+    quote.is_none().then_some(text.len())
+}
+
+/// Takes out the backslashes that nginx takes out.
+fn plain(text: &[u8]) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text.iter().copied().peekable();
+    while let Some(byte) = rest.next() {
+        let next = if byte == b'\\' { rest.peek().copied() } else { None };
+        let new = match next {
+            Some(b'"' | b'\'' | b'\\') => next,
+            Some(b't') => Some(b'\t'),
+            Some(b'r') => Some(b'\r'),
+            Some(b'n') => Some(b'\n'),
+            _ => None,
+        };
+        if new.is_some() {
+            rest.next();
+        }
+        out.push(new.unwrap_or(byte));
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn end_of_lua(text: &[u8], mut at: usize) -> Option<usize> {
+    let mut depth = 1;
+    while depth > 0 {
+        match text.get(at)? {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'-' if text.get(at + 1) == Some(&b'-') => at += text[at..].iter().position(|&byte| byte == b'\n')?,
+            quote @ (b'"' | b'\'') => {
+                at += 1;
+                while text.get(at)? != quote {
+                    at += if text[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    Some(at)
+}
+
+/// Files that come with nginx. Everybody knows what is in them.
+const STANDARD: &[&str] = &["mime.types", "fastcgi_params", "fastcgi.conf", "proxy_params", "uwsgi_params", "scgi_params"];
+
+/// Reads a file, or the main file of a folder, with everything that it includes.
+pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
+    let mains = ["nginx.conf", "angie.conf", "conf/nginx.conf"];
+    let main = mains.iter().map(|name| path.join(name)).find(|path| path.is_file());
+    let files = match main {
+        Some(main) => vec![main],
+        None if path.is_dir() => glob::find(path, "*.conf"),
+        None => vec![path.to_owned()],
+    };
+    let mut all = Vec::new();
+    for path in files {
+        let file = sources.read(&path).map_err(|why| Problem::new(At::default(), why))?;
+        let lines = parse(sources, file)?;
+        include(sources, lines, path.parent().unwrap_or(Path::new("/")), 0, &mut all)?;
+    }
+    Ok(all)
+}
+
+fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, depth: usize, out: &mut Vec<Line>) -> Result<(), Problem> {
+    for mut line in lines {
+        if line.name() != "include" {
+            if let Some(block) = line.block.take() {
+                let mut inner = Vec::new();
+                include(sources, block, base, depth, &mut inner)?;
+                line.block = Some(inner);
+            }
+            out.push(line);
+            continue;
+        }
+        let Some(word) = line.words.get(1).cloned() else {
+            return Err(Problem::new(line.at(), "\"include\" needs the name of a file"));
+        };
+        if depth > 16 {
+            return Err(Problem::new(word.at, "these files include each other"));
+        }
+        // A copy of the folder may lie somewhere else than its paths say.
+        let mut found = glob::find(base, &word.text);
+        let mut rest = word.text.trim_start_matches('/');
+        while found.is_empty() && word.text.starts_with('/') {
+            let Some((_, shorter)) = rest.split_once('/') else { break };
+            rest = shorter;
+            found = glob::find(base, rest);
+        }
+        let name = word.text.rsplit('/').next().unwrap_or("");
+        if found.is_empty() && !word.text.contains(['*', '?', '[']) && !STANDARD.contains(&name) {
+            return Err(Problem::new(word.at, format!("there is no file {}", word.text)));
+        }
+        for path in found {
+            let file = sources.read(&path).map_err(|why| Problem::new(word.at, why))?;
+            let lines = parse(sources, file)?;
+            include(sources, lines, base, depth + 1, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// The lines of a block, and the levels around it.
+#[derive(Clone, Copy)]
+struct Level<'a> {
+    up: Option<&'a Level<'a>>,
+    lines: &'a [Line],
+}
+
+impl<'a> Level<'a> {
+    fn below<'b>(&'b self, lines: &'b [Line]) -> Level<'b> {
+        Level { up: Some(self), lines }
+    }
+
+    /// This level and those around it.
+    fn all(&self) -> impl Iterator<Item = &Level<'a>> {
+        std::iter::successors(Some(self), |level| level.up)
+    }
+
+    fn here(&self, names: &[&str]) -> Vec<&'a Line> {
+        self.lines.iter().filter(|line| names.contains(&line.name())).collect()
+    }
+
+    /// The line that counts here.
+    fn one(&self, name: &str) -> Option<&'a Line> {
+        self.all().find_map(|level| level.here(&[name]).pop())
+    }
+
+    /// The first word after the name in the line that counts here.
+    fn word(&self, name: &str) -> Option<&'a Word> {
+        self.one(name).and_then(|line| line.words.get(1))
+    }
+
+    fn is_on(&self, name: &str) -> bool {
+        self.word(name).is_some_and(|word| word.text == "on")
+    }
+
+    /// Lines that add up count only from the innermost level that has any.
+    fn list(&self, names: &[&str]) -> Vec<&'a Line> {
+        self.all().map(|level| level.here(names)).find(|lines| !lines.is_empty()).unwrap_or_default()
+    }
+
+    /// Whether a level around this one has such lines.
+    fn has_above(&self, names: &[&str]) -> bool {
+        self.all().skip(1).any(|level| !level.here(names).is_empty())
+    }
+}
+
+/// What the variables of nginx are called here.
+const VARIABLES: &[(&str, &str)] = &[
+    ("angie_version", "version"),
+    ("args", "query"),
+    ("binary_remote_addr", "client"),
+    ("body_bytes_sent", "sent.body"),
+    ("bytes_sent", "sent"),
+    ("connection", "connection"),
+    ("connection_requests", "connection.requests"),
+    ("content_length", "header.content-length"),
+    ("content_type", "header.content-type"),
+    ("document_root", "root"),
+    ("document_uri", "path"),
+    ("fastcgi_path_info", "script.rest"),
+    ("fastcgi_script_name", "script"),
+    ("host", "host"),
+    ("hostname", "server.name"),
+    ("http2", "http2"),
+    ("http3", "http3"),
+    ("https", "https"),
+    ("is_args", "?"),
+    ("msec", "time.unix"),
+    ("nginx_version", "version"),
+    ("pid", "process"),
+    ("proxy_add_x_forwarded_for", "forwarded-for"),
+    ("proxy_host", "app"),
+    ("proxy_port", "app.port"),
+    ("proxy_protocol_addr", "client"),
+    ("proxy_protocol_port", "client.port"),
+    ("query_string", "query"),
+    ("realip_remote_addr", "peer"),
+    ("realpath_root", "root"),
+    ("remote_addr", "client"),
+    ("remote_port", "client.port"),
+    ("remote_user", "user"),
+    ("request", "request"),
+    ("request_filename", "file"),
+    ("request_id", "id"),
+    ("request_length", "request.size"),
+    ("request_method", "method"),
+    ("request_time", "seconds"),
+    ("request_uri", "uri"),
+    ("scheme", "scheme"),
+    ("server_addr", "server.address"),
+    ("server_name", "site"),
+    ("server_port", "port"),
+    ("server_protocol", "protocol"),
+    ("ssl_cipher", "tls.cipher"),
+    ("ssl_client_fingerprint", "tls.client.print"),
+    ("ssl_client_i_dn", "tls.client.issuer"),
+    ("ssl_client_s_dn", "tls.client.name"),
+    ("ssl_client_serial", "tls.client.serial"),
+    ("ssl_client_verify", "tls.client"),
+    ("ssl_curve", "tls.group"),
+    ("ssl_early_data", "tls.early"),
+    ("ssl_protocol", "tls"),
+    ("ssl_server_name", "tls.name"),
+    ("ssl_session_reused", "tls.resumed"),
+    ("status", "status"),
+    ("time_iso8601", "time.iso"),
+    ("time_local", "time"),
+    ("upstream_addr", "app.address"),
+    ("upstream_bytes_received", "app.size"),
+    ("upstream_cache_status", "cache"),
+    ("upstream_connect_time", "app.connect"),
+    ("upstream_header_time", "app.head"),
+    ("upstream_response_length", "app.size"),
+    ("upstream_response_time", "app.seconds"),
+    ("upstream_status", "app.status"),
+    ("uri", "path"),
+];
+
+/// The server does this by itself, or it has no such thing.
+const NOT_NEEDED: &[&str] = &[
+    "absolute_redirect",
+    "accept_mutex",
+    "accept_mutex_delay",
+    "acme",
+    "acme_dns_port",
+    "acme_http_port",
+    "aio",
+    "aio_write",
+    "autoindex_exact_size",
+    "autoindex_format",
+    "autoindex_localtime",
+    "charset_types",
+    "chunked_transfer_encoding",
+    "client_body_buffer_size",
+    "client_body_in_file_only",
+    "client_body_in_single_buffer",
+    "client_body_temp_path",
+    "client_header_buffer_size",
+    "client_path",
+    "connection_pool_size",
+    "daemon",
+    "debug_connection",
+    "directio",
+    "directio_alignment",
+    "early_hints",
+    "env",
+    "error_log",
+    "etag",
+    "events",
+    "fastcgi_index",
+    "fastcgi_param",
+    "fastcgi_split_path_info",
+    "gzip_buffers",
+    "gzip_comp_level",
+    "gzip_disable",
+    "gzip_http_version",
+    "gzip_min_length",
+    "gzip_proxied",
+    "gzip_vary",
+    "http2",
+    "http2_body_preread_size",
+    "http2_chunk_size",
+    "http2_max_concurrent_pushes",
+    "http2_max_concurrent_streams",
+    "http2_push",
+    "http2_push_preload",
+    "http2_recv_buffer_size",
+    "http3",
+    "http3_hq",
+    "http3_max_concurrent_streams",
+    "http3_stream_buffer_size",
+    "if_modified_since",
+    "ignore_invalid_headers",
+    "keepalive_disable",
+    "keepalive_requests",
+    "keepalive_time",
+    "large_client_header_buffers",
+    "limit_conn_dry_run",
+    "limit_conn_log_level",
+    "limit_req_log_level",
+    "lingering_close",
+    "lingering_time",
+    "lingering_timeout",
+    "load_module",
+    "lock_file",
+    "log_not_found",
+    "log_subrequest",
+    "map_hash_bucket_size",
+    "map_hash_max_size",
+    "master_process",
+    "max_headers",
+    "max_ranges",
+    "merge_slashes",
+    "modsecurity_transaction_id",
+    "msie_padding",
+    "msie_refresh",
+    "open_file_cache",
+    "open_file_cache_errors",
+    "open_file_cache_min_uses",
+    "open_file_cache_valid",
+    "open_log_file_cache",
+    "output_buffers",
+    "pcre_jit",
+    "pid",
+    "port_in_redirect",
+    "postpone_output",
+    "quic_active_connection_id_limit",
+    "quic_bpf",
+    "quic_gso",
+    "quic_host_key",
+    "quic_retry",
+    "read_ahead",
+    "real_ip_recursive",
+    "recursive_error_pages",
+    "request_pool_size",
+    "reset_timedout_connection",
+    "resolver_timeout",
+    "rewrite_log",
+    "send_lowat",
+    "sendfile",
+    "sendfile_max_chunk",
+    "server_name_in_redirect",
+    "server_names_hash_bucket_size",
+    "server_names_hash_max_size",
+    "server_tokens",
+    "ssl",
+    "ssl_buffer_size",
+    "ssl_certificate_cache",
+    "ssl_certificate_compression",
+    "ssl_ciphers",
+    "ssl_conf_command",
+    "ssl_dhparam",
+    "ssl_dyn_rec_enable",
+    "ssl_early_data",
+    "ssl_ecdh_curve",
+    "ssl_engine",
+    "ssl_ocsp",
+    "ssl_ocsp_cache",
+    "ssl_ocsp_responder",
+    "ssl_prefer_server_ciphers",
+    "ssl_session_cache",
+    "ssl_session_ticket_key",
+    "ssl_session_tickets",
+    "ssl_session_timeout",
+    "ssl_stapling",
+    "ssl_stapling_file",
+    "ssl_stapling_responder",
+    "ssl_stapling_verify",
+    "ssl_trusted_certificate",
+    "ssl_verify_depth",
+    "status_zone",
+    "subrequest_output_buffer_size",
+    "tcp_nodelay",
+    "tcp_nopush",
+    "thread_pool",
+    "timer_resolution",
+    "types_hash_bucket_size",
+    "types_hash_max_size",
+    "underscores_in_headers",
+    "uninitialized_variable_warn",
+    "use",
+    "variables_hash_bucket_size",
+    "variables_hash_max_size",
+    "worker_aio_requests",
+    "worker_connections",
+    "worker_cpu_affinity",
+    "worker_priority",
+    "worker_rlimit_core",
+    "worker_rlimit_nofile",
+    "worker_shutdown_timeout",
+    "working_directory",
+    "zstd_buffers",
+    "zstd_comp_level",
+    "zstd_min_length",
+    "brotli_buffers",
+    "brotli_comp_level",
+    "brotli_min_length",
+    "brotli_window",
+];
+
+/// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
+const NOT_NEEDED_THERE: &[&str] = &[
+    "buffer_size",
+    "buffering",
+    "buffers",
+    "busy_buffers_size",
+    "cache_background_update",
+    "cache_lock",
+    "cache_lock_age",
+    "cache_lock_timeout",
+    "cache_max_range_offset",
+    "cache_revalidate",
+    "force_ranges",
+    "headers_hash_bucket_size",
+    "headers_hash_max_size",
+    "http_version",
+    "keep_conn",
+    "limit_rate",
+    "max_temp_file_size",
+    "pass_header",
+    "request_buffering",
+    "socket_keepalive",
+    "ssl_protocols",
+    "ssl_ciphers",
+    "ssl_server_name",
+    "ssl_session_reuse",
+    "temp_file_write_size",
+    "temp_path",
+];
+
+/// What the server cannot do yet, and what it would change.
+const MISSING: &[(&str, &str)] = &[
+    ("add_trailer", "nothing can be sent behind an answer yet"),
+    ("addition_types", "nothing is added to answers"),
+    ("add_after_body", "nothing is added to answers"),
+    ("add_before_body", "nothing is added to answers"),
+    ("dav_methods", "files cannot be written over WebDAV"),
+    ("disable_symlinks", "links in a folder are followed"),
+    ("degradation", "there is no such switch"),
+    ("empty_gif", "write the small picture into a file"),
+    ("fastcgi_cache_purge", "one page cannot be taken out of the cache yet"),
+    ("fastcgi_ignore_client_abort", "the application is told when a visitor leaves"),
+    ("flv", "videos are sent as files, without jumping to a time"),
+    ("geoip2", "countries of addresses are not known"),
+    ("geoip_city", "countries of addresses are not known"),
+    ("geoip_country", "countries of addresses are not known"),
+    ("grpc_pass", "gRPC is not passed on yet"),
+    ("image_filter", "pictures are not changed"),
+    ("mail", "mail is not passed on"),
+    ("memcached_pass", "memcached is not asked"),
+    ("mirror", "requests are not copied to a second application"),
+    ("mp4", "videos are sent as files, without jumping to a time"),
+    ("perl_modules", "there is no Perl inside"),
+    ("proxy_cookie_domain", "cookies of the application are not changed yet"),
+    ("proxy_cookie_flags", "cookies of the application are not changed yet"),
+    ("proxy_cookie_path", "cookies of the application are not changed yet"),
+    ("proxy_cache_purge", "one page cannot be taken out of the cache yet"),
+    ("proxy_ignore_client_abort", "the application is told when a visitor leaves"),
+    ("proxy_bind", "the address that connections go out from cannot be chosen"),
+    ("proxy_method", "the method of a request is not changed"),
+    ("proxy_set_body", "the body of a request is not changed"),
+    ("proxy_store", "answers are not written into files"),
+    ("random_index", "a folder has a fixed index"),
+    ("scgi_pass", "SCGI is not spoken"),
+    ("secure_link", "links with a signature are not checked yet"),
+    ("secure_link_md5", "links with a signature are not checked yet"),
+    ("secure_link_secret", "links with a signature are not checked yet"),
+    ("slice", "large answers are not fetched in slices"),
+    ("ssi", "there are no server side includes"),
+    ("ssl_crl", "lists of revoked certificates are not read yet"),
+    ("stream", "only HTTP is passed on, not plain TCP and UDP"),
+    ("sub_filter", "the text of answers is not changed"),
+    ("userid", "no cookies are made for statistics"),
+    ("uwsgi_pass", "uWSGI is reached over HTTP: start it with --http-socket and use \"app\""),
+    ("valid_referers", "write an \"if\" with {header.referer} instead"),
+    ("xslt_stylesheet", "XML is not changed"),
+];
+
+/// Two of these in one answer would be a mistake, and errors need them too.
+const FOR_SECURITY: &[&str] = &[
+    "content-security-policy",
+    "cross-origin-embedder-policy",
+    "cross-origin-opener-policy",
+    "cross-origin-resource-policy",
+    "permissions-policy",
+    "referrer-policy",
+    "strict-transport-security",
+    "x-content-type-options",
+    "x-frame-options",
+    "x-xss-protection",
+];
+
+/// What every PHP script is told anyway.
+const PARAMS: &[(&str, &[&str])] = &[
+    ("CONTENT_LENGTH", &["$content_length"]),
+    ("CONTENT_TYPE", &["$content_type"]),
+    ("DOCUMENT_ROOT", &["$document_root", "$realpath_root"]),
+    ("DOCUMENT_URI", &["$document_uri"]),
+    ("GATEWAY_INTERFACE", &["CGI/1.1"]),
+    ("HTTPS", &["$https"]),
+    ("HTTP_PROXY", &[""]),
+    ("PATH_INFO", &["$fastcgi_path_info", "$path_info"]),
+    ("PATH_TRANSLATED", &["$document_root$fastcgi_path_info", "$document_root$path_info"]),
+    ("QUERY_STRING", &["$query_string", "$args"]),
+    ("REDIRECT_STATUS", &["200"]),
+    ("REMOTE_ADDR", &["$remote_addr"]),
+    ("REMOTE_PORT", &["$remote_port"]),
+    ("REMOTE_USER", &["$remote_user"]),
+    ("REQUEST_METHOD", &["$request_method", "$upstream_request_method"]),
+    ("REQUEST_SCHEME", &["$scheme"]),
+    ("REQUEST_URI", &["$request_uri"]),
+    ("SCRIPT_FILENAME", &["$document_root$fastcgi_script_name", "$realpath_root$fastcgi_script_name", "$request_filename"]),
+    ("SCRIPT_NAME", &["$fastcgi_script_name"]),
+    ("SERVER_ADDR", &["$server_addr"]),
+    ("SERVER_NAME", &["$server_name", "$host"]),
+    ("SERVER_PORT", &["$server_port"]),
+    ("SERVER_PROTOCOL", &["$server_protocol"]),
+    ("SERVER_SOFTWARE", &["nginx/$nginx_version", "nginx", "Angie/$angie_version"]),
+];
+
+const FAMILIES: [&str; 5] = ["proxy_", "fastcgi_", "uwsgi_", "scgi_", "grpc_"];
+
+fn family(name: &str) -> Option<(&'static str, &str)> {
+    FAMILIES.iter().find_map(|family| name.strip_prefix(family).map(|rest| (*family, rest)))
+}
+
+/// A port that a server listens on.
+#[derive(Clone, Debug, PartialEq)]
+struct Listen {
+    /// None for every address of the machine.
+    address: Option<String>,
+    port: u16,
+    tls: bool,
+    proxy: bool,
+    default: bool,
+}
+
+impl Listen {
+    fn read(line: &Line, all_tls: bool) -> Option<Self> {
+        let has = |flag: &str| line.words.iter().skip(2).any(|word| word.text == flag);
+        // HTTP/3 comes with TLS.
+        if has("quic") || has("udp") {
+            return None;
+        }
+        let text = &*line.words.get(1)?.text;
+        let (address, port) = match text.rsplit_once(':') {
+            _ if text.starts_with("unix:") => (text, 0),
+            Some((address, port)) if !address.contains(':') || address.ends_with(']') => (address, port.parse().ok()?),
+            None if text.bytes().all(|byte| byte.is_ascii_digit()) => ("*", text.parse().ok()?),
+            _ => (text, 80),
+        };
+        let address = Some(address.to_owned()).filter(|address| !matches!(&**address, "*" | "0.0.0.0" | "[::]"));
+        let default = has("default_server") || has("default");
+        Some(Self { address, port, tls: has("ssl") || all_tls, proxy: has("proxy_protocol"), default })
+    }
+
+    fn is_same_port(&self, other: &Self) -> bool {
+        (&self.address, self.port) == (&other.address, other.port)
+    }
+
+    fn is(&self, port: u16, tls: bool) -> bool {
+        self.address.is_none() && self.port == port && self.tls == tls && !self.proxy
+    }
+}
+
+struct Server<'a> {
+    line: &'a Line,
+    lines: &'a [Line],
+    listens: Vec<Listen>,
+    /// Without those that mean nothing.
+    names: Vec<Word>,
+    /// Why it has no place here.
+    needless: Option<&'static str>,
+}
+
+impl Server<'_> {
+    /// Its ports are those that a name alone stands for.
+    fn is_usual(&self) -> bool {
+        self.listens.iter().all(|listen| listen.is(443, true) || listen.is(80, false))
+    }
+
+    fn has(&self, port: u16) -> bool {
+        self.listens.iter().any(|listen| listen.is(port, port == 443))
+    }
+}
+
+/// What the paths of a block have in common.
+#[derive(Clone, Debug, PartialEq)]
+enum Reach {
+    Site,
+    Start(String),
+    Exact(String),
+    Pattern,
+    Named,
+    If,
+}
+
+#[derive(Default)]
+struct Translator<'a> {
+    problems: Vec<Problem>,
+    notes: Vec<Problem>,
+    groups: HashSet<String>,
+    /// The lines that `limit_req` and `limit_conn` refer to.
+    zones: HashMap<String, &'a Line>,
+    /// Variables that the files make, and their names here.
+    own: HashMap<String, String>,
+    /// Those that a table makes. A `set` in a server may give them another value there.
+    of_maps: HashSet<String>,
+    first_by_chance: Vec<At>,
+}
+
+/// Says in our language what these lines of nginx say.
+pub fn translate(lines: &[Line]) -> Translated {
+    let mut translator = Translator::default();
+    let inside: Vec<Line> =
+        lines.iter().filter(|line| line.name() == "http").flat_map(|line| line.block.clone().unwrap_or_default()).collect();
+    let has_http = lines.iter().any(|line| line.name() == "http");
+    // A single file of `conf.d` or `sites-enabled` is the inside of `http`.
+    let http: &[Line] = if has_http { &inside } else { lines };
+    let mut out = Vec::new();
+    if has_http {
+        for line in lines.iter().filter(|line| line.name() != "http") {
+            translator.main(line, &mut out);
+        }
+    }
+    let mut translator = Translator { problems: translator.problems, notes: translator.notes, ..Translator::default() };
+    translator.learn(http);
+    translator.http(http, &mut out);
+    Translated { lines: out, problems: translator.problems, notes: translator.notes, first_by_chance: translator.first_by_chance }
+}
+
+fn word(from: &Word, text: impl Into<String>) -> Word {
+    Word { text: text.into(), at: from.at, ..Word::default() }
+}
+
+fn make(from: &Line, name: &str, words: Vec<Word>) -> Line {
+    let mut all = vec![word(&from.words[0], name)];
+    all.extend(words);
+    Line { words: all, ..Line::default() }
+}
+
+/// `100M` of nginx is 100 megabytes here too.
+fn size(text: &str) -> String {
+    let unit = text.trim_start_matches(|c: char| c.is_ascii_digit());
+    let number = &text[..text.len() - unit.len()];
+    match &*unit.to_ascii_lowercase() {
+        "k" => format!("{number}KB"),
+        "m" => format!("{number}MB"),
+        "g" => format!("{number}GB"),
+        _ => text.to_owned(),
+    }
+}
+
+/// Finds `key=value` among the words of a line.
+fn option<'a>(line: &'a Line, key: &str) -> Option<&'a str> {
+    line.words.iter().skip(1).find_map(|word| word.text.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// Where tools keep the certificates that they fetch.
+fn is_fetched(path: &str) -> bool {
+    ["/etc/letsencrypt/", ".acme.sh/", "/etc/acme.sh/", "/dehydrated/", "/lego/", "/var/lib/angie/acme/", "$acme_cert_", "${acme_cert_"]
+        .iter()
+        .any(|part| path.contains(part))
+}
+
+impl<'a> Translator<'a> {
+    fn wrong(&mut self, at: At, text: impl Into<String>) {
+        self.problems.push(Problem::new(at, text));
+    }
+
+    fn note(&mut self, at: At, text: impl Into<String>) {
+        self.notes.push(Problem::new(at, text));
+    }
+
+    // Names.
+
+    fn learn(&mut self, lines: &'a [Line]) {
+        for line in lines {
+            let made = match line.name() {
+                "set" | "auth_request_set" => line.words.get(1),
+                "map" | "geo" | "split_clients" if line.block.is_some() => line.words.last(),
+                "upstream" => {
+                    self.groups.extend(line.words.get(1).map(|word| word.text.clone()));
+                    None
+                }
+                "limit_req_zone" | "limit_conn_zone" => {
+                    let name = option(line, "zone").and_then(|zone| zone.split(':').next());
+                    self.zones.extend(name.map(|name| (name.to_owned(), line)));
+                    None
+                }
+                _ => None,
+            };
+            let made = made.map(|word| word.text.trim_start_matches('$').to_owned());
+            if line.name() != "set" {
+                self.of_maps.extend(made.clone());
+            }
+            let in_patterns = line.words.iter().flat_map(|word| {
+                let parts = word.text.split("(?").skip(1);
+                parts.filter_map(|part| {
+                    let part = part.strip_prefix('P').unwrap_or(part).strip_prefix('<')?;
+                    part.split_once('>').map(|(name, _)| name.to_owned()).filter(|name| !name.starts_with(['=', '!']))
+                })
+            });
+            for name in made.into_iter().chain(in_patterns) {
+                let is_taken = VALUES.iter().any(|(known, ..)| *known == name);
+                let new = if is_taken { format!("{name}_") } else { name.clone() };
+                self.own.insert(name, new);
+            }
+            if let Some(block) = &line.block {
+                self.learn(block);
+            }
+        }
+    }
+
+    fn variable(&mut self, name: &str) -> Option<String> {
+        if let Some(own) = self.own.get(name) {
+            return Some(own.clone());
+        }
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Some(name.to_owned());
+        }
+        if let Some((_, own)) = VARIABLES.iter().find(|(known, _)| *known == name) {
+            return Some((*own).to_owned());
+        }
+        let starts = [("http_", "header."), ("sent_http_", "answer."), ("upstream_http_", "app.header.")];
+        for (start, own) in starts {
+            if let Some(rest) = name.strip_prefix(start) {
+                return Some(format!("{own}{}", rest.replace('_', "-")));
+            }
+        }
+        let exact = [("cookie_", "cookie."), ("arg_", "query.")];
+        exact.iter().find_map(|(start, own)| Some(format!("{own}{}", name.strip_prefix(start)?)))
+    }
+
+    /// Puts our names into a text. `or` stands for what nobody knows here, otherwise that is a problem.
+    fn fill_or(&mut self, from: &Word, or: Option<&str>) -> Word {
+        let is_name = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.?".contains(&byte));
+        let (mut out, mut rest) = (String::new(), &*from.text);
+        while let Some(at) = rest.find(['$', '{']) {
+            out.push_str(&rest[..at]);
+            let after = &rest[at + 1..];
+            if rest.as_bytes()[at] == b'{' {
+                // Only a brace, and it has to stay one.
+                let is_like_ours = after.split_once('}').is_some_and(|(name, _)| is_name(name));
+                out.push_str(if is_like_ours { "\\{" } else { "{" });
+                rest = after;
+                continue;
+            }
+            let (name, after) = after.strip_prefix('{').and_then(|inner| inner.split_once('}')).unwrap_or_else(|| {
+                let is_group = after.starts_with(|c: char| c.is_ascii_digit());
+                let end = after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(after.len());
+                after.split_at(if is_group { 1 } else { end })
+            });
+            rest = after;
+            if name.is_empty() {
+                out.push('$');
+            } else if let Some(own) = self.variable(name) {
+                out.push_str(&format!("{{{own}}}"));
+            } else if let Some(or) = or.or(["otel_", "p8s_"].iter().any(|start| name.starts_with(start)).then_some("")) {
+                out.push_str(or);
+                self.note(from.at, format!("jetgate has no value for ${name}, \"{or}\" stands there now"));
+            } else {
+                let known = VARIABLES.iter().map(|(name, _)| *name).chain(self.own.keys().map(String::as_str));
+                let hint = nearest(name, known).map_or(String::new(), |near| format!(". Did you mean ${near}?"));
+                self.wrong(from.at, format!("jetgate has no value for ${name}{hint}"));
+            }
+        }
+        out.push_str(rest);
+        Word { text: out.replace("{?}{query}", "{?query}"), at: from.at, quoted: from.quoted, comma: false }
+    }
+
+    fn fill(&mut self, from: &Word) -> Word {
+        self.fill_or(from, None)
+    }
+
+    fn fills(&mut self, from: &[Word]) -> Vec<Word> {
+        from.iter().map(|word| self.fill(word)).collect()
+    }
+
+    /// Groups whose names mean something else here get new names.
+    fn regex(&self, from: &Word) -> Word {
+        let mut text = from.text.clone();
+        for (name, new) in self.own.iter().filter(|(name, new)| name != new) {
+            for start in ["(?<", "(?P<"] {
+                text = text.replace(&format!("{start}{name}>"), &format!("{start}{new}>"));
+            }
+        }
+        Word { text, at: from.at, quoted: from.quoted, comma: false }
+    }
+
+    // The server.
+
+    fn main(&mut self, line: &Line, out: &mut Vec<Line>) {
+        match (line.name(), line.words.get(1)) {
+            ("user", Some(_)) => out.push(make(line, "user", line.words[1..].to_vec())),
+            ("worker_processes", Some(number)) if number.text != "auto" => out.push(make(line, "workers", vec![number.clone()])),
+            ("worker_processes", _) => {}
+            _ => self.other(line),
+        }
+    }
+
+    /// A line that has no translation: is it needed?
+    fn other(&mut self, line: &Line) {
+        let name = line.name();
+        let there = family(name);
+        if let Some((_, why)) = MISSING.iter().find(|(known, _)| *known == name) {
+            self.wrong(line.at(), format!("\"{name}\" cannot be done yet: {why}"));
+        } else if NOT_NEEDED.contains(&name) || there.is_some_and(|(_, rest)| NOT_NEEDED_THERE.contains(&rest)) {
+            self.note(line.at(), format!("\"{name}\" is not needed"));
+        } else if ["otel_", "opentelemetry", "docker_", "metric", "prometheus"].iter().any(|start| name.starts_with(start)) {
+            self.note(line.at(), format!("\"{name}\" is left out: the numbers of the server are where a line \"metrics\" stands"));
+        } else if ["lua_", "js_", "perl", "vod_", "rtmp"].iter().any(|start| name.starts_with(start)) || name.contains("_by_lua") {
+            self.wrong(line.at(), format!("\"{name}\" cannot be done yet: programs of modules do not run here"));
+        } else {
+            let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied());
+            let hint = nearest(name, known).map_or(String::new(), |near| format!(". Did you mean \"{near}\"?"));
+            self.wrong(line.at(), format!("nobody knows the line \"{name}\"{hint}"));
+        }
+    }
+
+    fn http(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
+        let level = Level { up: None, lines };
+        for line in lines {
+            let before = out.len();
+            match line.name() {
+                "upstream" => self.upstream(line, out),
+                "map" => self.map(line, out),
+                "geo" => self.geo(line, out),
+                "split_clients" => self.shares(line, out),
+                "log_format" => {
+                    let mut texts = line.words.iter().skip(1).filter(|word| !word.text.starts_with("escape="));
+                    let Some(name) = texts.next().filter(|name| name.text != "combined") else { continue };
+                    let parts: Vec<_> = texts.map(|word| self.fill_or(word, Some("-")).text).collect();
+                    out.push(make(line, "log-format", vec![name.clone(), word(name, parts.concat())]));
+                }
+                "proxy_cache_path" | "fastcgi_cache_path" | "uwsgi_cache_path" | "scgi_cache_path" => {
+                    let Some(name) = option(line, "keys_zone").and_then(|zone| zone.split(':').next()) else { continue };
+                    let wanted = option(line, "max_size").and_then(crate::load::size);
+                    let bytes = wanted.unwrap_or(u64::MAX).min(256 << 20);
+                    let text = if bytes.is_multiple_of(1 << 20) { format!("{}MB", bytes >> 20) } else { bytes.to_string() };
+                    let mut words = vec![word(&line.words[0], name), word(&line.words[0], text)];
+                    if let Some(idle) = option(line, "inactive") {
+                        words.extend([word(&line.words[0], "idle"), word(&line.words[0], idle)]);
+                    }
+                    self.note(line.at(), format!("the cache \"{name}\" is in memory here, with {}", words[1].text));
+                    out.push(make(line, "cache-store", words));
+                }
+                "acme_client" => {
+                    let Some(url) = line.words.iter().find(|word| word.text.starts_with("http")) else { continue };
+                    let is_usual = url.text.contains("acme-v02.api.letsencrypt.org");
+                    let email = option(line, "email");
+                    if !is_usual || email.is_some() {
+                        let mut words = vec![word(url, if is_usual { "letsencrypt" } else { &url.text })];
+                        words.extend(email.map(|email| word(url, email.trim_start_matches("mailto:"))));
+                        let new = make(line, "certificates", words);
+                        if !out.iter().any(|line| line.name() == "certificates") {
+                            out.push(new);
+                        }
+                    }
+                }
+                "resolver" => {
+                    let is_address = |word: &&Word| !word.text.contains('=') && word.text != "off";
+                    out.push(make(line, "dns", line.words[1..].iter().filter(is_address).cloned().collect()));
+                }
+                _ => {}
+            }
+            Self::keep_remarks(line, before, out);
+        }
+        // Requests were not checked before. The first step shows what would be refused, and refuses nothing.
+        if !uses_rules(lines) {
+            let at = Word { at: lines.first().map(Line::at).unwrap_or_default(), ..Word::default() };
+            out.push(Line {
+                words: vec![word(&at, "rules"), word(&at, "watch")],
+                block: None,
+                remarks: vec![
+                    "nginx did not check requests here. Now everything is checked, and what looks like an attack is".to_owned(),
+                    "written to the log but still let through. When the log is clean, take this line out.".to_owned(),
+                ],
+            });
+        }
+        self.settings(&level, &Reach::Site, out);
+        self.servers(&level, out);
+    }
+
+    /// Remarks go to the first line that came out of theirs.
+    fn keep_remarks(from: &Line, before: usize, out: &mut [Line]) {
+        if let Some(first) = out.get_mut(before) {
+            first.remarks.splice(0..0, from.remarks.iter().cloned());
+        }
+    }
+
+    fn upstream(&mut self, line: &Line, out: &mut Vec<Line>) {
+        let Some(name) = line.words.get(1) else { return };
+        let mut lines = Vec::new();
+        for line in line.block.iter().flatten() {
+            let before = lines.len();
+            let first = line.words.get(1);
+            match (line.name(), first) {
+                ("server", Some(address)) => {
+                    let has_port = address.text.starts_with("unix:")
+                        || address.text.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+                    let mut words = vec![word(address, if has_port { address.text.clone() } else { format!("{}:80", address.text) })];
+                    for option in &line.words[2..] {
+                        match option.text.split_once('=') {
+                            Some(("weight", weight)) => words.extend([word(option, "weight"), word(option, weight)]),
+                            Some(("max_fails", number)) => words.extend([word(option, "failures"), word(option, number)]),
+                            Some(("fail_timeout", time)) => words.extend([word(option, "pause"), word(option, time)]),
+                            None if matches!(&*option.text, "backup" | "down") => words.push(option.clone()),
+                            Some(("max_conns" | "slow_start" | "service" | "sid", _)) => {
+                                self.note(option.at, format!("\"{}\" has no meaning here yet", option.text));
+                            }
+                            // Names are looked up again by themselves.
+                            _ if option.text == "resolve" => {}
+                            _ => self.wrong(option.at, format!("\"{}\" is not known for an application", option.text)),
+                        }
+                    }
+                    lines.push(Line { words, ..Line::default() });
+                }
+                ("least_conn" | "least_time", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "least-busy")])),
+                ("ip_hash", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "by"), word(&line.words[0], "{client}")])),
+                ("hash", Some(key)) => {
+                    let key = self.fill(key);
+                    lines.push(make(line, "pick", vec![word(&key, "by"), key]));
+                }
+                ("random", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "random")])),
+                ("keepalive", Some(number)) => lines.push(make(line, "keep", vec![number.clone()])),
+                ("sticky" | "sticky_cookie" | "queue" | "feedback" | "backup_switch", _) => {
+                    self.wrong(line.at(), format!("\"{}\" cannot be done yet", line.name()));
+                }
+                (
+                    "zone" | "keepalive_timeout" | "keepalive_requests" | "keepalive_time" | "resolver" | "resolver_timeout" | "server",
+                    _,
+                ) => {}
+                _ => self.other(line),
+            }
+            Self::keep_remarks(line, before, &mut lines);
+        }
+        out.push(Line { block: Some(lines), ..make(line, "group", vec![name.clone()]) });
+    }
+
+    /// `map {name} from VALUE {`
+    fn map_head(&mut self, line: &Line, name: &Word, from: Word, more: &[&str], lines: Vec<Line>) -> Line {
+        let own = self.own.get(name.text.trim_start_matches('$')).cloned().unwrap_or_default();
+        let mut words = vec![word(name, format!("{{{own}}}")), word(name, "from"), from];
+        words.extend(more.iter().map(|text| word(name, *text)));
+        Line { block: Some(lines), ..make(line, "map", words) }
+    }
+
+    fn map(&mut self, line: &Line, out: &mut Vec<Line>) {
+        let (Some(from), Some(name), Some(block)) = (line.words.get(1), line.words.get(2), &line.block) else { return };
+        let from = self.fill(from);
+        let has_names = block.iter().any(|line| line.name() == "hostnames");
+        let mut lines = Vec::new();
+        for line in block {
+            let (Some(first), Some(to)) = (line.words.first(), line.words.get(1)) else { continue };
+            let to = self.fill(to);
+            let key = &*first.text;
+            let mut texts = match key.strip_prefix('~') {
+                _ if key == "default" && !first.quoted => vec!["else".to_owned()],
+                Some(_) => vec![self.regex(first).text],
+                None => vec![key.strip_prefix('\\').unwrap_or(key).to_owned()],
+            };
+            if let Some(name) = key.strip_prefix('.').filter(|_| has_names) {
+                texts = vec![name.to_owned(), format!("*.{name}")];
+            }
+            let before = lines.len();
+            for text in texts {
+                let is_word = matches!(&*text, "else") && key != "default";
+                lines.push(Line { words: vec![Word { quoted: is_word, ..word(first, text) }, to.clone()], ..Line::default() });
+            }
+            Self::keep_remarks(line, before, &mut lines);
+        }
+        let new = self.map_head(line, name, from, &[], lines);
+        out.push(new);
+    }
+
+    fn geo(&mut self, line: &Line, out: &mut Vec<Line>) {
+        let (Some(name), Some(block)) = (line.words.last(), &line.block) else { return };
+        let from = if line.words.len() > 2 { self.fill(&line.words[1]) } else { word(name, "{client}") };
+        let mut lines = Vec::new();
+        for line in block {
+            match (line.name(), line.words.get(1)) {
+                ("ranges" | "proxy" | "proxy_recursive" | "delete", _) => {
+                    self.wrong(line.at(), format!("\"{}\" in \"geo\" cannot be done yet", line.name()));
+                }
+                (key, Some(to)) => {
+                    let key = word(&line.words[0], if key == "default" { "else" } else { key });
+                    lines.push(Line { words: vec![key, to.clone()], ..Line::default() });
+                }
+                _ => {}
+            }
+        }
+        let new = self.map_head(line, name, from, &["by", "address"], lines);
+        out.push(new);
+    }
+
+    fn shares(&mut self, line: &Line, out: &mut Vec<Line>) {
+        let (Some(from), Some(name), Some(block)) = (line.words.get(1), line.words.get(2), &line.block) else { return };
+        let from = self.fill(from);
+        let lines = block.iter().filter(|line| line.words.len() > 1).map(|line| {
+            let share = if line.name() == "*" { "else" } else { line.name() };
+            Line { words: vec![word(&line.words[0], share), line.words[1].clone()], ..Line::default() }
+        });
+        let lines = lines.collect();
+        let new = self.map_head(line, name, from, &["by", "share"], lines);
+        out.push(new);
+    }
+}
+
+fn names_that_are_set(lines: &[Line]) -> Vec<&str> {
+    let mut names: Vec<&str> =
+        lines.iter().filter(|line| line.name() == "set").filter_map(|line| line.words.get(1)?.text.strip_prefix('$')).collect();
+    names.extend(lines.iter().flat_map(|line| names_that_are_set(line.block.as_deref().unwrap_or_default())));
+    names
+}
+
+fn uses_rules(lines: &[Line]) -> bool {
+    lines.iter().any(|line| {
+        line.name() == "modsecurity" && line.words.get(1).is_some_and(|word| word.text == "on")
+            || line.block.as_deref().is_some_and(uses_rules)
+    })
+}
+
+/// Lines that have a translation, for suggestions.
+const TRANSLATED: &[&str] = &[
+    "access_log",
+    "add_header",
+    "alias",
+    "allow",
+    "auth_basic",
+    "auth_basic_user_file",
+    "auth_request",
+    "autoindex",
+    "brotli",
+    "charset",
+    "client_max_body_size",
+    "default_type",
+    "deny",
+    "error_page",
+    "expires",
+    "fastcgi_cache",
+    "fastcgi_pass",
+    "geo",
+    "gzip",
+    "gzip_types",
+    "if",
+    "index",
+    "internal",
+    "keepalive_timeout",
+    "limit_conn",
+    "limit_conn_zone",
+    "limit_except",
+    "limit_rate",
+    "limit_req",
+    "limit_req_zone",
+    "listen",
+    "location",
+    "log_format",
+    "map",
+    "proxy_cache",
+    "proxy_cache_key",
+    "proxy_cache_path",
+    "proxy_cache_valid",
+    "proxy_connect_timeout",
+    "proxy_pass",
+    "proxy_read_timeout",
+    "proxy_redirect",
+    "proxy_set_header",
+    "real_ip_header",
+    "return",
+    "rewrite",
+    "root",
+    "satisfy",
+    "server",
+    "server_name",
+    "set",
+    "set_real_ip_from",
+    "ssl_certificate",
+    "ssl_certificate_key",
+    "ssl_protocols",
+    "try_files",
+    "types",
+    "upstream",
+];
+
+/// Times that both know under different names.
+const TIMES: &[(&str, &str)] = &[
+    ("client_header_timeout", "head"),
+    ("client_body_timeout", "body"),
+    ("keepalive_timeout", "idle"),
+    ("send_timeout", "send"),
+    ("connect_timeout", "connect"),
+    ("read_timeout", "answer"),
+];
+
+impl Translator<'_> {
+    // Settings.
+
+    /// Everything on one level except its blocks, its steps and who answers.
+    fn settings(&mut self, level: &Level, reach: &Reach, out: &mut Vec<Line>) {
+        let mut done = HashSet::new();
+        for line in level.lines {
+            let before = out.len();
+            self.setting(line, level, reach, &mut done, out);
+            Self::keep_remarks(line, before, out);
+        }
+    }
+
+    fn setting(&mut self, line: &Line, level: &Level, reach: &Reach, done: &mut HashSet<&'static str>, out: &mut Vec<Line>) {
+        let name = line.name();
+        let there = family(name);
+        let Some(first) = line.words.get(1) else {
+            match name {
+                "internal" => out.push(make(line, "internal", Vec::new())),
+                "types" => self.types(line, out),
+                "server" | "events" | "stub_status" | "break" | "prometheus" => {}
+                _ => self.other(line),
+            }
+            return;
+        };
+        let own = |text: &str| word(first, text);
+        // Lines that belong together are written where the first of them stands.
+        let mut once = |what: &'static str| done.insert(what);
+        match name {
+            // Read elsewhere.
+            "server" | "location" | "listen" | "server_name" | "root" | "alias" | "try_files" | "stub_status" | "api" | "prometheus" => {}
+            "set" | "if" | "rewrite" | "break" | "return" => {}
+            "upstream" | "map" | "geo" | "split_clients" | "log_format" | "limit_req_zone" | "limit_conn_zone" | "resolver"
+            | "acme_client" => {}
+            "ssl_certificate"
+            | "ssl_certificate_key"
+            | "ssl_protocols"
+            | "ssl_client_certificate"
+            | "ssl_verify_client"
+            | "ssl_reject_handshake" => {}
+            "internal" => out.push(make(line, "internal", Vec::new())),
+            "index" => {
+                let words = self.fills(&line.words[1..]);
+                out.push(make(line, "index", words));
+            }
+            "charset" => out.push(make(line, "charset", vec![first.clone()])),
+            "default_type" => out.push(make(line, "default-type", vec![first.clone()])),
+            "autoindex" => out.push(make(line, "list", vec![first.clone()])),
+            "types" => self.types(line, out),
+            "expires" => {
+                let text = match &*first.text {
+                    "max" => "never",
+                    "epoch" => "always",
+                    text if text == "modified" || text.contains(['@', '$']) => {
+                        return self.wrong(first.at, "only a fixed time can stand after \"expires\" for now");
+                    }
+                    text => text,
+                };
+                out.push(make(line, "expires", vec![own(text)]));
+            }
+            "add_header" if once("header") => self.headers(level, line, out),
+            "error_page" if once("errors") => self.errors(level, line, out),
+            "gzip" | "brotli" | "zstd" | "gzip_types" | "brotli_types" | "zstd_types" if once("compress") => {
+                self.compress(level, line, out)
+            }
+            // Files that lie there compressed are always used.
+            "gzip_static" | "brotli_static" | "zstd_static" | "gunzip" => {}
+            "limit_rate" => {
+                let speed = if first.text == "0" { "off".to_owned() } else { size(&first.text) };
+                out.push(make(line, "speed", vec![own(&speed)]));
+            }
+            "limit_rate_after" => self.note(line.at(), "the speed is limited from the first byte on"),
+            "allow" | "deny" if once("access") => {
+                let lines = level.here(&["allow", "deny"]);
+                out.extend(lines.iter().map(|line| make(line, line.name(), line.words[1..].to_vec())));
+                // Others may come in unless something keeps them out. Here it is the other way round once some are let in.
+                let is_open =
+                    lines.iter().any(|line| line.name() == "allow") && lines.last().is_some_and(|line| line.words[1].text != "all");
+                if is_open {
+                    out.push(make(line, "allow", vec![own("all")]));
+                }
+            }
+            "auth_basic" | "auth_basic_user_file" if once("login") => {
+                match (level.word("auth_basic").filter(|realm| realm.text != "off"), level.word("auth_basic_user_file")) {
+                    (Some(realm), Some(file)) => {
+                        let words = self.fills(&[file.clone(), realm.clone()]);
+                        out.push(make(line, "login", words));
+                    }
+                    _ if level.has_above(&["auth_basic"]) => out.push(make(line, "login", vec![own("off")])),
+                    _ => {}
+                }
+            }
+            "auth_request" | "auth_request_set" if once("ask") => {
+                let Some(path) = level.word("auth_request") else { return };
+                if path.text == "off" {
+                    return out.push(make(line, "ask", vec![own("off")]));
+                }
+                let mut sets = Vec::new();
+                for line in level.list(&["auth_request_set"]) {
+                    sets.extend(self.set(line));
+                }
+                let path = self.fill(path);
+                out.push(Line { block: Some(sets).filter(|sets| !sets.is_empty()), ..make(line, "ask", vec![path]) });
+            }
+            "satisfy" => out.push(make(line, "need", vec![first.clone()])),
+            "limit_except" => {
+                let block = line.block.as_deref().unwrap_or_default();
+                let inner = Level { up: None, lines: block };
+                let rules = inner.here(&["allow", "deny"]).iter().map(|line| make(line, line.name(), line.words[1..].to_vec())).collect();
+                if let Some(line) = block.iter().find(|line| !matches!(line.name(), "allow" | "deny")) {
+                    self.wrong(line.at(), format!("\"{}\" cannot stand in \"limit_except\" yet", line.name()));
+                }
+                out.push(Line { block: Some(rules), ..make(line, "except", line.words[1..].to_vec()) });
+            }
+            "limit_req" | "limit_conn" if once("limits") => self.limits(level, line, out),
+            "limit_req_status" | "limit_conn_status" if once("limit status") => out.push(make(line, "limit-status", vec![first.clone()])),
+            "client_max_body_size" => {
+                let most = if first.text == "0" { "unlimited".to_owned() } else { size(&first.text) };
+                out.push(make(line, "upload", vec![own(&most)]));
+            }
+            "modsecurity" | "modsecurity_rules_file" if once("rules") => self.rules(level, line, out),
+            "modsecurity_rules" => self.wrong(line.at(), "write these rules into a file, and name it with \"modsecurity_rules_file\""),
+            "set_real_ip_from" | "real_ip_header" if once("trust") => {
+                let mut words: Vec<Word> = level.list(&["set_real_ip_from"]).iter().filter_map(|line| line.words.get(1).cloned()).collect();
+                if words.is_empty() {
+                    return;
+                }
+                let header = level.word("real_ip_header").map_or("X-Real-IP", |word| &word.text);
+                words.extend([own("from"), own(if header == "proxy_protocol" { "proxy" } else { header })]);
+                out.push(make(line, "trust", words));
+            }
+            "access_log" if once("logs") => self.logs(level, line, out),
+            _ if TIMES.iter().any(|(known, _)| *known == name) => {
+                let own_name = TIMES.iter().find(|(known, _)| *known == name).map_or("", |(_, own)| own);
+                out.push(make(line, "timeout", vec![own(own_name), first.clone()]));
+            }
+            _ => match there {
+                Some((family, rest)) => {
+                    let key = |rest: &str| format!("{family}{rest}");
+                    match rest {
+                        "pass" | "param" if family != "uwsgi_" && family != "scgi_" && family != "grpc_" => {}
+                        "set_header" if once("app-header") => self.app_headers(level, line, out),
+                        "hide_header" if once("hide") => {
+                            if level.has_above(&[name]) {
+                                out.push(make(line, "hide", vec![own("none")]));
+                            }
+                            let words = level.here(&[name]).iter().filter_map(|line| line.words.get(1).cloned()).collect();
+                            out.push(make(line, "hide", words));
+                        }
+                        "redirect" if once("app-redirect") => {
+                            if level.has_above(&[name]) {
+                                out.push(make(line, "app-redirect", vec![own("none")]));
+                            }
+                            for line in level.here(&[name]) {
+                                let words = &line.words[1..];
+                                match &*words[0].text {
+                                    "default" => {}
+                                    "off" => out.push(make(line, "app-redirect", vec![own("off")])),
+                                    text if text.starts_with('~') => {
+                                        self.wrong(line.at(), "patterns cannot stand here yet, only the start of an address")
+                                    }
+                                    _ => {
+                                        let words = self.fills(words);
+                                        out.push(make(line, "app-redirect", words));
+                                    }
+                                }
+                            }
+                        }
+                        "next_upstream" | "next_upstream_tries" | "next_upstream_timeout" if once("retry") => {
+                            let mut words = Vec::new();
+                            let when = level.one(&key("next_upstream")).map_or(&[][..], |line| &line.words[1..]);
+                            for word in when {
+                                words.extend(
+                                    match &*word.text {
+                                        "error" => Some("failure"),
+                                        "timeout" | "off" => Some(&*word.text),
+                                        "non_idempotent" => Some("unsafe"),
+                                        text => text.strip_prefix("http_"),
+                                    }
+                                    .map(own),
+                                );
+                            }
+                            if when.is_empty() {
+                                words.extend(["failure", "timeout"].map(own));
+                            }
+                            for (rest, name) in [("next_upstream_tries", "tries"), ("next_upstream_timeout", "within")] {
+                                if let Some(value) = level.word(&key(rest)).filter(|value| value.text != "0") {
+                                    words.extend([own(name), value.clone()]);
+                                }
+                            }
+                            out.push(make(line, "retry", words));
+                        }
+                        "connect_timeout" => out.push(make(line, "timeout", vec![own("connect"), first.clone()])),
+                        "send_timeout" => out.push(make(line, "timeout", vec![own("app-send"), first.clone()])),
+                        "read_timeout" => out.push(make(line, "timeout", vec![own("answer"), first.clone()])),
+                        "intercept_errors" => out.push(make(line, "errors-from-app", vec![first.clone()])),
+                        "cache" | "cache_valid" if once("cache") => self.cache(level, line, family, out),
+                        "cache_key" => {
+                            let key = self.fill(first);
+                            out.push(make(line, "cache-key", vec![key]));
+                        }
+                        "cache_bypass" | "no_cache" => {
+                            let words = self.fills(&line.words[1..]);
+                            out.push(make(line, if rest == "no_cache" { "cache-leave-out" } else { "cache-skip" }, words));
+                        }
+                        "cache_use_stale" => {
+                            let words = line.words[1..].iter().filter_map(|word| {
+                                let text = match &*word.text {
+                                    "error" => "failure",
+                                    "invalid_header" => return None,
+                                    text => text.strip_prefix("http_").unwrap_or(text),
+                                };
+                                Some(own(text))
+                            });
+                            out.push(make(line, "cache-stale", words.collect()));
+                        }
+                        "cache_lock" => {
+                            let time = level.word(&key("cache_lock_timeout")).map_or("5s", |word| &word.text);
+                            out.push(make(line, "cache-together", vec![own(if first.text == "on" { time } else { "off" })]));
+                        }
+                        "cache_min_uses" => out.push(make(line, "cache-uses", vec![first.clone()])),
+                        "cache_methods" if line.words[1..].iter().all(|word| matches!(&*word.text, "GET" | "HEAD")) => {}
+                        "ignore_headers" => out.push(make(line, "cache-ignore", line.words[1..].to_vec())),
+                        "cache_path" => {}
+                        // The question to `auth_request` never has the body with it.
+                        "pass_request_body" if first.text == "on" || matches!(reach, Reach::Exact(_)) => {}
+                        "pass_request_headers" if first.text == "on" => {}
+                        "ssl_verify" | "ssl_trusted_certificate" if once("app-certificate") => {
+                            let file = level.word(&key("ssl_trusted_certificate"));
+                            let checked = level.is_on(&key("ssl_verify"));
+                            let word = if checked { file.cloned().unwrap_or_else(|| own("checked")) } else { own("any") };
+                            out.push(make(line, "app-certificate", vec![word]));
+                        }
+                        _ if is_done_with(rest) => {}
+                        _ => self.other(line),
+                    }
+                }
+                None if is_done_with(name) => {}
+                None => self.other(line),
+            },
+        }
+    }
+
+    /// Standard types are known. Only what is new or different is worth a line.
+    fn types(&mut self, line: &Line, out: &mut Vec<Line>) {
+        let known = types::known();
+        let block = line.block.as_deref().unwrap_or_default();
+        if block.is_empty() {
+            return out.push(make(line, "type", vec![word(&line.words[0], "none")]));
+        }
+        for line in block {
+            let is_same = |end: &Word| {
+                let usual = known.get(&end.text.to_lowercase());
+                usual.is_some_and(|usual| usual == line.name() || block.len() > 40)
+            };
+            let new: Vec<_> = line.words.iter().skip(1).filter(|end| !is_same(end)).cloned().collect();
+            if !new.is_empty() {
+                let mut words = vec![line.words[0].clone()];
+                words.extend(new);
+                out.push(make(line, "type", words));
+            }
+        }
+    }
+
+    fn headers(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        if level.has_above(&["add_header"]) {
+            out.push(make(first, "header", vec![word(&first.words[0], "none")]));
+        }
+        for line in level.here(&["add_header"]) {
+            let (Some(name), Some(value)) = (line.words.get(1), line.words.get(2)) else { continue };
+            let small = name.text.to_ascii_lowercase();
+            if value.text.is_empty() || small == "alt-svc" {
+                continue;
+            }
+            let is_for_security = FOR_SECURITY.contains(&&*small);
+            let sign = if is_for_security { "" } else { "+" };
+            let mut words = vec![word(name, format!("{sign}{}", name.text)), self.fill(value)];
+            if !is_for_security && line.words.get(3).is_none_or(|word| word.text != "always") {
+                words.push(word(name, "ok"));
+            }
+            out.push(make(line, "header", words));
+        }
+    }
+
+    fn errors(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        if level.has_above(&["error_page"]) {
+            out.push(make(first, "errors", vec![word(&first.words[0], "none")]));
+        }
+        for line in level.here(&["error_page"]) {
+            let Some((to, numbers)) = line.words[1..].split_last() else { continue };
+            let mut words = Vec::new();
+            for number in numbers {
+                match number.text.strip_prefix('=') {
+                    Some("") => words.extend([word(number, "as"), word(number, "page")]),
+                    Some(new) => words.extend([word(number, "as"), word(number, new)]),
+                    // Numbers that only exist inside nginx.
+                    None if matches!(&*number.text, "494" | "495" | "496" | "497" | "499") => {}
+                    None => words.push(number.clone()),
+                }
+            }
+            if words.first().is_some_and(|word| word.text != "as") {
+                words.push(self.fill(to));
+                out.push(make(line, "errors", words));
+            }
+        }
+    }
+
+    fn compress(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        let kinds = ["gzip", "brotli", "zstd"];
+        let here = Word { ..line.words[0].clone() };
+        if !kinds.iter().any(|kind| level.is_on(kind)) {
+            // Only if it is said. Texts are compressed anyway.
+            if level.here(&kinds).iter().any(|line| line.words.get(1).is_some_and(|word| word.text == "off")) {
+                out.push(make(line, "compress", vec![word(&here, "off")]));
+            }
+            return;
+        }
+        let was_off = level.up.is_some_and(|up| up.one("gzip").is_some() && !kinds.iter().any(|kind| up.is_on(kind)));
+        let mut more: Vec<Word> = Vec::new();
+        for line in ["gzip_types", "brotli_types", "zstd_types"].iter().filter_map(|name| level.one(name)) {
+            let is_new = |word: &&Word| word.text != "*" && !types::is_text(&word.text);
+            for new in line.words[1..].iter().filter(is_new) {
+                if !more.iter().any(|word| word.text == new.text) {
+                    more.push(new.clone());
+                }
+            }
+        }
+        if !more.is_empty() {
+            more.insert(0, word(&here, "types"));
+            out.push(make(line, "compress", more));
+        } else if was_off {
+            out.push(make(line, "compress", vec![word(&here, "on")]));
+        }
+    }
+
+    fn limits(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        if level.has_above(&["limit_req", "limit_conn"]) {
+            out.push(make(first, "limit", vec![word(&first.words[0], "none")]));
+        }
+        let mut lines = level.list(&["limit_req"]);
+        lines.extend(level.list(&["limit_conn"]));
+        for line in lines {
+            let is_rate = line.name() == "limit_req";
+            let Some(name) = (if is_rate { option(line, "zone") } else { line.words.get(1).map(|word| &*word.text) }) else { continue };
+            let Some(zone) = self.zones.get(name).copied() else {
+                self.wrong(line.at(), format!("there is no zone \"{name}\""));
+                continue;
+            };
+            let here = &line.words[0];
+            let own = |text: &str| word(here, text);
+            let mut words = if is_rate {
+                vec![own(&option(zone, "rate").unwrap_or("1r/s").replace("r/", "/"))]
+            } else {
+                vec![own(line.words.get(2).map_or("1", |word| &word.text)), own("connections")]
+            };
+            let key = self.fill(&zone.words[1]);
+            words.extend([own("per"), if key.text == "{client}" { own("client") } else { key }]);
+            if is_rate {
+                let burst: u32 = option(line, "burst").and_then(|text| text.parse().ok()).unwrap_or(0);
+                let at_once = option(line, "delay").and_then(|text| text.parse().ok()).unwrap_or(0);
+                let waiting = if line.words.iter().any(|word| word.text == "nodelay") { 0 } else { burst.saturating_sub(at_once) };
+                words.extend([own("burst"), own(&burst.to_string())]);
+                if waiting > 0 {
+                    words.extend([own("wait"), own(&waiting.to_string())]);
+                }
+            }
+            words.extend([own("as"), own(name)]);
+            out.push(make(line, "limit", words));
+        }
+        if level.one("limit_req_status").or_else(|| level.one("limit_conn_status")).is_none()
+            && !level.has_above(&["limit_req", "limit_conn"])
+        {
+            out.push(make(first, "limit-status", vec![word(&first.words[0], "503")]));
+        }
+    }
+
+    fn rules(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        if !level.is_on("modsecurity") {
+            if level.has_above(&["modsecurity"]) {
+                out.push(make(line, "rules", vec![word(&line.words[0], "off")]));
+            }
+            return;
+        }
+        // Those of the levels around it come first.
+        let mut files: Vec<Vec<Word>> = level
+            .all()
+            .map(|level| level.here(&["modsecurity_rules_file"]).iter().filter_map(|line| line.words.get(1).cloned()).collect())
+            .collect();
+        files.reverse();
+        let files = files.concat();
+        out.push(make(line, "rules", if files.is_empty() { vec![word(&line.words[0], "on")] } else { files }));
+    }
+
+    fn logs(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        let mut lines = Vec::new();
+        for line in level.here(&["access_log"]) {
+            let file = &line.words[1];
+            if file.text == "off" {
+                lines = vec![make(line, "log", vec![word(file, "off")])];
+                break;
+            }
+            if file.text.starts_with("syslog:") {
+                self.note(line.at(), "logs go to files here, not to syslog");
+                continue;
+            }
+            let mut words = vec![self.fill(file)];
+            words.extend(line.words.get(2).filter(|word| !word.text.contains('=') && word.text != "combined").cloned());
+            if let Some(condition) = line.words.iter().find(|word| word.text.starts_with("if=")) {
+                let condition = Word { text: condition.text[3..].to_owned(), ..condition.clone() };
+                words.extend([word(file, "if"), self.fill(&condition)]);
+            }
+            lines.push(make(line, "log", words));
+        }
+        let is_off = lines.first().and_then(|line| line.words.get(1)).is_some_and(|word| word.text == "off");
+        if level.has_above(&["access_log"]) && !is_off {
+            out.push(make(first, "log", vec![word(&first.words[0], "off")]));
+        }
+        out.extend(lines.into_iter().filter(|_| !is_off || level.has_above(&["access_log"])));
+    }
+
+    fn cache(&mut self, level: &Level, line: &Line, family: &str, out: &mut Vec<Line>) {
+        let key = |rest: &str| format!("{family}{rest}");
+        let Some(zone) = level.word(&key("cache")) else { return };
+        if zone.text == "off" {
+            return out.push(make(line, "cache", vec![word(zone, "off")]));
+        }
+        if zone.text.contains('$') {
+            return self.wrong(zone.at, "a cache has a fixed name here");
+        }
+        let mut words = vec![word(zone, "in"), word(zone, &zone.text)];
+        for line in level.list(&[&key("cache_valid")]) {
+            words.extend(line.words[1..].iter().cloned());
+        }
+        out.push(make(line, "cache", words));
+    }
+
+    /// Headers for the application. Those that everybody writes are there without a line.
+    fn app_headers(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        let names = ["proxy_set_header", "grpc_set_header"];
+        let lines = level.here(&names);
+        let find = |name: &str| lines.iter().find(|line| line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case(name)));
+        let host = find("Host").and_then(|line| line.words.get(2)).map_or("$proxy_host", |word| &word.text);
+        // An application that is told who the visitor is belongs to this server. Others get only what is written.
+        let is_ours = host.contains("$host") || host.contains("$http_host") || find("X-Forwarded-For").is_some();
+        if !is_ours || level.has_above(&names) {
+            out.push(make(first, "app-header", vec![word(&first.words[0], if is_ours { "default" } else { "none" })]));
+        }
+        for line in lines {
+            let (Some(name), Some(value)) = (line.words.get(1), line.words.get(2)) else { continue };
+            let is_usual = match (&*name.text.to_ascii_lowercase(), &*value.text) {
+                // These belong to the connection, or are never passed on.
+                ("connection" | "upgrade" | "proxy" | "early-data", _) => true,
+                ("host", "$proxy_host") => !is_ours,
+                ("host" | "x-forwarded-host", "$host" | "$http_host") => is_ours,
+                ("x-forwarded-for", "$proxy_add_x_forwarded_for") | ("x-forwarded-proto", "$scheme") => is_ours,
+                _ => false,
+            };
+            if is_usual {
+                continue;
+            }
+            let words = if value.text.is_empty() {
+                vec![word(name, format!("-{}", name.text))]
+            } else {
+                vec![word(name, &name.text), self.fill(value)]
+            };
+            out.push(make(line, "app-header", words));
+        }
+    }
+
+    // Steps.
+
+    fn set(&mut self, line: &Line) -> Option<Line> {
+        let (name, value) = (line.words.get(1)?, line.words.get(2)?);
+        // Debian keeps it from `try_files`. Here it stays by itself.
+        if value.text == "$fastcgi_path_info" {
+            return None;
+        }
+        let own = self.own.get(name.text.trim_start_matches('$'))?.clone();
+        let value = self.fill(value);
+        Some(make(line, "set", vec![word(name, format!("{{{own}}}")), value]))
+    }
+
+    fn steps(&mut self, level: &Level, out: &mut Vec<Line>) {
+        for line in level.lines {
+            let before = out.len();
+            match (line.name(), line.words.get(1), line.words.get(2)) {
+                ("set", ..) => out.extend(self.set(line)),
+                ("break", ..) => out.push(make(line, "break", Vec::new())),
+                ("rewrite", Some(pattern), Some(to)) => {
+                    let is_far = ["http://", "https://", "$scheme"].iter().any(|start| to.text.starts_with(start));
+                    let then = match line.words.get(3).map(|word| &*word.text) {
+                        Some("last") if !is_far => "again",
+                        Some("break") if !is_far => "stop",
+                        Some("permanent") => "301",
+                        None if !is_far => "go-on",
+                        _ => "302",
+                    };
+                    let words = vec![self.regex(pattern), self.fill(to), word(to, then)];
+                    out.push(make(line, "rewrite", words));
+                }
+                ("if", ..) => out.extend(self.condition(line, level)),
+                _ => {}
+            }
+            Self::keep_remarks(line, before, out);
+        }
+    }
+
+    fn condition(&mut self, line: &Line, level: &Level) -> Option<Line> {
+        let mut words = line.words[1..].to_vec();
+        let first = words.first_mut()?;
+        first.text = first.text.strip_prefix('(')?.to_owned();
+        let last = words.last_mut()?;
+        last.text = last.text.strip_suffix(')')?.to_owned();
+        words.retain(|word| !word.text.is_empty() || word.quoted);
+        let test = match &words[..] {
+            [kind, path] if kind.text.trim_start_matches('!').starts_with('-') => {
+                let own = match kind.text.trim_start_matches('!') {
+                    "-f" => "file",
+                    "-d" => "folder",
+                    "-x" => "program",
+                    _ => "exists",
+                };
+                let path = self.fill(path);
+                let not = kind.text.starts_with('!').then(|| word(kind, "not"));
+                not.into_iter().chain([word(kind, own), path]).collect()
+            }
+            [value] => vec![self.fill(value)],
+            [value, sign, other] => {
+                let (value, other) = (self.fill(value), if sign.text.contains('~') { self.regex(other) } else { other.clone() });
+                match &*sign.text {
+                    "=" => vec![value, word(sign, "is"), other],
+                    "!=" => vec![value, word(sign, "is"), word(sign, "not"), other],
+                    _ => vec![value, sign.clone(), other],
+                }
+            }
+            _ => {
+                self.wrong(line.at(), "this condition cannot be read");
+                return None;
+            }
+        };
+        let below = level.below(line.block.as_deref().unwrap_or_default());
+        let mut lines = Vec::new();
+        self.settings(&below, &Reach::If, &mut lines);
+        self.steps(&below, &mut lines);
+        if below.lines.iter().any(|line| ANSWERS.contains(&line.name()) || matches!(line.name(), "root" | "alias" | "try_files")) {
+            self.answer(&below, line, &Reach::If, &mut lines);
+        }
+        Some(Line { block: Some(lines), ..make(line, "if", test) })
+    }
+
+    fn respond(&mut self, line: &Line) -> Line {
+        let first = &line.words[1];
+        let more = line.words.get(2);
+        let is_number = first.text.len() == 3 && first.text.bytes().all(|byte| byte.is_ascii_digit());
+        let is_redirect = matches!(&*first.text, "301" | "302" | "303" | "307" | "308");
+        match more {
+            None if !is_number => {
+                let to = self.fill(first);
+                make(line, "redirect", vec![word(first, "302"), to])
+            }
+            Some(to) if is_redirect => {
+                let to = self.fill(to);
+                make(line, "redirect", if first.text == "301" { vec![to] } else { vec![first.clone(), to] })
+            }
+            Some(text) => {
+                let text = self.fill(text);
+                make(line, "respond", vec![first.clone(), text])
+            }
+            None => make(line, "respond", vec![first.clone()]),
+        }
+    }
+}
+
+/// Lines that say who answers.
+const ANSWERS: &[&str] = &["return", "proxy_pass", "fastcgi_pass", "stub_status", "api", "prometheus"];
+
+/// Lines that were read together with another one.
+fn is_done_with(name: &str) -> bool {
+    [
+        "add_header",
+        "error_page",
+        "gzip",
+        "gzip_types",
+        "brotli",
+        "brotli_types",
+        "zstd",
+        "zstd_types",
+        "allow",
+        "deny",
+        "auth_basic",
+        "auth_basic_user_file",
+        "auth_request",
+        "auth_request_set",
+        "limit_req",
+        "limit_conn",
+        "limit_req_status",
+        "limit_conn_status",
+        "modsecurity",
+        "modsecurity_rules_file",
+        "set_real_ip_from",
+        "real_ip_header",
+        "access_log",
+        "set_header",
+        "hide_header",
+        "redirect",
+        "next_upstream",
+        "next_upstream_tries",
+        "next_upstream_timeout",
+        "cache",
+        "cache_valid",
+        "ssl_verify",
+        "ssl_trusted_certificate",
+        "mirror_request_body",
+        "sub_filter_once",
+        "sub_filter_types",
+        "sub_filter_last_modified",
+    ]
+    .contains(&name)
+}
+
+// Servers and locations.
+
+/// Whether a line sends visitors to the same address with HTTPS, and nothing else.
+fn sends_to_https(line: &Line, names: &[Word]) -> bool {
+    let is_there = |to: &str| {
+        let Some(rest) = to.strip_prefix("https://") else { return false };
+        let hosts = ["$host", "$http_host", "$server_name", "${host}", "${server_name}"];
+        let host = hosts.iter().copied().find(|host| rest.starts_with(host)).or_else(|| match names {
+            [only] => rest.starts_with(&*only.text).then_some(&*only.text),
+            _ => None,
+        });
+        host.is_some_and(|host| matches!(&rest[host.len()..], "$request_uri" | "${request_uri}" | "$uri$is_args$args"))
+    };
+    match line.name() {
+        "return" => line.words.last().is_some_and(|to| is_there(&to.text)),
+        "rewrite" => line.words.get(2).is_some_and(|to| {
+            let to = to.text.trim_end_matches('?');
+            is_there(to) || to.strip_suffix("$1").is_some_and(|start| is_there(&format!("{}$request_uri", start.trim_end_matches('/'))))
+        }),
+        _ => false,
+    }
+}
+
+fn is_only_for_http(line: &Line) -> bool {
+    let test: String = line.words.iter().skip(1).map(|word| &*word.text).collect();
+    line.name() == "if"
+        && matches!(
+            &*test,
+            "($scheme=http)" | "($scheme!=https)" | "($https=)" | "($https!=on)" | "($server_port=80)" | "($server_port!=443)"
+        )
+}
+
+/// Whether these lines do nothing but send people to HTTPS.
+fn is_only_a_way_to_https(lines: &[Line], names: &[Word]) -> bool {
+    let is_way = |line: &Line| sends_to_https(line, names);
+    let mut found = false;
+    let is_all = lines.iter().all(|line| {
+        let block = line.block.as_deref().unwrap_or_default();
+        match line.name() {
+            // Certbot asks for every name and answers 404 otherwise.
+            "if" => {
+                let is_host = line.words.get(1).is_some_and(|word| matches!(word.text.trim_start_matches('('), "$host" | "$http_host"));
+                let is_ours = (is_host || is_only_for_http(line)) && block.iter().all(is_way);
+                found |= is_ours;
+                is_ours
+            }
+            "return" | "rewrite" if is_way(line) => {
+                found = true;
+                true
+            }
+            "return" => line.words.get(1).is_some_and(|word| word.text == "404"),
+            "location" if is_challenge(line) => true,
+            "location" => {
+                let is_ours = line.words.last().is_some_and(|path| path.text == "/") && is_only_a_way_to_https(block, names);
+                found |= is_ours;
+                is_ours
+            }
+            name => {
+                let has_no_part = ["listen", "server_name", "root", "access_log", "include", "index", "charset", "client_max_body_size"];
+                has_no_part.contains(&name) || NOT_NEEDED.contains(&name)
+            }
+        }
+    });
+    is_all && found
+}
+
+/// The path that an issuer of certificates asks. The server answers there by itself.
+fn is_challenge(line: &Line) -> bool {
+    line.words.iter().any(|word| word.text.trim_start_matches('^').starts_with("/.well-known/acme-challenge"))
+}
+
+impl Translator<'_> {
+    fn servers(&mut self, http: &Level, out: &mut Vec<Line>) {
+        let mut servers: Vec<Server> = Vec::new();
+        for line in http.here(&["server"]) {
+            let lines = line.block.as_deref().unwrap_or_default();
+            let all_tls = lines.iter().any(|line| line.name() == "ssl" && line.words.get(1).is_some_and(|word| word.text == "on"));
+            let mut listens: Vec<Listen> = Vec::new();
+            let mut said = false;
+            for line in lines.iter().filter(|line| line.name() == "listen") {
+                said = true;
+                match Listen::read(line, all_tls) {
+                    Some(new) => match listens.iter_mut().find(|listen| listen.is_same_port(&new)) {
+                        // The same port for IPv4 and IPv6.
+                        Some(listen) => (listen.tls, listen.default) = (listen.tls || new.tls, listen.default || new.default),
+                        None => listens.push(new),
+                    },
+                    None if line.words.iter().any(|word| word.text == "quic") => {}
+                    None => self.wrong(line.at(), "this port cannot be read"),
+                }
+            }
+            if !said {
+                listens.push(Listen { address: None, port: 80, tls: all_tls, proxy: false, default: false });
+            }
+            let mut names = Vec::new();
+            for word in lines.iter().filter(|line| line.name() == "server_name").flat_map(|line| &line.words[1..]) {
+                let text = &*word.text;
+                match text.strip_prefix('.') {
+                    Some(name) => names.extend([self::word(word, name), self::word(word, format!("*.{name}"))]),
+                    None if text.starts_with('~') => names.push(self.regex(word)),
+                    // Names that nobody can have, for a server that takes everything.
+                    None if !text.bytes().any(|byte| byte.is_ascii_alphanumeric()) => {}
+                    None if text.contains('$') => self.wrong(word.at, "write the name itself here"),
+                    None => names.push(self::word(word, text)),
+                }
+            }
+            let answers = lines.iter().find(|line| line.name() == "return").and_then(|line| line.words.get(1));
+            let is_empty = !lines.iter().any(|line| matches!(line.name(), "location" | "root" | "if" | "rewrite"));
+            let refuses =
+                lines.iter().any(|line| line.name() == "ssl_reject_handshake" && line.words.get(1).is_some_and(|word| word.text == "on"));
+            let needless = if names.is_empty() && is_empty && (refuses || answers.is_some_and(|word| word.text == "444")) {
+                Some("names that no site has are refused anyway")
+            } else {
+                None
+            };
+            servers.push(Server { line, lines, listens, names, needless });
+        }
+        // What one server says about a port holds for all of them.
+        let all: Vec<Listen> = servers.iter().flat_map(|server| server.listens.clone()).collect();
+        let mut seen: Vec<Listen> = Vec::new();
+        for server in &mut servers {
+            let was_said = server.listens.iter().any(|listen| listen.default);
+            for listen in &mut server.listens {
+                let same = || all.iter().filter(|other| other.is_same_port(listen));
+                let (tls, proxy) = (same().any(|other| other.tls), same().any(|other| other.proxy));
+                // The first one takes what nobody wants, unless another one says that it does.
+                let is_first = !seen.iter().any(|other| other.is_same_port(listen)) && !same().any(|other| other.default);
+                (listen.tls, listen.proxy, listen.default) = (tls, proxy, listen.default || is_first);
+                seen.push(listen.clone());
+            }
+            if !was_said && server.listens.iter().any(|listen| listen.default) {
+                self.first_by_chance.push(server.line.at());
+            }
+        }
+        // A name with HTTPS sends people there from port 80 by itself.
+        let secure: Vec<String> = servers
+            .iter()
+            .filter(|server| server.is_usual() && server.has(443))
+            .flat_map(|server| server.names.iter().map(|name| name.text.clone()))
+            .collect();
+        for server in servers.iter_mut().filter(|server| server.is_usual()) {
+            let has_other = !server.names.is_empty() && server.names.iter().all(|name| secure.contains(&name.text));
+            if !server.has(443) && has_other && is_only_a_way_to_https(server.lines, &server.names) {
+                server.needless = Some("visitors of port 80 are sent to HTTPS anyway");
+            } else if server.has(443)
+                && server
+                    .lines
+                    .iter()
+                    .any(|line| is_only_for_http(line) && line.block.iter().flatten().all(|line| sends_to_https(line, &[])))
+            {
+                server.listens.retain(|listen| listen.port != 80);
+            }
+        }
+        for server in &servers {
+            if let Some(why) = server.needless {
+                self.note(server.line.at(), format!("\"server\" is not needed: {why}"));
+                continue;
+            }
+            let usual = self.own.clone();
+            for name in names_that_are_set(server.lines) {
+                if self.of_maps.contains(name) {
+                    self.own.insert(name.to_owned(), format!("{name}_here"));
+                }
+            }
+            self.server(server, http, out);
+            self.own = usual;
+        }
+    }
+
+    fn server(&mut self, server: &Server, http: &Level, out: &mut Vec<Line>) {
+        let line = server.line;
+        let here = &line.words[0];
+        let level = http.below(server.lines);
+        let mut lines = vec![make(line, "match", vec![word(here, "like"), word(here, "nginx")])];
+        let mut names = Vec::new();
+        if server.is_usual() {
+            for (port, start) in [(80, "http://"), (443, "")] {
+                let Some(listen) = server.listens.iter().find(|listen| listen.port == port) else { continue };
+                for name in &server.names {
+                    // Without a dot, a name is one of this network. Those have HTTPS only if it is said.
+                    let start = match (port, name.text.starts_with('~') || is_public(&name.text)) {
+                        (80, false) if !server.has(443) => "",
+                        (443, false) if !name.text.starts_with('~') => "https://",
+                        _ => start,
+                    };
+                    names.push(Word { text: format!("{start}{}", name.text), ..name.clone() });
+                }
+                if listen.default {
+                    names.push(word(here, if port == 80 { "http://*" } else { "https://*" }));
+                }
+            }
+        } else {
+            for listen in &server.listens {
+                let address = match &listen.address {
+                    Some(unix) if unix.starts_with("unix:") => unix.clone(),
+                    Some(address) => format!("{address}:{}", listen.port),
+                    None => listen.port.to_string(),
+                };
+                let flags = [(listen.tls, "tls"), (listen.proxy, "proxy"), (listen.default, "default")];
+                let mut words = vec![word(here, address)];
+                words.extend(flags.iter().filter(|(is_on, _)| *is_on).map(|(_, flag)| word(here, *flag)));
+                lines.push(make(line, "listen", words));
+            }
+            names.extend(server.names.iter().cloned());
+            if names.is_empty() && server.listens.iter().any(|listen| listen.default) {
+                names.push(word(here, "*"));
+            }
+        }
+        if names.is_empty() {
+            return self.note(line.at(), "this server has no name, and another one takes what is left: nobody can reach it");
+        }
+        let last = names.len() - 1;
+        names.iter_mut().take(last).for_each(|name| name.comma = true);
+        if server.listens.iter().any(|listen| listen.tls) {
+            self.tls(server, &level, &mut lines);
+        }
+        self.settings(&level, &Reach::Site, &mut lines);
+        self.steps(&level, &mut lines);
+        self.answer(&level, line, &Reach::Site, &mut lines);
+        // A server that always answers by itself never looks at its locations.
+        if level.here(&["return"]).is_empty() {
+            self.locations(&level, &mut lines);
+        } else if let Some(line) = level.here(&["location"]).first() {
+            self.note(line.at(), "nobody gets here, because the server has a \"return\" for everything");
+        }
+        out.push(Line { words: names, block: Some(lines), remarks: line.remarks.clone() });
+    }
+
+    fn tls(&mut self, server: &Server, level: &Level, out: &mut Vec<Line>) {
+        let chains = level.list(&["ssl_certificate"]);
+        let keys = level.list(&["ssl_certificate_key"]);
+        // jetgate can prove by itself only that it answers for a name, not for all names below another one.
+        let can_get = !server.names.is_empty() && server.names.iter().all(|name| !name.text.contains(['*', '~']) && is_public(&name.text));
+        for (chain, key) in chains.iter().zip(&keys) {
+            let (Some(chain), Some(key)) = (chain.words.get(1), key.words.get(1)) else { continue };
+            let is_fetched = is_fetched(&chain.text);
+            if is_fetched && can_get {
+                continue;
+            }
+            let of_angie = |word: &Word, file: &str| {
+                let name = word.text.trim_start_matches('$').trim_matches(['{', '}']);
+                let name = name.strip_prefix("acme_cert_key_").or_else(|| name.strip_prefix("acme_cert_"))?;
+                Some(Word { text: format!("/var/lib/angie/acme/{name}/{file}"), ..word.clone() })
+            };
+            let chain_ = of_angie(chain, "certificate.pem").unwrap_or_else(|| chain.clone());
+            let key = of_angie(key, "private.key").unwrap_or_else(|| key.clone());
+            if is_fetched {
+                self.note(chain.at, "this certificate is still renewed by the program that fetched it, because its name has a star");
+            }
+            if chain_.text.contains('$') || chain.text.starts_with("data:") {
+                self.wrong(chain.at, "the certificate has to be a file");
+                continue;
+            }
+            out.push(make(server.line, "certificate", vec![chain_, key]));
+        }
+        if let Some(line) = level.one("ssl_protocols") {
+            let versions: Vec<_> = line.words[1..].iter().filter_map(|word| word.text.strip_prefix("TLSv")).collect();
+            if versions.iter().any(|version| matches!(*version, "1" | "1.1")) {
+                self.note(line.at(), "TLS 1.0 and 1.1 are no longer safe, and not offered");
+            }
+            match (versions.contains(&"1.2"), versions.contains(&"1.3")) {
+                (false, true) => out.push(make(line, "tls", vec![word(&line.words[1], "1.3")])),
+                (true, false) => out.push(make(line, "tls", vec![word(&line.words[1], "1.2")])),
+                _ => {}
+            }
+        }
+        let asked = level.word("ssl_verify_client").map_or("off", |word| &word.text);
+        if asked != "off" {
+            match level.word("ssl_client_certificate").or_else(|| level.word("ssl_trusted_certificate")) {
+                Some(file) if matches!(asked, "on" | "optional") => {
+                    let mut words = vec![file.clone()];
+                    words.extend((asked == "optional").then(|| word(file, "optional")));
+                    out.push(make(server.line, "client-certificates", words));
+                }
+                _ => self.wrong(server.line.at(), format!("\"ssl_verify_client {asked}\" cannot be done yet")),
+            }
+        }
+    }
+
+    fn locations(&mut self, level: &Level, out: &mut Vec<Line>) {
+        for line in level.here(&["location"]) {
+            if is_challenge(line) {
+                self.note(line.at(), "certificates come by themselves, so this path is not needed");
+                continue;
+            }
+            let (sign, path) = match &line.words[1..] {
+                [path] => ("", path),
+                [sign, path] => (&*sign.text, path),
+                _ => {
+                    self.wrong(line.at(), "a path has to follow here");
+                    continue;
+                }
+            };
+            // `location ~\.php$` is written without a space now and then.
+            let (sign, text) =
+                match path.text.strip_prefix("~*").map(|rest| ("~*", rest)).or_else(|| path.text.strip_prefix('~').map(|rest| ("~", rest)))
+                {
+                    Some((sign, rest)) => (sign, rest.to_owned()),
+                    None if path.text.starts_with('=') => ("=", path.text[1..].to_owned()),
+                    None => (sign, path.text.clone()),
+                };
+            let path = Word { text, ..path.clone() };
+            let is_path = path.text.starts_with('/') && !path.text.contains(['*', '{']);
+            let (words, reach) = match sign {
+                "~" | "~*" => (vec![word(&path, sign), self.regex(&path)], Reach::Pattern),
+                "" if path.text.starts_with('@') => (vec![path.clone()], Reach::Named),
+                "=" if is_path => (vec![path.clone()], Reach::Exact(path.text.clone())),
+                "" | "^~" if is_path => {
+                    let start = word(&path, format!("{}*", path.text));
+                    let words = if sign.is_empty() { vec![start] } else { vec![word(&path, sign), start] };
+                    (words, Reach::Start(path.text.clone()))
+                }
+                _ => {
+                    self.wrong(path.at, "this path cannot be read");
+                    continue;
+                }
+            };
+            let below = level.below(line.block.as_deref().unwrap_or_default());
+            let mut lines = Vec::new();
+            self.settings(&below, &reach, &mut lines);
+            self.steps(&below, &mut lines);
+            self.answer(&below, line, &reach, &mut lines);
+            self.locations(&below, &mut lines);
+            out.push(Line { words, block: Some(lines), remarks: line.remarks.clone() });
+        }
+    }
+
+    /// Who answers here.
+    fn answer(&mut self, level: &Level, line: &Line, reach: &Reach, out: &mut Vec<Line>) {
+        let here = &line.words[0];
+        let here_is = |name: &str| level.here(&[name]).first().copied();
+        // Folders. What the block has named is left out of the path, so it has to stand here.
+        let folder = here_is("alias").or_else(|| here_is("root"));
+        let has_app = level.up.is_some_and(|up| up.all().any(|up| ANSWERS.iter().any(|name| !up.here(&[name]).is_empty())));
+        let is_site = *reach == Reach::Site;
+        let answers = ANSWERS.iter().find_map(|name| here_is(name));
+        if let Some(line) = folder.or_else(|| level.one("root").filter(|_| is_site || has_app && answers.is_none())) {
+            let Some(to) = line.words.get(1) else { return };
+            let mut to = self.fill(to);
+            let before = to.text.trim_end_matches('/').to_owned();
+            let is_alias = line.name() == "alias";
+            let mut name = "files";
+            to.text = match reach {
+                Reach::Start(path) if !is_alias => format!("{before}{}", path.trim_end_matches('/')),
+                Reach::Exact(path) if !is_alias => format!("{before}{}", &path[..path.rfind('/').unwrap_or(0)]),
+                Reach::Exact(_) | Reach::Pattern if is_alias => {
+                    name = "file";
+                    to.text
+                }
+                _ => before,
+            };
+            if to.text.is_empty() {
+                to.text = "/".to_owned();
+            }
+            out.push(make(line, name, vec![to]));
+        }
+        if let Some(line) = here_is("try_files") {
+            let mut words = self.fills(&line.words[1..]);
+            if let Some(last) = words.last_mut() {
+                last.text = last.text.trim_start_matches('=').replace("?{query}", "{?query}");
+            }
+            out.push(make(line, "try", words));
+        }
+        let before = out.len();
+        let Some(line) = answers else {
+            if is_site && level.one("root").is_none() {
+                out.push(make(line, "respond", vec![word(here, "404")]));
+            }
+            return;
+        };
+        match line.name() {
+            "return" if line.words.len() > 1 => {
+                // nginx answers here before it asks who somebody is.
+                if *reach != Reach::If {
+                    let open: [(&[&str], &str, &str); 4] = [
+                        (&["allow", "deny"], "allow", "all"),
+                        (&["auth_basic"], "login", "off"),
+                        (&["auth_request"], "ask", "off"),
+                        (&["limit_req", "limit_conn"], "limit", "none"),
+                    ];
+                    for (names, own, word_) in open {
+                        if !level.list(names).is_empty() {
+                            out.retain(|line| line.name() != own && !(own == "allow" && line.name() == "deny"));
+                            out.push(make(line, own, vec![word(here, word_)]));
+                        }
+                    }
+                }
+                let answer = self.respond(line);
+                out.push(answer);
+            }
+            "proxy_pass" => {
+                let Some(to) = line.words.get(1) else { return };
+                let after = to.text.split_once("://").map_or(&*to.text, |(_, rest)| rest);
+                let path = after.find('/').filter(|_| !after.starts_with("unix:")).map(|at| &after[at..]);
+                let has_variables = to.text.contains('$');
+                if has_variables && path.is_some_and(|path| !path.contains('$')) {
+                    self.wrong(
+                        to.at,
+                        "with a variable in the address, nginx replaces the whole path by this one. Write the path with its variables",
+                    );
+                }
+                let mut to = self.fill(to);
+                if let Some(rest) = to.text.strip_prefix("http://").map(str::to_owned) {
+                    to.text.clone_from(&rest);
+                    // A group knows its ports. Without a port, an address has 80.
+                    let end = rest.find('/').unwrap_or(rest.len());
+                    let host = &rest[..end];
+                    if !rest.starts_with("unix:") && !host.contains(':') && !host.contains('{') && !self.groups.contains(host) {
+                        to.text = format!("{host}:80{}", &rest[end..]);
+                    }
+                }
+                out.push(make(line, "app", vec![to]));
+            }
+            "fastcgi_pass" => self.php(level, line, out),
+            _ => out.push(make(line, "metrics", if line.name() == "stub_status" { vec![word(here, "short")] } else { Vec::new() })),
+        }
+        Self::keep_remarks(line, before, out);
+    }
+
+    fn php(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        let Some(to) = line.words.get(1) else { return };
+        let to = self.fill(to);
+        let mut params: Vec<(&Word, &Word, bool)> = Vec::new();
+        for line in level.list(&["fastcgi_param"]) {
+            if let (Some(name), Some(value)) = (line.words.get(1), line.words.get(2)) {
+                let only_if_there = line.words.get(3).is_some_and(|word| word.text == "if_not_empty");
+                params.retain(|(known, ..)| known.text != name.text);
+                params.push((name, value, only_if_there));
+            }
+        }
+        let is_usual = |name: &str, value: &str| PARAMS.iter().any(|(known, values)| *known == name && values.contains(&value));
+        let script = params.iter().find(|(name, ..)| name.text == "SCRIPT_FILENAME");
+        // An application in a container sees the folder at another place.
+        let other_root =
+            script.and_then(|(_, value, _)| value.text.strip_suffix("$fastcgi_script_name")).filter(|root| !root.contains('$'));
+        let is_php = other_root.is_some() || script.is_none_or(|(name, value, _)| is_usual(&name.text, &value.text));
+        let mut lines = Vec::new();
+        if let (Some(root), Some((_, value, _))) = (other_root, script) {
+            lines.push(make(line, "root", vec![word(value, root)]));
+        }
+        if let Some(index) = level.word("fastcgi_index").filter(|index| index.text != "index.php" || !is_php) {
+            lines.push(make(line, "index", vec![index.clone()]));
+        }
+        if let Some(split) = level.word("fastcgi_split_path_info") {
+            let is_known = matches!(
+                &*split.text,
+                "^(.+\\.php)(/.+)$" | "^(.+?\\.php)(/.*)$" | "^(.+\\.php)(/.*)$" | "^(.+?\\.php)(/.+)$" | "^(.+?\\.php)(|/.*)$"
+            );
+            if !is_known || !is_php {
+                lines.push(make(line, "split", vec![split.clone()]));
+            }
+        }
+        for (name, value, only_if_there) in params {
+            let is_root =
+                other_root.is_some_and(|root| name.text == "SCRIPT_FILENAME" || name.text == "DOCUMENT_ROOT" && value.text == root);
+            if is_php && (is_root || is_usual(&name.text, &value.text)) {
+                continue;
+            }
+            let mut words = vec![name.clone(), self.fill(value)];
+            words.extend(only_if_there.then(|| word(name, "if-not-empty")));
+            lines.push(make(line, "param", words));
+        }
+        let block = Some(lines).filter(|lines| !lines.is_empty());
+        out.push(Line { block, ..make(line, if is_php { "php" } else { "fastcgi" }, vec![to]) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{load::load, model::Config, tree::write};
+
+    /// What the file says in our language, and the problems and notes about it.
+    fn say(text: &str) -> (String, Vec<String>, Vec<String>) {
+        let mut sources = Sources::default();
+        let file = sources.add(Path::new("nginx.conf"), text.to_owned());
+        let lines = parse(&sources, file).unwrap_or_else(|problem| panic!("{}", sources.show(&problem)));
+        let new = translate(&lines);
+        let texts = |all: &[Problem]| all.iter().map(|problem| problem.text.clone()).collect();
+        (write(&new.lines), texts(&new.problems), texts(&new.notes))
+    }
+
+    /// The same without anything to complain about, read again by our own loader.
+    fn good(text: &str) -> (String, Config) {
+        let (new, problems, _) = say(text);
+        assert_eq!(problems, Vec::<String>::new(), "{new}");
+        let mut sources = Sources::default();
+        let file = sources.add(Path::new("new.conf"), new.clone());
+        let lines = crate::tree::parse(&sources, file).unwrap_or_else(|problem| panic!("{}\n{new}", sources.show(&problem)));
+        let config = load(&lines).unwrap_or_else(|problems| panic!("{}\n{new}", sources.show(&problems[0])));
+        (new, config.0)
+    }
+
+    fn block<'a>(text: &'a str, head: &str) -> &'a str {
+        let start = text.find(head).unwrap_or_else(|| panic!("no {head} in\n{text}"));
+        let end = text[start..].find("\n    }").map_or(text.len(), |end| start + end);
+        &text[start..end]
+    }
+
+    #[test]
+    fn a_site_of_every_day() {
+        let (new, config) = good(
+            r#"
+            server {
+                listen 80;
+                listen [::]:80;
+                server_name example.com www.example.com;
+                return 301 https://$host$request_uri;
+            }
+            server {
+                listen 443 ssl http2;
+                listen [::]:443 ssl http2;
+                server_name example.com www.example.com;
+                ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+                ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+                ssl_protocols TLSv1.2 TLSv1.3;
+                root /var/www;
+                client_max_body_size 50M;
+                add_header X-Frame-Options "SAMEORIGIN" always;
+                location / { try_files $uri $uri/ /index.php?$args; }
+                location ~ \.php$ {
+                    include snippets/fastcgi-php.conf;
+                    fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name;
+                    fastcgi_pass unix:/run/php/php-fpm.sock;
+                }
+                location /api/ {
+                    proxy_set_header Host $host;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                    proxy_set_header Upgrade $http_upgrade;
+                    proxy_pass http://127.0.0.1:3000/;
+                }
+                location ~ /\.ht { deny all; }
+            }"#
+            .replace("include snippets/fastcgi-php.conf;", "")
+            .as_str(),
+        );
+        assert!(!new.contains("letsencrypt") && !new.contains("301"), "{new}");
+        assert!(new.contains("example.com, www.example.com, https://* {"), "{new}");
+        assert!(new.contains("try {path} {path}/ /index.php{?query}"), "{new}");
+        assert!(new.contains("php unix:/run/php/php-fpm.sock"), "{new}");
+        assert_eq!(block(&new, "/api/*").lines().count(), 2, "{new}");
+        assert!(new.contains("app 127.0.0.1:3000/"), "{new}");
+        assert!(new.contains("upload 50MB") && new.contains("rules watch"), "{new}");
+        assert_eq!(config.sites.len(), 1);
+        assert_eq!(config.listeners.len(), 4);
+    }
+
+    #[test]
+    fn folders_of_blocks() {
+        let (new, _) = good(
+            r#"server {
+                server_name a.test;
+                root /var/www;
+                location /img/ { root /data; }
+                location /docs { alias /var/manual/; }
+                location = /favicon.ico { alias /var/icons/f.ico; }
+                location = /a/robots.txt { root /var/x; }
+                location ~ ^/u/(.+\.png)$ { alias /var/users/$1; }
+            }"#,
+        );
+        for line in
+            ["files /data/img", "files /var/manual", "file /var/icons/f.ico", "files /var/x/a", "file /var/users/{1}", "files /var/www"]
+        {
+            assert!(new.contains(line), "{line}\n{new}");
+        }
+    }
+
+    #[test]
+    fn groups_maps_and_limits() {
+        let (new, config) = good(
+            r#"
+            upstream shop { least_conn; server 10.0.0.5:8080 weight=3 max_fails=2 fail_timeout=10s; server 10.0.0.6; keepalive 32; }
+            map $http_user_agent $mobile { default 0; ~*(android|iphone) 1; }
+            map $host $client { default a; .example.org b; }
+            geo $inner { default 0; 10.0.0.0/8 1; }
+            limit_req_zone $binary_remote_addr zone=each:10m rate=10r/s;
+            limit_conn_zone $server_name zone=all:10m;
+            log_format short '$remote_addr "$request" $status $unknown_thing';
+            server {
+                listen 8080;
+                server_name shop.test;
+                access_log /var/log/shop.log short if=$mobile;
+                location / {
+                    limit_req zone=each burst=20 nodelay;
+                    limit_conn all 100;
+                    proxy_set_header X-Mobile $mobile;
+                    proxy_set_header X-Client $client;
+                    proxy_set_header Host $host;
+                    proxy_pass http://shop;
+                }
+            }"#,
+        );
+        for line in [
+            "pick least-busy",
+            "10.0.0.5:8080 weight 3 failures 2 pause 10s",
+            "10.0.0.6:80",
+            "limit 10/s per client burst 20 as each",
+            "limit 100 connections per {site} as all",
+            "limit-status 503",
+            "map {client_} from {host}",
+            "app-header X-Client {client_}",
+            "by address",
+            "app shop",
+        ] {
+            assert!(new.contains(line), "{line}\n{new}");
+        }
+        assert_eq!(config.groups.len(), 1);
+    }
+
+    #[test]
+    fn returns_come_before_the_question_who_somebody_is() {
+        let (new, _) = good(
+            r#"server {
+                listen 80 default_server;
+                auth_basic "Staff";
+                auth_basic_user_file /etc/users;
+                allow 10.0.0.0/8;
+                deny all;
+                location / { proxy_pass http://127.0.0.1:9000; }
+                location = /health { return 200 "fine"; }
+                location /old/ { return 301 https://new.test$request_uri; }
+            }"#,
+        );
+        let health = block(&new, "/health");
+        assert!(health.contains("login off") && health.contains("allow all") && health.contains("respond 200 fine"), "{new}");
+        assert!(new.contains("redirect https://new.test{uri}"), "{new}");
+        assert!(new.contains("login /etc/users Staff"), "{new}");
+    }
+
+    #[test]
+    fn steps_and_conditions() {
+        let (new, _) = good(
+            r#"server {
+                server_name steps.test;
+                root /var/www;
+                set $skip 0;
+                if ($request_method = POST) { set $skip 1; }
+                if ($http_cookie ~* "session") { set $skip 1; }
+                if (!-e $request_filename) { rewrite ^/(.*)$ /index.php?q=$1 last; }
+                rewrite "^/a/(\d{2})$" /b/$1 permanent;
+                location ~ ^/(?<user>[a-z]+)/$ { add_header X-Who $user; }
+            }"#,
+        );
+        for line in [
+            "set {skip} 0",
+            "if {method} is POST",
+            "~* session",
+            "if not exists {file}",
+            "rewrite ^/(.*)$ /index.php?q={1} again",
+            "/b/{1} 301",
+            "header +X-Who {user_} ok",
+            "(?<user_>[a-z]+)",
+        ] {
+            assert!(new.contains(line), "{line}\n{new}");
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_done_is_said_in_plain_words() {
+        let (_, problems, notes) = say(r#"server {
+                server_name x.test;
+                sendfile on;
+                mirror /copy;
+                proxy_pas http://127.0.0.1;
+                location / { proxy_set_header X-A $remote_adr; proxy_pass http://127.0.0.1:1; }
+            }"#);
+        assert_eq!(problems.len(), 3, "{problems:?}");
+        assert!(problems.iter().any(|text| text.contains("Did you mean \"proxy_pass\"?")), "{problems:?}");
+        assert!(problems.iter().any(|text| text.contains("Did you mean $remote_addr?")), "{problems:?}");
+        assert!(notes.iter().any(|text| text == "\"sendfile\" is not needed"), "{notes:?}");
+    }
+
+    #[test]
+    fn certificates_with_a_star_stay_with_the_program_that_fetched_them() {
+        let (new, _, notes) = say(r#"server {
+                listen 443 ssl;
+                server_name .example.com;
+                ssl_certificate /etc/letsencrypt/live/example.com/fullchain.pem;
+                ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+                return 200;
+            }"#);
+        assert!(new.contains("certificate /etc/letsencrypt/live/example.com/fullchain.pem"), "{new}");
+        assert!(new.contains("example.com, *.example.com"), "{new}");
+        assert!(notes.iter().any(|text| text.contains("still renewed")), "{notes:?}");
+    }
+}

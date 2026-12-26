@@ -1,0 +1,288 @@
+//! Texts with places to fill in: `https://{host}{uri}`.
+use std::fmt::{self, Write};
+
+/// A text that is complete once a request is there.
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct Text(pub Vec<Piece>);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Piece {
+    Fixed(String),
+    Value(Value),
+}
+
+macro_rules! values {
+    ($($name:literal $kind:ident $about:literal,)*) => {
+        /// What can be filled in.
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        pub enum Value {
+            $(#[doc = $about] $kind,)*
+            Header(String),
+            Cookie(String),
+            Field(String),
+            /// A header of the answer, and of the application's answer.
+            Answer(String),
+            AppHeader(String),
+            /// What a group of the last pattern matched.
+            Group(usize),
+            /// Something that `set` or a named group has filled.
+            Slot(usize),
+            Map(usize),
+        }
+
+        /// Every value that has a name of its own, and what it is.
+        pub const VALUES: &[(&str, Value, &str)] = &[$(($name, Value::$kind, $about),)*];
+    };
+}
+
+values! {
+    "host" Host "The name that the visitor asked for, in small letters.",
+    "path" Path "The path without its query, decoded.",
+    "uri" Uri "The path and the query as the visitor sent them.",
+    "query" Query "What follows the question mark.",
+    "?query" MarkedQuery "The same with its question mark, or nothing.",
+    "?" Mark "A question mark if there is a query.",
+    "method" Method "GET, POST and so on.",
+    "scheme" Scheme "http or https.",
+    "https" Https "on, or nothing.",
+    "protocol" Protocol "HTTP/1.1, HTTP/2.0 or HTTP/3.0.",
+    "request" Request "The first line of the request.",
+    "request.size" RequestSize "How many bytes the request had.",
+    "id" Id "A number for this request, 32 characters.",
+    "client" Client "The address of the visitor.",
+    "client.port" ClientPort "The port of the visitor.",
+    "peer" Peer "The address that the connection comes from.",
+    "forwarded-for" ForwardedFor "The header X-Forwarded-For with this visitor added.",
+    "user" User "Who has logged in.",
+    "server.address" ServerAddress "The address that the visitor reached.",
+    "port" ServerPort "The port that the visitor reached.",
+    "server.name" ServerName "The name of this machine.",
+    "site" Site "The first name of the site.",
+    "file" File "The file that belongs to the path.",
+    "script" Script "The PHP script in the path.",
+    "script.rest" ScriptRest "What follows the script in the path.",
+    "root" Root "The folder of the site.",
+    "status" Status "The number of the answer.",
+    "sent" Sent "How many bytes were sent.",
+    "sent.body" SentBody "The same without the head.",
+    "seconds" Seconds "How long the request took.",
+    "time" Time "The time as nginx writes it in logs.",
+    "time.iso" TimeIso "The time as 2026-12-31T23:59:59+00:00.",
+    "time.unix" TimeUnix "Seconds since 1970, with thousandths.",
+    "connection" Connection "The number of the connection.",
+    "connection.requests" ConnectionRequests "How many requests came on it.",
+    "app" App "The address of the application as it was written.",
+    "app.port" AppPort "Its port.",
+    "app.address" AppAddress "The address that the request was sent to.",
+    "app.status" AppStatus "The number of the application's answer.",
+    "app.seconds" AppSeconds "How long the application took.",
+    "app.connect" AppConnect "How long it took to reach it.",
+    "app.head" AppHead "How long until the head of its answer was there.",
+    "app.size" AppSize "How many bytes its answer had.",
+    "cache" Cache "HIT, MISS, STALE and so on.",
+    "tls" Tls "TLSv1.3, or nothing.",
+    "tls.cipher" TlsCipher "The cipher.",
+    "tls.name" TlsName "The name that the visitor gave in TLS.",
+    "tls.group" TlsGroup "The group of the key exchange.",
+    "tls.resumed" TlsResumed "r for a session that goes on, otherwise a dot.",
+    "tls.early" TlsEarly "1 if the request came with the first bytes.",
+    "tls.client" TlsClient "Whether the certificate of the visitor was good.",
+    "tls.client.name" TlsClientName "The name in that certificate.",
+    "tls.client.issuer" TlsClientIssuer "Who has signed it.",
+    "tls.client.serial" TlsClientSerial "Its serial number.",
+    "tls.client.print" TlsClientPrint "Its fingerprint.",
+    "http2" Http2 "h2, or nothing.",
+    "http3" Http3 "h3, or nothing.",
+    "version" Version "The version of jetgate.",
+    "process" Process "The number of the process.",
+}
+
+/// Finds the value that a name stands for. `known` gives those that the configuration has made itself.
+pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value> {
+    if let Some((_, value, _)) = VALUES.iter().find(|(known, ..)| *known == name) {
+        return Some(value.clone());
+    }
+    if let Ok(number) = name.parse() {
+        return (number < 10).then_some(Value::Group(number));
+    }
+    let small = |rest: &str| rest.to_ascii_lowercase();
+    type Make = fn(String) -> Value;
+    let starts: [(&str, Make); 5] = [
+        ("header.", Value::Header),
+        ("cookie.", Value::Cookie),
+        ("query.", Value::Field),
+        ("answer.", Value::Answer),
+        ("app.header.", Value::AppHeader),
+    ];
+    for (start, make) in starts {
+        if let Some(rest) = name.strip_prefix(start).filter(|rest| !rest.is_empty()) {
+            // Names of cookies and of query fields are exact.
+            return Some(make(if matches!(start, "cookie." | "query.") { rest.to_owned() } else { small(rest) }));
+        }
+    }
+    known(name)
+}
+
+fn is_name(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'?')
+}
+
+impl Text {
+    pub fn fixed(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self(if text.is_empty() { Vec::new() } else { vec![Piece::Fixed(text)] })
+    }
+
+    /// Reads a text. `{name}` is filled in, `\{` is a brace, and so is one that begins nothing of the kind.
+    /// An error is where an unknown name lies, and the name.
+    pub fn parse(text: &str, known: &dyn Fn(&str) -> Option<Value>) -> Result<Self, (usize, String)> {
+        let (mut pieces, mut fixed, mut at) = (Vec::new(), String::new(), 0);
+        while let Some(found) = text[at..].find(['{', '\\']) {
+            fixed.push_str(&text[at..at + found]);
+            at += found;
+            let rest = &text[at + 1..];
+            if text.as_bytes()[at] == b'\\' {
+                // Only a backslash that keeps a brace from its meaning goes away.
+                if rest.starts_with('{') {
+                    fixed.push('{');
+                    at += 2;
+                } else {
+                    fixed.push('\\');
+                    at += 1;
+                }
+                continue;
+            }
+            let end = rest.bytes().position(|byte| !is_name(byte)).unwrap_or(rest.len());
+            if end == 0 || rest.as_bytes().get(end) != Some(&b'}') {
+                fixed.push('{');
+                at += 1;
+                continue;
+            }
+            let value = value(&rest[..end], known).ok_or_else(|| (at + 1, rest[..end].to_owned()))?;
+            if !fixed.is_empty() {
+                pieces.push(Piece::Fixed(std::mem::take(&mut fixed)));
+            }
+            pieces.push(Piece::Value(value));
+            at += end + 2;
+        }
+        fixed.push_str(&text[at..]);
+        if !fixed.is_empty() {
+            pieces.push(Piece::Fixed(fixed));
+        }
+        Ok(Self(pieces))
+    }
+
+    /// The text if nothing is to be filled in.
+    pub fn as_fixed(&self) -> Option<&str> {
+        match &self.0[..] {
+            [] => Some(""),
+            [Piece::Fixed(text)] => Some(text),
+            _ => None,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Value> {
+        self.0.iter().filter_map(|piece| if let Piece::Value(value) = piece { Some(value) } else { None })
+    }
+}
+
+impl From<Value> for Text {
+    fn from(value: Value) -> Self {
+        Self(vec![Piece::Value(value)])
+    }
+}
+
+/// Keeps a text from being read as something to fill in.
+pub fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (at, c) in text.char_indices() {
+        let rest = &text[at + c.len_utf8()..];
+        let end = rest.bytes().position(|byte| !is_name(byte)).unwrap_or(rest.len());
+        if c == '{' && end > 0 && rest[end..].starts_with('}') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if let Some((name, ..)) = VALUES.iter().find(|(_, value, _)| value == self) {
+            return write!(f, "{{{name}}}");
+        }
+        match self {
+            Self::Header(name) => write!(f, "{{header.{name}}}"),
+            Self::Cookie(name) => write!(f, "{{cookie.{name}}}"),
+            Self::Field(name) => write!(f, "{{query.{name}}}"),
+            Self::Answer(name) => write!(f, "{{answer.{name}}}"),
+            Self::AppHeader(name) => write!(f, "{{app.header.{name}}}"),
+            Self::Group(number) => write!(f, "{{{number}}}"),
+            _ => write!(f, "{{...}}"),
+        }
+    }
+}
+
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        self.0.iter().try_for_each(|piece| match piece {
+            Piece::Fixed(text) => f.write_str(&plain(text)),
+            Piece::Value(value) => write!(f, "{value}"),
+        })
+    }
+}
+
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_char('"')?;
+        fmt::Display::fmt(self, f)?;
+        f.write_char('"')
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_is_to_be_filled_in() {
+        let known = |name: &str| (name == "mine").then_some(Value::Slot(3));
+        let read = |text: &str| Text::parse(text, &known);
+        assert_eq!(
+            read("https://{host}{uri}?{1}{mine}").unwrap().0,
+            [
+                Piece::Fixed("https://".to_owned()),
+                Piece::Value(Value::Host),
+                Piece::Value(Value::Uri),
+                Piece::Fixed("?".to_owned()),
+                Piece::Value(Value::Group(1)),
+                Piece::Value(Value::Slot(3)),
+            ]
+        );
+        assert_eq!(
+            read("{header.X-A}{cookie.Sid}").unwrap().values().cloned().collect::<Vec<_>>(),
+            [Value::Header("x-a".to_owned()), Value::Cookie("Sid".to_owned())]
+        );
+        // Braces that begin nothing are themselves.
+        for text in ["{\"a\": {}}", "{ host }", "a\\d{2,3}", "{", "{host", "\\"] {
+            assert_eq!(read(text).unwrap().as_fixed(), Some(text));
+        }
+        assert_eq!(read("\\{host}").unwrap().as_fixed(), Some("{host}"));
+        assert_eq!(read("a{hosst}"), Err((2, "hosst".to_owned())));
+        for text in ["{host}", "a {b} \\ {c", "{\"x\":\"{method}\"}"] {
+            assert_eq!(read(&plain(text)).unwrap().as_fixed(), Some(text));
+        }
+    }
+
+    #[test]
+    fn names_are_unique() {
+        for (at, (name, value, _)) in VALUES.iter().enumerate() {
+            assert!(VALUES[..at].iter().all(|(other, ..)| other != name));
+            assert_eq!(value.to_string(), format!("{{{name}}}"));
+        }
+    }
+}

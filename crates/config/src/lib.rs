@@ -1,0 +1,12 @@
+//! Reads the configuration of the server: its own language, and the files of other web servers.
+#![forbid(unsafe_code)]
+
+pub mod glob;
+pub mod load;
+pub mod model;
+pub mod nginx;
+pub mod pattern;
+pub mod tree;
+pub mod types;
+pub mod value;
+pub mod words;

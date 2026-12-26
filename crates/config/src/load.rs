@@ -1,0 +1,2129 @@
+//! Gives the lines of a configuration their meaning.
+use crate::{
+    model::*,
+    pattern::Pattern,
+    tree::{At, Line, Problem, Word, nearest},
+    value::{Text, Value},
+    words::{ELSEWHERE, LINES, Place, example},
+};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+/// Reads the size of something: `512KB`, `50m`, `1GB` or bytes.
+pub fn size(text: &str) -> Option<u64> {
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
+    let shift = match &*unit.to_ascii_lowercase() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => return None,
+    };
+    number.parse::<u64>().ok()?.checked_mul(1 << shift)
+}
+
+/// Reads a time: `500ms`, `10m`, `1h30m`, `1y` or seconds.
+pub fn time(text: &str) -> Option<Duration> {
+    let (mut rest, mut sum) = (text, Duration::ZERO);
+    while !rest.is_empty() {
+        let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        let number: u64 = rest[..digits].parse().ok()?;
+        rest = rest[digits..].trim_start();
+        let letters = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
+        let seconds = match &rest[..letters] {
+            "ms" => {
+                sum += Duration::from_millis(number);
+                rest = rest[letters..].trim_start();
+                continue;
+            }
+            "" | "s" => 1,
+            "m" | "min" => 60,
+            "h" => 3600,
+            "d" => 86400,
+            "w" => 7 * 86400,
+            "M" => 30 * 86400,
+            "y" => 365 * 86400,
+            _ => return None,
+        };
+        sum = sum.checked_add(Duration::from_secs(number.checked_mul(seconds)?))?;
+        rest = rest[letters..].trim_start();
+    }
+    (!text.is_empty()).then_some(sum)
+}
+
+/// Reads how often something may happen, in thousandths for a second: `20/s`, `5/m`. Also how many that are in its own time.
+pub fn rate(text: &str) -> Option<(u64, u32)> {
+    let (number, unit) = text.split_once('/')?;
+    let number: u32 = number.trim_end_matches('r').parse().ok().filter(|&number| number > 0)?;
+    let seconds = match unit {
+        "s" | "second" => 1,
+        "m" | "min" | "minute" => 60,
+        "h" | "hour" => 3600,
+        "d" | "day" => 86400,
+        _ => return None,
+    };
+    Some(((u64::from(number) * 1000).div_ceil(seconds), number))
+}
+
+pub fn net(text: &str) -> Option<Net> {
+    let (address, bits) = text.split_once('/').map_or((text, None), |(address, bits)| (address, Some(bits)));
+    let address: IpAddr = address.trim_start_matches('[').trim_end_matches(']').parse().ok()?;
+    let all = if address.is_ipv4() { 32 } else { 128 };
+    Net::new(address, bits.map_or(Some(all), |bits| bits.parse().ok())?)
+}
+
+/// Addresses that only exist inside a network.
+const PRIVATE: [&str; 6] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1", "fc00::/7"];
+
+/// These, and all others that nobody can reach from outside.
+const INSIDE: [&str; 18] = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/3",
+    "::/16",
+    "2001:db8::/32",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+
+/// Reads `host:port`, `:port`, `[::1]:port` or `unix:/path`.
+pub fn address(text: &str, port: Option<u16>) -> Option<Address> {
+    if let Some(path) = text.strip_prefix("unix:").or_else(|| text.strip_prefix("unix//")) {
+        return path.starts_with('/').then(|| Address::Unix(PathBuf::from(path)));
+    }
+    if text.starts_with('/') {
+        return Some(Address::Unix(PathBuf::from(text)));
+    }
+    if let Ok(port) = text.trim_start_matches(':').parse() {
+        return Some(Address::Ip(IpAddr::from([127, 0, 0, 1]), port));
+    }
+    let (host, port) = match text.rsplit_once(':') {
+        Some((host, number)) if !host.contains(':') || host.starts_with('[') => (host, Some(number.parse().ok()?)),
+        _ => (text, port),
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse() {
+        return Some(Address::Ip(ip, port?));
+    }
+    let is_name = !host.is_empty() && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_'));
+    is_name.then_some(Address::Name(host.to_owned(), port?))
+}
+
+/// Whether anybody could get a certificate for this name or address.
+pub(crate) fn is_public(name: &str) -> bool {
+    if let Ok(address) = name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        return !INSIDE.iter().filter_map(|text| net(text)).any(|net| net.holds(address));
+    }
+    let name = name.strip_prefix("*.").unwrap_or(name);
+    let last = name.rsplit('.').next().unwrap_or("");
+    let inside = ["localhost", "local", "internal", "test", "example", "invalid", "lan", "home", "corp", "arpa", "onion"];
+    name.contains('.') && !name.contains(['*', '~', '_']) && !inside.contains(&last)
+}
+
+/// What a block has from the one around it.
+#[derive(Clone, Default)]
+struct Base {
+    settings: Settings,
+    answer: Answer,
+    steps: Vec<Step>,
+}
+
+/// Which paths a block answers.
+#[derive(Clone, Debug, PartialEq)]
+enum Head {
+    Exact(String),
+    /// And whether it is taken before any pattern.
+    Start(String, bool),
+    Pattern(Pattern),
+    Named(String),
+}
+
+impl Head {
+    fn path(&self) -> Option<&str> {
+        match self {
+            Self::Exact(path) | Self::Start(path, _) => Some(path),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Loader {
+    config: Config,
+    problems: Vec<Problem>,
+    notes: Vec<Problem>,
+    /// What the configuration itself has given names to.
+    known: HashMap<String, Value>,
+    named_groups: HashMap<String, usize>,
+    /// Chosen like nginx does, in the site that is being read.
+    alone: bool,
+    /// The blocks that are called, to see whether they exist.
+    called: Vec<(At, String)>,
+    ports: HashMap<(Address, bool), usize>,
+}
+
+/// Turns lines into a configuration, or says everything that is wrong with them. The second part is worth knowing.
+pub fn load(lines: &[Line]) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
+    let mut loader = Loader::default();
+    loader.learn(lines);
+    loader.config.formats = vec![(
+        "combined".to_owned(),
+        loader.known_text("{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""),
+    )];
+    loader.config.rules.push(RuleSet { built_in: true, files: Vec::new() });
+    let mut base = Base::default();
+    base.settings.types = Arc::new(crate::types::known());
+    base.settings.index = vec![Text::fixed("index.html")];
+    // Settings hold for all sites, wherever they are written.
+    let (sites, others): (Vec<_>, Vec<_>) = lines.iter().partition(|line| loader.is_site(line));
+    for line in &others {
+        loader.top(line, &mut base);
+    }
+    loader.finish_access(&mut base.settings);
+    if loader.config.issuers.is_empty() {
+        let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
+        loader.config.issuers.push(Issuer { url, email: None, account: None });
+    }
+    for line in &sites {
+        loader.site(line, &base);
+    }
+    if sites.is_empty() && loader.problems.is_empty() {
+        let at = lines.first().map(Line::at).unwrap_or_default();
+        loader.problems.push(Problem::new(at, "there is no site here. The shortest one is: example.com { files /var/www }"));
+    }
+    loader.config.listeners.sort_by_key(|listener| format!("{:?}", listener.address));
+    if loader.problems.is_empty() { Ok((loader.config, loader.notes)) } else { Err(loader.problems) }
+}
+
+/// The words of a line between its commas.
+fn items(words: &[Word]) -> impl Iterator<Item = &[Word]> {
+    words.split_inclusive(|word| word.comma)
+}
+
+impl Loader {
+    fn wrong(&mut self, at: At, text: impl Into<String>) {
+        self.problems.push(Problem::new(at, text));
+    }
+
+    /// Says what a line needs, with an example.
+    fn needs<T>(&mut self, line: &Line, at: Option<&Word>, what: &str) -> Option<T> {
+        let name = line.name();
+        let shown = example(name);
+        let shown = if shown.is_empty() { String::new() } else { format!(", for example: {shown}") };
+        self.wrong(at.map_or(line.at(), |word| word.at), format!("\"{name}\" needs {what}{shown}"));
+        None
+    }
+
+    fn unknown(&mut self, line: &Line, names: impl Iterator<Item = &'static str>) {
+        let name = line.name();
+        let hint = if let Some((_, own)) = ELSEWHERE.iter().find(|(other, _)| *other == name) {
+            format!(". Here it is {own}")
+        } else if name.contains('{') && name.len() > 1 {
+            ". The \"{\" of a block needs a space on both sides".to_owned()
+        } else {
+            nearest(name, names).map_or(String::new(), |near| format!(". Did you mean \"{near}\"?"))
+        };
+        self.wrong(line.at(), format!("there is no line \"{name}\"{hint}"));
+    }
+
+    // Names.
+
+    /// Collects the names that lines give to values, because they may be used before that.
+    fn learn(&mut self, lines: &[Line]) {
+        for line in lines {
+            match (line.name(), line.words.get(1)) {
+                ("map", Some(word)) if line.block.is_some() => {
+                    let name = word.text.trim_matches(['{', '}']).to_owned();
+                    let number = self.config.maps.len();
+                    self.config.maps.push(Map {
+                        name: name.clone(),
+                        from: Text::default(),
+                        exact: HashMap::new(),
+                        ends: Vec::new(),
+                        starts: Vec::new(),
+                        patterns: Vec::new(),
+                        nets: Vec::new(),
+                        shares: Vec::new(),
+                        values: Vec::new(),
+                        other: Text::default(),
+                    });
+                    self.know(word.at, name, Value::Map(number));
+                }
+                ("set", Some(word)) => {
+                    let name = word.text.trim_matches(['{', '}']).to_owned();
+                    if !matches!(self.known.get(&name), Some(Value::Slot(_))) {
+                        let slot = self.slot(&name);
+                        self.know(word.at, name, Value::Slot(slot));
+                    }
+                }
+                _ => {}
+            }
+            // Groups with a name, wherever patterns may be.
+            for word in line.words.iter().filter(|word| word.text.contains("(?")) {
+                if let Ok(pattern) = Pattern::new(word.text.trim_start_matches(['~', '*']), false) {
+                    for (_, name) in pattern.names() {
+                        let slot = self.slot(name);
+                        self.known.entry(name.clone()).or_insert(Value::Slot(slot));
+                    }
+                }
+            }
+            if let Some(block) = &line.block {
+                self.learn(block);
+            }
+        }
+    }
+
+    fn slot(&mut self, name: &str) -> usize {
+        let next = self.config.slots.len();
+        let slot = *self.named_groups.entry(name.to_owned()).or_insert(next);
+        if slot == next {
+            self.config.slots.push(name.to_owned());
+        }
+        slot
+    }
+
+    fn know(&mut self, at: At, name: String, value: Value) {
+        if crate::value::value(&name, &|_| None).is_some() {
+            self.wrong(at, format!("{{{name}}} already means something else"));
+        } else if self.known.insert(name.clone(), value).is_some() {
+            self.wrong(at, format!("{{{name}}} was given a value before"));
+        }
+    }
+
+    fn known_text(&self, text: &str) -> Text {
+        Text::parse(text, &|name| self.known.get(name).cloned()).unwrap_or_default()
+    }
+
+    fn text(&mut self, word: &Word) -> Text {
+        match Text::parse(&word.text, &|name| self.known.get(name).cloned()) {
+            Ok(text) => text,
+            Err((offset, name)) => {
+                let shift = offset as u32 + u32::from(word.quoted);
+                let at = At { column: word.at.column + shift, length: name.len() as u32, ..word.at };
+                let known = crate::value::VALUES.iter().map(|(name, ..)| *name).chain(self.known.keys().map(String::as_str));
+                let hint = nearest(&name, known).map_or(String::new(), |near| format!(". Did you mean {{{near}}}?"));
+                self.wrong(at, format!("there is no value {{{name}}}{hint}"));
+                Text::default()
+            }
+        }
+    }
+
+    fn pattern(&mut self, word: &Word, any_case: bool) -> Option<Pattern> {
+        match Pattern::new(&word.text, any_case) {
+            Ok(pattern) => Some(pattern),
+            Err(why) => {
+                let why = why.lines().last().unwrap_or("").trim_start_matches("error: ").to_owned();
+                self.wrong(word.at, format!("this pattern cannot be read: {why}"));
+                None
+            }
+        }
+    }
+
+    // The server.
+
+    fn is_site(&self, line: &Line) -> bool {
+        line.block.is_some() && !matches!(line.name(), "group" | "map" | "except" | "app" | "fastcgi" | "if")
+    }
+
+    fn top(&mut self, line: &Line, base: &mut Base) {
+        let words = &line.words[1..];
+        let first = words.first();
+        match (line.name(), first) {
+            ("workers", Some(word)) => match word.text.parse() {
+                Ok(number @ 1..) => self.config.workers = Some(number),
+                _ if word.text == "auto" => self.config.workers = None,
+                _ => self.needs(line, Some(word), "a number").unwrap_or_default(),
+            },
+            ("user", Some(word)) => self.config.user = Some((word.text.clone(), words.get(1).map(|word| word.text.clone()))),
+            ("dns", Some(_)) => {
+                for word in words {
+                    match address(&word.text, Some(53)) {
+                        Some(Address::Ip(ip, _)) => self.config.dns.push(ip),
+                        _ => return self.needs(line, Some(word), "addresses").unwrap_or_default(),
+                    }
+                }
+            }
+            ("group", Some(name)) => self.group(line, name),
+            ("map", Some(_)) => self.map(line),
+            ("log-format", Some(name)) => {
+                let Some(format) = words.get(1) else { return self.needs(line, None, "a name and a text").unwrap_or_default() };
+                let format = (name.text.clone(), self.text(format));
+                self.config.formats.retain(|(known, _)| *known != format.0);
+                self.config.formats.push(format);
+            }
+            ("cache-store", Some(name)) => {
+                let bytes = words.get(1).and_then(|word| size(&word.text));
+                let idle = words.iter().skip_while(|word| word.text != "idle").nth(1).and_then(|word| time(&word.text));
+                let Some(size) = bytes else { return self.needs(line, words.get(1), "a name and a size").unwrap_or_default() };
+                let idle = idle.unwrap_or(Duration::from_secs(600));
+                self.config.caches.retain(|store| store.name != name.text);
+                self.config.caches.push(CacheStore { name: name.text.clone(), size, idle });
+            }
+            ("certificates", Some(_)) => self.certificates(line),
+            ("workers" | "user" | "dns" | "group" | "map" | "log-format" | "cache-store" | "certificates", None) => {
+                self.needs(line, None, "more words").unwrap_or_default()
+            }
+            (name, _) if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Site) => {
+                self.wrong(line.at(), format!("\"{name}\" belongs into a site"));
+            }
+            _ if self.setting(line, &mut base.settings) => {}
+            _ => {
+                if let Some(answer) = self.answer(line, &mut base.settings, None) {
+                    self.wrong(
+                        line.at(),
+                        format!("\"{}\" belongs into a site, for example: example.com {{ {} }}", line.name(), line.name()),
+                    );
+                    drop(answer);
+                } else if self.problems.last().is_none_or(|problem| problem.at.line != line.at().line) {
+                    self.unknown(line, LINES.iter().map(|(name, ..)| *name));
+                }
+            }
+        }
+    }
+
+    fn certificates(&mut self, line: &Line) {
+        let mut issuer = Issuer { url: String::new(), email: None, account: None };
+        let mut words = line.words[1..].iter();
+        while let Some(word) = words.next() {
+            match &*word.text {
+                "letsencrypt" => issuer.url = "https://acme-v02.api.letsencrypt.org/directory".to_owned(),
+                "letsencrypt-staging" => issuer.url = "https://acme-staging-v02.api.letsencrypt.org/directory".to_owned(),
+                "zerossl" => issuer.url = "https://acme.zerossl.com/v2/DV90".to_owned(),
+                "google" => issuer.url = "https://dv.acme-v02.api.pki.goog/directory".to_owned(),
+                "buypass" => issuer.url = "https://api.buypass.com/acme/directory".to_owned(),
+                "account" => {
+                    let (Some(id), Some(key)) = (words.next(), words.next()) else {
+                        return self.needs(line, Some(word), "the number of the account and its key").unwrap_or_default();
+                    };
+                    issuer.account = Some((id.text.clone(), key.text.clone()));
+                }
+                url if url.starts_with("https://") || url.starts_with("http://") => issuer.url = url.to_owned(),
+                email if email.contains('@') => issuer.email = Some(email.to_owned()),
+                other => {
+                    let near = nearest(other, ["letsencrypt", "letsencrypt-staging", "zerossl", "google", "buypass", "account"]);
+                    let hint = near.map_or(String::new(), |near| format!(". Did you mean {near}?"));
+                    return self.wrong(word.at, format!("nobody called \"{other}\" is known who gives certificates{hint}"));
+                }
+            }
+        }
+        if issuer.url.is_empty() {
+            issuer.url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
+        }
+        self.config.issuers.push(issuer);
+    }
+
+    // Applications.
+
+    /// Reads one address of an application, and what follows it.
+    fn member(&mut self, words: &[Word], port: Option<u16>) -> Option<Member> {
+        let (first, rest) = words.split_first()?;
+        let Some(address) = address(&first.text, port) else {
+            self.wrong(first.at, format!("\"{}\" is not an address with a port, like 10.0.0.5:8080 or unix:/run/app.sock", first.text));
+            return None;
+        };
+        let mut member = Member { address, weight: 1, backup: false, down: false, failures: 1, pause: Duration::from_secs(10) };
+        let mut rest = rest.iter();
+        while let Some(word) = rest.next() {
+            let mut next = |read: &dyn Fn(&str) -> bool| rest.next().is_some_and(|word| read(&word.text));
+            let is_fine = match &*word.text {
+                "weight" => next(&|text| text.parse::<u32>().is_ok_and(|n| n > 0)),
+                "failures" => next(&|text| text.parse::<u32>().is_ok()),
+                "pause" => next(&|text| time(text).is_some()),
+                "backup" | "down" => true,
+                _ => false,
+            };
+            if !is_fine {
+                self.wrong(word.at, "after an address there may be: weight 2, backup, down, failures 3, pause 30s");
+                return None;
+            }
+        }
+        let mut rest = words[1..].iter();
+        while let Some(word) = rest.next() {
+            match &*word.text {
+                "backup" => member.backup = true,
+                "down" => member.down = true,
+                "weight" => member.weight = rest.next()?.text.parse().ok()?,
+                "failures" => member.failures = rest.next()?.text.parse().ok()?,
+                _ => member.pause = time(&rest.next()?.text)?,
+            }
+        }
+        Some(member)
+    }
+
+    fn group(&mut self, line: &Line, name: &Word) {
+        let mut group =
+            Group { name: name.text.clone(), members: Vec::new(), pick: Pick::Turns, keep: KEEP, keep_time: Duration::from_secs(60) };
+        for line in line.block.iter().flatten() {
+            match (line.name(), line.words.get(1)) {
+                ("pick", Some(word)) => {
+                    group.pick = match (&*word.text, line.words.get(2)) {
+                        ("turns", _) => Pick::Turns,
+                        ("least-busy", _) => Pick::LeastBusy,
+                        ("random", _) => Pick::Random,
+                        ("by", Some(text)) => Pick::By(self.text(text)),
+                        _ => return self.wrong(word.at, "one of these is picked: turns, least-busy, random, or by {client}"),
+                    }
+                }
+                ("keep", Some(word)) => match (word.text.parse(), line.words.get(2).map(|word| time(&word.text))) {
+                    (Ok(keep), None) => group.keep = keep,
+                    (Ok(keep), Some(Some(time))) => (group.keep, group.keep_time) = (keep, time),
+                    _ => return self.wrong(word.at, "\"keep\" needs a number, and a time if you like: keep 64 60s"),
+                },
+                _ => group.members.extend(self.member(&line.words, None)),
+            }
+        }
+        if group.members.is_empty() {
+            return self.wrong(line.at(), format!("the group \"{}\" has no address", name.text));
+        }
+        if self.config.groups.iter().any(|known| known.name == group.name) {
+            return self.wrong(name.at, format!("there is a group \"{}\" already", name.text));
+        }
+        self.config.groups.push(group);
+    }
+
+    /// Reads where requests go. Returns it, whether TLS is spoken there, and the path after the address.
+    fn target(&mut self, line: &Line, words: &[Word]) -> Option<(To, bool, Option<String>)> {
+        let first = words.first()?;
+        // A path may have such signs too.
+        let scheme = first
+            .text
+            .split_once("://")
+            .filter(|(scheme, _)| scheme.starts_with('{') || scheme.bytes().all(|byte| byte.is_ascii_alphabetic()));
+        let (tls, rest) = match scheme {
+            Some(("http", rest)) => (false, rest),
+            Some(("https", rest)) => (true, rest),
+            Some(_) if !first.text.starts_with('{') => return self.needs(line, Some(first), "an address with http:// or https://"),
+            _ => (false, &*first.text),
+        };
+        // `unix:/run/app.sock:/path` as nginx writes it.
+        let (host, path) = if let Some(socket) = rest.strip_prefix("unix:") {
+            let (socket, path) = socket.split_once(":/").map_or((socket, None), |(socket, path)| (socket, Some(format!("/{path}"))));
+            (&rest[..5 + socket.len()], path)
+        } else if rest.starts_with('/') {
+            (rest, None)
+        } else {
+            rest.split_once('/').map_or((rest, None), |(host, path)| (host, Some(format!("/{path}"))))
+        };
+        let host = Word { text: host.to_owned(), ..first.clone() };
+        if host.text.contains('{') {
+            return Some((To::Text(self.text(&host)), tls, path));
+        }
+        if words.len() == 1 && self.config.groups.iter().any(|group| group.name == host.text) {
+            let number = self.config.groups.iter().position(|group| group.name == host.text)?;
+            return Some((To::Group(number), tls, path));
+        }
+        let port = scheme.is_some().then_some(if tls { 443 } else { 80 });
+        let mut members = Vec::new();
+        for (number, words) in items(words).enumerate() {
+            let mut words = words.to_vec();
+            if number == 0 {
+                words[0] = host.clone();
+            } else if let Some((_, rest)) = words[0].text.split_once("://") {
+                words[0].text = rest.to_owned();
+            }
+            members.push(self.member(&words, port)?);
+        }
+        let group = Group { name: host.text, members, pick: Pick::Turns, keep: KEEP, keep_time: Duration::from_secs(60) };
+        let same = self.config.groups.iter().position(|known| known.name == group.name && known.members == group.members);
+        let number = same.unwrap_or(self.config.groups.len());
+        if same.is_none() {
+            self.config.groups.push(group);
+        }
+        Some((To::Group(number), tls, path))
+    }
+}
+
+/// How many idle connections to an application each worker keeps.
+const KEEP: usize = 64;
+
+/// A site while its lines are read.
+#[derive(Default)]
+struct Draft {
+    listens: Vec<(Address, bool, bool, bool)>,
+    tls: Tls,
+    has_certificate: bool,
+    named: HashMap<String, Arc<Area>>,
+}
+
+/// One name before the block of a site.
+struct Host {
+    at: At,
+    /// Empty for every name.
+    name: String,
+    pattern: Option<Pattern>,
+    /// What was written with it.
+    port: Option<u16>,
+    tls: Option<bool>,
+}
+
+impl Loader {
+    // Sites.
+
+    fn host(&mut self, word: &Word) -> Option<Host> {
+        let mut host = Host { at: word.at, name: String::new(), pattern: None, port: None, tls: None };
+        if let Some(pattern) = word.text.strip_prefix('~') {
+            let pattern = self.pattern(&Word { text: pattern.to_owned(), ..word.clone() }, true)?;
+            host.name = word.text.clone();
+            host.pattern = Some(pattern);
+            return Some(host);
+        }
+        let text = word.text.to_lowercase();
+        let rest = if let Some(rest) = text.strip_prefix("https://") {
+            host.tls = Some(true);
+            rest
+        } else if let Some(rest) = text.strip_prefix("http://") {
+            host.tls = Some(false);
+            rest
+        } else {
+            &text
+        };
+        let rest = rest.trim_end_matches('/');
+        let (name, port) = match rest.rsplit_once(':') {
+            Some((name, port)) if !name.contains(':') || name.ends_with(']') => (name, Some(port)),
+            _ => (rest, None),
+        };
+        if let Some(port) = port {
+            host.port = port.parse().ok();
+            if host.port.is_none() {
+                self.wrong(word.at, format!("\"{port}\" is not a port"));
+                return None;
+            }
+        }
+        let is_fine = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || !byte.is_ascii() || b"-._*[]:".contains(&byte));
+        let inner = name.trim_start_matches("*.").trim_end_matches(".*");
+        if !is_fine || inner.contains('*') && name != "*" {
+            self.wrong(word.at, format!("\"{}\" is not the name of a site", word.text));
+            return None;
+        }
+        host.name = if matches!(name, "*" | "_") { String::new() } else { name.to_owned() };
+        Some(host)
+    }
+
+    fn site(&mut self, line: &Line, base: &Base) {
+        let hosts: Vec<Host> = line.words.iter().filter_map(|word| self.host(word)).collect();
+        let lines = line.block.as_deref().unwrap_or_default();
+        self.alone = false;
+        let number = self.config.sites.len();
+        let mut draft = Draft::default();
+        // What belongs to the site as a whole.
+        let mut own: Vec<Line> = Vec::new();
+        for line in lines {
+            match line.name() {
+                "listen" => self.listen(line, &mut draft),
+                "match" => {
+                    self.alone = line.words.iter().skip(1).map(|word| &*word.text).eq(["like", "nginx"]);
+                    if !self.alone {
+                        self.needs::<()>(line, None, "\"like nginx\"");
+                    }
+                }
+                "certificate" => self.certificate(line, &mut draft),
+                "certificates" => self.certificates(line),
+                "tls" => {
+                    let versions: Vec<_> = line.words[1..].iter().map(|word| version(&word.text)).collect();
+                    match (versions.iter().flatten().min(), versions.iter().flatten().max()) {
+                        (Some(&oldest), Some(&newest)) if !versions.contains(&None) => {
+                            (draft.tls.oldest, draft.tls.newest) = (oldest, newest);
+                        }
+                        _ => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
+                    }
+                }
+                "tls-ciphers" => draft.tls.ciphers = line.words[1..].iter().map(|word| word.text.clone()).collect(),
+                "client-certificates" => match line.words.get(1) {
+                    Some(file) => {
+                        let optional = line.words.get(2).is_some_and(|word| word.text == "optional");
+                        draft.tls.clients = Some((PathBuf::from(&file.text), !optional));
+                    }
+                    None => self.needs(line, None, "a file").unwrap_or_default(),
+                },
+                name if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Top) => {
+                    self.wrong(line.at(), format!("\"{name}\" belongs above the sites"));
+                }
+                _ => own.push(line.clone()),
+            }
+        }
+        let names: Vec<String> = line.words.iter().map(|word| word.text.clone()).collect();
+        self.called.clear();
+        let mut area = self.area(&own, base, line, None, &mut draft);
+        for (at, name) in std::mem::take(&mut self.called) {
+            if !draft.named.contains_key(&name) {
+                let near =
+                    nearest(&name, draft.named.keys().map(String::as_str)).map_or(String::new(), |near| format!(". Did you mean {near}?"));
+                self.wrong(at, format!("there is no block {name} in this site{near}"));
+            }
+        }
+        self.open_ports(line, &hosts, &mut draft, number);
+        let steps = std::mem::take(&mut area.steps);
+        self.config.sites.push(Site { at: line.at(), names, tls: draft.tls, steps, area: Arc::new(area), named: draft.named });
+    }
+
+    fn listen(&mut self, line: &Line, draft: &mut Draft) {
+        let has = |name: &str| line.words[1..].iter().any(|word| word.text == name);
+        let (tls, proxy, default) = (has("tls"), has("proxy"), has("default"));
+        let mut found = false;
+        for word in line.words[1..].iter().filter(|word| !matches!(&*word.text, "tls" | "proxy" | "default")) {
+            found = true;
+            let is_port = word.text.trim_start_matches(':').parse::<u16>();
+            let addresses = match (is_port, address(&word.text, Some(if tls { 443 } else { 80 }))) {
+                (Ok(port), _) => vec![Address::Ip(IpAddr::from([0; 4]), port), Address::Ip(IpAddr::from([0u16; 8]), port)],
+                (_, Some(address @ (Address::Ip(..) | Address::Unix(_)))) => vec![address],
+                _ => return self.needs(line, Some(word), "a port or an address").unwrap_or_default(),
+            };
+            draft.listens.extend(addresses.into_iter().map(|address| (address, tls, proxy, default)));
+        }
+        if !found {
+            self.needs::<()>(line, None, "a port or an address");
+        }
+    }
+
+    fn certificate(&mut self, line: &Line, draft: &mut Draft) {
+        draft.has_certificate = true;
+        let files: Vec<_> = line.words[1..].iter().map(|word| PathBuf::from(&word.text)).collect();
+        match &files[..] {
+            [off] if off.as_os_str() == "off" => draft.tls.certificate = Certificate::None,
+            [chain, key] => match &mut draft.tls.certificate {
+                Certificate::Files(files) => files.push((chain.clone(), key.clone())),
+                other => *other = Certificate::Files(vec![(chain.clone(), key.clone())]),
+            },
+            // Many tools write both into one file.
+            [both] => draft.tls.certificate = Certificate::Files(vec![(both.clone(), both.clone())]),
+            _ => self.needs(line, None, "the file of the certificate and that of its key").unwrap_or_default(),
+        }
+    }
+
+    /// Finds out where a site listens, and tells each port about its names.
+    fn open_ports(&mut self, line: &Line, hosts: &[Host], draft: &mut Draft, site: usize) {
+        let everywhere = |port| [Address::Ip(IpAddr::from([0; 4]), port), Address::Ip(IpAddr::from([0u16; 8]), port)];
+        // Address, TLS, PROXY protocol, only sends to HTTPS, takes what no site wants.
+        let mut ports: Vec<(Address, bool, bool, bool, bool, &Host)> = Vec::new();
+        for host in hosts {
+            if !draft.listens.is_empty() {
+                ports.extend(
+                    draft.listens.iter().map(|(address, tls, proxy, default)| (address.clone(), *tls, *proxy, false, *default, host)),
+                );
+                continue;
+            }
+            let with_tls = match (host.tls, host.port) {
+                (Some(tls), _) => tls,
+                (None, Some(port)) => port == 443 || draft.has_certificate && port != 80,
+                (None, None) => is_public(&host.name) || draft.has_certificate && draft.tls.certificate != Certificate::None,
+            };
+            let port = host.port.unwrap_or(if with_tls { 443 } else { 80 });
+            ports.extend(everywhere(port).map(|address| (address, with_tls, false, false, false, host)));
+            if with_tls && port == 443 {
+                ports.extend(everywhere(80).map(|address| (address, false, false, true, false, host)));
+            }
+        }
+        let with_tls = ports.iter().any(|(_, tls, ..)| *tls);
+        if with_tls && !draft.has_certificate {
+            let names: Vec<String> = hosts.iter().filter(|host| is_public(&host.name)).map(|host| host.name.clone()).collect();
+            if names.is_empty() {
+                self.wrong(line.at(), "nobody gives a certificate for this name. Add a line: certificate /path/chain.pem /path/key.pem");
+            }
+            draft.tls.certificate = Certificate::Automatic { issuer: self.config.issuers.len() - 1, names };
+        }
+        for (address, tls, proxy, to_https, default, host) in ports {
+            let next = self.config.listeners.len();
+            let number = *self.ports.entry((address.clone(), false)).or_insert(next);
+            if number == next {
+                self.config.listeners.push(Listener { address: address.clone(), tls, proxy, hosts: Hosts::default() });
+            }
+            let listener = &self.config.listeners[number];
+            if listener.tls != tls || listener.proxy != proxy {
+                // A site that only sends people to HTTPS must not take a port away.
+                if to_https {
+                    continue;
+                }
+                let text = match (listener.tls == tls, listener.tls) {
+                    (true, _) => "another site uses this port without the PROXY protocol",
+                    (_, true) => "another site uses this port with TLS",
+                    _ => "another site uses this port without TLS",
+                };
+                return self.wrong(host.at, text);
+            }
+            let target = Target { site, to_https };
+            // The first site of a port takes names that nobody has, unless another one says that it does.
+            let is_catch_all = host.name.is_empty();
+            let is_free = listener.hosts.other.is_none_or(|other| other.to_https || !self.catches(other.site));
+            let hosts = &mut self.config.listeners[number].hosts;
+            if default || is_catch_all && is_free {
+                hosts.other = Some(target);
+            }
+            if let Some(pattern) = &host.pattern {
+                hosts.patterns.push((pattern.clone(), target));
+            } else if let Some(end) = host.name.strip_prefix('*') {
+                hosts.ends.push((end.to_owned(), target));
+                hosts.ends.sort_by_key(|(end, _)| std::cmp::Reverse(end.len()));
+            } else if let Some(start) = host.name.strip_suffix('*') {
+                hosts.starts.push((start.to_owned(), target));
+                hosts.starts.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
+            } else if !is_catch_all {
+                match hosts.exact.get(&host.name) {
+                    Some(other) if !other.to_https && !to_https && other.site != site => {
+                        let other = self.config.sites[other.site].at;
+                        let text = format!("\"{}\" has a site on this port already, in line {}. That one is used", host.name, other.line);
+                        if !self.notes.iter().any(|note| note.text == text) {
+                            self.notes.push(Problem::new(host.at, text));
+                        }
+                    }
+                    Some(other) if !other.to_https => {}
+                    _ => drop(hosts.exact.insert(host.name.clone(), target)),
+                }
+            }
+        }
+    }
+
+    fn catches(&self, site: usize) -> bool {
+        self.config.sites.get(site).is_none_or(|site| site.names.iter().any(|name| matches!(&**name, "*" | "_") || name.starts_with(':')))
+    }
+
+    // Blocks.
+
+    /// Splits a line that begins with paths into these and what they get.
+    fn heads(&mut self, line: &Line) -> Option<(Vec<Head>, Vec<Line>)> {
+        let first = line.name();
+        if !first.starts_with(['/', '~', '@', '*']) && !matches!(first, "^~" | "=") {
+            return None;
+        }
+        let (mut heads, mut at) = (Vec::new(), 0);
+        loop {
+            let word = &line.words[at];
+            let next = line.words.get(at + 1);
+            at += 1;
+            let head = match &*word.text {
+                "~" | "~*" => {
+                    at += 1;
+                    let Some(next) = next else {
+                        self.wrong(word.at, "a pattern has to follow here");
+                        break;
+                    };
+                    self.pattern(next, word.text == "~*").map(Head::Pattern)
+                }
+                "^~" | "=" => {
+                    at += 1;
+                    let Some(next) = next else {
+                        self.wrong(word.at, "a path has to follow here");
+                        break;
+                    };
+                    let path = next.text.trim_end_matches('*').to_owned();
+                    Some(if word.text == "=" { Head::Exact(next.text.clone()) } else { Head::Start(path, true) })
+                }
+                name if name.starts_with('@') => Some(Head::Named(name.to_owned())),
+                glob if glob.starts_with('*') => {
+                    let end: String =
+                        glob[1..].chars().map(|c| if c.is_alphanumeric() { c.to_string() } else { format!("\\{c}") }).collect();
+                    let end = end.replace("\\{", "(?:").replace("\\}", ")").replace("\\,", "|").replace("\\*", ".*");
+                    self.pattern(&Word { text: format!("{end}$"), ..word.clone() }, true).map(Head::Pattern)
+                }
+                path => match path.strip_suffix('*') {
+                    Some(start) if !start.contains('*') => Some(Head::Start(start.to_owned(), !self.alone)),
+                    None => Some(Head::Exact(path.to_owned())),
+                    _ => {
+                        self.wrong(word.at, "a star may only stand at the end of a path. For more, write a pattern: ~ ^/a/.+/b$");
+                        None
+                    }
+                },
+            };
+            heads.extend(head);
+            if !line.words[at - 1].comma || at >= line.words.len() {
+                break;
+            }
+        }
+        let inner = if at < line.words.len() {
+            vec![Line { words: line.words[at..].to_vec(), block: line.block.clone(), remarks: Vec::new() }]
+        } else if let Some(block) = &line.block {
+            block.clone()
+        } else {
+            self.wrong(line.at(), "what is to be done here? For example: /api/* app 127.0.0.1:4000");
+            Vec::new()
+        };
+        Some((heads, inner))
+    }
+
+    /// Reads the lines of a site or of a block.
+    fn area(&mut self, lines: &[Line], from: &Base, title: &Line, head: Option<&Head>, draft: &mut Draft) -> Area {
+        let mut own = from.clone();
+        if self.alone && head.is_some() {
+            own.steps.clear();
+        }
+        let mut answer = None;
+        let (mut blocks, mut php) = (Vec::new(), None);
+        let (mut said_access, mut has_files, mut asked) = (false, None, None);
+        for line in lines {
+            if let Some((heads, inner)) = self.heads(line) {
+                blocks.extend(heads.into_iter().map(|head| (head, line.clone(), inner.clone())));
+                continue;
+            }
+            let problems = self.problems.len();
+            match line.name() {
+                "allow" | "deny" if !said_access => {
+                    said_access = true;
+                    own.settings.access.clear();
+                }
+                "files" | "file" => has_files = Some(line),
+                _ => {}
+            }
+            if line.name() == "php" && !matches!(head, Some(Head::Pattern(_))) {
+                php = Some(line);
+                continue;
+            }
+            if self.setting(line, &mut own.settings) || self.problems.len() > problems {
+                continue;
+            }
+            if let Some(step) = self.step(line, &own, title, draft) {
+                own.steps.push(step);
+                continue;
+            }
+            if let Some(found) = self.answer(line, &mut own.settings, head) {
+                if let (Some((_, before)), false) = (&asked, matches!(line.name(), "files" | "file")) {
+                    let text = format!("\"{before}\" answers here already. Only one can, except files together with an app");
+                    self.wrong(line.at(), text);
+                }
+                if !matches!(line.name(), "files" | "file") {
+                    asked = Some((line.at(), line.name().to_owned()));
+                }
+                // Files come first, and the application gets what is not there. Scripts are never sent as files.
+                answer = match (answer.take(), found) {
+                    (Some(Answer::Files), other @ Answer::Fcgi(_)) | (Some(other @ Answer::Fcgi(_)), Answer::Files) => Some(other),
+                    (Some(Answer::Files), other) | (Some(other), Answer::Files) => {
+                        let tries = vec![Text::from(Value::Path), Text(vec![piece(Value::Path), fixed("/")])];
+                        own.settings.tries = Some((tries, Otherwise::Answer(Box::new(other))));
+                        Some(Answer::Files)
+                    }
+                    (_, found) => Some(found),
+                };
+            } else if self.problems.len() == problems {
+                self.unknown(line, LINES.iter().filter(|(_, place, ..)| *place != Place::Top).map(|(name, ..)| *name));
+            }
+        }
+        if said_access {
+            self.finish_access(&mut own.settings);
+        }
+        if has_files.is_some() && !matches!(answer, Some(Answer::Files)) && answer.is_none() {
+            answer = Some(Answer::Files);
+        }
+        if let Some(line) = php {
+            self.php(line, &mut own.settings, &mut blocks);
+            answer = Some(Answer::Files);
+        }
+        if let Some(answer) = answer {
+            if own.settings.tries.as_ref().is_some_and(|(_, otherwise)| matches!(otherwise, Otherwise::Answer(_)))
+                && !matches!(answer, Answer::Files)
+            {
+                own.settings.tries = None;
+            }
+            own.answer = answer;
+        }
+        let title = title.words.iter().take_while(|word| word.text != "{").map(|word| &*word.text).collect::<Vec<_>>().join(" ");
+        let mut area = Area {
+            at: lines.first().map(Line::at).unwrap_or_default(),
+            title,
+            settings: own.settings.clone(),
+            steps: own.steps.clone(),
+            answer: own.answer.clone(),
+            below: Vec::new(),
+            exact: HashMap::new(),
+            starts: Vec::new(),
+            patterns: Vec::new(),
+        };
+        own.settings.internal = false;
+        if head.is_none() {
+            // Those of a site come before anybody looks for a block.
+            own.steps.clear();
+        }
+        self.blocks(blocks, &own, head, &mut area, draft);
+        area
+    }
+
+    /// Reads the blocks of a level. A block has what those around it have, and that of shorter paths.
+    fn blocks(&mut self, blocks: Vec<(Head, Line, Vec<Line>)>, own: &Base, around: Option<&Head>, area: &mut Area, draft: &mut Draft) {
+        let mut order: Vec<usize> = (0..blocks.len()).collect();
+        order.sort_by_key(|&n| blocks[n].0.path().map_or(usize::MAX, str::len));
+        // What the starts of paths have given, the longest last.
+        let mut starts: Vec<(String, Base)> = Vec::new();
+        let mut found: Vec<Option<Arc<Area>>> = blocks.iter().map(|_| None).collect();
+        for n in order {
+            let (head, line, inner) = &blocks[n];
+            if let (Some(Head::Start(outer, _) | Head::Exact(outer)), Some(path)) = (around, head.path())
+                && !path.starts_with(&**outer)
+            {
+                self.wrong(line.at(), format!("this is never reached, because the block around it only answers {outer}*"));
+            }
+            let from =
+                head.path().filter(|_| !self.alone).and_then(|path| starts.iter().rev().find(|(start, _)| path.starts_with(&**start)));
+            let from = from.map_or(own, |(_, base)| base).clone();
+            let below = self.area(inner, &from, line, Some(head), draft);
+            if let Head::Start(path, _) = head {
+                let base = Base { settings: below.settings.clone(), answer: below.answer.clone(), steps: below.steps.clone() };
+                starts.push((path.clone(), base));
+            }
+            found[n] = Some(Arc::new(Area { at: line.at(), ..below }));
+        }
+        for ((head, line, _), below) in blocks.into_iter().zip(found) {
+            let Some(below) = below else { continue };
+            let number = area.below.len();
+            let is_double = match head {
+                Head::Exact(path) => area.exact.insert(path.into_bytes(), number).is_some(),
+                Head::Start(path, first) => {
+                    let is_double = area.starts.iter().any(|(start, ..)| *start == path.as_bytes());
+                    area.starts.push((path.into_bytes(), number, first));
+                    is_double
+                }
+                Head::Pattern(pattern) => {
+                    area.patterns.push((pattern, number));
+                    false
+                }
+                Head::Named(name) => {
+                    if draft.named.insert(name.clone(), below).is_some() {
+                        self.wrong(line.at(), format!("there is a block {name} already"));
+                    }
+                    continue;
+                }
+            };
+            if is_double {
+                self.wrong(line.at(), "there is a block for this path already");
+            }
+            area.below.push(below);
+        }
+        area.starts.sort_by_key(|(start, ..)| std::cmp::Reverse(start.len()));
+    }
+
+    /// What people expect of a PHP application: its files, its scripts, and `index.php` for everything else.
+    fn php(&mut self, line: &Line, settings: &mut Settings, blocks: &mut Vec<(Head, Line, Vec<Line>)>) {
+        if settings.root.is_none() {
+            return self.wrong(line.at(), "php needs to know where the scripts are. Add a line: files /var/www");
+        }
+        settings.index = vec![Text::fixed("index.php"), Text::fixed("index.html")];
+        if settings.tries.is_none() {
+            let to = Text(vec![fixed("/index.php"), piece(Value::MarkedQuery)]);
+            settings.tries = Some((vec![Text::from(Value::Path), Text(vec![piece(Value::Path), fixed("/")])], Otherwise::Path(to)));
+        }
+        let Ok(scripts) = Pattern::new("\\.php(?:/|$)", false) else { return };
+        // The line itself says what is done there.
+        blocks.push((Head::Pattern(scripts), line.clone(), vec![line.clone()]));
+    }
+
+    /// Nobody else gets in where some are let in.
+    fn finish_access(&mut self, settings: &mut Settings) {
+        let ends = settings.access.last().is_some_and(|(_, net)| net.is_none());
+        if !ends && settings.access.iter().any(|(allow, _)| *allow) {
+            settings.access.push((false, None));
+        }
+    }
+}
+
+fn piece(value: Value) -> crate::value::Piece {
+    crate::value::Piece::Value(value)
+}
+
+fn fixed(text: &str) -> crate::value::Piece {
+    crate::value::Piece::Fixed(text.to_owned())
+}
+
+fn version(text: &str) -> Option<Version> {
+    match text.trim_start_matches("TLSv") {
+        "1.2" => Some(Version::V12),
+        "1.3" => Some(Version::V13),
+        _ => None,
+    }
+}
+
+impl Loader {
+    // Lines.
+
+    fn switch(&mut self, line: &Line) -> bool {
+        match line.words.get(1).map(|word| &*word.text) {
+            None | Some("on") => true,
+            Some("off" | "none") => false,
+            _ => self.needs::<()>(line, line.words.get(1), "on or off").is_some(),
+        }
+    }
+
+    fn time_of(&mut self, line: &Line, word: Option<&Word>) -> Duration {
+        match word.and_then(|word| time(&word.text)) {
+            Some(time) => time,
+            None => self.needs(line, word, "a time").unwrap_or_default(),
+        }
+    }
+
+    fn texts(&mut self, words: &[Word]) -> Vec<Text> {
+        words.iter().map(|word| self.text(word)).collect()
+    }
+
+    /// Reads a line that settles something. Returns whether it is one.
+    fn setting(&mut self, line: &Line, settings: &mut Settings) -> bool {
+        let words = &line.words[1..];
+        let first = words.first();
+        let is_none = first.is_some_and(|word| word.text == "none" && !word.quoted);
+        let is_off = first.is_some_and(|word| matches!(&*word.text, "off" | "none") && !word.quoted);
+        match line.name() {
+            // Files.
+            "index" if words.is_empty() => self.needs(line, None, "names of files").unwrap_or_default(),
+            "index" if is_none => settings.index.clear(),
+            "index" => settings.index = self.texts(words),
+            "try" if is_off => settings.tries = None,
+            "try" => {
+                let Some((last, before)) = words.split_last().filter(|(_, before)| !before.is_empty()) else {
+                    self.needs::<()>(line, None, "what to look for, and at the end what to do otherwise");
+                    return true;
+                };
+                let otherwise = if last.text.starts_with('@') {
+                    self.called.push((last.at, last.text.clone()));
+                    Otherwise::Named(last.text.clone())
+                } else if let Some(status) = status(last.text.trim_start_matches('=')) {
+                    Otherwise::Status(status)
+                } else {
+                    Otherwise::Path(self.text(last))
+                };
+                settings.tries = Some((self.texts(before), otherwise));
+            }
+            "list" => settings.list = self.switch(line),
+            "type" => {
+                let types = Arc::make_mut(&mut settings.types);
+                match words {
+                    [none] if none.text == "none" => types.clear(),
+                    [kind, ends @ ..] if !ends.is_empty() => {
+                        types.extend(ends.iter().map(|end| (end.text.trim_start_matches('.').to_lowercase(), kind.text.clone())));
+                    }
+                    _ => self.needs(line, None, "a type and endings").unwrap_or_default(),
+                }
+            }
+            "default-type" => match first {
+                Some(word) => settings.type_of_others.clone_from(&word.text),
+                None => self.needs(line, None, "a type").unwrap_or_default(),
+            },
+            "charset" => settings.charset = first.filter(|_| !is_off).map(|word| word.text.clone()),
+            // What visitors get.
+            "header" if is_none => settings.headers.clear(),
+            "header" => self.header(line, settings),
+            "errors" if is_none => settings.errors.clear(),
+            "errors" => self.errors(line, settings),
+            "errors-from-app" => settings.errors_of_app = self.switch(line),
+            "expires" => {
+                settings.expires = match first.map(|word| &*word.text) {
+                    Some("off") => None,
+                    Some("never") => Some(Expires::Never),
+                    Some("always") => Some(Expires::Always),
+                    Some(text) => {
+                        let (sign, text) = text.strip_prefix('-').map_or((1, text), |text| (-1, text));
+                        match time(text) {
+                            Some(time) => Some(Expires::In(sign * time.as_secs() as i64)),
+                            None => self.needs(line, first, "a time, or never, always or off"),
+                        }
+                    }
+                    None => self.needs(line, None, "a time, or never, always or off"),
+                }
+            }
+            "compress" => self.compress(line, settings),
+            "ready-made" => settings.compress.ready_made = self.switch(line),
+            "speed" => match first.and_then(|word| if is_off { Some(0) } else { size(&word.text) }) {
+                Some(speed) => settings.speed = speed,
+                None => self.needs(line, first, "a size").unwrap_or_default(),
+            },
+            // Who may do what.
+            "allow" | "deny" => {
+                let allow = line.name() == "allow";
+                self.access(line, allow, &mut settings.access);
+            }
+            "login" if is_off => settings.login = None,
+            "login" => match first {
+                Some(file) => {
+                    let realm = words.get(1).map_or_else(|| Text::fixed("Login"), |word| self.text(word));
+                    settings.login = Some(Login { realm, file: PathBuf::from(&file.text) });
+                }
+                None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
+            },
+            "ask" if is_off => settings.ask = None,
+            "ask" => match first {
+                Some(word) => {
+                    let path = self.text(word);
+                    let mut sets = Vec::new();
+                    for line in line.block.iter().flatten() {
+                        match (line.name(), line.words.get(1)) {
+                            ("set", Some(name)) if line.words.len() > 2 => {
+                                sets.push((self.slot(name.text.trim_matches(['{', '}'])), self.joined(&line.words[2..])));
+                            }
+                            _ => self.wrong(line.at(), "only this may stand here: set {name} {app.header.x-name}"),
+                        }
+                    }
+                    settings.ask = Some(Ask { path, sets });
+                }
+                None => self.needs(line, None, "a path").unwrap_or_default(),
+            },
+            "need" => match first.map(|word| &*word.text) {
+                Some("any") => settings.any = true,
+                Some("all") => settings.any = false,
+                _ => self.needs(line, first, "any or all").unwrap_or_default(),
+            },
+            "except" => {
+                let mut rules = Vec::new();
+                for line in line.block.iter().flatten() {
+                    match line.name() {
+                        "allow" | "deny" => self.access(line, line.name() == "allow", &mut rules),
+                        _ => self.wrong(line.at(), "only allow and deny may stand here"),
+                    }
+                }
+                let methods = words.iter().map(|word| word.text.to_uppercase()).collect();
+                settings.other_methods = Some((methods, rules));
+            }
+            "internal" => settings.internal = self.switch(line),
+            "limit" if is_none => settings.limits.clear(),
+            "limit" => self.limit(line, settings),
+            "limit-status" => match first.and_then(|word| status(&word.text)) {
+                Some(status) => settings.limit_status = status,
+                None => self.needs(line, first, "a number like 429").unwrap_or_default(),
+            },
+            "upload" => match first.and_then(|word| if word.text == "unlimited" { Some(0) } else { size(&word.text) }) {
+                Some(size) => settings.upload = size,
+                None => self.needs(line, first, "a size, or the word unlimited").unwrap_or_default(),
+            },
+            "rules" if is_off => settings.rules = None,
+            "rules" if words.is_empty() => self.needs(line, None, "on, watch, off, or files").unwrap_or_default(),
+            "rules" => {
+                settings.watch = words.iter().any(|word| word.text == "watch" && !word.quoted);
+                let is_file = |word: &&Word| word.quoted || !matches!(&*word.text, "on" | "watch");
+                let files: Vec<_> = words.iter().filter(is_file).map(|word| PathBuf::from(&word.text)).collect();
+                let built_in = files.is_empty() || words.iter().any(|word| word.text == "on");
+                let set = RuleSet { built_in, files };
+                let next = self.config.rules.len();
+                let number = self.config.rules.iter().position(|known| *known == set).unwrap_or(next);
+                if number == next {
+                    self.config.rules.push(set);
+                }
+                settings.rules = Some(number);
+            }
+            "trust" => {
+                let mut rest = words.iter();
+                settings.trust.clear();
+                while let Some(word) = rest.next() {
+                    if word.text == "from" {
+                        let Some(name) = rest.next() else {
+                            self.needs::<()>(line, Some(word), "the name of a header");
+                            break;
+                        };
+                        settings.trust_header = Some(name.text.to_lowercase()).filter(|name| name != "proxy");
+                    } else {
+                        self.nets(line, word, &mut |net| settings.trust.extend(net));
+                    }
+                }
+            }
+            // The application.
+            "app-header" if is_none => settings.app_headers.clear(),
+            "app-header" if words.len() == 1 && words[0].text == "default" => settings.app_headers = usual_app_headers(),
+            "app-header" => match (first, words.get(1)) {
+                (Some(name), None) if name.text.starts_with('-') => {
+                    let name = name.text[1..].to_owned();
+                    settings.app_headers.retain(|(known, _)| !known.eq_ignore_ascii_case(&name));
+                    settings.app_headers.push((name, None));
+                }
+                (Some(name), Some(_)) if is_token(&name.text) => {
+                    let text = self.joined(&words[1..]);
+                    settings.app_headers.retain(|(known, _)| !known.eq_ignore_ascii_case(&name.text));
+                    settings.app_headers.push((name.text.clone(), Some(text)));
+                }
+                _ => self.needs(line, first, "a name and a value").unwrap_or_default(),
+            },
+            "hide" if is_none => settings.hidden.clear(),
+            "hide" => settings.hidden.extend(words.iter().map(|word| word.text.to_lowercase())),
+            "app-redirect" if is_none => (settings.redirects, settings.redirects_as_usual) = (Vec::new(), true),
+            "app-redirect" if is_off => (settings.redirects, settings.redirects_as_usual) = (Vec::new(), false),
+            "app-redirect" => match (first, words.get(1)) {
+                (Some(from), Some(to)) => {
+                    let pair = (self.text(from), self.text(to));
+                    settings.redirects.push(pair);
+                }
+                _ => self.needs(line, None, "what is there, and what comes instead").unwrap_or_default(),
+            },
+            "app-certificate" => match first.map(|word| &*word.text) {
+                Some("any") => settings.app_certificate = Checked::No,
+                Some("checked") => settings.app_certificate = Checked::ByKnown,
+                Some(file) => settings.app_certificate = Checked::ByFile(PathBuf::from(file)),
+                None => self.needs(line, None, "checked, any, or a file with the authority").unwrap_or_default(),
+            },
+            "retry" => self.retry(line, settings),
+            "timeout" => {
+                let time = self.time_of(line, words.get(1));
+                let times = &mut settings.times;
+                let place = match first.map(|word| &*word.text) {
+                    Some("head") => &mut times.head,
+                    Some("body") => &mut times.body,
+                    Some("idle") => &mut times.idle,
+                    Some("send") => &mut times.send,
+                    Some("connect") => &mut times.connect,
+                    Some("app-send") => &mut times.app_send,
+                    Some("answer") => &mut times.answer,
+                    _ => {
+                        self.needs::<()>(line, first, "one of head, body, idle, send, connect, app-send and answer");
+                        return true;
+                    }
+                };
+                *place = time;
+            }
+            // The cache.
+            name if name == "cache" || name.starts_with("cache-") && name != "cache-store" => self.cache(line, settings),
+            "log" if is_off => settings.logs.clear(),
+            "log" => match first {
+                Some(file) => {
+                    let name = words.get(1).filter(|word| word.text != "if").map_or("combined", |word| &*word.text);
+                    let Some(format) = self.config.formats.iter().position(|(known, _)| known == name) else {
+                        let known = self.config.formats.iter().map(|(name, _)| &**name);
+                        let hint = nearest(name, known).map_or(String::new(), |near| format!(". Did you mean {near}?"));
+                        self.wrong(words[1].at, format!("there is no log-format \"{name}\"{hint}"));
+                        return true;
+                    };
+                    let log = LogFile { path: PathBuf::from(&file.text), format };
+                    let next = self.config.logs.len();
+                    let number = self.config.logs.iter().position(|known| *known == log).unwrap_or(next);
+                    if number == next {
+                        self.config.logs.push(log);
+                    }
+                    let condition = words.iter().skip_while(|word| word.text != "if").nth(1).cloned();
+                    let condition = condition.map(|word| self.text(&word));
+                    settings.logs.push((number, condition));
+                }
+                None => self.needs(line, None, "a file").unwrap_or_default(),
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    /// Values may be written without quotes if they are one word, and also if they are more.
+    fn joined(&mut self, words: &[Word]) -> Text {
+        let mut whole = self.text(&words[0]);
+        for (before, word) in words.iter().zip(&words[1..]) {
+            whole.0.push(fixed(if before.comma { ", " } else { " " }));
+            let next = self.text(word);
+            whole.0.extend(next.0);
+        }
+        whole
+    }
+
+    fn header(&mut self, line: &Line, settings: &mut Settings) {
+        let words = &line.words[1..];
+        let Some(first) = words.first() else { return self.needs(line, None, "a name and a value").unwrap_or_default() };
+        let (sign, name) = match first.text.strip_prefix(['+', '-']) {
+            Some(name) => (first.text.as_bytes()[0], name.to_owned()),
+            None => (b'=', first.text.clone()),
+        };
+        if !is_token(&name) {
+            return self.needs(line, Some(first), "a name and a value").unwrap_or_default();
+        }
+        // `ok` at the end: not with errors.
+        let is_ok_only = words.len() > 2 && words.last().is_some_and(|word| word.text == "ok" && !word.quoted);
+        let values = &words[1..words.len() - usize::from(is_ok_only)];
+        let change = match (sign, values.is_empty()) {
+            (b'-', true) => Change::Remove,
+            (b'+', false) => Change::Add(self.joined(values)),
+            (b'=', false) => Change::Set(self.joined(values)),
+            _ => return self.needs(line, Some(first), "a name and a value, or - and a name").unwrap_or_default(),
+        };
+        if sign != b'+' {
+            settings.headers.retain(|known| !known.name.eq_ignore_ascii_case(&name));
+        }
+        settings.headers.push(HeaderLine { name, change, always: !is_ok_only });
+    }
+
+    fn errors(&mut self, line: &Line, settings: &mut Settings) {
+        let words = &line.words[1..];
+        let mut page = ErrorPage { statuses: Vec::new(), status: None, to: Text::default() };
+        let mut rest = words.iter();
+        while let Some(word) = rest.next() {
+            if let Some(status) = status(&word.text) {
+                page.statuses.push(status);
+            } else if word.text == "as" {
+                match rest.next().map(|word| (&*word.text, status(&word.text))) {
+                    Some(("page", _)) => page.status = Some(NewStatus::OfThePage),
+                    Some((_, Some(status))) => page.status = Some(NewStatus::Is(status)),
+                    _ => return self.needs(line, Some(word), "a number after \"as\", or the word page").unwrap_or_default(),
+                }
+            } else {
+                if word.text.starts_with('@') {
+                    self.called.push((word.at, word.text.clone()));
+                }
+                page.to = self.text(word);
+            }
+        }
+        if page.statuses.is_empty() || page.to.is_empty() {
+            return self.needs(line, None, "numbers and a page").unwrap_or_default();
+        }
+        // The last word on a number counts.
+        for known in &mut settings.errors {
+            known.statuses.retain(|status| !page.statuses.contains(status));
+        }
+        settings.errors.retain(|known| !known.statuses.is_empty());
+        settings.errors.push(page);
+    }
+
+    fn compress(&mut self, line: &Line, settings: &mut Settings) {
+        let words = &line.words[1..];
+        let ready_made = settings.compress.ready_made;
+        settings.compress = Compress { gzip: None, brotli: None, zstd: None, ..Compress::default() };
+        settings.compress.ready_made = ready_made;
+        let compress = &mut settings.compress;
+        let mut at = 0;
+        while let Some(word) = words.get(at) {
+            at += 1;
+            let level = words.get(at).and_then(|word| word.text.parse::<u8>().ok());
+            match &*word.text {
+                "off" if words.len() == 1 => return,
+                "on" if words.len() == 1 => {
+                    let Compress { gzip, brotli, zstd, .. } = Compress::default();
+                    (compress.gzip, compress.brotli, compress.zstd) = (gzip, brotli, zstd);
+                    return;
+                }
+                "gzip" => compress.gzip = Some(level.unwrap_or(5).clamp(1, 9)),
+                "brotli" => compress.brotli = Some(level.unwrap_or(5).min(11)),
+                "zstd" => compress.zstd = Some(level.unwrap_or(3).clamp(1, 19)),
+                "over" => {
+                    let Some(least) = words.get(at).and_then(|word| size(&word.text)) else {
+                        return self.needs(line, Some(word), "a size after \"over\"").unwrap_or_default();
+                    };
+                    compress.least = least as usize;
+                    at += 1;
+                    continue;
+                }
+                "types" => {
+                    compress.types = words[at..].iter().map(|word| word.text.to_lowercase()).collect();
+                    break;
+                }
+                _ => return self.needs(line, Some(word), "gzip, brotli, zstd, over, types, on or off").unwrap_or_default(),
+            }
+            at += usize::from(level.is_some());
+        }
+        let compress = &mut settings.compress;
+        if compress.gzip.is_none() && compress.brotli.is_none() && compress.zstd.is_none() {
+            let Compress { gzip, brotli, zstd, .. } = Compress::default();
+            (compress.gzip, compress.brotli, compress.zstd) = (gzip, brotli, zstd);
+        }
+    }
+
+    fn nets(&mut self, line: &Line, word: &Word, each: &mut dyn FnMut(Option<Net>)) {
+        match &*word.text {
+            "all" => each(None),
+            "private" => PRIVATE.iter().filter_map(|text| net(text)).for_each(|net| each(Some(net))),
+            // Whoever comes over a socket of this machine.
+            "unix:" => each(net("127.0.0.0/8")),
+            text => match net(text) {
+                Some(net) => each(Some(net)),
+                None => self.needs(line, Some(word), "addresses like 10.0.0.0/8, or all, or private").unwrap_or_default(),
+            },
+        }
+    }
+
+    fn access(&mut self, line: &Line, allow: bool, rules: &mut Access) {
+        if line.words.len() < 2 {
+            return self.needs(line, None, "addresses like 10.0.0.0/8, or all, or private").unwrap_or_default();
+        }
+        for word in &line.words[1..] {
+            self.nets(line, word, &mut |net| rules.push((allow, net)));
+        }
+    }
+
+    /// `limit 20/s per client burst 40 wait 10 as api`, `limit 10 connections per client`
+    fn limit(&mut self, line: &Line, settings: &mut Settings) {
+        let words = &line.words[1..];
+        let what = words.first().and_then(|word| rate(&word.text));
+        let many = words.first().and_then(|word| word.text.parse::<u32>().ok());
+        let (rate, burst, mut at) = match (what, many, words.get(1).map(|word| &*word.text)) {
+            (Some((rate, burst)), ..) => (rate, burst, 1),
+            (None, Some(many), Some("connections" | "connection")) => (0, many, 2),
+            _ => return self.needs(line, words.first(), "how often, like 20/s, or how many connections").unwrap_or_default(),
+        };
+        let mut limit = Limit { counter: 0, burst, waiting: 0 };
+        let mut key = Text::from(Value::Client);
+        let mut name = None;
+        while let Some(word) = words.get(at) {
+            let next = words.get(at + 1);
+            let number = next.and_then(|word| word.text.parse::<u32>().ok());
+            at += 2;
+            match (&*word.text, next, number) {
+                ("per", Some(next), _) if next.text == "client" => {}
+                ("per", Some(next), _) => key = self.text(next),
+                ("burst", _, Some(number)) if rate > 0 => limit.burst = number,
+                ("wait", _, Some(number)) if rate > 0 => limit.waiting = number,
+                ("as", Some(next), _) => name = Some(next.text.clone()),
+                _ => return self.needs(line, Some(word), "per, burst, wait or as").unwrap_or_default(),
+            }
+        }
+        limit.waiting = limit.waiting.min(limit.burst);
+        let name = name.unwrap_or_else(|| format!("line {}:{}", line.at().file, line.at().line));
+        let counter = Counter { name, key, rate };
+        let next = self.config.counters.len();
+        limit.counter = self.config.counters.iter().position(|known| known.name == counter.name).unwrap_or(next);
+        if limit.counter == next {
+            self.config.counters.push(counter);
+        } else if self.config.counters[limit.counter] != counter {
+            return self.wrong(line.at(), format!("another limit is called \"{}\" and counts something else", counter.name));
+        }
+        settings.limits.push(limit);
+    }
+
+    fn retry(&mut self, line: &Line, settings: &mut Settings) {
+        let words = &line.words[1..];
+        let mut retry = Retry { on_failure: false, on_timeout: false, ..Retry::default() };
+        let mut rest = words.iter();
+        while let Some(word) = rest.next() {
+            match &*word.text {
+                "off" => {}
+                "failure" => retry.on_failure = true,
+                "timeout" => retry.on_timeout = true,
+                "unsafe" => retry.unsafe_too = true,
+                "tries" => match rest.next().and_then(|word| word.text.parse().ok()) {
+                    Some(tries) => retry.tries = tries,
+                    None => return self.needs(line, Some(word), "a number after \"tries\"").unwrap_or_default(),
+                },
+                "within" => match rest.next().and_then(|word| time(&word.text)) {
+                    Some(time) => retry.time = time,
+                    None => return self.needs(line, Some(word), "a time after \"within\"").unwrap_or_default(),
+                },
+                text => match status(text) {
+                    Some(status) => retry.statuses.push(status),
+                    None => {
+                        let what = "off, or some of failure, timeout, unsafe, tries 2, within 10s and numbers like 502";
+                        return self.needs(line, Some(word), what).unwrap_or_default();
+                    }
+                },
+            }
+        }
+        settings.retry = retry;
+    }
+
+    fn cache(&mut self, line: &Line, settings: &mut Settings) {
+        let words = &line.words[1..];
+        let first = words.first();
+        let is_off = first.is_some_and(|word| matches!(&*word.text, "off" | "none"));
+        let cache = &mut settings.cache;
+        match line.name() {
+            "cache" if is_off => cache.store = None,
+            "cache" => {
+                let mut statuses = Vec::new();
+                let mut store = None;
+                let mut rest = words.iter();
+                while let Some(word) = rest.next() {
+                    if word.text == "in" {
+                        let Some(name) = rest.next() else {
+                            return self.needs(line, Some(word), "the name of a store").unwrap_or_default();
+                        };
+                        store = self.config.caches.iter().position(|known| known.name == name.text);
+                        if store.is_none() {
+                            return self.wrong(name.at, format!("there is no cache-store \"{}\"", name.text));
+                        }
+                    } else if let Some(status) = status(&word.text) {
+                        statuses.push(status);
+                    } else if word.text == "any" {
+                        statuses.push(0);
+                    } else if let Some(time) = time(&word.text) {
+                        let statuses = std::mem::take(&mut statuses);
+                        settings.cache.times.retain(|(known, _)| *known != statuses);
+                        settings.cache.times.push((statuses, time));
+                    } else {
+                        return self.needs(line, Some(word), "a time, off, or in and the name of a store").unwrap_or_default();
+                    }
+                }
+                let has_one = settings.cache.store.is_some();
+                if store.is_none() && !has_one {
+                    store = self.config.caches.iter().position(|known| known.name == "default");
+                    if store.is_none() {
+                        store = Some(self.config.caches.len());
+                        let idle = Duration::from_secs(3600);
+                        self.config.caches.push(CacheStore { name: "default".to_owned(), size: 256 << 20, idle });
+                    }
+                }
+                settings.cache.store = store.or(settings.cache.store);
+            }
+            "cache-key" => match first {
+                Some(word) => settings.cache.key = Some(self.text(word)),
+                None => self.needs(line, None, "a text").unwrap_or_default(),
+            },
+            "cache-skip" if is_off => cache.skip.clear(),
+            "cache-skip" => {
+                let texts = self.texts(words);
+                settings.cache.skip.extend(texts);
+            }
+            "cache-leave-out" if is_off => cache.leave_out.clear(),
+            "cache-leave-out" => {
+                let texts = self.texts(words);
+                settings.cache.leave_out.extend(texts);
+            }
+            "cache-stale" => {
+                cache.stale.clear();
+                for word in words.iter().filter(|_| !is_off) {
+                    settings.cache.stale.push(match (&*word.text, status(&word.text)) {
+                        ("failure", _) => Stale::Failure,
+                        ("timeout", _) => Stale::Timeout,
+                        ("updating", _) => Stale::Updating,
+                        (_, Some(status)) => Stale::Status(status),
+                        _ => return self.needs(line, Some(word), "off, or some of failure, timeout, updating and 500").unwrap_or_default(),
+                    });
+                }
+            }
+            "cache-together" if is_off => cache.together = None,
+            "cache-together" => {
+                let time = self.time_of(line, first);
+                settings.cache.together = Some(time);
+            }
+            "cache-ignore" if is_off => cache.ignore.clear(),
+            "cache-ignore" => cache.ignore.extend(words.iter().map(|word| word.text.to_lowercase())),
+            "cache-uses" => match first.and_then(|word| word.text.parse().ok()) {
+                Some(uses) => cache.uses = uses,
+                None => self.needs(line, first, "a number").unwrap_or_default(),
+            },
+            _ => self.unknown(line, LINES.iter().map(|(name, ..)| *name)),
+        }
+    }
+
+    /// Reads a line that says who answers.
+    fn answer(&mut self, line: &Line, settings: &mut Settings, head: Option<&Head>) -> Option<Answer> {
+        let words = &line.words[1..];
+        let first = words.first();
+        let path = head.and_then(Head::path);
+        match line.name() {
+            "files" | "file" => {
+                let Some(root) = first else { return self.needs(line, None, "a folder") };
+                let is_file = line.name() == "file";
+                // The part of the path that the block has named is left out. The slash stays, except after `/a*`.
+                let skip = match head {
+                    Some(Head::Start(path, _)) if path.ends_with('/') => path.len() - 1,
+                    Some(Head::Start(path, _)) => path.len(),
+                    Some(Head::Exact(path)) => path.rfind('/').unwrap_or(0),
+                    _ => 0,
+                };
+                let mut root = self.text(root);
+                if !is_file && let Some(crate::value::Piece::Fixed(end)) = root.0.last_mut() {
+                    let short = end.trim_end_matches('/').len();
+                    end.truncate(short);
+                }
+                settings.root = Some(Folder { root, skip, is_file });
+                Some(Answer::Files)
+            }
+            "app" => {
+                let Some(first) = first else { return self.needs(line, None, "an address") };
+                let (to, tls, by) = self.target(line, words)?;
+                let new = match by {
+                    None => None,
+                    Some(by) if by.contains('{') => Some(NewPath::Whole(self.text(&Word { text: by, ..first.clone() }))),
+                    Some(by) => match path {
+                        Some(path) => Some(NewPath::Start { skip: path.len(), by }),
+                        None if matches!(head, Some(Head::Pattern(_) | Head::Named(_))) => {
+                            self.wrong(first.at, "a path cannot stand here, because nobody knows what part of a pattern it replaces");
+                            return None;
+                        }
+                        None => Some(NewPath::Start { skip: 1, by }),
+                    },
+                };
+                Some(Answer::App(App { to, tls, path: new }))
+            }
+            "php" | "fastcgi" => {
+                if words.is_empty() {
+                    return self.needs(line, None, "an address or a socket");
+                }
+                let (to, _, _) = self.target(line, words)?;
+                let mut fcgi = Fcgi { to, index: None, split: None, root: None, params: Vec::new() };
+                if line.name() == "php" {
+                    fcgi.index = Some(Text::fixed("index.php"));
+                    fcgi.split = Pattern::new("^(.+?\\.php)(/.*)$", false).ok();
+                }
+                for line in line.block.iter().flatten() {
+                    match (line.name(), line.words.get(1), line.words.get(2)) {
+                        ("index", Some(word), _) => fcgi.index = Some(self.text(word)),
+                        ("split", Some(word), _) => fcgi.split = self.pattern(word, false),
+                        ("root", Some(word), _) => fcgi.root = Some(self.text(word)),
+                        ("param", Some(name), Some(value)) => {
+                            let only_if_there = line.words.get(3).is_some_and(|word| word.text == "if-not-empty");
+                            fcgi.params.push((name.text.clone(), self.text(value), only_if_there));
+                        }
+                        _ => self
+                            .wrong(line.at(), "these may stand here: root /var/www/html, index index.php, split PATTERN, param NAME VALUE"),
+                    }
+                }
+                Some(Answer::Fcgi(fcgi))
+            }
+            "redirect" | "respond" => self.respond(line).map(Answer::Respond),
+            "metrics" => Some(Answer::Metrics { short: first.is_some_and(|word| word.text == "short") }),
+            _ => None,
+        }
+    }
+
+    fn respond(&mut self, line: &Line) -> Option<Respond> {
+        let words = &line.words[1..];
+        let number = words.first().and_then(|word| status(&word.text));
+        let rest = &words[usize::from(number.is_some())..];
+        let text = if rest.is_empty() { None } else { Some(self.joined(rest)) };
+        if line.name() == "redirect" {
+            if text.is_none() || number.is_some_and(|number| !matches!(number, 301 | 302 | 303 | 307 | 308)) {
+                return self.needs(line, words.first(), "an address");
+            }
+            return Some(Respond { status: number.unwrap_or(301), text });
+        }
+        match number {
+            Some(status) => Some(Respond { status, text }),
+            None => self.needs(line, words.first(), "a number like 404"),
+        }
+    }
+
+    /// Reads a line that is done before anybody answers.
+    fn step(&mut self, line: &Line, own: &Base, title: &Line, draft: &mut Draft) -> Option<Step> {
+        let words = &line.words[1..];
+        match line.name() {
+            "set" => {
+                let (Some(name), Some(_)) = (words.first(), words.get(1)) else { return self.needs(line, None, "a name and a value") };
+                let slot = self.slot(name.text.trim_matches(['{', '}']));
+                Some(Step::Set(slot, self.joined(&words[1..])))
+            }
+            "rewrite" => {
+                let (Some(pattern), Some(to)) = (words.first(), words.get(1)) else {
+                    return self.needs(line, None, "a pattern and a path");
+                };
+                let then = match words.get(2).map(|word| &*word.text) {
+                    None | Some("again") => Then::Again,
+                    Some("go-on") => Then::GoOn,
+                    Some("stop") => Then::Stop,
+                    Some(number) if matches!(number, "301" | "302" | "303" | "307" | "308") => Then::Redirect(status(number)?),
+                    _ => return self.needs(line, words.get(2), "nothing more, or again, go-on, stop, 301 or 302"),
+                };
+                let any_case = pattern.text.starts_with("(?i)");
+                let pattern =
+                    self.pattern(&Word { text: pattern.text.trim_start_matches("(?i)").to_owned(), ..pattern.clone() }, any_case)?;
+                Some(Step::Rewrite { pattern, to: self.text(to), then })
+            }
+            "break" => Some(Step::Break),
+            "if" => {
+                let test = self.test(line, words)?;
+                let lines = line.block.as_deref().unwrap_or_default();
+                let mut steps = Vec::new();
+                let mut others = Vec::new();
+                for line in lines {
+                    if matches!(line.name(), "redirect" | "respond") {
+                        steps.extend(self.respond(line).map(Step::Respond));
+                    } else if let Some(step) = self.step(line, own, title, draft) {
+                        steps.push(step);
+                    } else {
+                        others.push(line.clone());
+                    }
+                }
+                let area = (!others.is_empty()).then(|| {
+                    let base = Base { steps: Vec::new(), ..own.clone() };
+                    let head = Head::Named(String::new());
+                    Arc::new(Area { at: line.at(), ..self.area(&others, &base, title, Some(&head), draft) })
+                });
+                Some(Step::If(Box::new(If { test, steps, area })))
+            }
+            _ => None,
+        }
+    }
+
+    /// `{method} is POST`, `{path} ~ ^/a`, `file {file} exists`, `{cookie.x}`, each with `not` in it or before it.
+    fn test(&mut self, line: &Line, words: &[Word]) -> Option<Test> {
+        let what = "a condition";
+        let Some((first, rest)) = words.split_first() else { return self.needs(line, None, what) };
+        if first.text == "not" {
+            return self.test(line, rest).map(|test| Test::Not(Box::new(test)));
+        }
+        let kind = match &*first.text {
+            "exists" => Some(Kind::Anything),
+            "file" => Some(Kind::File),
+            "folder" => Some(Kind::Folder),
+            "program" => Some(Kind::Program),
+            _ => None,
+        };
+        if let (Some(kind), Some(path)) = (kind, rest.first()) {
+            return Some(Test::Exists(self.text(path), kind));
+        }
+        let value = self.text(first);
+        let sign = rest.first().map_or("", |word| &word.text);
+        let (sign, rest) = match (sign, rest.get(1).map(|word| &*word.text)) {
+            ("is", Some("not")) => ("!=", &rest[1..]),
+            _ => (sign, rest),
+        };
+        let (is_not, sign) = sign.strip_prefix('!').filter(|sign| !sign.is_empty()).map_or((false, sign), |sign| (true, sign));
+        let test = match (sign, rest.get(1)) {
+            ("", _) => Test::Holds(value),
+            ("is" | "=", Some(other)) => Test::Is(value, self.text(other)),
+            ("~", Some(pattern)) => Test::Matches(value, self.pattern(pattern, false)?),
+            ("~*", Some(pattern)) => Test::Matches(value, self.pattern(pattern, true)?),
+            _ => return self.needs(line, words.get(1), what),
+        };
+        Some(if is_not { Test::Not(Box::new(test)) } else { test })
+    }
+
+    fn map(&mut self, line: &Line) {
+        let words = &line.words[1..];
+        let name = words[0].text.trim_matches(['{', '}']).to_owned();
+        let (Some(from), Some(block)) = (words.get(2).filter(|_| words[1].text == "from"), &line.block) else {
+            return self.needs(line, None, "a name, the word from, a value and a block").unwrap_or_default();
+        };
+        let kind = words.get(3).map(|_| words[3..].iter().map(|word| &*word.text).collect::<Vec<_>>().join(" "));
+        let from = self.text(from);
+        let Some(number) = self.config.maps.iter().position(|map| map.name == name) else { return };
+        let mut map = self.config.maps[number].clone();
+        map.from = from;
+        let (by_address, by_share) = match kind.as_deref() {
+            None => (false, false),
+            Some("by address") => (true, false),
+            Some("by share") => (false, true),
+            _ => return self.wrong(words[3].at, "after the value there may be: by address, or by share"),
+        };
+        let mut shared = 0.0;
+        for line in block {
+            let (word, value) = match &line.words[..] {
+                [tilde, pattern, value] if matches!(&*tilde.text, "~" | "~*") => {
+                    (Word { text: format!("{}{}", tilde.text, pattern.text), quoted: false, ..pattern.clone() }, value)
+                }
+                [word, value] => (word.clone(), value),
+                _ => {
+                    self.wrong(line.at(), "a line here is a value and what it becomes, or else and what everything else becomes");
+                    continue;
+                }
+            };
+            let value = self.text(value);
+            if word.text == "else" && !word.quoted {
+                map.other = value;
+                continue;
+            }
+            let next = map.values.len();
+            map.values.push(value);
+            let text = if word.quoted { &word.text } else { word.text.strip_prefix('=').unwrap_or(&word.text) };
+            if by_address {
+                self.nets(line, &word, &mut |net| map.nets.push((net.unwrap_or(ALL), next)));
+            } else if by_share {
+                let Some(part) = text.strip_suffix('%').and_then(|text| text.parse::<f64>().ok()) else {
+                    self.wrong(word.at, "a share is written like 12.5%");
+                    continue;
+                };
+                shared += part;
+                map.shares.push(((shared.min(100.0) / 100.0 * (1u64 << 32) as f64) as u64, next));
+            } else if let Some(pattern) = word.text.strip_prefix('~').filter(|_| !word.quoted) {
+                let any_case = pattern.starts_with('*');
+                let word = Word { text: pattern.trim_start_matches('*').to_owned(), ..word.clone() };
+                if let Some(pattern) = self.pattern(&word, any_case) {
+                    map.patterns.push((pattern, next));
+                }
+            } else if let Some(end) = text.strip_prefix("*.") {
+                map.ends.push((format!(".{}", end.to_lowercase()).into_bytes(), next));
+            } else if let Some(start) = text.strip_suffix(".*") {
+                map.starts.push((format!("{}.", start.to_lowercase()).into_bytes(), next));
+            } else {
+                map.exact.insert(text.to_lowercase().into_bytes(), next);
+            }
+        }
+        map.nets.sort_by_key(|(net, _)| std::cmp::Reverse(net.bits));
+        map.ends.sort_by_key(|(end, _)| std::cmp::Reverse(end.len()));
+        map.starts.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
+        self.config.maps[number] = map;
+    }
+}
+
+const ALL: Net = Net { address: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), bits: 0 };
+
+fn status(text: &str) -> Option<u16> {
+    text.parse().ok().filter(|status| text.len() == 3 && (100..600).contains(status))
+}
+
+/// Whether this can be the name of a header.
+fn is_token(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// Puts the files that `include` names into the place of the line.
+pub fn include(sources: &mut crate::tree::Sources, lines: Vec<Line>, base: &Path, depth: usize) -> Result<Vec<Line>, Problem> {
+    let mut all = Vec::new();
+    for line in lines {
+        if line.name() != "include" {
+            all.push(line);
+            continue;
+        }
+        if depth > 8 {
+            return Err(Problem::new(line.at(), "these files include each other"));
+        }
+        for word in &line.words[1..] {
+            let found = crate::glob::find(base, &word.text);
+            if found.is_empty() && !word.text.contains('*') {
+                return Err(Problem::new(word.at, format!("there is no file {}", base.join(&word.text).display())));
+            }
+            for path in found {
+                let file = sources.read(&path).map_err(|why| Problem::new(word.at, why))?;
+                let lines = crate::tree::parse(sources, file)?;
+                all.extend(include(sources, lines, path.parent().unwrap_or(base), depth + 1)?);
+            }
+        }
+    }
+    Ok(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::{Sources, parse};
+
+    fn read(text: &str) -> Result<(Config, Vec<Problem>), String> {
+        let mut sources = Sources::default();
+        let file = sources.add(Path::new("test.conf"), text.to_owned());
+        let lines = parse(&sources, file).map_err(|problem| sources.show(&problem).to_string())?;
+        load(&lines).map_err(|problems| problems.iter().map(|problem| sources.show(problem).to_string()).collect::<Vec<_>>().join("\n"))
+    }
+
+    fn good(text: &str) -> Config {
+        read(text).unwrap_or_else(|problems| panic!("{problems}")).0
+    }
+
+    /// The title of the block that answers a path.
+    fn who(config: &Config, site: usize, path: &str) -> String {
+        config.sites[site].find(path.as_bytes()).title.clone()
+    }
+
+    fn port(config: &Config, port: u16) -> &Listener {
+        let address = Address::Ip(IpAddr::from([0; 4]), port);
+        config.listeners.iter().find(|listener| listener.address == address).unwrap_or_else(|| panic!("nobody listens on {port}"))
+    }
+
+    #[test]
+    fn a_public_name_is_enough_for_https() {
+        let config = good("example.com { files /var/www }");
+        let (plain, tls) = (port(&config, 80), port(&config, 443));
+        assert!(tls.tls && !plain.tls);
+        assert!(plain.hosts.find("example.com").is_some_and(|target| target.to_https));
+        assert!(tls.hosts.find("example.com").is_some_and(|target| !target.to_https));
+        assert!(matches!(&config.sites[0].tls.certificate, Certificate::Automatic { names, .. } if names == &["example.com"]));
+        assert!(matches!(config.sites[0].area.answer, Answer::Files));
+    }
+
+    #[test]
+    fn names_of_this_machine_have_no_certificate() {
+        for name in ["localhost", "192.0.2.1", "app.internal", "http://example.com", ":8080", "*"] {
+            let config = good(&format!("{name} {{ respond 200 ok }}"));
+            assert!(config.listeners.iter().all(|listener| !listener.tls), "{name}");
+        }
+        let config = good("http://localhost:3000, http://127.0.0.1:3001 { respond 200 }");
+        assert!(port(&config, 3000).hosts.find("localhost").is_some());
+        assert!(port(&config, 3001).hosts.find("127.0.0.1").is_some());
+    }
+
+    #[test]
+    fn blocks_have_what_is_around_them_and_what_shorter_paths_have() {
+        let config = good(
+            "localhost {
+                header X-Site yes
+                app 127.0.0.1:3000
+                /admin/* { allow 10.0.0.0/8 }
+                /admin/export/* { timeout answer 10m }
+                /login limit 5/m per client
+                *.png, *.jpg expires 30d
+                /api/* app 127.0.0.1:4000
+            }",
+        );
+        let find = |path: &str| config.sites[0].find(path.as_bytes()).clone();
+        let export = find("/admin/export/all");
+        assert_eq!(export.settings.access.len(), 2, "the shorter path protects the longer one");
+        assert_eq!(export.settings.times.answer, Duration::from_secs(600));
+        assert_eq!(find("/admin/").settings.times.answer, Settings::default().times.answer);
+        assert!(find("/").settings.access.is_empty());
+        for path in ["/", "/admin/x", "/admin/export/x", "/login", "/a.png", "/api/x"] {
+            let area = find(path);
+            assert!(matches!(area.answer, Answer::App(_)), "{path}");
+            assert_eq!(area.settings.headers.len(), 1, "{path}");
+        }
+        assert_eq!((find("/login").settings.limits.len(), find("/login/x").settings.limits.len()), (1, 0));
+        assert_eq!(find("/a/b.JPG").settings.expires, Some(Expires::In(30 * 86400)));
+        // The longest beginning is taken before a pattern.
+        assert_eq!(find("/api/a.png").settings.expires, None);
+    }
+
+    #[test]
+    fn like_nginx_patterns_come_first_and_blocks_stand_alone() {
+        let config = good(
+            "localhost {
+                match like nginx
+                app 127.0.0.1:3000
+                /admin/* { allow 10.0.0.0/8; app 127.0.0.1:3000 }
+                /admin/export/* { app 127.0.0.1:3000 }
+                ^~ /static/* { files /var/static }
+                ~ \\.png$ { files /var/pictures }
+                = /admin/a.png { respond 204 }
+            }",
+        );
+        let find = |path: &str| config.sites[0].find(path.as_bytes()).clone();
+        assert!(find("/admin/export/x").settings.access.is_empty());
+        assert_eq!(who(&config, 0, "/admin/b.png"), "~ \\.png$");
+        assert_eq!(who(&config, 0, "/admin/a.png"), "= /admin/a.png");
+        assert_eq!(who(&config, 0, "/static/a.png"), "^~ /static/*");
+    }
+
+    #[test]
+    fn files_come_before_the_application() {
+        for text in ["localhost { files /var/www; app :3000 }", "localhost { app :3000; files /var/www }"] {
+            let config = good(text);
+            let area = &config.sites[0].area;
+            assert!(matches!(area.answer, Answer::Files), "{text}");
+            assert!(matches!(&area.settings.tries, Some((_, Otherwise::Answer(other))) if matches!(**other, Answer::App(_))), "{text}");
+        }
+        let config = good("localhost { files /var/www; app :3000; /api/* app :4000 }");
+        let api = config.sites[0].find(b"/api/x");
+        assert!(matches!(api.answer, Answer::App(_)) && api.settings.tries.is_none(), "files do not come before another application");
+    }
+
+    #[test]
+    fn php_in_one_line() {
+        let config = good("localhost { files /var/www; php /run/php.sock }");
+        let find = |path: &str| config.sites[0].find(path.as_bytes()).clone();
+        assert!(matches!(find("/").answer, Answer::Files));
+        assert!(matches!(find("/index.php").answer, Answer::Fcgi(_)));
+        assert!(matches!(find("/blog/x.php/y").answer, Answer::Fcgi(_)));
+        assert!(matches!(find("/").settings.tries, Some((_, Otherwise::Path(_)))));
+    }
+
+    #[test]
+    fn scripts_are_never_files() {
+        for text in [
+            "localhost { ~ \\.php$ { files /var/www; php /run/php.sock } }",
+            "localhost { ~ \\.php$ { php /run/php.sock; files /var/www } }",
+            "localhost { files /var/www; php /run/php.sock }",
+            "localhost { files /var/www; ~ \\.php$ fastcgi 127.0.0.1:9000 }",
+        ] {
+            let config = good(text);
+            let area = config.sites[0].find(b"/a/x.php");
+            assert!(matches!(area.answer, Answer::Fcgi(_)) && area.settings.root.is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn public_addresses_have_certificates_too() {
+        let public = ["example.com", "a.b.example.org", "*.example.com", "8.8.8.8", "[2606:4700::1111]"];
+        let others = ["localhost", "nas", "a.local", "10.0.0.1", "192.0.2.1", "[::1]", "[fd00::1]", "100.64.0.1", "~^a", ""];
+        assert!(public.iter().all(|name| is_public(name)) && !others.iter().any(|name| is_public(name)));
+    }
+
+    #[test]
+    fn a_block_leaves_its_path_out() {
+        let config = good(
+            "localhost {
+                /old/* files /var/old
+                /data* files /var/data
+                /api/* app 10.0.0.1:80/v1/
+                /same/* app 10.0.0.1:80
+            }",
+        );
+        let find = |path: &str| config.sites[0].find(path.as_bytes()).clone();
+        assert_eq!(find("/old/a").settings.root.as_ref().map(|root| root.skip), Some(4));
+        assert_eq!(find("/data1").settings.root.as_ref().map(|root| root.skip), Some(5));
+        assert!(matches!(&find("/api/a").answer, Answer::App(App { path: Some(NewPath::Start { skip: 5, by }), .. }) if by == "/v1/"));
+        assert!(matches!(find("/same/a").answer, Answer::App(App { path: None, .. })));
+    }
+
+    #[test]
+    fn values_get_names() {
+        let config = good(
+            "map {app-of} from {host} { shop.test 10.0.0.1:80; *.shop.test 10.0.0.2:80; ~^x(?<n>\\d+) 10.0.0.3:80; else 10.0.0.4:80 }
+            map {side} from {client} by share { 10% a; else b }
+            map {inside} from {client} by address { 10.0.0.0/8 1; 10.1.0.0/16 2; else 0 }
+            * {
+                set {brand} {header.x-brand}
+                if {brand} is \"\" { set {brand} none }
+                if {inside} = 0 { respond 403 }
+                app-header X-Brand {brand}
+                app {app-of}
+            }",
+        );
+        assert_eq!(config.maps.len(), 3);
+        assert!(config.slots.contains(&"brand".to_owned()) && config.slots.contains(&"n".to_owned()));
+        assert_eq!(config.maps[2].nets[0].0.bits, 16, "the narrowest comes first");
+        assert_eq!(config.maps[1].shares[0].0, (1u64 << 32) / 10);
+        assert_eq!(config.sites[0].steps.len(), 3);
+        assert!(matches!(&config.sites[0].area.answer, Answer::App(App { to: To::Text(_), .. })));
+    }
+
+    #[test]
+    fn limits_and_caches_are_shared_by_name() {
+        let config = good(
+            "limit 100/s per client as all
+            a.test { /x limit 5/m per {header.x-key} burst 10 wait 5; respond 200 }
+            b.test { cache 200 301 10m any 1m; cache-stale updating failure 502; app :1; limit 3 connections per client }",
+        );
+        assert_eq!(config.counters.len(), 3);
+        assert_eq!((config.counters[0].rate, config.counters[1].rate, config.counters[2].rate), (100_000, 84, 0));
+        let x = config.sites[0].find(b"/x");
+        assert_eq!(x.settings.limits.iter().map(|limit| (limit.burst, limit.waiting)).collect::<Vec<_>>(), [(100, 0), (10, 5)]);
+        let cache = &config.sites[1].area.settings.cache;
+        assert_eq!(cache.times, [(vec![200, 301], Duration::from_secs(600)), (vec![0], Duration::from_secs(60))]);
+        assert_eq!(config.caches.len(), 1);
+    }
+
+    #[test]
+    fn the_first_site_has_a_name_that_two_want() {
+        let (config, notes) = read("http://a.test { respond 200 }\nhttp://a.test, http://b.test { respond 201 }").unwrap();
+        assert_eq!(port(&config, 80).hosts.find("a.test").map(|target| target.site), Some(0));
+        assert_eq!(port(&config, 80).hosts.find("b.test").map(|target| target.site), Some(1));
+        assert_eq!(notes.len(), 1);
+    }
+
+    #[test]
+    fn problems_say_where_and_what() {
+        for (text, expected) in [
+            ("a.test { flies /srv }", "Did you mean \"files\"?"),
+            ("a.test { root /srv }", "Here it is files"),
+            ("a.test { app 10.0.0.1 }", "is not an address with a port"),
+            ("a.test { header X-Y {clinet} }", "Did you mean {client}?"),
+            ("a.test { listen 80 tls }", "nobody gives a certificate for this name"),
+            ("a.test { /a/* { } /a/* { } }", "there is a block for this path already"),
+            ("a.test { app :1; redirect / }", "\"app\" answers here already"),
+            ("a.test { errors 404 @lost }", "there is no block @lost"),
+            ("a.test { limit 5 per client }", "how often, like 20/s"),
+            ("a.test { ~ (a { respond 200 } }", "this pattern cannot be read"),
+            ("files /srv", "belongs into a site"),
+            ("workers many\na.test { respond 200 }", "\"workers\" needs a number"),
+            ("a.test { workers 2 }", "belongs above the sites"),
+            ("a.test { timeout slow 5s }", "one of head, body, idle"),
+            ("certificates letsencript\na.test { respond 200 }", "Did you mean letsencrypt?"),
+            ("", "there is no site here"),
+        ] {
+            let problem = read(text).err().unwrap_or_else(|| panic!("nothing is wrong with {text}"));
+            assert!(problem.contains(expected), "{text}\n{problem}");
+        }
+    }
+
+    #[test]
+    fn all_examples_can_be_read() {
+        for (name, place, example, _) in LINES {
+            let text = match (*name, place) {
+                ("include" | "match", _) => continue,
+                (_, Place::Top) => format!("{example}\na.test {{ respond 200 }}"),
+                // These need a folder, and this one a name that was given before.
+                ("php", _) => format!("a.test {{ files /var/www; {example} }}"),
+                ("file", _) => format!("a.test {{ ~ ^/(.+)$ {{ {example} }} }}"),
+                ("certificates", _) => format!("{example}\na.test {{ respond 200 }}"),
+                _ => format!("a.test {{ {example}\n }}"),
+            };
+            if let Err(problem) = read(&text) {
+                panic!("{name}\n{problem}");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_sizes_times_rates_and_nets() {
+        assert_eq!((size("512KB"), size("1g"), size("7"), size("x")), (Some(512 << 10), Some(1 << 30), Some(7), None));
+        assert_eq!(
+            (time("1h30m"), time("500ms"), time("5"), time("x")),
+            (Some(Duration::from_secs(5400)), Some(Duration::from_millis(500)), Some(Duration::from_secs(5)), None)
+        );
+        assert_eq!((rate("20/s"), rate("10r/m"), rate("0/s")), (Some((20_000, 20)), Some((167, 10)), None));
+        assert!(net("10.0.0.0/8").is_some_and(|net| net.holds(IpAddr::from([10, 1, 2, 3])) && !net.holds(IpAddr::from([11, 0, 0, 0]))));
+        assert!(net("10.0.0.0/33").is_none() && net("::1").is_some());
+    }
+}
