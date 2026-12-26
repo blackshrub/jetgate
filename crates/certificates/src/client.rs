@@ -1,0 +1,412 @@
+//! HTTPS requests to an issuer, one after the other over the same connection.
+use crate::{Control, text::from_http_date};
+use rustls::{
+    ClientConfig, ClientConnection, RootCertStore, StreamOwned, crypto::aws_lc_rs::default_provider, pki_types::CertificateDer,
+    pki_types::ServerName,
+};
+use std::{
+    io::{self, BufRead, BufReader, Error, ErrorKind, Read, Write},
+    net::{TcpStream, ToSocketAddrs},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+const LOOKUP: Duration = Duration::from_secs(10);
+const CONNECT: Duration = Duration::from_secs(10);
+const ANSWER: Duration = Duration::from_secs(30);
+/// Bytes of one answer, with its headers.
+const MOST: usize = 1 << 20;
+/// Seconds that an issuer can ask to wait: a day.
+const LONGEST_WAIT: u64 = 86400;
+
+/// The parts of an answer that an order needs.
+#[derive(Debug, Default, PartialEq)]
+pub struct Answer {
+    pub status: u16,
+    pub nonce: Option<String>,
+    pub location: Option<String>,
+    /// Seconds to wait before the next question, at most a day.
+    pub wait: Option<u64>,
+    links: Vec<String>,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    /// The address that the answer names for this purpose.
+    pub fn link(&self, purpose: &str) -> Option<&str> {
+        let purpose = format!("rel=\"{purpose}\"");
+        let link = self.links.iter().flat_map(|links| links.split(',')).find(|link| link.contains(&purpose))?;
+        Some(link.split_once('<')?.1.split_once('>')?.0)
+    }
+}
+
+pub struct Client {
+    config: Arc<ClientConfig>,
+    control: Arc<Control>,
+    /// The connection of the last request and where it goes.
+    open: Option<(String, Connection)>,
+}
+
+type Connection = BufReader<StreamOwned<ClientConnection, Timed>>;
+
+/// A socket that gives up at a set time, however slowly the other side sends.
+struct Timed {
+    socket: TcpStream,
+    until: Instant,
+}
+
+impl Timed {
+    fn left(&self) -> io::Result<Option<Duration>> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() { Err(ErrorKind::TimedOut.into()) } else { Ok(Some(left)) }
+    }
+}
+
+impl Read for Timed {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        self.socket.set_read_timeout(self.left()?)?;
+        self.socket.read(into)
+    }
+}
+
+impl Write for Timed {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.set_write_timeout(self.left()?)?;
+        self.socket.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+
+impl Client {
+    /// Trusts the authorities that browsers trust, and these.
+    pub fn new(roots: &[CertificateDer<'static>], control: Arc<Control>) -> Result<Self, String> {
+        let mut trusted = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+        for root in roots {
+            trusted.add(root.clone()).map_err(|error| format!("An authority that this server is to trust cannot be read: {error}."))?;
+        }
+        let config = ClientConfig::builder_with_provider(Arc::new(default_provider())).with_safe_default_protocol_versions();
+        let config = config.map_err(|error| error.to_string())?.with_root_certificates(trusted).with_no_client_auth();
+        Ok(Self { config: Arc::new(config), control, open: None })
+    }
+
+    pub fn send(&mut self, method: &str, url: &str, body: Option<&str>) -> Result<Answer, String> {
+        let wrong = || format!("{url:?} is no address of an issuer. It has to begin with https://.");
+        if url.bytes().any(|byte| !byte.is_ascii_graphic()) {
+            return Err(wrong());
+        }
+        let (place, path) = url.strip_prefix("https://").ok_or_else(wrong)?.split_once('/').ok_or_else(wrong)?;
+        let mut request = format!("{method} /{path} HTTP/1.1\r\nHost: {place}\r\nUser-Agent: jetgate/{}\r\n", env!("CARGO_PKG_VERSION"));
+        if let Some(body) = body {
+            request.push_str(&format!("Content-Type: application/jose+json\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
+        } else {
+            request.push_str("\r\n");
+        }
+        let mut kept = self.open.take().filter(|(open, _)| open == place).map(|(_, connection)| connection);
+        loop {
+            let was_kept = kept.is_some();
+            let mut connection = match kept.take() {
+                Some(connection) => connection,
+                None => self.connect(place).ok_or_else(wrong)??,
+            };
+            connection.get_mut().sock.until = Instant::now() + ANSWER;
+            let sent = connection.get_mut().write_all(request.as_bytes()).and_then(|()| connection.get_mut().flush());
+            let error = match sent.and_then(|()| connection.fill_buf().map(<[u8]>::is_empty)) {
+                Ok(false) => match read_answer(&mut connection, method == "HEAD") {
+                    Ok((answer, keep)) => {
+                        self.open = keep.then(|| (place.to_string(), connection));
+                        return Ok(answer);
+                    }
+                    Err(error) => error,
+                },
+                // The other side closes a connection that was idle for long: once more over a new one.
+                Ok(true) | Err(_) if was_kept && !self.control.stopped() => continue,
+                Ok(true) => ErrorKind::UnexpectedEof.into(),
+                Err(error) => error,
+            };
+            return Err(self.explain(place, &error));
+        }
+    }
+
+    /// `None` if this is no name or address that one can connect to.
+    fn connect(&self, place: &str) -> Option<Result<Connection, String>> {
+        let port = place.rsplit_once(':').filter(|(_, port)| !port.ends_with(']'));
+        let (host, port) = port.map_or(Some((place, 443)), |(host, port)| Some((host, port.parse().ok()?)))?;
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let name = ServerName::try_from(host.to_string()).ok()?;
+        let wanted = (host.to_string(), port);
+        let Some(Ok(found)) = self.within(LOOKUP, move || wanted.to_socket_addrs().map(Vec::from_iter)) else {
+            return Some(Err(format!("The address of {host} was not found. Does DNS work on this server?")));
+        };
+        let until = Instant::now() + CONNECT;
+        // Each address gets its share of the time, so one that does not answer leaves some for the others.
+        let socket = self.within(CONNECT, move || {
+            found.iter().enumerate().find_map(|(at, address)| {
+                let share = until.saturating_duration_since(Instant::now()) / (found.len() - at) as u32;
+                TcpStream::connect_timeout(address, share.max(Duration::from_millis(1))).ok()
+            })
+        });
+        let Some(Some(socket)) = socket else {
+            return Some(Err(format!("No connection to {host}. May this server open connections to port {port}?")));
+        };
+        let ready = socket.set_nodelay(true).and_then(|()| self.control.hold(&socket));
+        let connection = ClientConnection::new(self.config.clone(), name);
+        Some(match (ready, connection) {
+            (Ok(()), Ok(connection)) => Ok(BufReader::new(StreamOwned::new(connection, Timed { socket, until }))),
+            (Err(error), _) => Err(self.explain(place, &error)),
+            (_, Err(error)) => Err(format!("No connection to {host}: {error}.")),
+        })
+    }
+
+    /// Does what nobody can cut short in a thread of its own. `None` if the time is over or the server stops before it is done.
+    /// The thread then lives on until the system gives up.
+    fn within<T: Send + 'static>(&self, limit: Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (until, (send, result)) = (Instant::now() + limit, mpsc::channel());
+        thread::Builder::new().spawn(move || send.send(work())).ok()?;
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            match result.recv_timeout(left.min(Duration::from_millis(100))) {
+                Ok(result) => return Some(result),
+                Err(RecvTimeoutError::Timeout) if !left.is_zero() && !self.control.stopped() => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn explain(&self, place: &str, error: &Error) -> String {
+        if self.control.stopped() {
+            return "The server is stopping.".to_string();
+        }
+        match (error.kind(), error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>())) {
+            (ErrorKind::TimedOut | ErrorKind::WouldBlock, _) => format!("{place} did not answer within {} seconds.", ANSWER.as_secs()),
+            (_, Some(rustls::Error::InvalidCertificate(error))) => {
+                format!("The certificate of {place} is not trusted ({error}). Is the clock of this server right?")
+            }
+            _ => format!("The connection to {place} broke: {error}."),
+        }
+    }
+}
+
+fn wrong(what: &str) -> Error {
+    Error::new(ErrorKind::InvalidData, what)
+}
+
+/// A line without its end. What it may still use up gets less.
+fn read_line(stream: &mut impl BufRead, left: &mut usize) -> io::Result<String> {
+    let mut line = Vec::new();
+    *left -= stream.take(*left as u64).read_until(b'\n', &mut line)?;
+    if line.pop() != Some(b'\n') {
+        return Err(wrong("the answer is cut off or too large"));
+    }
+    Ok(String::from_utf8_lossy(&line).trim_end().to_string())
+}
+
+fn read_body(stream: &mut impl BufRead, length: usize, left: &mut usize, body: &mut Vec<u8>) -> io::Result<()> {
+    *left = left.checked_sub(length).ok_or_else(|| wrong("the answer is too large"))?;
+    if stream.take(length as u64).read_to_end(body)? < length { Err(wrong("the answer is cut off")) } else { Ok(()) }
+}
+
+/// Reads a `Retry-After`, which holds a number of seconds or a date.
+fn read_wait(value: &str, now: u64) -> Option<u64> {
+    let wait = value.parse().ok().or_else(|| Some(from_http_date(value)?.saturating_sub(now)))?;
+    Some(wait.min(LONGEST_WAIT))
+}
+
+/// Reads one answer, and says whether the connection is good for another request.
+fn read_answer(stream: &mut impl BufRead, only_head: bool) -> io::Result<(Answer, bool)> {
+    let mut left = MOST;
+    loop {
+        let line = read_line(stream, &mut left)?;
+        let status = line.strip_prefix("HTTP/1.").and_then(|rest| rest.get(2..5)?.parse().ok());
+        let mut answer = Answer { status: status.ok_or_else(|| wrong("the answer is not HTTP"))?, ..Answer::default() };
+        let (mut length, mut chunked, mut keep) = (None, false, line.starts_with("HTTP/1.1"));
+        let (mut wait, mut date) = (None, None);
+        loop {
+            let line = read_line(stream, &mut left)?;
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(':').ok_or_else(|| wrong("the answer has a broken header"))?;
+            let value = value.trim();
+            match name.to_ascii_lowercase().as_str() {
+                "replay-nonce" => answer.nonce = Some(value.to_string()),
+                "location" => answer.location = Some(value.to_string()),
+                "retry-after" => wait = Some(value.to_string()),
+                "date" => date = from_http_date(value),
+                "link" => answer.links.push(value.to_string()),
+                "content-length" => length = Some(value.parse().map_err(|_| wrong("the answer has a broken length"))?),
+                "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
+                "connection" => keep &= !value.eq_ignore_ascii_case("close"),
+                _ => {}
+            }
+        }
+        // The clock of this server may be wrong, so it counts only if the answer has no date.
+        let now = date.unwrap_or_else(|| SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |now| now.as_secs()));
+        answer.wait = wait.and_then(|wait| read_wait(&wait, now));
+        match (length, chunked) {
+            // An interim answer: the real one follows.
+            _ if (100..200).contains(&answer.status) => continue,
+            _ if only_head || answer.status == 204 || answer.status == 304 => {}
+            (_, true) => loop {
+                let line = read_line(stream, &mut left)?;
+                let length = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16);
+                let length = length.map_err(|_| wrong("the answer has a broken part"))?;
+                if length == 0 {
+                    while !read_line(stream, &mut left)?.is_empty() {}
+                    break;
+                }
+                read_body(stream, length, &mut left, &mut answer.body)?;
+                read_line(stream, &mut left)?;
+            },
+            (Some(length), _) => read_body(stream, length, &mut left, &mut answer.body)?,
+            (None, _) => {
+                keep = false;
+                if stream.take(left as u64 + 1).read_to_end(&mut answer.body)? > left {
+                    return Err(wrong("the answer is too large"));
+                }
+            }
+        }
+        return Ok((answer, keep));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::der::Key;
+    use rustls::{ServerConfig, ServerConnection};
+    use std::net::TcpListener;
+
+    fn read(text: &str) -> io::Result<(Answer, bool)> {
+        read_answer(&mut BufReader::with_capacity(7, text.as_bytes()), false)
+    }
+
+    #[test]
+    fn answers_of_all_kinds_are_read() {
+        let (answer, keep) = read(
+            "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nReplay-Nonce: n1\r\nLOCATION:https://a/1\r\nRetry-After: 3\r\n\
+             Link: <https://a/dir>;rel=\"index\", <https://a/2>; rel=\"up\"\r\nTransfer-Encoding: chunked\r\n\r\n4;x=y\r\nabcd\r\n2\r\nef\r\n0\r\nT: 1\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!((answer.status, answer.wait, keep), (201, Some(3), true));
+        assert_eq!((answer.nonce.as_deref(), answer.location.as_deref()), (Some("n1"), Some("https://a/1")));
+        assert_eq!((answer.link("up"), answer.link("alternate"), answer.body.as_slice()), (Some("https://a/2"), None, &b"abcdef"[..]));
+        let (answer, keep) = read("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nabcd").unwrap();
+        assert_eq!((answer.body.as_slice(), keep), (&b"ab"[..], false));
+        let (answer, keep) = read("HTTP/1.0 200 OK\r\n\r\nabcd").unwrap();
+        assert_eq!((answer.body.as_slice(), keep), (&b"abcd"[..], false));
+        assert!(read("HTTP/1.1 204 No Content\r\n\r\n").unwrap().1);
+    }
+
+    #[test]
+    fn the_wait_is_a_number_or_a_date() {
+        let now = from_http_date("Sun, 06 Nov 1994 08:49:37 GMT").unwrap();
+        for (value, wait) in [
+            ("0", Some(0)),
+            ("120", Some(120)),
+            ("18446744073709551615", Some(86400)),
+            ("Sun, 06 Nov 1994 08:51:37 GMT", Some(120)),
+            ("Sun, 06 Nov 1994 08:49:37 GMT", Some(0)),
+            ("Sat, 05 Nov 1994 08:49:37 GMT", Some(0)),
+            ("Fri, 31 Dec 9999 23:59:59 GMT", Some(86400)),
+            ("soon", None),
+        ] {
+            assert_eq!(read_wait(value, now), wait, "{value}");
+        }
+        // Counted from the date of the answer, whichever comes first, and from the clock if it has none.
+        for (headers, wait) in [
+            ("Retry-After: Sun, 06 Nov 1994 08:51:37 GMT\r\nDate: Sun, 06 Nov 1994 08:49:37 GMT", 120),
+            ("Date: Sun, 06 Nov 1994 08:49:37 GMT\r\nRetry-After: Sun, 06 Nov 1994 08:51:37 GMT", 120),
+            ("Retry-After: Sun, 06 Nov 1994 08:51:37 GMT", 0),
+            ("Retry-After: Fri, 31 Dec 9999 23:59:59 GMT", 86400),
+        ] {
+            let (answer, _) = read(&format!("HTTP/1.1 503 Busy\r\n{headers}\r\nContent-Length: 0\r\n\r\n")).unwrap();
+            assert_eq!(answer.wait, Some(wait), "{headers}");
+        }
+    }
+
+    #[test]
+    fn broken_and_endless_answers_are_refused() {
+        for text in [
+            "",
+            "HTTP/1.1",
+            "HTTP/1.1 x\r\n\r\n",
+            "SSH-2.0\r\n",
+            "HTTP/1.1 200 OK\r\nbroken\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nabc",
+            "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\n",
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nx\r\n",
+        ] {
+            assert!(read(text).is_err(), "{text}");
+        }
+        assert!(read(&format!("HTTP/1.1 200 OK\r\n\r\n{}", "a".repeat(MOST))).is_err());
+        assert!(read(&format!("HTTP/1.1 200 OK\r\n{}", "a: b\r\n".repeat(MOST))).is_err());
+    }
+
+    /// Answers two requests on each connection and then closes it without a word.
+    fn issuer() -> (String, CertificateDer<'static>) {
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs();
+        let key = Key::new().unwrap();
+        let certificate = CertificateDer::from(key.sign_itself("127.0.0.1", &[], now).unwrap());
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider())).with_safe_default_protocol_versions().unwrap();
+        let config = config.with_no_client_auth().with_single_cert(vec![certificate.clone()], key.pkcs8.try_into().unwrap()).unwrap();
+        let (config, listener) = (Arc::new(config), TcpListener::bind("127.0.0.1:0").unwrap());
+        let url = format!("https://{}/dir", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for (number, socket) in listener.incoming().enumerate() {
+                let mut stream = BufReader::new(StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), socket.unwrap()));
+                for _ in 0..2 {
+                    let mut line = String::new();
+                    while stream.read_line(&mut line).is_ok_and(|length| length > 2) {}
+                    let _ = write!(stream.get_mut(), "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{number}");
+                }
+            }
+        });
+        (url, certificate)
+    }
+
+    #[test]
+    fn one_connection_serves_several_requests() {
+        let (url, root) = issuer();
+        let mut client = Client::new(&[root], Arc::default()).unwrap();
+        let mut ask = || client.send("GET", &url, None).unwrap().body[0];
+        assert_eq!([ask(), ask(), ask(), ask(), ask()], *b"00112");
+    }
+
+    #[test]
+    fn a_lookup_that_never_answers_is_given_up() {
+        let client = Client::new(&[], Arc::default()).unwrap();
+        let (_silent, answer) = mpsc::channel::<Vec<u8>>();
+        let started = Instant::now();
+        assert_eq!(client.within(Duration::from_millis(250), move || answer.recv()), None);
+        let took = started.elapsed();
+        assert!((Duration::from_millis(250)..Duration::from_secs(2)).contains(&took), "{took:?}");
+        assert_eq!(client.within(LOOKUP, || "found"), Some("found"));
+        // A stop does not wait for it either.
+        client.control.stop();
+        let (_silent, answer) = mpsc::channel::<Vec<u8>>();
+        let started = Instant::now();
+        assert_eq!(client.within(LOOKUP, move || answer.recv()), None);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn what_goes_wrong_is_said_plainly() {
+        let (url, _) = issuer();
+        let mut client = Client::new(&[], Arc::default()).unwrap();
+        let mut fails = |url: &str| client.send("GET", url, None).unwrap_err();
+        assert!(fails(&url).contains("is not trusted"), "{}", fails(&url));
+        assert_eq!(fails("https://127.0.0.1:1/dir"), "No connection to 127.0.0.1. May this server open connections to port 1?");
+        for wrong in ["http://127.0.0.1/", "https://127.0.0.1", "https://a b/", "https://127.0.0.1:x/", "https:///", "https://a/\r\nX: y"] {
+            assert!(fails(wrong).contains("is no address of an issuer"), "{wrong}");
+        }
+    }
+}
