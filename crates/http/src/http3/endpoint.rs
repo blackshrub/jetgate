@@ -81,7 +81,6 @@ impl From<quinn_proto::Transmit> for Transmit {
 pub struct Endpoint<V> {
     quic: quinn_proto::Endpoint,
     limits: Limits,
-    transport: Arc<TransportConfig>,
     secret: [u8; 32],
     /// The place of each is the number that quinn gave it.
     connections: Vec<Option<Box<Connection<V>>>>,
@@ -103,29 +102,15 @@ pub struct Endpoint<V> {
 impl<V> Endpoint<V> {
     /// `secret` is the same for all workers, and best also after a restart: clients then hear at once that their connection is gone.
     /// The socket may not let the network split datagrams.
-    pub fn new(tls: Arc<rustls::ServerConfig>, mut limits: Limits, worker: u8, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
-        // Otherwise a head in pieces could wait for room that only its own end gives back.
-        limits.connection_window = limits.connection_window.max(limits.fields);
-        let mut transport = TransportConfig::default();
-        let idle = u32::try_from(limits.idle.as_millis()).unwrap_or(u32::MAX);
-        transport
-            .max_concurrent_bidi_streams(limits.streams.into())
-            // Three are for HTTP/3, the others for what clients make up to keep servers tolerant.
-            .max_concurrent_uni_streams(8u32.into())
-            .stream_receive_window(limits.stream_window.into())
-            .receive_window(limits.connection_window.into())
-            .send_window(limits.send_window.into())
-            .max_idle_timeout(Some(VarInt::from_u32(idle).into()))
-            .datagram_receive_buffer_size(None);
-        let transport = Arc::new(transport);
+    pub fn new(tls: Arc<rustls::ServerConfig>, limits: Limits, worker: u8, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
+        let limits = limits.widened();
         let reset = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &secret), b"stateless reset");
         let mut config = EndpointConfig::new(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, reset.as_ref())));
         config.supported_versions(vec![VERSION]).cid_generator(move || Box::new(Ids(worker)));
-        let server = server_config(&tls, &transport, &secret)?;
+        let server = server_config(&tls, &limits, &secret)?;
         Ok(Self {
             quic: quinn_proto::Endpoint::new(Arc::new(config), Some(server), true, None),
             limits,
-            transport,
             secret,
             connections: Vec::new(),
             serial: 0,
@@ -140,9 +125,11 @@ impl<V> Endpoint<V> {
         })
     }
 
-    /// New connections get this configuration. The old one stays if this one does not work.
-    pub fn reload(&mut self, tls: Arc<rustls::ServerConfig>) -> Result<(), NoInitialCipherSuite> {
-        self.quic.set_server_config(Some(server_config(&tls, &self.transport, &self.secret)?));
+    /// New connections get this configuration, also after `shutdown`. The old one stays if this one does not work.
+    pub fn reload(&mut self, tls: Arc<rustls::ServerConfig>, limits: Limits) -> Result<(), NoInitialCipherSuite> {
+        let limits = limits.widened();
+        self.quic.set_server_config(Some(server_config(&tls, &limits, &self.secret)?));
+        (self.limits, self.leaving) = (limits, false);
         Ok(())
     }
 
@@ -243,7 +230,7 @@ impl<V> Endpoint<V> {
                 connection.quic.handle_event(event);
             }
         }
-        let next = connection.quic.poll_timeout().into_iter().chain(connection.heads).min();
+        let next = connection.quic.poll_timeout().into_iter().chain(connection.heads).chain(connection.leaves_at()).min();
         if connection.quic.is_drained() {
             // quinn has forgotten it and gives its number to the next one.
             if let Some(due) = connection.due {
@@ -291,6 +278,9 @@ impl<V> Endpoint<V> {
             }
             if connection.heads.is_some_and(|at| at <= now) {
                 connection.end_slow_heads(now, &self.limits);
+            }
+            if connection.leaves_at().is_some_and(|at| at <= now) {
+                connection.end_requests();
             }
             self.settle(number, handler);
         }
@@ -385,13 +375,14 @@ impl<V> Endpoint<V> {
         }
     }
 
-    /// Takes no new clients and no new requests. Connections close when their answers have arrived.
-    pub fn shutdown(&mut self) {
-        self.leaving = true;
+    /// Takes no new clients, and soon no new requests. Connections close when their answers have arrived.
+    pub fn shutdown(&mut self, now: Instant) {
+        (self.leaving, self.now) = (true, now);
         for number in 0..self.connections.len() {
             if let Some(connection) = &mut self.connections[number] {
-                connection.go_away();
+                connection.go_away(now);
                 self.queue(number);
+                self.look_later(number);
             }
         }
     }
@@ -400,19 +391,41 @@ impl<V> Endpoint<V> {
     pub fn is_idle(&self) -> bool {
         self.open == 0 && self.queued.is_empty() && self.replies.is_empty()
     }
+
+    /// Forgets everybody at once. Otherwise closed connections stay a little, for what is still on its way, until `tick` lets them go.
+    pub fn clear(&mut self) {
+        self.connections.clear();
+        self.due.clear();
+        (self.open, self.handshakes) = (0, 0);
+    }
 }
 
-fn server_config(
-    tls: &rustls::ServerConfig,
-    transport: &Arc<TransportConfig>,
-    secret: &[u8],
-) -> Result<Arc<ServerConfig>, NoInitialCipherSuite> {
+impl Limits {
+    /// Otherwise a head in pieces could wait for room that only its own end gives back.
+    fn widened(mut self) -> Self {
+        self.connection_window = self.connection_window.max(self.fields);
+        self
+    }
+}
+
+fn server_config(tls: &rustls::ServerConfig, limits: &Limits, secret: &[u8]) -> Result<Arc<ServerConfig>, NoInitialCipherSuite> {
+    let mut transport = TransportConfig::default();
+    let idle = u32::try_from(limits.idle.as_millis()).unwrap_or(u32::MAX);
+    transport
+        .max_concurrent_bidi_streams(limits.streams.into())
+        // Three are for HTTP/3, the others for what clients make up to keep servers tolerant.
+        .max_concurrent_uni_streams(8u32.into())
+        .stream_receive_window(limits.stream_window.into())
+        .receive_window(limits.connection_window.into())
+        .send_window(limits.send_window.into())
+        .max_idle_timeout(Some(VarInt::from_u32(idle).into()))
+        .datagram_receive_buffer_size(None);
     let mut tls = tls.clone();
     tls.alpn_protocols = vec![b"h3".to_vec()];
     // What comes with the first datagram could be a copy that somebody else sends again.
     tls.max_early_data_size = 0;
     let token = hkdf::Salt::new(hkdf::HKDF_SHA256, b"retry token").extract(secret);
     let mut config = ServerConfig::new(Arc::new(Tls::new(Arc::new(tls))?), Arc::new(token));
-    config.transport_config(transport.clone());
+    config.transport_config(Arc::new(transport));
     Ok(Arc::new(config))
 }

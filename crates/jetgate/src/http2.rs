@@ -37,17 +37,20 @@ struct Shared {
     crowd: RefCell<Vec<Rc<Stream>>>,
     /// No request is open.
     is_idle: Cell<bool>,
+    /// The client was asked to leave.
+    is_leaving: Cell<bool>,
 }
 
 /// Answers the requests of a client until it leaves. What it has said so far has come already.
 pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Counted) {
-    let Some(times) = server::current().map(|setup| setup.times(visitor.listener).clone()) else { return };
+    let Some(times) = server::current().map(|setup| setup.times_for(&visitor).clone()) else { return };
     let shared = Rc::new(Shared {
         http: RefCell::new(Connection::new(LIMITS)),
         streams: RefCell::default(),
         bell: Bell::default(),
         crowd: RefCell::default(),
         is_idle: Cell::new(true),
+        is_leaving: Cell::new(false),
     });
     here().limit(times.idle.max(times.head));
     let result = shared.serve(&socket, &Rc::new(visitor), came, times.idle).await;
@@ -65,7 +68,7 @@ impl Shared {
                 let result = self.http.borrow_mut().receive(&came, &mut News { shared: self, visitor });
                 result.map_err(|_| ErrorKind::InvalidData)?;
             }
-            came = poll_fn(|_| self.look(socket, idle)).await?;
+            came = poll_fn(|_| self.look(socket, visitor, idle)).await?;
             if came.is_empty() {
                 return Ok(());
             }
@@ -73,9 +76,14 @@ impl Shared {
     }
 
     /// Sends what waits, and returns what has come. Nothing is the end.
-    fn look(&self, socket: &Socket, idle: Duration) -> Poll<io::Result<Part>> {
+    fn look(&self, socket: &Socket, visitor: &Visitor, idle: Duration) -> Poll<io::Result<Part>> {
         self.bell.listen();
         let is_idle = self.streams.borrow().is_empty();
+        let has_to_leave = !self.is_leaving.get() && server::is_over(visitor);
+        if has_to_leave {
+            self.is_leaving.set(true);
+            self.http.borrow_mut().shutdown();
+        }
         while let Poll::Ready(result) = socket.poll_flush() {
             result?;
             let mut http = self.http.borrow_mut();
@@ -93,9 +101,13 @@ impl Shared {
             drop(http);
             self.crowd.take().iter().for_each(|stream| stream.bell.ring());
         }
-        if is_idle != self.is_idle.replace(is_idle) {
+        if is_idle != self.is_idle.replace(is_idle) || has_to_leave {
             // The requests have limits of their own.
-            if is_idle { here().limit(idle) } else { here().unlimited() }
+            match (is_idle, self.is_leaving.get()) {
+                (true, false) => here().limit(idle),
+                (true, true) => here().limit(LINGER),
+                (false, _) => here().unlimited(),
+            }
         }
         socket.poll_receive()
     }

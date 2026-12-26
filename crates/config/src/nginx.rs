@@ -489,7 +489,6 @@ const NOT_NEEDED: &[&str] = &[
     "open_log_file_cache",
     "output_buffers",
     "pcre_jit",
-    "pid",
     "port_in_redirect",
     "postpone_output",
     "quic_active_connection_id_limit",
@@ -560,7 +559,6 @@ const NOT_NEEDED: &[&str] = &[
     "worker_priority",
     "worker_rlimit_core",
     "worker_rlimit_nofile",
-    "worker_shutdown_timeout",
     "working_directory",
     "zstd_buffers",
     "zstd_comp_level",
@@ -867,7 +865,7 @@ struct Translator<'a> {
 }
 
 /// What `daemon on` asks for, and what happens instead.
-pub const STAYS: &str = "\"daemon on\" does nothing: jetgate stays in the foreground. In a service of systemd, write Type=exec";
+pub const STAYS: &str = "\"daemon on\" does nothing: jetgate stays in the foreground. In a service of systemd, write Type=notify";
 
 /// Says in our language what lines outside of every block say.
 pub fn translate_main(lines: &[Line]) -> Translated {
@@ -1076,6 +1074,8 @@ impl<'a> Translator<'a> {
             ("user", Some(_)) => out.push(make(line, "user", line.words[1..].to_vec())),
             ("worker_processes", Some(number)) if number.text != "auto" => out.push(make(line, "workers", vec![number.clone()])),
             ("worker_processes", _) => {}
+            ("pid", Some(_)) => out.push(make(line, "pid-file", line.words[1..].to_vec())),
+            ("worker_shutdown_timeout", Some(_)) => out.push(make(line, "finish-within", line.words[1..].to_vec())),
             ("daemon", Some(word)) if word.text == "on" => self.note(line.at(), STAYS),
             _ => self.other(line),
         }
@@ -1091,7 +1091,7 @@ impl<'a> Translator<'a> {
             }
             Fate::Missing(why) => self.wrong(line.at(), format!("jetgate cannot do \"{name}\" yet: {why}"), Fix::Skip),
             Fate::Unknown => {
-                let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied()).chain(["http", "user", "worker_processes"]);
+                let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied()).chain(MAIN.iter().copied());
                 let fix = nearest(name, known).map_or(Fix::Skip, |near| Fix::Here(near.to_owned()));
                 self.wrong(line.at(), format!("neither nginx nor Angie has a line \"{name}\""), fix);
             }
@@ -1360,6 +1360,9 @@ fn uses_rules(lines: &[Line]) -> bool {
             || line.block.as_deref().is_some_and(uses_rules)
     })
 }
+
+/// Lines outside of `http` that say something here too.
+const MAIN: &[&str] = &["http", "user", "worker_processes", "pid", "worker_shutdown_timeout"];
 
 /// Lines that have a translation, for suggestions.
 const TRANSLATED: &[&str] = &[

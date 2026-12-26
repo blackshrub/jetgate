@@ -37,11 +37,27 @@ struct Keeper {
     places: HashMap<String, usize>,
 }
 
-/// Uses the certificates that are stored, and starts the thread that gets the others and renews all of them.
-pub fn start(live: Arc<Live>) {
+/// The thread that gets certificates and renews them.
+pub struct Running {
+    control: Arc<Control>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl Running {
+    /// It ends within a second, and nobody has to wait for it.
+    pub fn stop(&self) {
+        self.control.stop();
+    }
+}
+
+/// Uses the certificates that are stored, and starts the thread that gets the others and renews all of them. The one from `before`
+/// has to end first, because they write to the same folder.
+pub fn start(live: Arc<Live>, before: Option<Running>) -> Option<Running> {
+    before.iter().for_each(Running::stop);
+    let is_start = before.is_none();
     let mut keeper = Keeper::new(live);
     if keeper.orders.is_empty() {
-        return;
+        return None;
     }
     let wanted: Vec<_> = keeper.orders.iter().map(|order| order.wanted.clone()).collect();
     let answers = keeper.live.ports.answers.clone();
@@ -54,18 +70,21 @@ pub fn start(live: Arc<Live>) {
     let stopped = Arc::new(Control::default());
     stopped.stop();
     run(&settings(stopped), &wanted, &answers, |event| keeper.take(event, true));
-    for Order { wanted, .. } in keeper.orders.iter().filter(|order| order.shown.is_none()) {
+    for Order { wanted, .. } in keeper.orders.iter().filter(|order| is_start && order.shown.is_none()) {
         let from = wanted.issuer.directory.split('/').nth(2).unwrap_or_default();
         eprintln!(
             "{}: waiting for the certificate from {from}. Until it is here, visitors get the site with http:// only.",
             wanted.names.join(", ")
         );
     }
-    let settings = settings(Arc::default());
-    thread::spawn(move || {
-        wait_for(&settings.folder);
+    let control = Arc::<Control>::default();
+    let settings = settings(control.clone());
+    let thread = thread::spawn(move || {
+        before.into_iter().for_each(|before| _ = before.thread.join());
+        wait_for(&settings.folder, &settings.control);
         run(&settings, &wanted, &answers, |event| keeper.take(event, false));
     });
+    Some(Running { control, thread })
 }
 
 impl Keeper {
@@ -142,8 +161,8 @@ fn roots() -> Vec<CertificateDer<'static>> {
     roots
 }
 
-/// Comes back once the folder can be written.
-fn wait_for(folder: &Path) {
+/// Comes back once the folder can be written, or nobody wants anything any more.
+fn wait_for(folder: &Path, control: &Control) {
     let mut is_said = false;
     while let Err(error) = try_to_write(folder) {
         if !is_said {
@@ -153,7 +172,9 @@ fn wait_for(folder: &Path) {
             );
         }
         is_said = true;
-        thread::sleep(Duration::from_secs(60));
+        if control.wait(Duration::from_secs(60)) {
+            return;
+        }
     }
 }
 

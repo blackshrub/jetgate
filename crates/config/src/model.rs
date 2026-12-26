@@ -18,6 +18,10 @@ pub struct Config {
     pub workers: Option<usize>,
     /// Who the server becomes once it has opened its ports.
     pub user: Option<(String, Option<String>)>,
+    /// Where the number of the process is written for scripts.
+    pub pid_file: Option<PathBuf>,
+    /// How long the last answers may take when the server ends.
+    pub finish: Option<Duration>,
     pub listeners: Vec<Listener>,
     pub sites: Vec<Site>,
     pub groups: Vec<Group>,

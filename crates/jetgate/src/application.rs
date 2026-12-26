@@ -15,7 +15,7 @@ use std::{
 };
 
 /// The addresses that a name has at the moment.
-type Found = Arc<RwLock<Vec<SocketAddr>>>;
+pub type Found = Arc<RwLock<Vec<SocketAddr>>>;
 
 /// Names of applications. They are looked up again and again, so an application may move.
 #[derive(Clone, Default)]
@@ -24,14 +24,12 @@ pub struct Names(Arc<RwLock<HashMap<(String, u16), Found>>>);
 const LOOKED_UP_AGAIN: Duration = Duration::from_secs(10);
 
 impl Names {
-    pub fn new(config: &Config) -> Self {
-        let names = Self::default();
-        for member in config.groups.iter().flat_map(|group| &group.members) {
-            if let model::Address::Name(name, port) = &member.address {
-                names.get(name, *port);
-            }
-        }
-        names
+    /// Looks up the names of this configuration that nobody has looked up yet. They stay known for as long as somebody has the result.
+    pub fn add(&self, config: &Config) -> Vec<Found> {
+        let members = config.groups.iter().flat_map(|group| &group.members);
+        let names =
+            members.filter_map(|member| if let model::Address::Name(name, port) = &member.address { Some((name, port)) } else { None });
+        names.map(|(name, &port)| self.get(name, port)).collect()
     }
 
     /// The addresses of a name. One that is new is looked up at once.
@@ -53,7 +51,9 @@ impl Names {
                 std::thread::sleep(LOOKED_UP_AGAIN);
                 let Some(names) = names.upgrade() else { return };
                 let all: Vec<_> = {
-                    let names = names.read().unwrap_or_else(PoisonError::into_inner);
+                    let mut names = names.write().unwrap_or_else(PoisonError::into_inner);
+                    // Some are left of a configuration from before, or of an address that was only in one request.
+                    names.retain(|_, found| Arc::strong_count(found) > 1);
                     names.iter().map(|(key, found)| (key.clone(), found.clone())).collect()
                 };
                 all.iter().for_each(|((name, port), found)| look_up(name, *port, found));
@@ -144,6 +144,13 @@ impl Member {
         }
     }
 
+    /// Whether the configuration says the same about both.
+    fn is_like(&self, other: &Self) -> bool {
+        let words =
+            |member: &Self| (member.weight, member.is_backup, member.is_down, member.failures, member.pause, member.keep, member.keep_time);
+        self.name == other.name && words(self) == words(other)
+    }
+
     /// A connection that is still open, and that has carried requests before.
     pub fn used(&self) -> Option<Socket> {
         let mut idle = self.idle.borrow_mut();
@@ -231,9 +238,17 @@ impl Drop for Busy {
 }
 
 impl Group {
-    pub fn new(group: &model::Group, names: &Names) -> Self {
-        let members = group.members.iter().map(|member| Rc::new(Member::new(member, group, names))).collect();
-        Self { members, pick: group.pick.clone(), turn: Cell::new(0) }
+    /// Members that were in the group before, just as they are now, go on with their connections and with what is known about them.
+    pub fn new(group: &model::Group, names: &Names, before: Option<&Self>) -> Self {
+        let mut before = before.map_or_else(Vec::new, |before| before.members.clone());
+        let members = group.members.iter().map(|member| {
+            let new = Member::new(member, group, names);
+            match before.iter().position(|old| old.is_like(&new)) {
+                Some(place) => before.swap_remove(place),
+                None => Rc::new(new),
+            }
+        });
+        Self { members: members.collect(), pick: group.pick.clone(), turn: Cell::new(0) }
     }
 
     pub fn members(&self) -> &[Rc<Member>] {
@@ -333,5 +348,5 @@ pub fn single(address: &str, names: &Names) -> Option<Group> {
     };
     let member = model::Member { address, weight: 1, backup: false, down: false, failures: 0, pause: Duration::ZERO };
     let group = model::Group { members: vec![member], keep: 64, keep_time: Duration::from_secs(60), ..Default::default() };
-    Some(Group::new(&group, names))
+    Some(Group::new(&group, names, None))
 }

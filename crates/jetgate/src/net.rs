@@ -145,7 +145,7 @@ pub fn peer(socket: RawFd) -> io::Result<SocketAddr> {
     std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(socket) }).peer_addr()
 }
 
-fn listen(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
+fn bound(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
     let raw = Address::from(address);
     let socket = socket(&raw)?;
     set(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
@@ -156,14 +156,23 @@ fn listen(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
     }
     let (address, length) = raw.raw();
     // SAFETY: the address is as long as it is said to be.
-    unsafe {
-        checked(libc::bind(socket.as_raw_fd(), address, length))?;
-        checked(libc::listen(socket.as_raw_fd(), 4096))?;
-    }
+    checked(unsafe { libc::bind(socket.as_raw_fd(), address, length) })?;
     Ok(socket)
 }
 
-/// Opens a local socket, once for so many workers. Whatever is left of a server that has ended goes away.
+/// From now on, others can connect to it.
+pub fn listen(socket: &impl AsRawFd) -> io::Result<()> {
+    // SAFETY: the call takes no pointer.
+    checked(unsafe { libc::listen(socket.as_raw_fd(), 4096) }).map(|_| ())
+}
+
+/// Takes a connection that waits already, if there is one.
+pub fn accept(socket: &impl AsRawFd) -> Option<RawFd> {
+    // SAFETY: without room for an address, the kernel writes none.
+    checked(unsafe { libc::accept4(socket.as_raw_fd(), ptr::null_mut(), ptr::null_mut(), libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) }).ok()
+}
+
+/// Opens a local socket, for so many workers. Whatever is left of a server that has ended goes away.
 pub fn listeners_at(path: &Path, count: usize) -> io::Result<Vec<OwnedFd>> {
     let is_left = |e: &io::Error| {
         e.kind() == io::ErrorKind::AddrInUse
@@ -182,20 +191,25 @@ pub fn listeners_at(path: &Path, count: usize) -> io::Result<Vec<OwnedFd>> {
     Ok(std::iter::once(first).chain(more).collect())
 }
 
-/// One listener per worker, between which the kernel spreads the connections. Port 0 means any free port.
-pub fn listeners(address: SocketAddr, count: usize) -> io::Result<(SocketAddr, Vec<OwnedFd>)> {
-    // Another server of ours would share the port without a word, and visitors would find one or the other.
-    drop(listen(address, false)?);
-    let first = listen(address, true)?;
+/// One socket per worker, between which the kernel spreads the connections once they listen. Port 0 means any free port.
+/// `is_ours` says that this process has the port already.
+pub fn listeners(address: SocketAddr, count: usize, is_ours: bool) -> io::Result<(SocketAddr, Vec<OwnedFd>)> {
+    if !is_ours {
+        // Another server of ours would share the port without a word, and visitors would find one or the other.
+        listen(&bound(address, false)?)?;
+    }
+    let first = bound(address, true)?;
     let address = own(first.as_raw_fd())?;
-    let more = (1..count).map(|_| listen(address, true));
+    let more = (1..count).map(|_| bound(address, true));
     Ok((address, std::iter::once(Ok(first)).chain(more).collect::<io::Result<_>>()?))
 }
 
 /// One socket for datagrams per worker, in the order of the workers.
-pub fn datagrams(address: SocketAddr, count: usize) -> io::Result<Vec<OwnedFd>> {
-    // As with the listeners, nobody else may have the port.
-    drop(datagram_socket(address, false)?);
+pub fn datagrams(address: SocketAddr, count: usize, is_ours: bool) -> io::Result<Vec<OwnedFd>> {
+    if !is_ours {
+        // As with the listeners, nobody else may have the port.
+        drop(datagram_socket(address, false)?);
+    }
     let sockets = (0..count).map(|_| datagram_socket(address, true)).collect::<io::Result<Vec<_>>>()?;
     if count > 1 {
         steer(&sockets[0], count as u32)?;

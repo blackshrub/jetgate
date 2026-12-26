@@ -198,6 +198,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     // The server.
     ("workers", Top, "workers 8\nworkers auto", "How many cores to use."),
     ("user", Top, "user www-data", "Who the server becomes once it has opened its ports."),
+    ("pid-file", Top, "pid-file /run/jetgate.pid", "Where scripts find the number of the process."),
+    ("finish-within", Top, "finish-within 1h", "How long the last answers may take when the server ends or starts again."),
     ("include", Top, "include sites/*.conf", "Reads other files here."),
     (
         "certificates",
@@ -226,7 +228,7 @@ pub fn most(name: &str, first: &str) -> usize {
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "fastcgi" | "php" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires"
         | "ready-made" | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses"
-        | "workers" | "http3" => 1,
+        | "workers" | "http3" | "pid-file" | "finish-within" => 1,
         "login" | "app-redirect" | "timeout" | "certificate" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
         "app-certificate" => 3,
         "cache-store" => 4,

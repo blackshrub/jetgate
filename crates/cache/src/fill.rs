@@ -158,14 +158,14 @@ impl Job {
         let (errand, store) = (&self.errand, &self.errand.store);
         let (front, keep) = Front::read(status, lines, &errand.head, &errand.settings, now);
         let expected = heads::value(lines, "content-length").and_then(|value| std::str::from_utf8(value).ok()?.parse().ok());
-        if !keep || expected.is_some_and(|length: u64| length > store.page_limit) {
+        if !keep || expected.is_some_and(|length: u64| length > store.page_limit()) {
             return None;
         }
         let form = store.numbered(front.form(&errand.head));
         let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
         // With a known length there is room for all of it from the start, so that nothing can stop those who send it already.
         let all = expected.map_or(0, |length| length + PIECE * (1 + length / LARGE as u64));
-        if bytes + all > store.page_limit {
+        if bytes + all > store.page_limit() {
             return None;
         }
         let (room, body) = (store.make_room(bytes, now)?, store.make_room(all, now)?);
@@ -191,7 +191,7 @@ impl Job {
                 }
             }
             _ => {
-                if is_over || draft.room.bytes() + draft.body.bytes() + bytes + PIECE > store.page_limit {
+                if is_over || draft.room.bytes() + draft.body.bytes() + bytes + PIECE > store.page_limit() {
                     return None;
                 }
                 draft.body.join(store.make_room(bytes + PIECE, now)?);
@@ -210,7 +210,7 @@ impl Job {
             return false;
         }
         let stopped = shard.stop(|place, _| (place.0, place.1) == (number, asked));
-        shard.note(number, now, errand.store.idle).alone = false;
+        shard.note(number, now, errand.store.idle()).alone = false;
         shard.put(New { id: (number, form.number), key: errand.key, form, stored, regular: self.regular }, now, &mut gone);
         drop(shard);
         stopped.iter().for_each(|fetching| fetching.finish(End::Kept));
@@ -227,7 +227,7 @@ impl Job {
         let running = shard.fetching.remove(&self.place).is_some();
         let mut gone = None;
         if running && end == End::NotKept {
-            shard.note(number, self.fetching.since, store.idle).alone = true;
+            shard.note(number, self.fetching.since, store.idle()).alone = true;
             // The application has something newer, so the old page has no use any more.
             gone = self.old.as_ref().and_then(|old| shard.take_if((number, form), |stored| Arc::ptr_eq(stored, old)));
         }

@@ -114,7 +114,7 @@ impl<'s> Plan<'s> {
 
     /// For a request that cannot be read.
     pub fn refuse(setup: &'s Rc<Setup>, visitor: &'s Visitor, status: u16) -> Reused<Self> {
-        let target = setup.hosts(visitor.listener).any();
+        let target = setup.listener(visitor).and_then(|listener| setup.hosts(listener).any());
         let site = &setup.config().sites[target.map_or(0, |target| target.site)];
         Self::new(Known::nothing(setup, visitor, site), Next::Refuse(status))
     }
@@ -165,7 +165,8 @@ pub fn prepare<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request
 
 /// The same for a page that is only renewed. Nobody waits for it, so it counts for no limit.
 fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request, is_renewal: bool) -> Reused<Plan<'s>> {
-    let hosts = setup.hosts(visitor.listener);
+    let Some(listener) = setup.listener(visitor) else { return Plan::refuse(setup, visitor, 421) };
+    let hosts = setup.hosts(listener);
     // Only an old client says no name, and no other site can be mistaken for the first one then.
     let found = if r.host().is_empty() { hosts.any() } else { site_for(hosts, r.host()) };
     let site = found.or_else(|| hosts.any()).map_or(0, |target| target.site);
@@ -173,15 +174,14 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
     (plan.body, plan.in_chunks) = (r.body, r.body == Body::Chunked);
     plan.upgrade = r.upgrade.map(<[u8]>::to_vec);
     let is_path = plan.known.read(r);
-    let ports = &setup.live.ports;
+    let (ports, port) = (&setup.live.ports, setup.live.ports.at(listener));
     // The rules of TLS that held for one site do not have to be enough for another one.
     let is_misplaced = |target: Target| {
-        let Some(secure) = visitor.secure.as_ref().filter(|secure| secure.site != target.site) else { return false };
-        let is_reachable =
-            || ports.at(visitor.listener).is_some_and(|port| port.serves_with_quic(setup.config().sites[target.site].area.number));
-        !ports.fits(secure.site, target.site) || r.version == b"HTTP/3.0" && !is_reachable()
+        let Some(secure) = &visitor.secure else { return false };
+        let is_reachable = || port.is_some_and(|port| port.serves_with_quic(setup.config().sites[target.site].area.number));
+        !ports.fits(secure, target.site) || r.version == b"HTTP/3.0" && !is_reachable()
     };
-    let https = |target: Target| match ports.at(visitor.listener) {
+    let https = |target: Target| match port {
         Some(_) if visitor.secure.is_none() => Some(visitor.server.port()),
         // Until the certificate is there, the site itself answers.
         _ => (target.to_https && ports.covers(target.site, bare(r.host()))).then_some(443),
@@ -566,9 +566,7 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
         keep_lines(known, head);
     }
     head.extend_from_slice(&ready.every);
-    if known.visitor.has_quic {
-        offer_quic(known, head);
-    }
+    offer_quic(known, head);
     if is_good {
         head.extend_from_slice(&ready.good);
         if let Some(expires) = known.area.settings.expires {
@@ -592,7 +590,9 @@ fn offer_quic(known: &Known, head: &mut Vec<u8>) {
         return;
     }
     visitor.told_quic.set(site);
-    let is_served = known.setup.live.ports.at(visitor.listener).is_some_and(|port| port.serves_with_quic(site));
+    let live = &known.setup.live;
+    let door = live.door(visitor).filter(|door| door.has_quic);
+    let is_served = door.and_then(|door| live.ports.at(door.listener)).is_some_and(|port| port.serves_with_quic(site));
     let name = b"\nalt-svc:";
     let is_said = known.setup.ready(known.area).dropped.has(b"alt-svc") || head.windows(name.len()).any(|at| at.eq_ignore_ascii_case(name));
     if is_served && !is_said {

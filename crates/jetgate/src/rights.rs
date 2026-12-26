@@ -1,0 +1,197 @@
+//! Who the workers are. They open files for visitors, so they should be able to read no more than what visitors may see.
+use config::model::Config;
+use std::{
+    collections::BTreeSet,
+    ffi::CString,
+    io,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    ptr, thread,
+};
+
+/// Who they become if nobody says it: the first of these that this machine has.
+const USUAL: [&str; 3] = ["jetgate", "www-data", "nobody"];
+/// What the system calls nobody, for a container without any names.
+const NOBODY: u32 = 65534;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rights {
+    pub name: String,
+    user: u32,
+    /// The main one first.
+    groups: Vec<u32>,
+}
+
+fn checked(result: libc::c_long) -> io::Result<()> {
+    if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// The number of a user and that of its main group.
+fn user(name: &str) -> Option<(u32, u32)> {
+    let text = CString::new(name).ok()?;
+    // SAFETY: the name ends with a zero. The answer stays there until the next question, and no other thread asks one.
+    let found = unsafe { libc::getpwnam(text.as_ptr()).as_ref() };
+    found.map(|found| (found.pw_uid, found.pw_gid)).or_else(|| name.parse().ok().map(|number| (number, number)))
+}
+
+fn group(name: &str) -> Option<u32> {
+    let text = CString::new(name).ok()?;
+    // SAFETY: as above.
+    let found = unsafe { libc::getgrnam(text.as_ptr()).as_ref() };
+    found.map(|found| found.gr_gid).or_else(|| name.parse().ok())
+}
+
+/// The main group of a user, and those that the system knows it to be in too.
+fn groups(name: &str, main: u32) -> Vec<u32> {
+    let Ok(text) = CString::new(name) else { return vec![main] };
+    let (mut all, mut count) = (vec![main; 256], 256);
+    // SAFETY: there is room for as many as it is told.
+    let is_whole = unsafe { libc::getgrouplist(text.as_ptr(), main, all.as_mut_ptr(), &raw mut count) } >= 0;
+    all.truncate(if is_whole { count as usize } else { 1 });
+    all
+}
+
+impl Rights {
+    /// Finds out who the workers become. Nobody else if the server has no more rights than anybody.
+    pub fn find(config: &Config) -> Result<Option<Self>, String> {
+        // SAFETY: the call takes nothing.
+        if unsafe { libc::geteuid() } != 0 {
+            return Ok(None);
+        }
+        let Some((name, own_group)) = &config.user else {
+            let usual = USUAL.iter().find_map(|name| Some((*name, user(name)?))).unwrap_or(("nobody", (NOBODY, NOBODY)));
+            let (name, (number, main)) = usual;
+            let new = Self { name: name.to_owned(), user: number, groups: groups(name, main) };
+            // A container may leave the server without the right to become somebody else.
+            return Ok(new.is_possible().then_some(new));
+        };
+        let missing = |what, name| format!("this machine has no {what} \"{name}\". Add it, or write another one behind \"user\"");
+        let (number, main) = user(name).ok_or_else(|| missing("user", name))?;
+        let main = own_group.as_ref().map_or(Ok(main), |own| group(own).ok_or_else(|| missing("group", own)))?;
+        let new = Self { name: name.clone(), user: number, groups: groups(name, main) };
+        if number == 0 {
+            return Ok(None);
+        }
+        if !new.is_possible() {
+            return Err(format!(
+                "jetgate may not become the user {name} here. Give it the capabilities SETUID and SETGID, or take out the line \"user\""
+            ));
+        }
+        Ok(Some(new))
+    }
+
+    /// Tries it in a thread that ends right after that.
+    fn is_possible(&self) -> bool {
+        self.with(|| ()).is_some()
+    }
+
+    /// Does this as somebody with these rights.
+    fn with<T: Send>(&self, what: impl FnOnce() -> T + Send) -> Option<T> {
+        thread::scope(|scope| scope.spawn(|| self.take().ok().map(|()| what())).join().ok().flatten())
+    }
+
+    /// Finds the folders that keep the workers from these, and says what they are called and how to change that.
+    pub fn complain(&self, folders: &BTreeSet<PathBuf>) -> Vec<String> {
+        let closed = |folder: &&PathBuf| {
+            let mut way: Vec<&Path> = folder.ancestors().filter(|part| !part.as_os_str().is_empty()).collect();
+            way.reverse();
+            way.into_iter().find(|part| !can_enter(part)).map(|part| ((*folder).clone(), part.to_path_buf()))
+        };
+        let found: Vec<_> = self.with(|| folders.iter().filter_map(|folder| closed(&folder)).collect()).unwrap_or_default();
+        let say = |(folder, part): &(PathBuf, PathBuf)| {
+            let (folder, part) = (folder.display(), part.display());
+            format!(
+                "Nobody can get the files in {folder}: the server opens them as the user {}, who may not enter {part}. Move them to a place \
+                 like /srv, or let everybody in with: chmod o+x {part}",
+                self.name
+            )
+        };
+        found.iter().map(say).collect()
+    }
+
+    /// Makes this thread that user, with all that it asks the kernel for from now on. The others stay who they are, so this goes past the
+    /// library of the system, which would change all of them.
+    pub fn take(&self) -> io::Result<()> {
+        let (user, main) = (self.user, self.groups.first().copied().unwrap_or(NOBODY));
+        // SAFETY: the list is as long as it is said to be, and the kernel copies it.
+        unsafe {
+            checked(libc::syscall(libc::SYS_setgroups, self.groups.len(), self.groups.as_ptr()))?;
+            checked(libc::syscall(libc::SYS_setresgid, main, main, main))?;
+            checked(libc::syscall(libc::SYS_setresuid, user, user, user))
+        }
+    }
+}
+
+/// Whether whoever asks may enter this folder. One that is not there keeps nobody out.
+fn can_enter(folder: &Path) -> bool {
+    let Ok(path) = CString::new(folder.as_os_str().as_bytes()) else { return true };
+    // SAFETY: the text ends with a zero, and lives until the call is over.
+    let result = unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, 0) };
+    result == 0 || io::Error::last_os_error().kind() != io::ErrorKind::PermissionDenied
+}
+
+/// Whether this is the number of whoever runs this process.
+pub fn is_own(user: u32) -> bool {
+    // SAFETY: the call takes nothing.
+    user == unsafe { libc::geteuid() }
+}
+
+/// Who is on the other end of a local socket.
+pub fn other_end(socket: &impl std::os::fd::AsRawFd) -> io::Result<libc::ucred> {
+    let mut who = libc::ucred { pid: 0, uid: 0, gid: 0 };
+    let mut length = size_of_val(&who) as u32;
+    // SAFETY: there is room for the answer, and as much as is said.
+    checked(i64::from(unsafe {
+        libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, ptr::from_mut(&mut who).cast(), &raw mut length)
+    }))?;
+    Ok(who)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn only_one_thread_gives_up_its_rights() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let nobody = Rights { name: "nobody".into(), user: NOBODY, groups: vec![NOBODY] };
+        let secret = std::env::temp_dir().join(format!("jetgate-secret-{}", std::process::id()));
+        fs::write(&secret, "x").unwrap();
+        fs::set_permissions(&secret, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        let path = secret.clone();
+        assert_eq!(nobody.with(|| fs::read(path).is_ok()), Some(false));
+        assert!(fs::read(&secret).is_ok());
+        fs::remove_file(secret).unwrap();
+    }
+
+    #[test]
+    fn says_which_folder_is_closed() {
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let nobody = Rights { name: "nobody".into(), user: NOBODY, groups: vec![NOBODY] };
+        let closed = std::env::temp_dir().join(format!("jetgate-closed-{}", std::process::id()));
+        fs::create_dir_all(closed.join("own/www")).unwrap();
+        fs::set_permissions(&closed, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let folders = BTreeSet::from([closed.join("own/www"), "/".into(), "/not/there".into()]);
+        let said = nobody.complain(&folders);
+        assert!(said.len() == 1 && said[0].ends_with(&format!("chmod o+x {}", closed.display())), "{said:?}");
+        fs::remove_dir_all(closed).unwrap();
+    }
+
+    #[test]
+    fn finds_users_by_name_and_number() {
+        assert_eq!(user("root"), Some((0, 0)));
+        assert_eq!(user("1234"), Some((1234, 1234)));
+        assert_eq!(user("no such user here"), None);
+        assert_eq!(group("0"), Some(0));
+        let config = |name: &str| Config { user: Some((name.to_owned(), None)), ..Config::default() };
+        if unsafe { libc::geteuid() } == 0 {
+            assert_eq!(Rights::find(&config("root")), Ok(None));
+            assert!(Rights::find(&config("no-such-user")).is_err_and(|why| why.contains("no user \"no-such-user\"")));
+        }
+    }
+}

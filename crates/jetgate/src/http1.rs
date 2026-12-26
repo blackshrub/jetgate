@@ -12,7 +12,7 @@ use crate::{
     socket::{self, Socket, Source},
 };
 use config::model;
-use std::{io, mem, ops::Range, os::fd::RawFd, rc::Rc, time::Duration};
+use std::{future::poll_fn, io, mem, ops::Range, os::fd::RawFd, rc::Rc, task::Poll, time::Duration};
 
 /// What a client says first that speaks HTTP/2.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n";
@@ -25,6 +25,8 @@ const DRAINED: u64 = 64 * 1024;
 
 /// How long an answer has time to arrive before the connection is cut.
 pub const LINGER: Duration = Duration::from_secs(2);
+/// How long somebody who has only just come may take to say something when the server ends.
+const MOMENT: Duration = Duration::from_secs(1);
 
 /// How long a client may take, in thousandths of a second.
 #[derive(Default)]
@@ -89,7 +91,7 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
         keep_alive: true,
         lingers: false,
         chunked: None,
-        times: server::current().map_or_else(Times::default, |setup| Times::new(setup.times(visitor.listener))),
+        times: server::current().map_or_else(Times::default, |setup| Times::new(setup.times_for(&visitor))),
         sent: (0, 0),
     };
     // There may be very many who only wait, so this holds just what has to last from one request to the next.
@@ -98,7 +100,7 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
         limit(client.times.idle.max(client.times.head));
         while client.keep_alive {
             if client.held.len() <= seen {
-                match client.socket.receive().await {
+                match poll_fn(|_| client.poll_next(&visitor)).await {
                     Ok(part) if part.is_empty() => return,
                     Ok(part) if client.held.is_empty() => client.held = part,
                     Ok(part) => client.held.append(&part),
@@ -131,6 +133,18 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
 }
 
 impl Client {
+    /// What a client sends that nobody waits for in a hurry. When its door closes, one that has its answers has to leave.
+    fn poll_next(&mut self, visitor: &Visitor) -> Poll<io::Result<Part>> {
+        let came = self.socket.poll_receive();
+        if came.is_pending() && self.held.is_empty() && server::is_over(visitor) {
+            if visitor.requests.get() > 0 {
+                return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+            }
+            here().limit(MOMENT);
+        }
+        came
+    }
+
     /// Reads a head if it is complete, and has it judged.
     fn read_head<'s>(&mut self, setup: &'s Rc<Setup>, visitor: &'s Visitor) -> Option<Reused<Plan<'s>>> {
         visitor.requests.set(visitor.requests.get() + 1);
@@ -144,7 +158,7 @@ impl Client {
                 (self.expects, self.http11, self.chunked) = (r.expects, r.version == b"HTTP/1.1", None);
                 let (plan, used) = (exchange::prepare(setup, visitor, &r), r.used);
                 self.times = Times::new(&plan.settings().times);
-                self.keep_alive = r.keep_alive && self.times.idle > 0;
+                self.keep_alive = r.keep_alive && self.times.idle > 0 && !server::is_over(visitor);
                 self.held.skip(used);
                 return Some(plan);
             }
@@ -316,7 +330,7 @@ impl Client {
         // What nobody wanted of the request's body is read afterwards if it is short, and ends the connection if it is not.
         let is_short = !self.expects && matches!(self.coming, Coming::Left(left) if left <= DRAINED);
         self.lingers |= !self.coming.is_over() && !is_short;
-        self.keep_alive &= !self.lingers;
+        self.keep_alive &= !self.lingers && !server::is_ending();
         if !self.keep_alive {
             head.extend_from_slice(b"connection: close\r\n");
         } else if !self.http11 {

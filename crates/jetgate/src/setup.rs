@@ -1,11 +1,12 @@
 //! The configuration, made ready for the workers.
 use crate::{
-    application::{self, Group, Names as Lookup},
+    application::{self, Found, Group, Names as Lookup},
     clock,
+    doors::Door,
     exchange::Made,
     files::{Entry, Files, Shelf},
     http::{Names, has_word, write_field},
-    known::CONDITIONS,
+    known::{CONDITIONS, Visitor},
     learned::Learner,
     limits::Counter,
     log::{self, Log},
@@ -16,38 +17,52 @@ use crate::{
 };
 use cache::{Near, Store};
 use config::{
-    model::{self, Area, Change, Config, Expires, Hosts, Times},
+    model::{self, Area, Change, Config, Expires, Hosts, RuleSet, Site, Step, Times},
     value::{Piece, Text, Value},
 };
 use firewall::{
     engine::{self, Firewall, Inspection},
-    program, source,
+    program,
+    source::{self, Seen},
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     fmt::Write,
-    path::Path,
+    net::SocketAddr,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
-/// What all workers use.
+/// What all workers use. The next configuration takes over what still fits.
 pub struct Live {
     pub config: Config,
+    /// Where visitors come in, by the numbers that the doors have for as long as the process runs.
+    pub doors: Vec<Option<Door>>,
     pub ports: Ports,
-    firewalls: Vec<Firewall>,
+    firewalls: Vec<Arc<Judge>>,
     /// By the number of the block.
     ready: Vec<Ready>,
-    pub counters: Vec<Counter>,
+    pub counters: Vec<Arc<Counter>>,
     pub logs: Vec<Log>,
     pub lookup: Lookup,
+    /// The names of applications stay known because of these.
+    _found: Vec<Found>,
     pub stores: Vec<Store>,
-    shelf: Shelf,
-    pub improver: Improver,
+    shelf: Arc<Shelf>,
+    pub improver: Arc<Improver>,
+    learner: Arc<Learner>,
     /// The name of this machine.
     pub machine: String,
+}
+
+/// A firewall, and where its rules come from.
+struct Judge {
+    set: RuleSet,
+    seen: Seen,
+    firewall: Firewall,
 }
 
 /// What can be worked out once for a block.
@@ -139,8 +154,8 @@ fn keeping(cache: &model::Cache, one_coding: bool) -> Option<(usize, Arc<cache::
 }
 
 impl Ready {
-    fn new(area: &Area, site: &Area, config: &Config, firewalls: &[Firewall], learner: &Arc<Learner>) -> Self {
-        let mut ready = Self::default();
+    fn new(area: &Area, site: &Area, config: &Config, firewalls: &[Arc<Judge>], smaller: Option<Smaller>) -> Self {
+        let mut ready = Self { smaller, ..Self::default() };
         let settings = &area.settings;
         ready.trusts_others = (&settings.trust, &settings.trust_header) != (&site.settings.trust, &site.settings.trust_header);
         ready.shows_hidden = area.title.contains("/.") || area.title.contains("/\\.");
@@ -163,7 +178,6 @@ impl Ready {
         settings.hidden.iter().for_each(|name| ready.dropped.add(name));
         ready.dropped_if_known = ready.dropped.clone();
         ["content-length", "content-type", "content-encoding", "accept-ranges"].iter().for_each(|name| ready.dropped_if_known.add(name));
-        ready.smaller = Smaller::new(&settings.compress, learner);
         let is_vary = |name: &str| name.eq_ignore_ascii_case("vary");
         let is_hidden = settings.hidden.iter().any(|name| is_vary(name));
         let tells = settings.headers.iter().filter(|line| is_vary(&line.name)).filter(|line| match &line.change {
@@ -193,7 +207,7 @@ impl Ready {
         let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
         ready.wants_answer = later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
         // A page for everybody is asked for as it is, and gets smaller here. The rules cannot read an answer that is compressed either.
-        let is_read = settings.rules.is_some_and(|rules| firewalls[rules].program.settings.response_body);
+        let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
         if settings.cache.store.is_some() && ready.smaller.is_some() || is_read {
             ready.replaced.add(CODINGS);
         }
@@ -240,8 +254,76 @@ fn missing(config: &Config) -> Vec<(config::tree::At, &'static str)> {
     all
 }
 
+impl Judge {
+    /// Makes a firewall of these rules, or goes on with the one that is there already.
+    fn new(set: &RuleSet, base: &Path, before: &[Arc<Self>]) -> Result<Arc<Self>, String> {
+        if let Some(same) = before.iter().find(|judge| judge.set == *set && judge.seen.is_same()) {
+            return Ok(same.clone());
+        }
+        let mut text = String::new();
+        if set.built_in {
+            let _ = writeln!(text, "Include {}", source::built_in().display());
+        }
+        for file in &set.files {
+            let _ = writeln!(text, "Include {}", base.join(file).display());
+        }
+        let (program, seen) = Seen::during(|| program::load_text(&text, Path::new("")));
+        let mut program = program.map_err(|errors| errors.iter().fold(String::new(), |all, error| format!("{all}{error}\n")))?;
+        program.settings.local_offset = clock::local_offset;
+        Ok(Arc::new(Self { set: set.clone(), seen, firewall: Firewall::new(program) }))
+    }
+}
+
+/// All blocks of a configuration, with their sites.
+fn blocks(config: &Config) -> Vec<(&Site, &Area)> {
+    // Those that take the place of a block are in no list.
+    fn inner<'c>(steps: &'c [Step], site: &'c Site, all: &mut Vec<(&'c Site, &'c Area)>) {
+        for step in steps {
+            if let Step::If(condition) = step {
+                all.extend(condition.area.iter().map(|area| (site, &**area)));
+                inner(&condition.steps, site, all);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for site in &config.sites {
+        inner(&site.steps, site, &mut all);
+        for area in site.areas() {
+            all.push((site, area));
+            inner(&area.steps, site, &mut all);
+        }
+    }
+    all
+}
+
+/// What is said about a block in the configuration, and how often that was so before it.
+type Title<'c> = (&'c [String], &'c str, usize);
+
+/// Gives each block a name that it has in the next configuration too, unless it was changed.
+fn titled(config: &Config) -> impl Iterator<Item = (Title<'_>, &Site, &Area)> {
+    let mut seen = HashMap::new();
+    blocks(config).into_iter().map(move |(site, area)| {
+        let count = seen.entry((&site.names[..], &*area.title)).or_insert(0);
+        *count += 1;
+        ((&site.names[..], &*area.title, *count), site, area)
+    })
+}
+
+/// The counter in the configuration before that has counted the same. Those without a name are called after their line, which may have
+/// moved since then.
+fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize> {
+    let wanted = &config.counters[number];
+    if !wanted.name.starts_with("line ") {
+        return before.counters.iter().position(|old| old == wanted);
+    }
+    let fits = |other: &model::Counter| other.name.starts_with("line ") && (&other.key, other.rate) == (&wanted.key, wanted.rate);
+    let place = config.counters[..number].iter().filter(|other| fits(other)).count();
+    before.counters.iter().enumerate().filter(|(_, other)| fits(other)).nth(place).map(|(number, _)| number)
+}
+
 impl Live {
-    pub fn new(config: Config, base: &Path, place: &dyn Fn(config::tree::At) -> String) -> Result<Self, String> {
+    /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is.
+    pub fn new(config: Config, base: &Path, place: &dyn Fn(config::tree::At) -> String, before: Option<&Self>) -> Result<Self, String> {
         let mut gaps = missing(&config);
         gaps.dedup();
         if !gaps.is_empty() {
@@ -252,64 +334,91 @@ impl Live {
             });
             return Err(lines);
         }
-        let mut firewalls = Vec::new();
-        for set in &config.rules {
-            let mut text = String::new();
-            if set.built_in {
-                let _ = writeln!(text, "Include {}", source::built_in().display());
-            }
-            for file in &set.files {
-                let _ = writeln!(text, "Include {}", base.join(file).display());
-            }
-            let mut program = program::load_text(&text, Path::new(""))
-                .map_err(|errors| errors.iter().fold(String::new(), |all, error| format!("{all}{error}\n")))?;
-            program.settings.local_offset = clock::local_offset;
-            firewalls.push(Firewall::new(program));
+        let judges = before.map_or(&[][..], |before| &before.firewalls);
+        let firewalls = config.rules.iter().map(|set| Judge::new(set, base, judges)).collect::<Result<Vec<_>, _>>()?;
+        let learner = before.map(|before| before.learner.clone()).unwrap_or_default();
+        let known: HashMap<Title, &Area> =
+            before.iter().flat_map(|before| titled(&before.config)).map(|(title, _, area)| (title, area)).collect();
+        let mut ready: Vec<Ready> = (0..config.areas).map(|_| Ready::default()).collect();
+        for (title, site, area) in titled(&config) {
+            let same = known.get(&title).filter(|old| old.settings.compress == area.settings.compress);
+            let same = before.zip(same).and_then(|(before, old)| before.ready[old.number].smaller.as_ref());
+            let smaller = Smaller::new(&area.settings.compress, &learner, same);
+            ready[area.number] = Ready::new(area, &site.area, &config, &firewalls, smaller);
         }
+        let counters = config.counters.iter().enumerate().map(|(number, counter)| {
+            let same = before.and_then(|before| Some(before.counters[same_counter(&config, number, &before.config)?].clone()));
+            same.unwrap_or_else(|| Arc::new(Counter::new(counter.rate)))
+        });
+        let stores = config.caches.iter().map(|store| {
+            let same = before.and_then(|before| Some(&before.stores[before.config.caches.iter().position(|old| old.name == store.name)?]));
+            same.filter(|same| same.suits(store.size)).cloned().unwrap_or_else(|| Store::new(store.size, store.idle))
+        });
+        let (counters, stores) = (counters.collect(), stores.collect());
+        let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
+        let ports = Ports::new(&config, base, place)?;
+        let lookup = before.map(|before| before.lookup.clone()).unwrap_or_default();
+        let found = lookup.add(&config);
+        // The last step, because it cannot be taken back.
         let mut logs = Vec::new();
         for log in &config.logs {
             let path = base.join(&log.path);
-            let log = Log::open(&path, config.formats[log.format].1.clone());
+            let log = Log::open(path.clone(), config.formats[log.format].1.clone(), before.map_or(&[], |before| &before.logs));
             logs.push(log.map_err(|e| log::trouble(&path, &e))?);
         }
-        let learner = Arc::default();
-        let mut ready: Vec<Ready> = (0..config.areas).map(|_| Ready::default()).collect();
-        for site in &config.sites {
-            let areas = site.areas();
-            areas.iter().for_each(|area| ready[area.number] = Ready::new(area, &site.area, &config, &firewalls, &learner));
-            // Those that take the place of a block are in no list.
-            let steps = areas.iter().map(|area| &area.steps).chain([&site.steps]);
-            steps.for_each(|steps| inner(steps, &site.area, &config, &firewalls, &learner, &mut ready));
-        }
-        let counters = config.counters.iter().map(|counter| Counter::new(counter.rate)).collect();
-        let lookup = Lookup::new(&config);
-        let stores = config.caches.iter().map(|store| Store::new(store.size, store.idle)).collect();
-        let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
-        let ports = Ports::new(&config, base, place)?;
         Ok(Self {
             config,
+            doors: Vec::new(),
             ports,
             firewalls,
             ready,
             counters,
             logs,
             lookup,
+            _found: found,
             stores,
-            shelf: Shelf::default(),
-            improver: Improver::default(),
+            shelf: before.map(|before| before.shelf.clone()).unwrap_or_default(),
+            improver: before.map(|before| before.improver.clone()).unwrap_or_default(),
+            learner,
             machine,
         })
     }
-}
 
-fn inner(steps: &[config::model::Step], site: &Area, config: &Config, firewalls: &[Firewall], learner: &Arc<Learner>, ready: &mut [Ready]) {
-    for step in steps {
-        if let config::model::Step::If(condition) = step {
-            if let Some(area) = &condition.area {
-                ready[area.number] = Ready::new(area, site, config, firewalls, learner);
-            }
-            inner(&condition.steps, site, config, firewalls, learner, ready);
+    /// The folders that visitors get files from, as far as they are known before a request comes.
+    pub fn folders(&self, base: &Path) -> BTreeSet<PathBuf> {
+        let folder = |area: &Area| {
+            let root = area.settings.root.as_ref()?;
+            let Some(Piece::Fixed(start)) = root.root.0.first() else { return None };
+            // What a name begins with is no folder yet.
+            let whole = if root.root.0.len() > 1 || root.is_file { &start[..=start.rfind('/')?] } else { &**start };
+            Some(base.join(whole))
+        };
+        blocks(&self.config).into_iter().filter_map(|(_, area)| folder(area)).collect()
+    }
+
+    /// Gives the stores that go on from before the sizes that they have now.
+    pub fn resize_stores(&self) {
+        for (store, wanted) in self.stores.iter().zip(&self.config.caches) {
+            store.resize(wanted.size, wanted.idle, clock::since_1970());
         }
+    }
+
+    /// The door with this number, unless it has been closed.
+    pub fn door_at(&self, number: usize) -> Option<&Door> {
+        self.doors.get(number)?.as_ref()
+    }
+
+    /// The door that a visitor has come in through, or the one that has taken its place.
+    pub fn door(&self, visitor: &Visitor) -> Option<&Door> {
+        let instead = || {
+            let is_same = |own: SocketAddr| own == visitor.server;
+            let is_wider = |own: SocketAddr| {
+                own.port() == visitor.server.port() && own.ip().is_unspecified() && own.is_ipv4() == visitor.server.is_ipv4()
+            };
+            let find = |fits: &dyn Fn(SocketAddr) -> bool| self.doors.iter().flatten().find(|door| door.address.is_some_and(fits));
+            find(&is_same).or_else(|| find(&is_wider))
+        };
+        self.door_at(visitor.door).or_else(instead)
     }
 }
 
@@ -319,11 +428,11 @@ pub struct Setup {
     pub groups: Vec<Rc<Group>>,
     /// Applications whose address is only known when the request is.
     others: RefCell<HashMap<String, Rc<Group>>>,
-    files: Files,
+    files: Rc<Files>,
     pub encoders: Rc<Encoders>,
     /// The pages of each store that this worker is asked for again and again.
     near: Vec<OnceCell<Near<Made>>>,
-    watches: Vec<RefCell<engine::Worker>>,
+    watches: Vec<Rc<RefCell<engine::Worker>>>,
     #[expect(clippy::vec_box, reason = "each of them moves twice for every request")]
     pub inspections: RefCell<Vec<Box<Inspection>>>,
     pub log_lines: log::Lines,
@@ -331,21 +440,35 @@ pub struct Setup {
     date: RefCell<(u64, String)>,
     /// Somebody looks after what is left over.
     is_tidied: Cell<bool>,
+    /// Another one has taken its place, and only those who still get an answer from it need it.
+    is_old: Cell<bool>,
 }
 
 impl Setup {
-    pub fn new(live: Arc<Live>) -> Self {
+    /// Takes over what still fits from the one before, which nobody new gets from now on.
+    pub fn new(live: Arc<Live>, before: Option<&Self>) -> Self {
+        before.iter().for_each(|before| before.is_old.set(true));
+        let groups = live.config.groups.iter().map(|group| {
+            let same = before.and_then(|before| before.groups.iter().zip(&before.config().groups).find(|(_, old)| old.name == group.name));
+            Rc::new(Group::new(group, &live.lookup, same.map(|(group, _)| &**group)))
+        });
+        let watches = live.firewalls.iter().map(|judge| {
+            let same =
+                before.and_then(|before| before.live.firewalls.iter().position(|old| Arc::ptr_eq(old, judge)).map(|n| &before.watches[n]));
+            same.cloned().unwrap_or_else(|| Rc::new(RefCell::new(judge.firewall.worker())))
+        });
         Self {
-            groups: live.config.groups.iter().map(|group| Rc::new(Group::new(group, &live.lookup))).collect(),
-            others: RefCell::default(),
-            files: Files::default(),
-            encoders: Rc::default(),
+            groups: groups.collect(),
+            others: before.map(|before| before.others.clone()).unwrap_or_default(),
+            files: before.map(|before| before.files.clone()).unwrap_or_default(),
+            encoders: before.map(|before| before.encoders.clone()).unwrap_or_default(),
             near: live.stores.iter().map(|_| OnceCell::new()).collect(),
-            watches: live.firewalls.iter().map(|firewall| RefCell::new(firewall.worker())).collect(),
+            watches: watches.collect(),
             inspections: RefCell::default(),
             log_lines: log::Lines::default(),
             date: RefCell::default(),
             is_tidied: Cell::new(false),
+            is_old: Cell::new(false),
             live,
         }
     }
@@ -359,9 +482,22 @@ impl Setup {
         &self.config().listeners[listener].hosts
     }
 
+    /// The number of the listener that a visitor has reached.
+    pub fn listener(&self, visitor: &Visitor) -> Option<usize> {
+        self.live.door(visitor).map(|door| door.listener)
+    }
+
     /// How long somebody may take of whom nothing is known yet.
     pub fn times(&self, listener: usize) -> &Times {
-        let target = self.hosts(listener).any();
+        self.times_at(Some(listener))
+    }
+
+    pub fn times_for(&self, visitor: &Visitor) -> &Times {
+        self.times_at(self.listener(visitor))
+    }
+
+    fn times_at(&self, listener: Option<usize>) -> &Times {
+        let target = listener.and_then(|listener| self.hosts(listener).any());
         &self.config().sites[target.map_or(0, |target| target.site)].area.settings.times
     }
 
@@ -370,7 +506,7 @@ impl Setup {
     }
 
     pub fn firewall(&self, number: usize) -> (&Firewall, &RefCell<engine::Worker>) {
-        (&self.live.firewalls[number], &self.watches[number])
+        (&self.live.firewalls[number].firewall, &self.watches[number])
     }
 
     /// What lies at a place in the file system.
@@ -411,7 +547,13 @@ impl Setup {
         here().spawn(async move {
             loop {
                 sleep(Duration::from_secs(1)).await;
-                setup.log_lines.flush(&setup.live.logs);
+                setup.write_logs();
+                if setup.is_old.get() {
+                    if Rc::strong_count(&setup) > 1 {
+                        continue;
+                    }
+                    return memory::rest();
+                }
                 let mut is_done = setup.files.tidy(here().now()) & setup.encoders.tidy();
                 for near in setup.near.iter().filter_map(OnceCell::get) {
                     is_done &= near.tidy(here().time());
@@ -426,6 +568,10 @@ impl Setup {
                 }
             }
         });
+    }
+
+    pub fn write_logs(&self) {
+        self.log_lines.flush(&self.live.logs);
     }
 
     pub fn write_date(&self, out: &mut Vec<u8>) {

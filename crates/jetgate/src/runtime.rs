@@ -294,18 +294,18 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
 }
 
 /// Runs a worker until something fails that cannot be mended. `start` begins the first tasks. `listen` gets what other workers
-/// tell this one, and, with `false`, what this one could not tell another. `Ask::Datagrams` needs `gets_datagrams`.
-pub fn run(listen: Listen, gets_datagrams: bool, start: impl FnOnce()) -> io::Result<()> {
+/// tell this one, and, with `false`, what this one could not tell another.
+pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     if epoll::is_needed() {
-        return run_with_epoll(listen, gets_datagrams, start);
+        return run_with_epoll(listen, start);
     }
     let mut ring = ring()?;
     let descriptor = ring.as_raw_fd();
     let (mut submitter, mut submissions, mut completions) = ring.split();
     // Saves the kernel a look at the table of descriptors with every call. It works without.
     let _ = submitter.register_ring_fd();
-    let runtime = begin(Buffers::new(Some(&submitter), gets_datagrams)?, None, listen, descriptor);
-    start();
+    let runtime = begin(Buffers::new(Some(descriptor))?, None, listen, descriptor);
+    start()?;
     loop {
         let is_idle = runtime.go_round();
         let wanted = {
@@ -332,12 +332,12 @@ pub fn run(listen: Listen, gets_datagrams: bool, start: impl FnOnce()) -> io::Re
 }
 
 /// The same where there is no io_uring.
-fn run_with_epoll(listen: Listen, gets_datagrams: bool, start: impl FnOnce()) -> io::Result<()> {
+fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
     let mut epoll = Epoll::new()?;
     let jobs: &RefCell<Vec<Job>> = Box::leak(Box::default());
-    let runtime = begin(Buffers::new(None, gets_datagrams)?, Some(jobs), listen, epoll.number());
+    let runtime = begin(Buffers::new(None)?, Some(jobs), listen, epoll.number());
     let mut done = Vec::new();
-    start();
+    start()?;
     loop {
         let is_idle = runtime.go_round();
         epoll.turn(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), is_idle, &mut done)?;
@@ -447,6 +447,11 @@ impl Runtime {
         if task != NOBODY {
             self.ready.borrow_mut().push(task);
         }
+    }
+
+    /// Has all tasks look again. They do so when something has changed that nobody could tell each of them.
+    pub fn wake_all(&self) {
+        self.ready.borrow_mut().extend(self.tasks.borrow().numbers());
     }
 
     // Time.
@@ -661,6 +666,11 @@ impl Runtime {
 
     // Buffers.
 
+    /// Makes those that a kind of messages needs. `Ask::Datagrams` cannot do without.
+    pub fn make_buffers(&self, kind: Kind) -> io::Result<()> {
+        self.buffers.borrow_mut().make(kind)
+    }
+
     pub fn give_back(&self, id: u16) {
         self.buffers.borrow_mut().give_back(id);
     }
@@ -764,6 +774,15 @@ impl Asked {
     /// Whether `next` has something to return.
     pub fn has_result(&self) -> bool {
         here().operations.borrow()[self.number].result.is_some()
+    }
+
+    /// Has the kernel stop. What has come until then can still be taken, up to the moment when it is over.
+    pub fn stop(&self) {
+        let runtime = here();
+        let operation = &mut runtime.operations.borrow_mut()[self.number];
+        if !operation.finished && !mem::replace(&mut operation.stopping, true) {
+            runtime.cancel(self.number);
+        }
     }
 
     /// The request that a finished operation has sent.
@@ -942,7 +961,11 @@ mod tests {
     use crate::socket::Socket;
     use std::{
         io::Write,
-        os::{fd::IntoRawFd, unix::net::UnixStream},
+        net::TcpListener,
+        os::{
+            fd::{AsRawFd, IntoRawFd},
+            unix::net::UnixStream,
+        },
         sync::mpsc,
         thread,
     };
@@ -951,9 +974,12 @@ mod tests {
     fn in_both<T: Send + 'static, F: Future<Output = T> + 'static>(what: fn() -> F) -> [T; 2] {
         [true, false].map(|has_ring| {
             let (say, heard) = mpsc::channel();
-            let start = move || _ = here().spawn(async move { say.send(what().await).unwrap() });
+            let start = move || {
+                here().spawn(async move { say.send(what().await).unwrap() });
+                Ok(())
+            };
             // It runs until the process ends.
-            thread::spawn(move || if has_ring { run(|_, _, _| (), false, start) } else { run_with_epoll(|_, _, _| (), false, start) });
+            thread::spawn(move || if has_ring { run(|_, _, _| (), start) } else { run_with_epoll(|_, _, _| (), start) });
             heard.recv_timeout(Duration::from_secs(60)).expect("nothing was said in time")
         })
     }
@@ -981,6 +1007,31 @@ mod tests {
             here().buffers.borrow().made(Kind::Short) == before
         }
         assert_eq!(in_both(answer_all), [true; 2]);
+    }
+
+    #[test]
+    fn the_number_of_a_closed_listener_can_be_used_again() {
+        async fn use_again() -> usize {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let asked = here().ask(Ask::Accept(listener.as_raw_fd()), Keep::Nothing);
+            sleep(Duration::from_millis(5)).await;
+            asked.stop();
+            assert_eq!(poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await.0, -libc::ECANCELED);
+            drop(asked);
+            let (mut other, own) = UnixStream::pair().unwrap();
+            own.set_nonblocking(true).unwrap();
+            // This closes the listener and gives its number away.
+            // SAFETY: both are open, and nobody else has the listener.
+            let number = unsafe { libc::dup2(own.as_raw_fd(), listener.into_raw_fd()) };
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                other.write_all(b"What?").unwrap();
+                other
+            });
+            Socket::accepted(number).receive().await.unwrap().len()
+        }
+        assert_eq!(in_both(use_again), [5; 2]);
     }
 
     #[test]

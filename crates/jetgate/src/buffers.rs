@@ -1,8 +1,8 @@
 //! Buffers that all connections of a worker share. The kernel takes one only when bytes have arrived, so a connection that
 //! waits holds none.
 use crate::runtime::here;
-use io_uring::{Submitter, types::BufRingEntry};
-use std::{io, ptr, slice};
+use io_uring::types::BufRingEntry;
+use std::{io, os::fd::RawFd, ptr, slice};
 
 /// The most there can be of any kind. They are used in turn, so all of them should fit into the cache of the processor. If more
 /// connections than this have something at once, the kernel keeps it until it is their turn.
@@ -48,6 +48,18 @@ impl Kind {
     }
 }
 
+/// What the kernel wants to know about a list of buffers (`io_uring_buf_reg`), and the number of this request.
+#[repr(C)]
+struct Registered {
+    list: u64,
+    count: u32,
+    group: u16,
+    flags: u16,
+    rest: [u64; 3],
+}
+
+const REGISTER_BUFFERS: u32 = 22;
+
 struct Pool {
     /// Where the kernel finds the free ones. Without io_uring they are taken from its end.
     ring: *mut BufRingEntry,
@@ -62,18 +74,27 @@ struct Pool {
 
 pub struct Buffers {
     pools: [Pool; 3],
+    /// The ring that takes them, if there is one.
+    ring: Option<RawFd>,
 }
 
 impl Buffers {
-    /// Without a ring that takes them, `next` and `take` do. Only who `gets_datagrams` has buffers for them.
-    pub fn new(submitter: Option<&Submitter>, gets_datagrams: bool) -> io::Result<Self> {
-        let pool = |kind| if kind != Kind::Wide || gets_datagrams { Pool::new(submitter, kind) } else { Ok(Pool::NONE) };
-        let mut buffers = Self { pools: [pool(Kind::Short)?, pool(Kind::Long)?, pool(Kind::Wide)?] };
-        for kind in Kind::ALL {
-            let pool = &mut buffers.pools[kind as usize];
-            pool.add(kind, FIRST.min(pool.most));
-        }
+    /// Without a ring that takes them, `next` and `take` do. Those for datagrams have to be asked for.
+    pub fn new(ring: Option<RawFd>) -> io::Result<Self> {
+        let mut buffers = Self { pools: [Pool::NONE; 3], ring };
+        buffers.make(Kind::Short)?;
+        buffers.make(Kind::Long)?;
         Ok(buffers)
+    }
+
+    /// Sees to it that there are buffers of this kind.
+    pub fn make(&mut self, kind: Kind) -> io::Result<()> {
+        let pool = &mut self.pools[kind as usize];
+        if pool.most == 0 {
+            *pool = Pool::new(self.ring, kind)?;
+            pool.add(kind, FIRST);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -128,7 +149,7 @@ impl Buffers {
 impl Pool {
     const NONE: Self = Self { ring: ptr::null_mut(), tail: 0, memory: ptr::null_mut(), size: 0, count: 0, in_use: 0, most: 0 };
 
-    fn new(submitter: Option<&Submitter>, kind: Kind) -> io::Result<Self> {
+    fn new(ring: Option<RawFd>, kind: Kind) -> io::Result<Self> {
         let (size, most) = (kind.size(), kind.most());
         let length = most * (size + size_of::<BufRingEntry>());
         // SAFETY: a new mapping. Its pages take memory once they are used, and the ring in it is as large as it is said to be.
@@ -141,11 +162,14 @@ impl Pool {
             // A huge page would take the memory of hundreds of buffers for the first one.
             libc::madvise(memory, length, libc::MADV_NOHUGEPAGE);
             let memory = memory.cast::<u8>();
-            let ring = memory.add(most * size).cast::<BufRingEntry>();
-            if let Some(submitter) = submitter {
-                submitter.register_buf_ring_with_flags(ring as u64, most as u16, kind as u16, 0)?;
+            let list = memory.add(most * size).cast::<BufRingEntry>();
+            if let Some(ring) = ring {
+                let about = Registered { list: list as u64, count: most as u32, group: kind as u16, flags: 0, rest: [0; 3] };
+                if libc::syscall(libc::SYS_io_uring_register, ring, REGISTER_BUFFERS, &raw const about, 1) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
-            Ok(Self { ring, tail: 0, memory, size, count: 0, in_use: 0, most })
+            Ok(Self { ring: list, tail: 0, memory, size, count: 0, in_use: 0, most })
         }
     }
 

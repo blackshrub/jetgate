@@ -162,7 +162,7 @@ impl Control {
     }
 
     /// Sleeps. True if the work is to end.
-    fn wait(&self, time: Duration) -> bool {
+    pub fn wait(&self, time: Duration) -> bool {
         let wait = self.changed.wait_timeout_while(self.state(), time, |state| !state.stopped && !state.woken);
         let mut state = wait.unwrap_or_else(PoisonError::into_inner).0;
         state.woken = false;

@@ -5,24 +5,53 @@ use std::{
     cell::RefCell,
     fs::File,
     io::{self, Write},
-    path::Path,
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Lines are written together once there is so much of them, and at least every second.
 const TOGETHER: usize = 32 * 1024;
 
 pub struct Log {
+    path: PathBuf,
     format: Text,
-    file: File,
+    /// Those who write to the same place share it, also from one configuration to the next.
+    file: Arc<File>,
     is_json: bool,
 }
 
 impl Log {
-    pub fn open(path: &Path, format: Text) -> io::Result<Self> {
-        let file = File::options().append(true).create(true).open(path)?;
+    /// Opens a log. Whoever writes to the same one already goes on in the new file with this name, if there is a new one.
+    pub fn open(path: PathBuf, format: Text, before: &[Self]) -> io::Result<Self> {
         let is_json = matches!(format.0.first(), Some(Piece::Fixed(text)) if text.starts_with('{'));
-        Ok(Self { format, file, is_json })
+        let file = match before.iter().find(|log| log.path == path) {
+            Some(log) => {
+                log.reopen()?;
+                log.file.clone()
+            }
+            None => Arc::new(open(&path)?),
+        };
+        Ok(Self { path, format, file, is_json })
     }
+
+    /// Goes on in the file that has this name now. The old one was moved away, and somebody wants to pack it.
+    pub fn reopen(&self) -> io::Result<()> {
+        let new = open(&self.path)?;
+        // SAFETY: both are open. Whoever writes right now is done with one of them or the other.
+        match unsafe { libc::dup3(new.as_raw_fd(), self.file.as_raw_fd(), libc::O_CLOEXEC) } {
+            0.. => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn open(path: &Path) -> io::Result<File> {
+    File::options().append(true).create(true).open(path)
 }
 
 /// What to say about a log that cannot be written.
@@ -74,7 +103,7 @@ impl Lines {
 
 fn write(lines: &mut Vec<u8>, log: &Log) {
     // A full disk must not stop the server.
-    let _ = (&log.file).write_all(lines);
+    let _ = (&*log.file).write_all(lines);
     lines.clear();
 }
 

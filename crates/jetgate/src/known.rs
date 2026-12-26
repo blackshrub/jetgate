@@ -28,13 +28,12 @@ pub struct Visitor {
     /// Where it comes from, and the address that it reached.
     pub peer: SocketAddr,
     pub server: SocketAddr,
-    pub listener: usize,
+    pub door: usize,
     pub number: u64,
     pub requests: Cell<u64>,
     /// What is known about its encryption.
     pub secure: Option<Box<Secure>>,
-    /// The door is open for HTTP/3 too, and the main block of the site whose answers have said so last.
-    pub has_quic: bool,
+    /// The main block of the site whose answers have said last that HTTP/3 is there too.
     pub told_quic: Cell<usize>,
 }
 

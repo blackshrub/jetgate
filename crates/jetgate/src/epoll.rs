@@ -184,6 +184,11 @@ impl Work {
         }
     }
 
+    /// Whether others have the descriptor too, and may close it without a word: the sockets of a door belong to all of a server.
+    fn is_shared(&self) -> bool {
+        matches!(self.ask, Ask::Accept(_) | Ask::Datagrams(..) | Ask::Message(..))
+    }
+
     /// Goes on with it. Returns its last result, or nothing if it has to wait. `fired` is what epoll has said.
     fn go_on(&mut self, tag: u64, fired: u32, buffers: &mut Buffers, done: &mut Vec<Done>) -> Option<(i32, u32)> {
         match self.ask {
@@ -390,6 +395,9 @@ impl Epoll {
                     self.calls.remove(&(due, tag));
                 } else if let Some(watch) = self.watches.get_mut(work.wanted().0 as usize) {
                     watch.waiting.retain(|&other| other != tag);
+                    if work.is_shared() {
+                        self.leave(work.wanted().0);
+                    }
                 }
                 done.push((tag, -libc::ECANCELED, 0));
             }
@@ -426,10 +434,10 @@ impl Epoll {
 
     fn go_on(&mut self, tag: u64, buffers: &mut Buffers, done: &mut Vec<Done>) {
         let Some(work) = &mut self.works[tag as usize] else { return };
-        match work.go_on(tag, 0, buffers, done) {
-            Some((result, flags)) => self.finish(tag, result, flags, done),
-            None => self.wait(tag, done),
-        }
+        let Some((result, flags)) = work.go_on(tag, 0, buffers, done) else { return self.wait(tag, done) };
+        let shared = work.is_shared().then(|| work.wanted().0);
+        self.finish(tag, result, flags, done);
+        shared.into_iter().for_each(|descriptor| self.leave(descriptor));
     }
 
     fn finish(&mut self, tag: u64, result: i32, flags: u32, done: &mut Vec<Done>) {
@@ -476,10 +484,19 @@ impl Epoll {
         Ok(())
     }
 
+    /// Has epoll forget a shared descriptor when nobody waits for it. Once it is closed, the next one with this number must not
+    /// inherit anything.
+    fn leave(&mut self, descriptor: RawFd) {
+        if self.watches.get(descriptor as usize).is_some_and(|watch| watch.events != 0 && watch.waiting.is_empty()) {
+            let _ = self.look_for(descriptor, 0);
+            self.watches[descriptor as usize].events = 0;
+        }
+    }
+
     /// Goes on with what waits for a descriptor.
     fn fire(&mut self, descriptor: usize, fired: u32, buffers: &mut Buffers, done: &mut Vec<Done>) {
         let mut waiting = mem::take(&mut self.watches[descriptor].waiting);
-        let (mut is_wanted, mut wanted) = (false, 0);
+        let (mut is_wanted, mut is_shared, mut wanted) = (false, false, 0);
         waiting.retain(|&tag| {
             let Some(work) = &mut self.works[tag as usize] else { return false };
             let events = work.wanted().1;
@@ -488,6 +505,7 @@ impl Epoll {
                 return true;
             }
             is_wanted = true;
+            is_shared |= work.is_shared();
             let last = work.go_on(tag, fired, buffers, done);
             if let Some((result, flags)) = last {
                 self.finish(tag, result, flags, done);
@@ -499,6 +517,8 @@ impl Epoll {
             // Nobody waits for this any more, and epoll would say it again and again. Until then it costs nothing to leave it,
             // and mostly somebody waits for it again soon.
             let _ = self.look_for(descriptor as RawFd, wanted);
+        } else if is_shared {
+            self.leave(descriptor as RawFd);
         }
     }
 }

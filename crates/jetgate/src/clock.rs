@@ -1,6 +1,6 @@
 //! What time it is, and how dates are written.
 use crate::runtime::here;
-use std::{cell::RefCell, io::Write, mem};
+use std::{cell::RefCell, io::Write, mem, time::Duration};
 
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -15,6 +15,12 @@ pub fn now() -> u64 {
 pub fn since_1970() -> u64 {
     let now = read(libc::CLOCK_REALTIME);
     now.tv_sec as u64 * 1000 + now.tv_nsec as u64 / 1_000_000
+}
+
+/// How long the machine has been running, without the time that it was asleep.
+pub fn uptime() -> Duration {
+    let now = read(libc::CLOCK_MONOTONIC);
+    Duration::new(now.tv_sec as u64, now.tv_nsec as u32)
 }
 
 fn read(which: libc::clockid_t) -> libc::timespec {

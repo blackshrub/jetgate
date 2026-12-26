@@ -232,3 +232,22 @@ fn a_broken_hook_does_not_leave_the_others_asleep() {
     drop(fill);
     assert_eq!(calls.count(), 1);
 }
+
+#[test]
+fn a_store_changes_its_size() {
+    let site = Site::new(1 << 20, |_| ());
+    let body = vec![7; 20_000];
+    let fill = |number: usize| complete(site.fetch(&format!("/{number}"), "", NOW), 200, MINUTE, &body, NOW).is_some();
+    assert!((0..30).all(fill));
+    let before = site.store.numbers();
+    assert_eq!(before.pages, 30);
+    site.store.resize(300_000, std::time::Duration::from_secs(3600), NOW);
+    let after = site.store.numbers();
+    assert!(after.bytes <= 300_000 && (5..30).contains(&after.pages), "{} pages in {} bytes", after.pages, after.bytes);
+    // It takes new ones, but none that is too large for it now.
+    assert!(fill(100) && site.store.numbers().bytes <= 300_000);
+    assert!(complete(site.fetch("/large", "", NOW), 200, MINUTE, &[7; 60_000], NOW).is_none());
+    site.store.resize(1 << 20, std::time::Duration::from_secs(3600), NOW);
+    assert!((200..230).all(fill) && site.store.numbers().bytes > 600_000);
+    assert!(site.store.suits(4 << 20) && !site.store.suits(1 << 30));
+}

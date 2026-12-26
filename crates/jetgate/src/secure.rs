@@ -6,7 +6,7 @@ use config::{
 };
 use protocols::http3::Handshake;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt::Write,
     path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
@@ -18,17 +18,19 @@ use tls::{Certificate, Clients, Connection, Identity, Rules, Site, Sites, Tls, V
 /// A port that speaks TLS.
 pub struct Port {
     pub tls: Tls,
-    /// The number that each of its sites has in the configuration, and that of its main block.
+    /// The number that each of its sites has in the configuration, and the rules of each.
     sites: Vec<usize>,
-    areas: Vec<usize>,
+    rules: Vec<Arc<Rules>>,
+    /// The numbers of the main blocks of those that HTTP/3 can serve.
+    quic: HashSet<usize>,
 }
 
 /// All ports, and what is the same for them.
 pub struct Ports {
     /// One place for each listener.
     ports: Vec<Option<Arc<Port>>>,
-    /// Sites with the same number have the same rules.
-    rules: Vec<usize>,
+    /// Those of each site that somebody can ask for with TLS. Sites with the same rules share them.
+    rules: HashMap<usize, Arc<Rules>>,
     /// The names of each site that its certificate does not have. Nothing as long as the server still waits for the certificate.
     lacks: Vec<RwLock<Option<Vec<String>>>>,
     /// What the server says when an issuer of certificates checks its names.
@@ -40,8 +42,8 @@ pub struct Ports {
 /// What is known about an encrypted connection.
 #[derive(Clone)]
 pub struct Secure {
-    /// The site whose certificate the visitor has seen.
-    pub site: usize,
+    /// The rules of the site whose certificate the visitor has seen, at the time when it came.
+    rules: Arc<Rules>,
     pub name: Option<Box<str>>,
     pub version: &'static str,
     pub cipher: &'static str,
@@ -56,18 +58,19 @@ impl Ports {
     pub fn new(config: &Config, base: &Path, place: &dyn Fn(At) -> String) -> Result<Self, String> {
         let mut reader = Reader { base, files: HashMap::new(), problems: String::new(), notes: Vec::new() };
         let mut found: HashMap<usize, Site> = HashMap::new();
-        let mut kinds: Vec<Rules> = Vec::new();
-        let mut rules = vec![0; config.sites.len()];
+        let mut kinds: Vec<Arc<Rules>> = Vec::new();
+        let mut rules = HashMap::new();
         for target in config.listeners.iter().filter(|listener| listener.tls).flat_map(|listener| listener.hosts.all()) {
             let number = target.site;
             found.entry(number).or_insert_with(|| {
                 let site = reader.site(&config.sites[number].tls, place);
                 // Which protocols a site speaks says nothing about how strict it is.
                 let own = Rules { protocols: Vec::new(), ..site.rules.clone() };
-                rules[number] = kinds.iter().position(|known| *known == own).unwrap_or(kinds.len());
-                if rules[number] == kinds.len() {
-                    kinds.push(own);
+                let kind = kinds.iter().position(|known| **known == own).unwrap_or(kinds.len());
+                if kind == kinds.len() {
+                    kinds.push(Arc::new(own));
                 }
+                rules.insert(number, kinds[kind].clone());
                 site
             });
         }
@@ -97,10 +100,12 @@ impl Ports {
             let by_name = finder(hosts.clone(), places);
             match Sites::new(list, by_name) {
                 Ok(ready) => {
-                    let areas = sites.iter().map(|&number| config.sites[number].area.number).collect();
                     let answers = answers.clone();
                     let tls = Tls::new(ready.answering(move |name| answers.name(name)));
-                    ports.push(Some(Arc::new(Port { tls, sites, areas })));
+                    let has_quic = sites.iter().enumerate().filter(|(place, _)| tls.has_quic(*place));
+                    let quic = has_quic.map(|(_, &number)| config.sites[number].area.number).collect();
+                    let rules = sites.iter().map(|number| rules[number].clone()).collect();
+                    ports.push(Some(Arc::new(Port { tls, sites, rules, quic })));
                 }
                 Err((number, problem)) => {
                     reader.say(place(config.sites[sites[number]].tls.at), &problem);
@@ -134,9 +139,9 @@ impl Ports {
         lacks.as_ref().is_some_and(|lacks| !lacks.iter().any(|lack| lack.as_bytes().eq_ignore_ascii_case(name)))
     }
 
-    /// Whether somebody who was let in at one site may also ask for the other one. The rules of the second could be stricter.
-    pub fn fits(&self, one: usize, other: usize) -> bool {
-        self.rules[one] == self.rules[other]
+    /// Whether somebody who was let in may also ask for this site. Its rules could be stricter, or could have become so.
+    pub fn fits(&self, secure: &Secure, site: usize) -> bool {
+        self.rules.get(&site).is_some_and(|rules| Arc::ptr_eq(rules, &secure.rules) || **rules == *secure.rules)
     }
 }
 
@@ -197,12 +202,12 @@ impl<'a> Reader<'a> {
 impl Port {
     /// Whether HTTP/3 can serve any of its sites.
     pub fn has_quic(&self) -> bool {
-        (0..self.sites.len()).any(|site| self.tls.has_quic(site))
+        !self.quic.is_empty()
     }
 
     /// Whether it can serve the site with this main block.
     pub fn serves_with_quic(&self, area: usize) -> bool {
-        self.areas.iter().position(|&own| own == area).is_some_and(|site| self.tls.has_quic(site))
+        self.quic.contains(&area)
     }
 }
 
@@ -210,7 +215,7 @@ impl Secure {
     /// The same for a visitor who speaks HTTP/3, which always has the newest TLS and asks nobody for a certificate.
     pub fn with_quic(handshake: Handshake, port: &Port) -> Self {
         Self {
-            site: port.sites[port.tls.quic_site(handshake.name.as_deref())],
+            rules: port.rules[port.tls.quic_site(handshake.name.as_deref())].clone(),
             name: handshake.name,
             version: "TLSv1.3",
             cipher: handshake.cipher.map_or("", tls::cipher_name),
@@ -222,7 +227,7 @@ impl Secure {
 
     pub fn new(connection: &Connection, port: &Port) -> Self {
         Self {
-            site: port.sites[connection.site()],
+            rules: port.rules[connection.site()].clone(),
             name: connection.server_name().map(Into::into),
             version: connection.version_name(),
             cipher: connection.cipher_name(),

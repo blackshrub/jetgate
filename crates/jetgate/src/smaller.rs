@@ -52,7 +52,7 @@ pub struct Smaller {
     /// More types than those that are texts anyway.
     types: Vec<String>,
     /// What the answers of each kind have in common. Nothing if nobody wants to know.
-    learned: Option<[OnceLock<Arc<Learned>>; 3]>,
+    learned: Option<Arc<[OnceLock<Arc<Learned>>; 3]>>,
     learner: Arc<Learner>,
 }
 
@@ -82,14 +82,15 @@ impl TextKind {
 const FIXED: [&[u8]; 6] = [b"content-encoding", b"cache-control", b"digest", b"repr-digest", b"content-md5", b"content-digest"];
 
 impl Smaller {
-    /// Nothing if all answers stay as they are.
-    pub fn new(how: &Compress, learner: &Arc<Learner>) -> Option<Self> {
+    /// Nothing if all answers stay as they are. `before` is what was here with the last configuration, if it was the same.
+    pub fn new(how: &Compress, learner: &Arc<Learner>, before: Option<&Self>) -> Option<Self> {
         let levels = [how.zstd, how.brotli, how.gzip];
         let is_on = Coding::ALL.into_iter().filter(|&coding| levels[coding as usize].is_some());
         let offered = is_on.fold(Codings::NONE, Codings::with);
         let (levels, types) = (levels.map(Option::unwrap_or_default), how.types.clone());
         let shares = |coding: Coding| offered.has(coding) && coding.shares(levels[coding as usize]);
-        let learned = (how.learn && Coding::ALL.into_iter().any(shares)).then(Default::default);
+        let known = before.and_then(|before| before.learned.clone());
+        let learned = (how.learn && Coding::ALL.into_iter().any(shares)).then(|| known.unwrap_or_default());
         // Something that is empty must stay empty.
         let least = (how.least as u64).max(1);
         (!offered.is_empty()).then(|| Self { offered, levels, least, types, learned, learner: learner.clone() })

@@ -17,7 +17,7 @@ use protocols::{
     http3::{Arrival, Body, Endpoint, Handler, Limits, Map, Stream},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::VecDeque,
     future::poll_fn,
     mem,
@@ -37,22 +37,55 @@ const SLACK: Duration = Duration::from_millis(1);
 /// So much of a request's body is brought at once.
 const PIECE: usize = 64 * 1024;
 
-struct Shared {
+/// What takes and sends the datagrams of a door.
+pub struct Shared {
     http: RefCell<Endpoint<Guest>>,
     streams: RefCell<Map<Stream, Rc<streams::Stream>>>,
     /// Rings when there may be something to send.
     bell: Bell,
+    state: Cell<State>,
+    /// The task that takes the datagrams.
+    receiver: Cell<u32>,
 }
 
-/// Serves everybody who comes in through this socket.
-pub fn start(socket: OwnedFd, door: usize, tls: Arc<ServerConfig>, times: &Times, worker: usize, secret: [u8; 32]) {
-    let limits = Limits { extended_connect: true, idle: times.idle, head: times.head, ..Limits::default() };
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Open,
+    /// Nobody new gets in, and the others leave when they have their answers.
+    Leaving,
+    /// All of them have left.
+    Over,
+}
+
+fn limits(times: &Times) -> Limits {
+    Limits { extended_connect: true, idle: times.idle, head: times.head, ..Limits::default() }
+}
+
+/// Serves everybody who comes in through this socket, until its door is closed.
+pub fn start(
+    socket: Arc<OwnedFd>,
+    door: usize,
+    tls: Arc<ServerConfig>,
+    times: &Times,
+    worker: usize,
+    secret: [u8; 32],
+) -> Option<Rc<Shared>> {
+    if let Err(e) = here().make_buffers(Kind::Wide) {
+        eprintln!("a worker goes without HTTP/3, because there is no memory for it: {e}");
+        return None;
+    }
     // It only fails without the cipher that the first packets need, and ours always has that one.
-    let Ok(http) = Endpoint::new(tls, limits, worker as u8, secret) else { return };
-    let shared = Rc::new(Shared { http: RefCell::new(http), streams: RefCell::default(), bell: Bell::default() });
-    let socket = Rc::new(socket);
-    here().spawn(receive(shared.clone(), socket.clone(), News::new(door)));
-    here().spawn(send(shared, socket, News::new(door)));
+    let http = Endpoint::new(tls, limits(times), worker as u8, secret).ok()?;
+    let shared = Rc::new(Shared {
+        http: RefCell::new(http),
+        streams: RefCell::default(),
+        bell: Bell::default(),
+        state: Cell::new(State::Open),
+        receiver: Cell::default(),
+    });
+    shared.receiver.set(here().spawn(receive(shared.clone(), socket.clone(), News::new(door))));
+    here().spawn(send(shared.clone(), socket, News::new(door)));
+    Some(shared)
 }
 
 /// What the endpoint has to tell while nobody else can use it.
@@ -93,12 +126,18 @@ impl Handler for News {
     }
 }
 
-/// Takes in datagrams for as long as the worker runs.
-async fn receive(shared: Rc<Shared>, socket: Rc<OwnedFd>, mut news: News) {
-    loop {
+/// Takes in datagrams until all clients have left.
+async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
+    while !shared.is_over() {
         let asked = here().ask(Ask::Datagrams(socket.as_raw_fd(), datagram::shape()), Keep::Nothing);
         let error = loop {
-            let (result, flags) = poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await;
+            let (result, flags) = poll_fn(|_| {
+                if shared.is_over() {
+                    asked.stop();
+                }
+                asked.next().map_or(Poll::Pending, Poll::Ready)
+            })
+            .await;
             let buffer = received(result, flags);
             if let Some(batch) = datagram::read(&buffer) {
                 shared.take(&batch, &mut news);
@@ -127,7 +166,7 @@ async fn receive(shared: Rc<Shared>, socket: Rc<OwnedFd>, mut news: News) {
 }
 
 /// Sends what the endpoint has to say, and calls it when a time is up.
-async fn send(shared: Rc<Shared>, socket: Rc<OwnedFd>, news: News) {
+async fn send(shared: Rc<Shared>, socket: Arc<OwnedFd>, news: News) {
     let mut sender =
         Sender { shared, socket, news, under_way: VecDeque::new(), spare: Vec::new(), most: DATAGRAMS, call: None, is_last_turn: false };
     poll_fn(|_| sender.go_on()).await
@@ -135,7 +174,7 @@ async fn send(shared: Rc<Shared>, socket: Rc<OwnedFd>, news: News) {
 
 struct Sender {
     shared: Rc<Shared>,
-    socket: Rc<OwnedFd>,
+    socket: Arc<OwnedFd>,
     news: News,
     under_way: VecDeque<Asked>,
     /// Messages that have left, for the next ones.
@@ -158,6 +197,11 @@ impl Sender {
         }
         self.is_last_turn = false;
         let now = Instant::now();
+        let is_closed = server::is_closed_for_quic(self.news.door);
+        if is_closed && self.shared.state.get() == State::Open {
+            self.shared.state.set(State::Leaving);
+            self.shared.http.borrow_mut().shutdown(now);
+        }
         let is_called = self.call.as_ref().is_some_and(|(_, asked)| asked.has_result());
         if is_called {
             self.call = None;
@@ -168,6 +212,13 @@ impl Sender {
         }
         self.collect();
         self.dispatch(now);
+        if is_closed && self.under_way.is_empty() && self.shared.http.borrow().is_idle() {
+            self.shared.state.set(State::Over);
+            // Nobody calls it any more. Visitors who are known to it would count as if they were here.
+            self.shared.http.borrow_mut().clear();
+            here().wake(self.shared.receiver.get());
+            return Poll::Ready(());
+        }
         self.look_later(now);
         if self.under_way.is_empty() && (is_called || self.call.is_none()) {
             // It has been quiet for a while.
@@ -223,6 +274,23 @@ impl Sender {
 }
 
 impl Shared {
+    /// Those who come from now on get these certificates and times.
+    pub fn renew(&self, tls: Arc<ServerConfig>, times: &Times) {
+        // It fails for the same reason as above, and so never.
+        if self.http.borrow_mut().reload(tls, limits(times)).is_ok() {
+            self.state.set(State::Open);
+        }
+    }
+
+    /// Has it see whether its door is still open.
+    pub fn ring(&self) {
+        self.bell.ring();
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.state.get() == State::Over
+    }
+
     /// Takes in what one client has sent.
     fn take(self: &Rc<Self>, batch: &datagram::Batch, news: &mut News) {
         let now = Instant::now();

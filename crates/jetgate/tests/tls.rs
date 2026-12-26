@@ -119,6 +119,38 @@ fn each_site_has_its_own_certificate_and_rules() {
 }
 
 #[test]
+fn a_new_certificate_is_used_after_a_change() {
+    let config =
+        |word: &str| format!("site.test {{\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200 {word}\n}}\n");
+    let trusting = client(false, false);
+    let shown = |stream: &Stream| stream.get_ref().conn.peer_certificates().unwrap()[0].as_ref().to_vec();
+    let mut server = Server::with(&config("one"), &certificates());
+    let mut before = visit(&server, "site.test", &trusting);
+    assert_eq!(ask(&mut before, "/", "").2, b"one");
+    // Another certificate for the same name is in the same files now.
+    let (chain, key) = signed_again("site.test");
+    fs::write(server.folder.join("a.pem"), chain).unwrap();
+    assert!(!server.change(&config("two")).0, "the key belongs to the certificate before");
+    assert_eq!(ask(&mut before, "/", "").2, b"one");
+    fs::write(server.folder.join("a.key"), key).unwrap();
+    assert_eq!(server.change(&config("two")), (true, server.say("reload").1));
+    let mut after = visit(&server, "site.test", &client(false, false));
+    assert_eq!((ask(&mut after, "/", "").2, ask(&mut before, "/", "").2), (b"two".to_vec(), b"two".to_vec()));
+    assert_ne!(shown(&before), shown(&after));
+    // Whoever knows the server from before goes on without another whole handshake.
+    let mut again = visit(&server, "site.test", &trusting);
+    assert_eq!(ask(&mut again, "/", "").2, b"two");
+    assert_eq!(again.get_ref().conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
+
+    // Each of them gets its answer at the end, and a word that it is over.
+    server.signal(libc::SIGTERM);
+    for mut stream in [before, after, again] {
+        assert_eq!(stream.read(&mut [0; 9]).unwrap(), 0);
+    }
+    assert_eq!(server.ended().0, Some(0));
+}
+
+#[test]
 fn an_old_line_of_nginx_does_not_take_the_safe_key_exchange_away() {
     let authority = authority();
     let site = "listen 127.0.0.1:0 ssl; ssl_certificate a.pem; ssl_certificate_key a.key; return 200 \"$ssl_curve $ssl_protocol\";";

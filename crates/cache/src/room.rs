@@ -9,7 +9,7 @@ pub const PIECE: u64 = 64;
 
 #[derive(Debug)]
 pub struct Budget {
-    pub limit: u64,
+    limit: AtomicU64,
     used: AtomicU64,
     /// Taken by pages that nobody has asked for a second time.
     pub(crate) newcomers: AtomicU64,
@@ -24,16 +24,26 @@ pub struct Room {
 
 impl Budget {
     pub fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { limit, used: AtomicU64::new(0), newcomers: AtomicU64::new(0) })
+        Arc::new(Self { limit: AtomicU64::new(limit), used: AtomicU64::new(0), newcomers: AtomicU64::new(0) })
     }
 
     pub fn used(&self) -> u64 {
         self.used.load(Relaxed)
     }
 
+    pub fn limit(&self) -> u64 {
+        self.limit.load(Relaxed)
+    }
+
+    /// What is in use already stays, also if that is more.
+    pub fn change(&self, limit: u64) {
+        self.limit.store(limit, Relaxed);
+    }
+
     /// None: that would be more than the limit.
     pub fn take(self: &Arc<Self>, bytes: u64) -> Option<Room> {
-        let more = |used: u64| used.checked_add(bytes).filter(|sum| *sum <= self.limit);
+        let limit = self.limit();
+        let more = |used: u64| used.checked_add(bytes).filter(|sum| *sum <= limit);
         self.used.fetch_update(Relaxed, Relaxed, more).ok()?;
         Some(Room { budget: self.clone(), bytes })
     }

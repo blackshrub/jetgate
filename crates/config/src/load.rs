@@ -570,6 +570,11 @@ impl Loader {
                 _ => self.needs(line, Some(word), "a number").unwrap_or_default(),
             },
             ("user", Some(word)) => self.config.user = Some((word.text.clone(), words.get(1).map(|word| word.text.clone()))),
+            ("pid-file", Some(word)) => self.config.pid_file = Some(PathBuf::from(&word.text)),
+            ("finish-within", Some(word)) => match time(&word.text) {
+                Some(time) => self.config.finish = Some(time),
+                None => self.needs(line, Some(word), "a time").unwrap_or_default(),
+            },
             ("dns", Some(_)) => {
                 for word in words {
                     match address(&word.text, Some(53)) {
@@ -602,9 +607,10 @@ impl Loader {
                 self.config.caches.push(CacheStore { name: name.text.clone(), size, idle });
             }
             ("certificates", Some(_)) => self.certificates(line),
-            ("workers" | "user" | "dns" | "group" | "map" | "log-format" | "cache-store" | "certificates", None) => {
-                self.needs(line, None, "more words").unwrap_or_default()
-            }
+            (
+                "workers" | "user" | "pid-file" | "finish-within" | "dns" | "group" | "map" | "log-format" | "cache-store" | "certificates",
+                None,
+            ) => self.needs(line, None, "more words").unwrap_or_default(),
             (name, _) if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Site) => {
                 let own = as_written(&line.words, false);
                 let fix = Fix::Line(format!("example.com {{\n    {own}\n    files /var/www\n}}"));

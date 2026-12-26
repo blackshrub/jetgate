@@ -168,6 +168,19 @@ impl Client {
         }
     }
 
+    /// Waits until the server has ended the connection, because nobody is served any more, and for no other reason.
+    #[track_caller]
+    fn end(&mut self) {
+        let start = Instant::now();
+        while self.left.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the connection stays");
+            self.step();
+        }
+        // H3_NO_ERROR
+        let is_fine = matches!(&self.left, Some(ConnectionError::ApplicationClosed(close)) if close.error_code == VarInt::from_u32(0x100));
+        assert!(is_fine, "{:?}", self.left);
+    }
+
     fn start(&mut self, fields: &[(&str, &str)], is_whole: bool) -> StreamId {
         let stream = self.quic.streams().open(Dir::Bi).unwrap();
         let mut block = Vec::new();
@@ -478,6 +491,56 @@ fn without_the_port_there_is_no_http3() {
     );
     has(&said, &[&line, &format!("listening on {address}\n")]);
     assert_eq!(told(&server, "site.test", &["site.test"]), [None]);
+}
+
+#[test]
+fn a_connection_outlives_a_change_and_ends_with_its_answers() {
+    let application = Application::start();
+    let app = application.address;
+    let site = |more: &str, word: &str| {
+        format!(
+            "site.test {{\nlisten 127.0.0.1:0 tls\nrules off\ncertificate a.pem a.key\n{more}\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n}}\n"
+        )
+    };
+    for has_ring in [true, false] {
+        let mut server = Server::begin(&site("", "one"), &certificates(), has_ring);
+        // Several, so that each worker has some.
+        let mut clients: Vec<_> = (0..6).map(|_| Client::new(&server)).collect();
+        let slow: Vec<_> = clients.iter_mut().map(|client| client.get("/slow/300")).collect();
+        clients.iter_mut().for_each(|client| assert_eq!(client.text("/"), "one"));
+        assert!(server.change(&site("", "two")).0);
+        for (client, slow) in clients.iter_mut().zip(slow) {
+            assert_eq!(client.text("/"), "two");
+            assert_eq!(client.answer(slow).body, b"slow");
+        }
+        assert_eq!(Client::new(&server).text("/"), "two");
+
+        // Without HTTP/3 everybody leaves, after the answers.
+        let slow: Vec<_> = clients.iter_mut().map(|client| client.get("/slow/200")).collect();
+        clients.iter_mut().for_each(|client| assert_eq!(client.text("/"), "two"));
+        assert!(server.change(&site("http3 off", "three")).0);
+        for (client, slow) in clients.iter_mut().zip(slow) {
+            assert_eq!(client.answer(slow).body, b"slow");
+            client.end();
+        }
+        assert_eq!(told(&server, "site.test", &["site.test"]), [None]);
+
+        // It comes back at the same port.
+        let (is_done, said) = server.change(&site("", "four"));
+        assert!(is_done, "{said}");
+        assert!(told(&server, "site.test", &["site.test"])[0].is_some());
+        let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
+        assert_eq!((client.text("/"), idle.text("/")), ("four".to_owned(), "four".to_owned()));
+
+        // At the end of the server, whoever has asked for something gets it.
+        let slow = client.get("/slow/500");
+        client.step();
+        server.signal(libc::SIGQUIT);
+        idle.end();
+        assert_eq!(client.answer(slow).body, b"slow");
+        client.end();
+        assert_eq!(server.ended().0, Some(0));
+    }
 }
 
 #[test]

@@ -20,8 +20,8 @@ pub struct Store(Arc<Inner>);
 
 pub struct Inner {
     pub budget: Arc<Budget>,
-    pub idle: u64,
-    pub page_limit: u64,
+    idle: AtomicU64,
+    page_limit: AtomicU64,
     mixer: RandomState,
     parts: Box<[Part]>,
     changes: Box<[Arc<Changes>]>,
@@ -115,6 +115,11 @@ enum How {
     Alone,
 }
 
+/// So many parts share the work, so that those who want something seldom wait for each other.
+fn parts_for(bytes: u64) -> usize {
+    (bytes >> 20).clamp(1, 256).next_power_of_two() as usize
+}
+
 impl Store {
     /// Never takes more than `bytes`, all together, and forgets what nobody has asked for within `idle`.
     pub fn new(bytes: u64, idle: Duration) -> Self {
@@ -123,7 +128,7 @@ impl Store {
 
     /// Pages that take more than `page` are not kept.
     pub fn with_page_limit(bytes: u64, idle: Duration, page: u64) -> Self {
-        let parts = (bytes >> 20).clamp(1, 256).next_power_of_two() as usize;
+        let parts = parts_for(bytes);
         let notes = (bytes as usize / parts / 4096).clamp(64, 1 << 16) / 4 * 4;
         let budget = Budget::new(bytes);
         let changes: Box<[_]> = (0..parts).map(|_| Arc::<Changes>::default()).collect();
@@ -132,8 +137,21 @@ impl Store {
         // The tables of the store itself. Never given back.
         std::mem::forget(budget.take(((size_of::<Part>() + notes * size_of::<Note>()) * parts + LANES * size_of::<Lane>()) as u64));
         let (hand, serial) = (AtomicUsize::new(0), AtomicU64::new(0));
-        let (idle, mixer) = (millis(idle), RandomState::new());
-        Self(Arc::new(Inner { budget, idle, page_limit: page, mixer, parts: all, changes, lanes, hand, serial }))
+        let (idle, page_limit, mixer) = (AtomicU64::new(millis(idle)), AtomicU64::new(page), RandomState::new());
+        Self(Arc::new(Inner { budget, idle, page_limit, mixer, parts: all, changes, lanes, hand, serial }))
+    }
+
+    /// Whether it works well with so many bytes too. What it finds its pages with was made for those that it had first.
+    pub fn suits(&self, bytes: u64) -> bool {
+        parts_for(bytes) <= self.0.parts.len() * 8
+    }
+
+    /// From now on the store has these limits. If it becomes smaller, the oldest pages go.
+    pub fn resize(&self, bytes: u64, idle: Duration, now: u64) {
+        self.0.budget.change(bytes);
+        self.0.idle.store(millis(idle), Relaxed);
+        self.0.page_limit.store(bytes / 8, Relaxed);
+        drop(self.0.make_room(0, now));
     }
 
     pub(crate) fn number(&self, key: &[u8]) -> u64 {
@@ -169,7 +187,7 @@ impl Store {
         }
         let errand = self.errand(ask, self.0.mixer.hash_one(ask.key));
         let mut shard = self.0.part(errand.number).write();
-        let alone = shard.note(errand.number, now, errand.store.idle).alone;
+        let alone = shard.note(errand.number, now, errand.store.idle()).alone;
         errand.start(&mut shard, Task { form: 0, old: None, regular: false, alone }, now)
     }
 
@@ -201,7 +219,7 @@ impl Store {
 
     /// Frees the memory of pages nobody has asked for within `idle`. The server calls it every few seconds.
     pub fn sweep(&self, now: u64) {
-        let before = now.saturating_sub(self.0.idle);
+        let before = now.saturating_sub(self.0.idle());
         for part in &self.0.parts {
             let mut more = true;
             while more {
@@ -290,7 +308,7 @@ impl Inner {
         for _ in 0..3 {
             let shard = part.read();
             let names = match shard.look(number, key, form) {
-                Look::Page(page) if page.stored.is_fresh(now) && !page.is_idle(now, self.idle) => {
+                Look::Page(page) if page.stored.is_fresh(now) && !page.is_idle(now, self.idle()) => {
                     page.touch(now);
                     let stored = page.stored.clone();
                     drop(shard);
@@ -307,6 +325,14 @@ impl Inner {
         None
     }
 
+    pub fn idle(&self) -> u64 {
+        self.idle.load(Relaxed)
+    }
+
+    pub fn page_limit(&self) -> u64 {
+        self.page_limit.load(Relaxed)
+    }
+
     /// Pushes out old pages until there is room. None: what is left is in use, or not enough.
     pub fn make_room(&self, bytes: u64, now: u64) -> Option<Room> {
         loop {
@@ -314,8 +340,9 @@ impl Inner {
                 return Some(room);
             }
             // Newcomers have a tenth of the store. So a robot that reads every page once cannot push out the regulars.
-            let crowded = self.budget.newcomers.load(Relaxed) > self.budget.limit / 10;
-            if bytes > self.budget.limit || !(self.push_out(!crowded, now) || self.push_out(crowded, now)) {
+            let limit = self.budget.limit();
+            let crowded = self.budget.newcomers.load(Relaxed) > limit / 10;
+            if bytes > limit || !(self.push_out(!crowded, now) || self.push_out(crowded, now)) {
                 return None;
             }
         }
@@ -351,7 +378,7 @@ impl Errand {
             form = store.form(names.clone(), &self.head);
         }
         let old = match shard.look(self.number, &self.key, &form) {
-            Look::Page(page) if !page.is_idle(now, store.idle) => {
+            Look::Page(page) if !page.is_idle(now, store.idle()) => {
                 page.touch(now);
                 Some(page.stored.clone())
             }
@@ -361,7 +388,7 @@ impl Errand {
             store.lane().hits.fetch_add(1, Relaxed);
             return Found::Fresh(page.clone());
         }
-        let note = shard.note(self.number, now, store.idle);
+        let note = shard.note(self.number, now, store.idle());
         if old.is_none() && matches!(how, How::First | How::New) {
             note.count = note.count.saturating_add(1);
         }

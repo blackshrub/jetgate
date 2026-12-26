@@ -31,10 +31,15 @@ pub fn wake() {
 /// A worker has nothing left to do. The last one gives back what all of them have kept, because now nobody has to wait for that.
 pub fn rest() {
     if AWAKE.fetch_sub(1, Relaxed) == 1 {
-        #[cfg(target_env = "gnu")]
-        // SAFETY: only memory that is free goes back.
-        unsafe {
-            libc::malloc_trim(0)
-        };
+        trim();
     }
+}
+
+/// Gives back what is free.
+pub fn trim() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: only memory that is free goes back.
+    unsafe {
+        libc::malloc_trim(0)
+    };
 }

@@ -8,9 +8,12 @@ use rustls::{
 };
 use std::{
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
 };
 
 const NAMES: [&str; 3] = ["site.test", "other.test", "visitor"];
@@ -18,37 +21,74 @@ const NAMES: [&str; 3] = ["site.test", "other.test", "visitor"];
 /// Our own authority.
 pub struct Authority {
     pub root: String,
+    /// Those that sign for it, with their key.
+    middle: (String, String),
     /// A chain and a key for each name.
     pub signed: Vec<(String, String)>,
+}
+
+/// Where it makes certificates. It is empty at first.
+struct Desk(PathBuf);
+
+const NEW: &str = "req -config conf -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256";
+
+impl Desk {
+    fn new() -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("authority-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("conf"), "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
+        Self(folder)
+    }
+
+    fn openssl(&self, line: &str) {
+        let result = Command::new("openssl").current_dir(&self.0).args(line.split(' ')).output().expect("openssl is needed for this test");
+        assert!(result.status.success(), "openssl {line}: {}", String::from_utf8_lossy(&result.stderr));
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.0.join(name)).unwrap()
+    }
+
+    /// A chain and a key for this name.
+    fn sign(&self, name: &str) -> (String, String) {
+        fs::write(self.0.join("names"), format!("subjectAltName=DNS:{name}\nbasicConstraints=critical,CA:FALSE\n")).unwrap();
+        self.openssl(&format!("{NEW} -subj /CN={name} -keyout {name}.key -out {name}.csr"));
+        self.openssl(&format!("x509 -req -in {name}.csr -CA middle -CAkey middle.key -CAcreateserial -days 30 -extfile names -out {name}"));
+        (self.read(name) + &self.read("middle"), self.read(&format!("{name}.key")))
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 pub fn authority() -> &'static Authority {
     static MADE: OnceLock<Authority> = OnceLock::new();
     MADE.get_or_init(|| {
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("authority-{}", std::process::id()));
-        fs::create_dir_all(&folder).unwrap();
-        let openssl = |line: &str| {
-            let result =
-                Command::new("openssl").current_dir(&folder).args(line.split(' ')).output().expect("openssl is needed for this test");
-            assert!(result.status.success(), "openssl {line}: {}", String::from_utf8_lossy(&result.stderr));
-        };
-        fs::write(folder.join("conf"), "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
-        fs::write(folder.join("ca"), "basicConstraints=critical,CA:TRUE\n").unwrap();
-        let new = "req -config conf -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256";
-        openssl(&format!("{new} -x509 -days 30 -subj /CN=Root -addext basicConstraints=critical,CA:TRUE -keyout root.key -out root"));
-        openssl(&format!("{new} -subj /CN=Middle -keyout middle.key -out middle.csr"));
-        openssl("x509 -req -in middle.csr -CA root -CAkey root.key -CAcreateserial -days 30 -extfile ca -out middle");
-        let read = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
-        let sign = |name: &&str| {
-            fs::write(folder.join("names"), format!("subjectAltName=DNS:{name}\nbasicConstraints=critical,CA:FALSE\n")).unwrap();
-            openssl(&format!("{new} -subj /CN={name} -keyout {name}.key -out {name}.csr"));
-            openssl(&format!("x509 -req -in {name}.csr -CA middle -CAkey middle.key -CAcreateserial -days 30 -extfile names -out {name}"));
-            (read(name) + &read("middle"), read(&format!("{name}.key")))
-        };
-        let made = Authority { signed: NAMES.iter().map(sign).collect(), root: read("root") };
-        fs::remove_dir_all(folder).unwrap();
-        made
+        let desk = Desk::new();
+        fs::write(desk.0.join("ca"), "basicConstraints=critical,CA:TRUE\n").unwrap();
+        desk.openssl(&format!("{NEW} -x509 -days 30 -subj /CN=Root -addext basicConstraints=critical,CA:TRUE -keyout root.key -out root"));
+        desk.openssl(&format!("{NEW} -subj /CN=Middle -keyout middle.key -out middle.csr"));
+        desk.openssl("x509 -req -in middle.csr -CA root -CAkey root.key -CAcreateserial -days 30 -extfile ca -out middle");
+        Authority {
+            signed: NAMES.iter().map(|name| desk.sign(name)).collect(),
+            root: desk.read("root"),
+            middle: (desk.read("middle"), desk.read("middle.key")),
+        }
     })
+}
+
+/// Another chain and key for a name that has one.
+pub fn signed_again(name: &str) -> (String, String) {
+    let desk = Desk::new();
+    let (chain, key) = &authority().middle;
+    fs::write(desk.0.join("middle"), chain).unwrap();
+    fs::write(desk.0.join("middle.key"), key).unwrap();
+    desk.sign(name)
 }
 
 /// A client that trusts our authority. It can have a certificate of its own.

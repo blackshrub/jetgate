@@ -669,9 +669,16 @@ fn shutdown() {
     let mut pair = Pair::new(Limits::default(), 0);
     let id = pair.ask(GET, true);
     let stream = pair.request().0;
-    pair.server.shutdown();
+    pair.server.shutdown(pair.now);
+    // What the client asks before it hears of it gets an answer.
+    let soon = pair.ask(GET, true);
+    let next = pair.request().0;
+    pair.server.respond(next, 204, NONE, true);
     pair.run();
-    assert!(pair.got.values().any(|(bytes, _)| bytes.ends_with(&[7, 1, 4])));
+    assert_eq!((pair.frames(soon).len(), pair.resets.get(&soon)), (1, None));
+    let said = |pair: &Pair, last: &[u8]| pair.got.values().any(|(bytes, _)| bytes.ends_with(last));
+    let first = [&[7, 8][..], &0xffff_ffff_ffff_fffc_u64.to_be_bytes()].concat();
+    assert!(said(&pair, &[&first[..], &[7, 1, 8]].concat()));
     let late = pair.ask(GET, true);
     pair.run();
     assert_eq!(pair.heard(), []);

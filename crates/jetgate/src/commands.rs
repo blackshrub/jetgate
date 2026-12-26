@@ -1,5 +1,5 @@
 //! What the command line asks for.
-use crate::{USUAL, epoll, fail, log, net, read, setup::Live};
+use crate::{USUAL, control::Server, epoll, fail, keeper, log, net, rights::Rights, setup::Live};
 use config::{
     model::Address,
     report::{self, Checked},
@@ -61,17 +61,43 @@ With a name, only those that have to do with it: jetgate values client",
     ),
     ("help", "[COMMAND]", "Shows this list, or more about one command.", Now(help)),
     ("version", "", "Says which version this is. More about it and this machine: jetgate -V", Now(|_| tell(&format!("{VERSION}\n")))),
-    ("reload", "", "Takes over a changed configuration while visitors stay connected.", Later(AGAIN)),
+    (
+        "reload",
+        "[PATH]",
+        "Takes over a changed configuration while visitors stay connected.
+If something is wrong with it, this says what, and the server goes on as before.
+PATH is only needed if several servers run: it is the configuration of the one that is meant.",
+        Now(|asked| order(asked, "reload")),
+    ),
     ("restart", "", "Ends the running server and starts it again.", Later(AGAIN)),
-    ("stop", "", "Ends the running server.", Later(END)),
-    ("quit", "", "Ends the running server once its visitors have their answers.", Later(END)),
+    (
+        "stop",
+        "[PATH]",
+        "Ends the running server.
+Nobody gets in any more, and whoever is there has 5 seconds for the rest of an answer. It comes back when the server is gone.",
+        Now(|asked| order(asked, "stop")),
+    ),
+    (
+        "quit",
+        "[PATH]",
+        "Ends the running server once its visitors have their answers.
+It takes as long as \"finish-within\" in the configuration allows. Say \"jetgate stop\" to be done sooner.",
+        Now(|asked| order(asked, "quit")),
+    ),
     (
         "reopen",
-        "",
-        "Opens the logs again after they were moved.",
-        Later("Today, write \"copytruncate\" into the file of logrotate, and jetgate goes on in the same log."),
+        "[PATH]",
+        "Opens the logs again after they were moved.
+In a file of logrotate it stands behind postrotate, and \"delaycompress\" is not needed: once this is done, nobody writes to the old file.",
+        Now(|asked| order(asked, "reopen")),
     ),
-    ("status", "", "Says how the running server is.", Later("Today, see whether it runs with: pgrep -a jetgate")),
+    (
+        "status",
+        "[PATH]",
+        "Says how the running server is.
+The answer is 0 if it runs, and 3 if it does not.",
+        Now(|asked| order(asked, "status")),
+    ),
     (
         "convert",
         "[PATH]",
@@ -100,8 +126,6 @@ With a name, only those that have to do with it: jetgate values client",
 
 const AGAIN: &str =
     "Today, look at the configuration with \"jetgate check\", end the server with \"pkill -x jetgate\", and start it again.";
-const END: &str = "Today, end it with: pkill -x jetgate";
-
 /// What nginx has behind `-s`.
 const SIGNALS: &[&str] = &["reload", "quit", "stop", "reopen"];
 
@@ -128,18 +152,36 @@ struct Asked {
     json: bool,
 }
 
+/// Where a configuration is, and what the command line says about it.
+pub struct Place {
+    pub path: PathBuf,
+    /// The folder behind `-p`.
+    folder: Option<PathBuf>,
+    /// Lines that count before those of the files.
+    given: String,
+}
+
 /// A configuration that was read.
-struct Found {
-    path: PathBuf,
+pub struct Found {
+    pub path: PathBuf,
     /// Where its relative paths start.
-    base: PathBuf,
-    checked: Checked,
+    pub base: PathBuf,
+    pub checked: Checked,
     /// A folder without a configuration, which is shown as it is.
     shown: Option<String>,
 }
 
-/// Does what the command line asks for. Only a start comes back from here, with where relative paths start and the folder that is shown.
-pub fn run() -> (PathBuf, Live, Option<String>) {
+/// All that a server needs to start.
+pub struct Start {
+    pub place: Place,
+    pub base: PathBuf,
+    pub live: Live,
+    /// The folder that is shown because it has no configuration.
+    pub shown: Option<String>,
+}
+
+/// Does what the command line asks for. Only a start comes back from here.
+pub fn run() -> Start {
     let mut asked = Asked::read(std::env::args_os());
     if let Some((name, takes, _, run)) = asked.command() {
         for (is_there, option) in [(asked.all, "--all"), (asked.json, "--json")] {
@@ -158,12 +200,13 @@ pub fn run() -> (PathBuf, Live, Option<String>) {
     if asked.all || asked.json {
         refuse("--all and --json belong to a check: jetgate check --all");
     }
-    let mut found = asked.find();
-    if let Some(live) = found.prepare(false) {
+    let place = asked.place();
+    let mut found = place.read();
+    if let Some(live) = found.prepare(false, None) {
         // Whoever has written "daemon on" waits for a prompt that does not come.
         let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS);
         stays.into_iter().for_each(|note| eprintln!("{}: {}", found.checked.sources.place(note.at), note.text));
-        return (found.base, live, found.shown);
+        return Start { place, base: found.base, live, shown: found.shown };
     }
     fail(found.checked.report(&found.path, false).trim_end())
 }
@@ -289,6 +332,11 @@ impl Asked {
 
     /// Reads the configuration that is asked for, or the usual one.
     fn find(&self) -> Found {
+        self.place().read()
+    }
+
+    /// Where the configuration is that is asked for, or the usual one.
+    fn place(&self) -> Place {
         let mut named = self.file.iter().map(PathBuf::as_path).chain(self.free.iter().map(Path::new));
         let file = named.next();
         if let (Some(file), Some(other)) = (file, named.next()) {
@@ -312,8 +360,79 @@ impl Asked {
             (None, Some(folder)) => Some(folder.join(INNER)).filter(|file| file.exists()).unwrap_or_else(|| folder.clone()),
             (None, None) => PathBuf::from(usual),
         };
-        let (base, checked, shown) = read(&path, &self.given);
-        Found { path, base: folder.unwrap_or(base), checked, shown }
+        Place { path, folder, given: self.given.clone() }
+    }
+
+    /// The running server that is meant.
+    fn server(&mut self, word: &str) -> Server {
+        // Two names are one too many, whatever runs here.
+        let path = self.place().path.display().to_string();
+        let mut servers = Server::all();
+        if servers.is_empty() {
+            eprintln!(
+                "No jetgate runs here. Start it with: jetgate\nIf it runs in a container, say it there: docker exec NAME jetgate {word}"
+            );
+            process::exit(if word == "status" { 3 } else { 1 });
+        }
+        let list = |servers: &[Server]| {
+            let one = |server: &Server| {
+                let path = if server.path.is_empty() { "It belongs to somebody else." } else { &server.path };
+                format!("\n  {:<8} {path}", server.number())
+            };
+            servers.iter().map(one).collect::<String>()
+        };
+        // Its process is as good a name as its configuration, and the only one if two have the same.
+        if let [word] = &self.free[..]
+            && let Some(at) = servers.iter().position(|server| word == server.number())
+        {
+            return servers.swap_remove(at);
+        }
+        let mut fitting: Vec<usize> = (0..servers.len()).filter(|&at| servers[at].path == path).collect();
+        let is_said = self.file.is_some() || self.folder.is_some() || !self.free.is_empty();
+        if !is_said && servers.len() == 1 {
+            fitting = vec![0];
+        }
+        match &fitting[..] {
+            [at] => servers.swap_remove(*at),
+            [] if is_said => {
+                fail(format_args!("No jetgate runs with {path}. These run here, each with its process first:{}", list(&servers)))
+            }
+            _ => fail(format_args!(
+                "Several servers run here. Write the process of the one that you mean behind \"jetgate {word}\":{}",
+                list(&servers)
+            )),
+        }
+    }
+}
+
+impl Place {
+    /// Reads the configuration as it is now. A folder that has none is shown as it is.
+    pub fn read(&self) -> Found {
+        let path = &self.path;
+        let mut found = Found { path: path.clone(), base: path.clone(), checked: report::check_with(path, &self.given), shown: None };
+        if !path.is_dir() {
+            found.base = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+        } else if found.checked.sources.paths().next().is_none() && path != Path::new(USUAL) {
+            // A folder without a configuration is one with files to show.
+            let folder = path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+            found.checked = report::check_text("jetgate", format!("localhost:8080 files \"{folder}\"\n"), &self.given);
+            found.shown = Some(folder);
+        }
+        found.base = self.folder.clone().unwrap_or(found.base);
+        found
+    }
+}
+
+/// Has a running server do something, and says how that went.
+fn order(asked: &mut Asked, word: &str) -> bool {
+    let server = asked.server(word);
+    match server.ask(word) {
+        Ok(Ok(text)) => tell(&text),
+        Ok(Err(text)) => {
+            eprint!("{text}");
+            false
+        }
+        Err(e) => fail(format_args!("The server with the process {} has not answered: {e}", server.number())),
     }
 }
 
@@ -323,8 +442,9 @@ const INNER: &str = "conf/nginx.conf";
 const ALL: &str = "See all with: jetgate help";
 
 impl Found {
-    /// Does what comes before the ports are opened. What goes wrong is a problem like the others. A check creates no files.
-    fn prepare(&mut self, is_check: bool) -> Option<Live> {
+    /// Does what comes before the ports are opened. What goes wrong is a problem like the others. A check creates no files, and `before`
+    /// is what a running server has until now.
+    pub fn prepare(&mut self, is_check: bool, before: Option<&Live>) -> Option<Live> {
         if !self.checked.is_fine() {
             return None;
         }
@@ -341,15 +461,28 @@ impl Found {
                 let error = can_write(&path).err();
                 error.iter().for_each(|e| wrong += &(log::trouble(&path, e) + "\n"));
             }
+            let path = config.pid_file.as_ref().map(|path| self.base.join(path));
+            let error = path.as_deref().and_then(|path| Some((path, can_write(path).err()?)));
+            error.iter().for_each(|(path, e)| wrong += &(keeper::trouble(path, e) + "\n"));
         }
         let seen = RefCell::new(Vec::new());
         let sources = &self.checked.sources;
-        let live = Live::new(config, &self.base, &|at| {
+        let place = |at| {
             seen.borrow_mut().push(at);
             sources.place(at)
-        });
+        };
+        let live = Live::new(config, &self.base, &place, before);
         match &live {
-            Ok(live) if is_check => addresses(live, &self.base, &mut wrong),
+            Ok(live) if is_check => {
+                addresses(live, &self.base, &mut wrong);
+                match Rights::find(&live.config) {
+                    Ok(rights) => {
+                        let closed = keeper::complain(rights.as_ref(), live, &self.base);
+                        self.checked.notes.extend(closed.into_iter().map(|text| Problem::note(At::default(), text)));
+                    }
+                    Err(why) => wrong += &(why + "\n"),
+                }
+            }
             Ok(_) => {}
             Err(text) => wrong += text,
         }
@@ -415,7 +548,7 @@ fn can_create(path: &Path) -> io::Result<()> {
 
 fn check(asked: &mut Asked) -> bool {
     let mut found = asked.find();
-    let live = found.prepare(true);
+    let live = found.prepare(true, None);
     found.checked.config = live.map(|live| live.config);
     let is_fine = found.checked.is_fine();
     if asked.json {
@@ -486,7 +619,7 @@ const OPTIONS: &str = "The options of nginx work too:
   -c FILE        The configuration.
   -p FOLDER      Where -c and the paths in the configuration start.
   -g \"LINES\"     Lines that count before the first one of the configuration.
-  -s SIGNAL      reload, quit, stop or reopen, with a later version.
+  -s SIGNAL      The same as one of these commands: reload, quit, stop or reopen.
   -v, -V         The version, and more about it and this machine.
 ";
 

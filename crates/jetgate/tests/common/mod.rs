@@ -220,6 +220,10 @@ pub struct Server {
     process: Child,
     pub log: Arc<Mutex<String>>,
     pub guarded: bool,
+    /// The lines that stand above every configuration of a test.
+    start: String,
+    /// It has ended because the test wanted it to.
+    has_ended: bool,
 }
 
 impl Server {
@@ -252,7 +256,8 @@ impl Server {
         // A site that gets its certificate by itself must not do so for a test.
         let issuer = if config.contains("certificates ") { "" } else { "; certificates https://127.0.0.1:1/directory" };
         let workers = if config.contains("http {") { "worker_processes 2;" } else { &format!("workers 2{issuer}") };
-        for (name, text) in files.iter().chain([&("jetgate.conf", &*format!("{workers}\n{config}"))]) {
+        let start = format!("{workers}\n");
+        for (name, text) in files.iter().chain([&("jetgate.conf", &*format!("{start}{config}"))]) {
             let file = folder.join(name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, text).unwrap();
@@ -271,7 +276,40 @@ impl Server {
         let log = Arc::new(Mutex::new(said));
         let lines = log.clone();
         thread::spawn(move || stderr.lines().for_each(|l| *lines.lock().unwrap() += &(l.unwrap() + "\n")));
-        Self { address, folder, process, log, guarded: !config.contains("rules off") }
+        Self { address, folder, process, log, guarded: !config.contains("rules off"), start, has_ended: false }
+    }
+
+    /// Writes another configuration, and has the server take it over. Returns whether it did, and what it said.
+    pub fn change(&self, config: &str) -> (bool, String) {
+        fs::write(self.folder.join("jetgate.conf"), format!("{}{config}", self.start)).unwrap();
+        self.say("reload")
+    }
+
+    /// Runs a command for this server.
+    pub fn say(&self, word: &str) -> (bool, String) {
+        let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args([word, &self.process.id().to_string()]).output().unwrap();
+        (run.status.success(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
+    }
+
+    pub fn number(&self) -> u32 {
+        self.process.id()
+    }
+
+    pub fn signal(&self, signal: i32) {
+        assert_eq!(unsafe { libc::kill(self.process.id() as i32, signal) }, 0);
+    }
+
+    /// Waits until it has ended, and returns how, and how long that took.
+    pub fn ended(&mut self) -> (Option<i32>, Duration) {
+        let start = Instant::now();
+        self.has_ended = true;
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return (status.code(), start.elapsed());
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "the server does not end");
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     /// What a file next to the configuration holds, once this is in it.
@@ -331,7 +369,7 @@ impl Drop for Server {
         if !thread::panicking() {
             let _ = fs::remove_dir_all(&self.folder);
         }
-        assert!(ended.is_none() || thread::panicking(), "the server ended by itself: {ended:?}");
+        assert!(ended.is_none() || self.has_ended || thread::panicking(), "the server ended by itself: {ended:?}");
     }
 }
 

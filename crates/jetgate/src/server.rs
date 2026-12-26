@@ -1,9 +1,12 @@
 //! Takes new connections, and gives each to the worker that has the fewest.
 use crate::{
+    doors::{Door, Ear},
     http1, http2, http3,
     known::Visitor,
+    mail::Mailbox,
     net,
     part::Part,
+    rights::Rights,
     runtime::{self, Ask, Keep, Turn, here, sleep},
     secure::{Port, Secure},
     setup::{Live, Setup},
@@ -12,14 +15,16 @@ use crate::{
 use protocols::http3::Arrival;
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     future::poll_fn,
     io,
     net::{Ipv4Addr, SocketAddr},
     os::fd::{AsRawFd, OwnedFd, RawFd},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::Relaxed},
+        mpsc,
     },
     task::Poll,
     time::Duration,
@@ -28,47 +33,37 @@ use std::{
 /// How many requests take as long as a handshake.
 const HANDSHAKE: u32 = 16;
 /// More workers than this cannot tell each other about connections, nor can they do so for more doors.
-const WORKERS: u32 = 10;
+pub const WORKERS: u32 = 10;
 pub const MOST_WORKERS: usize = 1 << WORKERS;
-/// The last number would mean something else to the runtime.
-pub const MOST_DOORS: usize = (1 << (24 - WORKERS)) - 1;
 
-/// Where visitors come in.
-pub struct Door {
-    /// Nothing for a local socket.
-    pub address: Option<SocketAddr>,
-    /// The number that the configuration has for it.
-    pub listener: usize,
-    /// It takes datagrams too.
-    pub has_quic: bool,
-}
+/// Nobody is let in any more, and whoever is here gets the last answer.
+static IS_ENDING: AtomicBool = AtomicBool::new(false);
 
-/// What a worker has of a door.
-pub struct Ear {
-    pub connections: OwnedFd,
-    pub datagrams: Option<OwnedFd>,
-}
-
-/// What all workers use.
+/// What all workers use, whatever the configuration says.
 pub struct Shared {
-    pub live: Arc<Live>,
-    pub doors: Vec<Door>,
     /// One for each worker.
     pub loads: Vec<Load>,
     /// With this, the workers know what comes from HTTP/3 clients that one of them has let in.
     pub secret: [u8; 32],
 }
 
-/// What the other workers see of a worker.
+/// What others see of a worker.
 #[repr(align(64))]
 pub struct Load {
     clients: AtomicUsize,
     ring: AtomicI32,
+    mail: Mailbox,
 }
 
-impl Default for Load {
-    fn default() -> Self {
-        Self { clients: AtomicUsize::new(0), ring: AtomicI32::new(-1) }
+impl Shared {
+    pub fn new(workers: usize, secret: [u8; 32]) -> io::Result<Self> {
+        let load = |_| Ok(Load { clients: AtomicUsize::new(0), ring: AtomicI32::new(-1), mail: Mailbox::new()? });
+        Ok(Self { loads: (0..workers).map(load).collect::<io::Result<_>>()?, secret })
+    }
+
+    /// How many visitors there are.
+    pub fn clients(&self) -> usize {
+        self.loads.iter().map(|load| load.clients.load(Relaxed)).sum()
     }
 }
 
@@ -76,6 +71,10 @@ struct Worker {
     number: usize,
     shared: &'static Shared,
     setup: Rc<Setup>,
+    /// Those from before, for as long as somebody still gets an answer from them.
+    old: Vec<Weak<Setup>>,
+    /// Those that take the datagrams of a door.
+    endpoints: HashMap<usize, Rc<http3::Shared>>,
     /// How many visitors have come so far.
     visitors: Cell<u64>,
 }
@@ -85,24 +84,41 @@ thread_local! {
 }
 
 /// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs.
-pub fn run(number: usize, ears: Vec<Ear>, shared: &'static Shared, ready: impl FnOnce()) -> io::Result<()> {
-    let setup = Rc::new(Setup::new(shared.live.clone()));
-    WORKER.set(Some(Worker { number, shared, setup: setup.clone(), visitors: Cell::new(0) }));
-    let gets_datagrams = ears.iter().any(|ear| ear.datagrams.is_some());
-    runtime::run(told, gets_datagrams, || {
-        for (door, ear) in ears.into_iter().enumerate() {
-            here().spawn(accept(ear.connections, door));
-            let listener = shared.doors[door].listener;
-            if let Some((socket, port)) = ear.datagrams.zip(shared.live.ports.at(listener)) {
-                http3::start(socket, door, port.tls.quic(), setup.times(listener), number, shared.secret);
-            }
-        }
-        shared.loads[number].ring.store(here().ring(), Relaxed);
-        if number == 0 && !shared.live.stores.is_empty() {
+pub fn run(
+    number: usize,
+    live: Arc<Live>,
+    ears: Vec<Ear>,
+    shared: &'static Shared,
+    rights: Option<&Rights>,
+    ready: impl FnOnce(),
+) -> io::Result<()> {
+    let setup = Rc::new(Setup::new(live, None));
+    WORKER.set(Some(Worker { number, shared, setup, old: Vec::new(), endpoints: HashMap::new(), visitors: Cell::new(0) }));
+    runtime::run(told, || {
+        // From here on, it can reach no more than what visitors may see.
+        rights.map(Rights::take).transpose()?;
+        listen(ears);
+        let load = &shared.loads[number];
+        load.ring.store(here().ring(), Relaxed);
+        here().spawn(load.mail.read());
+        if number == 0 {
             here().spawn(tidy_stores());
         }
         ready();
+        Ok(())
     })
+}
+
+/// Lets visitors in who come from now on.
+fn listen(ears: Vec<Ear>) {
+    for Ear { door, connections, datagrams } in ears {
+        if let Some(socket) = connections {
+            here().spawn(accept(socket, door));
+        }
+        if let Some(socket) = datagrams {
+            with_worker_mut(|worker| worker.take_datagrams(socket, door));
+        }
+    }
 }
 
 /// Throws out pages that nobody has asked for in a long time.
@@ -119,27 +135,122 @@ fn with_worker<T>(what: impl FnOnce(&Worker) -> T) -> Option<T> {
     WORKER.with_borrow(|worker| worker.as_ref().map(what))
 }
 
+fn with_worker_mut(what: impl FnOnce(&mut Worker)) {
+    WORKER.with_borrow_mut(|worker| worker.as_mut().map(what));
+}
+
 /// The configuration that holds from now on.
 pub fn current() -> Option<Rc<Setup>> {
     with_worker(|worker| worker.setup.clone())
 }
 
-async fn accept(socket: OwnedFd, door: usize) {
-    loop {
+pub fn is_ending() -> bool {
+    IS_ENDING.load(Relaxed)
+}
+
+/// Whether a visitor should leave, because nobody is served any more where it came in.
+pub fn is_over(visitor: &Visitor) -> bool {
+    is_ending() || with_worker(|worker| worker.setup.live.door(visitor).is_none()) == Some(true)
+}
+
+/// Whether nobody may come in here any more, be it with connections or with datagrams.
+fn is_closed(door: usize) -> bool {
+    is_ending() || with_worker(|worker| worker.setup.live.door_at(door).is_none()) == Some(true)
+}
+
+pub fn is_closed_for_quic(door: usize) -> bool {
+    is_ending() || with_worker(|worker| worker.setup.live.door_at(door).is_none_or(|door| !door.has_quic)) == Some(true)
+}
+
+impl Shared {
+    /// Has all workers do something, and waits until all of them have done it. Returns whether that worked.
+    pub fn tell_all(&self, mut letter: impl FnMut(usize) -> Box<dyn FnOnce() + Send>) -> bool {
+        let (is_done, all_done) = mpsc::channel::<()>();
+        for (number, load) in self.loads.iter().enumerate() {
+            let (letter, is_done) = (letter(number), is_done.clone());
+            load.mail.put(move || {
+                letter();
+                drop(is_done);
+            });
+        }
+        drop(is_done);
+        // It ends with an error when nobody can say anything any more.
+        all_done.recv_timeout(PATIENCE) == Err(mpsc::RecvTimeoutError::Disconnected)
+    }
+
+    /// Goes on with another configuration. Visitors who are here notice nothing, unless their door is gone.
+    pub fn change(&self, live: &Arc<Live>, ears: Vec<Vec<Ear>>) -> bool {
+        // Before somebody comes in at a new door, everybody knows it.
+        let mut ears = ears.into_iter();
+        let is_known = self.tell_all(|_| {
+            let live = live.clone();
+            Box::new(move || change(live))
+        });
+        is_known
+            && self.tell_all(|_| {
+                let ears = ears.next().unwrap_or_default();
+                Box::new(move || listen(ears))
+            })
+    }
+
+    /// Lets nobody in any more. Whoever waits for nothing has to leave, and the others get their answers.
+    pub fn end(&self) {
+        IS_ENDING.store(true, Relaxed);
+        self.tell_all(|_| Box::new(|| here().wake_all()));
+    }
+
+    /// Writes down what has happened until now.
+    pub fn write_logs(&self) {
+        self.tell_all(|_| Box::new(|| _ = with_worker(Worker::write_logs)));
+    }
+}
+
+/// How long the others wait for a worker that does not answer.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+fn change(live: Arc<Live>) {
+    let Some(old) = current() else { return };
+    let setup = Rc::new(Setup::new(live, Some(&old)));
+    let is_less = old.live.doors.iter().flatten().count()
+        > setup.live.doors.iter().zip(&old.live.doors).filter(|(new, old)| new.is_some() && old.is_some()).count();
+    with_worker_mut(|worker| {
+        worker.setup = setup;
+        worker.old.retain(|old| old.strong_count() > 0);
+        worker.old.push(Rc::downgrade(&old));
+        worker.renew_endpoints();
+    });
+    if is_less {
+        here().wake_all();
+    }
+}
+
+/// Lets visitors in until the door is closed.
+async fn accept(socket: Arc<OwnedFd>, door: usize) {
+    while !is_closed(door) {
         let asked = here().ask(Ask::Accept(socket.as_raw_fd()), Keep::Nothing);
-        loop {
-            let (result, _) = poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await;
+        let last = loop {
+            let (result, _) = poll_fn(|_| {
+                if is_closed(door) {
+                    asked.stop();
+                }
+                asked.next().map_or(Poll::Pending, Poll::Ready)
+            })
+            .await;
             if result >= 0 {
                 with_worker(|worker| worker.place(result, door));
             }
             if asked.is_over() {
-                if result < 0 {
-                    // Mostly there are too many open files. Trying again at once would only spin.
-                    sleep(Duration::from_millis(10)).await;
-                }
-                break;
+                break result;
             }
+        };
+        if last < 0 && !is_closed(door) {
+            // Mostly there are too many open files. Trying again at once would only spin.
+            sleep(Duration::from_millis(10)).await;
         }
+    }
+    // Whoever has knocked before that still gets in.
+    while let Some(descriptor) = net::accept(&*socket) {
+        with_worker(|worker| worker.place(descriptor, door));
     }
 }
 
@@ -187,30 +298,63 @@ impl Worker {
         }
     }
 
-    fn visitor(&self, door: &Door, peer: SocketAddr, server: SocketAddr, secure: Option<Box<Secure>>) -> Visitor {
+    fn visitor(&self, door: usize, peer: SocketAddr, server: SocketAddr, secure: Option<Box<Secure>>) -> Visitor {
         self.visitors.set(self.visitors.get() + 1);
         let number = self.visitors.get() * self.shared.loads.len() as u64 + self.number as u64;
-        let (listener, has_quic) = (door.listener, door.has_quic);
-        Visitor { peer, server, listener, number, requests: Cell::new(0), secure, has_quic, told_quic: Cell::new(usize::MAX) }
+        Visitor { peer, server, door, number, requests: Cell::new(0), secure, told_quic: Cell::new(usize::MAX) }
+    }
+
+    /// Has the datagrams of a door looked after.
+    fn take_datagrams(&mut self, socket: Arc<OwnedFd>, door: usize) {
+        let live = &self.setup.live;
+        let Some(listener) = live.door_at(door).map(|door| door.listener) else { return };
+        // Whoever has the door already goes on.
+        if self.endpoints.get(&door).is_some_and(|endpoint| !endpoint.is_over()) {
+            return;
+        }
+        if let Some(port) = live.ports.at(listener)
+            && let Some(endpoint) = http3::start(socket, door, port.tls.quic(), self.setup.times(listener), self.number, self.shared.secret)
+        {
+            self.endpoints.insert(door, endpoint);
+        }
+    }
+
+    /// Those who come from now on get the certificates and the times of the new configuration.
+    fn renew_endpoints(&mut self) {
+        self.endpoints.retain(|_, endpoint| !endpoint.is_over());
+        for (&door, endpoint) in &self.endpoints {
+            let listener = self.setup.live.door_at(door).filter(|door| door.has_quic).map(|door| door.listener);
+            match listener.and_then(|listener| Some((self.setup.live.ports.at(listener)?, listener))) {
+                Some((port, listener)) => endpoint.renew(port.tls.quic(), self.setup.times(listener)),
+                None => endpoint.ring(),
+            }
+        }
+    }
+
+    fn write_logs(&self) {
+        self.old.iter().filter_map(Weak::upgrade).chain([self.setup.clone()]).for_each(|setup| setup.write_logs());
     }
 
     /// Starts to serve a client.
     fn begin(&self, descriptor: RawFd, door: usize) {
         let counted = Counted(&self.shared.loads[self.number]);
         let socket = Socket::accepted(descriptor);
-        let door = &self.shared.doors[door];
-        let (peer, server) = match door.address {
-            Some(address) => {
+        let live = &self.setup.live;
+        let (peer, server) = match live.door_at(door) {
+            // Whoever may open a local socket is on this machine.
+            Some(Door { address: None, .. }) => (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            known => {
                 // Without an address, it has left again.
                 let Ok(peer) = net::peer(descriptor) else { return };
-                let is_exact = !address.ip().is_unspecified();
-                (peer, if is_exact { address } else { net::own(descriptor).unwrap_or(address) })
+                let exact = known.and_then(|door| door.address).filter(|address| !address.ip().is_unspecified());
+                let Some(server) = exact.or_else(|| net::own(descriptor).ok()) else { return };
+                (peer, server)
             }
-            // Whoever may open a local socket is on this machine.
-            None => (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         };
         let visitor = self.visitor(door, peer, server, None);
-        match self.setup.live.ports.at(door.listener) {
+        // The door may have been closed since then, and another one taken its place.
+        let Some(door) = live.door(&visitor) else { return };
+        match live.ports.at(door.listener) {
             Some(port) => here().spawn(greet(socket, visitor, port.clone(), counted)),
             None => here().spawn(http1::serve(socket, visitor, Part::EMPTY, counted)),
         };
@@ -226,11 +370,12 @@ pub struct Guest {
 /// Lets somebody in who speaks HTTP/3. Such clients stay with the worker that got their first datagram.
 pub fn guest(door: usize, arrival: Arrival) -> Guest {
     let found = with_worker(|worker| {
-        let (load, door) = (&worker.shared.loads[worker.number], &worker.shared.doors[door]);
+        let (load, live) = (&worker.shared.loads[worker.number], &worker.setup.live);
         load.clients.fetch_add(1, Relaxed);
-        let mut server = door.address.unwrap_or(arrival.from);
+        let known = live.door_at(door);
+        let mut server = known.and_then(|door| door.address).unwrap_or(arrival.from);
         arrival.to.into_iter().for_each(|ip| server.set_ip(ip));
-        let port = worker.setup.live.ports.at(door.listener);
+        let port = known.and_then(|door| live.ports.at(door.listener));
         let secure = port.map(|port| Box::new(Secure::with_quic(arrival.handshake, port)));
         Guest { visitor: Rc::new(worker.visitor(door, arrival.from, server, secure)), _counted: Counted(load) }
     });
@@ -241,7 +386,7 @@ pub fn guest(door: usize, arrival: Arrival) -> Guest {
 /// another task serves the client.
 async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, counted: Counted) {
     if let Some(setup) = current() {
-        here().limit(setup.times(visitor.listener).head);
+        here().limit(setup.times_for(&visitor).head);
     }
     let Ok(mut came) = socket.receive().await else { return };
     // Some speak HTTP at a port for HTTPS. They are told where to go.

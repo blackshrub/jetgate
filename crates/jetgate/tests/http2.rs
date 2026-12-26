@@ -360,6 +360,59 @@ fn the_server_says_why_it_leaves() {
 }
 
 #[test]
+fn a_connection_outlives_a_change_and_ends_with_its_answers() {
+    let application = Application::start();
+    let app = application.address;
+    let site = |doors: &str, word: &str| {
+        format!("example.org {{\n{doors}rules off\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n/upgrade {{\napp {app}\n}}\n}}\n")
+    };
+    for has_ring in [true, false] {
+        let door = "listen 127.0.0.1:0\n";
+        let mut server = Server::begin(&site(door, "one"), &[], has_ring);
+        let mut client = Client::new(&server);
+        let (first, slow) = (client.get("/"), client.get("/slow/300"));
+        assert_eq!(client.answer(first).body, b"one");
+        assert!(server.change(&site(door, "two")).0);
+        let next = client.get("/");
+        assert_eq!(client.answer(next).body, b"two");
+        assert_eq!(client.answer(slow).body, b"slow");
+        assert_eq!(client.left, None);
+
+        // Its door is closed: it hears that it has to leave, and gets what it has asked for until then.
+        let slow = client.get("/slow/300");
+        client.until(|_| application.saw("GET /slow/300 "));
+        assert!(server.change(&site(&format!("listen unix:{}\n", server.folder.join("door.sock").display()), "three")).0);
+        client.until(|client| client.left.is_some());
+        assert_eq!(client.left, Some(0));
+        assert!(!client.answers[&slow].is_over);
+        assert_eq!(client.answer(slow).body, b"slow");
+        while client.read() {}
+
+        // The same at the end of the server, which waits for the answers.
+        assert!(server.change(&site(door, "four")).0);
+        let log = server.log.lock().unwrap().clone();
+        server.address = log
+            .lines()
+            .rev()
+            .find_map(|line| line.strip_prefix("listening on 127"))
+            .map(|rest| format!("127{rest}"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
+        let (slow, first) = (client.get("/slow/500"), idle.get("/"));
+        assert_eq!(idle.answer(first).body, b"four");
+        thread::sleep(Duration::from_millis(100));
+        server.signal(libc::SIGQUIT);
+        while idle.read() {}
+        assert_eq!(idle.left, Some(0));
+        assert_eq!(client.answer(slow).body, b"slow");
+        while client.read() {}
+        assert_eq!((client.left, server.ended().0), (Some(0), Some(0)));
+    }
+}
+
+#[test]
 fn pages_from_the_cache_come_over_http2_too() {
     let application = Application::start();
     let lines = format!("cache 1m\nheader X-Cache {{cache}}\napp http://{}", application.address);

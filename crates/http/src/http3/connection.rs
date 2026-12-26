@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     hash::{BuildHasherDefault, Hasher},
     net::{IpAddr, SocketAddr},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// A request and its answer. Calls for one that is gone do nothing.
@@ -147,6 +147,19 @@ pub enum Item {
     Body(Body),
 }
 
+/// Whether the client has to go.
+#[derive(PartialEq)]
+enum Leaving {
+    No,
+    /// It is told so, and what it has asked before it hears that counts until then.
+    Soon(Instant),
+    /// It knows which of its requests is the last.
+    Yes,
+}
+
+/// The largest number of a request that there can be.
+const MOST: u64 = (1 << 62) - 4;
+
 pub struct Connection<V> {
     pub quic: quinn_proto::Connection,
     /// What the server keeps, and the address of the client that it is about.
@@ -167,9 +180,9 @@ pub struct Connection<V> {
     unsent: Vec<u8>,
     /// Requests that were given up, less those that were answered.
     cancelled: u32,
-    /// The one after the last request that came, and whether GOAWAY named it.
+    /// The one after the last request that came.
     next: u64,
-    leaving: bool,
+    leaving: Leaving,
     /// When the oldest head has to be complete.
     pub heads: Option<Instant>,
     /// Closed by us or by the client. quinn keeps it for a while to answer what is still on the way.
@@ -197,7 +210,7 @@ impl<V> Connection<V> {
             unsent: Vec::new(),
             cancelled: 0,
             next: 0,
-            leaving: false,
+            leaving: Leaving::No,
             heads: None,
             closed: false,
             due: None,
@@ -218,14 +231,33 @@ impl<V> Connection<V> {
         self.unsent.splice(..0, head.into_iter().chain(settings));
     }
 
-    pub fn go_away(&mut self) {
-        if !self.leaving {
-            self.leaving = true;
-            let mut id = Vec::new();
-            frame::write_varint(self.next, &mut id);
-            self.unsent.extend_from_slice(&[frame::GOAWAY as u8, id.len() as u8]);
-            self.unsent.append(&mut id);
+    pub fn go_away(&mut self, now: Instant) {
+        if self.leaving == Leaving::No {
+            self.write_goaway(MOST);
+            self.leaving = Leaving::Soon(self.last_call(now));
         }
+    }
+
+    /// When everything has come that the client had sent before it knew.
+    fn last_call(&self, now: Instant) -> Instant {
+        now + self.quic.rtt() * 2 + Duration::from_millis(1)
+    }
+
+    /// When the client hears which of its requests is the last.
+    pub fn leaves_at(&self) -> Option<Instant> {
+        if let Leaving::Soon(at) = self.leaving { (!self.handshaking).then_some(at) } else { None }
+    }
+
+    pub fn end_requests(&mut self) {
+        self.leaving = Leaving::Yes;
+        self.write_goaway(self.next);
+    }
+
+    fn write_goaway(&mut self, id: u64) {
+        let mut bytes = Vec::new();
+        frame::write_varint(id, &mut bytes);
+        self.unsent.extend_from_slice(&[frame::GOAWAY as u8, bytes.len() as u8]);
+        self.unsent.append(&mut bytes);
     }
 
     pub fn flush(&mut self) {
@@ -245,6 +277,9 @@ impl<V> Connection<V> {
                 Event::Connected => {
                     self.handshaking = false;
                     self.greet(limits);
+                    if let Leaving::Soon(_) = self.leaving {
+                        self.leaving = Leaving::Soon(self.last_call(now));
+                    }
                 }
                 Event::ConnectionLost { .. } => self.close(handler),
                 Event::Stream(StreamEvent::Opened { dir }) => {
@@ -252,7 +287,7 @@ impl<V> Connection<V> {
                         if dir == Dir::Uni {
                             self.readers.push((id, Reader::default()));
                             self.read_one_way(id)?;
-                        } else if self.leaving {
+                        } else if self.leaving == Leaving::Yes {
                             // The client knows from this code that it can ask again on another connection.
                             self.abort(id, Code::RequestRejected);
                         } else {
@@ -365,7 +400,7 @@ impl<V> Connection<V> {
 
     /// Whether the client got all answers after it heard that it should leave. Our control stream stays open to the end.
     pub fn has_left(&mut self) -> bool {
-        self.leaving && self.unsent.is_empty() && self.requests.is_empty() && self.quic.streams().send_streams() <= 1
+        self.leaving == Leaving::Yes && self.unsent.is_empty() && self.requests.is_empty() && self.quic.streams().send_streams() <= 1
     }
 
     /// Reads a stream on which only the client sends.
