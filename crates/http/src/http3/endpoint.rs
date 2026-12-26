@@ -1,0 +1,415 @@
+//! All clients of one worker.
+use super::{
+    Code, Fault, Limits,
+    connection::{Body, Connection, Handler, Item, Stream},
+};
+use aws_lc_rs::{hkdf, hmac, rand};
+use bytes::{Bytes, BytesMut};
+use quinn_proto::{
+    ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, EcnCodepoint, EndpointConfig, Incoming, InvalidCid, ServerConfig,
+    TransportConfig, VarInt,
+    crypto::rustls::{NoInitialCipherSuite, QuicServerConfig},
+};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// Number of the worker, a check of the rest, 8 random bytes.
+const ID: usize = 10;
+/// Answers to clients without a connection that may wait to be sent. More are dropped, as the network would do.
+const REPLIES: usize = 256;
+
+/// Which worker a datagram belongs to: our connection ids carry its number. None for a new connection. The id that a client
+/// makes up for its first datagrams looks like one of ours once in 256 times. They all go to the same worker then, which is fine.
+pub fn worker(datagram: &[u8]) -> Option<u8> {
+    let id = match datagram.first()? {
+        0x80.. if *datagram.get(5)? as usize == ID => datagram.get(6..6 + ID)?,
+        0x80.. => return None,
+        _ => datagram.get(1..1 + ID)?,
+    };
+    (id[1] == check(id)).then_some(id[0])
+}
+
+fn check(id: &[u8]) -> u8 {
+    id[2..].iter().fold(id[0] ^ 0x6a, |sum, byte| sum.rotate_left(3) ^ byte)
+}
+
+struct Ids(u8);
+
+impl ConnectionIdGenerator for Ids {
+    fn generate_cid(&mut self) -> ConnectionId {
+        let mut id = [self.0; ID];
+        // It fails only if the system has no random numbers, and then no handshake works either.
+        let _ = rand::fill(&mut id[2..]);
+        id[1] = check(&id);
+        ConnectionId::new(&id)
+    }
+
+    fn validate(&self, id: &ConnectionId) -> Result<(), InvalidCid> {
+        if id.len() == ID && id[0] == self.0 && id[1] == check(id) { Ok(()) } else { Err(InvalidCid) }
+    }
+
+    fn cid_len(&self) -> usize {
+        ID
+    }
+
+    fn cid_lifetime(&self) -> Option<Duration> {
+        None
+    }
+}
+
+/// Where the datagrams in the buffer go. All have `segment` bytes, only the last one may have less.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Transmit {
+    pub to: SocketAddr,
+    pub from: Option<IpAddr>,
+    pub segment: Option<usize>,
+    pub ecn: Option<u8>,
+}
+
+impl From<quinn_proto::Transmit> for Transmit {
+    fn from(transmit: quinn_proto::Transmit) -> Self {
+        Self { to: transmit.destination, from: transmit.src_ip, segment: transmit.segment_size, ecn: transmit.ecn.map(|ecn| ecn as u8) }
+    }
+}
+
+/// The server hands in datagrams and the time. After each round it calls `transmit` until there is nothing left.
+pub struct Endpoint {
+    quic: quinn_proto::Endpoint,
+    limits: Limits,
+    transport: Arc<TransportConfig>,
+    secret: [u8; 32],
+    /// The place of each is the number that quinn gave it.
+    connections: Vec<Option<Box<Connection>>>,
+    serial: u32,
+    open: usize,
+    handshakes: usize,
+    /// Those that may have something to send.
+    queued: VecDeque<usize>,
+    /// When to look at a connection again, one entry for each.
+    due: BTreeSet<(Instant, usize)>,
+    /// Closed while the server read a body, when nobody could be told about the other requests.
+    broken: Vec<(Stream, Code)>,
+    replies: VecDeque<(Transmit, Vec<u8>)>,
+    /// The last time that the server gave.
+    now: Instant,
+    leaving: bool,
+}
+
+impl Endpoint {
+    /// `secret` is the same for all workers, and best also after a restart: clients then hear at once that their connection is gone.
+    /// The socket may not let the network split datagrams.
+    pub fn new(tls: Arc<rustls::ServerConfig>, limits: Limits, worker: u8, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
+        let mut transport = TransportConfig::default();
+        let idle = u32::try_from(limits.idle.as_millis()).unwrap_or(u32::MAX);
+        transport
+            .max_concurrent_bidi_streams(limits.streams.into())
+            // Three are for HTTP/3, the others for what clients make up to keep servers tolerant.
+            .max_concurrent_uni_streams(8u32.into())
+            .stream_receive_window(limits.stream_window.into())
+            .receive_window(limits.connection_window.into())
+            .send_window(limits.send_window.into())
+            .max_idle_timeout(Some(VarInt::from_u32(idle).into()))
+            .datagram_receive_buffer_size(None);
+        let transport = Arc::new(transport);
+        let reset = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &secret), b"stateless reset");
+        let mut config = EndpointConfig::new(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, reset.as_ref())));
+        config.supported_versions(vec![1]).cid_generator(move || Box::new(Ids(worker)));
+        let server = server_config(&tls, &transport, &secret)?;
+        Ok(Self {
+            quic: quinn_proto::Endpoint::new(Arc::new(config), Some(server), true, None),
+            limits,
+            transport,
+            secret,
+            connections: Vec::new(),
+            serial: 0,
+            open: 0,
+            handshakes: 0,
+            queued: VecDeque::new(),
+            due: BTreeSet::new(),
+            broken: Vec::new(),
+            replies: VecDeque::new(),
+            now: Instant::now(),
+            leaving: false,
+        })
+    }
+
+    /// New connections get this configuration. The old one stays if this one does not work.
+    pub fn reload(&mut self, tls: Arc<rustls::ServerConfig>) -> Result<(), NoInitialCipherSuite> {
+        self.quic.set_server_config(Some(server_config(&tls, &self.transport, &self.secret)?));
+        Ok(())
+    }
+
+    pub fn receive(
+        &mut self,
+        now: Instant,
+        from: SocketAddr,
+        to: Option<IpAddr>,
+        ecn: Option<u8>,
+        datagram: BytesMut,
+        handler: &mut impl Handler,
+    ) {
+        self.now = now;
+        let mut reply = Vec::new();
+        match self.quic.handle(now, from, to, ecn.and_then(EcnCodepoint::from_bits), datagram, &mut reply) {
+            Some(DatagramEvent::ConnectionEvent(handle, event)) => {
+                if let Some(Some(connection)) = self.connections.get_mut(handle.0) {
+                    connection.quic.handle_event(event);
+                    self.settle(handle.0, handler);
+                }
+            }
+            Some(DatagramEvent::NewConnection(incoming)) => self.admit(incoming, handler),
+            Some(DatagramEvent::Response(transmit)) => self.reply(transmit, reply),
+            None => {}
+        }
+    }
+
+    fn admit(&mut self, incoming: Incoming, handler: &mut impl Handler) {
+        let mut reply = Vec::new();
+        if self.leaving || self.open >= self.limits.connections {
+            let transmit = self.quic.refuse(incoming, &mut reply);
+            return self.reply(transmit, reply);
+        }
+        // From here on a flood costs the sender a round trip with its true address.
+        if self.handshakes >= self.limits.handshakes && !incoming.remote_address_validated() {
+            if let Ok(transmit) = self.quic.retry(incoming, &mut reply) {
+                self.reply(transmit, reply);
+            }
+            return;
+        }
+        match self.quic.accept(incoming, self.now, &mut reply, None) {
+            Ok((ConnectionHandle(number), quic)) => {
+                self.serial = self.serial.wrapping_add(1);
+                self.open += 1;
+                self.handshakes += 1;
+                if number >= self.connections.len() {
+                    self.connections.resize_with(number + 1, || None);
+                }
+                self.connections[number] = Some(Box::new(Connection::new(quic, number as u32, self.serial)));
+                self.settle(number, handler);
+            }
+            Err(error) => {
+                if let Some(transmit) = error.response {
+                    self.reply(transmit, reply);
+                }
+            }
+        }
+    }
+
+    fn reply(&mut self, transmit: quinn_proto::Transmit, mut datagram: Vec<u8>) {
+        if self.replies.len() < REPLIES {
+            datagram.truncate(transmit.size);
+            self.replies.push_back((transmit.into(), datagram));
+        }
+    }
+
+    /// Tells the server what happened on a connection, and puts it where it is found again.
+    fn settle(&mut self, number: usize, handler: &mut impl Handler) {
+        let Some(Some(connection)) = self.connections.get_mut(number) else { return };
+        let (was_closed, was_handshaking) = (connection.closed, connection.handshaking);
+        if let Err(code) = connection.settle(self.now, &self.limits, handler) {
+            connection.quic.close(self.now, code.into(), Bytes::new());
+            connection.close(handler);
+        } else if !connection.closed && connection.has_left() {
+            connection.quic.close(self.now, Code::NoError.into(), Bytes::new());
+            connection.closed = true;
+        }
+        self.open -= usize::from(connection.closed && !was_closed);
+        connection.handshaking &= !connection.closed;
+        self.handshakes -= usize::from(was_handshaking && !connection.handshaking);
+        self.queue(number);
+        self.look_later(number);
+    }
+
+    fn queue(&mut self, number: usize) {
+        if let Some(Some(connection)) = self.connections.get_mut(number)
+            && !std::mem::replace(&mut connection.queued, true)
+        {
+            self.queued.push_back(number);
+        }
+    }
+
+    /// Hands on what quinn's connection has for its endpoint, and sees to it that `tick` comes back in time.
+    fn look_later(&mut self, number: usize) {
+        let Some(Some(connection)) = self.connections.get_mut(number) else { return };
+        while let Some(event) = connection.quic.poll_endpoint_events() {
+            if let Some(event) = self.quic.handle_event(ConnectionHandle(number), event) {
+                connection.quic.handle_event(event);
+            }
+        }
+        let next = connection.quic.poll_timeout().into_iter().chain(connection.heads).min();
+        if connection.quic.is_drained() {
+            // quinn has forgotten it and gives its number to the next one.
+            if let Some(due) = connection.due {
+                self.due.remove(&(due, number));
+            }
+            if connection.queued {
+                self.queued.retain(|&queued| queued != number);
+            }
+            self.connections[number] = None;
+        } else if let Some(next) = next
+            && connection.due.is_none_or(|due| next < due)
+        {
+            // A time that moved back is left alone. Most do with every packet, and one look too early costs less.
+            if let Some(due) = connection.due.replace(next) {
+                self.due.remove(&(due, number));
+            }
+            self.due.insert((next, number));
+        }
+    }
+
+    /// When to call `tick`, if nothing comes before.
+    pub fn deadline(&mut self) -> Option<Instant> {
+        if self.broken.is_empty() { self.due.first().map(|due| due.0) } else { Some(self.now) }
+    }
+
+    pub fn tick(&mut self, now: Instant, handler: &mut impl Handler) {
+        self.now = now;
+        for (stream, code) in std::mem::take(&mut self.broken) {
+            if let Some(connection) = self.connection(stream)
+                && !connection.closed
+            {
+                connection.quic.close(now, code.into(), Bytes::new());
+                connection.close(handler);
+                self.open -= 1;
+                self.settle(stream.connection as usize, handler);
+            }
+        }
+        // Each one once: what is due again has to send something first.
+        let later = self.due.split_off(&(now, usize::MAX));
+        for (_, number) in std::mem::replace(&mut self.due, later) {
+            let Some(Some(connection)) = self.connections.get_mut(number) else { continue };
+            connection.due = None;
+            if connection.quic.poll_timeout().is_some_and(|at| at <= now) {
+                connection.quic.handle_timeout(now);
+            }
+            if connection.heads.is_some_and(|at| at <= now) {
+                connection.end_slow_heads(now, &self.limits);
+            }
+            self.settle(number, handler);
+        }
+    }
+
+    /// Fills the buffer with up to `most` datagrams for one client.
+    pub fn transmit(&mut self, now: Instant, most: usize, buffer: &mut Vec<u8>) -> Option<Transmit> {
+        self.now = now;
+        buffer.clear();
+        if let Some((transmit, datagram)) = self.replies.pop_front() {
+            buffer.extend_from_slice(&datagram);
+            return Some(transmit);
+        }
+        while let Some(number) = self.queued.pop_front() {
+            let Some(Some(connection)) = self.connections.get_mut(number) else { continue };
+            connection.flush();
+            if let Some(transmit) = connection.quic.poll_transmit(now, most.max(1), buffer) {
+                // The others come first now, so that a large answer does not hold them up.
+                self.queued.push_back(number);
+                return Some(transmit.into());
+            }
+            connection.queued = false;
+            self.look_later(number);
+        }
+        None
+    }
+
+    fn connection(&mut self, stream: Stream) -> Option<&mut Connection> {
+        self.connections.get_mut(stream.connection as usize)?.as_deref_mut().filter(|connection| connection.serial == stream.serial)
+    }
+
+    /// The next part of a body. The client may send more only as it is taken.
+    pub fn body(&mut self, stream: Stream) -> Body {
+        let number = stream.connection as usize;
+        let Some(Some(connection)) = self.connections.get_mut(number) else { return Body::Reset };
+        if connection.serial != stream.serial {
+            return Body::Reset;
+        }
+        let body = match connection.read(stream.id, &self.limits) {
+            Ok(Item::Body(body)) => body,
+            Ok(Item::Head(..)) => Body::Reset,
+            Err(Fault::Stream(code)) => {
+                connection.abort(stream.id, code);
+                Body::Reset
+            }
+            Err(Fault::Connection(code)) => {
+                connection.abort(stream.id, code);
+                self.broken.push((stream, code));
+                Body::Reset
+            }
+        };
+        if body != Body::Nothing {
+            self.queue(number);
+        }
+        body
+    }
+
+    /// An answer before the answer, such as 103.
+    pub fn informational<'a>(&mut self, stream: Stream, status: u16, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) {
+        self.respond(stream, status, fields, false);
+    }
+
+    /// Names may have capital letters, and fields about the connection are left out.
+    pub fn respond<'a>(&mut self, stream: Stream, status: u16, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool) {
+        if let Some(connection) = self.connection(stream) {
+            connection.answer(stream.id, Some(status), fields, end);
+            self.queue(stream.connection as usize);
+        }
+    }
+
+    /// Returns how many bytes it took. If that is not all, `writable` tells when to come back, and the rest has to come before
+    /// anything else: the client already knows the length.
+    pub fn send(&mut self, stream: Stream, bytes: &[u8], end: bool) -> usize {
+        let taken = self.connection(stream).map_or(0, |connection| connection.send(stream.id, bytes, end));
+        self.queue(stream.connection as usize);
+        taken
+    }
+
+    /// Ends the answer with these fields.
+    pub fn trailers<'a>(&mut self, stream: Stream, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) {
+        if let Some(connection) = self.connection(stream) {
+            connection.answer(stream.id, None, fields, true);
+            self.queue(stream.connection as usize);
+        }
+    }
+
+    /// Gives up a request, in both directions.
+    pub fn reset(&mut self, stream: Stream) {
+        if let Some(connection) = self.connection(stream) {
+            connection.abort(stream.id, Code::InternalError);
+            self.queue(stream.connection as usize);
+        }
+    }
+
+    /// Takes no new clients and no new requests. Connections close when their answers have arrived.
+    pub fn shutdown(&mut self) {
+        self.leaving = true;
+        for number in 0..self.connections.len() {
+            if let Some(connection) = &mut self.connections[number] {
+                connection.go_away();
+                self.queue(number);
+            }
+        }
+    }
+
+    /// Whether all connections are closed and nothing waits to be sent.
+    pub fn is_idle(&self) -> bool {
+        self.open == 0 && self.queued.is_empty() && self.replies.is_empty()
+    }
+}
+
+fn server_config(
+    tls: &rustls::ServerConfig,
+    transport: &Arc<TransportConfig>,
+    secret: &[u8],
+) -> Result<Arc<ServerConfig>, NoInitialCipherSuite> {
+    let mut tls = tls.clone();
+    tls.alpn_protocols = vec![b"h3".to_vec()];
+    // What comes with the first datagram could be a copy that somebody else sends again.
+    tls.max_early_data_size = 0;
+    let token = hkdf::Salt::new(hkdf::HKDF_SHA256, b"retry token").extract(secret);
+    let mut config = ServerConfig::new(Arc::new(QuicServerConfig::try_from(tls)?), Arc::new(token));
+    config.transport_config(transport.clone());
+    Ok(Arc::new(config))
+}

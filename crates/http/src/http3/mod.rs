@@ -1,8 +1,12 @@
-//! HTTP/3 for one worker, RFC 9114 and RFC 9204 on quinn-proto. So far it has the frames and the streams on which a client only
-//! sends.
-pub mod frame;
-pub mod qpack;
-pub mod table;
+//! HTTP/3 for one worker, RFC 9114 and RFC 9204 on quinn-proto.
+mod connection;
+mod endpoint;
+mod frame;
+mod qpack;
+mod table;
+
+pub use connection::{Body, Handler, Stream};
+pub use endpoint::{Endpoint, Transmit, worker};
 
 use std::time::Duration;
 
@@ -20,6 +24,8 @@ pub struct Limits {
     /// The size of all fields of a request, with 32 bytes more for each.
     pub fields: u32,
     pub idle: Duration,
+    /// How long the head of a request may take.
+    pub head: Duration,
     pub extended_connect: bool,
 }
 
@@ -34,6 +40,7 @@ impl Default for Limits {
             send_window: 1 << 20,
             fields: 32 << 10,
             idle: Duration::from_secs(30),
+            head: Duration::from_secs(10),
             extended_connect: false,
         }
     }
@@ -71,7 +78,7 @@ impl From<Code> for quinn_proto::VarInt {
 
 /// What a broken rule ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Fault {
+enum Fault {
     Connection(Code),
     Stream(Code),
 }

@@ -1,0 +1,558 @@
+//! One client: its requests, and the frames of their streams.
+use super::{
+    Code, Fault, Limits,
+    frame::{self, DATA, HEADERS, Incoming, Reader},
+    qpack,
+};
+use crate::{Fields, check_request, check_trailers};
+use bytes::{Buf, Bytes};
+use quinn_proto::{Dir, Event, ReadError, StreamEvent, StreamId, VarInt};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+    net::SocketAddr,
+    time::Instant,
+};
+
+/// A request and its answer. Calls for one that is gone do nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Stream {
+    pub(super) connection: u32,
+    /// Numbers of connections are used again, this one is not.
+    pub(super) serial: u32,
+    pub(super) id: StreamId,
+}
+
+/// What the server hears of its clients.
+pub trait Handler {
+    /// `end` means that no body follows, as far as one can tell yet.
+    fn request(&mut self, stream: Stream, client: SocketAddr, fields: Fields, length: Option<u64>, end: bool);
+    /// `body` had nothing, and now it has something new or the end.
+    fn readable(&mut self, stream: Stream);
+    /// `send` took less than it got, and now there is room.
+    fn writable(&mut self, stream: Stream);
+    /// The client gave up, or broke the rules.
+    fn reset(&mut self, stream: Stream);
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Body {
+    Data(Bytes),
+    Trailers(Fields),
+    End,
+    /// `readable` tells when there is more.
+    Nothing,
+    Reset,
+}
+
+/// A client may have only a few streams open, so it gains nothing from numbers that collide.
+#[derive(Default)]
+pub struct Mix(u64);
+
+impl Hasher for Mix {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&byte| self.write_u64(byte.into()));
+    }
+    fn write_u64(&mut self, number: u64) {
+        self.0 = (self.0 ^ number).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
+    }
+}
+
+pub type Map<K, V> = HashMap<K, V, BuildHasherDefault<Mix>>;
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Reading {
+    #[default]
+    Header,
+    Data,
+    Fields,
+    Skipped,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Head,
+    Body,
+    Trailers,
+}
+
+#[derive(Default)]
+struct Request {
+    /// What came and was not looked at yet, at most one chunk.
+    rest: Bytes,
+    ended: bool,
+    header: [u8; 16],
+    filled: usize,
+    /// The part of a HEADERS frame that is there, when it came in pieces.
+    block: Vec<u8>,
+    reading: Reading,
+    /// Bytes of the frame that still have to come.
+    left: u64,
+    phase: Phase,
+    /// Bytes of the body that still have to come, if the client told.
+    length: Option<u64>,
+    /// Bytes that brought nothing.
+    ignored: u64,
+    told: bool,
+    /// When the head began to come.
+    since: Option<Instant>,
+    /// The server has seen that there is nothing, and waits for `readable`.
+    pub reads: bool,
+    /// Heads of the answer and of frames that quinn did not take yet.
+    unsent: Vec<u8>,
+    /// Bytes missing in the DATA frame that was started.
+    owed: u64,
+    /// The server waits for `writable`.
+    pub writes: bool,
+    finishing: bool,
+}
+
+pub enum Item {
+    Head(Fields, Option<u64>),
+    Body(Body),
+}
+
+pub struct Connection {
+    pub quic: quinn_proto::Connection,
+    pub number: u32,
+    pub serial: u32,
+    pub handshaking: bool,
+    requests: Map<StreamId, Request>,
+    /// Streams with heads that have to leave although nothing more was sent.
+    unflushed: Vec<StreamId>,
+    readers: Vec<(StreamId, Reader)>,
+    incoming: Incoming,
+    control: Option<StreamId>,
+    unsent: Vec<u8>,
+    /// Requests that were given up, less those that were answered.
+    cancelled: u32,
+    /// The one after the last request that came, and whether GOAWAY named it.
+    next: u64,
+    leaving: bool,
+    /// When the oldest head has to be complete.
+    pub heads: Option<Instant>,
+    /// Closed by us or by the client. quinn keeps it for a while to answer what is still on the way.
+    pub closed: bool,
+    /// When the endpoint looks at the timers next.
+    pub due: Option<Instant>,
+    pub queued: bool,
+}
+
+impl Connection {
+    pub fn new(quic: quinn_proto::Connection, number: u32, serial: u32) -> Self {
+        Self {
+            quic,
+            number,
+            serial,
+            handshaking: true,
+            requests: Map::default(),
+            unflushed: Vec::new(),
+            readers: Vec::new(),
+            incoming: Incoming::default(),
+            control: None,
+            unsent: Vec::new(),
+            cancelled: 0,
+            next: 0,
+            leaving: false,
+            heads: None,
+            closed: false,
+            due: None,
+            queued: false,
+        }
+    }
+
+    /// Opens our control stream.
+    fn greet(&mut self, limits: &Limits) {
+        self.control = self.quic.streams().open(Dir::Uni);
+        let mut settings = vec![0x06];
+        frame::write_varint(limits.fields.into(), &mut settings);
+        if limits.extended_connect {
+            settings.extend_from_slice(&[0x08, 1]);
+        }
+        // These come first, also when GOAWAY waits already.
+        let head = [0, frame::SETTINGS as u8, settings.len() as u8];
+        self.unsent.splice(..0, head.into_iter().chain(settings));
+    }
+
+    pub fn go_away(&mut self) {
+        if !self.leaving {
+            self.leaving = true;
+            let mut id = Vec::new();
+            frame::write_varint(self.next, &mut id);
+            self.unsent.extend_from_slice(&[frame::GOAWAY as u8, id.len() as u8]);
+            self.unsent.append(&mut id);
+        }
+    }
+
+    pub fn flush(&mut self) {
+        if let Some(control) = self.control.filter(|_| !self.unsent.is_empty()) {
+            let taken = self.quic.send_stream(control).write(&self.unsent).unwrap_or(0);
+            self.unsent.drain(..taken);
+        }
+        while let Some(id) = self.unflushed.pop() {
+            self.write(id, &[]);
+        }
+    }
+
+    /// Tells the server what came. An error ends the connection.
+    pub fn settle(&mut self, now: Instant, limits: &Limits, handler: &mut impl Handler) -> Result<(), Code> {
+        while let Some(event) = self.quic.poll() {
+            match event {
+                Event::Connected => {
+                    self.handshaking = false;
+                    self.greet(limits);
+                }
+                Event::ConnectionLost { .. } => self.close(handler),
+                Event::Stream(StreamEvent::Opened { dir }) => {
+                    while let Some(id) = self.quic.streams().accept(dir) {
+                        if dir == Dir::Uni {
+                            self.readers.push((id, Reader::default()));
+                            self.read_one_way(id)?;
+                        } else if self.leaving {
+                            // The client knows from this code that it can ask again on another connection.
+                            self.abort(id, Code::RequestRejected);
+                        } else {
+                            self.next = VarInt::from(id).into_inner() + 4;
+                            self.requests.insert(id, Request { since: Some(now), ..Request::default() });
+                            self.read_head(id, limits, handler)?;
+                            if self.requests.get(&id).is_some_and(|request| request.phase == Phase::Head) {
+                                self.heads.get_or_insert(now + limits.head);
+                            }
+                        }
+                    }
+                }
+                Event::Stream(StreamEvent::Readable { id }) if id.dir() == Dir::Uni => self.read_one_way(id)?,
+                Event::Stream(StreamEvent::Readable { id }) => {
+                    let Some(request) = self.requests.get_mut(&id) else { continue };
+                    if let Ok(Some(_)) = self.quic.recv_stream(id).received_reset() {
+                        self.cancel(id, limits, handler)?;
+                    } else if request.phase == Phase::Head {
+                        self.read_head(id, limits, handler)?;
+                    } else if std::mem::take(&mut request.reads) {
+                        handler.readable(self.stream(id));
+                    }
+                }
+                Event::Stream(StreamEvent::Writable { id }) => {
+                    self.write(id, &[]);
+                    if self.requests.get_mut(&id).is_some_and(|request| std::mem::take(&mut request.writes)) {
+                        handler.writable(self.stream(id));
+                    }
+                }
+                Event::Stream(StreamEvent::Stopped { id, .. }) => self.cancel(id, limits, handler)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn stream(&self, id: StreamId) -> Stream {
+        Stream { connection: self.number, serial: self.serial, id }
+    }
+
+    fn read_head(&mut self, id: StreamId, limits: &Limits, handler: &mut impl Handler) -> Result<(), Code> {
+        match self.read(id, limits) {
+            Ok(Item::Head(fields, length)) => {
+                let end = self.has_ended(id);
+                self.requests.entry(id).and_modify(|request| request.told = true);
+                handler.request(self.stream(id), self.quic.remote_address(), fields, length, end);
+            }
+            Ok(Item::Body(Body::Reset)) => return self.cancel(id, limits, handler),
+            Ok(Item::Body(_)) => {}
+            Err(Fault::Stream(code)) => {
+                self.abort(id, code);
+            }
+            Err(Fault::Connection(code)) => return Err(code),
+        }
+        Ok(())
+    }
+
+    /// The client gave up a request. One that does little else only wants to make work.
+    fn cancel(&mut self, id: StreamId, limits: &Limits, handler: &mut impl Handler) -> Result<(), Code> {
+        self.cancelled += u32::from(self.requests.contains_key(&id));
+        if self.abort(id, Code::RequestCancelled) {
+            handler.reset(self.stream(id));
+        }
+        if self.cancelled > 2 * limits.streams { Err(Code::ExcessiveLoad) } else { Ok(()) }
+    }
+
+    /// Ends the requests whose heads take too long. Without this, a client could keep them open for ever with a few bytes.
+    pub fn end_slow_heads(&mut self, now: Instant, limits: &Limits) {
+        self.heads = None;
+        let slow = self.requests.iter().filter(|(_, request)| request.phase == Phase::Head);
+        let slow: Vec<_> = slow.filter_map(|(&id, request)| Some((id, request.since? + limits.head))).collect();
+        for (id, end) in slow {
+            if end <= now {
+                self.abort(id, Code::ExcessiveLoad);
+            } else {
+                self.heads = Some(self.heads.map_or(end, |heads| heads.min(end)));
+            }
+        }
+    }
+
+    /// Tells the server that all requests are gone.
+    pub fn close(&mut self, handler: &mut impl Handler) {
+        self.closed = true;
+        for (id, request) in std::mem::take(&mut self.requests) {
+            if request.told {
+                handler.reset(self.stream(id));
+            }
+        }
+    }
+
+    /// Whether the client got all answers after it heard that it should leave. Our control stream stays open to the end.
+    pub fn has_left(&mut self) -> bool {
+        self.leaving && self.unsent.is_empty() && self.requests.is_empty() && self.quic.streams().send_streams() <= 1
+    }
+
+    /// Reads a stream on which only the client sends.
+    fn read_one_way(&mut self, id: StreamId) -> Result<(), Code> {
+        let Some(at) = self.readers.iter().position(|(reader, _)| *reader == id) else { return Ok(()) };
+        loop {
+            let reader = &mut self.readers[at].1;
+            match pull(&mut self.quic, id) {
+                Piece::Bytes(bytes) => {
+                    if !self.incoming.read(reader, &bytes)? {
+                        let _ = self.quic.recv_stream(id).stop(Code::StreamCreation.into());
+                        break;
+                    }
+                }
+                Piece::Nothing => return Ok(()),
+                Piece::End | Piece::Reset if Incoming::is_critical(reader) => return Err(Code::ClosedCriticalStream),
+                Piece::End | Piece::Reset => break,
+            }
+        }
+        self.readers.swap_remove(at);
+        Ok(())
+    }
+
+    /// The next part of a request.
+    pub fn read(&mut self, id: StreamId, limits: &Limits) -> Result<Item, Fault> {
+        let Some(request) = self.requests.get_mut(&id) else { return Ok(Item::Body(Body::Reset)) };
+        loop {
+            if request.rest.is_empty() && !request.ended {
+                match pull(&mut self.quic, id) {
+                    Piece::Bytes(bytes) => request.rest = bytes,
+                    Piece::Nothing => {
+                        request.reads = true;
+                        return Ok(Item::Body(Body::Nothing));
+                    }
+                    Piece::Reset => return Ok(Item::Body(Body::Reset)),
+                    Piece::End => request.ended = true,
+                }
+            }
+            if request.rest.is_empty() {
+                return match request.phase {
+                    _ if request.reading != Reading::Header || request.filled > 0 => Err(Fault::Connection(Code::Frame)),
+                    Phase::Head => Err(Fault::Stream(Code::RequestIncomplete)),
+                    _ if request.length.is_some_and(|missing| missing > 0) => Err(Fault::Stream(Code::Message)),
+                    _ => Ok(Item::Body(Body::End)),
+                };
+            }
+            let here = request.rest.len().min(usize::try_from(request.left).unwrap_or(usize::MAX));
+            match request.reading {
+                Reading::Header => {
+                    request.header[request.filled] = request.rest.get_u8();
+                    request.filled += 1;
+                    if let Some((kind, size, _)) = frame::header(&request.header[..request.filled]) {
+                        request.filled = 0;
+                        request.start(kind, size, limits)?;
+                    }
+                }
+                Reading::Data => {
+                    request.took(here);
+                    return Ok(Item::Body(Body::Data(request.rest.split_to(here))));
+                }
+                Reading::Skipped => {
+                    request.took(here);
+                    request.rest.advance(here);
+                }
+                Reading::Fields => {
+                    let part = request.rest.split_to(here);
+                    request.took(here);
+                    let whole = request.reading == Reading::Header;
+                    if !whole || !request.block.is_empty() {
+                        request.block.extend_from_slice(&part);
+                    }
+                    if whole {
+                        let block = if request.block.is_empty() { &part[..] } else { &request.block };
+                        let fields = qpack::decode(block, limits.fields as usize)?;
+                        request.block = Vec::new();
+                        return request.fields(fields, limits);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether the client has said all, as far as one can tell without taking more of a body.
+    fn has_ended(&mut self, id: StreamId) -> bool {
+        let Some(request) = self.requests.get_mut(&id) else { return true };
+        if request.rest.is_empty() && !request.ended {
+            match pull(&mut self.quic, id) {
+                Piece::Bytes(bytes) => request.rest = bytes,
+                Piece::End => request.ended = true,
+                Piece::Nothing | Piece::Reset => {}
+            }
+        }
+        request.rest.is_empty() && request.ended && request.length.unwrap_or(0) == 0
+    }
+
+    /// Adds the frame with the head or the trailers of an answer.
+    pub fn answer<'a>(&mut self, id: StreamId, status: Option<u16>, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool) {
+        let Some(request) = self.requests.get_mut(&id).filter(|request| !request.finishing) else { return };
+        // The length is not known yet, so it gets four bytes whatever it is.
+        let start = request.unsent.len();
+        request.unsent.extend_from_slice(&[HEADERS as u8, 0, 0, 0, 0]);
+        qpack::encode(status, fields, &mut request.unsent);
+        let length = (request.unsent.len() - start - 5) as u32 | 0x8000_0000;
+        request.unsent[start + 1..start + 5].copy_from_slice(&length.to_be_bytes());
+        request.finishing = end;
+        self.unflushed.push(id);
+    }
+
+    pub fn send(&mut self, id: StreamId, bytes: &[u8], end: bool) -> usize {
+        let mut taken = 0;
+        loop {
+            let Some(request) = self.requests.get_mut(&id).filter(|request| !request.finishing) else { return taken };
+            let rest = &bytes[taken..];
+            if rest.is_empty() {
+                request.finishing = end;
+                self.unflushed.push(id);
+                return taken;
+            }
+            if request.owed == 0 {
+                request.owed = rest.len() as u64;
+                frame::write_varint(DATA, &mut request.unsent);
+                frame::write_varint(request.owed, &mut request.unsent);
+            }
+            let part = &rest[..rest.len().min(usize::try_from(request.owed).unwrap_or(usize::MAX))];
+            let written = self.write(id, part);
+            taken += written;
+            if written < part.len() {
+                if let Some(request) = self.requests.get_mut(&id) {
+                    request.writes = true;
+                }
+                return taken;
+            }
+        }
+    }
+
+    /// Writes what waits and then this. Together if it is little, so that quinn has one piece less to keep.
+    fn write(&mut self, id: StreamId, bytes: &[u8]) -> usize {
+        let Some(request) = self.requests.get_mut(&id) else { return 0 };
+        let mut stream = self.quic.send_stream(id);
+        // quinn tells that there is room again only after it took nothing at all.
+        let mut write = |mut rest: &[u8]| {
+            let whole = rest.len();
+            while !rest.is_empty()
+                && let Ok(taken) = stream.write(rest)
+            {
+                rest = &rest[taken..];
+            }
+            whole - rest.len()
+        };
+        let mut taken = 0;
+        let head = request.unsent.len();
+        if head > 0 {
+            request.unsent.extend_from_slice(if bytes.len() <= 4096 { bytes } else { &[] });
+            let written = write(&request.unsent);
+            request.unsent.truncate(head);
+            request.unsent.drain(..written.min(head));
+            taken = written.saturating_sub(head);
+        }
+        if request.unsent.is_empty() {
+            taken += write(&bytes[taken..]);
+        }
+        request.owed -= taken as u64;
+        if request.finishing && request.unsent.is_empty() {
+            // A frame that is not full would make the client wait for ever.
+            if request.owed > 0 {
+                let _ = stream.reset(Code::InternalError.into());
+            } else {
+                let _ = stream.finish();
+                self.cancelled = self.cancelled.saturating_sub(1);
+            }
+            // Nobody reads the rest of the request.
+            if !request.ended {
+                let _ = self.quic.recv_stream(id).stop(Code::NoError.into());
+            }
+            self.requests.remove(&id);
+        }
+        taken
+    }
+
+    /// Ends a stream in both directions. Whether the server knew the request.
+    pub fn abort(&mut self, id: StreamId, code: Code) -> bool {
+        let _ = self.quic.send_stream(id).reset(code.into());
+        let _ = self.quic.recv_stream(id).stop(code.into());
+        self.requests.remove(&id).is_some_and(|request| request.told)
+    }
+}
+
+impl Request {
+    fn start(&mut self, kind: u64, size: u64, limits: &Limits) -> Result<(), Fault> {
+        self.left = size;
+        self.reading = match (kind, self.phase) {
+            (DATA, Phase::Body) => {
+                if let Some(length) = &mut self.length {
+                    *length = length.checked_sub(size).ok_or(Fault::Stream(Code::Message))?;
+                }
+                Reading::Data
+            }
+            (HEADERS, Phase::Head | Phase::Body) if size > limits.fields.into() => return Err(Fault::Stream(Code::ExcessiveLoad)),
+            (HEADERS, Phase::Head | Phase::Body) if size > 0 => Reading::Fields,
+            (HEADERS, Phase::Head | Phase::Body) => return Err(Fault::Connection(Code::Decompression)),
+            (DATA | HEADERS, _) => return Err(Fault::Connection(Code::FrameUnexpected)),
+            _ if frame::is_misplaced(kind) => return Err(Fault::Connection(Code::FrameUnexpected)),
+            _ => Reading::Skipped,
+        };
+        if self.reading == Reading::Skipped || size == 0 {
+            self.ignored = self.ignored.saturating_add(size + 2);
+            if self.ignored > limits.fields.into() {
+                return Err(Fault::Connection(Code::ExcessiveLoad));
+            }
+        }
+        self.took(0);
+        Ok(())
+    }
+
+    fn took(&mut self, bytes: usize) {
+        self.left -= bytes as u64;
+        if self.left == 0 {
+            self.reading = Reading::Header;
+        }
+    }
+
+    fn fields(&mut self, mut fields: Fields, limits: &Limits) -> Result<Item, Fault> {
+        if self.phase == Phase::Head {
+            self.phase = Phase::Body;
+            self.length = check_request(&mut fields, limits.extended_connect).map_err(|_| Fault::Stream(Code::Message))?;
+            return Ok(Item::Head(fields, self.length));
+        }
+        self.phase = Phase::Trailers;
+        check_trailers(&fields).map_err(|_| Fault::Stream(Code::Message))?;
+        Ok(Item::Body(Body::Trailers(fields)))
+    }
+}
+
+enum Piece {
+    Bytes(Bytes),
+    Nothing,
+    End,
+    Reset,
+}
+
+fn pull(quic: &mut quinn_proto::Connection, id: StreamId) -> Piece {
+    let mut stream = quic.recv_stream(id);
+    let Ok(mut chunks) = stream.read(true) else { return Piece::Reset };
+    match chunks.next(usize::MAX) {
+        Ok(Some(chunk)) => Piece::Bytes(chunk.bytes),
+        Ok(None) => Piece::End,
+        Err(ReadError::Blocked) => Piece::Nothing,
+        Err(ReadError::Reset(_)) => Piece::Reset,
+    }
+}
