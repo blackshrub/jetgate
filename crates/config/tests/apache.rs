@@ -397,3 +397,88 @@ fn a_site_with_its_own_logs_leaves_those_above_it() {
         ]
     );
 }
+
+#[test]
+fn headers_expiry_types_and_limits_become_our_lines() {
+    let (lines, notes) = said(
+        "headers",
+        "Listen 80\nListen 443\nTimeout 300\nKeepAliveTimeout 5\nExpiresActive On\nExpiresByType text/css \"access plus 1 week\"\n\
+         Header set X-Content-Type-Options: \"nosniff\"\nRequestHeader unset Proxy early\n\
+         <VirtualHost *:443>\n    ServerName example.com\n    DocumentRoot /var/www/example\n    SSLEngine on\n    \
+         SSLCertificateFile /etc/letsencrypt/live/example.com/fullchain.pem\n    \
+         SSLCertificateKeyFile /etc/letsencrypt/live/example.com/privkey.pem\n    \
+         Header always set Strict-Transport-Security \"max-age=31536000; includeSubDomains\" env=HTTPS\n    \
+         Header set X-Frame-Options SAMEORIGIN\n    Header always set X-Frame-Options SAMEORIGIN\n    \
+         Header set Referrer-Policy no-referrer\n    Header onsuccess set Referrer-Policy same-origin\n    \
+         Header unset X-Powered-By\n    Header always unset X-Powered-By\n    Header append Vary User-Agent\n    \
+         Header set X-Note \"100%% {fine} from %{Host}i\"\n    Header set Connection keep-alive\n    \
+         RequestHeader set X-Forwarded-Proto \"https\"\n    RequestHeader set X-Forwarded-Ssl \"%{HTTPS}s\"\n    \
+         RequestHeader setifempty X-Real-IP expr=%{REMOTE_ADDR}\n    \
+         ExpiresDefault \"access plus 1 month\"\n    ExpiresByType image/* A31536000\n    ExpiresByType image/x-icon \"access plus 1 week\"\n    \
+         ExpiresByType image/svg+xml \"now plus 30 days\"\n    ExpiresByType application/x-own \"access plus 1 day 12 hours\"\n    \
+         LimitRequestBody 52428800\n    AddType application/x-own .own .OWN2\n    AddDefaultCharset UTF-8\n</VirtualHost>\n\
+         <VirtualHost *:80>\n    ServerName example.org\n    DocumentRoot /var/www/org\n    ExpiresActive Off\n    LimitRequestBody 0\n    \
+         KeepAliveTimeout 500ms\n    AddDefaultCharset On\n</VirtualHost>\n",
+    );
+    assert_eq!(
+        lines,
+        "app-header -Proxy\nheader X-Content-Type-Options nosniff ok\ntimeout body 5m\ntimeout send 5m\ntimeout app-send 5m\n\
+         timeout answer 5m\ntimeout idle 5s\n\nexample.com, https://* {\n    app-header X-Forwarded-Ssl on\n    \
+         app-header X-Real-IP {client}\n    type application/x-own own own2\n    \
+         header Strict-Transport-Security \"max-age=31536000; includeSubDomains\"\n    header X-Frame-Options SAMEORIGIN\n    \
+         header Referrer-Policy same-origin ok\n    header -X-Powered-By\n    header +Vary User-Agent ok\n    \
+         header X-Note \"100% \\{fine} from {host}\" ok\n    charset utf-8\n    upload 50MB\n    files /var/www/example\n    \
+         expires 30d\n\n    *.gif *.jpg *.jpeg *.png *.webp *.avif *.bmp *.tif *.tiff {\n        expires 365d\n    }\n\n    \
+         *.css *.ico {\n        expires 7d\n    }\n\n    *.own *.own2 {\n        expires 36h\n    }\n}\n\n\
+         http://example.org, http://* {\n    charset iso-8859-1\n    upload unlimited\n    timeout idle 500ms\n    \
+         files /var/www/org\n}\n"
+    );
+    assert_eq!(
+        notes,
+        [
+            "jetgate gets and renews this certificate by itself, so nothing else has to do it any more",
+            "jetgate sends Vary as a line of its own, and Apache adds it to the one that is there. It means the same",
+            "jetgate takes care of Connection by itself",
+            "jetgate takes care of X-Forwarded-Proto by itself",
+            "jetgate always sets X-Real-IP, and Apache only if the visitor did not send it",
+            "how long browsers keep a type goes by the ending of the file here, so answers of an application are left as they are",
+        ]
+    );
+}
+
+#[test]
+fn headers_that_cannot_be_translated_say_what_to_write() {
+    let (folder, checked) = folder(
+        "headers-wrong",
+        &[(
+            "httpd.conf",
+            "Listen 80\n<VirtualHost *:80>\n    ServerName example.com\n    DocumentRoot /var/www/example\n    \
+             Header always edit Set-Cookie ^(.*)$ $1;Secure\n    Header set X-Robots-Tag noindex env=PRIVATE\n    \
+             Header set X-Took \"%D us\"\n    ExpiresActive On\n    ExpiresByType text/html \"modification plus 1 hour\"\n    \
+             ExpiresByType application/x-thing A60\n    AddType application/x-httpd-php .php\n</VirtualHost>\n",
+        )],
+    );
+    assert_eq!(
+        checked.report(&folder, false).replace(&format!("{}/", folder.display()), ""),
+        "httpd.conf:5:5: \"Header always edit Set-Cookie ^(.*)$ $1;Secure\" changes a part of Set-Cookie, and jetgate only sets or removes a whole header\n  \
+         5 |     Header always edit Set-Cookie ^(.*)$ $1;Secure\n    |     ^^^^^^\n  \
+         Write the whole value with \"set\", or let the application send Set-Cookie the way you want it.\n\n\
+         httpd.conf:6:5: jetgate has no condition for a header, so X-Robots-Tag would not go by \"env=PRIVATE\"\n  \
+         6 |     Header set X-Robots-Tag noindex env=PRIVATE\n    |     ^^^^^^\n  \
+         To have it always, write: Header set X-Robots-Tag noindex. If not, take the line out.\n\n\
+         httpd.conf:7:5: jetgate has no value for %D, so X-Took would be wrong\n  \
+         7 |     Header set X-Took \"%D us\"\n    |     ^^^^^^\n  \
+         Write a fixed text, or take the line out. Our own language has {host}, {client}, {tls}, {time} and {header.x-y}.\n\n\
+         httpd.conf:9:5: \"ExpiresByType text/html modification plus 1 hour\" counts from the last change of a file, and jetgate only from the visit\n  \
+         9 |     ExpiresByType text/html \"modification plus 1 hour\"\n    |     ^^^^^^^^^^^^^\n  \
+         Write \"access plus 1 hour\". Browsers ask again after that, and get a short answer if nothing changed.\n\n\
+         httpd.conf:10:5: jetgate goes by the ending of a file here, and it does not know one for application/x-thing\n  \
+         10 |     ExpiresByType application/x-thing A60\n     |     ^^^^^^^^^^^^^\n  \
+         Say which one it is in a line of its own, such as: AddType application/x-thing .thing\n\n\
+         httpd.conf:11:5: \"AddType application/x-httpd-php .php\" makes programs of these files, and PHP comes with a later step\n  \
+         11 |     AddType application/x-httpd-php .php\n     |     ^^^^^^^\n  \
+         Take the line out, and write the way to PHP into the site in our own language: php /run/php/php-fpm.sock\n\n\
+         6 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
+         Change the lines above, then look again with: jetgate check\n"
+    );
+}

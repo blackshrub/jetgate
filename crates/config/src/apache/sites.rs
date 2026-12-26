@@ -7,6 +7,7 @@ use crate::{
 };
 use std::collections::HashSet;
 
+mod headers;
 mod https;
 mod logs;
 mod paths;
@@ -96,28 +97,13 @@ const LATER: &[(&str, &[&str])] = &[
             "php_admin_flag",
         ],
     ),
-    (
-        "It changes what visitors get or what the logs say, so nothing goes on without it",
-        &[
-            "Header",
-            "RequestHeader",
-            "ExpiresActive",
-            "ExpiresByType",
-            "ExpiresDefault",
-            "LimitRequestBody",
-            "Timeout",
-            "AddType",
-            "AddDefaultCharset",
-            "AddOutputFilterByType",
-            "SetOutputFilter",
-        ],
-    ),
+    ("It changes what visitors get or what the logs say, so nothing goes on without it", &["AddOutputFilterByType", "SetOutputFilter"]),
 ];
 
 /// What jetgate does by itself.
 const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparethreads maxsparethreads threadsperchild threadlimit \
     serverlimit maxrequestworkers maxclients maxconnectionsperchild maxrequestsperchild maxmemfree asyncrequestworkerfactor \
-    keepalive keepalivetimeout maxkeepaliverequests user group mutex pidfile scoreboardfile defaultruntimedir coredumpdirectory \
+    keepalive maxkeepaliverequests user group mutex pidfile scoreboardfile defaultruntimedir coredumpdirectory \
     listenbacklog acceptfilter enablesendfile enablemmap loadmodule loadfile serveradmin serversignature servertokens \
     usecanonicalname usecanonicalphysicalport hostnamelookups traceenable accessfilename extendedstatus rewriteengine \
     typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
@@ -126,7 +112,8 @@ const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparet
 /// What `translate` looks at in its own places.
 const DONE: &str = " customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
      virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
-    sslcertificatekeyfile sslcertificatechainfile define undefine ";
+    sslcertificatekeyfile sslcertificatechainfile define undefine header requestheader \
+    expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset ";
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
@@ -450,6 +437,7 @@ impl<'a> Sites<'a> {
                     let root = self.path(root);
                     lines.push(make(host.line, "files", vec![root]));
                 }
+                self.kept(host.lines, &mut lines);
                 lines.extend(blocks);
             }
             if host.first && !host.names.is_empty() {
@@ -477,6 +465,7 @@ impl<'a> Sites<'a> {
     /// The lines that mean the same above the sites and in one of them.
     fn settings(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
         self.logs(lines, out);
+        self.answers(lines, out);
         self.pages(lines, out);
         for line in lines {
             self.other(line);

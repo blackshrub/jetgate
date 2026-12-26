@@ -82,7 +82,7 @@ fn block(head: Vec<Word>, lines: Vec<Line>) -> Line {
 
 impl<'a> Sites<'a> {
     /// A line as the user wrote it.
-    fn shown(&self, line: &Line) -> String {
+    pub fn shown(&self, line: &Line) -> String {
         format!("{} {}", self.spelled(line.at()), values(line))
     }
 
