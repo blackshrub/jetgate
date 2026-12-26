@@ -5,8 +5,8 @@ use http::{
     http3::{Body, Endpoint, Handler, Limits, Stream, worker},
 };
 use quinn_proto::{
-    ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, ReadError, StreamId, VarInt,
-    WriteError,
+    ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, ReadError, StreamId,
+    TransportErrorCode, VarInt, WriteError,
 };
 use std::{
     collections::HashMap,
@@ -102,6 +102,15 @@ impl Pair {
         Self { server, app: App::default(), client, handle, quic, lost: None, got: HashMap::new(), resets: HashMap::new(), now, faults }
     }
 
+    /// Talks to the server of another client. What the server hears meanwhile is in `self`.
+    fn visit(&mut self, host: &mut Pair) {
+        self.now = host.now;
+        std::mem::swap(&mut self.server, &mut host.server);
+        self.run();
+        std::mem::swap(&mut self.server, &mut host.server);
+        host.now = self.now;
+    }
+
     fn chance(&mut self, one_in: u64) -> bool {
         if self.faults == 0 {
             return false;
@@ -130,40 +139,46 @@ impl Pair {
 
     /// Lets both sides talk until neither has something to say, and the time go on while something is still under way.
     fn run(&mut self) {
-        let (mut buffer, mut quiet) = (Vec::new(), 0);
+        let mut quiet = 0;
         // Two quiet rounds bring the acknowledgements that wait, and many bring what was lost.
         while quiet < if self.faults == 0 { 2 } else { 60 } {
-            // The timers come first, so that what they set off is sent before this ends.
-            self.now += Duration::from_millis(if quiet == 0 { 1 } else { 100 });
-            if self.quic.poll_timeout().is_some_and(|at| at <= self.now) {
-                self.quic.handle_timeout(self.now);
-            }
-            if self.server.deadline().is_some_and(|at| at <= self.now) {
-                self.server.tick(self.now, &mut self.app);
-            }
-            let mut sent = Vec::new();
-            while let Some(transmit) = self.quic.poll_transmit(self.now, 10, &mut buffer) {
-                sent.extend(buffer.chunks(transmit.segment_size.unwrap_or(buffer.len())).map(BytesMut::from));
-                buffer.clear();
-            }
-            let mut answers = Vec::new();
-            for datagram in self.network(sent) {
-                self.server.receive(self.now, client_address(), None, None, datagram, &mut self.app);
-            }
-            while let Some(transmit) = self.server.transmit(self.now, 10, &mut buffer) {
-                assert_eq!(transmit.to, client_address());
-                answers.extend(buffer.chunks(transmit.segment.unwrap_or(buffer.len())).map(BytesMut::from));
-            }
-            buffer.clear();
-            quiet = if answers.is_empty() { quiet + 1 } else { 0 };
-            for datagram in self.network(answers) {
-                match self.client.handle(self.now, server_address(), None, None, datagram, &mut buffer) {
-                    Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
-                    other => assert!(other.is_none()),
-                }
-            }
-            self.listen();
+            quiet = if self.round(if quiet == 0 { 1 } else { 100 }) { 0 } else { quiet + 1 };
         }
+    }
+
+    /// After a pause in milliseconds, both sides send what they have. Whether the server had something.
+    fn round(&mut self, pause: u64) -> bool {
+        // The timers come first, so that what they set off is sent before this ends.
+        self.now += Duration::from_millis(pause);
+        if self.quic.poll_timeout().is_some_and(|at| at <= self.now) {
+            self.quic.handle_timeout(self.now);
+        }
+        if self.server.deadline().is_some_and(|at| at <= self.now) {
+            self.server.tick(self.now, &mut self.app);
+        }
+        let (mut buffer, mut sent) = (Vec::new(), Vec::new());
+        while let Some(transmit) = self.quic.poll_transmit(self.now, 10, &mut buffer) {
+            sent.extend(buffer.chunks(transmit.segment_size.unwrap_or(buffer.len())).map(BytesMut::from));
+            buffer.clear();
+        }
+        let mut answers = Vec::new();
+        for datagram in self.network(sent) {
+            self.server.receive(self.now, client_address(), None, None, datagram, &mut self.app);
+        }
+        while let Some(transmit) = self.server.transmit(self.now, 10, &mut buffer) {
+            assert_eq!(transmit.to, client_address());
+            answers.extend(buffer.chunks(transmit.segment.unwrap_or(buffer.len())).map(BytesMut::from));
+        }
+        buffer.clear();
+        let answered = !answers.is_empty();
+        for datagram in self.network(answers) {
+            match self.client.handle(self.now, server_address(), None, None, datagram, &mut buffer) {
+                Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
+                other => assert!(other.is_none()),
+            }
+        }
+        self.listen();
+        answered
     }
 
     fn listen(&mut self) {
@@ -240,6 +255,14 @@ impl Pair {
         frames
     }
 
+    fn is_connected(&self) -> bool {
+        self.lost.is_none() && !self.quic.is_handshaking()
+    }
+
+    fn is_refused(&self) -> bool {
+        matches!(&self.lost, Some(ConnectionError::ConnectionClosed(close)) if close.error_code == TransportErrorCode::CONNECTION_REFUSED)
+    }
+
     fn code(&self) -> Option<u64> {
         match self.lost.as_ref()? {
             ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
@@ -310,6 +333,74 @@ fn body_in_pieces() {
     assert_eq!(pair.frames(id), [(1, vec![0, 0, 0xff, 1])]);
 }
 
+#[test]
+fn small_bodies() {
+    for (size, data) in [(0, &b""[..]), (0, b"\0\0"), (1, b"\0\x01x")] {
+        for ends_later in [false, true] {
+            let mut pair = Pair::new(Limits::default(), 0);
+            let head = [&POST[..POST.len() - 1], &[b'0' + size]].concat();
+            let id = pair.ask(&[&head, data].concat(), !ends_later);
+            let (stream, _, length, end) = pair.request();
+            assert_eq!((length, end), (Some(size.into()), data.is_empty() && !ends_later));
+            if size > 0 {
+                assert_eq!(pair.server.body(stream), Body::Data(Bytes::from_static(b"x")));
+            }
+            if ends_later {
+                assert_eq!(pair.server.body(stream), Body::Nothing);
+                pair.quic.send_stream(id).finish().unwrap();
+                pair.run();
+                assert_eq!(pair.heard(), [Heard::Readable(stream)]);
+            }
+            assert_eq!(pair.server.body(stream), Body::End);
+            pair.server.respond(stream, 200, NONE, true);
+            pair.run();
+            assert_eq!((pair.frames(id).len(), pair.code(), pair.heard()), (1, None, vec![]));
+        }
+    }
+    // The client told of one byte and sent none.
+    let mut pair = Pair::new(Limits::default(), 0);
+    let id = pair.ask(&[&POST[..POST.len() - 1], b"1"].concat(), true);
+    let (stream, _, _, end) = pair.request();
+    assert_eq!((end, pair.server.body(stream)), (false, Body::Reset));
+    pair.run();
+    assert_eq!((pair.resets.get(&id), pair.code()), (Some(&0x10e), None));
+}
+
+/// The server reads the body as soon as it is told, also while pieces are missing. The client has to wait for room, because
+/// the body is larger than the window of the stream.
+fn large_body(faults: u64) {
+    let mut pair = Pair::new(Limits::default(), faults);
+    let whole: Vec<u8> = (0..300_000u32).map(|i| ((i * 7) >> 3) as u8).collect();
+    let id = pair.ask(b"\x01\x18\0\0\xd4\xd7\x50\x09localhost\xc1\x54\x06300000", false);
+    let (stream, _, length, _) = pair.request();
+    assert_eq!(length, Some(300_000));
+    let frame = [&b"\0\x80\x04\x93\xe0"[..], &whole].concat();
+    let (mut sent, mut got, mut waits) = (0, Vec::new(), 0);
+    loop {
+        match pair.server.body(stream) {
+            Body::Data(bytes) => got.extend_from_slice(&bytes),
+            Body::Nothing => {
+                while pair.heard() != [Heard::Readable(stream)] {
+                    assert_eq!(pair.code(), None);
+                    if sent < frame.len() {
+                        sent += pair.quic.send_stream(id).write(&frame[sent..]).unwrap_or(0);
+                        if sent == frame.len() {
+                            pair.quic.send_stream(id).finish().unwrap();
+                        }
+                    }
+                    pair.round(50);
+                }
+                waits += 1;
+            }
+            other => break assert_eq!(other, Body::End),
+        }
+    }
+    assert!(waits > 1 && got == whole);
+    pair.server.respond(stream, 200, NONE, true);
+    pair.run();
+    assert_eq!((pair.frames(id).len(), pair.code()), (1, None));
+}
+
 /// The answer is larger than every window, so the server has to wait for the client many times.
 fn large_answer(limits: Limits, faults: u64) {
     let mut pair = Pair::new(limits, faults);
@@ -340,8 +431,10 @@ fn answer_larger_than_the_window() {
 
 #[test]
 fn bad_network() {
+    large_body(0);
     for seed in 1..=8 {
         large_answer(Limits::default(), seed * 0x9e37_79b9);
+        large_body(seed * 0x9e37_79b9);
     }
 }
 
@@ -543,6 +636,31 @@ fn slow_heads_end() {
 }
 
 #[test]
+fn one_client_too_many() {
+    let limits = Limits { connections: 2, ..Limits::default() };
+    let mut first = Pair::new(limits.clone(), 0);
+    let id = first.ask(GET, true);
+    let stream = first.request().0;
+    let client = || Pair::connect(limits.clone(), 0);
+    let (mut second, mut third, mut fourth) = (client(), client(), client());
+    second.visit(&mut first);
+    third.visit(&mut first);
+    assert!(second.is_connected() && third.is_refused());
+    // The others go on, also with a request that was already open.
+    first.server.respond(stream, 200, NONE, true);
+    first.run();
+    assert_eq!((first.frames(id).len(), first.code(), first.heard()), (1, None, vec![]));
+    second.ask(GET, true);
+    second.visit(&mut first);
+    assert!(matches!(second.heard()[..], [Heard::Request(..)]));
+    // When one leaves, there is room again.
+    second.quic.close(second.now, VarInt::from_u32(0x100), Bytes::new());
+    second.visit(&mut first);
+    fourth.visit(&mut first);
+    assert!(fourth.is_connected() && first.lost.is_none());
+}
+
+#[test]
 fn shutdown() {
     let mut pair = Pair::new(Limits::default(), 0);
     let id = pair.ask(GET, true);
@@ -554,7 +672,9 @@ fn shutdown() {
     pair.run();
     assert_eq!(pair.heard(), []);
     assert_eq!(pair.resets.get(&late), Some(&0x10b));
-    assert!(!pair.server.is_idle());
+    let mut other = Pair::connect(Limits::default(), 0);
+    other.visit(&mut pair);
+    assert!(other.is_refused() && !pair.server.is_idle());
     // The answer that was open still arrives as a whole.
     pair.server.respond(stream, 200, NONE, false);
     assert_eq!(pair.server.send(stream, &[b'x'; 100_000], true), 100_000);
