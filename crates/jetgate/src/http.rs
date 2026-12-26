@@ -500,6 +500,76 @@ pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>>
     Head::Ok(Request { method, target, version, headers, used: lines.used, keep_alive, body, expects, upgrade, lines })
 }
 
+/// Reads a head again that `Request::copy` has written, whatever protocol it came with.
+pub fn request_again<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Option<Request<'a>> {
+    let Head::Ok(lines) = Lines::read(b, fields) else { return None };
+    let mut words = lines.first.split(|&c| c == b' ');
+    let (method, target, version) = (words.next()?, words.next()?, words.next()?);
+    let body = if lines.chunked { Body::Chunked } else { Body::Length(lines.length.unwrap_or(0)) };
+    let (used, headers) = (lines.used, fields.all());
+    Some(Request { method, target, version, headers, used, keep_alive: true, body, expects: false, upgrade: None, lines })
+}
+
+/// A request whose fields came one by one, as in HTTP/2 and HTTP/3, or the status to refuse it with. The protocol has checked them.
+/// WebSocket is asked for as in HTTP/1.1 then, for which this key is used.
+pub fn request_of<'a>(
+    all: impl Iterator<Item = Field<'a>>,
+    version: &'a [u8],
+    body: Body,
+    key: &'a [u8],
+    fields: &'a mut Fields<'a>,
+) -> Result<Request<'a>, u16> {
+    let mut lines = Lines { unusual: true, ..Lines::default() };
+    let (mut method, mut target, mut upgrade) = (&b""[..], &b""[..], None);
+    for (name, value) in all {
+        match name {
+            b":method" => method = value,
+            b":path" => target = value,
+            b":protocol" => upgrade = Some(value),
+            // It is the same as this one.
+            b"host" if lines.hosts > 0 => {}
+            b":authority" | b"host" => {
+                (lines.host, lines.hosts) = (value, 1);
+                lines.names |= mark(b"host");
+                fields.push((b"host", value)).ok_or(431u16)?;
+            }
+            [b':', ..] => {}
+            _ => {
+                lines.names |= mark(name);
+                lines.expects |= name == b"expect" && value.eq_ignore_ascii_case(b"100-continue");
+                fields.push((name, value)).ok_or(431u16)?;
+            }
+        }
+    }
+    if upgrade.is_some() {
+        method = b"GET";
+        lines.names |= mark(b"sec-websocket-key");
+        fields.push((b"sec-websocket-key", key)).ok_or(431u16)?;
+    }
+    // What follows belongs to the WebSocket, not to the request.
+    let body = if upgrade.is_some() { Body::NONE } else { body };
+    let is_fine = target.first() == Some(&b'/') || target == b"*" && method == b"OPTIONS";
+    if !is_fine || !target.iter().all(|&c| c > 0x20 && c < 0x7f && c != b'#') || !method.iter().all(|&c| TOKEN[usize::from(c)]) {
+        return Err(400);
+    }
+    let expects = lines.expects;
+    Ok(Request { method, target, version, headers: fields.all(), used: 0, keep_alive: true, body, expects, upgrade, lines })
+}
+
+/// The number of an answer, out of its head.
+pub fn status_of(head: &[u8]) -> u16 {
+    head.get(9..12).and_then(number).unwrap_or(0) as u16
+}
+
+/// The header lines of a head, with or without the first line.
+pub fn lines(head: &[u8]) -> impl Iterator<Item = Field<'_>> {
+    let lines = head.split(|&c| c == b'\n').filter(|line| !line.starts_with(b"HTTP/"));
+    lines.filter_map(|line| {
+        let (name, value) = line.split_at(line.iter().position(|&c| c == b':')?);
+        Some((name, value[1..].trim_ascii()))
+    })
+}
+
 /// The path and the query of a target. A proxy can be asked with a whole address, whose host has to be the one in `Host`.
 fn path<'a>(method: &[u8], target: &'a [u8], headers: &[Field]) -> Option<&'a [u8]> {
     if target.first() == Some(&b'/') || (target == b"*" && method == b"OPTIONS") {

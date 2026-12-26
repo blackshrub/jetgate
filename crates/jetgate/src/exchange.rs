@@ -9,18 +9,21 @@ use crate::{
     limits::{self, Counter},
     part::{Part, Text},
     route::{self, Next},
-    runtime::{here, sleep},
+    runtime::{give_way, here, sleep},
     setup::Setup,
     socket::{Either, Socket, first_of, pump_both},
+    streams,
 };
 use config::model::{App, Hosts, NewPath, Settings, Target, To};
 use firewall::engine::{self, Inspection, Verdict};
 use std::{
+    future::{Future, poll_fn},
     io::{self, ErrorKind, Write},
     mem,
     net::SocketAddr,
     pin::pin,
     rc::Rc,
+    task::Poll,
     time::Duration,
 };
 
@@ -264,24 +267,29 @@ fn write_path(known: &Known, app: &App, out: &mut Vec<u8>) {
 /// Whoever asked, in any protocol.
 pub enum Client<'a> {
     One(&'a mut http1::Client),
+    /// One of many requests at once.
+    Many(&'a streams::Client),
 }
 
 impl Client<'_> {
     async fn body(&mut self) -> io::Result<Part> {
         match self {
             Self::One(client) => client.body().await,
+            Self::Many(client) => client.body().await,
         }
     }
 
     async fn answer(&mut self, head: Text, body: Body, first: Part, last: bool) -> io::Result<()> {
         match self {
             Self::One(client) => client.answer(head, body, first, last).await,
+            Self::Many(client) => client.answer(head, first, last).await,
         }
     }
 
     async fn send(&mut self, part: Part, last: bool) -> io::Result<()> {
         match self {
             Self::One(client) => client.send(part, last).await,
+            Self::Many(client) => client.send(part, last).await,
         }
     }
 
@@ -289,12 +297,19 @@ impl Client<'_> {
     async fn flush(&mut self) -> io::Result<()> {
         match self {
             Self::One(client) => client.socket.flush().await,
+            Self::Many(_) => {
+                // First the connection sends, then the kernel gets it.
+                give_way().await;
+                give_way().await;
+                Ok(())
+            }
         }
     }
 
     async fn finish(&mut self) -> io::Result<()> {
         match self {
             Self::One(client) => client.finish().await,
+            Self::Many(_) => Ok(()),
         }
     }
 
@@ -302,7 +317,14 @@ impl Client<'_> {
     fn sent(&self) -> (u64, u64) {
         match self {
             Self::One(client) => client.sent,
+            Self::Many(client) => client.sent.get(),
         }
+    }
+
+    /// Ends when nobody waits for the answer any more, if the protocol can say so.
+    fn gone(&self) -> impl Future<Output = ()> + use<> {
+        let stream = if let Self::Many(client) = self { Some(client.gone()) } else { None };
+        poll_fn(move |_| if stream.as_ref().is_some_and(|stream| stream.is_gone()) { Poll::Ready(()) } else { Poll::Pending })
     }
 }
 
@@ -317,7 +339,11 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Bo
         result = Box::pin(inspect_body(client, &mut plan)).await;
     }
     if result.is_ok() {
-        result = answer(client, &mut plan).await;
+        let gone = client.gone();
+        result = match first_of(pin!(answer(client, &mut plan)), pin!(gone)).await {
+            Either::First(result) => result,
+            Either::Second(()) => Err(ErrorKind::ConnectionAborted.into()),
+        };
     }
     let has_logs = !plan.settings().logs.is_empty();
     if result.is_ok() && (has_logs || plan.inspection.is_some()) {
@@ -405,6 +431,7 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
     }
     match client {
         Client::One(client) => client.send_file(head, choice.file.descriptor(), choice.range.clone()).await,
+        Client::Many(client) => client.send_file(head, choice.file.descriptor(), choice.range.clone()).await,
     }
 }
 
@@ -780,10 +807,7 @@ fn complete(plan: &mut Plan<'_>, app: &App, whole: bool) -> Text {
     let mut text = plan.text.take().unwrap_or_else(|| {
         // It was meant for somebody else first.
         let mut fields = http::Fields::new();
-        match http::request(&plan.known.head, &mut fields) {
-            Head::Ok(r) => request_for(&plan.known, &r, app),
-            _ => Text::new(),
-        }
+        http::request_again(&plan.known.head, &mut fields).map_or_else(Text::new, |r| request_for(&plan.known, &r, app))
     });
     if let Some(protocol) = &plan.upgrade {
         text.extend_from_slice(b"connection: upgrade\r\n");
@@ -890,8 +914,8 @@ async fn deliver<'s>(
         client.answer(head, body, part, true).await?;
         return Ok(None);
     }
-    let Client::One(one) = client;
-    if let Rest::Left(left) = rest
+    if let Client::One(one) = client
+        && let Rest::Left(left) = rest
         && left > LARGE / 2
         && one.takes_a_pipe()
     {
@@ -1015,8 +1039,15 @@ async fn send_body(client: &mut Client<'_>, plan: &mut Plan<'_>, link: &Socket) 
 
 /// Passes on everything in both directions until one side ends the connection.
 async fn tunnel(client: &mut Client<'_>, head: Text, first: Part, link: &Socket, silence: Duration) -> io::Result<()> {
-    let Client::One(client) = client;
-    let held = client.start_tunnel(head, first).await?;
-    link.send(held, false).await?;
-    pump_both(&client.socket, link, silence).await
+    match client {
+        Client::One(client) => {
+            let held = client.start_tunnel(head, first).await?;
+            link.send(held, false).await?;
+            pump_both(&client.socket, link, silence).await
+        }
+        Client::Many(client) => {
+            client.start_tunnel(head, first, silence).await?;
+            pump_both(*client, link, silence).await
+        }
+    }
 }

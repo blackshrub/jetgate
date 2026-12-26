@@ -309,19 +309,33 @@ impl Socket {
         }
     }
 
+    /// Starts to send all of these bytes, when nothing else is being sent.
+    pub fn send_all(&self, bytes: &mut Vec<u8>) -> io::Result<()> {
+        let part = if let Some(secure) = &self.secure {
+            let sealed = secure.borrow_mut().seal(&[bytes])?;
+            bytes.clear();
+            sealed
+        } else {
+            Text::from(mem::take(bytes)).into()
+        };
+        self.start(part, false);
+        Ok(())
+    }
+
     /// Waits until everything has left. An error says that it could not, or not completely.
     pub async fn flush(&self) -> io::Result<()> {
-        poll_fn(|_| {
-            let mut sending = self.sending.borrow_mut();
-            let Some((asked, length)) = &*sending else { return Poll::Ready(Ok(())) };
-            let Some((result, _)) = asked.next() else {
-                return if here().is_late() { Poll::Ready(Err(ErrorKind::TimedOut.into())) } else { Poll::Pending };
-            };
-            let whole = result == *length as i32;
-            *sending = None;
-            Poll::Ready(if whole { Ok(()) } else { Err(ErrorKind::BrokenPipe.into()) })
-        })
-        .await
+        poll_fn(|_| self.poll_flush()).await
+    }
+
+    pub fn poll_flush(&self) -> Poll<io::Result<()>> {
+        let mut sending = self.sending.borrow_mut();
+        let Some((asked, length)) = &*sending else { return Poll::Ready(Ok(())) };
+        let Some((result, _)) = asked.next() else {
+            return if here().is_late() { Poll::Ready(Err(ErrorKind::TimedOut.into())) } else { Poll::Pending };
+        };
+        let whole = result == *length as i32;
+        *sending = None;
+        Poll::Ready(if whole { Ok(()) } else { Err(ErrorKind::BrokenPipe.into()) })
     }
 
     /// What was sent last, once the kernel is done with it.
@@ -484,22 +498,45 @@ pub async fn first_of<A, B>(mut a: Pin<&mut impl Future<Output = A>>, mut b: Pin
     .await
 }
 
-/// Passes on what comes in at one connection until its other side is done. Both directions count as life.
-async fn pass_on(from: &Socket, to: &Socket, silence: Duration) -> io::Result<()> {
-    loop {
-        let part = from.receive().await?;
-        here().limit(silence);
-        if part.is_empty() {
-            to.finish().await?;
-            to.end();
-            return Ok(());
-        }
-        to.send(part, false).await?;
+/// One end of a tunnel.
+pub trait End {
+    /// What comes in next, or nothing once the other side is done.
+    async fn next(&self) -> io::Result<Part>;
+    async fn pass(&self, part: Part) -> io::Result<()>;
+    /// Nothing follows.
+    async fn close(&self) -> io::Result<()>;
+}
+
+impl End for Socket {
+    async fn next(&self) -> io::Result<Part> {
+        self.receive().await
+    }
+
+    async fn pass(&self, part: Part) -> io::Result<()> {
+        self.send(part, false).await
+    }
+
+    async fn close(&self) -> io::Result<()> {
+        self.finish().await?;
+        self.end();
+        Ok(())
     }
 }
 
-/// Connects two connections with each other until both sides are done, or nothing has come for this long.
-pub async fn pump_both(a: &Socket, b: &Socket, silence: Duration) -> io::Result<()> {
+/// Passes on what comes in at one end until its other side is done. Both directions count as life.
+async fn pass_on(from: &impl End, to: &impl End, silence: Duration) -> io::Result<()> {
+    loop {
+        let part = from.next().await?;
+        here().limit(silence);
+        if part.is_empty() {
+            return to.close().await;
+        }
+        to.pass(part).await?;
+    }
+}
+
+/// Connects two ends with each other until both sides are done, or nothing has come for this long.
+pub async fn pump_both(a: &impl End, b: &impl End, silence: Duration) -> io::Result<()> {
     here().limit(silence);
     let (mut there, mut back) = (pin!(pass_on(a, b, silence)), pin!(pass_on(b, a, silence)));
     let (mut there_done, mut back_done) = (false, false);

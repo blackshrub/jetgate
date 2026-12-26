@@ -153,7 +153,7 @@ impl<'a> Reader<'a> {
         };
         let version = |version| if version == model::Version::V12 { Version::Tls12 } else { Version::Tls13 };
         let (oldest, newest, ciphers) = (version(tls.oldest), version(tls.newest), tls.ciphers.clone());
-        Site { certificates, rules: Rules { oldest, newest, ciphers, clients, protocols: vec!["http/1.1".to_owned()] } }
+        Site { certificates, rules: Rules { oldest, newest, ciphers, clients, protocols: vec!["h2".to_owned(), "http/1.1".to_owned()] } }
     }
 }
 

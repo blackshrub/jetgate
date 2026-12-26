@@ -305,7 +305,6 @@ impl Runtime {
     }
 
     /// From now on, this task waits as long as it takes.
-    #[expect(dead_code, reason = "for HTTP/2")]
     pub fn unlimited(&self) {
         if let Some(task) = self.tasks.borrow_mut().get_mut(self.current.get()) {
             (task.due, task.expired) = (NEVER, false);
@@ -624,11 +623,9 @@ pub async fn give_way() {
 }
 
 /// Lets tasks wait for something that another task does.
-#[expect(dead_code, reason = "for HTTP/2")]
 #[derive(Default)]
 pub struct Bell(Cell<Option<u32>>);
 
-#[expect(dead_code, reason = "for HTTP/2")]
 impl Bell {
     /// Calls the task that waits.
     pub fn ring(&self) {
@@ -637,13 +634,24 @@ impl Bell {
         }
     }
 
+    /// Has the current task called at the next ring.
+    pub fn listen(&self) {
+        self.0.set(Some(here().current()));
+    }
+
+    /// Waits for the next ring.
+    pub async fn next(&self) -> io::Result<()> {
+        let mut has_waited = false;
+        self.wait(|| mem::replace(&mut has_waited, true).then_some(())).await
+    }
+
     /// Waits until this returns something. It is asked again after each ring.
     pub async fn wait<T>(&self, mut look: impl FnMut() -> Option<T>) -> io::Result<T> {
         poll_fn(|_| match look() {
             Some(found) => Poll::Ready(Ok(found)),
             None if here().is_late() => Poll::Ready(Err(ErrorKind::TimedOut.into())),
             None => {
-                self.0.set(Some(here().current()));
+                self.listen();
                 Poll::Pending
             }
         })

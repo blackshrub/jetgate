@@ -1,0 +1,11 @@
+//! The server side of HTTP/2 and HTTP/3 without any I/O. Both carry many requests at once in one connection, and share how they
+//! write fields and what a request has to look like.
+#![forbid(unsafe_code)]
+
+mod fields;
+pub mod http2;
+pub mod http3;
+pub mod huffman;
+pub mod integer;
+
+pub use fields::{Fields, Invalid, check_request, check_trailers};

@@ -1,0 +1,385 @@
+//! Checks what visitors see who speak HTTP/2. The client writes and reads every frame itself.
+mod common;
+
+use common::*;
+use protocols::http2::hpack::{Decoder, Encoder};
+use std::{
+    collections::HashMap,
+    io::{BufReader, Read, Write},
+    net::TcpStream,
+    thread,
+    time::Duration,
+};
+
+const DATA: u8 = 0;
+const HEADERS: u8 = 1;
+const RESET: u8 = 3;
+const SETTINGS: u8 = 4;
+const PING: u8 = 6;
+const LEAVE: u8 = 7;
+const WINDOW: u8 = 8;
+const MORE: u8 = 9;
+
+#[derive(Default, Debug)]
+struct Answer {
+    head: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// Another answer came before the real one, such as `100`.
+    interim: Vec<String>,
+    is_over: bool,
+    reset: Option<u32>,
+}
+
+impl Answer {
+    fn field(&self, name: &str) -> &str {
+        self.head.iter().find(|(own, _)| own == name).map_or("", |(_, value)| value)
+    }
+
+    fn status(&self) -> &str {
+        self.field(":status")
+    }
+}
+
+struct Client {
+    stream: BufReader<TcpStream>,
+    host: String,
+    decoder: Decoder,
+    encoder: Encoder,
+    answers: HashMap<u32, Answer>,
+    last: u32,
+    /// It says that it has read what came, so that more can come.
+    reads: bool,
+    /// The error the server left with.
+    left: Option<u32>,
+}
+
+impl Client {
+    fn new(server: &Server) -> Self {
+        Self::with_window(server, 65_535)
+    }
+
+    /// Each answer may send this much before the client has read some of it.
+    fn with_window(server: &Server, window: u32) -> Self {
+        let mut client = Self {
+            stream: BufReader::new(server.connect()),
+            host: "example.org".to_owned(),
+            decoder: Decoder::default(),
+            encoder: Encoder::default(),
+            answers: HashMap::new(),
+            last: 0,
+            reads: true,
+            left: None,
+        };
+        client.stream.get_mut().write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n").unwrap();
+        client.frame(SETTINGS, 0, 0, &[&[0, 4][..], &window.to_be_bytes()].concat());
+        client
+    }
+
+    fn frame(&mut self, kind: u8, flags: u8, stream: u32, content: &[u8]) {
+        let mut frame = (content.len() as u32).to_be_bytes()[1..].to_vec();
+        frame.extend_from_slice(&[kind, flags]);
+        frame.extend_from_slice(&stream.to_be_bytes());
+        frame.extend_from_slice(content);
+        self.stream.get_mut().write_all(&frame).unwrap();
+    }
+
+    fn start(&mut self, fields: &[(&str, &str)], is_whole: bool) -> u32 {
+        let mut block = Vec::new();
+        self.encoder.start(&mut block);
+        fields.iter().for_each(|(name, value)| self.encoder.field(name.as_bytes(), value.as_bytes(), &mut block));
+        self.last = if self.last == 0 { 1 } else { self.last + 2 };
+        self.answers.insert(self.last, Answer::default());
+        let pieces: Vec<&[u8]> = block.chunks(16_384).collect();
+        for (number, piece) in pieces.iter().enumerate() {
+            let is_last = if number + 1 == pieces.len() { 4 } else { 0 };
+            let (kind, flags) = if number == 0 { (HEADERS, is_last | u8::from(is_whole)) } else { (MORE, is_last) };
+            self.frame(kind, flags, self.last, piece);
+        }
+        self.last
+    }
+
+    fn ask(&mut self, method: &str, target: &str, more: &[(&str, &str)], is_whole: bool) -> u32 {
+        let host = self.host.clone();
+        let mut fields = vec![(":method", method), (":scheme", "http"), (":authority", &*host), (":path", target)];
+        fields.extend_from_slice(more);
+        self.start(&fields, is_whole)
+    }
+
+    fn get(&mut self, target: &str) -> u32 {
+        self.ask("GET", target, &[], true)
+    }
+
+    fn data(&mut self, stream: u32, content: &[u8], is_last: bool) {
+        self.frame(DATA, is_last.into(), stream, content);
+    }
+
+    fn allow(&mut self, stream: u32, more: u32) {
+        self.frame(WINDOW, 0, stream, &more.to_be_bytes());
+    }
+
+    /// Reads one frame. Returns whether there was one.
+    fn read(&mut self) -> bool {
+        let mut head = [0; 9];
+        if self.stream.read_exact(&mut head).is_err() {
+            return false;
+        }
+        let length = u32::from_be_bytes([0, head[0], head[1], head[2]]);
+        let (kind, flags, stream) = (head[3], head[4], u32::from_be_bytes([head[5], head[6], head[7], head[8]]));
+        let mut content = vec![0; length as usize];
+        self.stream.read_exact(&mut content).unwrap();
+        let number = |at: usize| u32::from_be_bytes(content[at..at + 4].try_into().unwrap());
+        match kind {
+            SETTINGS if flags == 0 => self.frame(SETTINGS, 1, 0, &[]),
+            PING if flags == 0 => self.frame(PING, 1, 0, &content),
+            LEAVE => self.left = Some(number(4)),
+            RESET => {
+                let answer = self.answers.get_mut(&stream).unwrap();
+                (answer.reset, answer.is_over) = (Some(number(0)), true);
+            }
+            HEADERS => {
+                assert_eq!(flags & 4, 4, "our heads fit into one frame");
+                let fields = self.decoder.decode(&content, 100_000).ok().flatten().unwrap();
+                let text = |part: &[u8]| String::from_utf8(part.to_vec()).unwrap();
+                let answer = self.answers.get_mut(&stream).unwrap();
+                let head: Vec<_> = fields.iter().map(|(name, value)| (text(name), text(value))).collect();
+                if head[0].1.starts_with('1') {
+                    answer.interim.push(head[0].1.clone());
+                } else {
+                    (answer.head, answer.is_over) = (head, flags & 1 == 1);
+                }
+            }
+            DATA => {
+                let answer = self.answers.get_mut(&stream).unwrap();
+                answer.body.extend_from_slice(&content);
+                answer.is_over = flags & 1 == 1;
+                if self.reads && length > 0 {
+                    let is_over = answer.is_over;
+                    self.allow(0, length);
+                    if !is_over {
+                        self.allow(stream, length);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    #[track_caller]
+    fn until(&mut self, is_enough: impl Fn(&Self) -> bool) {
+        while !is_enough(self) {
+            let last = self.last;
+            assert!(self.read(), "the connection ended, with the error {:?} and {:?}", self.left, self.answers.get(&last));
+        }
+    }
+
+    /// The whole answer to a request.
+    #[track_caller]
+    fn answer(&mut self, stream: u32) -> &Answer {
+        self.until(|client| client.answers[&stream].is_over);
+        &self.answers[&stream]
+    }
+
+    /// Has a body sent as fast as the server takes it.
+    fn send(&mut self, stream: u32, body: &[u8]) {
+        // The server allows this much at once.
+        assert!(body.len() <= 1 << 20);
+        self.until(|_| true);
+        for (number, piece) in body.chunks(16_384).enumerate() {
+            self.data(stream, piece, (number + 1) * 16_384 >= body.len());
+        }
+    }
+}
+
+fn start(rules: Option<&str>) -> (Application, Server) {
+    let application = Application::start();
+    let server = Server::answering(&format!("log access.log\napp http://{}", application.address), rules);
+    (application, server)
+}
+
+#[test]
+fn many_requests_share_a_connection() {
+    let (application, server) = start(Some(RULES));
+    let mut client = Client::new(&server);
+    let sizes: Vec<usize> = (0..100).map(|i| i * i * 7).collect();
+    let asked: Vec<u32> = sizes.iter().map(|size| client.get(&format!("/{}/{size}", ["bytes", "chunks"][size % 2]))).collect();
+    for (stream, &size) in asked.into_iter().zip(&sizes) {
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), answer.field("x-application")), ("200", "yes"));
+        assert!(answer.body == body(size), "{size} bytes");
+        // What belongs to one connection stays there.
+        assert_eq!(answer.field("transfer-encoding").to_owned() + answer.field("connection"), "");
+    }
+    assert!(application.saw("GET /bytes/0 HTTP/1.1\r\nhost: example.org\r\n"));
+    has(&server.written("access.log", "/bytes/0"), &["\"GET /bytes/0 HTTP/2.0\" 200 0 "]);
+}
+
+#[test]
+fn an_answer_waits_until_the_client_has_room() {
+    let (_application, server) = start(None);
+    let mut client = Client::new(&server);
+    client.reads = false;
+    let large = client.get("/bytes/3000000");
+    client.until(|client| client.answers[&large].body.len() == 65_535);
+    // The others go on meanwhile, as soon as the connection has room.
+    let small = client.get("/bytes/10");
+    client.allow(0, 1000);
+    assert!(client.answer(small).body == body(10));
+    client.reads = true;
+    client.allow(0, 1 << 20);
+    client.allow(large, 1 << 20);
+    let answer = client.answer(large);
+    assert_eq!(answer.field("content-length"), "3000000");
+    assert!(answer.body == body(3_000_000));
+}
+
+#[test]
+fn uploads_arrive_whole() {
+    let (application, server) = start(None);
+    let mut client = Client::new(&server);
+    let sent = body(900_000);
+    // One says how long it is, the other does not.
+    for more in [&[("content-length", "900000")][..], &[]] {
+        let stream = client.ask("POST", "/echo", more, false);
+        client.send(stream, &sent);
+        assert!(client.answer(stream).body == sent);
+    }
+    assert!(application.saw("\r\ntransfer-encoding: chunked\r\n"));
+    // It is told to go on before it sends the body.
+    let stream = client.ask("POST", "/echo", &[("content-length", "5"), ("expect", "100-continue")], false);
+    client.until(|client| client.answers[&stream].interim == ["100"]);
+    client.data(stream, b"hello", true);
+    assert_eq!(client.answer(stream).body, b"hello");
+    // An application may answer before it has the whole body.
+    let stream = client.ask("POST", "/early", &[], false);
+    client.data(stream, b"only the start", false);
+    assert_eq!(client.answer(stream).status(), "413");
+    let stream = client.get("/bytes/5");
+    assert_eq!(client.answer(stream).status(), "200");
+}
+
+#[test]
+fn rules_and_limits_hold() {
+    let (_application, server) = start(Some(RULES));
+    let mut client = Client::new(&server);
+    let mut status = |target: &str| {
+        let stream = client.get(target);
+        let answer = client.answer(stream);
+        (answer.status().to_owned(), answer.field("location").to_owned(), answer.reset)
+    };
+    assert_eq!(status("/?q=attack").0, "403");
+    assert_eq!(status("/old"), ("302".to_owned(), "https://example.org/new".to_owned(), None));
+    // Only this request ends, not the connection.
+    assert_eq!(status("/drop"), (String::new(), String::new(), Some(2)));
+    assert_eq!(status("/status/500").0, "503");
+    assert_eq!(status("/bytes/1").0, "200");
+    client.host = "nobody.test".to_owned();
+    let stream = client.get("/");
+    assert_eq!(client.answer(stream).status(), "421");
+    client.host = "example.org".to_owned();
+    let stream = client.ask("GET", "/", &[("x-long", &"x".repeat(20_000)[..])], true);
+    assert_eq!(client.answer(stream).status(), "431");
+    let stream = client.ask("POST", "/echo", &[], false);
+    client.data(stream, b"q=attack", true);
+    assert_eq!(client.answer(stream).status(), "200");
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    let stream = client.ask("POST", "/echo", &form, false);
+    client.data(stream, b"q=attack", true);
+    assert_eq!(client.answer(stream).status(), "403");
+}
+
+#[test]
+fn a_client_can_change_its_mind() {
+    let (application, server) = start(Some(RULES));
+    let mut client = Client::new(&server);
+    let slow = client.get("/slow/700");
+    let other = client.get("/slow/100");
+    while !application.saw("/slow/700") {
+        thread::sleep(Duration::from_millis(5));
+    }
+    client.frame(RESET, 0, slow, &8u32.to_be_bytes());
+    assert_eq!(client.answer(other).body, b"slow");
+    has(&server.written("access.log", "/slow/700"), &["\"GET /slow/700 HTTP/2.0\" 499 "]);
+    // It also counts as such when the whole connection is gone.
+    client.get("/slow/600");
+    while !application.saw("/slow/600") {
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(client);
+    has(&server.written("access.log", "/slow/600"), &["\"GET /slow/600 HTTP/2.0\" 499 "]);
+}
+
+#[test]
+fn websockets_open_over_http2() {
+    let (application, server) = start(Some(RULES));
+    let mut client = Client::new(&server);
+    let fields = [
+        (":method", "CONNECT"),
+        (":protocol", "websocket"),
+        (":scheme", "http"),
+        (":authority", "example.org"),
+        (":path", "/upgrade"),
+        ("sec-websocket-version", "13"),
+    ];
+    let stream = client.start(&fields, false);
+    client.until(|client| client.answers[&stream].body == b"HI");
+    assert_eq!(client.answers[&stream].status(), "200");
+    client.data(stream, b" there", false);
+    client.until(|client| client.answers[&stream].body == b"HI THERE");
+    // Another request goes on beside it.
+    let other = client.get("/bytes/20");
+    assert!(client.answer(other).body == body(20));
+    client.data(stream, b", bye", true);
+    assert_eq!(client.answer(stream).body, b"HI THERE, BYE");
+    assert!(application.saw("GET /upgrade HTTP/1.1\r\n") && application.saw("\r\nupgrade: websocket\r\n"));
+    assert!(application.saw("\r\nsec-websocket-key: "));
+}
+
+#[test]
+fn files_come_over_http2() {
+    let text = "0123456789".repeat(50_000);
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n";
+    let server = Server::with(config, &[("www/index.html", "home"), ("www/large.txt", &text)]);
+    let mut client = Client::with_window(&server, 1 << 20);
+    let stream = client.get("/");
+    let answer = client.answer(stream);
+    assert_eq!((answer.status(), answer.field("content-type"), &answer.body[..]), ("200", "text/html", &b"home"[..]));
+    let tag = answer.field("etag").to_owned();
+    let stream = client.ask("GET", "/", &[("if-none-match", &tag)], true);
+    let answer = client.answer(stream);
+    assert_eq!((answer.status(), answer.body.len()), ("304", 0));
+    let stream = client.get("/large.txt");
+    assert!(client.answer(stream).body == text.as_bytes());
+    let stream = client.ask("GET", "/large.txt", &[("range", "bytes=5-300004")], true);
+    let answer = client.answer(stream);
+    assert_eq!((answer.status(), answer.field("content-range")), ("206", "bytes 5-300004/500000"));
+    assert!(answer.body == text.as_bytes()[5..300_005]);
+    let stream = client.ask("HEAD", "/large.txt", &[], true);
+    let answer = client.answer(stream);
+    assert_eq!((answer.field("content-length"), answer.body.len()), ("500000", 0));
+    // One that has room for everything says nothing more, so nothing but the server itself can keep the answer going.
+    let mut client = Client::with_window(&server, 1 << 20);
+    client.allow(0, 1 << 20);
+    client.reads = false;
+    for end in [405_263, 65_535, 65_536, 131_071] {
+        let stream = client.ask("GET", "/large.txt", &[("range", &format!("bytes=0-{end}"))], true);
+        assert!(client.answer(stream).body == text.as_bytes()[..=end], "{end}");
+        client.allow(0, 1 << 20);
+    }
+}
+
+#[test]
+fn the_server_says_why_it_leaves() {
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\ntimeout idle 300ms\nrespond 200 fine\n}\n";
+    let server = Server::with(config, &[]);
+    let mut client = Client::new(&server);
+    let stream = client.get("/");
+    assert_eq!(client.answer(stream).body, b"fine");
+    while client.read() {}
+    assert_eq!(client.left, Some(0), "nothing was wrong, it was only quiet");
+    let mut client = Client::new(&server);
+    // A window cannot grow by nothing.
+    client.allow(0, 0);
+    while client.read() {}
+    assert_eq!(client.left, Some(1));
+}

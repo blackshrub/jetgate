@@ -1,0 +1,251 @@
+//! Clients that ask for many things at once over one connection, with HTTP/2 or HTTP/3. Every request has a task of its own.
+use crate::{
+    exchange::{self, Plan},
+    http::{self, Body},
+    known::Visitor,
+    part::{Part, Text},
+    runtime::{Bell, here},
+    server,
+    socket::{self, End},
+};
+use protocols::Fields;
+use std::{
+    cell::{Cell, RefCell},
+    hash::{BuildHasher, RandomState},
+    io::{self, ErrorKind},
+    mem,
+    ops::Range,
+    os::fd::RawFd,
+    rc::Rc,
+    time::Duration,
+};
+
+/// One request, as its own task and that of its connection see it.
+#[derive(Default)]
+pub struct Stream {
+    /// What has come of the body and was not used yet, and whether that is the end of it.
+    body: RefCell<Vec<u8>>,
+    is_whole: Cell<bool>,
+    /// The client does not want an answer any more, or has left.
+    is_gone: Cell<bool>,
+    /// Rings when there is more of the body, or room for more of the answer.
+    pub bell: Bell,
+    task: Cell<u32>,
+}
+
+impl Stream {
+    /// Takes a piece of the request's body.
+    pub fn add(&self, bytes: &[u8], is_last: bool) {
+        self.body.borrow_mut().extend_from_slice(bytes);
+        self.is_whole.set(self.is_whole.get() || is_last);
+        self.bell.ring();
+    }
+
+    /// Nobody waits for the answer any more.
+    pub fn give_up(&self) {
+        self.is_gone.set(true);
+        here().wake(self.task.get());
+    }
+}
+
+/// What a connection does for its requests. They are known by their numbers.
+pub trait Carrier {
+    /// Starts an answer, whose head is written as in HTTP/1.1. Returns how many bytes that takes.
+    fn begin(&self, number: u64, status: u16, head: &[u8], is_last: bool) -> usize;
+    /// Takes what it can of a body. If that is not all, the bell of the stream rings when it is worth to try again.
+    fn send(&self, number: u64, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize;
+    /// So much of the request's body is used up.
+    fn used(&self, number: u64, count: usize);
+    /// The task of a request has ended.
+    fn end(&self, number: u64, is_answered: bool);
+}
+
+/// A request that has just come.
+pub struct Incoming {
+    pub fields: Fields,
+    pub version: &'static [u8],
+    pub length: Option<u64>,
+    /// There is no body.
+    pub is_whole: bool,
+}
+
+/// Whoever waits for the answer to one request.
+pub struct Client {
+    carrier: Rc<dyn Carrier>,
+    number: u64,
+    stream: Rc<Stream>,
+    /// It waits for permission before it sends the body.
+    expects: Cell<bool>,
+    is_answered: Cell<bool>,
+    /// How long it may take to accept a part of the answer.
+    patience: Cell<Duration>,
+    /// The bytes of the answer, and those of its head.
+    pub sent: Cell<(u64, u64)>,
+}
+
+/// Has a request answered.
+pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u64, request: Incoming) -> Rc<Stream> {
+    let stream = Rc::new(Stream::default());
+    stream.is_whole.set(request.is_whole);
+    let client = Client {
+        carrier,
+        number,
+        stream: stream.clone(),
+        expects: Cell::new(false),
+        is_answered: Cell::new(false),
+        patience: Cell::default(),
+        sent: Cell::default(),
+    };
+    stream.task.set(here().spawn(answer(client, visitor, request)));
+    stream
+}
+
+async fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) {
+    let Some(setup) = server::current() else { return };
+    let plan = {
+        visitor.requests.set(visitor.requests.get() + 1);
+        let body = match request.length {
+            _ if request.is_whole => Body::NONE,
+            Some(length) => Body::Length(length),
+            None => Body::Chunked,
+        };
+        let (key, mut room) = (websocket_key(), http::Fields::new());
+        match http::request_of(request.fields.iter(), request.version, body, &key, &mut room) {
+            Ok(r) => {
+                client.expects.set(r.expects);
+                exchange::prepare(&setup, &visitor, &r)
+            }
+            Err(status) => Plan::refuse(&setup, &visitor, status),
+        }
+    };
+    drop(request);
+    client.patience.set(plan.settings().times.send);
+    // After an error the client learns from the end of the stream that this was not the whole answer.
+    let _ = exchange::run(&setup, &mut exchange::Client::Many(&client), plan).await;
+}
+
+/// WebSocket needs no key in these protocols, but applications that speak HTTP/1.1 want one. Any 16 bytes do.
+fn websocket_key() -> [u8; 24] {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut key = *b"AAAAAAAAAAAAAAAAAAAAAA==";
+    let state = RandomState::new();
+    for (part, digits) in key[..21].chunks_mut(10).enumerate() {
+        let random = state.hash_one(part);
+        for (place, digit) in digits.iter_mut().enumerate() {
+            *digit = DIGITS[(random >> (6 * place)) as usize & 63];
+        }
+    }
+    key
+}
+
+impl Client {
+    fn is_here(&self) -> io::Result<()> {
+        if self.stream.is_gone.get() { Err(ErrorKind::ConnectionAborted.into()) } else { Ok(()) }
+    }
+
+    /// The next part of the request's body, or none at the end.
+    pub async fn body(&self) -> io::Result<Part> {
+        if self.expects.take() {
+            self.carrier.begin(self.number, 100, b"", false);
+        }
+        let look = || {
+            let bytes = mem::take(&mut *self.stream.body.borrow_mut());
+            let is_here = self.is_here();
+            (!bytes.is_empty() || self.stream.is_whole.get() || is_here.is_err()).then(|| is_here.map(|()| bytes))
+        };
+        let bytes = self.stream.bell.wait(look).await??;
+        if !bytes.is_empty() {
+            self.carrier.used(self.number, bytes.len());
+        }
+        Ok(Text::from(bytes).into())
+    }
+
+    /// Starts the answer. The head lacks the empty line at the end. `is_last` says that the whole body is here.
+    pub async fn answer(&self, head: Text, first: Part, is_last: bool) -> io::Result<()> {
+        let status = http::status_of(&head);
+        self.begin(status, &head, is_last && first.is_empty())?;
+        if first.is_empty() { Ok(()) } else { self.send(first, is_last).await }
+    }
+
+    fn begin(&self, status: u16, head: &[u8], is_last: bool) -> io::Result<()> {
+        self.is_here()?;
+        let size = self.carrier.begin(self.number, status, head, is_last) as u64;
+        self.sent.set((size, size));
+        self.is_answered.set(is_last);
+        Ok(())
+    }
+
+    /// Sends more of the answer's body.
+    pub async fn send(&self, mut part: Part, is_last: bool) -> io::Result<()> {
+        loop {
+            self.is_here()?;
+            let taken = self.carrier.send(self.number, &self.stream, &part, is_last);
+            let (all, head) = self.sent.get();
+            self.sent.set((all + taken as u64, head));
+            if taken == part.len() {
+                self.is_answered.set(is_last);
+                return Ok(());
+            }
+            part.skip(taken);
+            here().limit(self.patience.get());
+            self.stream.bell.next().await?;
+        }
+    }
+
+    /// Sends the head of an answer, and a part of a file.
+    pub async fn send_file(&self, head: Text, file: RawFd, range: Range<u64>) -> io::Result<()> {
+        let (mut at, mut head) = (range.start, Some(head));
+        while at < range.end {
+            // The next piece is read while the last one leaves.
+            let part = socket::read(file, at..range.end).await?;
+            at += part.len() as u64;
+            match head.take() {
+                Some(head) => self.answer(head, part, at == range.end).await?,
+                None => self.send(part, at == range.end).await?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Agrees to speak WebSocket. From now on the bodies in both directions carry it.
+    pub async fn start_tunnel(&self, head: Text, first: Part, silence: Duration) -> io::Result<()> {
+        self.patience.set(silence);
+        // The key was ours, and so is the answer to it.
+        let ours = b"sec-websocket-accept:";
+        let is_ours = |line: &&[u8]| line.get(..ours.len()).is_some_and(|name| name.eq_ignore_ascii_case(ours));
+        let head: Vec<&[u8]> = head.split_inclusive(|&c| c == b'\n').skip(1).filter(|line| !is_ours(line)).collect();
+        self.begin(200, &head.concat(), false)?;
+        if first.is_empty() { Ok(()) } else { self.send(first, false).await }
+    }
+
+    /// Ends when nobody waits for the answer any more.
+    pub fn gone(&self) -> Rc<Stream> {
+        self.stream.clone()
+    }
+}
+
+impl Stream {
+    pub fn is_gone(&self) -> bool {
+        self.is_gone.get()
+    }
+}
+
+impl End for Client {
+    async fn next(&self) -> io::Result<Part> {
+        self.body().await
+    }
+
+    async fn pass(&self, part: Part) -> io::Result<()> {
+        self.send(part, false).await
+    }
+
+    async fn close(&self) -> io::Result<()> {
+        self.send(Part::EMPTY, true).await
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.carrier.end(self.number, self.is_answered.get());
+    }
+}

@@ -10,6 +10,7 @@ config = { path = "../config" }
 firewall = { path = "../firewall" }
 io-uring = "0.7.17"
 libc = "0.2"
+protocols = { path = "../http", package = "http" }
 tls = { path = "../tls" }
 
 [dev-dependencies]

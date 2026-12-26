@@ -10,6 +10,7 @@ mod exchange;
 mod files;
 mod http;
 mod http1;
+mod http2;
 mod known;
 mod limits;
 mod log;
@@ -22,6 +23,7 @@ mod server;
 mod setup;
 mod slab;
 mod socket;
+mod streams;
 
 use config::{model::Address, report};
 use server::{Door, Load, Shared};

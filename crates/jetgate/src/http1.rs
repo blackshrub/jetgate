@@ -2,6 +2,7 @@
 use crate::{
     exchange::{self, Plan},
     http::{self, Body, Chunks, Head},
+    http2,
     known::Visitor,
     part::{Part, Text},
     runtime::here,
@@ -12,6 +13,8 @@ use crate::{
 use config::model;
 use std::{io, mem, ops::Range, os::fd::RawFd, time::Duration};
 
+/// What a client says first that speaks HTTP/2.
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n";
 /// The head of a request may be this long.
 const REQUEST_HEAD: usize = 8 * 1024;
 /// A client has to take this much in the time of one step.
@@ -20,7 +23,7 @@ const STEP: usize = 256 * 1024;
 const DRAINED: u64 = 64 * 1024;
 
 /// How long an answer has time to arrive before the connection is cut.
-const LINGER: Duration = Duration::from_secs(2);
+pub const LINGER: Duration = Duration::from_secs(2);
 
 /// How long a client may take, in thousandths of a second.
 #[derive(Default)]
@@ -98,6 +101,10 @@ pub async fn serve(socket: Socket, visitor: Visitor, held: Part) {
                 Ok(part) => client.held.append(&part),
                 Err(_) => break,
             }
+        }
+        if client.held.starts_with(PREFACE) && visitor.requests.get() == 0 {
+            // It speaks HTTP/2 without having asked. That takes more memory, which the others should not have to carry.
+            return Box::pin(http2::serve(client.socket, visitor, client.held)).await;
         }
         // Whoever waits for a request does not hold on to an old configuration.
         let Some(setup) = server::current() else { return };

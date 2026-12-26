@@ -95,6 +95,8 @@ disk or the cache.
 - 2026-12-26: whoever comes to jetgate comes from another web server, so moving has to be easy. There is one model of sites inside
   and several languages that fill it: our own short one, and those of the servers people come from. A line that is not understood
   is named with its file and number. It is never skipped in silence.
+- 2026-12-26: jetgate takes nothing from the system it runs on: one file with its own cryptography, rules and tables, for any Linux.
+  What a kernel or a container does not allow, it does in another way.
 - 2026-12-26: what is good for everyone is on without a line in the configuration: HTTP/2, HTTP/3, certificates, compression, the
   check for attacks and sensible limits. The configuration says only what is special about a site.
 - 2026-12-26: the words on GitHub and on the website are as strong as the numbers allow. The claim comes first and the proof

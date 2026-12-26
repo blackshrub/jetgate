@@ -109,7 +109,8 @@ pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
             return;
         }
         if kind == "upgrade" {
-            stream.write_all(b"HTTP/1.1 101 Go\r\nConnection: Upgrade\r\nUpgrade: shout\r\n\r\nHI").unwrap();
+            let to = head.lines().find(|line| line.to_ascii_lowercase().starts_with("upgrade: ")).unwrap();
+            stream.write_all(format!("HTTP/1.1 101 Go\r\nConnection: Upgrade\r\n{to}\r\n\r\nHI").as_bytes()).unwrap();
             seen.lock().unwrap().push(head);
             let mut heard = [0; 1000];
             while let Ok(count @ 1..) = reader.read(&mut heard) {
@@ -122,6 +123,7 @@ pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
         let (status, length, content) = match kind {
             "status" => (number.to_owned(), Some(0), Vec::new()),
             "slow" => {
+                seen.lock().unwrap().push(head.clone());
                 thread::sleep(Duration::from_millis(size as u64));
                 ("200".to_owned(), Some(4), b"slow".to_vec())
             }

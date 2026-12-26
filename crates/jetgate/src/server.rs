@@ -1,6 +1,6 @@
 //! Takes new connections, and gives each to the worker that has the fewest.
 use crate::{
-    http1,
+    http1, http2,
     known::Visitor,
     net,
     part::Part,
@@ -204,6 +204,10 @@ async fn greet(mut socket: Socket, mut visitor: Visitor) {
         if first.is_empty() && visitor.secure.is_none() {
             return;
         }
+    }
+    if socket.with_tls(|connection| connection.alpn() == Some(b"h2")) == Some(true) {
+        // It takes more memory, which the others should not have to carry.
+        return Box::pin(http2::serve(socket, visitor, first)).await;
     }
     http1::serve(socket, visitor, first).await;
 }

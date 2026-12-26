@@ -1,0 +1,697 @@
+//! A client on quinn-proto talks to the endpoint in memory. The network between them can lose, double and swap datagrams.
+use bytes::{Bytes, BytesMut};
+use http::{
+    Fields,
+    http3::{Body, Endpoint, Handler, Limits, Stream, worker},
+};
+use quinn_proto::{
+    ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, ReadError, StreamId,
+    TransportErrorCode, VarInt, WriteError,
+};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
+
+const GET: &[u8] = b"\x01\x10\0\0\xd1\xd7\x50\x09localhost\xc1";
+/// With `content-length: 9`.
+const POST: &[u8] = b"\x01\x13\0\0\xd4\xd7\x50\x09localhost\xc1\x54\x019";
+const NONE: std::iter::Empty<(&[u8], &[u8])> = std::iter::empty();
+
+#[derive(Debug, PartialEq)]
+enum Heard {
+    Request(Stream, Fields, Option<u64>, bool),
+    Readable(Stream),
+    Writable(Stream),
+    Reset(Stream),
+}
+
+#[derive(Default)]
+struct App(Vec<Heard>);
+
+impl Handler for App {
+    fn request(&mut self, stream: Stream, _: SocketAddr, fields: Fields, length: Option<u64>, end: bool) {
+        self.0.push(Heard::Request(stream, fields, length, end));
+    }
+    fn readable(&mut self, stream: Stream) {
+        self.0.push(Heard::Readable(stream));
+    }
+    fn writable(&mut self, stream: Stream) {
+        self.0.push(Heard::Writable(stream));
+    }
+    fn reset(&mut self, stream: Stream) {
+        self.0.push(Heard::Reset(stream));
+    }
+}
+
+/// The same certificate for all tests, so that a client can go to the server of another one.
+static TLS: LazyLock<(Arc<rustls::ServerConfig>, ClientConfig)> = LazyLock::new(|| {
+    let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let key = made.signing_key.serialize_der().try_into().unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let versions = &[&rustls::version::TLS13];
+    let tls = rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions).unwrap();
+    let tls = tls.with_no_client_auth().with_single_cert(vec![made.cert.der().clone()], key).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(made.cert.der().clone()).unwrap();
+    let trust = rustls::ClientConfig::builder_with_provider(provider).with_protocol_versions(versions).unwrap();
+    let mut trust = trust.with_root_certificates(roots).with_no_client_auth();
+    trust.alpn_protocols = vec![b"h3".to_vec()];
+    let trust = quinn_proto::crypto::rustls::QuicClientConfig::try_from(trust).unwrap();
+    (Arc::new(tls), ClientConfig::new(Arc::new(trust)))
+});
+
+struct Pair {
+    server: Endpoint,
+    app: App,
+    client: quinn_proto::Endpoint,
+    handle: ConnectionHandle,
+    quic: Connection,
+    lost: Option<ConnectionError>,
+    /// What came on each stream, and whether that was all.
+    got: HashMap<StreamId, (Vec<u8>, bool)>,
+    /// The codes of streams that the server gave up.
+    resets: HashMap<StreamId, u64>,
+    now: Instant,
+    /// State of the random numbers, 0 for a network without faults.
+    faults: u64,
+}
+
+impl Pair {
+    /// A client that has its connection.
+    fn new(limits: Limits, faults: u64) -> Self {
+        let mut pair = Self::connect(limits, faults);
+        pair.run();
+        assert!(!pair.quic.is_handshaking());
+        // The control stream with empty settings.
+        let control = pair.quic.streams().open(Dir::Uni).unwrap();
+        pair.quic.send_stream(control).write(&[0, 4, 0]).unwrap();
+        pair
+    }
+
+    /// A client that is about to send its first datagram.
+    fn connect(limits: Limits, faults: u64) -> Self {
+        let (tls, trust) = &*TLS;
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"client");
+        let mut client = quinn_proto::Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(key))), None, true, None);
+        let now = Instant::now();
+        let (handle, quic) = client.connect(now, trust.clone(), server_address(), "localhost").unwrap();
+        let server = Endpoint::new(tls.clone(), limits, 7, [1; 32]).unwrap();
+        Self { server, app: App::default(), client, handle, quic, lost: None, got: HashMap::new(), resets: HashMap::new(), now, faults }
+    }
+
+    /// Talks to the server of another client. What the server hears meanwhile is in `self`.
+    fn visit(&mut self, host: &mut Pair) {
+        self.now = host.now;
+        std::mem::swap(&mut self.server, &mut host.server);
+        self.run();
+        std::mem::swap(&mut self.server, &mut host.server);
+        host.now = self.now;
+    }
+
+    fn chance(&mut self, one_in: u64) -> bool {
+        if self.faults == 0 {
+            return false;
+        }
+        self.faults ^= self.faults << 13;
+        self.faults ^= self.faults >> 7;
+        self.faults ^= self.faults << 17;
+        self.faults.is_multiple_of(one_in)
+    }
+
+    /// Loses, doubles and swaps.
+    fn network(&mut self, sent: Vec<BytesMut>) -> Vec<BytesMut> {
+        let mut arrived = Vec::new();
+        for datagram in sent {
+            if self.chance(10) {
+                continue;
+            }
+            if self.chance(10) {
+                arrived.push(datagram.clone());
+            }
+            let place = if self.chance(5) { arrived.len().saturating_sub(2) } else { arrived.len() };
+            arrived.insert(place, datagram);
+        }
+        arrived
+    }
+
+    /// Lets both sides talk until neither has something to say, and the time go on while something is still under way.
+    fn run(&mut self) {
+        let mut quiet = 0;
+        // Two quiet rounds bring the acknowledgements that wait, and many bring what was lost.
+        while quiet < if self.faults == 0 { 2 } else { 60 } {
+            quiet = if self.round(if quiet == 0 { 1 } else { 100 }) { 0 } else { quiet + 1 };
+        }
+    }
+
+    /// After a pause in milliseconds, both sides send what they have. Whether the server had something.
+    fn round(&mut self, pause: u64) -> bool {
+        // The timers come first, so that what they set off is sent before this ends.
+        self.now += Duration::from_millis(pause);
+        if self.quic.poll_timeout().is_some_and(|at| at <= self.now) {
+            self.quic.handle_timeout(self.now);
+        }
+        if self.server.deadline().is_some_and(|at| at <= self.now) {
+            self.server.tick(self.now, &mut self.app);
+        }
+        let (mut buffer, mut sent) = (Vec::new(), Vec::new());
+        while let Some(transmit) = self.quic.poll_transmit(self.now, 10, &mut buffer) {
+            sent.extend(buffer.chunks(transmit.segment_size.unwrap_or(buffer.len())).map(BytesMut::from));
+            buffer.clear();
+        }
+        let mut answers = Vec::new();
+        for datagram in self.network(sent) {
+            self.server.receive(self.now, client_address(), None, None, datagram, &mut self.app);
+        }
+        while let Some(transmit) = self.server.transmit(self.now, 10, &mut buffer) {
+            assert_eq!(transmit.to, client_address());
+            answers.extend(buffer.chunks(transmit.segment.unwrap_or(buffer.len())).map(BytesMut::from));
+        }
+        buffer.clear();
+        let answered = !answers.is_empty();
+        for datagram in self.network(answers) {
+            match self.client.handle(self.now, server_address(), None, None, datagram, &mut buffer) {
+                Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
+                other => assert!(other.is_none()),
+            }
+        }
+        self.listen();
+        answered
+    }
+
+    fn listen(&mut self) {
+        while let Some(event) = self.quic.poll_endpoint_events() {
+            if let Some(event) = self.client.handle_event(self.handle, event) {
+                self.quic.handle_event(event);
+            }
+        }
+        while let Some(event) = self.quic.poll() {
+            if let Event::ConnectionLost { reason } = event {
+                self.lost = Some(reason);
+            }
+        }
+        while let Some(id) = self.quic.streams().accept(Dir::Uni) {
+            self.got.insert(id, Default::default());
+        }
+        for (id, (bytes, ended)) in &mut self.got {
+            let mut stream = self.quic.recv_stream(*id);
+            let Ok(mut chunks) = stream.read(true) else { continue };
+            loop {
+                match chunks.next(usize::MAX) {
+                    Ok(Some(chunk)) => bytes.extend_from_slice(&chunk.bytes),
+                    Ok(None) => break *ended = true,
+                    Err(ReadError::Reset(code)) => {
+                        self.resets.insert(*id, code.into_inner());
+                        break;
+                    }
+                    Err(ReadError::Blocked) => break,
+                }
+            }
+        }
+    }
+
+    /// Opens a stream and writes to it.
+    fn ask(&mut self, bytes: &[u8], end: bool) -> StreamId {
+        let id = self.quic.streams().open(Dir::Bi).unwrap();
+        self.got.insert(id, Default::default());
+        self.say(id, bytes, end);
+        id
+    }
+
+    fn say(&mut self, id: StreamId, bytes: &[u8], end: bool) {
+        assert_eq!(self.quic.send_stream(id).write(bytes).unwrap(), bytes.len());
+        if end {
+            self.quic.send_stream(id).finish().unwrap();
+        }
+    }
+
+    fn heard(&mut self) -> Vec<Heard> {
+        std::mem::take(&mut self.app.0)
+    }
+
+    /// The only thing that the server heard: a request.
+    fn request(&mut self) -> (Stream, Fields, Option<u64>, bool) {
+        self.run();
+        let mut heard = self.heard();
+        match (heard.pop(), heard.pop()) {
+            (Some(Heard::Request(stream, fields, length, end)), None) => (stream, fields, length, end),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The frames of an answer that is complete.
+    fn frames(&self, id: StreamId) -> Vec<(u64, Vec<u8>)> {
+        let (bytes, ended) = &self.got[&id];
+        assert!(ended);
+        let (mut rest, mut frames) = (&bytes[..], Vec::new());
+        while !rest.is_empty() {
+            let (kind, size) = (varint(&mut rest), varint(&mut rest));
+            let (payload, after) = rest.split_at(size as usize);
+            frames.push((kind, payload.to_vec()));
+            rest = after;
+        }
+        frames
+    }
+
+    fn is_connected(&self) -> bool {
+        self.lost.is_none() && !self.quic.is_handshaking()
+    }
+
+    fn is_refused(&self) -> bool {
+        matches!(&self.lost, Some(ConnectionError::ConnectionClosed(close)) if close.error_code == TransportErrorCode::CONNECTION_REFUSED)
+    }
+
+    fn code(&self) -> Option<u64> {
+        match self.lost.as_ref()? {
+            ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
+            other => panic!("{other}"),
+        }
+    }
+}
+
+fn varint(from: &mut &[u8]) -> u64 {
+    let size = 1 << (from[0] >> 6);
+    let (number, rest) = from.split_at(size);
+    *from = rest;
+    number.iter().fold(0, |value, &byte| value << 8 | u64::from(byte)) & ((1 << (8 * size - 2)) - 1)
+}
+
+fn client_address() -> SocketAddr {
+    ([10, 0, 0, 1], 5000).into()
+}
+
+fn server_address() -> SocketAddr {
+    ([10, 0, 0, 2], 443).into()
+}
+
+#[test]
+fn get() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let id = pair.ask(GET, true);
+    let (stream, fields, length, end) = pair.request();
+    assert_eq!((fields.get(b":method"), fields.get(b":path"), length, end), (Some(&b"GET"[..]), Some(&b"/"[..]), None, true));
+    assert_eq!(pair.server.body(stream), Body::End);
+    pair.server.informational(stream, 103, [(&b"Link"[..], &b"</a.css>"[..])].into_iter());
+    pair.server.respond(stream, 200, [(&b"Connection"[..], &b"close"[..])].into_iter(), false);
+    assert_eq!(pair.server.send(stream, b"hello", true), 5);
+    pair.run();
+    let frames = pair.frames(id);
+    assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(), [1, 1, 0]);
+    assert_eq!(frames[0].1[2], 0xc0 | 24);
+    assert_eq!(frames[1..], [(1, vec![0, 0, 0xc0 | 25]), (0, b"hello".to_vec())]);
+    // The first stream of the server has its settings: the size of the fields, 32 KiB.
+    assert!(pair.got.values().any(|(bytes, _)| bytes == &[0, 4, 5, 6, 0x80, 0, 0x80, 0]));
+    // The stream is gone, and calls for it do nothing.
+    assert_eq!((pair.server.body(stream), pair.server.send(stream, b"more", true)), (Body::Reset, 0));
+}
+
+#[test]
+fn body_in_pieces() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let id = pair.ask(&POST[..7], false);
+    pair.run();
+    assert_eq!(pair.heard(), []);
+    pair.say(id, &[&POST[7..], b"\0\x06abc"].concat(), false);
+    let (stream, _, length, end) = pair.request();
+    assert_eq!((length, end), (Some(9), false));
+    assert_eq!(pair.server.body(stream), Body::Data(Bytes::from_static(b"abc")));
+    assert_eq!(pair.server.body(stream), Body::Nothing);
+    // A frame that nobody knows is skipped, then come the last data and a trailer.
+    pair.say(id, b"def\x21\x02xy\0\x03ghi\x01\x07\0\0\x23abc\0", true);
+    pair.run();
+    assert_eq!(pair.heard(), [Heard::Readable(stream)]);
+    assert_eq!(pair.server.body(stream), Body::Data(Bytes::from_static(b"def")));
+    assert_eq!(pair.server.body(stream), Body::Data(Bytes::from_static(b"ghi")));
+    let mut trailers = Fields::default();
+    trailers.push(b"abc", b"");
+    assert_eq!(pair.server.body(stream), Body::Trailers(trailers));
+    assert_eq!(pair.server.body(stream), Body::End);
+    pair.server.respond(stream, 204, NONE, true);
+    pair.run();
+    assert_eq!(pair.frames(id), [(1, vec![0, 0, 0xff, 1])]);
+}
+
+#[test]
+fn small_bodies() {
+    for (size, data) in [(0, &b""[..]), (0, b"\0\0"), (1, b"\0\x01x")] {
+        for ends_later in [false, true] {
+            let mut pair = Pair::new(Limits::default(), 0);
+            let head = [&POST[..POST.len() - 1], &[b'0' + size]].concat();
+            let id = pair.ask(&[&head, data].concat(), !ends_later);
+            let (stream, _, length, end) = pair.request();
+            assert_eq!((length, end), (Some(size.into()), data.is_empty() && !ends_later));
+            if size > 0 {
+                assert_eq!(pair.server.body(stream), Body::Data(Bytes::from_static(b"x")));
+            }
+            if ends_later {
+                assert_eq!(pair.server.body(stream), Body::Nothing);
+                pair.quic.send_stream(id).finish().unwrap();
+                pair.run();
+                assert_eq!(pair.heard(), [Heard::Readable(stream)]);
+            }
+            assert_eq!(pair.server.body(stream), Body::End);
+            pair.server.respond(stream, 200, NONE, true);
+            pair.run();
+            assert_eq!((pair.frames(id).len(), pair.code(), pair.heard()), (1, None, vec![]));
+        }
+    }
+    // The client told of one byte and sent none.
+    let mut pair = Pair::new(Limits::default(), 0);
+    let id = pair.ask(&[&POST[..POST.len() - 1], b"1"].concat(), true);
+    let (stream, _, _, end) = pair.request();
+    assert_eq!((end, pair.server.body(stream)), (false, Body::Reset));
+    pair.run();
+    assert_eq!((pair.resets.get(&id), pair.code()), (Some(&0x10e), None));
+}
+
+/// The server reads the body as soon as it is told, also while pieces are missing. The client has to wait for room, because
+/// the body is larger than the window of the stream.
+fn large_body(faults: u64) {
+    let mut pair = Pair::new(Limits::default(), faults);
+    let whole: Vec<u8> = (0..300_000u32).map(|i| ((i * 7) >> 3) as u8).collect();
+    let id = pair.ask(b"\x01\x18\0\0\xd4\xd7\x50\x09localhost\xc1\x54\x06300000", false);
+    let (stream, _, length, _) = pair.request();
+    assert_eq!(length, Some(300_000));
+    let frame = [&b"\0\x80\x04\x93\xe0"[..], &whole].concat();
+    let (mut sent, mut got, mut waits) = (0, Vec::new(), 0);
+    loop {
+        match pair.server.body(stream) {
+            Body::Data(bytes) => got.extend_from_slice(&bytes),
+            Body::Nothing => {
+                while pair.heard() != [Heard::Readable(stream)] {
+                    assert_eq!(pair.code(), None);
+                    if sent < frame.len() {
+                        sent += pair.quic.send_stream(id).write(&frame[sent..]).unwrap_or(0);
+                        if sent == frame.len() {
+                            pair.quic.send_stream(id).finish().unwrap();
+                        }
+                    }
+                    pair.round(50);
+                }
+                waits += 1;
+            }
+            other => break assert_eq!(other, Body::End),
+        }
+    }
+    assert!(waits > 1 && got == whole);
+    pair.server.respond(stream, 200, NONE, true);
+    pair.run();
+    assert_eq!((pair.frames(id).len(), pair.code()), (1, None));
+}
+
+/// The answer is larger than every window, so the server has to wait for the client many times.
+fn large_answer(limits: Limits, faults: u64) {
+    let mut pair = Pair::new(limits, faults);
+    let whole: Vec<u8> = (0..3_000_000u32).map(|i| ((i * 7) >> 3) as u8).collect();
+    let id = pair.ask(GET, true);
+    let stream = pair.request().0;
+    pair.server.respond(stream, 200, NONE, false);
+    let mut sent = pair.server.send(stream, &whole, false);
+    let mut waits = 0;
+    while sent < whole.len() {
+        pair.run();
+        assert_eq!(pair.heard(), [Heard::Writable(stream)]);
+        sent += pair.server.send(stream, &whole[sent..], false);
+        waits += 1;
+    }
+    assert!(waits > 1);
+    pair.server.trailers(stream, [(&b"etag"[..], &b"a"[..])].into_iter());
+    pair.run();
+    let frames = pair.frames(id);
+    assert_eq!(frames.iter().map(|frame| frame.0).collect::<Vec<_>>(), [1, 0, 1]);
+    assert!(frames[1].1 == whole);
+}
+
+#[test]
+fn answer_larger_than_the_window() {
+    large_answer(Limits::default(), 0);
+}
+
+#[test]
+fn bad_network() {
+    large_body(0);
+    for seed in 1..=8 {
+        large_answer(Limits::default(), seed * 0x9e37_79b9);
+        large_body(seed * 0x9e37_79b9);
+    }
+}
+
+#[test]
+fn many_handshakes_need_a_retry() {
+    large_answer(Limits { handshakes: 0, ..Limits::default() }, 0);
+}
+
+#[test]
+fn resets() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let id = pair.ask(POST, false);
+    let stream = pair.request().0;
+    pair.quic.send_stream(id).reset(VarInt::from_u32(0x10c)).unwrap();
+    pair.run();
+    assert_eq!(pair.heard(), [Heard::Reset(stream)]);
+    assert_eq!(pair.server.body(stream), Body::Reset);
+    // One that has the whole request and does not want the answer any more.
+    let id = pair.ask(GET, true);
+    let stream = pair.request().0;
+    pair.quic.recv_stream(id).stop(VarInt::from_u32(0x10c)).unwrap();
+    pair.run();
+    assert_eq!(pair.heard(), [Heard::Reset(stream)]);
+    assert_eq!(pair.code(), None);
+    // A client that does nothing else is sent away. Requests that get 431 do not help it.
+    for _ in 0..250 {
+        if pair.lost.is_none() {
+            pair.ask(&too_large()[1], true);
+            let id = pair.ask(GET, false);
+            pair.run();
+            let _ = pair.quic.send_stream(id).reset(VarInt::from_u32(0x10c));
+            pair.run();
+        }
+    }
+    assert_eq!(pair.code(), Some(0x107));
+}
+
+#[test]
+fn broken_rules() {
+    // DATA before the head, a frame of HTTP/2, a field from the dynamic table: the connection ends.
+    for (bytes, code) in [(&b"\0\x01a"[..], 0x105), (b"\x02\0", 0x105), (b"\x01\x03\0\0\x80", 0x200)] {
+        let mut pair = Pair::new(Limits::default(), 0);
+        pair.ask(bytes, false);
+        pair.run();
+        assert_eq!((pair.code(), pair.heard()), (Some(code), vec![]));
+    }
+    // More than the client told: only this request ends. DATA after the trailers ends the others too, although nobody calls.
+    let mut pair = Pair::new(Limits::default(), 0);
+    pair.ask(GET, false);
+    let other = pair.request().0;
+    pair.ask(&[POST, b"\0\x0aabcdefghij"].concat(), true);
+    let stream = pair.request().0;
+    assert_eq!(pair.server.body(stream), Body::Reset);
+    pair.run();
+    assert_eq!((pair.code(), pair.heard()), (None, vec![]));
+    pair.ask(&[GET, b"\x01\x07\0\0\x23abc\0\0\x01a"].concat(), true);
+    let stream = pair.request().0;
+    assert!(matches!(pair.server.body(stream), Body::Trailers(_)));
+    assert_eq!(pair.server.body(stream), Body::Reset);
+    pair.run();
+    assert_eq!((pair.code(), pair.heard()), (Some(0x105), vec![Heard::Reset(other)]));
+}
+
+/// A GET with a long cookie. The whole frame has `size` bytes and four more.
+fn long_get(size: usize) -> Vec<u8> {
+    let cookie = size - 16 - 5;
+    let mut head = vec![1, 0x80, 0, (size >> 8) as u8, size as u8];
+    head.extend_from_slice(&GET[2..]);
+    // Index 5 is the name `cookie`, and the length follows in base 128 from the part that did not fit into 7 bits.
+    head.extend_from_slice(&[0x55, 0x7f, (cookie - 127) as u8 | 0x80, ((cookie - 127) >> 7) as u8 | 0x80, ((cookie - 127) >> 14) as u8]);
+    head.resize(size + 5, b'a');
+    head
+}
+
+/// Heads with more fields than allowed: a frame that is too long, and a short one with 1100 times `:method`.
+fn too_large() -> [Vec<u8>; 2] {
+    [long_get(40_000), [&b"\x01\x44\x4e\0\0"[..], &[0xd1; 1100]].concat()]
+}
+
+/// The whole answer to them.
+fn frame_431() -> Vec<(u64, Vec<u8>)> {
+    vec![(1, b"\0\0\x5f\x09\x03431".to_vec())]
+}
+
+#[test]
+fn heads_that_are_too_large() {
+    // Together they are far larger than the window of the connection, so it has to come back.
+    let mut pair = Pair::new(Limits { connection_window: 50_000, ..Limits::default() }, 0);
+    for head in too_large().iter().cycle().take(40) {
+        let id = pair.ask(&[&head[..], b"\0\x02ab"].concat(), true);
+        let good = pair.ask(GET, true);
+        let stream = pair.request().0;
+        assert_eq!(pair.frames(id), frame_431());
+        pair.server.respond(stream, 200, NONE, true);
+        pair.run();
+        assert_eq!(pair.frames(good).len(), 1);
+    }
+    assert_eq!((pair.code(), pair.heard()), (None, vec![]));
+}
+
+#[test]
+fn heads_that_are_too_large_in_pieces() {
+    // Also when the answer needs many steps, while the rest of the request still comes.
+    for send_window in [1 << 20, 3] {
+        let mut pair = Pair::new(Limits { send_window, ..Limits::default() }, 0);
+        // The first piece ends in the size of the frame or in the fields.
+        for (head, cut) in too_large().iter().zip([3, 500]) {
+            let id = pair.ask(&head[..cut], false);
+            pair.run();
+            assert_eq!(pair.got[&id], (vec![], false));
+            pair.say(id, &[&head[cut..], b"\0\x80\x01\0\0", &[b'a'; 0x10000]].concat(), false);
+            pair.run();
+            assert_eq!(pair.frames(id), frame_431());
+            assert_eq!(pair.quic.send_stream(id).write(b"a"), Err(WriteError::Stopped(VarInt::from_u32(0x100))));
+        }
+        assert_eq!((pair.code(), pair.heard()), (None, vec![]));
+    }
+}
+
+#[test]
+fn heads_in_pieces_count_in_the_window() {
+    let limits = Limits { connection_window: 100_000, head: Duration::from_secs(3), ..Limits::default() };
+    let mut pair = Pair::new(limits, 0);
+    let head = long_get(20_000);
+    let mut open: Vec<_> = (0..50).map(|_| (pair.ask(b"", false), 0)).collect();
+    let mut total = 0;
+    for _ in 0..5 {
+        for (id, sent) in &mut open {
+            let taken = pair.quic.send_stream(*id).write(&head[*sent..15_000]).unwrap_or(0);
+            *sent += taken;
+            total += taken;
+        }
+        pair.run();
+    }
+    // The first bytes of each frame are not kept, and one piece may come on top.
+    assert!((100_000..102_000).contains(&total), "{total}");
+    assert_eq!((pair.heard(), pair.code()), (vec![], None));
+    // The server gives them up after a while. Then there is room again, and a head may still come in pieces.
+    for _ in 0..40 {
+        pair.now += Duration::from_millis(100);
+        pair.quic.ping();
+        pair.run();
+    }
+    assert_eq!(pair.resets.get(&open[0].0), Some(&0x107));
+    for _ in 0..20 {
+        let id = pair.ask(&head[..15_000], false);
+        pair.run();
+        pair.say(id, &head[15_000..], true);
+        let (stream, fields, ..) = pair.request();
+        assert_eq!(fields.get(b"cookie").map(<[u8]>::len), Some(20_000 - 21));
+        pair.server.respond(stream, 204, NONE, true);
+    }
+}
+
+#[test]
+fn one_head_always_fits_into_the_window() {
+    let mut pair = Pair::new(Limits { connection_window: 1000, ..Limits::default() }, 0);
+    let head = long_get(30_000);
+    let id = pair.ask(&head[..29_000], false);
+    pair.run();
+    pair.say(id, &head[29_000..], true);
+    assert_eq!(pair.request().1.get(b"cookie").map(<[u8]>::len), Some(30_000 - 21));
+}
+
+#[test]
+fn many_heads_at_once() {
+    // As a browser does for a page with many parts, also when the network is bad.
+    for faults in 0..=8 {
+        let mut pair = Pair::new(Limits::default(), faults * 0x9e37_79b9);
+        let ids: Vec<_> = (0..100).map(|_| pair.ask(&long_get(4_000), true)).collect();
+        pair.run();
+        let heard = pair.heard();
+        assert_eq!(heard.len(), 100);
+        for event in heard {
+            let Heard::Request(stream, ..) = event else { panic!("{event:?}") };
+            pair.server.respond(stream, 204, NONE, true);
+        }
+        pair.run();
+        assert!(ids.iter().all(|&id| pair.frames(id) == [(1, vec![0, 0, 0xff, 1])]));
+    }
+}
+
+#[test]
+fn slow_heads_end() {
+    // One that never gets complete, and one whose 431 finds no room.
+    for (head, send_window) in [(&GET[..5], 1 << 20), (&too_large()[1], 0)] {
+        let mut pair = Pair::new(Limits { head: Duration::from_secs(2), send_window, ..Limits::default() }, 0);
+        let id = pair.ask(head, false);
+        pair.run();
+        assert_eq!(pair.resets.get(&id), None);
+        for _ in 0..30 {
+            pair.now += Duration::from_millis(100);
+            pair.quic.ping();
+            pair.run();
+        }
+        assert_eq!(pair.resets.get(&id), Some(&0x107));
+        assert_eq!((pair.code(), pair.heard()), (None, vec![]));
+    }
+}
+
+#[test]
+fn one_client_too_many() {
+    let limits = Limits { connections: 2, ..Limits::default() };
+    let mut first = Pair::new(limits.clone(), 0);
+    let id = first.ask(GET, true);
+    let stream = first.request().0;
+    let client = || Pair::connect(limits.clone(), 0);
+    let (mut second, mut third, mut fourth) = (client(), client(), client());
+    second.visit(&mut first);
+    third.visit(&mut first);
+    assert!(second.is_connected() && third.is_refused());
+    // The others go on, also with a request that was already open.
+    first.server.respond(stream, 200, NONE, true);
+    first.run();
+    assert_eq!((first.frames(id).len(), first.code(), first.heard()), (1, None, vec![]));
+    second.ask(GET, true);
+    second.visit(&mut first);
+    assert!(matches!(second.heard()[..], [Heard::Request(..)]));
+    // When one leaves, there is room again.
+    second.quic.close(second.now, VarInt::from_u32(0x100), Bytes::new());
+    second.visit(&mut first);
+    fourth.visit(&mut first);
+    assert!(fourth.is_connected() && first.lost.is_none());
+}
+
+#[test]
+fn shutdown() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let id = pair.ask(GET, true);
+    let stream = pair.request().0;
+    pair.server.shutdown();
+    pair.run();
+    assert!(pair.got.values().any(|(bytes, _)| bytes.ends_with(&[7, 1, 4])));
+    let late = pair.ask(GET, true);
+    pair.run();
+    assert_eq!(pair.heard(), []);
+    assert_eq!(pair.resets.get(&late), Some(&0x10b));
+    let mut other = Pair::connect(Limits::default(), 0);
+    other.visit(&mut pair);
+    assert!(other.is_refused() && !pair.server.is_idle());
+    // The answer that was open still arrives as a whole.
+    pair.server.respond(stream, 200, NONE, false);
+    assert_eq!(pair.server.send(stream, &[b'x'; 100_000], true), 100_000);
+    pair.run();
+    assert_eq!(pair.frames(id)[1].1.len(), 100_000);
+    assert_eq!(pair.code(), Some(0x100));
+    assert!(pair.server.is_idle());
+}
+
+#[test]
+fn ids_carry_the_worker() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    pair.ask(GET, true);
+    let mut buffer = Vec::new();
+    assert!(pair.quic.poll_transmit(pair.now, 1, &mut buffer).is_some());
+    assert_eq!(worker(&buffer), Some(7));
+    buffer[5] ^= 1;
+    assert_eq!(worker(&buffer), None);
+    assert_eq!((worker(b""), worker(b"\xc0\0\0\0\x01\x0a123"), worker(b"\x40abc")), (None, None, None));
+}
