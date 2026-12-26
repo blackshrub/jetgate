@@ -5,7 +5,7 @@ use crate::{
     files,
     http::{self, Body, Chunks, Head, write_field},
     http1,
-    known::{Known, Reply, Visitor, bare, encode},
+    known::{Known, Reply, Visitor, bare, encode, port},
     limits::{self, Counter},
     part::{Part, Text},
     route::{self, Next},
@@ -120,7 +120,12 @@ pub fn prepare<'s>(setup: &'s Setup, visitor: &'s Visitor, r: &http::Request) ->
     let is_path = plan.known.read(r);
     let ports = &setup.live.ports;
     // The rules of TLS that held for one site do not have to be enough for another one.
-    let is_misplaced = |target: Target| visitor.secure.as_ref().is_some_and(|secure| !ports.fits(secure.site, target.site));
+    let is_misplaced = |target: Target| {
+        let Some(secure) = visitor.secure.as_ref().filter(|secure| secure.site != target.site) else { return false };
+        let is_reachable =
+            || ports.at(visitor.listener).is_some_and(|port| port.serves_with_quic(setup.config().sites[target.site].area.number));
+        !ports.fits(secure.site, target.site) || r.version == b"HTTP/3.0" && !is_reachable()
+    };
     let https = |target: Target| match ports.at(visitor.listener) {
         Some(_) if visitor.secure.is_none() => Some(visitor.server.port()),
         _ => target.to_https.then_some(443),
@@ -298,8 +303,7 @@ impl Client<'_> {
         match self {
             Self::One(client) => client.socket.flush().await,
             Self::Many(_) => {
-                // First the connection sends, then the kernel gets it.
-                give_way().await;
+                // The connection sends when it has its turn.
                 give_way().await;
                 Ok(())
             }
@@ -453,6 +457,9 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
         keep_lines(known, head);
     }
     head.extend_from_slice(&ready.every);
+    if known.visitor.has_quic {
+        offer_quic(known, head);
+    }
     if is_good {
         head.extend_from_slice(&ready.good);
         if let Some(expires) = known.area.settings.expires {
@@ -466,6 +473,23 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     }
     if ready.wants_answer {
         keep_lines(known, head);
+    }
+}
+
+/// Says that the site speaks HTTP/3 too, once for each connection. Browsers remember it, and come with it the next time.
+fn offer_quic(known: &Known, head: &mut Vec<u8>) {
+    let (visitor, site) = (known.visitor, known.site.area.number);
+    if visitor.told_quic.get() == site || known.protocol() == b"HTTP/3.0" {
+        return;
+    }
+    visitor.told_quic.set(site);
+    let is_served = known.setup.live.ports.at(visitor.listener).is_some_and(|port| port.serves_with_quic(site));
+    let name = b"\nalt-svc:";
+    let is_said = known.setup.ready(known.area).dropped.has(b"alt-svc") || head.windows(name.len()).any(|at| at.eq_ignore_ascii_case(name));
+    if is_served && !is_said {
+        // The port as the visitor knows it. The one here can be another, behind a router or for a container.
+        let port = known.header(b"host").next().and_then(port).unwrap_or(443);
+        let _ = write!(head, "alt-svc: h3=\":{port}\"; ma=86400\r\n");
     }
 }
 
@@ -624,6 +648,10 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &App, bytes: &[u8], has_others: boo
     }
     let mut head = Text::new();
     r.write(&ready.dropped, &mut head);
+    if r.status == 204 {
+        // Whoever gets one knows that there is no body, and no length may be there.
+        without(&mut head, b"content-length");
+    }
     if let Some(protocol) = r.upgrade.filter(|_| upgrades) {
         head.extend_from_slice(b"connection: upgrade\r\n");
         write_field(b"upgrade", protocol, &mut head);

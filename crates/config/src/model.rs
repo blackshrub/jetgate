@@ -134,6 +134,8 @@ pub struct Tls {
     pub ciphers: Vec<String>,
     /// Only visitors whose key exchange holds against a quantum computer get in.
     pub quantum_safe: bool,
+    /// Visitors may come with HTTP/3.
+    pub http3: bool,
     /// Who has to have signed the certificates of clients, and whether every client needs one.
     pub clients: Option<(PathBuf, bool)>,
 }
@@ -147,6 +149,7 @@ impl Default for Tls {
             newest: Version::V13,
             ciphers: Vec::new(),
             quantum_safe: false,
+            http3: true,
             clients: None,
         }
     }

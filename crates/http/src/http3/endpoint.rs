@@ -2,13 +2,13 @@
 use super::{
     Code, Fault, Limits,
     connection::{Body, Connection, Handler, Item, Stream},
+    session::{Tls, VERSION},
 };
 use aws_lc_rs::{hkdf, hmac, rand};
 use bytes::{Bytes, BytesMut};
 use quinn_proto::{
     ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, EcnCodepoint, EndpointConfig, Incoming, InvalidCid, ServerConfig,
-    TransportConfig, VarInt,
-    crypto::rustls::{NoInitialCipherSuite, QuicServerConfig},
+    TransportConfig, VarInt, crypto::rustls::NoInitialCipherSuite,
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -76,14 +76,15 @@ impl From<quinn_proto::Transmit> for Transmit {
     }
 }
 
-/// The server hands in datagrams and the time. After each round it calls `transmit` until there is nothing left.
-pub struct Endpoint {
+/// The server hands in datagrams and the time. After each round it calls `transmit` until there is nothing left. `V` is what the
+/// server keeps for each connection.
+pub struct Endpoint<V> {
     quic: quinn_proto::Endpoint,
     limits: Limits,
     transport: Arc<TransportConfig>,
     secret: [u8; 32],
     /// The place of each is the number that quinn gave it.
-    connections: Vec<Option<Box<Connection>>>,
+    connections: Vec<Option<Box<Connection<V>>>>,
     serial: u32,
     open: usize,
     handshakes: usize,
@@ -99,7 +100,7 @@ pub struct Endpoint {
     leaving: bool,
 }
 
-impl Endpoint {
+impl<V> Endpoint<V> {
     /// `secret` is the same for all workers, and best also after a restart: clients then hear at once that their connection is gone.
     /// The socket may not let the network split datagrams.
     pub fn new(tls: Arc<rustls::ServerConfig>, mut limits: Limits, worker: u8, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
@@ -119,7 +120,7 @@ impl Endpoint {
         let transport = Arc::new(transport);
         let reset = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &secret), b"stateless reset");
         let mut config = EndpointConfig::new(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, reset.as_ref())));
-        config.supported_versions(vec![1]).cid_generator(move || Box::new(Ids(worker)));
+        config.supported_versions(vec![VERSION]).cid_generator(move || Box::new(Ids(worker)));
         let server = server_config(&tls, &transport, &secret)?;
         Ok(Self {
             quic: quinn_proto::Endpoint::new(Arc::new(config), Some(server), true, None),
@@ -152,7 +153,7 @@ impl Endpoint {
         to: Option<IpAddr>,
         ecn: Option<u8>,
         datagram: BytesMut,
-        handler: &mut impl Handler,
+        handler: &mut impl Handler<Visitor = V>,
     ) {
         self.now = now;
         let mut reply = Vec::new();
@@ -169,7 +170,7 @@ impl Endpoint {
         }
     }
 
-    fn admit(&mut self, incoming: Incoming, handler: &mut impl Handler) {
+    fn admit(&mut self, incoming: Incoming, handler: &mut impl Handler<Visitor = V>) {
         let mut reply = Vec::new();
         if self.leaving || self.open >= self.limits.connections {
             let transmit = self.quic.refuse(incoming, &mut reply);
@@ -209,7 +210,7 @@ impl Endpoint {
     }
 
     /// Tells the server what happened on a connection, and puts it where it is found again.
-    fn settle(&mut self, number: usize, handler: &mut impl Handler) {
+    fn settle(&mut self, number: usize, handler: &mut impl Handler<Visitor = V>) {
         let Some(Some(connection)) = self.connections.get_mut(number) else { return };
         let (was_closed, was_handshaking) = (connection.closed, connection.handshaking);
         if let Err(code) = connection.settle(self.now, &self.limits, handler) {
@@ -268,7 +269,7 @@ impl Endpoint {
         if self.broken.is_empty() { self.due.first().map(|due| due.0) } else { Some(self.now) }
     }
 
-    pub fn tick(&mut self, now: Instant, handler: &mut impl Handler) {
+    pub fn tick(&mut self, now: Instant, handler: &mut impl Handler<Visitor = V>) {
         self.now = now;
         for (stream, code) in std::mem::take(&mut self.broken) {
             if let Some(connection) = self.connection(stream)
@@ -318,7 +319,7 @@ impl Endpoint {
         None
     }
 
-    fn connection(&mut self, stream: Stream) -> Option<&mut Connection> {
+    fn connection(&mut self, stream: Stream) -> Option<&mut Connection<V>> {
         self.connections.get_mut(stream.connection as usize)?.as_deref_mut().filter(|connection| connection.serial == stream.serial)
     }
 
@@ -350,15 +351,14 @@ impl Endpoint {
 
     /// An answer before the answer, such as 103.
     pub fn informational<'a>(&mut self, stream: Stream, status: u16, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) {
-        self.respond(stream, status, fields, false);
+        let _ = self.respond(stream, status, fields, false);
     }
 
-    /// Names may have capital letters, and fields about the connection are left out.
-    pub fn respond<'a>(&mut self, stream: Stream, status: u16, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool) {
-        if let Some(connection) = self.connection(stream) {
-            connection.answer(stream.id, Some(status), fields, end);
-            self.queue(stream.connection as usize);
-        }
+    /// Names may have capital letters, and fields about the connection are left out. Returns how many bytes the head takes.
+    pub fn respond<'a>(&mut self, stream: Stream, status: u16, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool) -> usize {
+        let size = self.connection(stream).map_or(0, |connection| connection.answer(stream.id, Some(status), fields, end));
+        self.queue(stream.connection as usize);
+        size
     }
 
     /// Returns how many bytes it took. If that is not all, `writable` tells when to come back, and the rest has to come before
@@ -412,7 +412,7 @@ fn server_config(
     // What comes with the first datagram could be a copy that somebody else sends again.
     tls.max_early_data_size = 0;
     let token = hkdf::Salt::new(hkdf::HKDF_SHA256, b"retry token").extract(secret);
-    let mut config = ServerConfig::new(Arc::new(QuicServerConfig::try_from(tls)?), Arc::new(token));
+    let mut config = ServerConfig::new(Arc::new(Tls::new(Arc::new(tls))?), Arc::new(token));
     config.transport_config(transport.clone());
     Ok(Arc::new(config))
 }

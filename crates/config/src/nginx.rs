@@ -2386,6 +2386,9 @@ impl Translator<'_> {
                 out.push(make(line, "tls", vec![word(&line.words[1], "quantum-safe")]));
             }
         }
+        if let Some(line) = level.one("http3").filter(|line| line.words.get(1).is_some_and(|word| word.text == "off")) {
+            out.push(make(line, "http3", vec![line.words[1].clone()]));
+        }
         if let Some(line) = level.one("ssl_protocols") {
             let versions: Vec<_> = line.words[1..].iter().filter_map(|word| word.text.strip_prefix("TLSv")).collect();
             if versions.iter().any(|version| matches!(*version, "1" | "1.1")) {
@@ -2698,6 +2701,17 @@ mod tests {
         assert_eq!(with("ssl_ecdh_curve ?X25519MLKEM768/X25519:secp384r1;"), (false, 0));
         assert_eq!(with("ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768; ssl_protocols TLSv1.2 TLSv1.3;"), (true, 0));
         assert_eq!(with("ssl_ecdh_curve X25519MLKEM768; ssl_protocols TLSv1.3;"), (true, 0));
+    }
+
+    #[test]
+    fn http3_is_on_unless_the_file_says_no() {
+        let with = |line: &str| {
+            let file = format!("server {{ listen 443 ssl; server_name a.test; ssl_certificate a; ssl_certificate_key b; {line} }}");
+            good(&file).1.sites[0].tls.http3
+        };
+        assert!(with(""));
+        assert!(with("listen 443 quic reuseport; add_header Alt-Svc 'h3=\":443\"';"));
+        assert!(!with("http3 off;"));
     }
 
     #[test]

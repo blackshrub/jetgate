@@ -6,12 +6,14 @@
 mod application;
 mod buffers;
 mod clock;
+mod datagram;
 mod epoll;
 mod exchange;
 mod files;
 mod http;
 mod http1;
 mod http2;
+mod http3;
 mod known;
 mod limits;
 mod log;
@@ -27,7 +29,7 @@ mod socket;
 mod streams;
 
 use config::{model::Address, report};
-use server::{Door, Load, Shared};
+use server::{Door, Ear, Load, Shared};
 use setup::Live;
 use std::{
     fmt::Display,
@@ -66,37 +68,43 @@ fn main() {
     let live = Live::new(config, &base, &|at| checked.sources.place(at)).unwrap_or_else(|e| fail(e.trim_end()));
     live.ports.notes.iter().for_each(|note| eprintln!("{note}"));
     net::raise_file_limit();
-    let (doors, mut sockets) = open(&live, &base, workers);
+    let (doors, mut ears) = open(&live, &base, workers);
     live.lookup.keep_fresh();
+    let mut secret = [0; 32];
+    if tls::rustls::crypto::aws_lc_rs::default_provider().secure_random.fill(&mut secret).is_err() {
+        fail("the system has no random numbers to give, and without them nothing can be kept secret");
+    }
     // Used until the process ends.
     let shared: &Shared =
-        Box::leak(Box::new(Shared { live: Arc::new(live), doors, loads: (0..workers).map(|_| Load::default()).collect() }));
+        Box::leak(Box::new(Shared { live: Arc::new(live), doors, loads: (0..workers).map(|_| Load::default()).collect(), secret }));
     let cores = net::cores();
-    let work = move |number: usize, sockets: Vec<OwnedFd>, ready: fn(&Shared)| {
+    let work = move |number: usize, ears: Vec<Ear>, ready: fn(&Shared)| {
         // With a core for each worker, the scheduler could only put two of them on the same one.
         if cores.len() == workers {
             net::stay_on(cores[number]);
         }
-        if let Err(e) = server::run(number, sockets, shared, || ready(shared)) {
+        if let Err(e) = server::run(number, ears, shared, || ready(shared)) {
             fail(format_args!("a worker cannot go on: {e}"));
         }
     };
-    let mut of_worker = || sockets.iter_mut().filter_map(Vec::pop).collect::<Vec<_>>();
-    let first = of_worker();
-    for number in 1..workers {
-        let (work, sockets) = (work.clone(), of_worker());
-        thread::spawn(move || work(number, sockets, |_| {}));
+    let others = ears.split_off(1);
+    for (number, ears) in others.into_iter().enumerate() {
+        let work = work.clone();
+        thread::spawn(move || work(number + 1, ears, |_| {}));
     }
     if let Some(folder) = &shown {
         eprintln!("http://localhost:8080 shows the files in {folder}, to this machine only.");
         eprintln!("For others, write this line into a file and start jetgate with that file: :8080 files \"{folder}\"");
     }
     // This thread is a worker too.
-    work(0, first, |shared| {
+    work(0, ears.remove(0), |shared| {
         for door in &shared.doors {
             match (door.address, &shared.live.config.listeners[door.listener].address) {
                 (None, Address::Unix(path)) => eprintln!("listening on unix:{}", path.display()),
-                (address, _) => eprintln!("listening on {}", address.map_or(String::new(), |address| address.to_string())),
+                (address, _) => {
+                    let address = address.map_or(String::new(), |address| address.to_string());
+                    eprintln!("listening on {address}{}", if door.has_quic { ", with HTTP/3 too" } else { "" });
+                }
             }
         }
         net::forget_code();
@@ -118,12 +126,16 @@ fn read(path: &Path) -> (PathBuf, report::Checked, Option<String>) {
     (path.parent().map_or_else(PathBuf::new, Path::to_path_buf), checked, None)
 }
 
-/// Opens everything that visitors come in through, once for each worker.
-fn open(live: &Live, base: &Path, workers: usize) -> (Vec<Door>, Vec<Vec<OwnedFd>>) {
-    let (mut doors, mut sockets) = (Vec::new(), Vec::new());
-    let mut add = |listener, address, found| {
-        doors.push(Door { address, listener });
-        sockets.push(found);
+/// Opens everything that visitors come in through. The second list has what each worker gets of it.
+fn open(live: &Live, base: &Path, workers: usize) -> (Vec<Door>, Vec<Vec<Ear>>) {
+    let (mut doors, mut ears) = (Vec::new(), (0..workers).map(|_| Vec::new()).collect::<Vec<Vec<Ear>>>());
+    let mut add = |listener, address: Option<SocketAddr>, found: Vec<OwnedFd>| {
+        let datagrams = address.map_or_else(Vec::new, |address| open_quic(live, listener, address, workers));
+        doors.push(Door { address, listener, has_quic: !datagrams.is_empty() });
+        let datagrams = datagrams.into_iter().map(Some).chain(std::iter::repeat_with(|| None));
+        for ((ears, connections), datagrams) in ears.iter_mut().zip(found).zip(datagrams) {
+            ears.push(Ear { connections, datagrams });
+        }
     };
     for (number, listener) in live.config.listeners.iter().enumerate() {
         let addresses: Vec<SocketAddr> = match &listener.address {
@@ -153,7 +165,26 @@ fn open(live: &Live, base: &Path, workers: usize) -> (Vec<Door>, Vec<Vec<OwnedFd
     if doors.len() > server::MOST_DOORS {
         fail(format_args!("the configuration has {} addresses to listen on, and {} are possible", doors.len(), server::MOST_DOORS));
     }
-    (doors, sockets)
+    (doors, ears)
+}
+
+/// Opens the same address for datagrams, where HTTP/3 comes in. Without it, visitors use HTTP/2.
+fn open_quic(live: &Live, listener: usize, address: SocketAddr, workers: usize) -> Vec<OwnedFd> {
+    let is_wanted = live.ports.at(listener).is_some_and(|port| port.has_quic());
+    if !is_wanted || live.config.listeners[listener].proxy {
+        return Vec::new();
+    }
+    // A connection id has one byte for the number of the worker.
+    net::datagrams(address, workers.min(256)).unwrap_or_else(|e| {
+        let port = address.port();
+        let why = if e.kind() == ErrorKind::AddrInUse {
+            format!("Another program has UDP port {port}. See which one with: ss -lunp 'sport = :{port}'")
+        } else {
+            e.to_string()
+        };
+        eprintln!("{address} goes without HTTP/3, and visitors get HTTP/2 there. {why}");
+        Vec::new()
+    })
 }
 
 fn is_unknown(error: &io::Error) -> bool {

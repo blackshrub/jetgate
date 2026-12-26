@@ -164,6 +164,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "The versions of TLS. All visitors who can get a key exchange that is safe from quantum computers, and with quantum-safe \
          nobody gets in without one.",
     ),
+    (
+        "http3",
+        Site,
+        "http3 off",
+        "HTTP/3 comes with TLS, over UDP at the same port. With this line, visitors of the site get HTTP/2 and HTTP/1.1 only.",
+    ),
     ("tls-ciphers", Site, "tls-ciphers TLS_AES_128_GCM_SHA256", "The ciphers, the best first."),
     (
         "client-certificates",
@@ -202,7 +208,7 @@ pub fn most(name: &str, first: &str) -> usize {
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "fastcgi" | "php" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires"
-        | "ready-made" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses" | "workers" => 1,
+        | "ready-made" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses" | "workers" | "http3" => 1,
         "login" | "app-redirect" | "timeout" | "certificate" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
         "app-certificate" => 3,
         "cache-store" => 4,

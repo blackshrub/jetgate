@@ -907,6 +907,10 @@ impl Loader {
                         _ => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
                     }
                 }
+                "http3" => match &line.words[1..] {
+                    [word] if matches!(&*word.text, "on" | "off") => draft.tls.http3 = word.text == "on",
+                    words => self.needs(line, words.last(), "on or off").unwrap_or_default(),
+                },
                 "tls-ciphers" => match line.words[1..].iter().find(|word| !is_cipher(&word.text)) {
                     Some(word) => self.needs(line, Some(word), "names like TLS_AES_128_GCM_SHA256").unwrap_or_default(),
                     None => draft.tls.ciphers = line.words[1..].iter().map(|word| word.text.clone()).collect(),

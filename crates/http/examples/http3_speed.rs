@@ -3,7 +3,7 @@
 use bytes::BytesMut;
 use http::{
     Fields,
-    http3::{Body, Endpoint, Handler, Limits, Stream},
+    http3::{Arrival, Body, Endpoint, Handler, Limits, Stream},
 };
 use quinn_proto::{ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, StreamEvent, StreamId, VarInt};
 use std::{
@@ -59,7 +59,9 @@ struct App {
 }
 
 impl Handler for App {
-    fn request(&mut self, stream: Stream, _: SocketAddr, _: Fields, _: Option<u64>, end: bool) {
+    type Visitor = ();
+    fn visitor(&mut self, _: Arrival) {}
+    fn request(&mut self, (): &(), stream: Stream, _: Fields, _: Option<u64>, end: bool) {
         self.asked.push((stream, end));
     }
     fn readable(&mut self, stream: Stream) {
@@ -73,7 +75,7 @@ impl Handler for App {
     }
 }
 
-fn serve(mut server: Endpoint, size: usize, inbox: &Slot, outbox: &Slot) {
+fn serve(mut server: Endpoint<()>, size: usize, inbox: &Slot, outbox: &Slot) {
     let (mut app, mut sent) = (App::default(), HashMap::new());
     let length = size.to_string();
     let fields: [(&[u8], &[u8]); 5] = [
@@ -108,7 +110,10 @@ fn serve(mut server: Endpoint, size: usize, inbox: &Slot, outbox: &Slot) {
             loop {
                 match server.body(stream) {
                     Body::Data(_) => {}
-                    Body::End => break server.respond(stream, 200, fields.into_iter(), true),
+                    Body::End => {
+                        server.respond(stream, 200, fields.into_iter(), true);
+                        break;
+                    }
                     Body::Nothing => break,
                     other => panic!("{other:?}"),
                 }

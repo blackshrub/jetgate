@@ -2,7 +2,7 @@
 use bytes::{Bytes, BytesMut};
 use http::{
     Fields,
-    http3::{Body, Endpoint, Handler, Limits, Stream, worker},
+    http3::{Arrival, Body, Endpoint, Handler, Limits, Stream, worker},
 };
 use quinn_proto::{
     ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, ReadError, StreamId,
@@ -32,7 +32,11 @@ enum Heard {
 struct App(Vec<Heard>);
 
 impl Handler for App {
-    fn request(&mut self, stream: Stream, _: SocketAddr, fields: Fields, length: Option<u64>, end: bool) {
+    type Visitor = Arrival;
+    fn visitor(&mut self, arrival: Arrival) -> Arrival {
+        arrival
+    }
+    fn request(&mut self, _: &Arrival, stream: Stream, fields: Fields, length: Option<u64>, end: bool) {
         self.0.push(Heard::Request(stream, fields, length, end));
     }
     fn readable(&mut self, stream: Stream) {
@@ -64,7 +68,7 @@ static TLS: LazyLock<(Arc<rustls::ServerConfig>, ClientConfig)> = LazyLock::new(
 });
 
 struct Pair {
-    server: Endpoint,
+    server: Endpoint<Arrival>,
     app: App,
     client: quinn_proto::Endpoint,
     handle: ConnectionHandle,

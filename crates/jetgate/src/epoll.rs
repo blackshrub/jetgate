@@ -1,7 +1,8 @@
 //! Does what a worker asks for where io_uring is missing, too old or forbidden. Every operation is tried at once, and again
 //! when epoll says that it can go on. The results look like those of io_uring, so nothing else has to know.
 use crate::{
-    buffers::Buffers,
+    buffers::{Buffers, Kind},
+    datagram,
     runtime::{self, Ask},
 };
 use io_uring::{Probe, opcode};
@@ -117,6 +118,8 @@ fn try_ring() -> io::Result<()> {
         opcode::AcceptMulti::CODE,
         opcode::RecvMulti::CODE,
         opcode::Send::CODE,
+        opcode::RecvMsgMulti::CODE,
+        opcode::SendMsg::CODE,
         opcode::Connect::CODE,
         opcode::Read::CODE,
         opcode::PollAdd::CODE,
@@ -171,8 +174,8 @@ impl Work {
         match self.ask {
             // Of the workers that share a local listener, only one has to wake up.
             Ask::Accept(listener) => (listener, IN | libc::EPOLLEXCLUSIVE as u32),
-            Ask::Receive { from, .. } => (from, IN),
-            Ask::Send { to, .. } => (to, OUT),
+            Ask::Receive { from, .. } | Ask::Datagrams(from, _) => (from, IN),
+            Ask::Send { to, .. } | Ask::Message(to, _) => (to, OUT),
             Ask::Connect { socket, .. } => (socket, OUT),
             Ask::Ready { descriptor, events } => (descriptor, events as u32),
             Ask::Read { .. } | Ask::Pass(_) => (-1, 0),
@@ -216,6 +219,27 @@ impl Work {
                     }
                 }
                 None
+            }
+            Ask::Datagrams(from, _) => {
+                for _ in 0..AT_ONCE {
+                    let Some((id, start, room)) = buffers.next(Kind::Wide) else { return Some((-libc::ENOBUFS, 0)) };
+                    // SAFETY: the buffer is free and has this much room.
+                    let result = match outcome(unsafe { datagram::receive(from, start, room) }) {
+                        LATER => return None,
+                        came @ 0.. => came,
+                        error => return Some((error, 0)),
+                    };
+                    buffers.take(Kind::Wide);
+                    done.push((tag, result, BUFFER | u32::from(id) << 16 | MORE));
+                }
+                None
+            }
+            Ask::Message(to, message) => {
+                // SAFETY: the message is kept until the operation is finished.
+                match outcome(unsafe { libc::sendmsg(to, message, libc::MSG_NOSIGNAL) }) {
+                    LATER => None,
+                    result => Some((result, 0)),
+                }
             }
             Ask::Send { to, bytes, length, more } => {
                 let flags = libc::MSG_NOSIGNAL | if more { libc::MSG_MORE } else { 0 };

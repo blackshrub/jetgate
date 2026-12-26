@@ -424,6 +424,7 @@ dependencies = [
  "http",
  "io-uring",
  "libc",
+ "quinn-proto",
  "rustls",
  "tls",
 ]

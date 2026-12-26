@@ -1,6 +1,6 @@
 //! Takes new connections, and gives each to the worker that has the fewest.
 use crate::{
-    http1, http2,
+    http1, http2, http3,
     known::Visitor,
     net,
     part::Part,
@@ -9,6 +9,7 @@ use crate::{
     setup::{Live, Setup},
     socket::Socket,
 };
+use protocols::http3::Arrival;
 use std::{
     cell::{Cell, RefCell},
     future::poll_fn,
@@ -35,6 +36,14 @@ pub struct Door {
     pub address: Option<SocketAddr>,
     /// The number that the configuration has for it.
     pub listener: usize,
+    /// It takes datagrams too.
+    pub has_quic: bool,
+}
+
+/// What a worker has of a door.
+pub struct Ear {
+    pub connections: OwnedFd,
+    pub datagrams: Option<OwnedFd>,
 }
 
 /// What all workers use.
@@ -43,6 +52,8 @@ pub struct Shared {
     pub doors: Vec<Door>,
     /// One for each worker.
     pub loads: Vec<Load>,
+    /// With this, the workers know what comes from HTTP/3 clients that one of them has let in.
+    pub secret: [u8; 32],
 }
 
 /// What the other workers see of a worker.
@@ -71,13 +82,18 @@ thread_local! {
 }
 
 /// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs.
-pub fn run(number: usize, sockets: Vec<OwnedFd>, shared: &'static Shared, ready: impl FnOnce()) -> io::Result<()> {
+pub fn run(number: usize, ears: Vec<Ear>, shared: &'static Shared, ready: impl FnOnce()) -> io::Result<()> {
     let setup = Rc::new(Setup::new(shared.live.clone()));
-    WORKER.set(Some(Worker { number, shared, setup, visitors: Cell::new(0) }));
-    runtime::run(told, || {
-        sockets.into_iter().enumerate().for_each(|(door, socket)| {
-            here().spawn(accept(socket, door));
-        });
+    WORKER.set(Some(Worker { number, shared, setup: setup.clone(), visitors: Cell::new(0) }));
+    let gets_datagrams = ears.iter().any(|ear| ear.datagrams.is_some());
+    runtime::run(told, gets_datagrams, || {
+        for (door, ear) in ears.into_iter().enumerate() {
+            here().spawn(accept(ear.connections, door));
+            let listener = shared.doors[door].listener;
+            if let Some((socket, port)) = ear.datagrams.zip(shared.live.ports.at(listener)) {
+                http3::start(socket, door, port.tls.quic(), setup.times(listener), number, shared.secret);
+            }
+        }
         shared.loads[number].ring.store(here().ring(), Relaxed);
         ready();
     })
@@ -155,6 +171,13 @@ impl Worker {
         }
     }
 
+    fn visitor(&self, door: &Door, peer: SocketAddr, server: SocketAddr, secure: Option<Box<Secure>>) -> Visitor {
+        self.visitors.set(self.visitors.get() + 1);
+        let number = self.visitors.get() * self.shared.loads.len() as u64 + self.number as u64;
+        let (listener, has_quic) = (door.listener, door.has_quic);
+        Visitor { peer, server, listener, number, requests: Cell::new(0), secure, has_quic, told_quic: Cell::new(usize::MAX) }
+    }
+
     /// Starts to serve a client.
     fn begin(&self, descriptor: RawFd, door: usize) {
         let counted = Counted(&self.shared.loads[self.number]);
@@ -170,14 +193,32 @@ impl Worker {
             // Whoever may open a local socket is on this machine.
             None => (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         };
-        self.visitors.set(self.visitors.get() + 1);
-        let number = self.visitors.get() * self.shared.loads.len() as u64 + self.number as u64;
-        let visitor = Visitor { peer, server, listener: door.listener, number, requests: Cell::new(0), secure: None };
+        let visitor = self.visitor(door, peer, server, None);
         here().spawn(async move {
             let _counted = counted;
             greet(socket, visitor).await;
         });
     }
+}
+
+/// Somebody who has come with datagrams, for as long as the connection lasts.
+pub struct Guest {
+    pub visitor: Rc<Visitor>,
+    _counted: Counted,
+}
+
+/// Lets somebody in who speaks HTTP/3. Such clients stay with the worker that got their first datagram.
+pub fn guest(door: usize, arrival: Arrival) -> Guest {
+    let found = with_worker(|worker| {
+        let (load, door) = (&worker.shared.loads[worker.number], &worker.shared.doors[door]);
+        load.clients.fetch_add(1, Relaxed);
+        let mut server = door.address.unwrap_or(arrival.from);
+        arrival.to.into_iter().for_each(|ip| server.set_ip(ip));
+        let port = worker.setup.live.ports.at(door.listener);
+        let secure = port.map(|port| Box::new(Secure::with_quic(arrival.handshake, port)));
+        Guest { visitor: Rc::new(worker.visitor(door, arrival.from, server, secure)), _counted: Counted(load) }
+    });
+    found.expect("only a worker has visitors")
 }
 
 /// Finds out what a new client speaks, and serves it.

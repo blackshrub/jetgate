@@ -4,6 +4,7 @@
 //! everything that can be waited for looks again.
 use crate::{
     buffers::{Buffers, Kind, Lent},
+    datagram::Message,
     epoll::{self, Epoll, Job},
     part::{Part, Text},
     slab::Slab,
@@ -24,6 +25,8 @@ use std::{
 };
 
 const NOBODY: u32 = u32::MAX;
+/// How often tasks can wake each other before the kernel is called.
+const ROUNDS: usize = 4;
 /// So many results of one operation may wait for their task. Then the kernel has to stop.
 const AHEAD: usize = 8;
 /// How many pieces of memory for texts are kept for later, and how large they may be.
@@ -98,6 +101,10 @@ pub enum Ask {
         room: *mut u8,
         length: usize,
     },
+    /// Every datagram that comes in at a socket. See `datagrams` for what the message has to say.
+    Datagrams(RawFd, *const libc::msghdr),
+    /// Sending one message to the address that it names.
+    Message(RawFd, *const libc::msghdr),
     /// The moment when a descriptor is ready for this.
     Ready {
         descriptor: RawFd,
@@ -115,6 +122,7 @@ pub enum Keep {
     Room(Text),
     Address(#[expect(dead_code, reason = "only kept")] Box<libc::sockaddr_storage>),
     Time(#[expect(dead_code, reason = "only kept")] Box<types::Timespec>),
+    Message(Box<Message>),
 }
 
 struct Task {
@@ -153,6 +161,10 @@ struct Wheel {
 pub struct Runtime {
     tasks: RefCell<Slab<Task>>,
     ready: RefCell<Vec<u32>>,
+    /// Those that go on once the kernel has got what was asked of it until now.
+    later: RefCell<Vec<u32>>,
+    /// An empty list whose memory is used again.
+    spare: Cell<Vec<u32>>,
     /// The task that runs.
     current: Cell<u32>,
     operations: RefCell<Slab<Operation>>,
@@ -162,7 +174,7 @@ pub struct Runtime {
     jobs: Option<&'static RefCell<Vec<Job>>>,
     buffers: RefCell<Buffers>,
     /// Those that found no buffer, for each kind.
-    starving: [RefCell<Vec<u32>>; 2],
+    starving: [RefCell<Vec<u32>>; 3],
     texts: RefCell<Vec<Vec<u8>>>,
     /// Milliseconds since the system started, and seconds since 1970.
     now: Cell<u64>,
@@ -188,6 +200,8 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
     let runtime: &Runtime = Box::leak(Box::new(Runtime {
         tasks: RefCell::default(),
         ready: RefCell::default(),
+        later: RefCell::default(),
+        spare: Cell::default(),
         current: Cell::new(NOBODY),
         operations: RefCell::default(),
         queue: RefCell::default(),
@@ -209,20 +223,20 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
 }
 
 /// Runs a worker until something fails that cannot be mended. `start` begins the first tasks. `listen` gets what other workers
-/// tell this one, and, with `false`, what this one could not tell another.
-pub fn run(listen: Listen, start: impl FnOnce()) -> io::Result<()> {
+/// tell this one, and, with `false`, what this one could not tell another. `Ask::Datagrams` needs `gets_datagrams`.
+pub fn run(listen: Listen, gets_datagrams: bool, start: impl FnOnce()) -> io::Result<()> {
     if epoll::is_needed() {
-        return run_with_epoll(listen, start);
+        return run_with_epoll(listen, gets_datagrams, start);
     }
     let mut ring = ring()?;
     let descriptor = ring.as_raw_fd();
     let (mut submitter, mut submissions, mut completions) = ring.split();
     // Saves the kernel a look at the table of descriptors with every call. It works without.
     let _ = submitter.register_ring_fd();
-    let runtime = begin(Buffers::new(Some(&submitter))?, None, listen, descriptor);
+    let runtime = begin(Buffers::new(Some(&submitter), gets_datagrams)?, None, listen, descriptor);
     start();
     loop {
-        runtime.ready.take().into_iter().for_each(|task| runtime.poll(task));
+        let is_idle = runtime.go_round();
         let wanted = {
             let mut queue = runtime.queue.borrow_mut();
             let now = queue.len().min(submissions.capacity() - submissions.len());
@@ -230,7 +244,7 @@ pub fn run(listen: Listen, start: impl FnOnce()) -> io::Result<()> {
             unsafe { submissions.push_multiple(&queue[..now]) }.map_err(io::Error::other)?;
             submissions.sync();
             queue.drain(..now);
-            usize::from(queue.is_empty() && runtime.ready.borrow().is_empty())
+            usize::from(queue.is_empty() && is_idle)
         };
         match submitter.submit_and_wait(wanted) {
             Err(e) if ![libc::EINTR, libc::EBUSY, libc::EAGAIN].contains(&e.raw_os_error().unwrap_or(0)) => return Err(e),
@@ -238,6 +252,7 @@ pub fn run(listen: Listen, start: impl FnOnce()) -> io::Result<()> {
         }
         submissions.sync();
         completions.sync();
+        runtime.resume();
         runtime.look_at_clocks();
         for event in &mut completions {
             runtime.complete(event.user_data(), event.result(), event.flags());
@@ -247,16 +262,16 @@ pub fn run(listen: Listen, start: impl FnOnce()) -> io::Result<()> {
 }
 
 /// The same where there is no io_uring.
-fn run_with_epoll(listen: Listen, start: impl FnOnce()) -> io::Result<()> {
+fn run_with_epoll(listen: Listen, gets_datagrams: bool, start: impl FnOnce()) -> io::Result<()> {
     let mut epoll = Epoll::new()?;
     let jobs: &RefCell<Vec<Job>> = Box::leak(Box::default());
-    let runtime = begin(Buffers::new(None)?, Some(jobs), listen, epoll.number());
+    let runtime = begin(Buffers::new(None, gets_datagrams)?, Some(jobs), listen, epoll.number());
     let mut done = Vec::new();
     start();
     loop {
-        runtime.ready.take().into_iter().for_each(|task| runtime.poll(task));
-        let is_idle = runtime.ready.borrow().is_empty();
+        let is_idle = runtime.go_round();
         epoll.turn(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), is_idle, &mut done)?;
+        runtime.resume();
         runtime.look_at_clocks();
         done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
         runtime.feed();
@@ -292,6 +307,26 @@ impl Runtime {
     }
 
     // Tasks.
+
+    /// Runs the tasks that can go on, and those that they wake. Returns whether none is left that could.
+    fn go_round(&self) -> bool {
+        // Each call of the kernel costs as much as some of them. But what they have asked for should not wait too long either.
+        for _ in 0..ROUNDS {
+            let mut round = self.ready.replace(self.spare.take());
+            let is_over = round.is_empty();
+            round.drain(..).for_each(|task| self.poll(task));
+            self.spare.set(round);
+            if is_over {
+                break;
+            }
+        }
+        self.ready.borrow().is_empty() && self.later.borrow().is_empty()
+    }
+
+    /// Lets those go on that have waited for a call of the kernel.
+    fn resume(&self) {
+        self.ready.borrow_mut().append(&mut self.later.borrow_mut());
+    }
 
     /// Starts a task. It runs for the first time when the present one waits.
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> u32 {
@@ -432,6 +467,8 @@ impl Runtime {
             }
             Ask::Connect { socket, address, length } => opcode::Connect::new(types::Fd(socket), address, length).build(),
             Ask::Read { file, at, room, length } => opcode::Read::new(types::Fd(file), room, length as u32).offset(at).build(),
+            Ask::Datagrams(from, message) => opcode::RecvMsgMulti::new(types::Fd(from), message, Kind::Wide as u16).build(),
+            Ask::Message(to, message) => opcode::SendMsg::new(types::Fd(to), message).build(),
             Ask::Ready { descriptor, events } => opcode::PollAdd::new(types::Fd(descriptor), events as u32).build(),
             Ask::Pass(time) => opcode::Timeout::new(time).build(),
         };
@@ -602,6 +639,15 @@ impl Asked {
         text
     }
 
+    /// The message that a finished operation has sent, for the next one.
+    pub fn take_message(self) -> Option<Box<Message>> {
+        let operation = &mut here().operations.borrow_mut()[self.number];
+        if !operation.finished {
+            return None;
+        }
+        if let Keep::Message(message) = mem::replace(&mut operation.keep, Keep::Nothing) { Some(message) } else { None }
+    }
+
     /// Has a task called when a result comes.
     pub fn call(&self, task: u32) {
         here().operations.borrow_mut()[self.number].waiting = task;
@@ -662,14 +708,14 @@ pub async fn sleep(time: Duration) {
     let _ = here().ask(Ask::Pass(&raw const *time), Keep::Time(time)).once().await;
 }
 
-/// Lets the other tasks run first.
+/// Lets the other tasks run first, and the kernel do what they ask of it.
 pub async fn give_way() {
     let mut waited = false;
     poll_fn(|_| {
         if mem::replace(&mut waited, true) {
             return Poll::Ready(());
         }
-        here().wake(here().current());
+        here().later.borrow_mut().push(here().current());
         Poll::Pending
     })
     .await;

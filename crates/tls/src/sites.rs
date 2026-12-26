@@ -68,13 +68,13 @@ pub struct Rules {
     /// Refuses visitors whose key exchange a quantum computer could undo. TLS 1.2 has no other, so it is refused as well.
     pub quantum_safe: bool,
     pub clients: Clients,
-    /// The protocols for ALPN, the most wanted first.
+    /// The protocols for ALPN, the most wanted first. `h3` is for the visitors who come over UDP.
     pub protocols: Vec<String>,
 }
 
 impl Default for Rules {
     fn default() -> Self {
-        let protocols = vec!["h2".into(), "http/1.1".into()];
+        let protocols = vec!["h3".into(), "h2".into(), "http/1.1".into()];
         let (oldest, newest, clients) = (Version::Tls12, Version::Tls13, Clients::NotAsked);
         Self { oldest, newest, ciphers: Vec::new(), quantum_safe: false, clients, protocols }
     }
@@ -106,6 +106,8 @@ pub struct Sites {
     find: Arc<Find>,
     configs: Vec<Config>,
     quic: Arc<ServerConfig>,
+    /// Those that HTTP/3 can serve.
+    in_quic: Vec<bool>,
 }
 
 impl fmt::Debug for Sites {
@@ -127,10 +129,11 @@ impl Sites {
         // Most sites have the same rules, and what is the same is there once.
         let mut known: Vec<(Rules, Config)> = Vec::new();
         let (mut configs, mut open) = (Vec::new(), Vec::new());
-        for (number, site) in sites.into_iter().enumerate() {
+        for (number, mut site) in sites.into_iter().enumerate() {
             let with_number = |problem| (number, problem);
             let keys = Arc::new(Keys(site.certificates.into_iter().map(|certificate| certificate.key).collect()));
             open.push(fits_quic(&site.rules).map_err(with_number)?.then(|| (keys.clone(), site.rules.quantum_safe)));
+            site.rules.protocols.retain(|protocol| protocol != "h3");
             let same = known.iter().find(|(rules, _)| *rules == site.rules).map(|(_, config)| config.clone());
             let mut config = match same {
                 Some(config) => config,
@@ -147,9 +150,10 @@ impl Sites {
             Arc::make_mut(&mut config.theirs).cert_resolver = keys;
             configs.push(config);
         }
+        let in_quic = open.iter().map(Option::is_some).collect();
         let quic = Rules { oldest: Version::Tls13, protocols: vec!["h3".into()], ..Rules::default() };
         let quic = build(&quic, Arc::new(ByName { find: find.clone(), open }), &compressed).map_err(|problem| (0, problem))?;
-        Ok(Self { find, configs, quic })
+        Ok(Self { find, configs, quic, in_quic })
     }
 }
 
@@ -157,7 +161,8 @@ impl Sites {
 fn fits_quic(rules: &Rules) -> Result<bool, Problem> {
     let own = ciphers(&rules.ciphers)?;
     let all = ALL_CIPHER_SUITES.iter().filter(|suite| suite.tls13().is_some()).all(|suite| own.contains(suite));
-    Ok(all && rules.newest == Version::Tls13 && rules.clients == Clients::NotAsked)
+    let is_wanted = rules.protocols.iter().any(|protocol| protocol == "h3");
+    Ok(all && is_wanted && rules.newest == Version::Tls13 && rules.clients == Clients::NotAsked)
 }
 
 fn build(rules: &Rules, resolver: Arc<dyn ResolvesServerCert>, compressed: &Arc<CompressionCache>) -> Result<Arc<ServerConfig>, Problem> {
@@ -347,6 +352,17 @@ impl Tls {
     /// because one configuration cannot keep those rules. Browsers then use TCP. Ask again after `replace`.
     pub fn quic(&self) -> Arc<ServerConfig> {
         self.current.read().unwrap_or_else(PoisonError::into_inner).sites.quic.clone()
+    }
+
+    /// The site whose certificate a visitor with HTTP/3 gets who asks for this name.
+    pub fn quic_site(&self, name: Option<&str>) -> usize {
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        name.and_then(|name| (current.sites.find)(name)).unwrap_or(0)
+    }
+
+    /// Whether HTTP/3 can serve this site.
+    pub fn has_quic(&self, site: usize) -> bool {
+        self.current.read().unwrap_or_else(PoisonError::into_inner).sites.in_quic.get(site) == Some(&true)
     }
 
     fn change(&self, change: impl FnOnce(&mut Current)) {

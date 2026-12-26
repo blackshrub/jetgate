@@ -20,26 +20,6 @@ const LEAVE: u8 = 7;
 const WINDOW: u8 = 8;
 const MORE: u8 = 9;
 
-#[derive(Default, Debug)]
-struct Answer {
-    head: Vec<(String, String)>,
-    body: Vec<u8>,
-    /// Another answer came before the real one, such as `100`.
-    interim: Vec<String>,
-    is_over: bool,
-    reset: Option<u32>,
-}
-
-impl Answer {
-    fn field(&self, name: &str) -> &str {
-        self.head.iter().find(|(own, _)| own == name).map_or("", |(_, value)| value)
-    }
-
-    fn status(&self) -> &str {
-        self.field(":status")
-    }
-}
-
 struct Client {
     stream: BufReader<TcpStream>,
     host: String,
@@ -134,19 +114,14 @@ impl Client {
             LEAVE => self.left = Some(number(4)),
             RESET => {
                 let answer = self.answers.get_mut(&stream).unwrap();
-                (answer.reset, answer.is_over) = (Some(number(0)), true);
+                (answer.reset, answer.is_over) = (Some(number(0).into()), true);
             }
             HEADERS => {
                 assert_eq!(flags & 4, 4, "our heads fit into one frame");
                 let fields = self.decoder.decode(&content, 100_000).ok().flatten().unwrap();
-                let text = |part: &[u8]| String::from_utf8(part.to_vec()).unwrap();
                 let answer = self.answers.get_mut(&stream).unwrap();
-                let head: Vec<_> = fields.iter().map(|(name, value)| (text(name), text(value))).collect();
-                if head[0].1.starts_with('1') {
-                    answer.interim.push(head[0].1.clone());
-                } else {
-                    (answer.head, answer.is_over) = (head, flags & 1 == 1);
-                }
+                answer.begin(fields.iter());
+                answer.is_over = flags & 1 == 1;
             }
             DATA => {
                 let answer = self.answers.get_mut(&stream).unwrap();

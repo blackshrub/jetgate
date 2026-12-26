@@ -1,5 +1,7 @@
 //! Runs the server in front of a small application.
 #![allow(dead_code, reason = "no test needs all of it")]
+pub mod authority;
+
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -173,6 +175,37 @@ pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
     }
 }
 
+/// What has come of an answer over HTTP/2 or HTTP/3.
+#[derive(Default, Debug)]
+pub struct Answer {
+    pub head: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Another answer came before the real one, such as `100`.
+    pub interim: Vec<String>,
+    pub is_over: bool,
+    pub reset: Option<u64>,
+}
+
+impl Answer {
+    pub fn begin<'a>(&mut self, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) {
+        let text = |part: &[u8]| String::from_utf8(part.to_vec()).unwrap();
+        let head: Vec<_> = fields.map(|(name, value)| (text(name), text(value))).collect();
+        if head[0].1.starts_with('1') {
+            self.interim.push(head[0].1.clone());
+        } else {
+            self.head = head;
+        }
+    }
+
+    pub fn field(&self, name: &str) -> &str {
+        self.head.iter().find(|(own, _)| own == name).map_or("", |(_, value)| value)
+    }
+
+    pub fn status(&self) -> &str {
+        self.field(":status")
+    }
+}
+
 /// A running server. It ends with this value.
 pub struct Server {
     pub address: SocketAddr,
@@ -197,6 +230,11 @@ impl Server {
 
     /// Starts it with a configuration, which may be one of nginx, and with other files next to it.
     pub fn with(config: &str, files: &[(&str, &str)]) -> Self {
+        Self::begin(config, files, true)
+    }
+
+    /// The same, but it may have to do without io_uring.
+    pub fn begin(config: &str, files: &[(&str, &str)], has_ring: bool) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-{}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -206,17 +244,21 @@ impl Server {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, text).unwrap();
         }
-        let mut process = Command::new(env!("CARGO_BIN_EXE_jetgate")).arg(&folder).stderr(Stdio::piped()).spawn().unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_jetgate"));
+        if !has_ring {
+            command.env("JETGATE_WITHOUT_IO_URING", "1");
+        }
+        let mut process = command.arg(&folder).stderr(Stdio::piped()).spawn().unwrap();
         let mut stderr = BufReader::new(process.stderr.take().unwrap());
         let mut said = String::new();
         let address = loop {
             let start = said.len();
             assert!(stderr.read_line(&mut said).unwrap() > 0, "the server ended before it listened:\n{said}");
             if let Some(address) = said[start..].strip_prefix("listening on ") {
-                break address.trim().parse().unwrap_or(SocketAddr::from(([0; 4], 0)));
+                break address.split(',').next().unwrap().trim().parse().unwrap_or(SocketAddr::from(([0; 4], 0)));
             }
         };
-        let log = Arc::new(Mutex::new(String::new()));
+        let log = Arc::new(Mutex::new(said));
         let lines = log.clone();
         thread::spawn(move || stderr.lines().for_each(|l| *lines.lock().unwrap() += &(l.unwrap() + "\n")));
         Self { address, folder, process, log, guarded: !config.contains("rules off") }
@@ -289,14 +331,20 @@ pub fn request(target: &str, more: &str) -> String {
 
 /// Reads the answer that comes next, which has a length.
 pub fn next_answer(from: &mut impl BufRead) -> (u16, Vec<u8>) {
+    let (head, body) = next_head(from);
+    (head[9..12].parse().unwrap(), body)
+}
+
+/// The same with the whole head.
+pub fn next_head(from: &mut impl BufRead) -> (String, Vec<u8>) {
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
         assert!(from.read_line(&mut head).unwrap() > 0, "the connection ended after {head:?}");
     }
-    let length = head.lines().find_map(|line| line.strip_prefix("Content-Length: ")).expect(&head);
-    let mut body = vec![0; length.parse().unwrap()];
+    let length = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned));
+    let mut body = vec![0; length.expect(&head).parse().unwrap()];
     from.read_exact(&mut body).unwrap();
-    (head[9..12].parse().unwrap(), body)
+    (head, body)
 }
 
 pub fn parts(answer: &[u8]) -> (u16, Vec<u8>) {

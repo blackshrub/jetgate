@@ -158,7 +158,7 @@ impl Handler for News<'_> {
 }
 
 impl Carrier for Shared {
-    fn begin(&self, number: u64, status: u16, head: &[u8], is_last: bool) -> usize {
+    fn begin(&self, number: u128, status: u16, head: &[u8], is_last: bool) -> usize {
         self.bell.ring();
         let (mut http, number) = (self.http.borrow_mut(), number as u32);
         let before = http.output().len();
@@ -170,7 +170,7 @@ impl Carrier for Shared {
         http.output().len() - before
     }
 
-    fn send(&self, number: u64, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize {
+    fn send(&self, number: u128, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize {
         let mut http = self.http.borrow_mut();
         if http.output().len() >= AHEAD {
             self.crowd.borrow_mut().push(stream.clone());
@@ -186,12 +186,15 @@ impl Carrier for Shared {
         taken
     }
 
-    fn used(&self, number: u64, count: usize) {
+    /// It comes by itself.
+    fn fetch(&self, _: u128, _: &Stream) {}
+
+    fn used(&self, number: u128, count: usize) {
         self.http.borrow_mut().consumed(number as u32, count);
         self.bell.ring();
     }
 
-    fn end(&self, number: u64, is_answered: bool) {
+    fn end(&self, number: u128, is_answered: bool) {
         let number = number as u32;
         self.streams.borrow_mut().retain(|(own, _)| *own != number);
         if !is_answered {

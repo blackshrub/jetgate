@@ -32,6 +32,9 @@ pub struct Visitor {
     pub requests: Cell<u64>,
     /// What is known about its encryption.
     pub secure: Option<Box<Secure>>,
+    /// The door is open for HTTP/3 too, and the main block of the site whose answers have said so last.
+    pub has_quic: bool,
+    pub told_quic: Cell<usize>,
 }
 
 /// What the last pattern found.
@@ -183,6 +186,12 @@ pub fn bare(name: &[u8]) -> &[u8] {
     };
     let name = &name[..end.unwrap_or(name.len())];
     name.strip_suffix(b".").unwrap_or(name)
+}
+
+/// The port behind a host, if there is one.
+pub fn port(name: &[u8]) -> Option<u16> {
+    let digits = name.rsplit(|&c| c == b':').next().filter(|digits| digits.len() < name.len())?;
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 /// The same in small letters.

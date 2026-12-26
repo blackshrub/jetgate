@@ -2,11 +2,13 @@
 mod connection;
 mod endpoint;
 mod frame;
-mod qpack;
+pub mod qpack;
+mod session;
 mod table;
 
-pub use connection::{Body, Handler, Stream};
+pub use connection::{Arrival, Body, Handler, Map, Stream};
 pub use endpoint::{Endpoint, Transmit, worker};
+pub use session::Handshake;
 
 use std::time::Duration;
 
@@ -80,7 +82,7 @@ impl From<Code> for quinn_proto::VarInt {
 
 /// What a broken rule ends.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Fault {
+pub enum Fault {
     Connection(Code),
     Stream(Code),
 }

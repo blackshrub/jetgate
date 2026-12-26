@@ -3,6 +3,7 @@ use config::{
     model::{self, Config, Hosts},
     tree::At,
 };
+use protocols::http3::Handshake;
 use std::{
     collections::HashMap,
     fmt::Write,
@@ -16,8 +17,9 @@ use tls::{Certificate, Clients, Connection, Identity, Rules, Site, Sites, Tls, V
 /// A port that speaks TLS.
 pub struct Port {
     pub tls: Tls,
-    /// The number that each of its sites has in the configuration.
+    /// The number that each of its sites has in the configuration, and that of its main block.
     sites: Vec<usize>,
+    areas: Vec<usize>,
 }
 
 /// All ports, and what is the same for them.
@@ -54,9 +56,11 @@ impl Ports {
             let number = target.site;
             found.entry(number).or_insert_with(|| {
                 let site = reader.site(&config.sites[number].tls, place);
-                rules[number] = kinds.iter().position(|known| *known == site.rules).unwrap_or(kinds.len());
+                // Which protocols a site speaks says nothing about how strict it is.
+                let own = Rules { protocols: Vec::new(), ..site.rules.clone() };
+                rules[number] = kinds.iter().position(|known| *known == own).unwrap_or(kinds.len());
                 if rules[number] == kinds.len() {
-                    kinds.push(site.rules.clone());
+                    kinds.push(own);
                 }
                 site
             });
@@ -85,7 +89,10 @@ impl Ports {
             let list = sites.iter().map(|number| found[number].clone()).collect();
             let by_name = finder(hosts.clone(), places);
             match Sites::new(list, by_name) {
-                Ok(ready) => ports.push(Some(Arc::new(Port { tls: Tls::new(ready), sites }))),
+                Ok(ready) => {
+                    let areas = sites.iter().map(|&number| config.sites[number].area.number).collect();
+                    ports.push(Some(Arc::new(Port { tls: Tls::new(ready), sites, areas })));
+                }
                 Err((number, problem)) => {
                     reader.say(place(config.sites[sites[number]].tls.at), &problem);
                     ports.push(None);
@@ -155,12 +162,37 @@ impl<'a> Reader<'a> {
         };
         let version = |version| if version == model::Version::V12 { Version::Tls12 } else { Version::Tls13 };
         let (oldest, newest, ciphers) = (version(tls.oldest), version(tls.newest), tls.ciphers.clone());
-        let protocols = vec!["h2".to_owned(), "http/1.1".to_owned()];
+        let protocols = ["h3", "h2", "http/1.1"].into_iter().filter(|&protocol| tls.http3 || protocol != "h3").map(str::to_owned).collect();
         Site { certificates, rules: Rules { oldest, newest, ciphers, quantum_safe: tls.quantum_safe, clients, protocols } }
     }
 }
 
+impl Port {
+    /// Whether HTTP/3 can serve any of its sites.
+    pub fn has_quic(&self) -> bool {
+        (0..self.sites.len()).any(|site| self.tls.has_quic(site))
+    }
+
+    /// Whether it can serve the site with this main block.
+    pub fn serves_with_quic(&self, area: usize) -> bool {
+        self.areas.iter().position(|&own| own == area).is_some_and(|site| self.tls.has_quic(site))
+    }
+}
+
 impl Secure {
+    /// The same for a visitor who speaks HTTP/3, which always has the newest TLS and asks nobody for a certificate.
+    pub fn with_quic(handshake: Handshake, port: &Port) -> Self {
+        Self {
+            site: port.sites[port.tls.quic_site(handshake.name.as_deref())],
+            name: handshake.name,
+            version: "TLSv1.3",
+            cipher: handshake.cipher.map_or("", tls::cipher_name),
+            group: handshake.group,
+            is_resumed: handshake.is_resumed,
+            identity: None,
+        }
+    }
+
     pub fn new(connection: &Connection, port: &Port) -> Self {
         Self {
             site: port.sites[connection.site()],

@@ -2,14 +2,14 @@
 use bytes::{Buf, Bytes, BytesMut};
 use http::{
     Fields,
-    http3::{Body, Endpoint, Handler, Limits, Stream},
+    http3::{Arrival, Body, Endpoint, Handler, Limits, Stream},
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
     collections::HashMap,
     error::Error,
     io::ErrorKind,
-    net::{SocketAddr, UdpSocket},
+    net::UdpSocket,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -53,7 +53,9 @@ struct App {
 }
 
 impl Handler for App {
-    fn request(&mut self, stream: Stream, _: SocketAddr, fields: Fields, _: Option<u64>, _: bool) {
+    type Visitor = ();
+    fn visitor(&mut self, _: Arrival) {}
+    fn request(&mut self, (): &(), stream: Stream, fields: Fields, _: Option<u64>, _: bool) {
         self.asked.push((stream, fields));
     }
     fn readable(&mut self, stream: Stream) {
@@ -120,7 +122,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn answer(endpoint: &mut Endpoint, stream: Stream, fields: &Fields) -> Option<Work> {
+fn answer(endpoint: &mut Endpoint<()>, stream: Stream, fields: &Fields) -> Option<Work> {
     let [method, path] = [&b":method"[..], b":path"].map(|name| fields.get(name).unwrap_or(b""));
     let number = path.strip_prefix(b"/bytes/").and_then(|number| std::str::from_utf8(number).ok()?.parse().ok());
     let (kind, length, work) = match (method, path, number) {
@@ -140,7 +142,7 @@ fn answer(endpoint: &mut Endpoint, stream: Stream, fields: &Fields) -> Option<Wo
 }
 
 /// Goes on as far as the client lets it. Whether the request is done.
-fn proceed(endpoint: &mut Endpoint, stream: Stream, work: &mut Work, pattern: &[u8]) -> bool {
+fn proceed(endpoint: &mut Endpoint<()>, stream: Stream, work: &mut Work, pattern: &[u8]) -> bool {
     loop {
         match work {
             Work::Text(text) => {

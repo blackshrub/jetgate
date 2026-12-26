@@ -1,4 +1,5 @@
 //! What the server asks the kernel for without a ring.
+use crate::datagram;
 use std::{
     fs::Permissions,
     io::{self, PipeReader, PipeWriter},
@@ -15,6 +16,9 @@ use std::{
     ptr,
 };
 
+/// So many bytes of datagrams may wait for a worker, and as many for the network.
+const WAITING: i32 = 4 * 1024 * 1024;
+
 fn checked(result: i32) -> io::Result<i32> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
 }
@@ -30,14 +34,18 @@ pub struct Address {
     length: u32,
 }
 
+impl Default for Address {
+    fn default() -> Self {
+        // SAFETY: the storage is plain numbers, for which zeros are valid.
+        Self { raw: Box::new(unsafe { std::mem::zeroed() }), length: 0 }
+    }
+}
+
 impl Address {
-    fn new<T>(address: &T, length: usize) -> Self {
-        // SAFETY: the storage is plain numbers, for which zeros are valid, and large enough for every kind of address.
-        unsafe {
-            let mut raw = Box::new(std::mem::zeroed::<libc::sockaddr_storage>());
-            ptr::copy_nonoverlapping((&raw const *address).cast::<u8>(), (&raw mut *raw).cast::<u8>(), length);
-            Self { raw, length: length as u32 }
-        }
+    fn write<T>(&mut self, address: &T, length: usize) {
+        // SAFETY: these are plain numbers too, and the storage is large enough for every kind of address.
+        unsafe { ptr::copy_nonoverlapping((&raw const *address).cast::<u8>(), (&raw mut *self.raw).cast::<u8>(), length) };
+        self.length = length as u32;
     }
 
     pub fn unix(path: &Path) -> Option<Self> {
@@ -47,11 +55,38 @@ impl Address {
         let path = path.as_os_str().as_bytes();
         // One byte stays zero.
         address.sun_path.get_mut(..path.len() + 1)?.iter_mut().zip(path).for_each(|(to, &from)| *to = from as libc::c_char);
-        Some(Self::new(&address, std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1))
+        let mut whole = Self::default();
+        whole.write(&address, std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1);
+        Some(whole)
     }
 
     fn family(&self) -> i32 {
         i32::from(self.raw.ss_family)
+    }
+
+    /// Puts another address in its place.
+    pub fn set(&mut self, address: SocketAddr) {
+        match address {
+            SocketAddr::V4(v4) => {
+                let raw = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as u16,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr { s_addr: u32::from(*v4.ip()).to_be() },
+                    sin_zero: [0; 8],
+                };
+                self.write(&raw, size_of_val(&raw));
+            }
+            SocketAddr::V6(v6) => {
+                let raw = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as u16,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                self.write(&raw, size_of_val(&raw));
+            }
+        }
     }
 
     pub fn raw(&self) -> (*const libc::sockaddr, u32) {
@@ -66,35 +101,21 @@ impl Address {
 
 impl From<SocketAddr> for Address {
     fn from(address: SocketAddr) -> Self {
-        match address {
-            SocketAddr::V4(v4) => {
-                let raw = libc::sockaddr_in {
-                    sin_family: libc::AF_INET as u16,
-                    sin_port: v4.port().to_be(),
-                    sin_addr: libc::in_addr { s_addr: u32::from(*v4.ip()).to_be() },
-                    sin_zero: [0; 8],
-                };
-                Self::new(&raw, size_of_val(&raw))
-            }
-            SocketAddr::V6(v6) => {
-                let raw = libc::sockaddr_in6 {
-                    sin6_family: libc::AF_INET6 as u16,
-                    sin6_port: v6.port().to_be(),
-                    sin6_flowinfo: v6.flowinfo(),
-                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
-                    sin6_scope_id: v6.scope_id(),
-                };
-                Self::new(&raw, size_of_val(&raw))
-            }
-        }
+        let mut new = Self::default();
+        new.set(address);
+        new
     }
+}
+
+fn open(family: i32, kind: i32) -> io::Result<OwnedFd> {
+    let how = kind | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: the call takes no pointer, and the descriptor belongs to nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(checked(libc::socket(family, how, 0))?) })
 }
 
 /// A new socket for connections to this address. Nothing that is asked of it directly waits.
 pub fn socket(address: &Address) -> io::Result<OwnedFd> {
-    let how = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
-    // SAFETY: the call takes no pointer, and the descriptor belongs to nobody else.
-    let socket = unsafe { OwnedFd::from_raw_fd(checked(libc::socket(address.family(), how, 0))?) };
+    let socket = open(address.family(), libc::SOCK_STREAM)?;
     if address.family() != libc::AF_UNIX {
         // Accepted connections inherit this from their listener.
         set(&socket, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)?;
@@ -169,6 +190,73 @@ pub fn listeners(address: SocketAddr, count: usize) -> io::Result<(SocketAddr, V
     let address = own(first.as_raw_fd())?;
     let more = (1..count).map(|_| listen(address, true));
     Ok((address, std::iter::once(Ok(first)).chain(more).collect::<io::Result<_>>()?))
+}
+
+/// One socket for datagrams per worker, in the order of the workers.
+pub fn datagrams(address: SocketAddr, count: usize) -> io::Result<Vec<OwnedFd>> {
+    // As with the listeners, nobody else may have the port.
+    drop(datagram_socket(address, false)?);
+    let sockets = (0..count).map(|_| datagram_socket(address, true)).collect::<io::Result<Vec<_>>>()?;
+    if count > 1 {
+        steer(&sockets[0], count as u32)?;
+    }
+    Ok(sockets)
+}
+
+fn datagram_socket(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
+    let raw = Address::from(address);
+    let socket = open(raw.family(), libc::SOCK_DGRAM)?;
+    set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, is_shared.into())?;
+    // Paths that cannot take a datagram should lose it: QUIC finds out by itself how long one may be, and marks all it sends.
+    let is_any = address.ip().is_unspecified();
+    let options: &[(i32, i32, i32)] = if address.is_ipv4() {
+        &[
+            (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_PROBE),
+            (libc::IPPROTO_IP, libc::IP_TOS, datagram::USUAL_MARK as i32),
+            (libc::IPPROTO_IP, libc::IP_RECVTOS, 1),
+            (libc::IPPROTO_IP, libc::IP_PKTINFO, is_any as i32),
+        ]
+    } else {
+        &[
+            (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1),
+            (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_PROBE),
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, datagram::USUAL_MARK as i32),
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1),
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, is_any as i32),
+        ]
+    };
+    options.iter().try_for_each(|&(level, name, value)| set(&socket, level, name, value))?;
+    // Saves work where the kernel can do it.
+    let _ = set(&socket, libc::SOL_UDP, libc::UDP_GRO, 1);
+    for (forced, asked) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
+        // Only an administrator may go beyond the limit of the system.
+        let _ = set(&socket, libc::SOL_SOCKET, forced, WAITING).or_else(|_| set(&socket, libc::SOL_SOCKET, asked, WAITING));
+    }
+    let (address, length) = raw.raw();
+    // SAFETY: the address is as long as it is said to be.
+    checked(unsafe { libc::bind(socket.as_raw_fd(), address, length) })?;
+    Ok(socket)
+}
+
+/// Has the kernel give each datagram to the worker that knows its connection, also when the client has a new address. The
+/// connection ids that we give out begin with the number of the worker, and those of new clients with any number.
+fn steer(socket: &OwnedFd, count: u32) -> io::Result<()> {
+    let load = |at| (libc::BPF_LD | libc::BPF_B | libc::BPF_ABS, 0, 0, at);
+    let program = [
+        load(0),
+        // The first packets of a connection say how long the id is, the others have nothing between it and the first byte.
+        (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0, 2, 0x80),
+        load(6),
+        (libc::BPF_JMP | libc::BPF_JA, 0, 0, 1),
+        load(1),
+        (libc::BPF_ALU | libc::BPF_MOD | libc::BPF_K, 0, 0, count),
+        (libc::BPF_RET | libc::BPF_A, 0, 0, 0),
+    ];
+    let mut program = program.map(|(code, jt, jf, k)| libc::sock_filter { code: code as u16, jt, jf, k });
+    let program = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
+    let (value, length) = ((&raw const program).cast(), size_of_val(&program) as u32);
+    // SAFETY: the kernel copies the program during the call.
+    checked(unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_REUSEPORT_CBPF, value, length) }).map(|_| ())
 }
 
 /// Allows as many open connections as the system lets this process ask for.

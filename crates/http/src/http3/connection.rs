@@ -3,6 +3,7 @@ use super::{
     Code, Fault, Limits,
     frame::{self, DATA, HEADERS, Incoming, Reader},
     qpack,
+    session::Handshake,
 };
 use crate::{Fields, check_request, check_trailers};
 use bytes::{Buf, Bytes};
@@ -10,7 +11,7 @@ use quinn_proto::{Dir, Event, ReadError, StreamEvent, StreamId, VarInt};
 use std::{
     collections::HashMap,
     hash::{BuildHasherDefault, Hasher},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::Instant,
 };
 
@@ -23,10 +24,37 @@ pub struct Stream {
     pub(super) id: StreamId,
 }
 
+impl From<Stream> for u128 {
+    fn from(stream: Stream) -> Self {
+        u128::from(stream.connection) << 96 | u128::from(stream.serial) << 64 | u128::from(VarInt::from(stream.id).into_inner())
+    }
+}
+
+impl From<u128> for Stream {
+    fn from(number: u128) -> Self {
+        // An id has at most 62 bits, so none is lost.
+        let id = VarInt::from_u64(number as u64).unwrap_or(VarInt::MAX);
+        Self { connection: (number >> 96) as u32, serial: (number >> 64) as u32, id: id.into() }
+    }
+}
+
+/// A client that asks for the first time.
+#[derive(Clone, Debug)]
+pub struct Arrival {
+    pub from: SocketAddr,
+    /// Which of our addresses it has reached, if the server knows.
+    pub to: Option<IpAddr>,
+    pub handshake: Handshake,
+}
+
 /// What the server hears of its clients.
 pub trait Handler {
+    /// What the server keeps for each connection until it is closed.
+    type Visitor;
+    /// Comes before the first request of a connection, and again when its client has changed its address.
+    fn visitor(&mut self, arrival: Arrival) -> Self::Visitor;
     /// `end` means that no body follows, as far as one can tell yet.
-    fn request(&mut self, stream: Stream, client: SocketAddr, fields: Fields, length: Option<u64>, end: bool);
+    fn request(&mut self, visitor: &Self::Visitor, stream: Stream, fields: Fields, length: Option<u64>, end: bool);
     /// `body` had nothing, and now it has something new or the end.
     fn readable(&mut self, stream: Stream);
     /// `send` took less than it got, and now there is room.
@@ -55,6 +83,9 @@ impl Hasher for Mix {
     }
     fn write(&mut self, bytes: &[u8]) {
         bytes.iter().for_each(|&byte| self.write_u64(byte.into()));
+    }
+    fn write_u32(&mut self, number: u32) {
+        self.write_u64(number.into());
     }
     fn write_u64(&mut self, number: u64) {
         self.0 = (self.0 ^ number).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(29);
@@ -116,8 +147,10 @@ pub enum Item {
     Body(Body),
 }
 
-pub struct Connection {
+pub struct Connection<V> {
     pub quic: quinn_proto::Connection,
+    /// What the server keeps, and the address of the client that it is about.
+    visitor: Option<(SocketAddr, V)>,
     pub number: u32,
     pub serial: u32,
     pub handshaking: bool,
@@ -146,10 +179,11 @@ pub struct Connection {
     pub queued: bool,
 }
 
-impl Connection {
+impl<V> Connection<V> {
     pub fn new(quic: quinn_proto::Connection, number: u32, serial: u32, limits: &Limits) -> Self {
         Self {
             quic,
+            visitor: None,
             number,
             serial,
             handshaking: true,
@@ -205,7 +239,7 @@ impl Connection {
     }
 
     /// Tells the server what came. An error ends the connection.
-    pub fn settle(&mut self, now: Instant, limits: &Limits, handler: &mut impl Handler) -> Result<(), Code> {
+    pub fn settle(&mut self, now: Instant, limits: &Limits, handler: &mut impl Handler<Visitor = V>) -> Result<(), Code> {
         while let Some(event) = self.quic.poll() {
             match event {
                 Event::Connected => {
@@ -262,7 +296,7 @@ impl Connection {
         Stream { connection: self.number, serial: self.serial, id }
     }
 
-    fn read_head(&mut self, id: StreamId, limits: &Limits, handler: &mut impl Handler) -> Result<(), Code> {
+    fn read_head(&mut self, id: StreamId, limits: &Limits, handler: &mut impl Handler<Visitor = V>) -> Result<(), Code> {
         match self.read(id, limits) {
             Ok(Item::Head(fields, length)) => {
                 let end = self.has_ended(id);
@@ -271,12 +305,21 @@ impl Connection {
                     // Up to here only we waited, for the rest of the head.
                     request.reads = false;
                 }
-                handler.request(self.stream(id), self.quic.remote_address(), fields, length, end);
+                let (from, stream) = (self.quic.remote_address(), self.stream(id));
+                if self.visitor.as_ref().is_none_or(|(known, _)| *known != from) {
+                    let handshake = self.quic.crypto_session().handshake_data().and_then(|data| data.downcast().ok());
+                    let arrival =
+                        Arrival { from, to: self.quic.local_ip(), handshake: handshake.map_or_else(Handshake::default, |it| *it) };
+                    self.visitor = Some((from, handler.visitor(arrival)));
+                }
+                if let Some((_, visitor)) = &self.visitor {
+                    handler.request(visitor, stream, fields, length, end);
+                }
             }
             Ok(Item::Body(Body::Reset)) => return self.cancel(id, limits, handler),
             Ok(Item::Body(_)) => {}
             // In a head, only fields that are too large give this code.
-            Err(Fault::Stream(Code::ExcessiveLoad)) => self.answer(id, Some(431), std::iter::empty(), true),
+            Err(Fault::Stream(Code::ExcessiveLoad)) => _ = self.answer(id, Some(431), std::iter::empty(), true),
             Err(Fault::Stream(code)) => {
                 self.abort(id, code);
             }
@@ -286,7 +329,7 @@ impl Connection {
     }
 
     /// The client gave up a request. One that does little else only wants to make work.
-    fn cancel(&mut self, id: StreamId, limits: &Limits, handler: &mut impl Handler) -> Result<(), Code> {
+    fn cancel(&mut self, id: StreamId, limits: &Limits, handler: &mut impl Handler<Visitor = V>) -> Result<(), Code> {
         self.cancelled += u32::from(self.requests.contains_key(&id));
         if self.abort(id, Code::RequestCancelled) {
             handler.reset(self.stream(id));
@@ -310,13 +353,14 @@ impl Connection {
     }
 
     /// Tells the server that all requests are gone.
-    pub fn close(&mut self, handler: &mut impl Handler) {
+    pub fn close(&mut self, handler: &mut impl Handler<Visitor = V>) {
         self.closed = true;
         for (id, request) in std::mem::take(&mut self.requests) {
             if request.told {
                 handler.reset(self.stream(id));
             }
         }
+        self.visitor = None;
     }
 
     /// Whether the client got all answers after it heard that it should leave. Our control stream stays open to the end.
@@ -418,9 +462,15 @@ impl Connection {
         request.rest.is_empty() && request.ended && request.length.unwrap_or(0) == 0
     }
 
-    /// Adds the frame with the head or the trailers of an answer.
-    pub fn answer<'a>(&mut self, id: StreamId, status: Option<u16>, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool) {
-        let Some(request) = self.requests.get_mut(&id).filter(|request| !request.finishing) else { return };
+    /// Adds the frame with the head or the trailers of an answer. Returns its size.
+    pub fn answer<'a>(
+        &mut self,
+        id: StreamId,
+        status: Option<u16>,
+        fields: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+        end: bool,
+    ) -> usize {
+        let Some(request) = self.requests.get_mut(&id).filter(|request| !request.finishing) else { return 0 };
         if request.unsent.capacity() == 0 {
             request.unsent = std::mem::take(&mut self.spare);
             // Enough for the head and a small body.
@@ -434,6 +484,7 @@ impl Connection {
         request.unsent[start + 1..start + 5].copy_from_slice(&length.to_be_bytes());
         request.finishing = end;
         self.unflushed.push(id);
+        request.unsent.len() - start
     }
 
     pub fn send(&mut self, id: StreamId, bytes: &[u8], end: bool) -> usize {

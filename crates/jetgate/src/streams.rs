@@ -41,6 +41,11 @@ impl Stream {
         self.bell.ring();
     }
 
+    /// How much of the body waits to be used.
+    pub fn waiting(&self) -> usize {
+        self.body.borrow().len()
+    }
+
     /// Nobody waits for the answer any more.
     pub fn give_up(&self) {
         self.is_gone.set(true);
@@ -51,13 +56,15 @@ impl Stream {
 /// What a connection does for its requests. They are known by their numbers.
 pub trait Carrier {
     /// Starts an answer, whose head is written as in HTTP/1.1. Returns how many bytes that takes.
-    fn begin(&self, number: u64, status: u16, head: &[u8], is_last: bool) -> usize;
+    fn begin(&self, number: u128, status: u16, head: &[u8], is_last: bool) -> usize;
     /// Takes what it can of a body. If that is not all, the bell of the stream rings when it is worth to try again.
-    fn send(&self, number: u64, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize;
+    fn send(&self, number: u128, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize;
+    /// Brings what has come of the request's body, if that has not happened by itself.
+    fn fetch(&self, number: u128, stream: &Stream);
     /// So much of the request's body is used up.
-    fn used(&self, number: u64, count: usize);
+    fn used(&self, number: u128, count: usize);
     /// The task of a request has ended.
-    fn end(&self, number: u64, is_answered: bool);
+    fn end(&self, number: u128, is_answered: bool);
 }
 
 /// A request that has just come.
@@ -72,7 +79,7 @@ pub struct Incoming {
 /// Whoever waits for the answer to one request.
 pub struct Client {
     carrier: Rc<dyn Carrier>,
-    number: u64,
+    number: u128,
     stream: Rc<Stream>,
     /// It waits for permission before it sends the body.
     expects: Cell<bool>,
@@ -84,7 +91,7 @@ pub struct Client {
 }
 
 /// Has a request answered.
-pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u64, request: Incoming) -> Rc<Stream> {
+pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, request: Incoming) -> Rc<Stream> {
     let stream = Rc::new(Stream::default());
     stream.is_whole.set(request.is_whole);
     let client = Client {
@@ -149,6 +156,9 @@ impl Client {
             self.carrier.begin(self.number, 100, b"", false);
         }
         let look = || {
+            if self.stream.body.borrow().is_empty() && !self.stream.is_whole.get() {
+                self.carrier.fetch(self.number, &self.stream);
+            }
             let bytes = mem::take(&mut *self.stream.body.borrow_mut());
             let is_here = self.is_here();
             (!bytes.is_empty() || self.stream.is_whole.get() || is_here.is_err()).then(|| is_here.map(|()| bytes))

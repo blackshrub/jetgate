@@ -127,6 +127,9 @@ fn heads_follow_the_rules() {
     for status in [204, 304, 404] {
         assert_eq!(server.get(&format!("/status/{status}")), (status, Vec::new()));
     }
+    // This one must not have a length, whatever the application says.
+    let answer = server.send(&request("/status/204", "Connection: close\r\n"));
+    assert!(!String::from_utf8(answer).unwrap().to_lowercase().contains("content-length"));
     let (_, seen) = parts(&server.send(&request("/head", "Connection: close, X-Secret\r\nX-Secret: 1\r\nAccept: a/b\r\n")));
     assert_eq!(
         String::from_utf8(seen).unwrap(),

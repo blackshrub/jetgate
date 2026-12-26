@@ -8,4 +8,5 @@ pub mod http3;
 pub mod huffman;
 pub mod integer;
 
+pub use bytes;
 pub use fields::{Fields, Invalid, check_request, check_trailers};

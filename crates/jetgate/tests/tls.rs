@@ -1,81 +1,18 @@
 //! Checks what visitors see who come over TLS. A small authority of our own signs the certificates, so clients check them for real.
 mod common;
 
-use common::*;
-use rustls::{
-    ClientConfig, ClientConnection, RootCertStore, StreamOwned,
-    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs, aws_lc_rs::kx_group},
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
-    version::{TLS12, TLS13},
-};
+use common::{authority::*, *};
+use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::aws_lc_rs::kx_group, pki_types::ServerName};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     path::Path,
     process::Command,
-    sync::{Arc, OnceLock},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
-
-const NAMES: [&str; 3] = ["site.test", "other.test", "visitor"];
-
-/// Our own authority.
-struct Authority {
-    root: String,
-    /// A chain and a key for each name.
-    signed: Vec<(String, String)>,
-}
-
-fn authority() -> &'static Authority {
-    static MADE: OnceLock<Authority> = OnceLock::new();
-    MADE.get_or_init(|| {
-        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("authority-{}", std::process::id()));
-        fs::create_dir_all(&folder).unwrap();
-        let openssl = |line: &str| {
-            let result =
-                Command::new("openssl").current_dir(&folder).args(line.split(' ')).output().expect("openssl is needed for this test");
-            assert!(result.status.success(), "openssl {line}: {}", String::from_utf8_lossy(&result.stderr));
-        };
-        fs::write(folder.join("conf"), "[req]\ndistinguished_name=dn\n[dn]\n").unwrap();
-        fs::write(folder.join("ca"), "basicConstraints=critical,CA:TRUE\n").unwrap();
-        let new = "req -config conf -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256";
-        openssl(&format!("{new} -x509 -days 30 -subj /CN=Root -addext basicConstraints=critical,CA:TRUE -keyout root.key -out root"));
-        openssl(&format!("{new} -subj /CN=Middle -keyout middle.key -out middle.csr"));
-        openssl("x509 -req -in middle.csr -CA root -CAkey root.key -CAcreateserial -days 30 -extfile ca -out middle");
-        let read = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
-        let sign = |name: &&str| {
-            fs::write(folder.join("names"), format!("subjectAltName=DNS:{name}\nbasicConstraints=critical,CA:FALSE\n")).unwrap();
-            openssl(&format!("{new} -subj /CN={name} -keyout {name}.key -out {name}.csr"));
-            openssl(&format!("x509 -req -in {name}.csr -CA middle -CAkey middle.key -CAcreateserial -days 30 -extfile names -out {name}"));
-            (read(name) + &read("middle"), read(&format!("{name}.key")))
-        };
-        let made = Authority { signed: NAMES.iter().map(sign).collect(), root: read("root") };
-        fs::remove_dir_all(folder).unwrap();
-        made
-    })
-}
-
-/// A client that trusts our authority. It can have a certificate of its own.
-fn client(is_old: bool, own: bool) -> Arc<ClientConfig> {
-    client_with(aws_lc_rs::DEFAULT_KX_GROUPS, is_old, own)
-}
-
-/// The same with these groups for the key exchange.
-fn client_with(groups: &[&'static dyn SupportedKxGroup], is_old: bool, own: bool) -> Arc<ClientConfig> {
-    let authority = authority();
-    let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from_pem_slice(authority.root.as_bytes()).unwrap()).unwrap();
-    let provider = CryptoProvider { kx_groups: groups.to_vec(), ..aws_lc_rs::default_provider() };
-    let builder = ClientConfig::builder_with_provider(Arc::new(provider));
-    let builder = builder.with_protocol_versions(&[if is_old { &TLS12 } else { &TLS13 }]).unwrap();
-    let config = builder.with_root_certificates(roots);
-    let (chain, key) = &authority.signed[2];
-    let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).map(Result::unwrap).collect();
-    let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
-    Arc::new(if own { config.with_client_auth_cert(chain, key).unwrap() } else { config.with_no_client_auth() })
-}
 
 type Stream = BufReader<StreamOwned<ClientConnection, TcpStream>>;
 
@@ -98,16 +35,8 @@ fn answer(stream: &mut impl BufRead) -> (u16, String, Vec<u8>) {
     (head[9..12].parse().unwrap(), head, body)
 }
 
-/// A server with a certificate for each of the two sites.
 fn start(lines: &str, other: &str, files: &[(&str, &str)]) -> Server {
-    let authority = authority();
-    let listen = "listen 127.0.0.1:0 tls\n rules off";
-    let config = format!(
-        "site.test {{\n {listen}\n certificate a.pem a.key\n {lines}\n}}\nother.test {{\n {listen}\n certificate b.pem b.key\n {other}\n}}\n"
-    );
-    let [a, b, _] = &authority.signed[..] else { unreachable!() };
-    let own = [("a.pem", &*a.0), ("a.key", &*a.1), ("b.pem", &*b.0), ("b.key", &*b.1), ("root.pem", &*authority.root)];
-    Server::with(&config, &own.iter().chain(files).copied().collect::<Vec<_>>())
+    two_sites(lines, other, files, true)
 }
 
 #[test]
