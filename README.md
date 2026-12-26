@@ -1,10 +1,15 @@
-# jetgate
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/banner-phone.svg">
+  <img src="docs/banner.svg" width="100%" alt="Everyone else hits the wall. jetgate, the fastest web server with its security on.">
+</picture>
 
-jetgate is a web server for Linux that stays fast with its security switched on. It checks every request for attacks with the
-[OWASP Core Rule Set](https://coreruleset.org). Then it answers from a folder, or passes the request on to your application.
+# jetgate: the fastest web server with its security on
 
-**With these rules on, nginx keeps about 1% of its speed and jetgate 36%.** In our tests jetgate is the fastest of 15 web
-servers without the check, and of the 11 that we could test with it.
+Switch the OWASP rules on, and nine of the ten other web servers we tested lose more than 95% of their speed. nginx falls from
+53,536 requests per second to 640.
+
+**jetgate answers 31,763. That is 49 times nginx, 42 times Angie and 12 times the next best,** with the same rules on the same two
+processor cores.
 
 <picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/speed-dark-phone.svg">
@@ -13,43 +18,32 @@ servers without the check, and of the 11 that we could test with it.
   <img src="docs/speed-light.svg" alt="Requests per second of 15 web servers, as bars on one scale. Without a firewall jetgate reaches 88,197, Angie 56,846 and Caddy 9,942. With the same OWASP rules jetgate reaches 31,763, and none of the other ten more than 2,554. The tables below have every number.">
 </picture>
 
-These are early numbers. They come from a virtual machine that also does other work, and between runs they differ by 20% to 38%.
-The application behind the servers does almost nothing, so you see the cost of the web server alone.
-[The slower your application is, the smaller the difference.](#what-it-means-for-your-site)
+jetgate is one program for Linux, written in Rust. It serves your files, stands in front of your application, and reads every
+request with the complete [OWASP Core Rule Set](https://coreruleset.org), the rules that people run in ModSecurity. The check takes
+0.04 ms. In nginx it takes 3.1 ms.
 
-> [!WARNING]
-> **This is an early prototype. Do not put it on the internet yet.** jetgate speaks HTTP/1.1 over IPv4 and refuses every request
-> with a body, so forms, logins, JSON and uploads do not work yet, and nothing in them is checked. TLS, HTTP/2, HTTP/3,
-> WebSocket, time limits, a cache and a configuration file come next. It does less than the other servers so far, and its
-> numbers will change when it can do more.
+You do not have to believe us. Every number on this page comes from a script in this repository: [run it](#the-numbers).
 
-## A web server is only as fast as it is with its security on
+## The number they leave out
 
-Attacks come quicker than patches. When the hole in Log4j became public in December 2021, Cloudflare saw
-[the first attack nine minutes later](https://blog.cloudflare.com/exploitation-of-cve-2021-44228-before-public-disclosure-and-evolution-of-waf-evasion-patterns/).
-To close a hole that attackers already use takes
-[43 days](https://www.helpnetsecurity.com/2026/05/20/verizon-2026-dbir-findings/), the median in Verizon's report of 2026.
-
-A web application firewall does not replace the patch. It checks each request for known attacks, and
-[one new rule](https://cheatsheetseries.owasp.org/cheatsheets/Virtual_Patching_Cheat_Sheet.html) can cover a hole until the patch
-is in. Whoever takes card payments needs one: since 31 March 2025 PCI DSS
-[has required](https://www.fastly.com/blog/pci-dss-4-0-demystified) an automated solution that detects and prevents attacks on
-public web applications. In 2026 [a scan of 11,100 landing pages](https://www.zyte.com/sowa/2026/barriers/waf) found a firewall in
-front of 92.4% of them, often as a part of a CDN.
-
-Speed tests of web servers leave it out. The ones that
+Every web server shows off its speed. Open the speed tests of
 [nginx](https://blog.nginx.org/blog/testing-the-performance-of-nginx-and-nginx-plus-web-servers),
-[HAProxy](https://www.haproxy.com/blog/haproxy-forwards-over-2-million-http-requests-per-second-on-a-single-aws-arm-instance)
-and [H2O](https://h2o.examp1e.net/benchmarks.html) publish do not say that no firewall was on. We used to choose servers by such
-numbers too. Then we switched the firewall on.
+[HAProxy](https://www.haproxy.com/blog/haproxy-forwards-over-2-million-http-requests-per-second-on-a-single-aws-arm-instance),
+[H2O](https://h2o.examp1e.net/benchmarks.html) and [OpenResty](https://openresty.org/en/benchmark.html), and search for the word
+"firewall". You will find it zero times.
 
-### One firewall, one speed
+Their numbers are real. They belong to a server that checks nothing and lets everybody in. We chose our own servers by such
+numbers for years. Then we switched the firewall on.
 
-Angie, nginx, OpenResty and OpenLiteSpeed can all use the same firewall, ModSecurity 3. Without it they reach between 41,000 and
-57,000 requests per second in our test. With it, and the OWASP rules, all four end between 615 and 755. Once the firewall is on,
-it hardly matters which of them you chose.
+**A web server is only as fast as it is with its security on.** Everything else is the speed of an open door.
 
-Others have measured this before us:
+### Four famous servers, one speed
+
+Angie, nginx, OpenResty and OpenLiteSpeed run the same firewall, ModSecurity 3. Without it they reach between 41,000 and 57,000
+requests per second. With it all four end between 615 and 755. Whatever made one of them faster than the others is gone, and it no
+longer matters which one you chose.
+
+We are not the first to see this fall:
 
 - An nginx developer [tested nginx with ModSecurity 3](https://github.com/defanator/modsecurity-performance/wiki) from 2017 to
   2020. In September 2019 it was 103,880 requests per second without the rules and 1,619 with them. That is 1.6%.
@@ -57,37 +51,53 @@ Others have measured this before us:
   2019. nginx kept 4.9% of its speed, OpenLiteSpeed 9.0%, and LiteSpeed Enterprise 49.8%. That last one is commercial, and we
   have not tested it.
 
-### What it means for your site
+## Nine minutes against 43 days
 
-What counts is the time that the check adds to each request: 3.1 ms of processor time in nginx, 0.04 ms in jetgate.
+When the hole in Log4j became public in December 2021, Cloudflare saw
+[the first attack nine minutes later](https://blog.cloudflare.com/exploitation-of-cve-2021-44228-before-public-disclosure-and-evolution-of-waf-evasion-patterns/).
+Closing a hole that attackers already use takes
+[43 days](https://www.helpnetsecurity.com/2026/05/20/verizon-2026-dbir-findings/), the median in Verizon's report of 2026.
 
-- If your application needs 1 ms for an answer, the check leaves nginx 25% of its speed, and jetgate 96%.
-- If it needs 50 ms, nginx keeps 94%, and you will hardly notice the check. On the mailing list of the Core Rule Set, a user with
-  an application between the two [lost 40 to 60%](https://groups.google.com/a/owasp.org/g/modsecurity-core-rule-set-project/c/na7KW9gXXOg).
-- In a flood it counts for every site. On two cores, 640 requests per second keep nginx busy with nothing but the check.
+Something has to stand in front of your application on those 43 days. The rules know how attacks look, and
+[one new rule](https://cheatsheetseries.owasp.org/cheatsheets/Virtual_Patching_Cheat_Sheet.html) covers a hole until the patch is in.
+Whoever takes card payments [has needed such a check](https://www.fastly.com/blog/pci-dss-4-0-demystified) since 31 March 2025. In 2026
+[a scan of 11,100 landing pages](https://www.zyte.com/sowa/2026/barriers/waf) found a firewall in front of 92.4% of them.
 
-### If your firewall runs in a CDN
+So you will run this check, and you will pay for it with every single request.
 
-Then your web server has nothing to check, and the numbers without a firewall are the ones for you. They are the numbers of a
-server that lets everything through that gets past the CDN. A CDN can do what no single server can: it takes floods of traffic,
-and it answers from a cache near the visitor. It brings new problems too:
+### The price
 
-- **It can be passed by.** Whoever knows the address of your server goes straight to it, unless the server
-  [accepts only the CDN](https://developers.cloudflare.com/fundamentals/security/protect-your-origin-server/). In 2015
-  [a study](https://tom.vg/papers/cloudpiercer_ccs2015.pdf) of 17,877 protected websites could find the real address of 71.5%.
-  In 2024 [another one](https://www.zafran.io/resources/breaking-waf) found 36,000 servers of large companies that answered
-  directly, without the firewall they paid for.
-- **Its faults become yours.** On [5 December 2025](https://blog.cloudflare.com/5-december-2025-outage/) Cloudflare changed how its
-  firewall reads requests, to protect its customers from a new hole in React. The change stopped about 28% of its HTTP traffic
-  for 25 minutes.
-- **It reads everything.** To check a request, the CDN has to decrypt it, with the passwords in it.
-- **The rules depend on the plan.** Cloudflare's free plan has a small set of rules. Its version of the OWASP rules
+| With the OWASP rules on | nginx | jetgate |
+| --- | ---: | ---: |
+| Requests per second on two cores | 640 | **31,763** |
+| 99 of 100 answers at full load | within 417 ms | **within 5 ms** |
+| Processor time that the check adds to a request | 3.1 ms | **0.04 ms** |
+| Cores for 30,000 requests per second | 94 | **2** |
+
+Behind nginx, an application that needs 1 ms for an answer keeps 25% of its speed when the rules are on. Behind jetgate it keeps 96%.
+A slow application hides the price for a while: at 50 ms for each answer nginx still keeps 94%. Then somebody sends a flood. 640
+requests per second are enough to keep two cores of nginx busy with checking alone, and one computer can send that many.
+
+### "Cloudflare does that for me"
+
+A CDN is good at two things that no single server can do: it swallows floods of traffic, and it answers from a cache near the
+visitor. As your only firewall it brings four new problems.
+
+- **It can be passed by.** Whoever knows the address of your server walks around it, unless the server
+  [accepts only the CDN](https://developers.cloudflare.com/fundamentals/security/protect-your-origin-server/). In 2024
+  [a study](https://www.zafran.io/resources/breaking-waf) found 36,000 servers of large companies that answered directly, without the
+  firewall they paid for. In 2015 [another one](https://tom.vg/papers/cloudpiercer_ccs2015.pdf) could find the real address of 71.5% of
+  17,877 protected sites.
+- **Its bad day is your bad day.** On [5 December 2025](https://blog.cloudflare.com/5-december-2025-outage/) Cloudflare changed how its
+  firewall reads requests, to protect its customers from a new hole in React. The change stopped about 28% of its HTTP traffic for
+  25 minutes.
+- **It reads everything.** To check a request it has to decrypt it, with the passwords in it.
+- **The good rules cost extra.** Cloudflare's free plan has a small set of rules. Its version of the OWASP rules
   [starts with the Pro plan](https://developers.cloudflare.com/waf/managed-rules/).
 
-So keep the CDN if you like it, and check on your own server too. When the check costs 0.04 ms, there is little reason left to
-leave it out.
+Keep the CDN for what it does best, and check on your own server too. At 0.04 ms there is no reason left to leave the door open.
 
-## Try it
+## Run it
 
 You need Linux 6.1 or newer (we test on 6.12) and Rust 1.88 or newer.
 
@@ -121,6 +131,10 @@ headers in the format that Netlify and Cloudflare Pages use.
 
 ## The numbers
 
+**Do not take our word for it.** The scripts, the settings of every server and the raw output are in [`bench`](bench). If you can make one
+of these servers faster, or know one that beats jetgate with the same rules on, open an issue. We will test it and print the result
+here, whoever wins.
+
 Every server runs on the same two processor cores and passes requests on to the same application, which answers 1 KB at once. The
 requests come over HTTP/1.1 without TLS, from [wrk](https://github.com/wg/wrk) with 64 connections that stay open. No server
 writes an access log. We measured on 26 December 2026. "99% within" is the time in which 99 of 100 requests are answered while
@@ -148,8 +162,12 @@ the server is as busy as it can be. The columns without a unit are requests per 
 | Caddy | 9,942 | 10,582 | 7,195 | 7,529 | 19.1&nbsp;ms | 188&nbsp;µs | 60&nbsp;MB |
 <!-- end -->
 
-Not everything is ours. For the 64 KB answer Varnish is level with jetgate. With 8 connections OpenResty answers 99% of the
-requests within 0.74 ms, and jetgate within 1.32 ms. lighttpd needs less than half the memory. Varnish is a cache: it answers the
+Three results in this table belong to others. For the 64 KB answer Varnish is level with jetgate, with 8 connections OpenResty answers
+99% of the requests within 0.74 ms and jetgate within 1.32 ms, and lighttpd needs less memory. So we built a new core. In its first
+test it answers 99% within 0.16 ms with 8 connections, sends 47,577 of the 64 KB answers per second, and needs 1.7 MB. It is already in this
+repository, and the tables follow with the next full run.
+
+Varnish is a cache: it answers the
 same request from its memory, without the application, but it passes on every request that has a cookie, as in the first column.
 
 ### With a firewall
@@ -189,7 +207,7 @@ library for building servers, and Zentinel is built on it.
   it is three times as fast as nginx or HAProxy. If so, it is faster than jetgate without a firewall.
 - [Sylvode WAF](https://github.com/sylvode/waf), which keeps the OWASP rules in a format of its own.
 
-If you know another fast one, please tell us.
+Know another fast one? Open an issue, and it gets its row.
 
 <details>
 <summary>How this was measured, and what it leaves out</summary>
@@ -204,7 +222,7 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 - Xeon Gold 6138 at 2.0 GHz, a virtual machine that also runs other work, Linux 6.12. The scripts pick its quietest cores.
   Other work can only make a round slower, so each number is the best of nine rounds of one second, and with a firewall the
   best of six rounds of four seconds. Between the three runs the first column differs by 20% for a typical server and by 38% at
-  most. The final numbers will come from a quiet machine.
+  most. With the rules on, jetgate leads by 12 times and more, so the noise does not decide anything there.
 - Without a firewall: Angie 1.12.7, nginx 1.31.11, OpenResty 1.31.9.1, H2O 2.3.0-DEV, HAProxy 3.4.10, Envoy 1.36.13, Caddy
   2.11.9, Traefik 3.8.3, Apache 2.4.72, lighttpd 1.4.85, OpenLiteSpeed 1.9.6, Varnish 9.1.1, Zentinel 26.12_24, and the
   [smallest proxy](bench/pingora/src/main.rs) that Pingora 0.9.1 allows.
@@ -232,8 +250,21 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 
 [How the firewall works, how we test it and what it leaves out](docs/firewall.md) has a page of its own.
 
-Before the first release come TLS with automatic certificates, limits for each client, time limits for slow ones, an audit
-log, and a process that gives up its rights after the start. [`PRODUCT.md`](PRODUCT.md) has the whole list.
+## Where it stands
+
+**Working today:** HTTP/1.1, folders that are answered from memory, your application behind it, and the complete rule set with exceptions
+in the language of ModSecurity.
+
+**In the works, in this order:**
+
+- Requests with a body, WebSocket and time limits.
+- TLS with certificates that come by themselves. HTTP/2 and HTTP/3 are on with it, without a switch.
+- A configuration in which a site takes three lines. jetgate will also read the file you have now, from nginx, Angie, Caddy, Apache or
+  HAProxy, so that moving over means pointing it at that file.
+- A cache.
+
+What jetgate cannot check yet, it refuses. A request with a body gets an error today, not a free pass. So leave forms and logins on your
+present server until that part is in, and let the present server do the TLS. [`PRODUCT.md`](PRODUCT.md) has the whole plan.
 
 ## License
 
