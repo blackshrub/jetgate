@@ -48,6 +48,41 @@ impl Application {
     }
 }
 
+/// The body that follows this head.
+fn content(head: &str, from: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
+    let small = head.to_ascii_lowercase();
+    let mut body = Vec::new();
+    if let Some(length) = small.lines().find_map(|line| line.strip_prefix("content-length: ")) {
+        body.resize(length.parse().unwrap(), 0);
+        from.read_exact(&mut body)?;
+    } else if small.contains("\r\ntransfer-encoding: chunked\r\n") {
+        loop {
+            let mut line = String::new();
+            from.read_line(&mut line)?;
+            let length = usize::from_str_radix(line.trim_end(), 16).unwrap_or_else(|_| panic!("{line:?} is no length"));
+            let mut chunk = vec![0; length + 2];
+            from.read_exact(&mut chunk)?;
+            assert!(chunk.ends_with(b"\r\n"));
+            body.extend_from_slice(&chunk[..length]);
+            if length == 0 {
+                break;
+            }
+        }
+    }
+    Ok(body)
+}
+
+fn chunked(body: &[u8], size: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in body.chunks(size) {
+        out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
 fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
     stream.set_nodelay(true).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
@@ -61,9 +96,29 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
         let path = head.split(' ').nth(1).unwrap().split('?').next().unwrap().to_owned();
         let (kind, number) = path[1..].split_once('/').unwrap_or((&path[1..], ""));
         let size = number.parse().unwrap_or(0);
+        if kind == "early" {
+            // It does not wait for a body that it will not take.
+            let _ = stream.write_all(b"HTTP/1.1 413 No\r\nContent-Length: 3\r\n\r\nno!");
+            seen.lock().unwrap().push(head);
+            thread::sleep(Duration::from_millis(300));
+            return;
+        }
+        if kind == "upgrade" {
+            stream.write_all(b"HTTP/1.1 101 Go\r\nConnection: Upgrade\r\nUpgrade: shout\r\n\r\nHI").unwrap();
+            seen.lock().unwrap().push(head);
+            let mut heard = [0; 1000];
+            while let Ok(count @ 1..) = reader.read(&mut heard) {
+                heard[..count].make_ascii_uppercase();
+                stream.write_all(&heard[..count]).unwrap();
+            }
+            return;
+        }
+        let Ok(sent) = content(&head, &mut reader) else { return };
         let (status, length, content) = match kind {
             "status" => (number.to_owned(), Some(0), Vec::new()),
             "head" => ("200".to_owned(), Some(head.len()), head.clone().into_bytes()),
+            "echo" => ("200".to_owned(), Some(sent.len()), sent),
+            "chunks" => ("200".to_owned(), None, chunked(&body(size), 1 + size / 7)),
             "until-close" => ("200".to_owned(), None, body(size)),
             "cut" => ("200".to_owned(), Some(size), body(size)[..size / 2].to_vec()),
             "more" => ("200".to_owned(), Some(size), body(size + 100)),
@@ -72,6 +127,8 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
         let mut answer = format!("HTTP/1.1 {status} Fine\r\nX-Application: yes\r\n").into_bytes();
         if let Some(length) = length {
             answer.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
+        } else if kind == "chunks" {
+            answer.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
         }
         answer.extend_from_slice(b"\r\n");
         if !head.starts_with("HEAD ") {
@@ -194,8 +251,10 @@ fn next_answer(from: &mut impl BufRead) -> (u16, Vec<u8>) {
 }
 
 fn parts(answer: &[u8]) -> (u16, Vec<u8>) {
-    let end = answer.windows(4).position(|w| w == b"\r\n\r\n").expect("an answer with a head");
-    (std::str::from_utf8(&answer[9..12]).unwrap().parse().unwrap(), answer[end + 4..].to_vec())
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n").expect("an answer with a head") + 4;
+    let (head, mut body) = (std::str::from_utf8(&answer[..end]).unwrap(), &answer[end..]);
+    let body = if head.contains("\r\ntransfer-encoding: chunked\r\n") { content(head, &mut body).unwrap() } else { body.to_vec() };
+    (head[9..12].parse().unwrap(), body)
 }
 
 #[test]
@@ -370,7 +429,7 @@ fn the_firewall_stops_attacks_and_says_why() {
     assert!(server.get("/bytes/1000?q=hello") == (200, body(1000)));
     assert_eq!(server.get("/bytes/1000?q=an%20attack"), (403, Vec::new()));
     assert!(server.logged("client 127.0.0.1") && server.logged("An attack"), "{}", server.log.lock().unwrap());
-    let redirect = String::from_utf8(server.send(&request("/old", ""))).unwrap();
+    let redirect = String::from_utf8(server.send(&request("/old", "Connection: close\r\n"))).unwrap();
     assert!(redirect.starts_with("HTTP/1.1 302") && redirect.contains("\r\nlocation: https://example.org/new\r\n"), "{redirect}");
     assert_eq!(server.send(&request("/drop", "")), b"");
     assert!(!application.saw("attack") && !application.saw("/old") && !application.saw("/drop"));
@@ -404,4 +463,147 @@ fn a_folder_answers_like_an_application() {
     assert_eq!(parts(&server.send(&format!("HEAD /3000000.bin HTTP/1.1\r\n{end}"))), (200, Vec::new()));
     assert_eq!(server.get("/9.bin?q=an%20attack"), (403, b"refused".to_vec()));
     assert!(server.logged("An attack"));
+}
+
+fn post(target: &str, more: &str, body: &[u8]) -> Vec<u8> {
+    let mut raw = format!("POST {target} HTTP/1.1\r\nHost: example.org\r\n{more}\r\n").into_bytes();
+    raw.extend_from_slice(body);
+    raw
+}
+
+/// Sends a request in two halves, so that what is cut comes in more than one piece, and returns the answer.
+fn send_in_halves(server: &Server, raw: &[u8], cut: usize) -> (u16, Vec<u8>) {
+    let mut stream = server.connect();
+    let mut from = stream.try_clone().unwrap();
+    let (first, second) = raw.split_at(cut.min(raw.len()));
+    let answer = thread::scope(|scope| {
+        let reading = scope.spawn(move || {
+            let mut answer = Vec::new();
+            from.read_to_end(&mut answer).map(|_| answer)
+        });
+        stream.write_all(first).unwrap();
+        thread::sleep(Duration::from_millis(5));
+        // Whoever refuses a body need not read it.
+        let _ = stream.write_all(second);
+        reading.join().unwrap()
+    });
+    parts(&answer.unwrap())
+}
+
+#[test]
+fn bodies_reach_the_application() {
+    let application = Application::start();
+    for rules in [None, Some(RULES)] {
+        let server = Server::start(&application, rules);
+        for size in [0, 1, 1000, 3500, 5000, 100_000, 3_000_000] {
+            let sent = body(size);
+            let end = "Connection: close\r\n";
+            let plain = post("/echo", &format!("{end}Content-Length: {size}\r\n"), &sent);
+            for cut in [60, 100, 150, 2000] {
+                assert!(send_in_halves(&server, &plain, cut) == (200, sent.clone()), "{size} bytes, cut at {cut}");
+            }
+            for chunk in [7, 1000, 70_000].into_iter().filter(|chunk| size / chunk < 20_000) {
+                let raw = post("/echo", &format!("{end}Transfer-Encoding: chunked\r\n"), &chunked(&sent, chunk));
+                assert!(send_in_halves(&server, &raw, 130) == (200, sent.clone()), "{size} bytes in chunks of {chunk}");
+            }
+        }
+        // A connection goes on after a body, also after one that nobody read.
+        let mut stream = server.connect();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for size in [10, 4000, 0, 50_000, 10] {
+            stream.write_all(&post("/echo", &format!("Content-Length: {size}\r\n"), &body(size))).unwrap();
+            stream.write_all(request("/bytes/20", "").as_bytes()).unwrap();
+            assert!(next_answer(&mut reader) == (200, body(size)));
+            assert!(next_answer(&mut reader) == (200, body(20)));
+        }
+    }
+}
+
+#[test]
+fn the_firewall_reads_bodies() {
+    let application = Application::start();
+    let server = Server::start(&application, Some(RULES));
+    let form = "Connection: close\r\nContent-Type: application/x-www-form-urlencoded\r\n";
+    let send = |body: &[u8]| {
+        let plain = post("/echo", &format!("{form}Content-Length: {}\r\n", body.len()), body);
+        let in_chunks = post("/echo", &format!("{form}Transfer-Encoding: chunked\r\n"), &chunked(body, 3));
+        let answers = [send_in_halves(&server, &plain, 160), send_in_halves(&server, &in_chunks, 160)];
+        assert!(answers[0] == answers[1]);
+        answers.into_iter().next().unwrap()
+    };
+    assert_eq!(send(b"q=hello"), (200, b"q=hello".to_vec()));
+    assert_eq!(send(b"q=an+attack"), (403, Vec::new()));
+    assert!(!application.saw("attack"));
+}
+
+#[test]
+fn clients_may_ask_before_they_send() {
+    let application = Application::start();
+    let server = Server::start(&application, None);
+    let mut stream = server.connect();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    for _ in 0..2 {
+        stream.write_all(&post("/echo", "Expect: 100-continue\r\nContent-Length: 5\r\n", b"")).unwrap();
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "HTTP/1.1 100 Continue\r\n");
+        reader.read_line(&mut line).unwrap();
+        stream.write_all(b"hello").unwrap();
+        assert_eq!(next_answer(&mut reader), (200, b"hello".to_vec()));
+    }
+    assert!(!application.saw("Expect"));
+}
+
+#[test]
+fn an_application_may_answer_before_it_has_the_body() {
+    let application = Application::start();
+    let server = Server::start(&application, None);
+    let size = 20_000_000;
+    let raw = post("/early", &format!("Content-Length: {size}\r\n"), &body(size));
+    assert_eq!(send_in_halves(&server, &raw, 1000), (413, b"no!".to_vec()));
+}
+
+#[test]
+fn answers_come_in_chunks() {
+    let application = Application::start();
+    let server = Server::start(&application, None);
+    for size in [0, 1, 100, 5000, 40_000, 2_000_000] {
+        for kind in ["chunks", "until-close"] {
+            assert!(server.get(&format!("/{kind}/{size}")) == (200, body(size)), "{kind}/{size}");
+            let old = format!("GET /{kind}/{size} HTTP/1.0\r\n\r\n");
+            let answer = server.send(&old);
+            assert!(!String::from_utf8_lossy(&answer).contains("chunked") && parts(&answer) == (200, body(size)), "{kind}/{size}");
+        }
+    }
+}
+
+#[test]
+fn a_connection_can_change_its_protocol() {
+    let application = Application::start();
+    for rules in [None, Some(RULES)] {
+        let server = Server::start(&application, rules);
+        let mut stream = server.connect();
+        // The first words may come together with the request.
+        stream.write_all(request("/upgrade", "Connection: Upgrade\r\nUpgrade: shout\r\n").as_bytes()).unwrap();
+        stream.write_all(b"one ").unwrap();
+        let (mut heard, from) = (Vec::new(), stream.try_clone().unwrap());
+        let mut hear = |text: &str| {
+            while !heard.ends_with(text.as_bytes()) {
+                let mut more = [0; 100];
+                let count = (&from).read(&mut more).unwrap();
+                assert!(count > 0, "{:?}", String::from_utf8_lossy(&heard));
+                heard.extend_from_slice(&more[..count]);
+            }
+            String::from_utf8_lossy(&heard).into_owned()
+        };
+        let head = hear("\r\n\r\nHIONE ");
+        assert!(head.starts_with("HTTP/1.1 101 ") && head.contains("\r\nupgrade: shout\r\n"), "{head}");
+        stream.write_all(b"two").unwrap();
+        hear("TWO");
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
+        // Whoever does not ask for it gets nothing of the kind.
+        assert_eq!(server.get("/upgrade").0, 502);
+    }
 }

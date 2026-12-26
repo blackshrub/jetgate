@@ -1,0 +1,632 @@
+//! Runs the tasks of one worker. A task waits for the kernel, for a time or for another task, and costs nothing meanwhile.
+//!
+//! What a task waits for remembers the task that asked, so nothing here needs a waker. Being called too often does no harm:
+//! everything that can be waited for looks again.
+use crate::{
+    buffers::{Buffers, Kind, Lent},
+    part::Part,
+    slab::Slab,
+};
+use io_uring::{IoUring, cqueue, opcode, squeue, types};
+use std::{
+    cell::{Cell, RefCell},
+    collections::VecDeque,
+    future::{Future, poll_fn},
+    io::{self, ErrorKind},
+    marker::PhantomData,
+    mem,
+    os::fd::{AsRawFd, RawFd},
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    task::{Context, Poll, Waker},
+    time::Duration,
+};
+
+const NOBODY: u32 = u32::MAX;
+/// So many results of one operation may wait for their task. Then the kernel has to stop.
+const AHEAD: usize = 8;
+/// How many pieces of memory for texts are kept for later, and how large they may be.
+const KEPT: usize = 64;
+const KEPT_SIZE: usize = 32 * 1024;
+/// How exact time limits are, in milliseconds.
+const TICK: u64 = 250;
+const SLOTS: u64 = 256;
+const NEVER: u64 = u64::MAX;
+/// `IORING_RECVSEND_POLL_FIRST`: nothing can be there yet, so wait without looking.
+const WAIT_FIRST: u16 = 1;
+
+// What a completion is about. Zero stands for an operation, whose number follows.
+const IGNORED: u64 = 1;
+const TIME: u64 = 2;
+const HEARD: u64 = 3;
+const UNHEARD: u64 = 4;
+
+thread_local! {
+    static HERE: Cell<Option<&'static Runtime>> = const { Cell::new(None) };
+}
+
+/// The runtime of this worker.
+pub fn here() -> &'static Runtime {
+    HERE.get().expect("only a worker runs tasks")
+}
+
+/// Memory for a text, used if there is some.
+pub fn spare_text() -> Vec<u8> {
+    HERE.get().and_then(|runtime| runtime.texts.borrow_mut().pop()).unwrap_or_default()
+}
+
+pub fn keep_text(mut text: Vec<u8>) {
+    if let Some(runtime) = HERE.get()
+        && (1..=KEPT_SIZE).contains(&text.capacity())
+    {
+        let mut texts = runtime.texts.borrow_mut();
+        if texts.len() < KEPT {
+            text.clear();
+            texts.push(text);
+        }
+    }
+}
+
+/// What the kernel can be asked for.
+pub enum Ask {
+    /// Every connection that comes in at a listener.
+    Accept(RawFd),
+    /// What comes in at a socket: `always`, or once. With `later`, nothing can be there yet.
+    Receive {
+        from: RawFd,
+        kind: Kind,
+        always: bool,
+        later: bool,
+    },
+    /// Sending all of this.
+    Send {
+        to: RawFd,
+        bytes: *const u8,
+        length: usize,
+        more: bool,
+    },
+    Connect {
+        socket: RawFd,
+        address: *const libc::sockaddr,
+        length: u32,
+    },
+    /// The moment when a descriptor is ready for this.
+    Ready {
+        descriptor: RawFd,
+        events: i16,
+    },
+    /// The end of a time.
+    Pass(*const types::Timespec),
+}
+
+/// What the kernel uses until an operation is finished.
+pub enum Keep {
+    Nothing,
+    Part(Part),
+    Address(#[expect(dead_code, reason = "only kept")] Box<libc::sockaddr_storage>),
+    Time(#[expect(dead_code, reason = "only kept")] Box<types::Timespec>),
+}
+
+struct Task {
+    /// Not here while it runs.
+    future: Option<Pin<Box<dyn Future<Output = ()>>>>,
+    /// The tick at which its time is up.
+    due: u64,
+    /// The tick at which the wheel looks at it.
+    looked: u64,
+    expired: bool,
+}
+
+struct Operation {
+    waiting: u32,
+    result: Option<(i32, u32)>,
+    more_results: VecDeque<(i32, u32)>,
+    finished: bool,
+    /// The kernel was asked to stop.
+    stopping: bool,
+    /// Nobody wants the results any more.
+    forgotten: bool,
+    /// Its results are descriptors.
+    accepts: bool,
+    keep: Keep,
+}
+
+/// Remembers when to look at which task.
+struct Wheel {
+    slots: Vec<Vec<u32>>,
+    /// The last tick that was dealt with.
+    seen: u64,
+    /// The ticks at which the kernel calls, the next one last.
+    calls: Vec<u64>,
+}
+
+pub struct Runtime {
+    tasks: RefCell<Slab<Task>>,
+    ready: RefCell<Vec<u32>>,
+    /// The task that runs.
+    current: Cell<u32>,
+    operations: RefCell<Slab<Operation>>,
+    /// What the kernel is asked for with the next call.
+    queue: RefCell<Vec<squeue::Entry>>,
+    buffers: RefCell<Buffers>,
+    /// Those that found no buffer, for each kind.
+    starving: [RefCell<Vec<u32>>; 2],
+    texts: RefCell<Vec<Vec<u8>>>,
+    /// Milliseconds since the system started, and seconds since 1970.
+    now: Cell<u64>,
+    second: Cell<u64>,
+    wheel: RefCell<Wheel>,
+    pause: Cell<types::Timespec>,
+    listen: fn(u32, i32, bool),
+    ring: RawFd,
+}
+
+/// Runs a worker until something fails that cannot be mended. `start` begins the first tasks. `listen` gets what other workers
+/// tell this one, and, with `false`, what this one could not tell another.
+pub fn run(listen: fn(u32, i32, bool), start: impl FnOnce()) -> io::Result<()> {
+    let mut builder = IoUring::builder();
+    builder.setup_single_issuer().setup_defer_taskrun().setup_submit_all().setup_cqsize(2048);
+    let mut ring: IoUring = builder.build(256)?;
+    let descriptor = ring.as_raw_fd();
+    let (mut submitter, mut submissions, mut completions) = ring.split();
+    // Saves the kernel a look at the table of descriptors with every call. It works without.
+    let _ = submitter.register_ring_fd();
+    // Used until the process ends.
+    let runtime: &Runtime = Box::leak(Box::new(Runtime {
+        tasks: RefCell::default(),
+        ready: RefCell::default(),
+        current: Cell::new(NOBODY),
+        operations: RefCell::default(),
+        queue: RefCell::default(),
+        buffers: RefCell::new(Buffers::new(&submitter)?),
+        starving: Default::default(),
+        texts: RefCell::default(),
+        now: Cell::new(0),
+        second: Cell::new(0),
+        wheel: RefCell::new(Wheel { slots: (0..SLOTS).map(|_| Vec::new()).collect(), seen: 0, calls: Vec::new() }),
+        pause: Cell::new(types::Timespec::new()),
+        listen,
+        ring: descriptor,
+    }));
+    HERE.set(Some(runtime));
+    runtime.look_at_clocks();
+    runtime.wheel.borrow_mut().seen = runtime.now.get() / TICK;
+    start();
+    loop {
+        runtime.ready.take().into_iter().for_each(|task| runtime.poll(task));
+        let wanted = {
+            let mut queue = runtime.queue.borrow_mut();
+            let now = queue.len().min(submissions.capacity() - submissions.len());
+            // SAFETY: what the entries point to is kept until they are finished.
+            unsafe { submissions.push_multiple(&queue[..now]) }.map_err(io::Error::other)?;
+            submissions.sync();
+            queue.drain(..now);
+            usize::from(queue.is_empty() && runtime.ready.borrow().is_empty())
+        };
+        match submitter.submit_and_wait(wanted) {
+            Err(e) if ![libc::EINTR, libc::EBUSY, libc::EAGAIN].contains(&e.raw_os_error().unwrap_or(0)) => return Err(e),
+            _ => {}
+        }
+        submissions.sync();
+        completions.sync();
+        runtime.look_at_clocks();
+        for event in &mut completions {
+            runtime.complete(event.user_data(), event.result(), event.flags());
+        }
+        runtime.feed();
+    }
+}
+
+fn tag(about: u64, what: u32, value: u32) -> u64 {
+    about << 56 | u64::from(what & 0xff_ffff) << 32 | u64::from(value)
+}
+
+fn clock(which: libc::clockid_t) -> libc::timespec {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: there is room for the answer.
+    unsafe { libc::clock_gettime(which, &raw mut time) };
+    time
+}
+
+impl Runtime {
+    fn look_at_clocks(&self) {
+        let since_start = clock(libc::CLOCK_MONOTONIC_COARSE);
+        self.now.set(since_start.tv_sec as u64 * 1000 + since_start.tv_nsec as u64 / 1_000_000);
+        self.second.set(clock(libc::CLOCK_REALTIME_COARSE).tv_sec as u64);
+    }
+
+    /// Milliseconds since some fixed time. Exact to a few of them.
+    #[expect(dead_code, reason = "for HTTP/3")]
+    pub fn now(&self) -> u64 {
+        self.now.get()
+    }
+
+    /// Seconds since 1970.
+    pub fn second(&self) -> u64 {
+        self.second.get()
+    }
+
+    // Tasks.
+
+    /// Starts a task. It runs for the first time when the present one waits.
+    pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> u32 {
+        let task = Task { future: Some(Box::pin(future)), due: NEVER, looked: NEVER, expired: false };
+        let number = self.tasks.borrow_mut().insert(task);
+        self.ready.borrow_mut().push(number);
+        number
+    }
+
+    fn poll(&self, number: u32) {
+        let Some(mut future) = self.tasks.borrow_mut().get_mut(number).and_then(|task| task.future.take()) else { return };
+        let outer = self.current.replace(number);
+        let result = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(&mut Context::from_waker(Waker::noop()))));
+        if matches!(result, Ok(Poll::Pending)) {
+            self.tasks.borrow_mut()[number].future = Some(future);
+        } else {
+            // What it held may still ask the kernel for something.
+            let _ = catch_unwind(AssertUnwindSafe(|| drop(future)));
+            self.tasks.borrow_mut().remove(number);
+        }
+        self.current.set(outer);
+    }
+
+    /// The number of the task that runs.
+    pub fn current(&self) -> u32 {
+        self.current.get()
+    }
+
+    /// Has a task look again at what it waits for.
+    pub fn wake(&self, task: u32) {
+        if task != NOBODY {
+            self.ready.borrow_mut().push(task);
+        }
+    }
+
+    // Time.
+
+    /// From now on, whatever this task waits for fails once this much time has passed.
+    pub fn limit(&self, time: Duration) {
+        let due = (self.now.get() + time.as_millis() as u64) / TICK + 1;
+        let mut tasks = self.tasks.borrow_mut();
+        let number = self.current.get();
+        let Some(task) = tasks.get_mut(number) else { return };
+        (task.due, task.expired) = (due, false);
+        if due < task.looked {
+            self.look_later(number, task);
+        }
+    }
+
+    /// From now on, this task waits as long as it takes.
+    #[expect(dead_code, reason = "for HTTP/2")]
+    pub fn unlimited(&self) {
+        if let Some(task) = self.tasks.borrow_mut().get_mut(self.current.get()) {
+            (task.due, task.expired) = (NEVER, false);
+        }
+    }
+
+    /// Whether the time of the current task is up. Says so once.
+    pub fn is_late(&self) -> bool {
+        self.tasks.borrow_mut().get_mut(self.current.get()).is_some_and(|task| mem::take(&mut task.expired))
+    }
+
+    fn look_later(&self, number: u32, task: &mut Task) {
+        let mut wheel = self.wheel.borrow_mut();
+        task.looked = task.due.clamp(wheel.seen + 1, wheel.seen + SLOTS - 1);
+        wheel.slots[(task.looked % SLOTS) as usize].push(number);
+        self.arm(&mut wheel, task.looked);
+    }
+
+    fn arm(&self, wheel: &mut Wheel, tick: u64) {
+        if wheel.calls.last().is_none_or(|&next| tick < next) {
+            wheel.calls.push(tick);
+            // The clock that is read here can be a little behind. An entry that has not left yet may read this time instead of
+            // its own, which only makes it come too early.
+            let time = (tick * TICK).saturating_sub(self.now.get()) + 5;
+            self.pause.set(types::Timespec::from(Duration::from_millis(time)));
+            self.push(opcode::Timeout::new(self.pause.as_ptr()).build().user_data(tag(TIME, 0, 0)));
+        }
+    }
+
+    /// Looks at the tasks whose time may be up.
+    fn turn(&self) {
+        let now = self.now.get() / TICK;
+        loop {
+            let (tick, looked_at) = {
+                let mut wheel = self.wheel.borrow_mut();
+                if wheel.seen >= now {
+                    break;
+                }
+                // After a long sleep, one turn sees every slot.
+                wheel.seen = (wheel.seen + 1).max(now.saturating_sub(SLOTS - 1));
+                let tick = wheel.seen;
+                (tick, mem::take(&mut wheel.slots[(tick % SLOTS) as usize]))
+            };
+            for number in looked_at {
+                let mut tasks = self.tasks.borrow_mut();
+                // Another task may have its number now, which is looked at in a slot of its own.
+                let Some(task) = tasks.get_mut(number).filter(|task| task.looked <= tick) else { continue };
+                task.looked = NEVER;
+                if task.due <= tick {
+                    (task.due, task.expired) = (NEVER, true);
+                    drop(tasks);
+                    self.poll(number);
+                } else if task.due != NEVER {
+                    self.look_later(number, task);
+                }
+            }
+        }
+        let mut wheel = self.wheel.borrow_mut();
+        wheel.calls.pop();
+        let seen = wheel.seen;
+        if let Some(next) = (seen + 1..seen + SLOTS).find(|tick| !wheel.slots[(tick % SLOTS) as usize].is_empty()) {
+            self.arm(&mut wheel, next);
+        }
+    }
+
+    // The kernel.
+
+    fn push(&self, entry: squeue::Entry) {
+        self.queue.borrow_mut().push(entry);
+    }
+
+    /// Asks the kernel for something.
+    pub fn ask(&self, ask: Ask, keep: Keep) -> Asked {
+        let accepts = matches!(ask, Ask::Accept(_));
+        let entry = match ask {
+            Ask::Accept(listener) => opcode::AcceptMulti::new(types::Fd(listener)).flags(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK).build(),
+            Ask::Receive { from, kind, always: true, .. } => opcode::RecvMulti::new(types::Fd(from), kind as u16).build(),
+            Ask::Receive { from, kind, later, .. } => {
+                let e = opcode::Recv::new(types::Fd(from), std::ptr::null_mut(), 0).buf_group(kind as u16);
+                e.ioprio(if later { WAIT_FIRST } else { 0 }).build().flags(squeue::Flags::BUFFER_SELECT)
+            }
+            Ask::Send { to, bytes, length, more } => {
+                let flags = libc::MSG_NOSIGNAL | libc::MSG_WAITALL | if more { libc::MSG_MORE } else { 0 };
+                opcode::Send::new(types::Fd(to), bytes, length as u32).flags(flags).build()
+            }
+            Ask::Connect { socket, address, length } => opcode::Connect::new(types::Fd(socket), address, length).build(),
+            Ask::Ready { descriptor, events } => opcode::PollAdd::new(types::Fd(descriptor), events as u32).build(),
+            Ask::Pass(time) => opcode::Timeout::new(time).build(),
+        };
+        let number = self.operations.borrow_mut().insert(Operation {
+            waiting: NOBODY,
+            result: None,
+            more_results: VecDeque::new(),
+            finished: false,
+            stopping: false,
+            forgotten: false,
+            accepts,
+            keep,
+        });
+        self.push(entry.user_data(u64::from(number)));
+        Asked { number, _worker: PhantomData }
+    }
+
+    fn cancel(&self, number: u32) {
+        let entry = opcode::AsyncCancel::new(u64::from(number)).build().user_data(tag(IGNORED, 0, 0));
+        self.push(entry.flags(squeue::Flags::SKIP_SUCCESS));
+    }
+
+    pub fn close(&self, descriptor: RawFd) {
+        let entry = opcode::Close::new(types::Fd(descriptor)).build().user_data(tag(IGNORED, 0, 0));
+        self.push(entry.flags(squeue::Flags::SKIP_SUCCESS));
+    }
+
+    /// The number under which other workers can tell this one something.
+    pub fn ring(&self) -> RawFd {
+        self.ring
+    }
+
+    /// Tells another worker something: 24 bits of `what`, and a value.
+    pub fn tell(&self, ring: RawFd, what: u32, value: i32) {
+        let e = opcode::MsgRingData::new(types::Fd(ring), 0, tag(HEARD, what, value as u32), None).build();
+        self.push(e.flags(squeue::Flags::SKIP_SUCCESS).user_data(tag(UNHEARD, what, value as u32)));
+    }
+
+    fn complete(&self, tag: u64, result: i32, flags: u32) {
+        match tag >> 56 {
+            0 => {}
+            TIME if result == -libc::ETIME => return self.turn(),
+            HEARD => return (self.listen)((tag >> 32) as u32 & 0xff_ffff, tag as i32, true),
+            UNHEARD => return (self.listen)((tag >> 32) as u32 & 0xff_ffff, tag as i32, false),
+            _ => return,
+        }
+        let number = tag as u32;
+        let mut operations = self.operations.borrow_mut();
+        let Some(operation) = operations.get_mut(number) else { return };
+        operation.finished = !cqueue::more(flags);
+        if operation.forgotten {
+            let accepts = operation.accepts;
+            let done = if operation.finished { operations.remove(number) } else { None };
+            drop(operations);
+            drop(done);
+            return self.waste(accepts, result, flags);
+        }
+        if operation.result.is_none() {
+            operation.result = Some((result, flags));
+        } else {
+            operation.more_results.push_back((result, flags));
+            if operation.more_results.len() >= AHEAD && !operation.finished && !mem::replace(&mut operation.stopping, true) {
+                self.cancel(number);
+            }
+        }
+        let waiting = mem::replace(&mut operation.waiting, NOBODY);
+        drop(operations);
+        if waiting != NOBODY {
+            self.poll(waiting);
+        }
+    }
+
+    /// Gives back what came with a result that nobody wants.
+    fn waste(&self, accepts: bool, result: i32, flags: u32) {
+        if let Some(id) = cqueue::buffer_select(flags) {
+            self.give_back(id);
+        } else if accepts && result >= 0 {
+            self.close(result);
+        }
+    }
+
+    // Buffers.
+
+    pub fn give_back(&self, id: u16) {
+        self.buffers.borrow_mut().give_back(id);
+    }
+
+    /// Has the current task called again when there may be a buffer for it.
+    pub fn starve(&self, kind: Kind) {
+        self.starving[kind as usize].borrow_mut().push(self.current.get());
+    }
+
+    /// Lets those that found no buffer ask again. Their number is how many were missing.
+    fn feed(&self) {
+        for kind in Kind::ALL {
+            let missing = self.starving[kind as usize].borrow().len();
+            if missing == 0 || !self.buffers.borrow_mut().grow(kind, missing) {
+                continue;
+            }
+            for task in self.starving[kind as usize].take() {
+                self.poll(task);
+            }
+        }
+    }
+}
+
+/// An operation of the kernel. Dropping it before it is finished cancels it.
+pub struct Asked {
+    number: u32,
+    _worker: PhantomData<*const ()>,
+}
+
+impl Asked {
+    /// The next result and its flags. While there is none, the current task is called again when one comes.
+    pub fn next(&self) -> Option<(i32, u32)> {
+        let runtime = here();
+        let operation = &mut runtime.operations.borrow_mut()[self.number];
+        let result = operation.result.take();
+        if result.is_some() {
+            operation.result = operation.more_results.pop_front();
+        } else {
+            operation.waiting = runtime.current.get();
+        }
+        result
+    }
+
+    /// Whether every result has been taken, and no other will come.
+    pub fn is_over(&self) -> bool {
+        let operation = &here().operations.borrow()[self.number];
+        operation.finished && operation.result.is_none()
+    }
+
+    /// Whether `next` has something to return.
+    pub fn has_result(&self) -> bool {
+        here().operations.borrow()[self.number].result.is_some()
+    }
+
+    /// The part that a finished operation has kept.
+    pub fn take_back(self) -> Part {
+        let operation = &mut here().operations.borrow_mut()[self.number];
+        if !operation.finished {
+            return Part::EMPTY;
+        }
+        if let Keep::Part(part) = mem::replace(&mut operation.keep, Keep::Nothing) { part } else { Part::EMPTY }
+    }
+
+    /// Has a task called when a result comes.
+    pub fn call(&self, task: u32) {
+        here().operations.borrow_mut()[self.number].waiting = task;
+    }
+
+    /// Waits for the only result of an operation.
+    pub async fn once(self) -> io::Result<(u32, u32)> {
+        poll_fn(|_| match self.next() {
+            Some((result @ 0.., flags)) => Poll::Ready(Ok((result as u32, flags))),
+            Some((error, _)) => Poll::Ready(Err(io::Error::from_raw_os_error(-error))),
+            None if here().is_late() => Poll::Ready(Err(ErrorKind::TimedOut.into())),
+            None => Poll::Pending,
+        })
+        .await
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        let runtime = here();
+        let mut operations = runtime.operations.borrow_mut();
+        let operation = &mut operations[self.number];
+        let (accepts, first) = (operation.accepts, operation.result.take());
+        let more = mem::take(&mut operation.more_results);
+        let done = if operation.finished {
+            operations.remove(self.number)
+        } else {
+            operation.forgotten = true;
+            runtime.cancel(self.number);
+            None
+        };
+        drop(operations);
+        drop(done);
+        first.into_iter().chain(more).for_each(|(result, flags)| runtime.waste(accepts, result, flags));
+    }
+}
+
+/// Takes over the buffer that came with a result.
+pub fn received(result: i32, flags: u32) -> Part {
+    match cqueue::buffer_select(flags) {
+        // SAFETY: the kernel has just said so, and results are taken once.
+        Some(id) if result > 0 => {
+            let lent: Lent = unsafe { here().buffers.borrow().lent(id, result as usize) };
+            Part::lent(lent, result as usize)
+        }
+        Some(id) => {
+            here().give_back(id);
+            Part::EMPTY
+        }
+        None => Part::EMPTY,
+    }
+}
+
+/// Waits this long, exactly.
+pub async fn sleep(time: Duration) {
+    let time = Box::new(types::Timespec::from(time));
+    // It ends with an error that says that the time has passed.
+    let _ = here().ask(Ask::Pass(&raw const *time), Keep::Time(time)).once().await;
+}
+
+/// Lets the other tasks run first.
+pub async fn give_way() {
+    let mut waited = false;
+    poll_fn(|_| {
+        if mem::replace(&mut waited, true) {
+            return Poll::Ready(());
+        }
+        here().wake(here().current());
+        Poll::Pending
+    })
+    .await;
+}
+
+/// Lets tasks wait for something that another task does.
+#[expect(dead_code, reason = "for HTTP/2")]
+#[derive(Default)]
+pub struct Bell(Cell<Option<u32>>);
+
+#[expect(dead_code, reason = "for HTTP/2")]
+impl Bell {
+    /// Calls the task that waits.
+    pub fn ring(&self) {
+        if let Some(task) = self.0.take() {
+            here().wake(task);
+        }
+    }
+
+    /// Waits until this returns something. It is asked again after each ring.
+    pub async fn wait<T>(&self, mut look: impl FnMut() -> Option<T>) -> io::Result<T> {
+        poll_fn(|_| match look() {
+            Some(found) => Poll::Ready(Ok(found)),
+            None if here().is_late() => Poll::Ready(Err(ErrorKind::TimedOut.into())),
+            None => {
+                self.0.set(Some(here().current()));
+                Poll::Pending
+            }
+        })
+        .await
+    }
+}

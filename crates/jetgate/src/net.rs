@@ -1,8 +1,12 @@
 //! What the server asks the kernel for without a ring.
 use std::{
     io::{self, PipeReader, PipeWriter},
-    net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream},
-    os::fd::{AsRawFd, FromRawFd, RawFd},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+        unix::ffi::OsStrExt,
+    },
+    path::Path,
     ptr,
 };
 
@@ -14,51 +18,117 @@ fn moved(result: isize) -> io::Result<usize> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result as usize) }
 }
 
-/// A new socket. Nothing that is asked of it directly waits.
-fn socket() -> io::Result<RawFd> {
-    // SAFETY: the call takes no pointer.
-    checked(unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) })
+/// Where a server can be reached, the way the kernel reads it.
+#[derive(Clone)]
+pub struct Address {
+    raw: Box<libc::sockaddr_storage>,
+    length: u32,
 }
 
-/// A socket that can be connected to the application.
-pub fn unconnected() -> io::Result<TcpStream> {
-    // SAFETY: a descriptor that belongs to nobody else.
-    let socket = unsafe { TcpStream::from_raw_fd(socket()?) };
-    socket.set_nodelay(true)?;
+impl Address {
+    fn new<T>(address: &T, length: usize) -> Self {
+        // SAFETY: the storage is plain numbers, for which zeros are valid, and large enough for every kind of address.
+        unsafe {
+            let mut raw = Box::new(std::mem::zeroed::<libc::sockaddr_storage>());
+            ptr::copy_nonoverlapping((&raw const *address).cast::<u8>(), (&raw mut *raw).cast::<u8>(), length);
+            Self { raw, length: length as u32 }
+        }
+    }
+
+    pub fn unix(path: &Path) -> Option<Self> {
+        // SAFETY: as above.
+        let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+        address.sun_family = libc::AF_UNIX as u16;
+        let path = path.as_os_str().as_bytes();
+        // One byte stays zero.
+        address.sun_path.get_mut(..path.len() + 1)?.iter_mut().zip(path).for_each(|(to, &from)| *to = from as libc::c_char);
+        Some(Self::new(&address, std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1))
+    }
+
+    fn family(&self) -> i32 {
+        i32::from(self.raw.ss_family)
+    }
+
+    pub fn raw(&self) -> (*const libc::sockaddr, u32) {
+        ((&raw const *self.raw).cast(), self.length)
+    }
+
+    /// The address on its own, for as long as the kernel needs it.
+    pub fn copy(&self) -> Box<libc::sockaddr_storage> {
+        self.raw.clone()
+    }
+}
+
+impl From<SocketAddr> for Address {
+    fn from(address: SocketAddr) -> Self {
+        match address {
+            SocketAddr::V4(v4) => {
+                let raw = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as u16,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr { s_addr: u32::from(*v4.ip()).to_be() },
+                    sin_zero: [0; 8],
+                };
+                Self::new(&raw, size_of_val(&raw))
+            }
+            SocketAddr::V6(v6) => {
+                let raw = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as u16,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                Self::new(&raw, size_of_val(&raw))
+            }
+        }
+    }
+}
+
+/// A new socket for connections to this address. Nothing that is asked of it directly waits.
+pub fn socket(address: &Address) -> io::Result<OwnedFd> {
+    let how = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: the call takes no pointer, and the descriptor belongs to nobody else.
+    let socket = unsafe { OwnedFd::from_raw_fd(checked(libc::socket(address.family(), how, 0))?) };
+    if address.family() != libc::AF_UNIX {
+        // Accepted connections inherit this from their listener.
+        set(&socket, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)?;
+    }
     Ok(socket)
 }
 
-/// An address the way the kernel reads it.
-pub fn raw(address: SocketAddrV4) -> libc::sockaddr_in {
-    libc::sockaddr_in {
-        sin_family: libc::AF_INET as u16,
-        sin_port: address.port().to_be(),
-        sin_addr: libc::in_addr { s_addr: u32::from(*address.ip()).to_be() },
-        sin_zero: [0; 8],
-    }
+fn set(socket: &impl AsRawFd, level: i32, name: i32, value: i32) -> io::Result<()> {
+    // SAFETY: the value has the size that is passed.
+    checked(unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&raw const value).cast(), 4) }).map(|_| ())
+}
+
+/// Sends at once what was held back for more to come.
+pub fn uncork(socket: RawFd) {
+    let _ = set(&socket, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
+}
+
+/// Who is on the other side of a connection.
+pub fn peer(socket: RawFd) -> io::Result<SocketAddr> {
+    // SAFETY: the descriptor stays open for the time of the call, and is not closed by it.
+    std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(socket) }).peer_addr()
 }
 
 fn listen(address: SocketAddr) -> io::Result<TcpListener> {
-    let SocketAddr::V4(v4) = address else {
-        return Err(io::Error::other("M0 listens on IPv4 only"));
-    };
-    // SAFETY: plain calls on a descriptor that belongs to the listener made right after its creation.
-    unsafe {
-        let listener = TcpListener::from_raw_fd(socket()?);
-        let one: i32 = 1;
-        for (level, name) in [
-            (libc::SOL_SOCKET, libc::SO_REUSEADDR),
-            (libc::SOL_SOCKET, libc::SO_REUSEPORT),
-            // Accepted sockets inherit this from the listener.
-            (libc::IPPROTO_TCP, libc::TCP_NODELAY),
-        ] {
-            checked(libc::setsockopt(listener.as_raw_fd(), level, name, (&raw const one).cast(), 4))?;
-        }
-        let address = raw(v4);
-        checked(libc::bind(listener.as_raw_fd(), (&raw const address).cast(), size_of_val(&address) as u32))?;
-        checked(libc::listen(listener.as_raw_fd(), 4096))?;
-        Ok(listener)
+    let raw = Address::from(address);
+    let socket = socket(&raw)?;
+    set(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    if address.is_ipv6() {
+        // IPv4 has listeners of its own.
+        set(&socket, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
     }
+    let (address, length) = raw.raw();
+    // SAFETY: the address is as long as it is said to be.
+    unsafe {
+        checked(libc::bind(socket.as_raw_fd(), address, length))?;
+        checked(libc::listen(socket.as_raw_fd(), 4096))?;
+    }
+    Ok(socket.into())
 }
 
 /// One listener per worker, between which the kernel spreads the connections. Port 0 means any free port.
@@ -116,17 +186,23 @@ pub fn forget_code() {
 }
 
 /// Sends what the socket takes at once, and tells the kernel that more follows.
-pub fn send_start(to: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+pub fn send_start(to: RawFd, bytes: &[u8]) -> io::Result<usize> {
     let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL | libc::MSG_MORE;
     // SAFETY: the bytes are borrowed for the time of the call.
-    moved(unsafe { libc::send(to.as_raw_fd(), bytes.as_ptr().cast(), bytes.len(), flags) })
+    moved(unsafe { libc::send(to, bytes.as_ptr().cast(), bytes.len(), flags) })
+}
+
+/// Tells the other side that nothing more comes from here, or, with `both`, that nothing is read any more either.
+pub fn shut(socket: RawFd, both: bool) {
+    // SAFETY: the call takes no pointer.
+    unsafe { libc::shutdown(socket, if both { libc::SHUT_RDWR } else { libc::SHUT_WR }) };
 }
 
 /// Whether something waits to be received, or the other side has closed.
-pub fn more_has_come(from: &TcpStream) -> bool {
+pub fn more_has_come(from: RawFd) -> bool {
     let mut byte = 0u8;
     // SAFETY: there is room for the one byte that is asked for.
-    let looked = moved(unsafe { libc::recv(from.as_raw_fd(), (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) });
+    let looked = moved(unsafe { libc::recv(from, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) });
     !matches!(looked, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
 }
 
@@ -141,12 +217,12 @@ impl Pipe {
         io::pipe().map(|(exit, entry)| Self { entry, exit })
     }
 
-    pub fn fill(&self, from: &TcpStream, most: usize) -> io::Result<usize> {
-        splice(from.as_raw_fd(), self.entry.as_raw_fd(), most, 0)
+    pub fn fill(&self, from: RawFd, most: usize) -> io::Result<usize> {
+        splice(from, self.entry.as_raw_fd(), most, 0)
     }
 
-    pub fn drain(&self, to: &TcpStream, length: usize, more_follows: bool) -> io::Result<usize> {
-        splice(self.exit.as_raw_fd(), to.as_raw_fd(), length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
+    pub fn drain(&self, to: RawFd, length: usize, more_follows: bool) -> io::Result<usize> {
+        splice(self.exit.as_raw_fd(), to, length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
     }
 }
 

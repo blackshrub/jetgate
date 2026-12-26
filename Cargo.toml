@@ -11,7 +11,8 @@ rust-version = "1.88"
 [profile.release]
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# A mistake that one request brings to light must not end the others.
+panic = "unwind"
 
 # Optimized enough for the big test suites, and quick to build.
 [profile.quick]

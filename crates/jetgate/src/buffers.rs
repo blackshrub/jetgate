@@ -1,5 +1,6 @@
 //! Buffers that all connections of a worker share. The kernel takes one only when bytes have arrived, so a connection that
 //! waits holds none.
+use crate::runtime::here;
 use io_uring::{Submitter, types::BufRingEntry};
 use std::{io, mem, ptr, slice};
 
@@ -8,7 +9,7 @@ const MOST: usize = 1024;
 /// How many there are of each kind at first.
 const FIRST: usize = 8;
 /// Bytes left free before those that arrive. The new head of an answer is written there.
-pub const ROOM: usize = 512;
+const ROOM: usize = 512;
 
 /// The kinds of buffers. Each is a group of its own for the kernel.
 #[derive(Clone, Copy, PartialEq)]
@@ -67,18 +68,12 @@ impl Buffers {
         mem::take(&mut pool.returned)
     }
 
-    /// Where the bytes in a buffer start.
-    pub fn start(&self, id: u16) -> *mut u8 {
-        self.pools[usize::from(id) / MOST].start(usize::from(id))
-    }
-
-    /// The bytes in a buffer.
+    /// Takes over a buffer that the kernel has filled with this much.
     ///
     /// # Safety
-    /// The kernel must have written that many, and the buffer must not be given back while they are in use.
-    pub unsafe fn bytes<'a>(&self, id: u16, length: usize) -> &'a [u8] {
-        // SAFETY: see above.
-        unsafe { slice::from_raw_parts(self.start(id), length) }
+    /// The kernel must have said so in a completion, and each completion counts once.
+    pub unsafe fn lent(&self, id: u16, length: usize) -> Lent {
+        Lent { id, room: ROOM, start: self.pools[usize::from(id) / MOST].start(usize::from(id)), length }
     }
 
     /// Lets the kernel use a buffer again.
@@ -124,5 +119,65 @@ impl Pool {
             BufRingEntry::publish_tail(self.ring, self.tail);
         }
         self.returned = true;
+    }
+}
+
+/// A buffer that the kernel has filled. It goes back when it is dropped.
+pub struct Lent {
+    id: u16,
+    /// Free bytes before the start.
+    room: usize,
+    start: *mut u8,
+    length: usize,
+}
+
+impl Lent {
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: the kernel has written them, and leaves the buffer alone until it gets it back.
+        unsafe { slice::from_raw_parts(self.start, self.length) }
+    }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and nobody else has it.
+        unsafe { slice::from_raw_parts_mut(self.start, self.length) }
+    }
+
+    /// Writes right before the byte at this place, if there is room. Returns by how much the bytes start earlier now.
+    pub fn write_before(&mut self, at: usize, bytes: &[u8]) -> Option<usize> {
+        let earlier = bytes.len().saturating_sub(at);
+        if earlier > self.room || at > self.length {
+            return None;
+        }
+        // SAFETY: the room lies in the same buffer. It was written to or is still zero, so all of it can be read.
+        self.start = unsafe { self.start.sub(earlier) };
+        (self.room, self.length) = (self.room - earlier, self.length + earlier);
+        let end = at + earlier;
+        self.bytes_mut()[end - bytes.len()..end].copy_from_slice(bytes);
+        Some(earlier)
+    }
+}
+
+impl Lent {
+    pub fn room(&self) -> usize {
+        self.room
+    }
+
+    /// Writes from this place on, if the buffer is long enough.
+    pub fn write_after(&mut self, at: usize, bytes: &[u8]) -> bool {
+        // The room before the start and what follows it fill the buffer together, whatever was moved.
+        let whole = Kind::ALL[usize::from(self.id) / MOST].size() - self.room;
+        if at > self.length || at + bytes.len() > whole {
+            return false;
+        }
+        self.length = self.length.max(at + bytes.len());
+        // The mapping starts out as zeros, so what lies behind the length can be read too.
+        self.bytes_mut()[at..at + bytes.len()].copy_from_slice(bytes);
+        true
+    }
+}
+
+impl Drop for Lent {
+    fn drop(&mut self) {
+        here().give_back(self.id);
     }
 }

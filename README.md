@@ -252,19 +252,19 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 
 ## Where it stands
 
-**Working today:** HTTP/1.1, folders that are answered from memory, your application behind it, and the complete rule set with exceptions
-in the language of ModSecurity.
+**Working today:** HTTP/1.1, folders that are answered from memory, your application behind it over TCP or a local socket, forms and
+uploads, WebSocket, time limits, and the complete rule set with exceptions in the language of ModSecurity. The rules read what a visitor
+sends, whether it comes with a length or in chunks, before your application sees a byte of it.
 
 **In the works, in this order:**
 
-- Requests with a body, WebSocket and time limits.
 - TLS with certificates that come by themselves. HTTP/2 and HTTP/3 are on with it, without a switch.
 - A configuration in which a site takes three lines. jetgate will also read the file you have now, from nginx, Angie, Caddy, Apache or
   HAProxy, so that moving over means pointing it at that file.
 - A cache.
 
-What jetgate cannot check yet, it refuses. A request with a body gets an error today, not a free pass. So leave forms and logins on your
-present server until that part is in, and let the present server do the TLS. [`PRODUCT.md`](PRODUCT.md) has the whole plan.
+What jetgate does not understand, it refuses: there is no free pass around the rules. Until TLS is in, let your present server do that part
+and put jetgate behind it. [`PRODUCT.md`](PRODUCT.md) has the whole plan.
 
 ## License
 

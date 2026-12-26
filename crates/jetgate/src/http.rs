@@ -44,13 +44,24 @@ pub struct Request<'a> {
     /// Bytes of the read buffer this request used.
     pub used: usize,
     pub keep_alive: bool,
+    pub body: Body,
+    /// The client waits for permission before it sends the body.
+    pub expects: bool,
+    /// What the client wants to speak instead of HTTP.
+    pub upgrade: Option<&'a [u8]>,
     lines: Lines<'a>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+/// How the end of a body is found.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Body {
     Length(u64),
+    Chunked,
     UntilClose,
+}
+
+impl Body {
+    pub const NONE: Self = Self::Length(0);
 }
 
 /// A response head. Its parts lie in the read buffer.
@@ -60,6 +71,8 @@ pub struct Response<'a> {
     pub head_len: usize,
     pub body: Body,
     pub reusable: bool,
+    /// What is spoken from now on instead of HTTP.
+    pub upgrade: Option<&'a [u8]>,
     lines: Lines<'a>,
 }
 
@@ -197,6 +210,8 @@ fn tokens(v: &[u8]) -> impl Iterator<Item = &[u8]> {
 fn hop_by_hop(name: &[u8]) -> bool {
     match name.len() {
         2 => is(name, b"te"),
+        // It is answered here.
+        6 => is(name, b"expect"),
         7 => is(name, b"upgrade") || is(name, b"trailer"),
         10 => is(name, b"connection") || is(name, b"keep-alive"),
         16 => is(name, b"proxy-connection"),
@@ -230,6 +245,10 @@ struct Lines<'a> {
     close: bool,
     keep: bool,
     hosts: usize,
+    expects: bool,
+    /// `Connection` asks for another protocol, and `Upgrade` names it.
+    wants_upgrade: bool,
+    upgrade: Option<&'a [u8]>,
     /// `Connection` names further headers that end here.
     nominated: bool,
 }
@@ -298,12 +317,21 @@ impl<'a> Lines<'a> {
                             self.close = true;
                         } else if t.eq_ignore_ascii_case(b"keep-alive") {
                             self.keep = true;
+                        } else if t.eq_ignore_ascii_case(b"upgrade") {
+                            self.wants_upgrade = true;
                         } else {
                             self.nominated = true;
                         }
                     }
                 }
-                self.chunked |= name.len() == 17;
+                match name.len() {
+                    6 if value.eq_ignore_ascii_case(b"100-continue") => self.expects = true,
+                    7 if is(name, b"upgrade") => self.upgrade = Some(value),
+                    // Nothing else is needed, and what others read differently is how requests are smuggled.
+                    17 if self.chunked || !value.eq_ignore_ascii_case(b"chunked") => return None,
+                    17 => self.chunked = true,
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -343,21 +371,35 @@ pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>>
     let Some((rest, version)) = lines.first[method.len()..].split_last_chunk::<8>() else { return Head::Bad };
     let [b' ', target @ .., b' '] = rest else { return Head::Bad };
     let http11 = version == b"HTTP/1.1";
-    if !(http11 || version == b"HTTP/1.0")
+    let headers = fields.all();
+    let Some(target) = path(method, target, headers) else { return Head::Bad };
+    if !(http11 || version == b"HTTP/1.0" && !lines.chunked)
         || method.is_empty()
-        || target.first() != Some(&b'/')
         // The firewall does not look behind a #.
         || !target.iter().all(|&c| c > 0x20 && c < 0x7f && c != b'#')
         || lines.hosts > 1
         || (http11 && lines.hosts == 0)
-        // M0 carries no request bodies.
-        || lines.chunked
-        || lines.length.unwrap_or(0) > 0
     {
         return Head::Bad;
     }
     let keep_alive = !lines.close && (http11 || lines.keep);
-    Head::Ok(Request { method, target, version, headers: fields.all(), used: lines.used, keep_alive, lines })
+    let body = if lines.chunked { Body::Chunked } else { Body::Length(lines.length.unwrap_or(0)) };
+    let upgrade = lines.upgrade.filter(|_| lines.wants_upgrade && http11);
+    let expects = lines.expects && http11;
+    Head::Ok(Request { method, target, version, headers, used: lines.used, keep_alive, body, expects, upgrade, lines })
+}
+
+/// The path and the query of a target. A proxy can be asked with a whole address, whose host has to be the one in `Host`.
+fn path<'a>(method: &[u8], target: &'a [u8], headers: &[Field]) -> Option<&'a [u8]> {
+    if target.first() == Some(&b'/') || (target == b"*" && method == b"OPTIONS") {
+        return Some(target);
+    }
+    let after = [&b"http://"[..], b"https://"].iter().find_map(|&start| {
+        let (scheme, rest) = target.split_at_checked(start.len())?;
+        scheme.eq_ignore_ascii_case(start).then_some(rest)
+    })?;
+    let (host, path) = after.split_at(after.iter().position(|&c| c == b'/')?);
+    headers.iter().any(|h| is(h.0, b"host") && h.1.eq_ignore_ascii_case(host)).then_some(path)
 }
 
 impl Request<'_> {
@@ -365,12 +407,11 @@ impl Request<'_> {
         matches!(self.method, b"GET" | b"HEAD" | b"OPTIONS")
     }
 
-    /// Writes the request that goes to the application.
+    /// Writes the request that goes to the application, up to the lines about its body and the empty one at the end.
     pub fn write(&self, out: &mut Vec<u8>) {
         out.clear();
         [self.method, b" ", self.target, b" HTTP/1.1\r\n"].iter().for_each(|part| out.extend_from_slice(part));
         self.lines.write(self.headers, out);
-        out.extend_from_slice(b"\r\n");
     }
 }
 
@@ -383,57 +424,146 @@ pub fn response<'a>(b: &'a [u8], to_head: bool, fields: &'a mut Fields<'a>) -> H
     };
     let [b'H', b'T', b'T', b'P', b'/', b'1', b'.', minor, b' ', digits @ ..] = lines.first else { return Head::Bad };
     let Some(status) = digits.first_chunk::<3>().and_then(|digits| number(digits)) else { return Head::Bad };
-    // M0 carries neither interim responses nor chunked bodies.
-    if status < 200 || lines.chunked {
-        return Head::Bad;
-    }
     let body = match lines.length {
-        _ if to_head || status == 204 || status == 304 => Body::Length(0),
+        _ if to_head || status < 200 || status == 204 || status == 304 => Body::NONE,
+        _ if lines.chunked && *minor == b'1' => Body::Chunked,
+        _ if lines.chunked => return Head::Bad,
         Some(n) => Body::Length(n),
         None => Body::UntilClose,
     };
     let reusable = !lines.close && *minor == b'1' && body != Body::UntilClose;
-    Head::Ok(Response { status: status as u16, headers: fields.all(), head_len: lines.used, body, reusable, lines })
+    let upgrade = lines.upgrade.filter(|_| status == 101);
+    Head::Ok(Response { status: status as u16, headers: fields.all(), head_len: lines.used, body, reusable, upgrade, lines })
 }
 
 impl Response<'_> {
-    /// Writes the head that goes to the client.
-    pub fn write(&self, keep_alive: bool, out: &mut Vec<u8>) {
+    /// Writes the head that goes to the client, up to the lines about the connection and the empty one at the end.
+    pub fn write(&self, out: &mut Vec<u8>) {
         out.clear();
         [b"HTTP/1.1 ", &self.lines.first[9..], b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
         self.lines.write(self.headers, out);
-        if !keep_alive || self.body == Body::UntilClose {
-            out.extend_from_slice(b"connection: close\r\n");
-        }
-        out.extend_from_slice(b"\r\n");
     }
 }
 
 pub fn reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        206 => "Partial Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
         304 => "Not Modified",
+        307 => "Temporary Redirect",
         308 => "Permanent Redirect",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Content Too Large",
+        416 => "Range Not Satisfiable",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "",
     }
 }
 
-/// Writes an answer without a body, after which the connection closes.
+/// Writes the start of an answer without a body.
 pub fn write_refusal(status: u16, location: Option<&[u8]>, out: &mut Vec<u8>) {
     out.clear();
-    out.extend_from_slice(format!("HTTP/1.1 {status} {}\r\ncontent-length: 0\r\nconnection: close\r\n", reason(status)).as_bytes());
+    out.extend_from_slice(format!("HTTP/1.1 {status} {}\r\ncontent-length: 0\r\n", reason(status)).as_bytes());
     if let Some(to) = location.filter(|to| is_value(to)) {
         write_field(b"location", to, out);
     }
-    out.extend_from_slice(b"\r\n");
+}
+
+/// Reads a body that comes in chunks.
+#[derive(Default)]
+pub struct Chunks {
+    at: At,
+    /// How much of the chunk is still to come.
+    left: u64,
+    digits: u8,
+    /// How long the lines were that say nothing of use.
+    extra: u16,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum At {
+    #[default]
+    Size,
+    Extension,
+    SizeEnd,
+    Content,
+    ContentReturn,
+    ContentEnd,
+    /// The start of a line after the last chunk.
+    Line,
+    Trailer,
+    TrailerEnd,
+    LastEnd,
+    Done,
+}
+
+impl Chunks {
+    pub fn is_done(&self) -> bool {
+        self.at == At::Done
+    }
+
+    /// Moves what these bytes hold of the content to their front. Returns how much that is, and how many of the bytes belong to the
+    /// body, or nothing if they break the rules.
+    pub fn read(&mut self, bytes: &mut [u8]) -> Option<(usize, usize)> {
+        let (mut read, mut kept) = (0, 0);
+        while read < bytes.len() && self.at != At::Done {
+            if self.at == At::Content {
+                let take = self.left.min((bytes.len() - read) as u64) as usize;
+                if read > kept {
+                    bytes.copy_within(read..read + take, kept);
+                }
+                (read, kept, self.left) = (read + take, kept + take, self.left - take as u64);
+                if self.left == 0 {
+                    self.at = At::ContentReturn;
+                }
+                continue;
+            }
+            let c = bytes[read];
+            read += 1;
+            self.at = match (self.at, c) {
+                (At::Size, b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F') if self.digits < 15 => {
+                    self.left = self.left * 16 + u64::from((c as char).to_digit(16)?);
+                    self.digits += 1;
+                    At::Size
+                }
+                (At::Size | At::Extension, b'\r') if self.digits > 0 => At::SizeEnd,
+                (At::Size, b';' | b' ' | b'\t') if self.digits > 0 => At::Extension,
+                (At::Extension, c) if !is_control(c) => self.waste(At::Extension)?,
+                (At::SizeEnd, b'\n') => {
+                    self.digits = 0;
+                    if self.left == 0 { At::Line } else { At::Content }
+                }
+                (At::ContentReturn, b'\r') => At::ContentEnd,
+                (At::ContentEnd, b'\n') => At::Size,
+                (At::Line, b'\r') => At::LastEnd,
+                (At::Trailer, b'\r') => At::TrailerEnd,
+                (At::Line | At::Trailer, c) if !is_control(c) => self.waste(At::Trailer)?,
+                (At::TrailerEnd, b'\n') => At::Line,
+                (At::LastEnd, b'\n') => At::Done,
+                _ => return None,
+            };
+        }
+        Some((kept, read))
+    }
+
+    fn waste(&mut self, at: At) -> Option<At> {
+        self.extra += 1;
+        (self.extra <= 8192).then_some(at)
+    }
 }
 
 #[cfg(test)]
@@ -444,7 +574,7 @@ mod tests {
         let (mut out, mut fields) = (Vec::new(), Fields::new());
         let Head::Ok(r) = request(s.as_bytes(), &mut fields) else { return None };
         r.write(&mut out);
-        Some(String::from_utf8(out).unwrap())
+        Some(String::from_utf8(out).unwrap() + "\r\n")
     }
 
     #[test]
@@ -527,5 +657,65 @@ mod tests {
         let mut fields = Fields::new();
         let r = response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false, &mut fields);
         assert!(matches!(r, Head::Ok(Response { status: 200, head_len: 38, body: Body::Length(5), reusable: true, .. })));
+    }
+    #[test]
+    fn reads_what_belongs_to_a_body() {
+        let framing = |more: &str| {
+            let (text, mut fields) = (format!("POST / HTTP/1.1\r\nHost: a\r\n{more}\r\n"), Fields::new());
+            if let Head::Ok(r) = request(text.as_bytes(), &mut fields) { Some((r.body, r.expects, r.upgrade.is_some())) } else { None }
+        };
+        assert_eq!(framing(""), Some((Body::NONE, false, false)));
+        assert_eq!(framing("Content-Length: 7\r\nExpect: 100-Continue\r\n"), Some((Body::Length(7), true, false)));
+        assert_eq!(framing("Transfer-Encoding: Chunked\r\n"), Some((Body::Chunked, false, false)));
+        assert_eq!(framing("Connection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n"), Some((Body::NONE, false, true)));
+        assert_eq!(framing("Upgrade: websocket\r\n"), Some((Body::NONE, false, false)));
+        for bad in ["gzip, chunked", "chunked, chunked", "identity", "", "chunked\r\nTransfer-Encoding: chunked", " chunked;x"] {
+            assert_eq!(framing(&format!("Transfer-Encoding: {bad}\r\n")), None, "{bad}");
+        }
+        assert!(req("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n").is_none());
+    }
+
+    #[test]
+    fn reads_whole_addresses() {
+        let out = req("GET http://a.example/x?y HTTP/1.1\r\nHost: A.example\r\n\r\n");
+        assert_eq!(out.unwrap(), "GET /x?y HTTP/1.1\r\nHost: A.example\r\n\r\n");
+        assert!(req("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n").is_some());
+        for bad in ["GET *", "GET http://b/x", "GET ftp://a/x", "GET http://a", "GET a", "CONNECT a:443", "GET //a/x#"] {
+            assert!(req(&format!("{bad} HTTP/1.1\r\nHost: a\r\n\r\n")).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn reads_chunks_cut_anywhere() {
+        let whole = b"5\r\nhello\r\n1;name=\"value\"\r\n \r\n00a\r\n0123456789\r\n000\r\nX-Sum: 1\r\n\r\nNEXT";
+        for first in 0..whole.len() {
+            for second in first..whole.len() {
+                let (mut chunks, mut content, mut used) = (Chunks::default(), Vec::new(), 0);
+                for piece in [&whole[..first], &whole[first..second], &whole[second..]] {
+                    let mut piece = piece.to_vec();
+                    let (kept, read) = chunks.read(&mut piece).unwrap();
+                    content.extend_from_slice(&piece[..kept]);
+                    used += read;
+                }
+                assert!(chunks.is_done() && content == b"hello 0123456789" && used == whole.len() - 4, "{first} {second}");
+            }
+        }
+        for bad in [
+            &b"\r\n"[..],
+            b"g\r\n",
+            b"5\nhello",
+            b"5\r\nhelloX",
+            b"5\r\nhello\n",
+            b"-1\r\n",
+            b"0x5\r\n",
+            b" 5\r\n",
+            b"1111111111111111\r\n",
+            b"5;a\x00\r\n",
+            b"0\r\n\n",
+            b"0\r\na\n",
+            b";a\r\n",
+        ] {
+            assert!(Chunks::default().read(&mut bad.to_vec()).is_none(), "{:?}", String::from_utf8_lossy(bad));
+        }
     }
 }

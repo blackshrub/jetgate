@@ -3,21 +3,23 @@
 //! Usage: jetgate LISTEN APPLICATION THREADS [RULES]
 //!
 //! APPLICATION is the address that gets the requests, or a folder whose files answer them.
+mod application;
 mod buffers;
+mod exchange;
 mod files;
 mod http;
+mod http1;
 mod net;
-mod worker;
+mod part;
+mod runtime;
+mod server;
+mod slab;
+mod socket;
 
 use files::Files;
 use firewall::{engine::Firewall, program};
-use std::{
-    fmt::Display,
-    net::{SocketAddr, SocketAddrV4},
-    path::Path,
-    process, thread,
-};
-use worker::{Load, Origin, Shared};
+use server::{Load, Origin, Shared};
+use std::{fmt::Display, net::SocketAddr, path::Path, process, thread};
 
 fn fail(message: impl Display) -> ! {
     eprintln!("{message}");
@@ -42,8 +44,10 @@ fn main() {
             process::exit(2);
         }
     });
-    let origin = if let Ok(address) = application.parse::<SocketAddrV4>() {
-        Origin::Application(net::raw(address))
+    let origin = if let Ok(address) = application.parse::<SocketAddr>() {
+        Origin::Application(address.into())
+    } else if let Some(address) = application.strip_prefix("unix:").and_then(|path| net::Address::unix(Path::new(path))) {
+        Origin::Application(address)
     } else {
         let files = Files::load(Path::new(application))
             .unwrap_or_else(|e| fail(format_args!("{application} is neither an address nor a folder that can be read: {e}")));
@@ -61,7 +65,7 @@ fn main() {
         if cores.len() == threads {
             net::stay_on(cores[number]);
         }
-        if let Err(e) = worker::run(number, listener, shared, || ready(address)) {
+        if let Err(e) = server::run(number, listener, shared, || ready(address)) {
             fail(format_args!("a worker cannot go on: {e}"));
         }
     };
