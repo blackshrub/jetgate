@@ -1,6 +1,7 @@
 //! HTTP/3 for one worker, RFC 9114 and RFC 9204 on quinn-proto. So far it has the frames and the streams on which a client only
 //! sends.
 pub mod frame;
+pub mod qpack;
 pub mod table;
 
 use std::time::Duration;
@@ -66,4 +67,11 @@ impl From<Code> for quinn_proto::VarInt {
     fn from(code: Code) -> Self {
         Self::from_u32(code as u32)
     }
+}
+
+/// What a broken rule ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Fault {
+    Connection(Code),
+    Stream(Code),
 }
