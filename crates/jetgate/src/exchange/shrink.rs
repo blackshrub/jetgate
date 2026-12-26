@@ -50,7 +50,7 @@ impl Sender {
                 Body::Length(length) => Some(length),
                 _ => None,
             };
-            let mut press = Press::begin(known, self.codings, length, true);
+            let mut press = Press::begin(known, self.codings, length, true, self.kind);
             if let Some(press) = press.as_mut().filter(|_| is_last) {
                 let smaller = press.add(&part, Then::Nothing);
                 if smaller.len() < part.len() {

@@ -402,3 +402,15 @@ fn answers_get_smaller_over_http2_too() {
         client.answer(stream).clone()
     });
 }
+
+#[test]
+fn only_what_is_new_gets_compressed_over_http2_too() {
+    let origin = visitors::application();
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp {}\n}}\n", origin.address), &[]);
+    let mut client = Client::new(&server);
+    visitors::check_learning(&mut |target, address, wanted| {
+        let stream = client.ask("GET", target, &[("accept-encoding", wanted), ("x-forwarded-for", address)], true);
+        let answer = client.answer(stream);
+        (answer.field("content-encoding").to_owned(), answer.body.clone())
+    });
+}

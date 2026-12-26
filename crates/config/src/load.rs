@@ -1455,6 +1455,7 @@ impl Loader {
             }
             "compress" => self.compress(line, settings),
             "ready-made" => settings.compress.ready_made = self.switch(line),
+            "compress-learn" => settings.compress.learn = self.switch(line),
             "speed" => match first.and_then(|word| if is_off { Some(0) } else { size(&word.text) }) {
                 Some(speed) => settings.speed = speed,
                 None => self.needs(line, first, "a size").unwrap_or_default(),
@@ -1719,9 +1720,8 @@ impl Loader {
 
     fn compress(&mut self, line: &Line, settings: &mut Settings) {
         let words = &line.words[1..];
-        let ready_made = settings.compress.ready_made;
-        settings.compress = Compress { gzip: None, brotli: None, zstd: None, ..Compress::default() };
-        settings.compress.ready_made = ready_made;
+        let Compress { ready_made, learn, .. } = settings.compress;
+        settings.compress = Compress { gzip: None, brotli: None, zstd: None, ready_made, learn, ..Compress::default() };
         let compress = &mut settings.compress;
         let mut at = 0;
         while let Some(word) = words.get(at) {

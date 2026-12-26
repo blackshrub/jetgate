@@ -13,7 +13,7 @@ use crate::{
     route::{self, Next},
     runtime::{give_way, here, sleep},
     setup::Setup,
-    smaller::{Press, Whole},
+    smaller::{Press, TextKind, Whole},
     socket::{Either, Socket, first_of, pump_both},
     streams, tags,
 };
@@ -530,7 +530,7 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
         Sent::File(file) => file,
         Sent::Form(form) => return client.answer(head, length, Part::shared(form, 0, range.end as usize), true).await,
         Sent::Smaller(file, codings) => {
-            let sender = Sender { head: Some(head), body: length, range, at: 0, codings, press: None };
+            let sender = Sender { head: Some(head), body: length, range, at: 0, codings, kind: None, press: None };
             return Reused::new(send_smaller(client, known, Whole::File(file), sender)).await;
         }
     };
@@ -705,6 +705,8 @@ struct Sender {
     at: u64,
     /// The visitor likes these best. None if the body stays as it is.
     codings: Codings,
+    /// What it is written in, if an application has made it for this visitor.
+    kind: Option<TextKind>,
     press: Option<Box<Press>>,
 }
 
@@ -908,12 +910,15 @@ impl Shape {
             Body::Length(_) => (Body::Length(range.end.min(length) - range.start), range.start..range.end.min(length)),
             other => (other, range),
         };
-        if let Some(coding) = codings.quickest().filter(|_| body == Body::NONE) {
+        let kind = is_smaller.then(|| TextKind::of(r));
+        if body == Body::NONE
+            && let Some((coding, _)) = ready.smaller.as_ref().and_then(|smaller| smaller.quickest(codings, kind))
+        {
             // Whoever asks only for the head learns how the body would come.
             write_field(b"content-encoding", coding.name().as_bytes(), &mut head);
         }
         let codings = if body == Body::NONE { Codings::NONE } else { codings };
-        Ok(Sender { head: Some(head), body, range, at: 0, codings, press: None })
+        Ok(Sender { head: Some(head), body, range, at: 0, codings, kind, press: None })
     }
 }
 

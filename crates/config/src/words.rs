@@ -62,6 +62,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("errors-from-app", Anywhere, "errors-from-app on", "Uses these pages for errors of the application too."),
     ("expires", Anywhere, "expires 30d\nexpires never\nexpires always\nexpires off", "How long browsers keep it."),
     ("compress", Anywhere, "compress gzip brotli zstd over 1KB\ncompress on\ncompress off", "How texts are made smaller."),
+    (
+        "compress-learn",
+        Anywhere,
+        "compress-learn off",
+        "Finds out what the answers of a site have in common, and compresses only what is new in each of them.",
+    ),
     ("ready-made", Anywhere, "ready-made on", "Uses files like style.css.br that lie there already."),
     ("speed", Anywhere, "speed 1MB", "How many bytes an answer gets in a second."),
     // Who may do what.
@@ -219,7 +225,8 @@ pub fn most(name: &str, first: &str) -> usize {
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "fastcgi" | "php" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires"
-        | "ready-made" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses" | "workers" | "http3" => 1,
+        | "ready-made" | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses"
+        | "workers" | "http3" => 1,
         "login" | "app-redirect" | "timeout" | "certificate" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
         "app-certificate" => 3,
         "cache-store" => 4,

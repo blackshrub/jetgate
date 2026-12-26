@@ -5,16 +5,16 @@ use crate::{
 };
 
 /// The first symbol for the length of a repeat, and the one that ends a block.
-const LENGTHS: usize = 257;
-const END: usize = 256;
+pub const LENGTHS: usize = 257;
+pub const END: usize = 256;
 /// Four letters fit into the bits that are free at any time, if none has more than this.
-const LONGEST_CODE: usize = 14;
+pub const LONGEST_CODE: usize = 14;
 
 /// Which symbol stands for a length from 3 on, for each of the 29 symbols its first length and its extra bits.
-static LENGTH_SYMBOLS: [u8; 256] = length_symbols();
+pub static LENGTH_SYMBOLS: [u8; 256] = length_symbols();
 const LENGTH_BASE: [u16; 29] =
     [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
-const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+pub const LENGTH_EXTRA: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
 
 const fn length_symbols() -> [u8; 256] {
     let (mut symbols, mut symbol, mut length) = ([0; 256], 0, 0);
@@ -46,11 +46,11 @@ const fn near() -> [u8; 256] {
 }
 
 #[inline(always)]
-fn distance_symbol(less_one: u16) -> usize {
+pub fn distance_symbol(less_one: u16) -> usize {
     if less_one < 256 { NEAR[usize::from(less_one)].into() } else { usize::from(NEAR[usize::from(less_one >> 7) % 256]) + 14 }
 }
 
-fn distance_extra(symbol: usize) -> u32 {
+pub fn distance_extra(symbol: usize) -> u32 {
     (symbol as u32 / 2).saturating_sub(1)
 }
 
@@ -67,7 +67,7 @@ pub struct Deflate {
 }
 
 /// Two of them stand for nothing, but the codes that everybody knows leave room for them.
-const MOST_LETTERS: usize = 288;
+pub const MOST_LETTERS: usize = 288;
 
 impl Deflate {
     pub fn new() -> Self {
@@ -107,6 +107,15 @@ impl Deflate {
         if self.count > 0 {
             out.push(self.bits as u8);
         }
+    }
+
+    /// Writes a text between two blocks of somebody else, who has some bits left that do not fill a byte yet. Gives back the same.
+    pub fn between(&mut self, bits: u64, count: u32, text: &[u8], out: &mut Vec<u8>) -> (u64, u32) {
+        self.begin(Some(text.len() as u64));
+        (self.bits, self.count) = (bits, count);
+        self.add(text, out);
+        self.block(false, out);
+        (self.bits, self.count)
     }
 
     fn stored(&mut self, text: &[u8], is_last: bool, out: &mut Vec<u8>) {
@@ -173,9 +182,9 @@ impl Deflate {
     }
 }
 
-struct Lengths {
-    letters: [u8; MOST_LETTERS],
-    distances: [u8; 30],
+pub struct Lengths {
+    pub letters: [u8; MOST_LETTERS],
+    pub distances: [u8; 30],
 }
 
 /// The codes that everybody knows. They need no head.
@@ -199,7 +208,7 @@ impl Lengths {
 
     /// Says in few bits which lengths these are.
     #[inline(never)]
-    fn head(&self) -> Head {
+    pub fn head(&self) -> Head {
         let letters = self.letters.iter().rposition(|&length| length > 0).map_or(LENGTHS, |last| LENGTHS.max(last + 1));
         let distances = self.distances.iter().rposition(|&length| length > 0).map_or(1, |last| last + 1);
         let mut all = [0; MOST_LETTERS + 30];
@@ -253,7 +262,7 @@ fn extra(symbol: u8) -> u32 {
     }
 }
 
-struct Head {
+pub struct Head {
     letters: usize,
     distances: usize,
     words: [(u8, u8); MOST_LETTERS + 30],
@@ -265,7 +274,7 @@ struct Head {
 }
 
 impl Head {
-    fn write(&self, bits: &mut Bits) {
+    pub fn write(&self, bits: &mut Bits) {
         bits.add((self.letters - LENGTHS) as u64 | (self.distances as u64 - 1) << 5 | (self.many as u64 - 4) << 10, 14);
         bits.flush();
         for &symbol in &ORDER[..self.many] {
@@ -283,26 +292,26 @@ impl Head {
 }
 
 /// All that is written for a symbol: the bits from bit 8 on, below them how many they are.
-struct Codes {
-    letters: [u32; 256 + 1],
+pub struct Codes {
+    pub letters: [u32; 256 + 1],
     /// For each length from 3 on, together with its extra bits.
-    repeats: [u32; 256],
-    distances: [Far; 32],
+    pub repeats: [u32; 256],
+    pub distances: [Far; 32],
 }
 
 #[derive(Clone, Copy, Default)]
-struct Far {
+pub struct Far {
     /// The first distance less one that it stands for.
-    first: u16,
-    code: u16,
-    length: u8,
+    pub first: u16,
+    pub code: u16,
+    pub length: u8,
     /// With the extra bits.
-    all: u8,
+    pub all: u8,
 }
 
 impl Codes {
     #[inline(never)]
-    fn new(lengths: &Lengths) -> Self {
+    pub fn new(lengths: &Lengths) -> Self {
         let mut codes = Self { letters: [0; 257], repeats: [0; 256], distances: [Far::default(); 32] };
         huffman::codes(&lengths.letters, |symbol, code| {
             let length = u32::from(lengths.letters[symbol]);
@@ -357,16 +366,16 @@ impl Codes {
 }
 
 /// Bits on their way out. Between two calls of `flush` there is room for 56.
-struct Bits<'a> {
-    out: &'a mut [u8],
-    at: usize,
-    bits: u64,
-    count: u32,
+pub struct Bits<'a> {
+    pub out: &'a mut [u8],
+    pub at: usize,
+    pub bits: u64,
+    pub count: u32,
 }
 
 impl Bits<'_> {
     #[inline(always)]
-    fn add(&mut self, bits: u64, count: u32) {
+    pub fn add(&mut self, bits: u64, count: u32) {
         self.bits |= bits << (self.count & 63);
         self.count += count;
     }

@@ -37,7 +37,8 @@ if [ ! -d "$1/zentinel" ]; then
     tar -xf "$1/zentinel/tmp/$archive" -C "$1/zentinel/usr/local/bin" ./zentinel
 fi
 
-# Angie's own image is built on Alpine Linux, where its firewall is much slower. This is its package for Debian, with ModSecurity.
+# Angie's own image is built on Alpine Linux, where its firewall is much slower. This is its package for Debian, with ModSecurity, Brotli
+# and Zstandard.
 if [ ! -d "$1/angie" ]; then
     container=$(docker create debian:12-slim sh -ec '
         apt-get -qq update
@@ -45,7 +46,7 @@ if [ ! -d "$1/angie" ]; then
         curl -sfo /etc/apt/trusted.gpg.d/angie-signing.gpg https://angie.software/keys/angie-signing.gpg
         echo "deb https://download.angie.software/angie/debian/12 bookworm main" >/etc/apt/sources.list.d/angie.list
         apt-get -qq update
-        apt-get -qq install -y --no-install-recommends angie angie-module-modsecurity')
+        apt-get -qq install -y --no-install-recommends angie angie-module-modsecurity angie-module-brotli angie-module-zstd')
     docker start -a "$container" >/dev/null 2>&1
     mkdir "$1/angie"
     docker export "$container" | tar -x -C "$1/angie" --exclude='dev/*'

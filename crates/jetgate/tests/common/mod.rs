@@ -3,6 +3,7 @@
 pub mod authority;
 pub mod forms;
 pub mod origin;
+pub mod visitors;
 
 use std::{
     fs,

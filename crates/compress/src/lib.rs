@@ -5,14 +5,20 @@
 
 mod brotli;
 mod choice;
+mod common;
 mod deflate;
+mod follow;
 mod gzip;
 mod huffman;
+mod learn;
 mod search;
+mod window;
 mod zstd;
 
 pub use choice::{Codings, wanted};
-use std::mem;
+pub use common::Common;
+pub use learn::learn;
+use std::{mem, sync::Arc};
 
 /// The one that takes the least time comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -27,6 +33,11 @@ pub enum Coding {
 
 impl Coding {
     pub const ALL: [Self; 3] = [Self::Zstd, Self::Brotli, Self::Gzip];
+
+    /// Whether an encoder makes use of what answers have in common.
+    pub const fn shares(self, level: u8) -> bool {
+        matches!(self, Self::Gzip) && level <= gzip::LAST_OWN
+    }
 
     /// As `Accept-Encoding` and `Content-Encoding` call it.
     pub const fn name(self) -> &'static str {
@@ -105,6 +116,19 @@ impl Encoder {
     /// nobody learns from the length of an answer what it says.
     pub fn pad(&mut self, bytes: usize) {
         self.padding = bytes.max(LEAST_PADDING);
+    }
+
+    /// Tells the encoder what all answers have in common that it gets from now on, or that nothing is known about them. Only our own
+    /// engine for gzip makes use of it.
+    pub fn share(&mut self, common: Option<Arc<Common>>) {
+        if let Engine::Gzip(engine) = &mut self.engine {
+            engine.share(common);
+        }
+    }
+
+    /// How many bytes of the last answer were not known before, if anything was known about it.
+    pub fn new_bytes(&self) -> Option<usize> {
+        if let Engine::Gzip(engine) = &self.engine { engine.new_bytes() } else { None }
     }
 
     /// Adds the next piece, and writes what comes out of it. After `Then::Nothing` only `begin` may follow.

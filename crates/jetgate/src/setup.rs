@@ -6,6 +6,7 @@ use crate::{
     files::{Entry, Files, Shelf},
     http::{Names, has_word, write_field},
     known::CONDITIONS,
+    learned::Learner,
     limits::Counter,
     log::{self, Log},
     runtime::{here, sleep},
@@ -137,7 +138,7 @@ fn keeping(cache: &model::Cache, one_coding: bool) -> Option<(usize, Arc<cache::
 }
 
 impl Ready {
-    fn new(area: &Area, site: &Area, config: &Config, firewalls: &[Firewall]) -> Self {
+    fn new(area: &Area, site: &Area, config: &Config, firewalls: &[Firewall], learner: &Arc<Learner>) -> Self {
         let mut ready = Self::default();
         let settings = &area.settings;
         ready.trusts_others = (&settings.trust, &settings.trust_header) != (&site.settings.trust, &site.settings.trust_header);
@@ -161,7 +162,7 @@ impl Ready {
         settings.hidden.iter().for_each(|name| ready.dropped.add(name));
         ready.dropped_if_known = ready.dropped.clone();
         ["content-length", "content-type", "content-encoding", "accept-ranges"].iter().for_each(|name| ready.dropped_if_known.add(name));
-        ready.smaller = Smaller::new(&settings.compress);
+        ready.smaller = Smaller::new(&settings.compress, learner);
         let is_vary = |name: &str| name.eq_ignore_ascii_case("vary");
         let is_hidden = settings.hidden.iter().any(|name| is_vary(name));
         let tells = settings.headers.iter().filter(|line| is_vary(&line.name)).filter(|line| match &line.change {
@@ -270,13 +271,14 @@ impl Live {
             let log = Log::open(&path, config.formats[log.format].1.clone());
             logs.push(log.map_err(|e| log::trouble(&path, &e))?);
         }
+        let learner = Arc::default();
         let mut ready: Vec<Ready> = (0..config.areas).map(|_| Ready::default()).collect();
         for site in &config.sites {
             let areas = site.areas();
-            areas.iter().for_each(|area| ready[area.number] = Ready::new(area, &site.area, &config, &firewalls));
+            areas.iter().for_each(|area| ready[area.number] = Ready::new(area, &site.area, &config, &firewalls, &learner));
             // Those that take the place of a block are in no list.
             let steps = areas.iter().map(|area| &area.steps).chain([&site.steps]);
-            steps.for_each(|steps| inner(steps, &site.area, &config, &firewalls, &mut ready));
+            steps.for_each(|steps| inner(steps, &site.area, &config, &firewalls, &learner, &mut ready));
         }
         let counters = config.counters.iter().map(|counter| Counter::new(counter.rate)).collect();
         let lookup = Lookup::new(&config);
@@ -299,13 +301,13 @@ impl Live {
     }
 }
 
-fn inner(steps: &[config::model::Step], site: &Area, config: &Config, firewalls: &[Firewall], ready: &mut [Ready]) {
+fn inner(steps: &[config::model::Step], site: &Area, config: &Config, firewalls: &[Firewall], learner: &Arc<Learner>, ready: &mut [Ready]) {
     for step in steps {
         if let config::model::Step::If(condition) = step {
             if let Some(area) = &condition.area {
-                ready[area.number] = Ready::new(area, site, config, firewalls);
+                ready[area.number] = Ready::new(area, site, config, firewalls, learner);
             }
-            inner(&condition.steps, site, config, firewalls, ready);
+            inner(&condition.steps, site, config, firewalls, learner, ready);
         }
     }
 }

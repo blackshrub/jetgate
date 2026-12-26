@@ -569,6 +569,8 @@ pub struct Compress {
     pub types: Vec<String>,
     /// Files that lie there already, as `style.css.br`.
     pub ready_made: bool,
+    /// Whether the server finds out what answers have in common, so that only what is new gets compressed.
+    pub learn: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,7 +703,7 @@ impl Default for Times {
 
 impl Default for Compress {
     fn default() -> Self {
-        Self { gzip: Some(5), brotli: Some(4), zstd: Some(3), least: 1000, types: Vec::new(), ready_made: true }
+        Self { gzip: Some(5), brotli: Some(4), zstd: Some(3), least: 1000, types: Vec::new(), ready_made: true, learn: true }
     }
 }
 

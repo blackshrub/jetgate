@@ -4,8 +4,10 @@ use crate::{
     files::File,
     http::{self, Headers},
     known::Known,
+    later::{Job, Later},
+    learned::{Learned, Learner, Sample},
     part::{Part, Text},
-    runtime::give_way,
+    runtime::{give_way, here},
     socket,
 };
 use cache::{FORMS, Forms, KINDS, Room, Store, Stored, Which};
@@ -16,8 +18,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     io,
     rc::Rc,
-    sync::{Arc, OnceLock, mpsc},
-    thread,
+    sync::{Arc, OnceLock},
 };
 
 /// Texts up to this size are made smaller once and stay like that. Longer ones are made smaller each time, while they are sent.
@@ -30,6 +31,8 @@ const PADDING: u64 = 100;
 const MANY: usize = 64;
 /// The encoders wait so many seconds for the next answer.
 const PATIENCE: u32 = 5;
+/// One of so many answers is looked at, to see how much of it was new.
+const SOME: u32 = 16;
 /// Once a worker has sent a form this often, a better one is worth its time,
 const OFTEN: u32 = 32;
 /// but not for longer texts, nor for a page that will soon be another one.
@@ -48,6 +51,31 @@ pub struct Smaller {
     least: u64,
     /// More types than those that are texts anyway.
     types: Vec<String>,
+    /// What the answers of each kind have in common. Nothing if nobody wants to know.
+    learned: Option<[OnceLock<Arc<Learned>>; 3]>,
+    learner: Arc<Learner>,
+}
+
+/// What an answer is written in, as far as that says what others are like.
+#[derive(Clone, Copy)]
+pub enum TextKind {
+    Page,
+    Data,
+    Other,
+}
+
+impl TextKind {
+    pub fn of(head: &(impl Headers + ?Sized)) -> Self {
+        let name = types::bare(head.first(b"content-type").unwrap_or_default());
+        let is_data = name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(b"json");
+        if is_data {
+            Self::Data
+        } else if name.eq_ignore_ascii_case(b"text/html") {
+            Self::Page
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// Headers of answers that may have to stay as they are. The last ones say which bytes an answer has.
@@ -55,13 +83,30 @@ const FIXED: [&[u8]; 6] = [b"content-encoding", b"cache-control", b"digest", b"r
 
 impl Smaller {
     /// Nothing if all answers stay as they are.
-    pub fn new(how: &Compress) -> Option<Self> {
+    pub fn new(how: &Compress, learner: &Arc<Learner>) -> Option<Self> {
         let levels = [how.zstd, how.brotli, how.gzip];
         let is_on = Coding::ALL.into_iter().filter(|&coding| levels[coding as usize].is_some());
         let offered = is_on.fold(Codings::NONE, Codings::with);
         let (levels, types) = (levels.map(Option::unwrap_or_default), how.types.clone());
+        let shares = |coding: Coding| offered.has(coding) && coding.shares(levels[coding as usize]);
+        let learned = (how.learn && Coding::ALL.into_iter().any(shares)).then(Default::default);
         // Something that is empty must stay empty.
-        (!offered.is_empty()).then_some(Self { offered, levels, least: (how.least as u64).max(1), types })
+        let least = (how.least as u64).max(1);
+        (!offered.is_empty()).then(|| Self { offered, levels, least, types, learned, learner: learner.clone() })
+    }
+
+    /// What is known about answers of this kind.
+    fn learned(&self, kind: Option<TextKind>) -> Option<&Arc<Learned>> {
+        Some(self.learned.as_ref()?[kind? as usize].get_or_init(|| Learned::new(self.learner.clone())))
+    }
+
+    /// The coding that takes the least time for an answer, and the number of what is known about others of its kind. Once something is
+    /// known, only what is new has to be compressed, and no other coding is quicker than that.
+    pub fn quickest(&self, codings: Codings, kind: Option<TextKind>) -> Option<(Coding, u32)> {
+        match self.learned(kind).map_or(0, |learned| learned.number()) {
+            number @ 1.. if codings.has(Coding::Gzip) => Some((Coding::Gzip, number)),
+            _ => Some((codings.quickest()?, 0)),
+        }
     }
 
     /// Whether an answer can get smaller, by what its head says.
@@ -112,20 +157,30 @@ impl Padding {
     }
 }
 
+/// An encoder, and the number of what it knows about the answers that it gets.
+struct Taught {
+    encoder: Encoder,
+    number: u32,
+}
+
 /// The encoders of a worker.
 #[derive(Default)]
 pub struct Encoders {
     padding: Padding,
-    spare: RefCell<Vec<Encoder>>,
+    spare: RefCell<Vec<Taught>>,
     busy: Cell<usize>,
     /// The most that were busy at the same time since the last look.
     most: Cell<usize>,
     /// For how many seconds nobody has needed one.
     idle: Cell<u32>,
+    /// Counts the answers that something is known about.
+    turn: Cell<u32>,
+    /// Those who have begun here to gather answers, to learn from them.
+    waiting: RefCell<Vec<Arc<Learned>>>,
 }
 
 impl Encoders {
-    fn take(&self, coding: Coding, level: u8) -> Option<Encoder> {
+    fn take(&self, coding: Coding, level: u8, number: u32, learned: Option<&Arc<Learned>>) -> Option<Taught> {
         if self.busy.get() >= MANY {
             return None;
         }
@@ -133,14 +188,36 @@ impl Encoders {
         self.most.set(self.most.get().max(self.busy.get()));
         let mut spare = self.spare.borrow_mut();
         // The last one that was used is still in the cache of the processor.
-        let at = spare.iter().rposition(|encoder| encoder.is_for(coding, level));
-        Some(at.map_or_else(|| Encoder::new(coding, level), |at| spare.remove(at)))
+        let fits = |taught: &Taught| taught.encoder.is_for(coding, level);
+        let at = spare.iter().rposition(|taught| taught.number == number && fits(taught)).or_else(|| spare.iter().rposition(fits));
+        let mut taught = at.map_or_else(|| Taught { encoder: Encoder::new(coding, level), number: 0 }, |at| spare.remove(at));
+        if taught.number != number {
+            let (common, number) = learned.filter(|_| number > 0).map_or((None, 0), |learned| learned.common());
+            taught.encoder.share(common);
+            taught.number = number;
+        }
+        Some(taught)
     }
 
-    fn keep(&self, encoder: Encoder) {
+    fn keep(&self, taught: Taught) {
         self.busy.set(self.busy.get() - 1);
         self.idle.set(0);
-        self.spare.borrow_mut().push(encoder);
+        self.spare.borrow_mut().push(taught);
+    }
+
+    /// What is to be learned from an answer.
+    fn lesson(&self, known: &Known, number: u32, learned: &Arc<Learned>) -> Option<Lesson> {
+        if let Some((sample, is_first)) = learned.sample(known) {
+            if is_first {
+                self.waiting.borrow_mut().push(learned.clone());
+            }
+            return Some(Lesson::Sample(sample));
+        }
+        if number == 0 {
+            return None;
+        }
+        self.turn.set(self.turn.get().wrapping_add(1));
+        self.turn.get().is_multiple_of(SOME).then(|| Lesson::Count(learned.clone()))
     }
 
     /// Gives the memory back of those that are not needed. Called every second as long as there are any, which it says.
@@ -156,29 +233,44 @@ impl Encoders {
             spare.drain(..extra);
         }
         self.most.set(busy);
-        spare.is_empty() && busy == 0
+        let mut waiting = self.waiting.borrow_mut();
+        waiting.retain(|learned| learned.is_waiting(here().now()));
+        spare.is_empty() && busy == 0 && waiting.is_empty()
     }
+}
+
+/// What is to be learned from an answer: what others will have in common with it, or only how much of it was new.
+enum Lesson {
+    Sample(Sample),
+    Count(Arc<Learned>),
 }
 
 /// Makes the body of one answer smaller.
 pub struct Press {
     pub coding: Coding,
     encoders: Rc<Encoders>,
-    encoder: Option<Encoder>,
+    taught: Option<Taught>,
+    lesson: Option<Lesson>,
 }
 
 impl Press {
-    /// Gets ready for a body, whose length may be known. Nothing if it is better to leave it as it is.
-    pub fn begin(known: &Known, codings: Codings, length: Option<u64>, is_personal: bool) -> Option<Self> {
+    /// Gets ready for a body, whose length may be known. Nothing if it is better to leave it as it is. The kind is only of interest if
+    /// each visitor gets an answer of their own.
+    pub fn begin(known: &Known, codings: Codings, length: Option<u64>, is_personal: bool, kind: Option<TextKind>) -> Option<Self> {
         let smaller = known.setup.ready(known.area).smaller.as_ref()?;
-        let coding = codings.quickest().filter(|_| length.is_none_or(|length| length >= smaller.least))?;
-        let mut encoder = known.setup.encoders.take(coding, smaller.levels[coding as usize])?;
-        known.setup.tidy();
-        encoder.begin(length);
-        if is_personal {
-            encoder.pad(known.setup.encoders.padding.next());
+        if length.is_some_and(|length| length < smaller.least) {
+            return None;
         }
-        Some(Self { coding, encoders: known.setup.encoders.clone(), encoder: Some(encoder) })
+        let (encoders, learned) = (&known.setup.encoders, smaller.learned(kind));
+        let (coding, number) = smaller.quickest(codings, kind)?;
+        let mut taught = encoders.take(coding, smaller.levels[coding as usize], number, learned)?;
+        known.setup.tidy();
+        taught.encoder.begin(length);
+        if is_personal {
+            taught.encoder.pad(encoders.padding.next());
+        }
+        let lesson = learned.and_then(|learned| encoders.lesson(known, number, learned));
+        Some(Self { coding, encoders: encoders.clone(), taught: Some(taught), lesson })
     }
 
     /// Adds a part of the body, and returns what comes out of it.
@@ -189,16 +281,23 @@ impl Press {
     }
 
     fn write(&mut self, text: &[u8], then: Then, out: &mut Vec<u8>) {
-        if let Some(encoder) = &mut self.encoder {
-            encoder.add(text, then, out);
+        let Some(Taught { encoder, .. }) = &mut self.taught else { return };
+        encoder.add(text, then, out);
+        match self.lesson.take() {
+            Some(Lesson::Sample(sample)) => self.lesson = sample.add(text, then).map(Lesson::Sample),
+            // An answer that comes in parts says less.
+            Some(Lesson::Count(learned)) if then == Then::Nothing => {
+                encoder.new_bytes().into_iter().for_each(|new| learned.count(text.len(), new));
+            }
+            _ => {}
         }
     }
 }
 
 impl Drop for Press {
     fn drop(&mut self) {
-        if let Some(encoder) = self.encoder.take() {
-            self.encoders.keep(encoder);
+        if let Some(taught) = self.taught.take() {
+            self.encoders.keep(taught);
         }
     }
 }
@@ -297,7 +396,7 @@ impl Whole {
     /// Makes a form of all of it. Nothing if there is no encoder free.
     pub async fn press(&self, known: &Known<'_>, codings: Codings) -> io::Result<Option<Vec<u8>>> {
         let (length, mut at, mut out) = (self.length(), 0, Vec::new());
-        let Some(mut press) = Press::begin(known, codings, Some(length), self.is_personal(known)) else { return Ok(None) };
+        let Some(mut press) = Press::begin(known, codings, Some(length), self.is_personal(known), None) else { return Ok(None) };
         loop {
             let part = self.part(at).await?;
             at += part.len() as u64;
@@ -313,11 +412,14 @@ impl Whole {
     }
 }
 
-/// Makes the smallest forms there are, one after the other, while nobody else needs the processor.
-#[derive(Default)]
-pub struct Improver(OnceLock<mpsc::SyncSender<Job>>);
+/// Makes the smallest forms there are, one after the other, and lets everybody else go first.
+pub struct Improver(Later);
 
-type Job = Box<dyn FnOnce() + Send>;
+impl Default for Improver {
+    fn default() -> Self {
+        Self(Later::new("smaller", 19))
+    }
+}
 
 impl Improver {
     /// Counts how often a form was sent, and has a better one made if it is worth it.
@@ -335,7 +437,7 @@ impl Improver {
             && let Some(job) = job(coding, level)
         {
             // If there is too much to do already, the form stays as it is.
-            let _ = self.0.get_or_init(begin).try_send(job);
+            self.0.add(job);
         }
     }
 
@@ -354,26 +456,6 @@ impl Improver {
             }))
         });
     }
-}
-
-/// Lets everybody else go first.
-fn be_last() {
-    // SAFETY: both only change how this thread is served, and all zeros is a parameter.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, 0, 19);
-        libc::sched_setscheduler(0, libc::SCHED_IDLE, &std::mem::zeroed());
-    }
-}
-
-fn begin() -> mpsc::SyncSender<Job> {
-    let (sender, jobs) = mpsc::sync_channel::<Job>(256);
-    let work = move || {
-        be_last();
-        jobs.into_iter().for_each(|job| job());
-    };
-    // Without a thread every job is refused, and the forms stay as they are.
-    let _ = thread::Builder::new().name("smaller".to_owned()).spawn(work);
-    sender
 }
 
 /// Makes a form of a text whose parts are all here.

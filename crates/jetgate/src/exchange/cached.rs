@@ -251,7 +251,7 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sen
         write_field(b"content-encoding", coding.name().as_bytes(), &mut head);
     }
     let length = if known.is_head() { 0 } else { page.length() };
-    Sender { head: Some(head), body: Body::Length(length), range: 0..length, at: 0, codings, press: None }
+    Sender { head: Some(head), body: Body::Length(length), range: 0..length, at: 0, codings, kind: None, press: None }
 }
 
 /// A page for everybody else, as if the application had just sent it.

@@ -18,6 +18,8 @@ mod http1;
 mod http2;
 mod http3;
 mod known;
+mod later;
+mod learned;
 mod limits;
 mod log;
 mod net;

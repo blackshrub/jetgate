@@ -156,15 +156,22 @@ def tree(pid):
     return [pid] + [p for c in children for p in tree(int(c))]
 
 
+def about(pids, file):
+    """What the kernel says about these processes. One that has ended is left out, like the one with which nginx looks through its cache."""
+    for pid in pids:
+        with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+            yield Path(f"/proc/{pid}/{file}").read_text()
+
+
 def cpu(pids):
     """Seconds of processor time these processes have used."""
-    fields = [Path(f"/proc/{p}/stat").read_text().rsplit(")", 1)[1].split() for p in pids]
+    fields = [text.rsplit(")", 1)[1].split() for text in about(pids, "stat")]
     return sum(int(f[11]) + int(f[12]) for f in fields) / TICKS
 
 
 def memory(pids):
     """Megabytes these processes use, with shared pages split between them."""
-    return sum(int(re.search(r"^Pss:\s+(\d+)", Path(f"/proc/{p}/smaps_rollup").read_text(), re.M)[1]) for p in pids) / 1024
+    return sum(int(re.search(r"^Pss:\s+(\d+)", text, re.M)[1]) for text in about(pids, "smaps_rollup")) / 1024
 
 
 def quiet_cores(count):
@@ -244,8 +251,8 @@ def watched(pids):
         watcher.join()
 
 
-def compare(title, names, pids, load, rounds):
-    """Loads the servers in turn with `load(port)` and prints the best round of each, and the most memory it used in any of them.
+def compare(title, names, pids, load, rounds, notes=None):
+    """Loads the servers in turn with `load(port)` and prints the best round of each, the most memory it used in any of them, and its note.
 
     Other work on the machine can only make a round worse, so the best one says most about the server.
     """
@@ -258,8 +265,10 @@ def compare(title, names, pids, load, rounds):
             results[port].append((rate, slowest, (cpu(pids[port]) - before) / count * 1e6, max(amounts)))
             # wrk leaves up to 64 requests unfinished. A slow server still works on them, and the next one uses the same cores.
             time.sleep(0.3)
-    print(f"\n{title:28}{'requests/s':>12}{'99% within':>14}{'CPU/request':>14}{'memory':>13}")
+    width = max(28, len(title) + 2)
+    print(f"\n{title:{width}}{'requests/s':>12}{'99% within':>14}{'CPU/request':>14}{'memory':>13}")
     for port, runs in results.items():
         rate = max(r[0] for r in runs)
         slowest, cost = (min(r[i] for r in runs) for i in (1, 2))
-        print(f"{names[port]:28}{rate:12,.0f}{slowest:11.2f} ms{cost:11.1f} us{max(r[3] for r in runs):10.1f} MB", flush=True)
+        note = notes[port] if notes else ""
+        print(f"{names[port]:{width}}{rate:12,.0f}{slowest:11.2f} ms{cost:11.1f} us{max(r[3] for r in runs):10.1f} MB{note}", flush=True)
