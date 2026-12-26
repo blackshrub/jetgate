@@ -45,6 +45,9 @@ const NO_RFC7540_PRIORITIES: u16 = 9;
 const PATIENCE: usize = 1000;
 const MAX_PATIENCE: usize = 50_000;
 
+/// The server may hold as many pieces of bodies as if each had this many bytes, however small they are.
+const SMALL_PIECE: u32 = 32;
+
 /// The PING that finds out when the client has seen that we shut down.
 const SHUTDOWN: [u8; 8] = *b"shutdown";
 
@@ -147,6 +150,8 @@ struct Stream {
     /// The client has sent everything.
     ended: bool,
     wait: Wait,
+    /// Pieces of the body that the server has not read yet.
+    pieces: u32,
 }
 
 impl Stream {
@@ -212,6 +217,8 @@ pub struct Connection {
     first_window: i32,
     /// The streams that wait for room. Those who have waited longest come first.
     queue: Vec<u32>,
+    /// The unread pieces of all bodies together.
+    pieces: u32,
     patience: usize,
     /// How many more streams may end by a reset that the client sent or caused.
     resets: u32,
@@ -259,6 +266,7 @@ impl Connection {
             window: FIRST_WINDOW as i32,
             first_window: FIRST_WINDOW as i32,
             queue: Vec::new(),
+            pieces: 0,
             patience: PATIENCE,
             resets: limits.streams.saturating_mul(4),
             closing: Closing::No,
@@ -275,7 +283,9 @@ impl Connection {
             return Err(error);
         }
         self.earn(4);
-        self.read(bytes, handler).inspect_err(|&error| {
+        let result = self.read(bytes, handler);
+        self.shrink();
+        result.inspect_err(|&error| {
             self.streams.clear();
             self.queue.clear();
             self.write_goaway(self.last, error.code);
@@ -287,7 +297,13 @@ impl Connection {
     pub fn consumed(&mut self, stream: u32, bytes: usize) {
         if let Some(index) = self.find(stream) {
             let held = self.held(&self.streams[index]);
-            self.give_back(index, bytes.min(held as usize) as u32);
+            let bytes = bytes.min(held as usize) as u32;
+            // Nobody counts the pieces that were read, so take their share.
+            let stream = &mut self.streams[index];
+            let read = (stream.pieces as u64 * bytes as u64).div_ceil(held.max(1) as u64) as u32;
+            stream.pieces -= read;
+            self.pieces -= read;
+            self.give_back(index, bytes);
         }
     }
 
@@ -309,7 +325,7 @@ impl Connection {
         }
     }
 
-    /// How much of a body `send` would take now.
+    /// How much of a body `send` would take now. If it is 0, only a `send` that finds no room brings a `writable`.
     pub fn capacity(&self, stream: u32) -> usize {
         self.find(stream).map_or(usize::MAX, |index| self.room(index))
     }
@@ -401,6 +417,13 @@ impl Connection {
         &mut self.output
     }
 
+    /// A connection that waits for its next request holds no buffer for a frame.
+    fn shrink(&mut self) {
+        if self.streams.is_empty() && self.partial.is_empty() {
+            self.partial = Vec::new();
+        }
+    }
+
     fn find(&self, id: u32) -> Option<usize> {
         self.streams.binary_search_by_key(&id, |stream| stream.id).ok()
     }
@@ -420,7 +443,7 @@ impl Connection {
         bytes = rest;
         while !bytes.is_empty() {
             if self.body.left + self.body.padding > 0 {
-                bytes = self.piece(bytes, handler);
+                bytes = self.piece(bytes, handler)?;
             } else if self.partial.is_empty() {
                 let needed = needed(bytes)?;
                 if bytes.len() < needed {
@@ -448,16 +471,21 @@ impl Connection {
     }
 
     /// Passes on what has come of a DATA frame and returns what follows it.
-    fn piece<'a>(&mut self, bytes: &'a [u8], handler: &mut impl Handler) -> &'a [u8] {
+    fn piece<'a>(&mut self, bytes: &'a [u8], handler: &mut impl Handler) -> Result<&'a [u8], Error> {
         let (data, rest) = bytes.split_at(self.body.left.min(bytes.len()));
         self.body.left -= data.len();
         // The stream may be gone since the frame began. Its room was given back then.
-        if !data.is_empty() && self.find(self.body.stream).is_some() {
+        if let Some(index) = self.find(self.body.stream).filter(|_| !data.is_empty()) {
+            self.streams[index].pieces += 1;
+            self.pieces += 1;
+            if self.pieces > self.limits.connection_window / SMALL_PIECE {
+                return Err(error(Code::EnhanceYourCalm, "too many small pieces of bodies"));
+            }
             handler.data(self.body.stream, data, self.body.end && self.body.left == 0);
         }
         let padding = self.body.padding.min(rest.len());
         self.body.padding -= padding;
-        &rest[padding..]
+        Ok(&rest[padding..])
     }
 
     fn frame(&mut self, frame: &[u8], handler: &mut impl Handler) -> Result<(), Error> {
@@ -582,8 +610,8 @@ impl Connection {
         if self.unfinished.is_none() && flags & END_HEADERS != 0 {
             return self.fields(id, end, part, handler);
         }
-        // Fields within the limit take less than this, unless they are written in a very wasteful way.
-        if self.block.len() + part.len() > self.limits.fields as usize {
+        // What is over the limit is still read, as later blocks build on it, and gets a 431. But not without end.
+        if self.block.len() + part.len() > (self.limits.fields as usize).saturating_mul(4) {
             return Err(error(Code::EnhanceYourCalm, "a header block without end"));
         }
         self.block.extend_from_slice(part);
@@ -646,7 +674,7 @@ impl Connection {
         let fields = fields.clone();
         self.earn(4);
         let credit = Credit { open: self.limits.stream_window, free: 0 };
-        self.streams.push(Stream { id, credit, window: self.first_window, left, ended: end, wait: Wait::No });
+        self.streams.push(Stream { id, credit, window: self.first_window, left, ended: end, wait: Wait::No, pieces: 0 });
         handler.request(id, fields, left, end);
         Ok(())
     }
@@ -686,7 +714,12 @@ impl Connection {
             self.wake(handler);
         } else if let Some(index) = self.find(id) {
             let stream = &mut self.streams[index];
-            stream.window = widen(stream.window, step)?;
+            let Ok(window) = widen(stream.window, step) else {
+                let ended = self.remove(index).ended;
+                handler.reset(id);
+                return self.refuse(id, ended, Code::FlowControl);
+            };
+            stream.window = window;
             stream.wake(self.window, handler);
         } else {
             return self.check_opened(id);
@@ -761,9 +794,11 @@ impl Connection {
         let stream = self.streams.remove(index);
         // The room that its body took would be lost for the others.
         self.credit.give_back(self.held(&stream), self.limits.connection_window, 0, &mut self.output);
+        self.pieces -= stream.pieces;
         if stream.wait != Wait::No {
             self.queue.retain(|&id| id != stream.id);
         }
+        self.shrink();
         stream
     }
 
@@ -1284,7 +1319,7 @@ mod tests {
             client.give(&bytes.repeat(900));
             assert_eq!(client.receive(&bytes.repeat(200)).unwrap_err().code, Code::EnhanceYourCalm, "{bytes:?}");
         }
-        for (part, times) in [(&[0x82; 1000][..], 5), (&[], 2000)] {
+        for (part, times) in [(&[0x82; 1000][..], 20), (&[], 2000)] {
             let mut client = Client::new(LIMITS);
             client.give(&frame(HEADERS, END_STREAM, 1, &[0x82]));
             assert_eq!(client.receive(&frame(CONTINUATION, 0, 1, part).repeat(times)).unwrap_err().code, Code::EnhanceYourCalm);
@@ -1324,6 +1359,65 @@ mod tests {
         let mut client = Client::new(LIMITS);
         let failed = (1..999).step_by(2).find(|&stream| client.receive(&frame(HEADERS, 5, stream, &[0x82])).is_err());
         assert_eq!(failed, Some(81));
+    }
+
+    #[test]
+    fn a_window_that_is_too_large_ends_its_stream() {
+        let mut client = Client::new(LIMITS);
+        client.open(1, "GET", &[]);
+        client.open(3, "GET", &[]);
+        client.give(&window_update(1, MAX_WINDOW));
+        assert_eq!(client.log.0.last().unwrap(), "reset 1");
+        assert!(client.server.output().ends_with(&frame(RST_STREAM, 0, 1, &(Code::FlowControl as u32).to_be_bytes())));
+        assert!(client.server.find(3).is_some());
+    }
+
+    #[test]
+    fn refuses_long_fields_in_many_frames() {
+        let mut client = Client::new(LIMITS);
+        let values: Vec<String> = ('a'..='j').map(|letter| letter.to_string().repeat(1000)).collect();
+        let mut fields = vec![(":method", "GET"), (":scheme", "https"), (":authority", "a.example"), (":path", "/")];
+        fields.extend(values.iter().map(|value| ("x-long", value.as_str())));
+        let block = client.block(&fields);
+        client.give(&frame(HEADERS, END_STREAM, 1, &block[..3000]));
+        client.give(&frame(CONTINUATION, 0, 1, &block[3000..6000]));
+        client.give(&frame(CONTINUATION, END_HEADERS, 1, &block[6000..]));
+        assert!(client.output().concat().contains("431"));
+        assert!(client.log.0.is_empty());
+        // The last of the fields is in the table now, so this block only names its place.
+        client.open(3, "GET", &fields[13..]);
+        assert_eq!(client.log.0, ["request 3 GET None true"]);
+    }
+
+    #[test]
+    fn small_pieces_have_to_be_read() {
+        let piece = frame(DATA, 0, 1, b"hello");
+        let mut client = Client::new(LIMITS);
+        client.open(1, "POST", &[]);
+        for together in [1, 100] {
+            for _ in 0..10_000 / together {
+                client.give(&piece.repeat(together));
+                client.server.consumed(1, 5 * together);
+            }
+        }
+        assert_eq!(client.server.pieces, 0);
+        client.give(&piece.repeat(3000));
+        client.give(&frame(RST_STREAM, 0, 1, &(Code::Cancel as u32).to_be_bytes()));
+        assert_eq!(client.server.pieces, 0);
+
+        client.open(3, "POST", &[]);
+        let error = client.receive(&frame(DATA, 0, 3, b"hello").repeat(10_000)).unwrap_err();
+        assert_eq!(error, super::error(Code::EnhanceYourCalm, "too many small pieces of bodies"));
+    }
+
+    #[test]
+    fn an_idle_connection_keeps_no_buffer() {
+        let mut client = Client::new(LIMITS);
+        let request = client.request(1, "GET", &[]);
+        client.give(&request[..20]);
+        client.give(&request[20..]);
+        client.server.respond(1, 200, NONE, true);
+        assert_eq!(client.server.partial.capacity(), 0);
     }
 
     #[test]

@@ -78,10 +78,15 @@ impl App {
     }
 }
 
-/// Sends the next piece of an answer. True if it was the last one.
+/// Sends the next piece of an answer. True if it was the last one. Only `/echo` and `/early` do not wait for the whole request.
 fn answer(connection: &mut Connection, stream: u32, request: &mut Request, ready: &mut Vec<u32>) -> bool {
     let path = request.fields.get(b":path").unwrap_or_default();
     let echo = path == b"/echo";
+    if !(request.ended || echo || path == b"/early") {
+        connection.consumed(stream, request.body.len());
+        request.body.clear();
+        return false;
+    }
     let status = path.strip_prefix(b"/status/").and_then(|code| std::str::from_utf8(code).ok()?.parse().ok());
     let status = status.filter(|code| (200..600).contains(code)).unwrap_or(200);
     let text = format!("hello {}\n", String::from_utf8_lossy(path));
