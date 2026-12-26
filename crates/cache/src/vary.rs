@@ -3,7 +3,7 @@ use crate::{Settings, heads};
 use std::sync::Arc;
 
 /// What tells the forms of one page apart: the names from `Vary`, and what this request says to them.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Form {
     /// None: the page has one form for all.
     pub names: Option<Arc<[u8]>>,
@@ -43,6 +43,12 @@ pub fn text(names: &[u8], request: &[u8]) -> Vec<u8> {
 
 /// Spaces, and how the values are spread over lines, make no difference. Neither do capital letters where the
 /// standard says so, nor the order of `Accept-Encoding`.
+/// The same, but as the request says it. Equal words mean equal forms, and to compare them is much faster.
+pub fn words<'a>(names: &'a [u8], request: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    let of = move |name: &'a [u8]| [name].into_iter().chain(heads::values(request, name));
+    names.split(|byte| *byte == b',').flat_map(of)
+}
+
 fn add<'a>(text: &mut Vec<u8>, name: &[u8], items: impl Iterator<Item = &'a [u8]>) {
     if !name.starts_with(b"accept") {
         return items.for_each(|item| text.extend(item.iter().chain(b",")));

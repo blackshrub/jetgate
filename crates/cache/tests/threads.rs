@@ -54,7 +54,7 @@ impl Worker<'_> {
                 Found::Renew { fill, .. } => return self.fill(page, fill),
                 Found::Wait(mut ticket) => {
                     let (wake, woken) = mpsc::channel();
-                    ticket.on_end(move || wake.send(()).unwrap());
+                    ticket.on_news(move || wake.send(()).unwrap());
                     woken.recv_timeout(Duration::from_secs(20)).expect("a lost waiter");
                     self.waits += 1;
                     ticket.again(self.now())

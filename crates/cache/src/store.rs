@@ -1,13 +1,13 @@
 use crate::fill::{Fill, Job};
 use crate::room::{Budget, Room};
 use crate::settings::millis;
-use crate::shard::{Id, Look, Note, Oldest, Shard};
+use crate::shard::{Changes, Id, Look, Note, Oldest, Shard};
 use crate::stored::Stored;
 use crate::vary::{self, Form};
 use crate::wait::{End, Fetching, Ticket};
 use crate::{Settings, Stale, rules};
 use std::hash::{BuildHasher, RandomState};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -24,6 +24,7 @@ pub struct Inner {
     pub page_limit: u64,
     mixer: RandomState,
     parts: Box<[Part]>,
+    changes: Box<[Arc<Changes>]>,
     lanes: Box<[Lane]>,
     hand: AtomicUsize,
     serial: AtomicU64,
@@ -94,6 +95,15 @@ pub struct Errand {
     pub head: Box<[u8]>,
 }
 
+/// What is known about a page that is fetched now.
+struct Task {
+    form: u64,
+    old: Option<Arc<Stored>>,
+    regular: bool,
+    /// The last answer for it could not be kept.
+    alone: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum How {
     First,
@@ -116,12 +126,27 @@ impl Store {
         let parts = (bytes >> 20).clamp(1, 256).next_power_of_two() as usize;
         let notes = (bytes as usize / parts / 4096).clamp(64, 1 << 16) / 4 * 4;
         let budget = Budget::new(bytes);
-        let all = (0..parts).map(|_| Part(RwLock::new(Shard::new(budget.clone(), notes)))).collect();
+        let changes: Box<[_]> = (0..parts).map(|_| Arc::<Changes>::default()).collect();
+        let all = changes.iter().map(|changes| Part(RwLock::new(Shard::new(budget.clone(), changes.clone(), notes)))).collect();
         let lanes = (0..LANES).map(|_| Lane::default()).collect();
         // The tables of the store itself. Never given back.
         std::mem::forget(budget.take(((size_of::<Part>() + notes * size_of::<Note>()) * parts + LANES * size_of::<Lane>()) as u64));
         let (hand, serial) = (AtomicUsize::new(0), AtomicU64::new(0));
-        Self(Arc::new(Inner { budget, idle: millis(idle), page_limit: page, mixer: RandomState::new(), parts: all, lanes, hand, serial }))
+        let (idle, mixer) = (millis(idle), RandomState::new());
+        Self(Arc::new(Inner { budget, idle, page_limit: page, mixer, parts: all, changes, lanes, hand, serial }))
+    }
+
+    pub(crate) fn number(&self, key: &[u8]) -> u64 {
+        self.0.mixer.hash_one(key)
+    }
+
+    /// Another number than before: something has changed in the part that holds this key.
+    pub(crate) fn changes(&self, number: u64) -> u64 {
+        self.0.changes[self.0.place(number)].0.load(Acquire)
+    }
+
+    pub(crate) fn count_hit(&self) {
+        self.0.lane().hits.fetch_add(1, Relaxed);
     }
 
     /// The one question for every request.
@@ -144,7 +169,8 @@ impl Store {
         }
         let errand = self.errand(ask, self.0.mixer.hash_one(ask.key));
         let mut shard = self.0.part(errand.number).write();
-        errand.start(&mut shard, 0, None, false, now)
+        let alone = shard.note(errand.number, now, errand.store.idle).alone;
+        errand.start(&mut shard, Task { form: 0, old: None, regular: false, alone }, now)
     }
 
     fn errand(&self, ask: &Ask, number: u64) -> Errand {
@@ -231,8 +257,12 @@ impl Part {
 
 impl Inner {
     /// Other bits than the table inside uses.
+    fn place(&self, number: u64) -> usize {
+        (number >> 40) as usize & (self.parts.len() - 1)
+    }
+
     pub fn part(&self, number: u64) -> &Part {
-        &self.parts[(number >> 40) as usize & (self.parts.len() - 1)]
+        &self.parts[self.place(number)]
     }
 
     pub fn lane(&self) -> &Lane {
@@ -330,7 +360,8 @@ impl Errand {
         if old.is_none() && matches!(how, How::First | How::New) {
             note.count = note.count.saturating_add(1);
         }
-        let (count, alone) = (u32::from(note.count), note.alone || how == How::Alone);
+        let (count, noted) = (u32::from(note.count), note.alone);
+        let alone = noted || how == How::Alone;
         let together = self.settings.together.map(millis);
         let running = shard.running((self.number, form.number));
         let running = running.filter(|fetching| now.saturating_sub(fetching.since) <= together.unwrap_or(u64::MAX)).cloned();
@@ -349,17 +380,18 @@ impl Errand {
             return Found::Fetch(Fill::nothing());
         }
         let (usable, regular) = (usable.is_some(), count > uses);
-        let fill = self.start(&mut shard, form.number, old.clone(), regular, now);
+        let fill = self.start(&mut shard, Task { form: form.number, old: old.clone(), regular, alone: noted }, now);
         match old {
             Some(old) => Found::Renew { old, usable, fill },
             None => Found::Fetch(fill),
         }
     }
 
-    fn start(self, shard: &mut Shard, form: u64, old: Option<Arc<Stored>>, regular: bool, now: u64) -> Fill {
+    fn start(self, shard: &mut Shard, task: Task, now: u64) -> Fill {
+        let Task { form, old, regular, alone } = task;
         let place = (self.number, form, self.store.serial.fetch_add(1, Relaxed));
         let fetching = Fetching::new(self.key.clone(), now);
         shard.fetching.insert(place, fetching.clone());
-        Fill::new(Job { errand: self, place, fetching, old, regular, draft: None })
+        Fill::new(Job { errand: self, place, fetching, old, regular, alone, draft: None })
     }
 }

@@ -3,9 +3,11 @@
 //!
 //! It does no input or output and has no clock: every call gets `now`, in milliseconds since 1970.
 #![forbid(unsafe_code)]
+mod coming;
 mod dates;
 mod fill;
 pub mod heads;
+mod near;
 mod room;
 mod rules;
 mod settings;
@@ -15,7 +17,9 @@ mod stored;
 mod vary;
 mod wait;
 
+pub use coming::{Coming, More};
 pub use fill::Fill;
+pub use near::{Held, Look, Near};
 pub use settings::{Settings, Stale};
 pub use store::{Ask, Found, Numbers, Store};
 pub use stored::Stored;

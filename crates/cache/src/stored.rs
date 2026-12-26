@@ -14,7 +14,7 @@ pub struct Stored {
 }
 
 /// All but the body.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct Front {
     status: u16,
     head: Vec<u8>,
@@ -37,12 +37,12 @@ pub(crate) struct Body {
 
 impl Stored {
     pub fn status(&self) -> u16 {
-        self.front.status
+        self.front.status()
     }
 
     /// Lines `name: value\r\n`, ready to send, with the right `Content-Length`. `Age` is missing: see `age`.
     pub fn head(&self) -> &[u8] {
-        &self.front.head
+        self.front.head()
     }
 
     pub fn pieces(&self) -> &[Arc<[u8]>] {
@@ -65,7 +65,7 @@ impl Stored {
     }
 
     pub fn is_fresh(&self, now: u64) -> bool {
-        self.since(now) < self.front.life.fresh
+        self.front.is_fresh(now)
     }
 
     pub fn etag(&self) -> Option<&[u8]> {
@@ -83,7 +83,7 @@ impl Stored {
 
     /// Seconds since the application made it, for the header `Age`.
     pub fn age(&self, now: u64) -> u64 {
-        self.front.older + self.since(now) / 1000
+        self.front.age(now)
     }
 
     /// What it takes in the store.
@@ -92,11 +92,7 @@ impl Stored {
     }
 
     pub(crate) fn good_enough(&self, why: Stale, settings: &Settings, now: u64) -> bool {
-        self.front.life.good_enough(why, self.since(now), settings)
-    }
-
-    fn since(&self, now: u64) -> u64 {
-        now.saturating_sub(self.front.came)
+        self.front.life.good_enough(why, self.front.since(now), settings)
     }
 }
 
@@ -109,6 +105,26 @@ impl Front {
         let accel = heads::value(lines, "x-accel-expires").map(Into::into);
         let (head, life, names) = (heads::lasting(lines), life.unwrap_or_default(), names.unwrap_or_default());
         (Self { status, head, names, came: now, older: rules::age(lines), life, accel }, keep)
+    }
+
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub fn head(&self) -> &[u8] {
+        &self.head
+    }
+
+    pub fn is_fresh(&self, now: u64) -> bool {
+        self.since(now) < self.life.fresh
+    }
+
+    pub fn age(&self, now: u64) -> u64 {
+        self.older + self.since(now) / 1000
+    }
+
+    fn since(&self, now: u64) -> u64 {
+        now.saturating_sub(self.came)
     }
 
     /// All lines after an answer 304, which carries only what has changed.

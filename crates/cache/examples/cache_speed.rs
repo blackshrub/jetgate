@@ -1,5 +1,5 @@
 //! Prints how long one hit takes: for one page that all threads want, and for many pages.
-use cache::{Ask, Found, Settings, Store};
+use cache::{Ask, Found, Look, Near, Settings, Store};
 use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -26,16 +26,20 @@ impl Site {
         site
     }
 
+    fn ask<'a>(&'a self, key: &'a str) -> Ask<'a> {
+        Ask { method: "GET", key: key.as_bytes(), head: HEAD, settings: &self.settings }
+    }
+
     fn find(&self, key: &str) -> Found {
-        self.store.find(&Ask { method: "GET", key: key.as_bytes(), head: HEAD, settings: &self.settings }, 1)
+        self.store.find(&self.ask(key), 1)
     }
 
     fn hits(&self, start: usize, pages: usize, time: Duration) -> f64 {
-        let (begin, mut hits) = (Instant::now(), 0);
+        let (begin, mut hits, near) = (Instant::now(), 0, Near::<()>::default());
         while begin.elapsed() < time {
             for step in 0..1000 {
                 let key = &self.keys[(start + (hits + step) * 7919) % pages];
-                assert!(matches!(self.find(key), Found::Fresh(_)));
+                assert!(matches!(near.find(&self.store, &self.ask(key), 1), Look::Near(_) | Look::Far(Found::Fresh(_))));
             }
             hits += 1000;
         }

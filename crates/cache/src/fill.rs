@@ -1,11 +1,11 @@
-use crate::Stale;
-use crate::heads;
+use crate::coming::{Coming, Growing};
 use crate::room::{PAGE, PIECE, Room};
 use crate::shard::{New, Place};
 use crate::store::Errand;
 use crate::stored::{Body, Front, Stored};
 use crate::vary::Form;
 use crate::wait::{End, Fetching};
+use crate::{Stale, heads};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -23,6 +23,8 @@ pub struct Job {
     pub old: Option<Arc<Stored>>,
     /// It was here before, not long ago.
     pub regular: bool,
+    /// The last answer could not be kept.
+    pub alone: bool,
     pub draft: Option<Draft>,
 }
 
@@ -35,7 +37,13 @@ pub struct Draft {
     length: u64,
     /// What the application said.
     expected: Option<u64>,
+    /// The same page for those who send it while it comes in.
+    growing: Option<Arc<Growing>>,
 }
+
+/// Pages in smaller pieces than this are put together in larger ones.
+const SMALL: u64 = 16 * 1024;
+const LARGE: usize = 64 * 1024;
 
 impl Fill {
     pub(crate) fn new(job: Job) -> Self {
@@ -46,19 +54,32 @@ impl Fill {
         Self { job: None }
     }
 
+    /// Whether the answer will probably be kept. If not, the request goes to the application best as the visitor sent it.
+    pub fn is_likely(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| !job.alone)
+    }
+
+    /// The page as the others see it who send it already. Nothing before its head is here, or if nobody knows its length.
+    pub fn coming(&self) -> Option<Coming> {
+        self.job.as_ref()?.draft.as_ref()?.growing.clone().map(Coming::new)
+    }
+
     /// The head of the final answer, as `name: value\r\n`. False: the page is not kept, and nobody waits for it any more.
     pub fn head(&mut self, status: u16, lines: &[u8], now: u64) -> bool {
         let Some(job) = &mut self.job else { return false };
         job.draft = job.draft(status, lines, now);
-        let kept = job.draft.is_some();
-        if !kept {
+        let Some(draft) = &job.draft else {
             // After an error one tries at a time. All at once would not help an application in trouble.
             self.end(if status < 500 { End::NotKept } else { End::GivenUp });
+            return false;
+        };
+        if let Some(growing) = &draft.growing {
+            job.fetching.show(growing.clone());
         }
-        kept
+        true
     }
 
-    /// The next piece of the body. False: the page is not kept.
+    /// The next piece of the body. False: the page is not kept, and nobody else sends it.
     pub fn piece(&mut self, piece: Arc<[u8]>, now: u64) -> bool {
         let Some(job) = &mut self.job else { return false };
         let kept = job.add(piece, now).is_some();
@@ -74,9 +95,12 @@ impl Fill {
         if draft.expected.is_some_and(|length| length != draft.length) {
             return None;
         }
-        let Draft { mut front, form, room, pieces, body, length, .. } = draft;
+        let Draft { mut front, form, room, pieces, body, length, growing, .. } = draft;
+        if let Some(growing) = growing {
+            growing.finish(true);
+        }
         front.finish(length);
-        let body = Arc::new(Body { pieces: pieces.into(), length, room: Some(body) });
+        let body = Arc::new(Body { pieces: tidy(pieces, length), length, room: Some(body) });
         let stored = Arc::new(Stored { front, body, room: Some(room) });
         self.job.take()?.keep(stored.clone(), form, now).then_some(stored)
     }
@@ -139,19 +163,37 @@ impl Job {
         }
         let form = store.numbered(front.form(&errand.head));
         let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
-        let room = if bytes <= store.page_limit { store.make_room(bytes, now)? } else { return None };
-        Some(Draft { front, form, room, pieces: Vec::new(), body: store.budget.take(0)?, length: 0, expected })
+        // With a known length there is room for all of it from the start, so that nothing can stop those who send it already.
+        let all = expected.map_or(0, |length| length + PIECE * (1 + length / LARGE as u64));
+        if bytes + all > store.page_limit {
+            return None;
+        }
+        let (room, body) = (store.make_room(bytes, now)?, store.make_room(all, now)?);
+        let growing = expected.map(|length| Growing::new(front.clone(), form.clone(), length));
+        Some(Draft { front, form, room, pieces: Vec::new(), body, length: 0, expected, growing })
     }
 
     /// None: too large, no room, or somebody ended this fetch.
     fn add(&mut self, piece: Arc<[u8]>, now: u64) -> Option<()> {
         let (store, draft) = (&self.errand.store, self.draft.as_mut()?);
-        let bytes = piece.len() as u64 + PIECE;
-        if self.fetching.is_over() || draft.room.bytes() + draft.body.bytes() + bytes > store.page_limit {
-            return None;
+        let (bytes, is_over) = (piece.len() as u64, self.fetching.is_over());
+        draft.length += bytes;
+        match (&draft.growing, draft.expected) {
+            (Some(growing), Some(expected)) => {
+                // Two hold it here: the draft, and the fetch that it was shown to.
+                let is_sent = Arc::strong_count(growing) > 2;
+                if draft.length > expected || is_over && !is_sent {
+                    return None;
+                }
+                growing.add(piece.clone());
+            }
+            _ => {
+                if is_over || draft.room.bytes() + draft.body.bytes() + bytes + PIECE > store.page_limit {
+                    return None;
+                }
+                draft.body.join(store.make_room(bytes + PIECE, now)?);
+            }
         }
-        draft.body.join(store.make_room(bytes, now)?);
-        draft.length += piece.len() as u64;
         draft.pieces.push(piece);
         Some(())
     }
@@ -173,6 +215,9 @@ impl Job {
     }
 
     fn leave(self, end: End) {
+        if let Some(growing) = self.draft.as_ref().and_then(|draft| draft.growing.as_ref()) {
+            growing.finish(false);
+        }
         let (number, form, _) = self.place;
         let store = &self.errand.store;
         let mut shard = store.part(number).write();
@@ -187,4 +232,13 @@ impl Job {
         drop(gone);
         self.fetching.finish(end);
     }
+}
+
+/// Puts small pieces together, so that nobody has to send many of them.
+fn tidy(pieces: Vec<Arc<[u8]>>, length: u64) -> Box<[Arc<[u8]>]> {
+    if pieces.len() < 2 || length / pieces.len() as u64 >= SMALL {
+        return pieces.into();
+    }
+    let whole = pieces.concat();
+    whole.chunks(LARGE).map(Into::into).collect()
 }

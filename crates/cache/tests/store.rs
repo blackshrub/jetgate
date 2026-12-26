@@ -34,7 +34,7 @@ fn one_takes_over_when_a_fetch_is_given_up() {
     drop(fill);
     assert_eq!((one.count(), two.count(), site.store.numbers().pages), (1, 1, 0));
     let late = Calls::default();
-    second.on_end(late.hook());
+    second.on_news(late.hook());
     assert_eq!(late.count(), 1, "it is over already");
     let first = first.again(NOW);
     assert_eq!((kind(&first), kind(&second.again(NOW))), ("fetch", "wait"));
@@ -227,7 +227,7 @@ fn a_broken_hook_does_not_leave_the_others_asleep() {
     let site = Site::new(1 << 20, |_| ());
     let fill = site.fetch("/", "", NOW);
     let Found::Wait(mut broken) = site.ask("/", "", NOW) else { panic!() };
-    broken.on_end(|| std::panic::resume_unwind(Box::new("broken")));
+    broken.on_news(|| std::panic::resume_unwind(Box::new("broken")));
     let (_ticket, calls) = site.wait("/", NOW);
     drop(fill);
     assert_eq!(calls.count(), 1);

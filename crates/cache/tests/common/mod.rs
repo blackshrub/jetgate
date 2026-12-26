@@ -35,7 +35,7 @@ impl Site {
     pub fn wait(&self, key: &str, now: u64) -> (Ticket, Calls) {
         let Found::Wait(mut ticket) = self.ask(key, "", now) else { panic!("{key}: no need to wait") };
         let calls = Calls::default();
-        ticket.on_end(calls.hook());
+        ticket.on_news(calls.hook());
         (ticket, calls)
     }
 

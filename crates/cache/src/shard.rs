@@ -6,7 +6,7 @@ use crate::wait::Fetching;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::Release};
 
 /// The numbers of the key and of the form.
 pub type Id = (u64, u64);
@@ -74,8 +74,14 @@ pub struct Note {
     at: u64,
 }
 
+/// Grows with every page that comes or goes. On a cache line of its own, because all threads read it all the time.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct Changes(pub AtomicU64);
+
 pub struct Shard {
     budget: Arc<Budget>,
+    changes: Arc<Changes>,
     entries: HashMap<u64, Entry, BuildHasherDefault<AsIs>>,
     /// First the newcomers, which nobody has asked for again, then the regulars. The least recently used stands first.
     order: [BTreeSet<Place>; 2],
@@ -107,9 +113,10 @@ impl Page {
 
 impl Shard {
     /// The number of notes is a multiple of four.
-    pub fn new(budget: Arc<Budget>, notes: usize) -> Self {
+    pub fn new(budget: Arc<Budget>, changes: Arc<Changes>, notes: usize) -> Self {
         let notes = vec![Note::default(); notes].into();
-        Self { budget, entries: HashMap::default(), order: Default::default(), fetching: BTreeMap::new(), notes, pages: 0 }
+        let (entries, order, fetching) = (HashMap::default(), Default::default(), BTreeMap::new());
+        Self { budget, changes, entries, order, fetching, notes, pages: 0 }
     }
 
     pub fn look(&self, number: u64, key: &[u8], form: &Form) -> Look<'_> {
@@ -143,6 +150,7 @@ impl Shard {
         let empty = || Entry { key, names: form.names, pages: Vec::with_capacity(1) };
         self.entries.entry(id.0).or_insert_with(empty).pages.push(page);
         self.pages += 1;
+        self.changes.0.fetch_add(1, Release);
     }
 
     fn page(&mut self, id: Id) -> Option<&mut Page> {
@@ -161,6 +169,7 @@ impl Shard {
             self.budget.newcomers.fetch_sub(page.stored.bytes(), Relaxed);
         }
         self.pages -= 1;
+        self.changes.0.fetch_add(1, Release);
         Some(page)
     }
 

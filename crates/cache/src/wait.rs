@@ -1,10 +1,7 @@
 //! One fetches a page, the others wait for it.
+use crate::coming::{self, Coming, Growing, Hooks};
 use crate::store::{Errand, Found};
-use std::collections::BTreeMap;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
-type Hook = Box<dyn FnOnce() + Send>;
 
 /// How a fetch ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +24,9 @@ pub struct Fetching {
 #[derive(Default)]
 struct State {
     end: Option<End>,
-    hooks: BTreeMap<u64, Hook>,
-    last: u64,
+    /// The page, once it can be sent while it comes in.
+    page: Option<Arc<Growing>>,
+    hooks: Hooks,
 }
 
 impl Fetching {
@@ -44,17 +42,23 @@ impl Fetching {
         self.state().end.is_some()
     }
 
-    /// The hooks are called without any lock, so they may use the store.
     pub fn finish(&self, end: End) {
         let hooks = {
             let mut state = self.state();
             state.end.get_or_insert(end);
-            std::mem::take(&mut state.hooks)
+            state.hooks.take()
         };
-        for hook in hooks.into_values() {
-            // One broken hook must not leave the others asleep.
-            let _ = catch_unwind(AssertUnwindSafe(hook));
-        }
+        coming::call(hooks);
+    }
+
+    /// Those who wait can send this from now on.
+    pub fn show(&self, page: Arc<Growing>) {
+        let hooks = {
+            let mut state = self.state();
+            state.page = Some(page);
+            state.hooks.take()
+        };
+        coming::call(hooks);
     }
 }
 
@@ -74,24 +78,31 @@ impl Ticket {
         Self { errand, call: Call { fetching, hook: None } }
     }
 
-    /// Calls the hook once, from any thread, when the page is there or the fetch was given up. If that is so already,
-    /// it is called right now. It takes the place of an earlier hook, and is forgotten when the ticket is dropped.
-    pub fn on_end(&mut self, hook: impl FnOnce() + Send + 'static) {
+    /// Calls the hook once, from any thread, when the page is there, or its first part, or when the fetch was given up. If
+    /// that is so already, it is called right now. It takes the place of an earlier hook, and is forgotten when the ticket
+    /// is dropped.
+    pub fn on_news(&mut self, hook: impl FnOnce() + Send + 'static) {
         self.call.cancel();
         let mut state = self.call.fetching.state();
-        if state.end.is_some() {
+        if state.end.is_some() || state.page.is_some() {
             drop(state);
             return hook();
         }
-        state.last += 1;
-        let number = state.last;
-        state.hooks.insert(number, Box::new(hook));
-        self.call.hook = Some(number);
+        self.call.hook = Some(state.hooks.add(Box::new(hook)));
+    }
+
+    /// The page, if it is on its way and right for this request too.
+    pub fn coming(&self, now: u64) -> Option<Coming> {
+        let page = self.call.fetching.state().page.clone();
+        page.filter(|page| page.fits(&self.errand.head, now)).map(Coming::new)
     }
 
     /// Asks again for the same page.
     pub fn again(self, now: u64) -> Found {
-        let alone = self.call.fetching.state().end == Some(End::NotKept);
+        let state = self.call.fetching.state();
+        // A page that is on its way and was not taken is another one than this visitor wants.
+        let alone = state.end == Some(End::NotKept) || state.end.is_none() && state.page.is_some();
+        drop(state);
         self.errand.again(alone, now)
     }
 }
@@ -99,7 +110,7 @@ impl Ticket {
 impl Call {
     fn cancel(&mut self) {
         if let Some(number) = self.hook.take() {
-            let hook = self.fetching.state().hooks.remove(&number);
+            let hook = self.fetching.state().hooks.remove(number);
             drop(hook);
         }
     }
