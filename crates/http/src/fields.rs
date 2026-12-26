@@ -1,33 +1,75 @@
 //! Header fields, and the rules that the requests of HTTP/2 and HTTP/3 have in common.
 
 /// Header fields in one piece of memory, in the order they came. Whoever fills it limits the size.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Fields {
-    text: Vec<u8>,
-    /// Where the name and where the value of each field ends. The next field starts there.
-    ends: Vec<(u32, u32)>,
+    /// Names and values, one field after the other.
+    pub(crate) text: Vec<u8>,
+    pub(crate) sizes: Vec<Size>,
+}
+
+/// How long a field is. It starts where the one before it ends, so a row of fields can be copied as it is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Size {
+    pub name: u32,
+    pub value: u32,
+    /// The entry in the tables of a decoder that the field came from, or 0.
+    pub entry: u32,
+    pub kind: Kind,
+}
+
+/// What `check_field` found. The table of a decoder remembers it, so the text of a field that comes again is not read again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Kind {
+    /// Not checked yet, or wrong.
+    #[default]
+    Unchecked,
+    Method,
+    Scheme,
+    Authority,
+    Path,
+    Protocol,
+    Host,
+    Length,
+    Cookie,
+    /// It is good, and the rest of the request does not matter for it.
+    Other,
+}
+
+impl Size {
+    pub fn both(&self) -> usize {
+        self.name as usize + self.value as usize
+    }
+}
+
+impl PartialEq for Fields {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
 }
 
 impl Fields {
     /// With room for a head, which would otherwise be copied each time it grows.
     pub(crate) fn with_capacity(text: usize, fields: usize) -> Self {
-        Self { text: Vec::with_capacity(text), ends: Vec::with_capacity(fields) }
+        Self { text: Vec::with_capacity(text), sizes: Vec::with_capacity(fields) }
     }
 
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
+        self.add(name, value, 0, Kind::Unchecked);
+    }
+
+    pub(crate) fn add(&mut self, name: &[u8], value: &[u8], entry: u32, kind: Kind) {
         self.text.extend_from_slice(name);
-        let name_end = self.text.len() as u32;
         self.text.extend_from_slice(value);
-        self.ends.push((name_end, self.text.len() as u32));
+        self.sizes.push(Size { name: name.len() as u32, value: value.len() as u32, entry, kind });
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + Clone {
-        let mut start = 0;
-        self.ends.iter().map(move |&(name_end, end)| {
-            let (name_end, end) = (name_end as usize, end as usize);
-            let field = (&self.text[start..name_end], &self.text[name_end..end]);
-            start = end;
-            field
+        let mut rest = &self.text[..];
+        self.sizes.iter().map(move |size| {
+            let (field, others) = rest.split_at(size.both());
+            rest = others;
+            field.split_at(size.name as usize)
         })
     }
 
@@ -37,30 +79,32 @@ impl Fields {
     }
 
     pub fn len(&self) -> usize {
-        self.ends.len()
+        self.sizes.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.ends.is_empty()
+        self.sizes.is_empty()
     }
 
     pub fn clear(&mut self) {
         self.text.clear();
-        self.ends.clear();
+        self.sizes.clear();
     }
 
     /// The size as the limits of the protocols count it (RFC 9113, 6.5.2).
     pub fn size(&self) -> usize {
-        self.text.len() + 32 * self.ends.len()
+        self.text.len() + 32 * self.sizes.len()
     }
 
-    /// Makes one field of all that have this name, at the end of the list.
-    fn join(&mut self, name: &[u8], between: &[u8]) {
+    /// Makes one field of all that have this name, at the end of the list. The first of them has the number `first`.
+    fn join(&mut self, first: usize, name: &[u8], between: &[u8]) {
         let joined = self.text.len();
         self.text.extend_from_slice(name);
-        let (mut start, mut kept, mut kept_end) = (0, 0, 0);
-        for i in 0..self.ends.len() {
-            let (name_end, end) = (self.ends[i].0 as usize, self.ends[i].1 as usize);
+        let mut start = self.sizes[..first].iter().map(Size::both).sum();
+        let (mut kept, mut kept_end) = (first, start);
+        for i in first..self.sizes.len() {
+            let size = self.sizes[i];
+            let (name_end, end) = (start + size.name as usize, start + size.both());
             if &self.text[start..name_end] == name {
                 if self.text.len() > joined + name.len() {
                     self.text.extend_from_slice(between);
@@ -68,17 +112,16 @@ impl Fields {
                 self.text.extend_from_within(name_end..end);
             } else {
                 self.text.copy_within(start..end, kept_end);
-                let moved = start - kept_end;
-                self.ends[kept] = ((name_end - moved) as u32, (end - moved) as u32);
-                (kept, kept_end) = (kept + 1, end - moved);
+                self.sizes[kept] = size;
+                (kept, kept_end) = (kept + 1, kept_end + size.both());
             }
             start = end;
         }
-        let end = kept_end + self.text.len() - joined;
+        let both = self.text.len() - joined;
         self.text.copy_within(joined.., kept_end);
-        self.text.truncate(end);
-        self.ends.truncate(kept);
-        self.ends.push(((kept_end + name.len()) as u32, end as u32));
+        self.text.truncate(kept_end + both);
+        self.sizes.truncate(kept);
+        self.sizes.push(Size { name: name.len() as u32, value: (both - name.len()) as u32, entry: 0, kind: Kind::Unchecked });
     }
 }
 
@@ -104,63 +147,62 @@ static NAME: [bool; 256] = {
 /// the list. What passes can go to an application that speaks HTTP/1.1: no part of it can be taken for the end of a line.
 pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Option<u64>, Invalid> {
     let [mut method, mut scheme, mut authority, mut path, mut protocol, mut host] = [None; 6];
-    let (mut length, mut cookies, mut regular) = (None, 0, false);
-    check_controls(fields)?;
-    for (name, value) in fields.iter() {
-        if let [b':', pseudo @ ..] = name {
-            let place = match pseudo {
-                b"method" => &mut method,
-                b"scheme" => &mut scheme,
-                b"authority" => &mut authority,
-                b"path" => &mut path,
-                b"protocol" if extended_connect => &mut protocol,
-                _ => return Err(Invalid("unknown pseudo field")),
-            };
-            if regular {
-                return Err(Invalid("pseudo field after other fields"));
-            }
-            if value.is_empty() || !value.iter().all(u8::is_ascii_graphic) {
-                return Err(Invalid("wrong value of a pseudo field"));
-            }
-            if place.replace(value).is_some() {
-                return Err(Invalid("pseudo field twice"));
-            }
+    let (mut length, mut cookies, mut first_cookie, mut regular, mut end) = (None, 0, 0, false, 0);
+    for (i, size) in fields.sizes.iter().enumerate() {
+        let start = end;
+        end += size.both();
+        // Most fields are of this kind, so their text is not even touched.
+        if size.kind == Kind::Other {
+            regular = true;
             continue;
         }
-        regular = true;
-        check_field(name, value)?;
-        let twice = match name {
-            b"host" => host.replace(value).is_some(),
-            b"content-length" => length.replace(number(value).ok_or(Invalid("wrong content-length"))?).is_some(),
-            b"cookie" => {
-                cookies += 1;
-                false
+        let (name, value) = fields.text[start..end].split_at(size.name as usize);
+        let kind = if size.kind == Kind::Unchecked { check_field(name, value)? } else { size.kind };
+        let place = match kind {
+            Kind::Method => &mut method,
+            Kind::Scheme => &mut scheme,
+            Kind::Authority => &mut authority,
+            Kind::Path => &mut path,
+            Kind::Protocol if extended_connect => &mut protocol,
+            Kind::Protocol => return Err(Invalid("unknown pseudo field")),
+            _ => {
+                regular = true;
+                let twice = match kind {
+                    Kind::Host => host.replace(value).is_some(),
+                    Kind::Length => length.replace(number(value).ok_or(Invalid("wrong content-length"))?).is_some(),
+                    Kind::Cookie => {
+                        first_cookie = if cookies == 0 { i } else { first_cookie };
+                        cookies += 1;
+                        false
+                    }
+                    _ => false,
+                };
+                if twice {
+                    return Err(Invalid("host or content-length twice"));
+                }
+                continue;
             }
-            _ => false,
         };
-        if twice {
-            return Err(Invalid("host or content-length twice"));
+        if regular {
+            return Err(Invalid("pseudo field after other fields"));
+        }
+        if place.replace(value).is_some() {
+            return Err(Invalid("pseudo field twice"));
         }
     }
 
     let method: &[u8] = method.ok_or(Invalid("no :method"))?;
-    if !method.iter().all(|&c| NAME[usize::from(c)] || c.is_ascii_uppercase()) {
-        return Err(Invalid("wrong :method"));
-    }
     if method == b"CONNECT" && protocol.is_none() {
         if scheme.is_some() || path.is_some() || authority.is_none() {
             return Err(Invalid("CONNECT goes with :authority only"));
         }
     } else {
-        let (Some(scheme), Some(path)) = (scheme, path) else { return Err(Invalid("no :scheme or no :path")) };
+        let (Some(_), Some(path)) = (scheme, path) else { return Err(Invalid("no :scheme or no :path")) };
         if method != b"CONNECT" && protocol.is_some() {
             return Err(Invalid(":protocol without CONNECT"));
         }
-        if !scheme.iter().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c)) {
-            return Err(Invalid("wrong :scheme"));
-        }
-        let of_server = method == b"OPTIONS" && path == b"*";
-        if !(path[0] == b'/' || of_server) || path.contains(&b'#') {
+        // It stands for the whole server, and there is nothing else to ask about that.
+        if path == b"*" && method != b"OPTIONS" {
             return Err(Invalid("wrong :path"));
         }
     }
@@ -169,36 +211,49 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
     {
         return Err(Invalid("host is not :authority"));
     }
-    let authority = authority.or(host).ok_or(Invalid("no :authority"))?;
-    if authority.is_empty() || !authority.iter().all(|&c| c.is_ascii_graphic() && c != b'@') {
-        return Err(Invalid("wrong :authority"));
+    if authority.or(host).is_none() {
+        return Err(Invalid("no :authority"));
     }
 
     // Browsers send every cookie on its own, because that is shorter with HPACK. Applications expect one field.
     if cookies > 1 {
-        fields.join(b"cookie", b"; ");
+        fields.join(first_cookie, b"cookie", b"; ");
     }
     Ok(length)
 }
 
 /// Checks the fields after a body.
 pub fn check_trailers(fields: &Fields) -> Result<(), Invalid> {
-    check_controls(fields)?;
     fields.iter().try_for_each(|(name, value)| match name {
+        [b':', ..] => Err(Invalid("pseudo field after the body")),
         // An application that takes them for headers would see another request.
         b"content-length" | b"host" => Err(Invalid("host or content-length after the body")),
-        _ => check_field(name, value),
+        _ => check_field(name, value).map(drop),
     })
 }
 
-/// Control characters are neither in names nor in values, except for the tab. One look at the whole text is the fastest way.
-fn check_controls(fields: &Fields) -> Result<(), Invalid> {
-    let found = fields.text.iter().fold(false, |found, &c| found | ((c < 0x20) & (c != b'\t')) | (c == 0x7f));
-    if found { Err(Invalid("control character")) } else { Ok(()) }
-}
-
-/// The rules for a single field that is not a pseudo field.
-fn check_field(name: &[u8], value: &[u8]) -> Result<(), Invalid> {
+/// The rules for a field on its own. The same field always gets the same answer, so a table can remember it.
+pub(crate) fn check_field(name: &[u8], value: &[u8]) -> Result<Kind, Invalid> {
+    // Neither in names nor in values, except for the tab.
+    let control = |found, &c: &u8| found | ((c < 0x20) & (c != b'\t')) | (c == 0x7f);
+    if value.iter().fold(name.iter().fold(false, control), control) {
+        return Err(Invalid("control character"));
+    }
+    let is_authority = || !value.is_empty() && value.iter().all(|&c| c.is_ascii_graphic() && c != b'@');
+    if let [b':', pseudo @ ..] = name {
+        if value.is_empty() || !value.iter().all(u8::is_ascii_graphic) {
+            return Err(Invalid("wrong value of a pseudo field"));
+        }
+        let (kind, good, reason) = match pseudo {
+            b"method" => (Kind::Method, value.iter().all(|&c| NAME[usize::from(c)] || c.is_ascii_uppercase()), "wrong :method"),
+            b"scheme" => (Kind::Scheme, value.iter().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c)), "wrong :scheme"),
+            b"authority" => (Kind::Authority, is_authority(), "wrong :authority"),
+            b"path" => (Kind::Path, value == b"*" || value[0] == b'/' && !value.contains(&b'#'), "wrong :path"),
+            b"protocol" => (Kind::Protocol, true, ""),
+            _ => (Kind::Unchecked, false, "unknown pseudo field"),
+        };
+        return if good { Ok(kind) } else { Err(Invalid(reason)) };
+    }
     if name.is_empty() || !name.iter().all(|&c| NAME[usize::from(c)]) {
         return Err(Invalid("wrong field name"));
     }
@@ -206,10 +261,31 @@ fn check_field(name: &[u8], value: &[u8]) -> Result<(), Invalid> {
         return Err(Invalid("space around a value"));
     }
     match name {
-        b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade" => Err(Invalid("field of HTTP/1.1")),
+        _ if is_about_connection(name) => Err(Invalid("field of HTTP/1.1")),
         b"te" if value != b"trailers" => Err(Invalid("te other than trailers")),
-        _ => Ok(()),
+        b"host" if !is_authority() => Err(Invalid("wrong :authority")),
+        b"host" => Ok(Kind::Host),
+        b"content-length" => Ok(Kind::Length),
+        b"cookie" => Ok(Kind::Cookie),
+        _ => Ok(Kind::Other),
     }
+}
+
+/// Fields that only make sense between two neighbours that speak HTTP/1.1. The name may have capital letters.
+pub(crate) fn is_about_connection(name: &[u8]) -> bool {
+    let known: &[&[u8]] = match name.len() {
+        7 => &[b"upgrade"],
+        10 => &[b"connection", b"keep-alive"],
+        16 => &[b"proxy-connection"],
+        17 => &[b"transfer-encoding"],
+        _ => return false,
+    };
+    known.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// Secrets stay out of every table, so that nobody can guess them from the size of a block. The name is in lower case.
+pub(crate) fn is_secret(name: &[u8]) -> bool {
+    matches!(name, b"set-cookie" | b"cookie" | b"authorization" | b"proxy-authorization")
 }
 
 /// Only digits: others read a sign or a space in their own way.
@@ -333,5 +409,10 @@ mod tests {
         for field in [(":path", "/"), ("A", "b"), ("a", "b\n"), ("content-length", "1"), ("host", "a"), ("transfer-encoding", "chunked")] {
             assert!(check_trailers(&fields(&[&[field]])).is_err(), "{field:?}");
         }
+    }
+
+    #[test]
+    fn no_pseudo_fields_after_the_body() {
+        assert_eq!(check_trailers(&fields(&[&[(":path", "/")]])), Err(Invalid("pseudo field after the body")));
     }
 }

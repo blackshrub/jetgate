@@ -1,6 +1,7 @@
 //! Field sections, RFC 9204 section 4.5. Our dynamic table has size 0, so all fields come from the static table or are spelled
 //! out.
 use super::{Code, Fault, table::STATIC};
+use crate::fields::{Kind, is_about_connection, is_secret};
 use crate::{Fields, huffman, integer};
 
 const BROKEN: Fault = Fault::Connection(Code::Decompression);
@@ -18,8 +19,8 @@ pub fn decode(mut from: &[u8], most: usize) -> Result<Fields, Fault> {
     let (mut plain_name, mut plain_value) = (Vec::new(), Vec::new());
     while let Some(&first) = from.first() {
         if first & 0x80 != 0 {
-            let (name, value) = entry(&mut from, 6)?;
-            fields.push(name, value);
+            let (name, value, kind) = entry(&mut from, 6)?;
+            fields.add(name, value, 0, kind);
         } else {
             let name = match first >> 5 {
                 2 | 3 => entry(&mut from, 4)?.0,
@@ -37,10 +38,26 @@ pub fn decode(mut from: &[u8], most: usize) -> Result<Fields, Fault> {
 }
 
 /// An entry of the static table. The bit above the index tells which table is meant.
-fn entry(from: &mut &[u8], prefix: u32) -> Result<(&'static [u8], &'static [u8]), Fault> {
+fn entry(from: &mut &[u8], prefix: u32) -> Result<(&'static [u8], &'static [u8], Kind), Fault> {
     let is_static = from.first().is_some_and(|byte| byte >> prefix & 1 == 1);
     let index = integer::decode(from, prefix).map_err(|_| BROKEN)?;
-    STATIC.get(index as usize).copied().filter(|_| is_static).ok_or(BROKEN)
+    let index = usize::try_from(index).unwrap_or(usize::MAX);
+    let (name, value) = STATIC.get(index).copied().filter(|_| is_static).ok_or(BROKEN)?;
+    Ok((name, value, kind(index)))
+}
+
+/// What `check_field` says to an entry of the static table.
+fn kind(index: usize) -> Kind {
+    match index {
+        1 => Kind::Path,
+        4 => Kind::Length,
+        5 => Kind::Cookie,
+        15..=21 => Kind::Method,
+        22 | 23 => Kind::Scheme,
+        // The authority has no value here, and only an answer has a status.
+        0 | 24..=28 | 63..=71 => Kind::Unchecked,
+        _ => Kind::Other,
+    }
 }
 
 /// The bit above the length tells whether the text is in Huffman code. `plain` is where it goes then.
@@ -69,7 +86,7 @@ pub fn encode<'a>(status: Option<u16>, fields: impl Iterator<Item = (&'a [u8], &
     for (name, value) in fields {
         lower.clear();
         lower.extend(name.iter().map(u8::to_ascii_lowercase));
-        if !matches!(&lower[..], b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade") {
+        if !is_about_connection(&lower) {
             write_field(&lower, value, to);
         }
     }
@@ -111,7 +128,7 @@ fn write_field(name: &[u8], value: &[u8], to: &mut Vec<u8>) {
         }
     }
     // Asks proxies on the way not to put a secret into a table of theirs.
-    let secret = u8::from(matches!(name, b"set-cookie" | b"authorization"));
+    let secret = u8::from(is_secret(name));
     match same_name {
         Some(index) => integer::encode(index.into(), 4, 0x50 | secret << 5, to),
         None => write_string(name, 3, 0x20 | secret << 4, to),
@@ -134,6 +151,14 @@ fn write_string(text: &[u8], prefix: u32, high: u8, to: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::check_field;
+
+    #[test]
+    fn kinds_of_the_static_table() {
+        for (index, (name, value)) in STATIC.iter().enumerate() {
+            assert_eq!(kind(index), check_field(name, value).unwrap_or_default(), "{index}");
+        }
+    }
 
     const MOST: usize = 32 << 10;
 
