@@ -2,7 +2,7 @@
 use config::{
     apache,
     report::{Checked, Kind, check},
-    tree::Sources,
+    tree::{Sources, write},
 };
 use std::{env, fs, path::PathBuf};
 
@@ -87,6 +87,85 @@ fn mistakes_name_the_line_and_what_to_write() {
     ];
     for (number, (text, said)) in cases.into_iter().enumerate() {
         let (folder, checked) = folder(&format!("mistake-{number}"), &[("httpd.conf", text)]);
+        let shown = checked.report(&folder, true);
+        assert!(shown.starts_with(&format!("{}/httpd.conf:{said}", folder.display())), "{shown}");
+    }
+}
+
+/// What a configuration says in our language, and what there is to know about it.
+fn said(name: &str, text: &str) -> (String, Vec<String>) {
+    let (folder, checked) = folder(name, &[("httpd.conf", text)]);
+    assert!(checked.is_fine(), "{}", checked.report(&folder, true));
+    // The folder was only there for the check.
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("httpd.conf"), text).unwrap();
+    let mut sources = Sources::default();
+    let lines = apache::read(&mut sources, &folder.join("httpd.conf")).ok().unwrap();
+    fs::remove_dir_all(&folder).unwrap();
+    let said = apache::translate(&sources, &lines);
+    (write(&said.lines), said.notes.into_iter().map(|note| note.text).collect())
+}
+
+#[test]
+fn two_sites_share_a_port_and_the_first_takes_what_is_left() {
+    let (lines, notes) = said(
+        "names",
+        "ServerRoot \"/etc/httpd\"\nListen 80\nStartServers 5\nKeepAlive On\n<VirtualHost *:80>\n    ServerName example.com\n    \
+         ServerAlias www.example.com *.shop.example.com\n    DocumentRoot /var/www/example\n</VirtualHost>\n<VirtualHost *:80>\n    \
+         ServerName example.org\n    DocumentRoot htdocs/org\n</VirtualHost>\n",
+    );
+    assert_eq!(
+        lines,
+        "http://example.com, http://www.example.com, http://*.shop.example.com, http://* {\n    files /var/www/example\n}\n\n\
+         http://example.org {\n    files /etc/httpd/htdocs/org\n}\n"
+    );
+    assert_eq!(notes, ["jetgate does this by itself or has no use for it: KeepAlive, StartServers"]);
+}
+
+#[test]
+fn a_certificate_stays_and_a_port_of_this_machine_stays_closed_to_others() {
+    let (lines, notes) = said(
+        "certificate",
+        "Listen 443 https\nListen 127.0.0.1:8080\n<VirtualHost *:443>\n    ServerName https://example.com:443\n    \
+         DocumentRoot /var/www/example\n    SSLEngine on\n    SSLProtocol all -SSLv3\n    SSLCertificateFile /etc/ssl/example.pem\n    \
+         SSLCertificateKeyFile /etc/ssl/example.key\n</VirtualHost>\n<VirtualHost *:8080>\n    DocumentRoot /var/www/status\n    \
+         # jetgate: skip\n    ProxyPass /api http://127.0.0.1:3000/\n</VirtualHost>\n",
+    );
+    assert_eq!(
+        lines,
+        "example.com, https://* {\n    certificate /etc/ssl/example.pem /etc/ssl/example.key\n    files /var/www/example\n}\n\n\
+         * {\n    listen 127.0.0.1:8080 default\n    files /var/www/status\n}\n"
+    );
+    assert_eq!(notes, ["TLS is safe here without these lines: SSLProtocol"]);
+}
+
+#[test]
+fn what_stays_out_is_said_once_for_each_name() {
+    let cases = [
+        (
+            "Foo bar",
+            "4:5: jetgate does not know \"Foo bar\", so what it does would be missing\n  4 |     Foo bar\n    |     ^^^\n  \
+             Take the line out if it is a slip. If you can do without it, write \"# jetgate: skip\" above it.\n\n1 mistake in 1 file",
+        ),
+        (
+            "ProxyPass /api http://127.0.0.1:3000/\n    ProxyPass /shop http://127.0.0.1:4000/",
+            "4:5: this version cannot translate \"ProxyPass /api http://127.0.0.1:3000/\" yet\n  \
+             4 |     ProxyPass /api http://127.0.0.1:3000/\n    |     ^^^^^^^^^\n  \
+             It decides who answers, so nothing goes on without it. Write the sites in our own language for now. \
+             See all words with: jetgate words\n\n1 mistake in 1 file",
+        ),
+        (
+            "SSLEngine on\n    SSLCertificateFile /etc/ssl/example.pem\n    SSLCertificateChainFile /etc/ssl/chain.pem",
+            "6:29: jetgate reads a certificate and its chain from one file, and here the chain is in /etc/ssl/chain.pem\n  \
+             6 |     SSLCertificateChainFile /etc/ssl/chain.pem\n    |                             ^^^^^^^^^^^^^^^^^^\n  \
+             Put both into one file: cat /etc/ssl/example.pem /etc/ssl/chain.pem > /etc/ssl/example.pem.full. \
+             Write that file as SSLCertificateFile, and take out this line.\n\n1 mistake in 1 file",
+        ),
+    ];
+    for (number, (line, said)) in cases.into_iter().enumerate() {
+        let text =
+            format!("<VirtualHost *:443>\n    ServerName example.com\n    DocumentRoot /var/www/example\n    {line}\n</VirtualHost>\n");
+        let (folder, checked) = folder(&format!("out-{number}"), &[("httpd.conf", &text)]);
         let shown = checked.report(&folder, true);
         assert!(shown.starts_with(&format!("{}/httpd.conf:{said}", folder.display())), "{shown}");
     }

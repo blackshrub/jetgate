@@ -1,0 +1,453 @@
+//! Says in our language what the sites of Apache say.
+use super::{Line, Problem, Sources, Translated, Word};
+use crate::{
+    load::is_public,
+    nginx::{is_fetched, make, word},
+    tree::{At, Fix},
+};
+use std::collections::HashSet;
+
+/// What this version cannot translate yet, and what each group decides.
+/// Whoever translates one of these names takes it out of here.
+const LATER: &[(&str, &[&str])] = &[
+    (
+        "It can decide who may see what, so nothing goes on without it",
+        &[
+            "Directory",
+            "DirectoryMatch",
+            "Files",
+            "FilesMatch",
+            "Location",
+            "LocationMatch",
+            "Limit",
+            "LimitExcept",
+            "If",
+            "ElseIf",
+            "Else",
+            "Require",
+            "RequireAll",
+            "RequireAny",
+            "RequireNone",
+            "Order",
+            "Allow",
+            "Deny",
+            "Satisfy",
+            "AllowMethods",
+            "AllowOverride",
+            "AllowOverrideList",
+            "Options",
+            "AuthType",
+            "AuthName",
+            "AuthUserFile",
+            "AuthGroupFile",
+            "AuthBasicProvider",
+            "SSLVerifyClient",
+            "SSLVerifyDepth",
+            "SSLCACertificateFile",
+            "SSLCACertificatePath",
+            "SSLRequireSSL",
+            "SSLRequire",
+            "SSLOptions",
+        ],
+    ),
+    (
+        "It decides who answers, so nothing goes on without it",
+        &[
+            "Proxy",
+            "ProxyMatch",
+            "ProxyPass",
+            "ProxyPassMatch",
+            "ProxyPassReverse",
+            "ProxyPassReverseCookieDomain",
+            "ProxyPassReverseCookiePath",
+            "ProxyPreserveHost",
+            "ProxyRequests",
+            "ProxyTimeout",
+            "ProxySet",
+            "ProxyErrorOverride",
+            "ProxyVia",
+            "ProxyAddHeaders",
+            "BalancerMember",
+            "SSLProxyEngine",
+            "SetHandler",
+            "AddHandler",
+            "RemoveHandler",
+            "Action",
+            "ScriptAlias",
+            "ScriptAliasMatch",
+            "RewriteRule",
+            "RewriteCond",
+            "RewriteMap",
+            "RewriteBase",
+            "RewriteOptions",
+            "FallbackResource",
+            "SetEnv",
+            "SetEnvIf",
+            "SetEnvIfNoCase",
+            "BrowserMatch",
+            "PassEnv",
+            "php_value",
+            "php_flag",
+            "php_admin_value",
+            "php_admin_flag",
+        ],
+    ),
+    (
+        "It changes what visitors get or what the logs say, so nothing goes on without it",
+        &[
+            "DirectoryIndex",
+            "Redirect",
+            "RedirectMatch",
+            "RedirectPermanent",
+            "RedirectTemp",
+            "Alias",
+            "AliasMatch",
+            "ErrorDocument",
+            "ErrorLog",
+            "CustomLog",
+            "TransferLog",
+            "LogFormat",
+            "Header",
+            "RequestHeader",
+            "ExpiresActive",
+            "ExpiresByType",
+            "ExpiresDefault",
+            "LimitRequestBody",
+            "Timeout",
+            "AddType",
+            "AddDefaultCharset",
+            "AddOutputFilterByType",
+            "SetOutputFilter",
+        ],
+    ),
+];
+
+/// What jetgate does by itself.
+const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparethreads maxsparethreads threadsperchild threadlimit \
+    serverlimit maxrequestworkers maxclients maxconnectionsperchild maxrequestsperchild maxmemfree asyncrequestworkerfactor \
+    keepalive keepalivetimeout maxkeepaliverequests user group mutex pidfile scoreboardfile defaultruntimedir coredumpdirectory \
+    listenbacklog acceptfilter enablesendfile enablemmap loadmodule loadfile serveradmin serversignature servertokens \
+    usecanonicalname usecanonicalphysicalport hostnamelookups loglevel traceenable accessfilename extendedstatus rewriteengine \
+    typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
+    deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote ";
+
+/// What `translate` looks at in its own places.
+const DONE: &str = " virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
+    sslcertificatekeyfile sslcertificatechainfile define undefine ";
+
+fn is_in(list: &str, name: &str) -> bool {
+    list.split_ascii_whitespace().any(|word| word == name)
+}
+
+/// A site of Apache, with the addresses it answers at.
+struct Host<'a> {
+    line: &'a Line,
+    lines: &'a [Line],
+    ports: Vec<(Option<String>, u16)>,
+    names: Vec<Word>,
+    tls: bool,
+    /// It takes what nobody else wants, because it comes first on its port.
+    first: bool,
+}
+
+pub struct Sites<'a> {
+    pub said: Translated,
+    sources: &'a Sources,
+    main: &'a [Line],
+    /// Names that got their answer, which is given once.
+    told: HashSet<String>,
+    by_itself: Vec<At>,
+    for_tls: Vec<At>,
+}
+
+/// The lines with this name.
+fn all<'a>(lines: &'a [Line], name: &'static str) -> impl DoubleEndedIterator<Item = &'a Line> {
+    lines.iter().filter(move |line| line.name() == name)
+}
+
+/// The first value of the last line with this name, which is the one that counts.
+fn last<'a>(lines: &'a [Line], name: &'static str) -> Option<&'a Word> {
+    all(lines, name).next_back()?.words.get(1)
+}
+
+fn values(line: &Line) -> String {
+    line.words[1..].iter().map(|word| &*word.text).collect::<Vec<_>>().join(" ")
+}
+
+/// Splits `10.0.0.1:80`, `*:80`, `[::1]:80`, `80` and `*`. An address that means all of them is none.
+fn address(text: &str) -> (Option<String>, Option<u16>) {
+    let (address, port) = match text.rsplit_once(':') {
+        Some((address, port)) if !address.contains(':') || address.ends_with(']') => (address, port),
+        None if text.bytes().all(|byte| byte.is_ascii_digit()) => ("*", text),
+        _ => (text, "*"),
+    };
+    let is_all = matches!(address, "*" | "_default_" | "0.0.0.0" | "[::]" | "");
+    ((!is_all).then(|| address.to_owned()), port.parse().ok())
+}
+
+/// `https://example.com:443` as a name alone.
+fn name(from: &Word) -> Word {
+    let text = from.text.split_once("://").map_or(&*from.text, |(_, rest)| rest);
+    let text = text.split_once(':').map_or(text, |(name, _)| name).trim_end_matches(['/', '.']).to_ascii_lowercase();
+    let is_simple = !text.contains('?') && !text.strip_prefix("*.").unwrap_or(&text).contains('*');
+    if is_simple {
+        return word(from, text);
+    }
+    word(from, format!("~^{}$", text.replace('.', "\\.").replace('*', ".*").replace('?', ".")))
+}
+
+impl<'a> Sites<'a> {
+    pub fn new(sources: &'a Sources, main: &'a [Line]) -> Self {
+        Self { said: Translated::default(), sources, main, told: HashSet::new(), by_itself: Vec::new(), for_tls: Vec::new() }
+    }
+
+    /// A name as the user wrote it. The lines only have it in small letters.
+    fn spelled(&self, at: At) -> String {
+        let line = self.sources.text(at.file).lines().nth((at.line as usize).saturating_sub(1)).unwrap_or_default();
+        line.chars().skip(at.column as usize).take(at.length as usize).collect()
+    }
+
+    pub fn wrong(&mut self, at: At, text: impl Into<String>, fix: impl Into<String>) {
+        self.said.problems.push(Problem::new(at, text, Fix::Do(fix.into())));
+    }
+
+    pub fn note(&mut self, at: At, text: impl Into<String>) {
+        self.said.notes.push(Problem::note(at, text));
+    }
+
+    /// Whether this is said for the first time.
+    pub fn is_new(&mut self, about: &str) -> bool {
+        self.told.insert(about.to_owned())
+    }
+
+    /// The addresses that a site has. `*:80` is only as wide as the line `Listen` for that port.
+    fn ports(&mut self, line: &Line) -> Vec<(Option<String>, u16)> {
+        let hears: Vec<_> = all(self.main, "listen").filter_map(|line| Some(address(&line.words.get(1)?.text))).collect();
+        let mut out = Vec::new();
+        for word in &line.words[1..] {
+            let (own, port) = address(&word.text);
+            let ports: Vec<u16> = port.map_or_else(|| hears.iter().filter_map(|(_, port)| *port).collect(), |port| vec![port]);
+            for port in ports {
+                let here: Vec<_> = hears.iter().filter(|(_, other)| *other == Some(port)).map(|(address, _)| address.clone()).collect();
+                if here.is_empty() {
+                    self.note(word.at, format!("Apache does not listen on port {port}, so nobody got here. jetgate opens this port"));
+                }
+                if own.is_some() || here.is_empty() || here.contains(&None) {
+                    out.push((own.clone(), port));
+                } else {
+                    out.extend(here.into_iter().map(|address| (address, port)));
+                }
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    fn host(&mut self, line: &'a Line, lines: &'a [Line], ports: Vec<(Option<String>, u16)>) -> Host<'a> {
+        let own = all(lines, "servername").next_back().or_else(|| all(self.main, "servername").next_back());
+        let mut names: Vec<Word> = Vec::new();
+        for from in own.into_iter().chain(all(lines, "serveralias")).flat_map(|line| &line.words[1..]) {
+            let name = name(from);
+            if !names.iter().any(|other| other.text == name.text) {
+                names.push(name);
+            }
+        }
+        let engine = last(lines, "sslengine").or_else(|| last(self.main, "sslengine")).map(|word| word.text.to_ascii_lowercase());
+        let has_certificate = last(lines, "sslcertificatefile").is_some();
+        let tls = engine.map_or(has_certificate && ports.iter().any(|(_, port)| *port == 443), |engine| engine == "on");
+        Host { line, lines, ports, names, tls, first: false }
+    }
+
+    /// All sites, and the main server for the ports where no other one answers.
+    fn hosts(&mut self) -> Vec<Host<'a>> {
+        let main = self.main;
+        let mut hosts = Vec::new();
+        for line in all(main, "virtualhost") {
+            let ports = self.ports(line);
+            hosts.push(self.host(line, line.block.as_deref().unwrap_or_default(), ports));
+        }
+        let mut seen = HashSet::new();
+        for host in &mut hosts {
+            host.first = host.ports.iter().filter(|port| seen.insert((*port).clone())).count() > 0;
+        }
+        for line in all(main, "listen") {
+            let Some((own, Some(port))) = line.words.get(1).map(|word| address(&word.text)) else { continue };
+            if hosts.iter().any(|host| host.ports.iter().any(|(_, other)| *other == port)) {
+                continue;
+            }
+            match last(main, "documentroot") {
+                Some(_) if port != 443 || last(main, "sslengine").is_some() => {
+                    let mut host = self.host(line, &[], vec![(own, port)]);
+                    host.first = true;
+                    hosts.push(host);
+                }
+                _ => self.note(line.at(), format!("no site answers on port {port}, so jetgate leaves it closed")),
+            }
+        }
+        hosts
+    }
+
+    /// `NAME` has HTTPS, and sends people there from port 80. `http://NAME` and `https://NAME` have only one of them.
+    fn head(&mut self, host: &Host, hosts: &[Host], out: &mut Vec<Line>) -> Vec<Word> {
+        let here = &host.line.words[0];
+        let usual = if host.tls { 443 } else { 80 };
+        let mut names = Vec::new();
+        if host.ports.iter().all(|port| *port == (None, usual)) {
+            for name in &host.names {
+                let is_open = hosts.iter().any(|other| !other.tls && other.names.iter().any(|one| one.text == name.text));
+                let is_plain = !name.text.starts_with('~') && is_public(&name.text) && !is_open;
+                let start = if !host.tls {
+                    "http://"
+                } else if is_plain {
+                    ""
+                } else {
+                    "https://"
+                };
+                names.push(word(name, format!("{start}{}", name.text)));
+            }
+            if host.first {
+                names.push(word(here, if host.tls { "https://*" } else { "http://*" }));
+            }
+        } else {
+            for (address, port) in &host.ports {
+                let address = address.as_ref().map_or_else(|| port.to_string(), |address| format!("{address}:{port}"));
+                let flags = [(host.tls, "tls"), (host.first, "default")];
+                let flags = flags.into_iter().filter(|(is_on, _)| *is_on).map(|(_, flag)| word(here, flag));
+                out.push(make(host.line, "listen", std::iter::once(word(here, address)).chain(flags).collect()));
+            }
+            names = host.names.clone();
+            if names.is_empty() && host.first {
+                names.push(word(here, "*"));
+            }
+        }
+        let commas = names.len().saturating_sub(1);
+        names.iter_mut().take(commas).for_each(|name| name.comma = true);
+        names
+    }
+
+    fn certificate(&mut self, host: &Host, out: &mut Vec<Line>) {
+        let of = |name| if all(host.lines, name).next().is_some() { all(host.lines, name) } else { all(self.main, name) };
+        let files: Vec<_> = of("sslcertificatefile").filter_map(|line| line.words.get(1)).collect();
+        let keys: Vec<_> = of("sslcertificatekeyfile").filter_map(|line| line.words.get(1)).collect();
+        let chain = of("sslcertificatechainfile").filter_map(|line| line.words.get(1)).next();
+        let can_get = !host.names.is_empty() && host.names.iter().all(|name| !name.text.contains(['*', '~']) && is_public(&name.text));
+        for (at, file) in files.iter().enumerate() {
+            if is_fetched(&file.text) && can_get {
+                self.note(file.at, "jetgate gets and renews this certificate by itself, so nothing else has to do it any more");
+                return;
+            }
+            let key = keys.get(at).unwrap_or(file);
+            out.push(make(host.line, "certificate", vec![self.path(file), self.path(key)]));
+        }
+        if let (Some(chain), Some(file)) = (chain, files.first()) {
+            self.wrong(
+                chain.at,
+                format!("jetgate reads a certificate and its chain from one file, and here the chain is in {}", chain.text),
+                format!(
+                    "Put both into one file: cat {} {} > {}.full. Write that file as SSLCertificateFile, and take out this line.",
+                    file.text, chain.text, file.text
+                ),
+            );
+        }
+    }
+
+    /// A path without `/` at its start belongs below the folder of `ServerRoot`.
+    pub fn path(&mut self, from: &Word) -> Word {
+        if from.text.starts_with('/') {
+            return word(from, crate::value::plain(&from.text));
+        }
+        match last(self.main, "serverroot") {
+            Some(root) => word(from, crate::value::plain(&format!("{}/{}", root.text.trim_end_matches('/'), from.text))),
+            None => {
+                let text = format!("nothing says in which folder {} is", from.text);
+                self.wrong(from.at, text, format!("Write the whole path, such as /etc/apache2/{}", from.text));
+                from.clone()
+            }
+        }
+    }
+
+    /// Says why a line stays out: it has no meaning here, it comes later, or nobody knows it.
+    fn other(&mut self, line: &'a Line) {
+        let name = line.name();
+        if is_in(DONE, name) {
+            return;
+        }
+        if is_in(BY_ITSELF, name) {
+            self.by_itself.push(line.at());
+        } else if name.starts_with("ssl") && !LATER.iter().any(|(_, names)| names.iter().any(|one| one.eq_ignore_ascii_case(name))) {
+            self.for_tls.push(line.at());
+        } else if name == "ifmodule" {
+            if self.is_new(&format!("ifmodule {}", values(line))) {
+                self.note(line.at(), format!("the module {} is not loaded, so what stands in here does nothing", values(line)));
+            }
+        } else {
+            let later = LATER.iter().find_map(|(why, names)| Some((why, names.iter().find(|one| one.eq_ignore_ascii_case(name))?)));
+            let shown = |name: &str| match (&line.block, values(line)) {
+                (Some(_), values) => format!("<{name} {values}>"),
+                (None, values) => format!("{name} {values}"),
+            };
+            if !self.is_new(name) {
+                return;
+            }
+            match later {
+                Some((why, name)) => self.wrong(
+                    line.at(),
+                    format!("this version cannot translate \"{}\" yet", shown(name)),
+                    format!("{why}. Write the sites in our own language for now. See all words with: jetgate words"),
+                ),
+                None => self.wrong(
+                    line.at(),
+                    format!("jetgate does not know \"{}\", so what it does would be missing", shown(&self.spelled(line.at()))),
+                    "Take the line out if it is a slip. If you can do without it, write \"# jetgate: skip\" above it.",
+                ),
+            }
+        }
+    }
+
+    pub fn translate(&mut self) {
+        let hosts = self.hosts();
+        let mut top = Vec::new();
+        self.settings(self.main, &mut top);
+        let mut sites = Vec::new();
+        for host in &hosts {
+            let mut lines = Vec::new();
+            let names = self.head(host, &hosts, &mut lines);
+            if names.is_empty() {
+                self.note(host.line.at(), "this site has no name, and another one takes what is left: nobody can reach it");
+                continue;
+            }
+            if host.tls {
+                self.certificate(host, &mut lines);
+            }
+            self.settings(host.lines, &mut lines);
+            if let Some(root) = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot")) {
+                let root = self.path(root);
+                lines.push(make(host.line, "files", vec![root]));
+            }
+            if host.first && !host.names.is_empty() {
+                self.said.first_by_chance.push(host.line.at());
+            }
+            sites.push(Line { words: names, block: Some(lines), remarks: host.line.remarks.clone() });
+        }
+        self.said.lines = top;
+        self.said.lines.extend(sites);
+        for (lines, why) in [
+            (std::mem::take(&mut self.by_itself), "jetgate does this by itself or has no use for it"),
+            (std::mem::take(&mut self.for_tls), "TLS is safe here without these lines"),
+        ] {
+            let mut names: Vec<_> = lines.iter().map(|at| self.spelled(*at)).collect();
+            names.sort_unstable();
+            names.dedup();
+            if let Some(at) = lines.first() {
+                self.note(*at, format!("{why}: {}", names.join(", ")));
+            }
+        }
+    }
+
+    /// The lines that mean the same above the sites and in one of them.
+    fn settings(&mut self, lines: &'a [Line], _out: &mut Vec<Line>) {
+        for line in lines {
+            self.other(line);
+        }
+    }
+}

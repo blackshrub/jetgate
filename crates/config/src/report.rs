@@ -92,7 +92,7 @@ pub fn check(path: &Path) -> Checked {
         let is_apache = new.kind == Kind::Apache;
         match if is_apache { apache::read(&mut new.sources, &start) } else { nginx::read(&mut new.sources, &start) } {
             Ok(lines) => {
-                let said = if is_apache { apache::translate(&lines) } else { nginx::translate(&lines) };
+                let said = if is_apache { apache::translate(&new.sources, &lines) } else { nginx::translate(&lines) };
                 (new.lines, new.problems, new.notes) = (said.lines, said.problems, said.notes);
             }
             Err(problem) => new.problems.push(problem),

@@ -708,7 +708,7 @@ const MODULES: &[(&str, &str)] = &[
 ];
 
 /// Two of these in one answer would be a mistake, and errors need them too.
-const FOR_SECURITY: &[&str] = &[
+pub(crate) const FOR_SECURITY: &[&str] = &[
     "content-security-policy",
     "cross-origin-embedder-policy",
     "cross-origin-opener-policy",
@@ -887,18 +887,18 @@ pub fn translate(lines: &[Line]) -> Translated {
     Translated { lines: out, problems: translator.problems, notes: translator.notes, first_by_chance: translator.first_by_chance }
 }
 
-fn word(from: &Word, text: impl Into<String>) -> Word {
+pub(crate) fn word(from: &Word, text: impl Into<String>) -> Word {
     Word { text: text.into(), at: from.at, ..Word::default() }
 }
 
-fn make(from: &Line, name: &str, words: Vec<Word>) -> Line {
+pub(crate) fn make(from: &Line, name: &str, words: Vec<Word>) -> Line {
     let mut all = vec![word(&from.words[0], name)];
     all.extend(words);
     Line { words: all, ..Line::default() }
 }
 
 /// `100M` of nginx is 100 megabytes here too.
-fn size(text: &str) -> String {
+pub(crate) fn size(text: &str) -> String {
     let unit = text.trim_start_matches(|c: char| c.is_ascii_digit());
     let number = &text[..text.len() - unit.len()];
     match &*unit.to_ascii_lowercase() {
@@ -915,7 +915,7 @@ fn option<'a>(line: &'a Line, key: &str) -> Option<&'a str> {
 }
 
 /// Where tools keep the certificates that they fetch.
-fn is_fetched(path: &str) -> bool {
+pub(crate) fn is_fetched(path: &str) -> bool {
     ["/etc/letsencrypt/", ".acme.sh/", "/etc/acme.sh/", "/dehydrated/", "/lego/", "/var/lib/angie/acme/", "$acme_cert", "${acme_cert"]
         .iter()
         .any(|part| path.contains(part))
