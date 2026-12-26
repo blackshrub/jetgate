@@ -1775,7 +1775,7 @@ impl Translator<'_> {
         let was_off = level.up.is_some_and(|up| up.one("gzip").is_some() && !kinds.iter().any(|kind| up.is_on(kind)));
         let mut more: Vec<Word> = Vec::new();
         for line in ["gzip_types", "brotli_types", "zstd_types"].iter().filter_map(|name| level.one(name)) {
-            let is_new = |word: &&Word| word.text != "*" && !types::is_text(&word.text);
+            let is_new = |word: &&Word| word.text != "*" && !types::is_text(word.text.as_bytes());
             for new in line.words[1..].iter().filter(is_new) {
                 if !more.iter().any(|word| word.text == new.text) {
                     more.push(new.clone());

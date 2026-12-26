@@ -1,6 +1,8 @@
 //! Runs the server in front of a small application.
 #![allow(dead_code, reason = "no test needs all of it")]
 pub mod authority;
+pub mod forms;
+pub mod origin;
 
 use std::{
     fs,
@@ -147,6 +149,9 @@ pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
             _ => ("200".to_owned(), Some(size), body(size)),
         };
         let mut answer = format!("HTTP/1.1 {status} Fine\r\nX-Application: yes\r\n").into_bytes();
+        if let Some(line) = head.split(' ').nth(1).unwrap().split_once("?Content-Type:%20") {
+            answer.extend_from_slice(format!("Content-Type: {}\r\n", line.1).as_bytes());
+        }
         if let Some(length) = length {
             answer.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
         } else if kind == "chunks" {
@@ -176,7 +181,7 @@ pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
 }
 
 /// What has come of an answer over HTTP/2 or HTTP/3.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone)]
 pub struct Answer {
     pub head: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -368,5 +373,29 @@ pub fn ask(server: &Server, target: &str, more: &str) -> String {
 pub fn has(answer: &str, all: &[&str]) {
     for part in all {
         assert!(answer.contains(part), "no {part:?} in\n{answer}");
+    }
+}
+
+/// Asks for files and answers of an application in all their forms, over HTTP/2 or HTTP/3.
+pub fn check_forms(small: &str, large: &str, ask: &mut dyn FnMut(&str, &str, &str) -> Answer) {
+    let texts = [("/", small.as_bytes().to_vec()), ("/large.css", large.as_bytes().to_vec())];
+    let lines = "?Content-Type:%20text/x-own";
+    let kinds = ["bytes/5000", "chunks/200000", "until-close/90000", "pieces/200000", "bytes/0"];
+    let answers = kinds.iter().flat_map(|kind| {
+        let size = kind.split_once('/').unwrap().1.parse().unwrap();
+        ["app", "kept"].map(|block| (format!("/{block}/{kind}{lines}"), body(size)))
+    });
+    for (path, text) in texts.iter().map(|(path, text)| ((*path).to_owned(), text.clone())).chain(answers) {
+        for coding in ["zstd", "br", "gzip", "identity", "zstd", "br", "gzip"] {
+            let answer = ask("GET", &path, coding);
+            let wanted = if coding == "identity" || text.is_empty() { "" } else { coding };
+            assert_eq!((answer.status(), answer.field("content-encoding")), ("200", wanted), "{path}");
+            assert!(answer.is_over && answer.reset.is_none() && forms::open(wanted, &answer.body) == text, "{path} as {coding}");
+            assert_eq!(answer.field("transfer-encoding"), "");
+            let length = answer.field("content-length");
+            assert!(length.is_empty() || length == answer.body.len().to_string(), "{path} as {coding}");
+        }
+        let answer = ask("HEAD", &path, "zstd");
+        assert!(answer.is_over && answer.body.is_empty(), "{path}");
     }
 }

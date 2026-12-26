@@ -6,6 +6,7 @@
 mod coming;
 mod dates;
 mod fill;
+mod forms;
 pub mod heads;
 mod near;
 mod room;
@@ -19,7 +20,9 @@ mod wait;
 
 pub use coming::{Coming, More};
 pub use fill::Fill;
+pub use forms::{FORMS, Forms, KINDS, Making, Which};
 pub use near::{Held, Look, Near};
+pub use room::{Budget, Room};
 pub use settings::{Settings, Stale};
 pub use store::{Ask, Found, Numbers, Store};
 pub use stored::Stored;

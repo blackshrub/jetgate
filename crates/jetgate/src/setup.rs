@@ -4,12 +4,13 @@ use crate::{
     clock,
     exchange::Made,
     files::{Entry, Files, Shelf},
-    http::{Names, write_field},
+    http::{Names, has_word, write_field},
     known::CONDITIONS,
     limits::Counter,
     log::{self, Log},
     runtime::{here, sleep},
     secure::Ports,
+    smaller::{Encoders, Improver, Smaller},
 };
 use cache::{Near, Store};
 use config::{
@@ -42,6 +43,7 @@ pub struct Live {
     pub lookup: Lookup,
     pub stores: Vec<Store>,
     shelf: Shelf,
+    pub improver: Improver,
     /// The name of this machine.
     pub machine: String,
 }
@@ -77,7 +79,16 @@ pub struct Ready {
     pub replaced_for_all: Names,
     /// One of these says before anybody is asked that the answer will not be kept.
     pub left_out: Vec<Text>,
+    /// How answers get smaller, and what is dropped from the head of one that does.
+    pub smaller: Option<Smaller>,
+    /// The pages that are kept may be different for each visitor.
+    pub keeps_personal: bool,
+    pub dropped_if_smaller: Names,
+    /// Whether the configuration sees to `Vary` itself, for all answers and for good ones.
+    pub tells_vary: [bool; 2],
 }
+
+const CODINGS: &str = "accept-encoding";
 
 /// With these a visitor can have an application answer for another path, method or address than the one it was asked for. If such an
 /// answer were kept, everybody would get it.
@@ -98,8 +109,15 @@ fn comes_later(value: &Value) -> bool {
     matches!(value, Value::Answer(_) | Value::AppHeader(_) | Value::AppStatus | Value::AppSize | Value::Status | Value::Map(_))
 }
 
+/// Whether a value is the same for everybody who asks for the same address.
+fn is_of_address(value: &Value) -> bool {
+    use Value::*;
+    let is_of_request = matches!(value, Host | Path | Uri | Query | MarkedQuery | Mark | Method | Scheme | Https | Protocol | Field(_));
+    is_of_request || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root)
+}
+
 /// How a block wants to have its answers kept.
-fn keeping(cache: &model::Cache) -> Option<(usize, Arc<cache::Settings>)> {
+fn keeping(cache: &model::Cache, one_coding: bool) -> Option<(usize, Arc<cache::Settings>)> {
     let stale = cache.stale.iter().map(|why| match why {
         model::Stale::Failure => cache::Stale::Failure,
         model::Stale::Timeout => cache::Stale::Timeout,
@@ -113,12 +131,13 @@ fn keeping(cache: &model::Cache) -> Option<(usize, Arc<cache::Settings>)> {
         together: cache.together,
         uses: cache.uses,
         obey_visitor: false,
+        one_coding,
     };
     Some((cache.store?, Arc::new(settings)))
 }
 
 impl Ready {
-    fn new(area: &Area, site: &Area, config: &Config) -> Self {
+    fn new(area: &Area, site: &Area, config: &Config, firewalls: &[Firewall]) -> Self {
         let mut ready = Self::default();
         let settings = &area.settings;
         ready.trusts_others = (&settings.trust, &settings.trust_header) != (&site.settings.trust, &site.settings.trust_header);
@@ -142,6 +161,19 @@ impl Ready {
         settings.hidden.iter().for_each(|name| ready.dropped.add(name));
         ready.dropped_if_known = ready.dropped.clone();
         ["content-length", "content-type", "content-encoding", "accept-ranges"].iter().for_each(|name| ready.dropped_if_known.add(name));
+        ready.smaller = Smaller::new(&settings.compress);
+        let is_vary = |name: &str| name.eq_ignore_ascii_case("vary");
+        let is_hidden = settings.hidden.iter().any(|name| is_vary(name));
+        let tells = settings.headers.iter().filter(|line| is_vary(&line.name)).filter(|line| match &line.change {
+            Change::Set(text) | Change::Add(text) => {
+                text.as_fixed().is_some_and(|list| ["*", CODINGS].iter().any(|word| has_word(list.as_bytes(), word)))
+            }
+            Change::Remove => true,
+        });
+        let tells: Vec<bool> = tells.map(|line| line.always).collect();
+        ready.tells_vary = [is_hidden || tells.contains(&true), is_hidden || !tells.is_empty()];
+        ready.dropped_if_smaller = ready.dropped.clone();
+        ["content-length", "content-encoding", "accept-ranges", "etag"].iter().for_each(|name| ready.dropped_if_smaller.add(name));
         for (name, value) in &settings.app_headers {
             let host = Piece::Value(Value::Header("host".to_owned()));
             if name.eq_ignore_ascii_case("host") && value.as_ref().is_some_and(|value| value.0 == [host]) {
@@ -158,7 +190,15 @@ impl Ready {
         let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
         let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
         ready.wants_answer = later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
-        ready.cache = keeping(&settings.cache);
+        // A page for everybody is asked for as it is, and gets smaller here. The rules cannot read an answer that is compressed either.
+        let is_read = settings.rules.is_some_and(|rules| firewalls[rules].program.settings.response_body);
+        if settings.cache.store.is_some() && ready.smaller.is_some() || is_read {
+            ready.replaced.add(CODINGS);
+        }
+        let is_told = |(name, _): &(String, Text)| name.eq_ignore_ascii_case(CODINGS);
+        let one_coding = ready.replaced.has(CODINGS.as_bytes()) && !ready.added_filled.iter().any(is_told);
+        ready.cache = keeping(&settings.cache, one_coding);
+        ready.keeps_personal = settings.cache.key.iter().flat_map(Text::values).any(|value| !is_of_address(value));
         let left_out = if ready.cache.is_some() { &settings.cache.leave_out[..] } else { &[] };
         let later = later.into_iter().chain(left_out.iter().flat_map(Text::values));
         ready.wants_reply = later.into_iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));
@@ -233,27 +273,39 @@ impl Live {
         let mut ready: Vec<Ready> = (0..config.areas).map(|_| Ready::default()).collect();
         for site in &config.sites {
             let areas = site.areas();
-            areas.iter().for_each(|area| ready[area.number] = Ready::new(area, &site.area, &config));
+            areas.iter().for_each(|area| ready[area.number] = Ready::new(area, &site.area, &config, &firewalls));
             // Those that take the place of a block are in no list.
             let steps = areas.iter().map(|area| &area.steps).chain([&site.steps]);
-            steps.for_each(|steps| inner(steps, &site.area, &config, &mut ready));
+            steps.for_each(|steps| inner(steps, &site.area, &config, &firewalls, &mut ready));
         }
         let counters = config.counters.iter().map(|counter| Counter::new(counter.rate)).collect();
         let lookup = Lookup::new(&config);
         let stores = config.caches.iter().map(|store| Store::new(store.size, store.idle)).collect();
         let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
         let ports = Ports::new(&config, base, place)?;
-        Ok(Self { config, ports, firewalls, ready, counters, logs, lookup, stores, shelf: Shelf::default(), machine })
+        Ok(Self {
+            config,
+            ports,
+            firewalls,
+            ready,
+            counters,
+            logs,
+            lookup,
+            stores,
+            shelf: Shelf::default(),
+            improver: Improver::default(),
+            machine,
+        })
     }
 }
 
-fn inner(steps: &[config::model::Step], site: &Area, config: &Config, ready: &mut [Ready]) {
+fn inner(steps: &[config::model::Step], site: &Area, config: &Config, firewalls: &[Firewall], ready: &mut [Ready]) {
     for step in steps {
         if let config::model::Step::If(condition) = step {
             if let Some(area) = &condition.area {
-                ready[area.number] = Ready::new(area, site, config);
+                ready[area.number] = Ready::new(area, site, config, firewalls);
             }
-            inner(&condition.steps, site, config, ready);
+            inner(&condition.steps, site, config, firewalls, ready);
         }
     }
 }
@@ -265,6 +317,7 @@ pub struct Setup {
     /// Applications whose address is only known when the request is.
     others: RefCell<HashMap<String, Rc<Group>>>,
     files: Files,
+    pub encoders: Rc<Encoders>,
     /// The pages of each store that this worker is asked for again and again.
     near: Vec<OnceCell<Near<Made>>>,
     watches: Vec<RefCell<engine::Worker>>,
@@ -283,6 +336,7 @@ impl Setup {
             groups: live.config.groups.iter().map(|group| Rc::new(Group::new(group, &live.lookup))).collect(),
             others: RefCell::default(),
             files: Files::default(),
+            encoders: Rc::default(),
             near: live.stores.iter().map(|_| OnceCell::new()).collect(),
             watches: live.firewalls.iter().map(|firewall| RefCell::new(firewall.worker())).collect(),
             inspections: RefCell::default(),
@@ -354,7 +408,7 @@ impl Setup {
             loop {
                 sleep(Duration::from_secs(1)).await;
                 setup.log_lines.flush(&setup.live.logs);
-                let mut is_done = setup.files.tidy(here().now());
+                let mut is_done = setup.files.tidy(here().now()) & setup.encoders.tidy();
                 for near in setup.near.iter().filter_map(OnceCell::get) {
                     is_done &= near.tidy(here().time());
                 }

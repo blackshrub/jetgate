@@ -6,9 +6,13 @@ use crate::{
     part::Part,
     route,
     runtime::here,
+    smaller,
+    tags::{self, names, unmarked},
 };
+use cache::{Budget, FORMS, Forms, KINDS, Room, Which};
+use compress::{Coding, Codings};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     ffi::OsStr,
     fs::{self, Metadata},
@@ -18,27 +22,24 @@ use std::{
         fd::{AsRawFd, RawFd},
         unix::{
             ffi::OsStrExt,
-            fs::{MetadataExt, OpenOptionsExt},
+            fs::{FileExt, MetadataExt, OpenOptionsExt},
         },
     },
     path::Path,
     rc::Rc,
-    sync::{
-        Arc, Mutex, PoisonError, Weak,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
 /// A place is looked at again after so many thousandths of a second.
 const FRESH: u64 = 1000;
 /// Files up to this size stay in memory,
 const SMALL: u64 = 256 * 1024;
-/// unless all of them together would need more than this.
-const TOGETHER: usize = 64 << 20;
+/// unless all of them together would need more than this, with their smaller forms.
+const TOGETHER: u64 = 64 << 20;
 /// So many places a worker remembers.
 const MANY: usize = 2048;
 /// Smaller forms of a file may lie next to it, under its name and one of these endings.
-const FORMS: [(&str, &str); 3] = [(".br", "br"), (".zst", "zstd"), (".gz", "gzip")];
+const LYING: [(&str, Coding); 3] = [(".br", Coding::Brotli), (".zst", Coding::Zstd), (".gz", Coding::Gzip)];
 
 /// What lies at a place.
 pub enum What {
@@ -51,8 +52,8 @@ pub enum What {
 
 pub struct Entry {
     pub what: What,
-    /// Smaller forms of the file, the smallest first.
-    forms: Vec<(&'static str, Rc<File>)>,
+    /// Smaller forms that lie next to the file, the smallest first.
+    lying: Vec<(Coding, Rc<File>)>,
     looked: Cell<u64>,
 }
 
@@ -87,6 +88,10 @@ pub struct File {
     date: String,
     etag: String,
     content: Content,
+    shared: Arc<Shared>,
+    /// Its smaller forms as this worker sends them, and how often it did.
+    forms: [[OnceCell<Rc<Form>>; 2]; KINDS],
+    uses: Cell<u32>,
 }
 
 enum Content {
@@ -94,60 +99,64 @@ enum Content {
     Open(fs::File),
 }
 
-/// The bytes of a small file. All workers have the same, and each counts for itself who uses it, so that they do not have to wait for
-/// each other.
-struct Held(Arc<Bytes>);
-
-struct Bytes {
-    bytes: Vec<u8>,
-    all: Arc<AtomicUsize>,
+/// What all workers have together of a file: its bytes if it is small, and its smaller forms. Each of them counts for itself who uses
+/// it, so that they do not have to wait for each other.
+struct Shared {
+    bytes: Option<(Vec<u8>, Room)>,
+    forms: Forms,
+    budget: Arc<Budget>,
 }
+
+struct Held(Arc<Shared>);
 
 impl AsRef<[u8]> for Held {
     fn as_ref(&self) -> &[u8] {
-        &self.0.bytes
+        self.0.bytes.as_ref().map_or(&[], |(bytes, _)| bytes)
     }
 }
 
-impl Drop for Bytes {
-    fn drop(&mut self) {
-        self.all.fetch_sub(self.bytes.len(), Relaxed);
+/// A smaller form of a file.
+struct Form(Arc<Shared>, Which);
+
+impl AsRef<[u8]> for Form {
+    fn as_ref(&self) -> &[u8] {
+        self.0.forms.bytes(self.1)
     }
 }
 
-/// The small files that some worker has in memory.
-#[derive(Default)]
+/// The files that some worker knows.
 pub struct Shelf {
-    held: Mutex<HashMap<Id, Weak<Bytes>>>,
-    all: Arc<AtomicUsize>,
+    known: Mutex<HashMap<Id, Weak<Shared>>>,
+    budget: Arc<Budget>,
+}
+
+impl Default for Shelf {
+    fn default() -> Self {
+        Self { known: Mutex::default(), budget: Budget::new(TOGETHER) }
+    }
 }
 
 impl Shelf {
-    /// Reads a small file, or finds what another worker has read. Nothing if there is no room for it, or if it is being changed.
-    fn hold(&self, id: Id, file: &fs::File) -> Option<Held> {
-        if id.size > SMALL {
-            return None;
+    /// What there is of a file. Reads it if it is small, unless another worker has done that.
+    fn share(&self, id: Id, file: &fs::File) -> Arc<Shared> {
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(shared) = known.get(&id).and_then(Weak::upgrade) {
+            return shared;
         }
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(bytes) = held.get(&id).and_then(Weak::upgrade) {
-            return Some(Held(bytes));
+        let shared = Arc::new(Shared { bytes: self.read(id.size, file), forms: Forms::default(), budget: self.budget.clone() });
+        if known.len() > MANY {
+            known.retain(|_, shared| shared.strong_count() > 0);
         }
-        let size = id.size as usize;
-        if self.all.load(Relaxed) + size > TOGETHER {
-            return None;
-        }
-        let mut bytes = Vec::with_capacity(size + 1);
+        known.insert(id, Arc::downgrade(&shared));
+        shared
+    }
+
+    /// Nothing if the file is too long, if there is no room for it, or if it is being changed.
+    fn read(&self, size: u64, file: &fs::File) -> Option<(Vec<u8>, Room)> {
+        let room = if size <= SMALL { self.budget.take(size) } else { None }?;
+        let mut bytes = Vec::with_capacity(size as usize + 1);
         file.take(SMALL + 1).read_to_end(&mut bytes).ok()?;
-        if bytes.len() != size {
-            return None;
-        }
-        self.all.fetch_add(size, Relaxed);
-        let bytes = Arc::new(Bytes { bytes, all: self.all.clone() });
-        if held.len() > MANY {
-            held.retain(|_, bytes| bytes.strong_count() > 0);
-        }
-        held.insert(id, Arc::downgrade(&bytes));
-        Some(Held(bytes))
+        (bytes.len() as u64 == size).then_some((bytes, room))
     }
 }
 
@@ -160,6 +169,8 @@ impl File {
         }
         let id = Id::of(&about);
         let modified = u64::try_from(id.modified.0).unwrap_or(0);
+        let shared = shelf.share(id, &file);
+        let is_held = shared.bytes.is_some();
         Ok(Self {
             id,
             is_program: about.mode() & 0o111 != 0,
@@ -167,8 +178,53 @@ impl File {
             modified,
             date: clock::date(modified),
             etag: format!("\"{modified:x}-{:x}\"", id.size),
-            content: shelf.hold(id, &file).map_or_else(|| Content::Open(file), |held| Content::Held(Rc::new(held))),
+            content: if is_held { Content::Held(Rc::new(Held(shared.clone()))) } else { Content::Open(file) },
+            shared,
+            forms: Default::default(),
+            uses: Cell::default(),
         })
+    }
+
+    pub fn forms(&self) -> &Forms {
+        &self.shared.forms
+    }
+
+    pub fn form(&self, which: Which) -> Rc<dyn AsRef<[u8]>> {
+        self.forms[which.kind][usize::from(which.is_better)].get_or_init(|| Rc::new(Form(self.shared.clone(), which))).clone()
+    }
+
+    /// Room for a form.
+    pub fn room(&self, bytes: u64) -> Option<Room> {
+        self.shared.budget.take(bytes)
+    }
+
+    /// Whether what was read of it belongs together.
+    pub fn is_unchanged(&self) -> bool {
+        let Content::Open(file) = &self.content else { return true };
+        file.metadata().is_ok_and(|about| Id::of(&about) == self.id)
+    }
+
+    /// Has a better form made if this one is sent often.
+    fn improve(&self, known: &Known, codings: Codings) {
+        known.setup.live.improver.look(&self.uses, codings, self.forms(), self.length, |coding, level| {
+            let (shared, id, length) = (Arc::downgrade(&self.shared), self.id, self.length as usize);
+            let file = if let Content::Open(file) = &self.content { Some(file.try_clone().ok()?) } else { None };
+            Some(Box::new(move || {
+                let Some(shared) = shared.upgrade() else { return };
+                let read = file.map(|file| {
+                    let mut bytes = vec![0; length];
+                    let is_whole = file.read_exact_at(&mut bytes, 0).is_ok() && file.metadata().is_ok_and(|about| Id::of(&about) == id);
+                    if is_whole { bytes } else { Vec::new() }
+                });
+                let Some(text) = read.as_ref().or(shared.bytes.as_ref().map(|(bytes, _)| bytes)).filter(|text| !text.is_empty()) else {
+                    return;
+                };
+                let bytes = smaller::at_once(coding, level, [&text[..]].into_iter());
+                if let Some(room) = shared.budget.take(bytes.len() as u64 + FORMS) {
+                    shared.forms.add_better(coding as usize, bytes, room);
+                }
+            }))
+        });
     }
 
     /// A part of a file that is in memory.
@@ -215,21 +271,21 @@ impl Files {
             Err(e) if e.kind() == ErrorKind::PermissionDenied => What::Closed,
             Err(_) => What::Nothing,
         };
-        let mut forms = Vec::new();
+        let mut lying = Vec::new();
         if let What::File(file) = &what {
-            for (end, encoding) in FORMS {
+            for (end, coding) in LYING {
                 let path = [path, end.as_bytes()].concat();
                 let name = Path::new(OsStr::from_bytes(&path));
                 // One that is older than the file was made from something else.
                 let Ok(about) = fs::metadata(name) else { continue };
                 if about.is_file() && about.size() < file.length && Id::of(&about).modified >= file.id.modified {
-                    let old = old.and_then(|entry| entry.forms.iter().find(|(name, _)| *name == encoding).map(|(_, file)| file));
-                    forms.extend(known(name, &about, old).ok().map(|file| (encoding, file)));
+                    let old = old.and_then(|entry| entry.lying.iter().find(|(other, _)| *other == coding).map(|(_, file)| file));
+                    lying.extend(known(name, &about, old).ok().map(|file| (coding, file)));
                 }
             }
-            forms.sort_by_key(|(_, file)| file.length);
+            lying.sort_by_key(|(_, file)| file.length);
         }
-        let entry = Rc::new(Entry { what, forms, looked: Cell::new(now) });
+        let entry = Rc::new(Entry { what, lying, looked: Cell::new(now) });
         let mut places = self.0.borrow_mut();
         if places.len() >= MANY {
             places.retain(|_, entry| now < entry.looked.get() + FRESH);
@@ -259,15 +315,6 @@ impl Entry {
     }
 }
 
-/// Whether a list such as `gzip, br;q=0.8` has this name. A quality of zero means no.
-pub fn accepts(list: &[u8], name: &str) -> bool {
-    list.split(|&c| c == b',').any(|item| {
-        let mut parts = item.split(|&c| c == b';').map(<[u8]>::trim_ascii);
-        let is_it = parts.next().is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes()));
-        is_it && !parts.any(|p| p.strip_prefix(b"q=").is_some_and(|q| q.iter().all(|c| matches!(c, b'0' | b'.'))))
-    })
-}
-
 /// The part that is asked for. Nothing means the whole, and also what cannot be read, or several parts at once. An error means that
 /// the file is not that long.
 fn range(text: &[u8], length: u64) -> Option<Result<Range<u64>, ()>> {
@@ -281,14 +328,6 @@ fn range(text: &[u8], length: u64) -> Option<Result<Range<u64>, ()>> {
     let from = number(from)?;
     let end = if to.is_empty() { length } else { number(to).filter(|&to| to >= from)?.saturating_add(1).min(length) };
     Some(if from >= length { Err(()) } else { Ok(from..end) })
-}
-
-/// Whether the visitor names this very content.
-fn names(list: &[u8], own: Option<&[u8]>, weak_too: bool) -> bool {
-    // A tag may be marked as weak, by whoever made it or by somebody in between. That makes no difference for a copy.
-    let bare = |tag| if weak_too { <[u8]>::strip_prefix(tag, b"W/").unwrap_or(tag) } else { tag };
-    let own = own.map(bare).filter(|own| !own.starts_with(b"W/"));
-    list.split(|&c| c == b',').map(<[u8]>::trim_ascii).any(|tag| tag == b"*" || Some(bare(tag)) == own)
 }
 
 /// What there is, to compare it with what a visitor has or wants.
@@ -310,13 +349,13 @@ pub fn wanted(known: &mut Known, offer: &Offer) -> Result<(u16, Range<u64>), u16
     let changed = offer.changed.map(|(_, when)| when);
     let date = |text: &[u8]| if offer.changed.is_some_and(|(own, _)| own == text) { changed } else { clock::read_date(text) };
     let first = |name: &'static [u8]| known.header(name).next();
-    let is_another = first(b"if-match").is_some() && !known.header(b"if-match").any(|list| names(list, offer.etag, false));
+    let is_another = first(b"if-match").is_some() && !known.header(b"if-match").any(|list| names(&unmarked(list), offer.etag, false));
     let is_newer = first(b"if-unmodified-since").and_then(date).is_some_and(|since| changed.is_some_and(|changed| since < changed));
     if is_another || is_newer {
         return Err(412);
     }
     let is_known = if first(b"if-none-match").is_some() {
-        known.header(b"if-none-match").any(|list| names(list, offer.etag, true))
+        known.header(b"if-none-match").any(|list| names(&unmarked(list), offer.etag, true))
     } else {
         changed.is_some() && first(b"if-modified-since").and_then(date) == changed
     };
@@ -340,8 +379,17 @@ pub fn wanted(known: &mut Known, offer: &Offer) -> Result<(u16, Range<u64>), u16
 /// What is sent of a file.
 pub struct Choice {
     pub status: u16,
-    pub file: Rc<File>,
+    pub what: Sent,
     pub range: Range<u64>,
+}
+
+pub enum Sent {
+    /// The file, or one that lies next to it.
+    File(Rc<File>),
+    /// A smaller form that is in memory.
+    Form(Rc<dyn AsRef<[u8]>>),
+    /// All of it in a smaller form that has to be made first.
+    Smaller(Rc<File>, Codings),
 }
 
 /// Finds out what is sent, and writes the head of the answer up to the lines that are the same for all. Or returns the error, for which
@@ -352,10 +400,13 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
         write_field(b"allow", b"GET, HEAD", &mut known.extra);
         return Err(405);
     }
-    let settings = &known.area.settings;
-    let forms = if settings.compress.ready_made { &entry.forms[..] } else { &[] };
-    let accepted = |encoding: &str| known.header(b"accept-encoding").any(|list| accepts(list, encoding));
-    let (encoding, file) = forms.iter().find(|(encoding, _)| accepted(encoding)).map_or(("", plain), |(encoding, file)| (*encoding, file));
+    let (settings, ready) = (&known.area.settings, known.setup.ready(known.area));
+    let lying = if settings.compress.ready_made { &entry.lying[..] } else { &[] };
+    let own = ready.smaller.as_ref().filter(|own| own.fits_file(route::kind_of(settings, known.path()), plain.length));
+    let offered = lying.iter().fold(own.map_or(Codings::NONE, |own| own.offered), |all, (coding, _)| all.with(*coding));
+    let codings = if offered.is_empty() { offered } else { compress::wanted(known.header(b"accept-encoding"), offered) };
+    let lies = lying.iter().find(|(coding, _)| codings.has(*coding));
+    let file = lies.map_or(plain, |(_, file)| file);
 
     let (mut status, mut all) = (known.page_status.unwrap_or(200), 0..file.length);
     if status == 200 {
@@ -363,33 +414,59 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
         (status, all) = wanted(known, &Offer { etag: Some(file.etag.as_bytes()), changed, length: Some(file.length) })?;
     }
 
+    // What this server has made of the file, or will make of it.
+    let own = own.filter(|_| lies.is_none() && !codings.is_empty() && status != 206);
+    let form = own.and_then(|_| smaller::smallest(plain.forms(), codings)).map(|which| (which, plain.form(which)));
+    let is_as_it_is = form.as_ref().is_some_and(|(_, bytes)| (**bytes).as_ref().is_empty());
+    let own = own.filter(|_| !is_as_it_is);
+    let (mut length, mut coding, mut what) = (Some(all.end - all.start), lies.map(|(coding, _)| *coding), Sent::File(file.clone()));
+    match (own, form) {
+        (Some(_), _) if status == 304 => {}
+        (Some(_), Some((which, bytes))) => {
+            if !which.is_better {
+                plain.improve(known, codings);
+            }
+            let size = (*bytes).as_ref().len() as u64;
+            (length, coding, all, what) = (Some(size), Some(Coding::ALL[which.kind]), 0..size, Sent::Form(bytes));
+        }
+        (Some(_), None) if known.is_head() => (length, coding) = (None, codings.quickest()),
+        (Some(_), None) => (length, what) = (None, Sent::Smaller(plain.clone(), codings)),
+        (None, _) => {}
+    }
+
     let _ = write!(head, "HTTP/1.1 {status} {}\r\n", reason(status));
-    let dropped = &known.setup.ready(known.area).dropped;
-    let is_free = |name: &[u8]| !dropped.has(name) && (known.extra.is_empty() || values(&known.extra, name).next().is_none());
+    let is_free = |name: &[u8]| !ready.dropped.has(name) && (known.extra.is_empty() || values(&known.extra, name).next().is_none());
     if status != 304 {
         if is_free(b"content-type") {
             route::write_kind(settings, known.path(), "", head);
         }
-        let _ = write!(head, "content-length: {}\r\n", all.end - all.start);
-        if !encoding.is_empty() {
-            write_field(b"content-encoding", encoding.as_bytes(), head);
+        if let Some(length) = length {
+            let _ = write!(head, "content-length: {length}\r\n");
+        }
+        if let Some(coding) = coding {
+            write_field(b"content-encoding", coding.name().as_bytes(), head);
         }
     }
     if status == 206 {
         let _ = write!(head, "content-range: bytes {}-{}/{}\r\n", all.start, all.end - 1, file.length);
     }
     if known.page_status.is_none() {
-        for (name, value) in [(&b"last-modified"[..], &file.date), (b"etag", &file.etag)] {
-            if is_free(name) {
-                write_field(name, value.as_bytes(), head);
-            }
+        if is_free(b"last-modified") {
+            write_field(b"last-modified", file.date.as_bytes(), head);
         }
-        head.extend_from_slice(b"accept-ranges: bytes\r\n");
+        if is_free(b"etag") {
+            let etag = file.etag.as_bytes();
+            let marked = if status == 304 { Some(tags::held(known, etag)) } else { own.and_then(|_| tags::marked(etag)) };
+            write_field(b"etag", marked.as_deref().unwrap_or(etag), head);
+        }
+        if own.is_none() {
+            head.extend_from_slice(b"accept-ranges: bytes\r\n");
+        }
     }
-    if !forms.is_empty() {
+    if !offered.is_empty() && !ready.tells_vary[1] {
         head.extend_from_slice(b"vary: accept-encoding\r\n");
     }
-    Ok(Choice { status, file: file.clone(), range: all })
+    Ok(Choice { status, what, range: all })
 }
 
 #[cfg(test)]
@@ -416,31 +493,5 @@ mod tests {
             assert_eq!(range(text.as_bytes(), 10), expected, "{text}");
         }
         assert_eq!(range(b"bytes=0-", 0), Some(Err(())), "an empty file has no part");
-    }
-
-    #[test]
-    fn compares_tags() {
-        for (list, own, copy, same) in [
-            ("\"a\"", "\"a\"", true, true),
-            ("\"b\", W/\"a\"", "\"a\"", true, false),
-            ("\"a\"", "W/\"a\"", true, false),
-            ("W/\"a\"", "W/\"a\"", true, false),
-            ("\"b\"", "\"a\"", false, false),
-            ("*", "\"a\"", true, true),
-        ] {
-            let is = |weak_too| names(list.as_bytes(), Some(own.as_bytes()), weak_too);
-            assert_eq!((is(true), is(false)), (copy, same), "{list} and {own}");
-        }
-        assert!(!names(b"\"a\"", None, true));
-        assert!(names(b"*", None, true), "there is something, whatever its name is");
-    }
-
-    #[test]
-    fn reads_what_is_accepted() {
-        for (list, is) in
-            [("br, gzip", true), ("gzip;q=0.5", false), ("BR;q=0.1", true), ("br;q=0", false), ("br;q=0.0", false), ("", false)]
-        {
-            assert_eq!(accepts(list.as_bytes(), "br"), is, "{list}");
-        }
     }
 }

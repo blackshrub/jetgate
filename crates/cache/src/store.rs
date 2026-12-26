@@ -177,6 +177,11 @@ impl Store {
         Errand { store: self.0.clone(), settings: ask.settings.clone(), key: ask.key.into(), number, head: ask.head.into() }
     }
 
+    /// Room for something that is made of a page, such as a smaller form. Old pages go if there is not enough.
+    pub fn room(&self, bytes: u64, now: u64) -> Option<Room> {
+        self.0.make_room(bytes, now)
+    }
+
     /// Forgets a page in all its forms. An answer that is on its way is not kept either: it may be from before.
     /// Gives the number of forms.
     pub fn purge(&self, key: &[u8]) -> usize {

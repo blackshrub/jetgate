@@ -428,10 +428,15 @@ fn kind<'s>(settings: &'s Settings, path: &[u8]) -> Option<&'s String> {
     settings.types.get(end).or_else(|| settings.types.get(&end.to_ascii_lowercase()))
 }
 
+/// The type of a file, by the end of its name.
+pub fn kind_of<'s>(settings: &'s Settings, path: &[u8]) -> &'s str {
+    kind(settings, path).unwrap_or(&settings.type_of_others)
+}
+
 /// Writes the type of what is sent, with its alphabet if it is a text.
 /// `other` is for what has no name that says it.
 pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
-    let kind = kind(settings, path).map_or(settings.type_of_others.as_str(), |kind| kind);
+    let kind = kind_of(settings, path);
     let kind = if kind == "application/octet-stream" && !other.is_empty() { other } else { kind };
     [b"content-type: ", kind.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
     let is_text = kind.starts_with("text/") || matches!(kind, "application/javascript" | "application/rss+xml");

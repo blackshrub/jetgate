@@ -565,6 +565,7 @@ pub struct Compress {
     pub zstd: Option<u8>,
     /// Shorter answers stay as they are.
     pub least: usize,
+    /// More types than those that are texts anyway, in small letters.
     pub types: Vec<String>,
     /// Files that lie there already, as `style.css.br`.
     pub ready_made: bool,
@@ -700,7 +701,7 @@ impl Default for Times {
 
 impl Default for Compress {
     fn default() -> Self {
-        Self { gzip: Some(5), brotli: Some(5), zstd: Some(3), least: 1000, types: Vec::new(), ready_made: true }
+        Self { gzip: Some(5), brotli: Some(4), zstd: Some(3), least: 1000, types: Vec::new(), ready_made: true }
     }
 }
 

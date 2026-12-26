@@ -3,7 +3,7 @@ use crate::{
     application::{self, Busy, Group, Member},
     buffers::Kind,
     clock,
-    files::{self, Offer},
+    files::{self, Offer, Sent},
     http::{self, Body, Chunks, Head, write_field},
     http1,
     known::{Known, Reply, Visitor, bare, encode, is_condition, port},
@@ -13,13 +13,16 @@ use crate::{
     route::{self, Next},
     runtime::{give_way, here, sleep},
     setup::Setup,
+    smaller::{Press, Whole},
     socket::{Either, Socket, first_of, pump_both},
-    streams,
+    streams, tags,
 };
 use cache::{Fill, Stale, Stored};
+use compress::{Codings, Then};
 use config::model::{App, Hosts, NewPath, Settings, Target, To};
 use firewall::engine::{self, Inspection, Verdict};
 use std::{
+    borrow::Cow,
     future::{Future, poll_fn},
     io::{self, ErrorKind, Write},
     mem,
@@ -33,12 +36,18 @@ use std::{
 };
 
 mod cached;
+mod shrink;
 pub use cached::Made;
+use shrink::{codings_for, send_smaller, tell_forms};
 
 /// The head of an answer may be this long.
 const ANSWER_HEAD: usize = 64 * 1024;
 /// A longer body stays in the kernel, unless no more than half as much of it is missing.
 const LARGE: u64 = 20 * 1024;
+/// So much of an answer is gathered before it is made smaller, as long as its parts follow each other this fast. As a whole it gets
+/// smaller than in parts, the visitor learns its length, and it needs no memory of its own for long.
+const TOGETHER: usize = 128 * 1024;
+const SOON: Duration = Duration::from_millis(2);
 /// How long a connection that no longer speaks HTTP may at least be silent.
 const SILENCE: Duration = Duration::from_secs(300);
 /// An application that names a file for us to send says with these headers how it is to be sent.
@@ -278,11 +287,17 @@ fn request_for(known: &Known, r: &http::Request, app: &App, asks_page: bool) -> 
         let name = known.site.names.first().map_or("", |name| name);
         write_field(b"host", bare(name.as_bytes()), &mut out);
     }
-    if known.gets && r.body != Body::NONE {
-        // It goes without its body, so it must not announce one.
+    let is_without = known.gets && r.body != Body::NONE;
+    let tags = if asks_page { Vec::new() } else { tags::given(known, replaced) };
+    if is_without || !tags.is_empty() {
         let mut without = replaced.clone();
-        without.add("content-length");
+        if is_without {
+            // It goes without its body, so it must not announce one.
+            without.add("content-length");
+        }
+        tags.iter().for_each(|(name, _)| without.add(name));
         r.write(&without, &mut out);
+        tags.iter().for_each(|(name, list)| write_field(name.as_bytes(), list, &mut out));
     } else {
         r.write(replaced, &mut out);
     }
@@ -457,7 +472,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             Next::File(entry) => {
                 let mut head = Text::new();
                 match files::choose(&mut plan.known, &entry, &mut head) {
-                    Ok(choice) => return send_file(client, &mut plan.known, head, &choice).await,
+                    Ok(choice) => return send_file(client, &mut plan.known, head, choice).await,
                     Err(status) => Next::Refuse(status),
                 }
             }
@@ -504,27 +519,40 @@ async fn say(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, to: Op
     client.answer(head, length, part, true).await
 }
 
-async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Text, choice: &files::Choice) -> io::Result<()> {
-    add_lines(known, choice.status, true, &mut head);
-    let length = Body::Length(choice.range.end - choice.range.start);
+async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Text, choice: files::Choice) -> io::Result<()> {
+    let files::Choice { status, what, range } = choice;
+    add_lines(known, status, true, &mut head);
+    let length = Body::Length(range.end - range.start);
     if known.is_head() || length == Body::NONE {
         return client.answer(head, length, Part::EMPTY, true).await;
     }
-    if let Some(part) = choice.file.part(&choice.range) {
+    let file = match what {
+        Sent::File(file) => file,
+        Sent::Form(form) => return client.answer(head, length, Part::shared(form, 0, range.end as usize), true).await,
+        Sent::Smaller(file, codings) => {
+            let sender = Sender { head: Some(head), body: length, range, at: 0, codings, press: None };
+            return Reused::new(send_smaller(client, known, Whole::File(file), sender)).await;
+        }
+    };
+    if let Some(part) = file.part(&range) {
         return client.answer(head, length, part, true).await;
     }
     match client {
-        Client::One(client) => client.send_file(head, choice.file.descriptor(), choice.range.clone()).await,
-        Client::Many(client) => client.send_file(head, choice.file.descriptor(), choice.range.clone()).await,
+        Client::One(client) => client.send_file(head, file.descriptor(), range).await,
+        Client::Many(client) => client.send_file(head, file.descriptor(), range).await,
         Client::Nobody => Ok(()),
     }
+}
+
+fn is_good(status: u16) -> bool {
+    matches!(status, 200 | 201 | 204 | 206 | 301..=304 | 307 | 308)
 }
 
 /// Adds the lines that the configuration asks for to the head of an answer. Our own answers also say when they were made.
 fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     let setup = known.setup;
     let ready = setup.ready(known.area);
-    let is_good = matches!(status, 200 | 201 | 204 | 206 | 301..=304 | 307 | 308);
+    let is_good = is_good(status);
     known.status = status;
     if is_own {
         head.extend_from_slice(&known.extra);
@@ -675,11 +703,14 @@ struct Sender {
     /// What the visitor gets of the body, and how much of it has come so far.
     range: Range<u64>,
     at: u64,
+    /// The visitor likes these best. None if the body stays as it is.
+    codings: Codings,
+    press: Option<Box<Press>>,
 }
 
 impl Sender {
     /// Sends what belongs to the visitor in this part. Returns whether that was all.
-    async fn send(&mut self, client: &mut Client<'_>, mut part: Part, is_end: bool) -> io::Result<bool> {
+    async fn send(&mut self, client: &mut Client<'_>, known: &mut Known<'_>, mut part: Part, then: Then) -> io::Result<bool> {
         let (start, length) = (self.at, part.len() as u64);
         self.at += length;
         if self.range.end < self.at {
@@ -688,8 +719,12 @@ impl Sender {
         if self.range.start > start {
             part.skip((self.range.start - start).min(length) as usize);
         }
-        let is_last = is_end || self.at >= self.range.end;
-        match self.head.take() {
+        let is_last = then == Then::Nothing || self.at >= self.range.end;
+        let mut head = self.head.take();
+        if !self.codings.is_empty() && !matches!(client, Client::Nobody) {
+            part = self.shrink(known, head.as_mut(), part, if is_last { Then::Nothing } else { then });
+        }
+        match head {
             Some(head) => client.answer(head, self.body, part, is_last).await?,
             None if part.is_empty() && !is_last => {}
             None => client.send(part, is_last).await?,
@@ -815,7 +850,16 @@ impl Shape {
             (status, range) = files::wanted(known, &offer)?;
         }
         let (is_known, mut head) = (status == 304 && r.status == 200, Text::new());
-        r.write(if is_known { &ready.dropped_if_known } else { &ready.dropped }, &mut head);
+        // A part can only be one of the text as it is.
+        let forms = codings_for(known, r.status, r);
+        let codings = forms.filter(|_| status != 206 && !is_known).unwrap_or(Codings::NONE);
+        let is_smaller = !codings.is_empty();
+        let dropped = match is_known {
+            true => &ready.dropped_if_known,
+            false if is_smaller => &ready.dropped_if_smaller,
+            false => &ready.dropped,
+        };
+        r.write(dropped, &mut head);
         match status {
             // Whoever gets one knows that there is no body, and no length may be there.
             204 => without(&mut head, b"content-length"),
@@ -824,7 +868,7 @@ impl Shape {
                 let (Range { start, end }, last) = (&range, range.end - 1);
                 let _ = write!(head, "content-length: {}\r\ncontent-range: bytes {start}-{last}/{length}\r\n", end - start);
             }
-            200 if has_parts && r.header(b"accept-ranges").is_none() && !ready.dropped.has(b"accept-ranges") => {
+            200 if has_parts && !is_smaller && r.header(b"accept-ranges").is_none() && !ready.dropped.has(b"accept-ranges") => {
                 head.extend_from_slice(b"accept-ranges: bytes\r\n");
             }
             _ => {}
@@ -844,6 +888,15 @@ impl Shape {
         }
         // An answer that is the page for an error says so.
         let shown = known.page_status.unwrap_or(status);
+        if forms.is_some() {
+            tell_forms(ready, is_good(shown), is_smaller, r, &mut head);
+        }
+        if status == 304
+            && let Some(Cow::Owned(etag)) = r.header(b"etag").filter(|_| !ready.dropped.has(b"etag")).map(|etag| tags::held(known, etag))
+        {
+            without(&mut head, b"etag");
+            write_field(b"etag", &etag, &mut head);
+        }
         if shown != r.status {
             let end = head.iter().position(|&c| c == b'\n').map_or(0, |end| end + 1);
             head.splice(..end, format!("HTTP/1.1 {shown} {}\r\n", http::reason(shown)).into_bytes());
@@ -855,7 +908,12 @@ impl Shape {
             Body::Length(_) => (Body::Length(range.end.min(length) - range.start), range.start..range.end.min(length)),
             other => (other, range),
         };
-        Ok(Sender { head: Some(head), body, range, at: 0 })
+        if let Some(coding) = codings.quickest().filter(|_| body == Body::NONE) {
+            // Whoever asks only for the head learns how the body would come.
+            write_field(b"content-encoding", coding.name().as_bytes(), &mut head);
+        }
+        let codings = if body == Body::NONE { Codings::NONE } else { codings };
+        Ok(Sender { head: Some(head), body, range, at: 0, codings, press: None })
     }
 }
 
@@ -1138,6 +1196,20 @@ impl Source {
         Ok((part, is_last))
     }
 
+    /// The same if it is there already. A patient one also waits for what is just coming in.
+    async fn soon(&mut self, is_patient: bool) -> Option<io::Result<(Part, bool)>> {
+        let patience = async {
+            give_way().await;
+            if is_patient {
+                sleep(SOON).await;
+            }
+        };
+        match first_of(pin!(self.next()), pin!(patience)).await {
+            Either::First(next) => Some(next),
+            Either::Second(()) => None,
+        }
+    }
+
     fn give_back(self) {
         give_back(&self.busy.0, self.link, self.reusable, self.length);
     }
@@ -1179,6 +1251,19 @@ async fn deliver<'s>(
             Err(next) => return Ok(Some(next)),
         }
     }
+    if !sender.codings.is_empty() {
+        source.link.kind.set(Kind::Long);
+        while !last && part.len() < TOGETHER {
+            match source.soon(true).await {
+                Some(Ok((more, is_last))) => {
+                    part.append(&more);
+                    last = is_last;
+                }
+                Some(Err(e)) => return Ok(Some(plan.failed(app, status_of(&e)))),
+                None => break,
+            }
+        }
+    }
     plan.known.reply.size = part.len() as u64;
     let mut fill = plan.fill.take();
     if fill.is_some() {
@@ -1186,10 +1271,14 @@ async fn deliver<'s>(
     }
     if last {
         source.give_back();
-        if let Some(fill) = fill {
-            fill.commit(here().time());
+        let page = fill.and_then(|fill| fill.commit(here().time()));
+        if let Some(page) = page.filter(|_| !sender.codings.is_empty() && !matches!(client, Client::Nobody)) {
+            // The next visitor gets the same form.
+            let whole = Whole::Page(page, cached::store(&plan.known).cloned());
+            Reused::new(send_smaller(client, &mut plan.known, whole, sender)).await?;
+            return Ok(None);
         }
-        sender.send(client, part, true).await?;
+        sender.send(client, &mut plan.known, part, Then::Nothing).await?;
         return Ok(None);
     }
     if let Some(fill) = fill {
@@ -1198,13 +1287,14 @@ async fn deliver<'s>(
     }
     if sender.range.is_empty() || matches!(client, Client::Nobody) {
         // Nobody wants the body. To end the connection costs less than to read all that is still coming.
-        sender.send(client, Part::EMPTY, true).await?;
+        sender.send(client, &mut plan.known, Part::EMPTY, Then::Nothing).await?;
         return Ok(None);
     }
     if let Client::One(one) = client
         && let Rest::Left(left) = source.rest
         && left > LARGE / 2
         && sender.range == (0..part.len() as u64 + left)
+        && sender.codings.is_empty()
         && one.takes_a_pipe()
     {
         plan.known.reply.size += left;
@@ -1215,13 +1305,17 @@ async fn deliver<'s>(
         return Ok(None);
     }
     source.link.kind.set(Kind::Long);
-    sender.send(client, part, false).await?;
     while !last {
-        let (part, is_last) = source.next().await?;
+        let next = if sender.codings.is_empty() { None } else { source.soon(false).await };
+        let then = if let Some(Ok(_)) = next { Then::More } else { Then::Pause };
+        sender.send(client, &mut plan.known, part, then).await?;
+        (part, last) = match next {
+            Some(next) => next?,
+            None => source.next().await?,
+        };
         plan.known.reply.size += part.len() as u64;
-        sender.send(client, part, is_last).await?;
-        last = is_last;
     }
+    sender.send(client, &mut plan.known, part, Then::Nothing).await?;
     source.give_back();
     Ok(None)
 }

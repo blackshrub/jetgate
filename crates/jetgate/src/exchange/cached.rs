@@ -1,5 +1,8 @@
 //! Answers that are kept for the next ones who ask for the same.
-use super::{Client, Plan, Read, Rest, Sender, Shape, Source, conclude, forward, is_replaced, prepare_as, write_path};
+use super::{
+    Client, Plan, Read, Rest, Sender, Shape, Source, codings_for, conclude, forward, is_replaced, prepare_as, send_smaller, tell_forms,
+    write_path,
+};
 use crate::{
     buffers::Kind,
     http::{self, Body, Head, write_field},
@@ -7,9 +10,11 @@ use crate::{
     part::{Part, Text},
     reuse::Reused,
     route::Next,
-    runtime::{self, Bell, here},
+    runtime::{self, Bell, give_way, here},
+    smaller::{LONGEST, Smaller, Whole, form_of_page, smallest},
 };
-use cache::{Ask, Coming, Fill, Found, Look, More, Settings, Stale, Stored};
+use cache::{Ask, Coming, Fill, Found, KINDS, Look, More, Settings, Stale, Store, Stored, Which};
+use compress::{Coding, Codings, Then};
 use config::model::{App, To};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -17,6 +22,7 @@ use std::{
     io::{self, ErrorKind, Write},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 
 /// More of an answer than this does not wait for a slow visitor, unless it is kept anyway.
@@ -33,18 +39,30 @@ impl AsRef<[u8]> for Piece {
     }
 }
 
-type Pieces = Rc<[Rc<dyn AsRef<[u8]>>]>;
+type Bytes = Rc<dyn AsRef<[u8]>>;
+type Pieces = Rc<[Bytes]>;
 
 fn pieces_of(page: &Arc<Stored>) -> Pieces {
-    (0..page.pieces().len()).map(|number| Rc::new(Piece(page.clone(), number)) as Rc<dyn AsRef<[u8]>>).collect()
+    (0..page.pieces().len()).map(|number| Rc::new(Piece(page.clone(), number)) as Bytes).collect()
 }
 
 /// What this worker has made of a page, for the next one who asks for it.
 #[derive(Default)]
 pub struct Made {
-    /// The part of the head that is the same for everybody in the block with this number.
-    head: OnceCell<(usize, Vec<u8>)>,
+    /// The part of the head that is the same for everybody in the block with this number: for the page as it is, and for a smaller form.
+    heads: [OnceCell<(usize, Vec<u8>)>; 2],
+    /// Whether it can get smaller in that block.
+    fits: OnceCell<(usize, bool)>,
     pieces: OnceCell<Pieces>,
+    forms: [[OnceCell<Bytes>; 2]; KINDS],
+    /// How often this worker has sent a smaller form.
+    uses: Cell<u32>,
+}
+
+impl Made {
+    fn form(&self, page: &Arc<Stored>, which: Which) -> Bytes {
+        self.forms[which.kind][usize::from(which.is_better)].get_or_init(|| form_of_page(page, which)).clone()
+    }
 }
 
 /// How a request goes on that may be answered from a store.
@@ -55,6 +73,8 @@ pub enum Way {
     Here(Text, Body, Part),
     /// It has more pieces than one.
     Long(Pieces, Sender),
+    /// The visitor gets a smaller form that has to be made first.
+    Smaller(Whole, Sender),
     /// The store wants something to be done first. The text is the key of the page.
     Ask(Found, Text),
     Refuse(u16),
@@ -65,6 +85,12 @@ pub fn store_for<'s>(plan: &Plan<'s>) -> Option<&'s (usize, Arc<Settings>)> {
     let known = &plan.known;
     let is_meant = (known.gets || plan.body == Body::NONE) && plan.upgrade.is_none() && matches!(known.method(), b"GET" | b"HEAD");
     known.setup.ready(known.area).cache.as_ref().filter(|_| is_meant)
+}
+
+/// The store for the answers of this block.
+pub fn store<'s>(known: &Known<'s>) -> Option<&'s Store> {
+    let (number, _) = known.setup.ready(known.area).cache.as_ref()?;
+    Some(known.setup.store(*number).0)
 }
 
 /// What tells a page from all others.
@@ -152,6 +178,23 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
     if range.is_empty() {
         return Way::Here(sender.head.take().unwrap_or_else(Text::new), sender.body, Part::EMPTY);
     }
+    if !sender.codings.is_empty() {
+        let Some(which) = smallest(page.forms(), sender.codings) else {
+            return Way::Smaller(Whole::Page(page.clone(), store(known).cloned()), sender);
+        };
+        let form = made.map_or_else(|| form_of_page(page, which), |made| made.form(page, which));
+        let (length, mut head) = ((*form).as_ref().len(), sender.head.take().unwrap_or_else(Text::new));
+        if length > 0 {
+            if let (Some(made), Some(store), false) = (made, store(known), which.is_better) {
+                known.setup.live.improver.look_at_page(&made.uses, sender.codings, page, store, known);
+            }
+            sender.tell(known, &mut head, Some(Coding::ALL[which.kind]), Some(length as u64));
+            return Way::Here(head, sender.body, Part::shared(form, 0, length));
+        }
+        // It does not get smaller.
+        sender.tell(known, &mut head, None, Some(page.length()));
+        (sender.head, sender.codings) = (Some(head), Codings::NONE);
+    }
     let pieces = made.map_or_else(|| pieces_of(page), |made| made.pieces.get_or_init(|| pieces_of(page)).clone());
     let mut start = 0;
     for piece in &*pieces {
@@ -171,18 +214,29 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
 /// A page for somebody who wants all of it, as nearly everybody does.
 fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sender {
     let (ready, block) = (known.setup.ready(known.area), known.area.number);
+    let fits = |smaller: &Smaller| smaller.fits(200, page.head());
+    let smaller = ready.smaller.as_ref().filter(|smaller| match made.map(|made| made.fits.get_or_init(|| (block, fits(smaller)))) {
+        Some((whose, fits)) if *whose == block => *fits,
+        _ => fits(smaller),
+    });
+    let codings = smaller.map_or(Codings::NONE, |smaller| smaller.wanted(known));
+    let is_smaller = !codings.is_empty();
     let start = || {
         let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
-        for (name, value) in http::lines(page.head()).filter(|(name, _)| !ready.dropped.has(name)) {
+        let dropped = if is_smaller { &ready.dropped_if_smaller } else { &ready.dropped };
+        for (name, value) in http::lines(page.head()).filter(|(name, _)| !dropped.has(name)) {
             write_field(name, value, &mut head);
         }
-        if http::values(page.head(), b"accept-ranges").next().is_none() && !ready.dropped.has(b"accept-ranges") {
+        if smaller.is_some() {
+            tell_forms(ready, true, is_smaller, page.head(), &mut head);
+        }
+        if !is_smaller && http::values(page.head(), b"accept-ranges").next().is_none() && !ready.dropped.has(b"accept-ranges") {
             head.extend_from_slice(b"accept-ranges: bytes\r\n");
         }
         head
     };
     let mut head = Text::new();
-    match made.map(|made| made.head.get_or_init(|| (block, start()))) {
+    match made.map(|made| made.heads[usize::from(is_smaller)].get_or_init(|| (block, start()))) {
         Some((whose, start)) if *whose == block => head.extend_from_slice(start),
         _ => head.extend_from_slice(&start()),
     }
@@ -193,8 +247,11 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sen
         known.reply.lines = page.head().to_vec();
     }
     super::add_lines(known, 200, false, &mut head);
+    if let Some(coding) = codings.quickest().filter(|_| known.is_head()) {
+        write_field(b"content-encoding", coding.name().as_bytes(), &mut head);
+    }
     let length = if known.is_head() { 0 } else { page.length() };
-    Sender { head: Some(head), body: Body::Length(length), range: 0..length, at: 0 }
+    Sender { head: Some(head), body: Body::Length(length), range: 0..length, at: 0, codings, press: None }
 }
 
 /// A page for everybody else, as if the application had just sent it.
@@ -220,19 +277,20 @@ pub async fn go<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
         Way::Past => return forward(client, plan, app).await,
         Way::Here(head, body, part) => client.answer(head, body, part, true).await?,
         // Most requests need none of this, so they should not carry the memory for it.
-        Way::Long(pieces, sender) => Reused::new(send_all(client, pieces, sender)).await?,
+        Way::Long(pieces, sender) => Reused::new(send_all(client, &mut plan.known, pieces, sender)).await?,
+        Way::Smaller(whole, sender) => Reused::new(send_smaller(client, &mut plan.known, whole, sender)).await?,
         Way::Ask(found, key) => return Reused::new(ask(client, plan, app, found, key)).await,
         Way::Refuse(status) => return Ok(Some(Next::Refuse(status))),
     }
     Ok(None)
 }
 
-async fn send_all(client: &mut Client<'_>, pieces: Pieces, mut sender: Sender) -> io::Result<()> {
+async fn send_all(client: &mut Client<'_>, known: &mut Known<'_>, pieces: Pieces, mut sender: Sender) -> io::Result<()> {
     for piece in &*pieces {
         let length = (**piece).as_ref().len();
         if sender.at + length as u64 <= sender.range.start {
             sender.at += length as u64;
-        } else if sender.send(client, Part::shared(piece.clone(), 0, length), false).await? {
+        } else if sender.send(client, known, Part::shared(piece.clone(), 0, length), Then::More).await? {
             break;
         }
     }
@@ -271,10 +329,17 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
                 ticket.on_news(make);
                 let has_news = call.wait().await.is_ok();
                 let now = here().time();
-                if let Some(page) = ticket.coming(now) {
-                    return follow(client, plan, app, page).await;
+                let is_vain = waited >= VAIN || here().now() - started >= settings.times.answer.as_millis() as u64;
+                if let Some(mut page) = ticket.coming(now) {
+                    if is_vain || !gets_smaller(&plan.known, &page) {
+                        return follow(client, plan, app, page).await;
+                    }
+                    // Its smaller form is made only once, for all who wait, as soon as the page is complete.
+                    let _ = until_complete(&mut page, settings.times.answer).await;
+                    (found, waited) = (ticket.again(here().time()), waited + 1);
+                    continue;
                 }
-                if waited >= VAIN || here().now() - started >= settings.times.answer.as_millis() as u64 {
+                if is_vain {
                     plan.known.cache = "MISS";
                     return forward(client, plan, app).await;
                 }
@@ -286,6 +351,28 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
         };
         plan.known.cache = what;
         return Ok(Some(Next::Stored(page, app)));
+    }
+}
+
+/// Whether a visitor wants a smaller form of a page that is still coming.
+fn gets_smaller(known: &Known, page: &Coming) -> bool {
+    let is_wanted = || codings_for(known, page.status(), page.head()).is_some_and(|codings| !codings.is_empty());
+    page.length() <= LONGEST && known.is_plain() && !known.is_head() && is_wanted()
+}
+
+async fn until_complete(page: &mut Coming, time: Duration) -> io::Result<()> {
+    let mut number = 0;
+    loop {
+        match page.piece(number) {
+            More::Piece(_) => number += 1,
+            More::Later => {
+                here().limit(time);
+                let (call, make) = runtime::call();
+                page.on_more(number, make);
+                call.wait().await?;
+            }
+            More::End | More::Broken => return Ok(()),
+        }
     }
 }
 
@@ -302,7 +389,7 @@ async fn follow<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
         match page.piece(number) {
             More::Piece(piece) => {
                 let length = piece.len();
-                if sender.send(client, Part::shared(Rc::new(piece), 0, length), false).await? {
+                if sender.send(client, &mut plan.known, Part::shared(Rc::new(piece), 0, length), Then::Pause).await? {
                     return Ok(None);
                 }
                 number += 1;
@@ -313,7 +400,7 @@ async fn follow<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
                 page.on_more(number, make);
                 call.wait().await?;
             }
-            More::End => return sender.send(client, Part::EMPTY, true).await.map(|_| None),
+            More::End => return sender.send(client, &mut plan.known, Part::EMPTY, Then::Nothing).await.map(|_| None),
             More::Broken => return Err(ErrorKind::UnexpectedEof.into()),
         }
     }
@@ -387,6 +474,11 @@ impl Queue {
         }
     }
 
+    /// Whether `next` has something.
+    fn has_more(&self) -> bool {
+        self.end.get().is_some() || !self.parts.borrow().is_empty()
+    }
+
     fn finish(&self, is_whole: bool) {
         self.end.set(Some(is_whole));
         self.filled.ring();
@@ -438,15 +530,27 @@ pub async fn pass_on(
         return Ok(());
     }
     here().spawn(collect(source, fill, queue));
-    let mut is_over = sender.send(client, first, false).await?;
-    while !is_over {
+    let (mut part, mut is_last) = (first, false);
+    loop {
+        if !is_last && !sender.codings.is_empty() && !taker.0.has_more() {
+            // The other task may only need its turn.
+            give_way().await;
+        }
+        let then = if is_last {
+            Then::Nothing
+        } else if taker.0.has_more() {
+            Then::More
+        } else {
+            Then::Pause
+        };
+        if sender.send(client, &mut plan.known, part, then).await? {
+            return Ok(());
+        }
         // The other task has a limit for the application.
         here().unlimited();
-        let (part, is_last) = taker.0.filled.wait(|| taker.0.next()).await??;
+        (part, is_last) = taker.0.filled.wait(|| taker.0.next()).await??;
         plan.known.reply.size += part.len() as u64;
-        is_over = sender.send(client, part, is_last).await?;
     }
-    Ok(())
 }
 
 /// Takes an answer as fast as it comes, for the store and for the visitor.

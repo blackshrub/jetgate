@@ -29,8 +29,10 @@ mod secure;
 mod server;
 mod setup;
 mod slab;
+mod smaller;
 mod socket;
 mod streams;
+mod tags;
 
 use config::{model::Address, report};
 use server::{Door, Ear, Load, Shared};

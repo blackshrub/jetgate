@@ -383,5 +383,22 @@ fn pages_from_the_cache_come_over_http2_too() {
             assert!(answer.body == body(size)[100..300]);
         }
     }
-    assert_eq!(application.seen.lock().unwrap().len(), sizes.len());
+    // Something else on this machine may ask it too.
+    let count = |path: &str| application.seen.lock().unwrap().iter().filter(|head| head.contains(&format!(" {path} "))).count();
+    sizes.iter().for_each(|(path, _)| assert_eq!(count(path), 1, "{path}"));
+}
+
+#[test]
+fn answers_get_smaller_over_http2_too() {
+    let application = Application::start();
+    let (small, large) = (forms::page(5000), forms::page(1 << 20));
+    let address = application.address;
+    let lines = format!("/kept/* {{\ncache 1m\napp http://{address}/\n}}\n/app/* {{\napp http://{address}/\n}}\nfiles www");
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\ncompress types text/x-own\n{lines}\n}}\n");
+    let server = Server::with(&config, &[("www/index.html", &small), ("www/large.css", &large)]);
+    let mut client = Client::new(&server);
+    check_forms(&small, &large, &mut |method, path, coding| {
+        let stream = client.ask(method, path, &[("accept-encoding", coding)], true);
+        client.answer(stream).clone()
+    });
 }

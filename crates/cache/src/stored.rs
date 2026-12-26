@@ -1,8 +1,8 @@
 use crate::room::Room;
 use crate::rules::{self, Life};
 use crate::vary::{self, Form};
-use crate::{Settings, Stale, heads};
-use std::sync::Arc;
+use crate::{Forms, Settings, Stale, heads};
+use std::sync::{Arc, OnceLock};
 
 /// A kept answer. Whoever sends it holds the `Arc` until the last byte is out: only then its memory is free again.
 #[derive(Debug)]
@@ -33,6 +33,7 @@ pub(crate) struct Body {
     pub length: u64,
     /// Its own, because a renewed page shares the body of the old one.
     pub room: Option<Room>,
+    pub forms: OnceLock<Box<Forms>>,
 }
 
 impl Stored {
@@ -52,6 +53,11 @@ impl Stored {
     /// The bytes of the body.
     pub fn length(&self) -> u64 {
         self.body.length
+    }
+
+    /// Smaller forms of the body. A page keeps them when it is renewed without a new body.
+    pub fn forms(&self) -> &Forms {
+        self.body.forms.get_or_init(Box::default)
     }
 
     /// When the answer came.

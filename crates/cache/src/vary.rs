@@ -21,6 +21,7 @@ pub fn names(answer: &[u8], settings: &Settings) -> Result<Option<Arc<[u8]>>, ()
     if names.iter().any(|name| name == b"*") {
         return Err(());
     }
+    names.retain(|name| !(settings.one_coding && name == b"accept-encoding"));
     names.sort();
     names.dedup();
     Ok((!names.is_empty()).then(|| names.join(&b',').into()))

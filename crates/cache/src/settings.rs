@@ -16,6 +16,8 @@ pub struct Settings {
     pub uses: u32,
     /// Visitors may ask for a new page with `Cache-Control: no-cache`.
     pub obey_visitor: bool,
+    /// The application never learns which codings a visitor can read, so its answer is the same for all of them.
+    pub one_coding: bool,
 }
 
 /// What stands in the way of a new page.
@@ -37,6 +39,7 @@ impl Default for Settings {
             together: Some(Duration::from_secs(5)),
             uses: 1,
             obey_visitor: false,
+            one_coding: false,
         }
     }
 }

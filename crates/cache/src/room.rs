@@ -12,9 +12,10 @@ pub struct Budget {
     pub limit: u64,
     used: AtomicU64,
     /// Taken by pages that nobody has asked for a second time.
-    pub newcomers: AtomicU64,
+    pub(crate) newcomers: AtomicU64,
 }
 
+/// Some of the bytes. They are free again when it is dropped.
 #[derive(Debug)]
 pub struct Room {
     budget: Arc<Budget>,
@@ -30,6 +31,7 @@ impl Budget {
         self.used.load(Relaxed)
     }
 
+    /// None: that would be more than the limit.
     pub fn take(self: &Arc<Self>, bytes: u64) -> Option<Room> {
         let more = |used: u64| used.checked_add(bytes).filter(|sum| *sum <= self.limit);
         self.used.fetch_update(Relaxed, Relaxed, more).ok()?;
@@ -44,6 +46,13 @@ impl Room {
 
     pub fn join(&mut self, mut other: Room) {
         self.bytes += std::mem::take(&mut other.bytes);
+    }
+
+    /// Gives back all but this much.
+    pub fn shrink(&mut self, bytes: u64) {
+        let more = self.bytes.saturating_sub(bytes);
+        self.bytes -= more;
+        self.budget.used.fetch_sub(more, Relaxed);
     }
 }
 

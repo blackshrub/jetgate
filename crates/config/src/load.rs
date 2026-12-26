@@ -1735,7 +1735,7 @@ impl Loader {
                     return;
                 }
                 "gzip" => compress.gzip = Some(level.unwrap_or(5).clamp(1, 9)),
-                "brotli" => compress.brotli = Some(level.unwrap_or(5).min(11)),
+                "brotli" => compress.brotli = Some(level.unwrap_or(4).min(11)),
                 "zstd" => compress.zstd = Some(level.unwrap_or(3).clamp(1, 19)),
                 "over" => {
                     let Some(least) = words.get(at).and_then(|word| size(&word.text)) else {

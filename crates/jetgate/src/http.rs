@@ -144,10 +144,22 @@ impl Names {
     }
 }
 
-/// One bit out of 64 for a name. Two names may have the same one, but of those that are used often only a few do.
+/// One bit out of 64 for a name. Two names may have the same one, but those that are looked for hardly ever share it with those that
+/// are often there.
 pub const fn mark(name: &[u8]) -> u64 {
-    let first = if name.is_empty() { 0 } else { name[0] | 0x20 };
-    1 << (((name.len() * 9) ^ first as usize) & 63)
+    let (first, last) = if name.is_empty() { (0, 0) } else { (name[0] | 0x20, name[name.len() - 1]) };
+    // Of the last one only the lowest bits count, which are the same in large and small letters.
+    1 << (((name.len() * 11) ^ first as usize ^ ((last as usize) << 3)) & 63)
+}
+
+/// The marks of these names.
+pub const fn marks(names: &[&[u8]]) -> u64 {
+    let (mut all, mut n) = (0, 0);
+    while n < names.len() {
+        all |= mark(names[n]);
+        n += 1;
+    }
+    all
 }
 
 /// The headers that say something about the message itself, or that end here.
@@ -165,15 +177,7 @@ const OWN: [&[u8]; 10] = [
     b"proxy-connection",
 ];
 
-/// The marks of these.
-const OWN_MARKS: u64 = {
-    let (mut marks, mut n) = (0, 0);
-    while n < OWN.len() {
-        marks |= mark(OWN[n]);
-        n += 1;
-    }
-    marks
-};
+const OWN_MARKS: u64 = marks(&OWN);
 
 /// Where the header lines of a head start, and where the last one ends. No head is longer than such a number can say.
 #[derive(Debug, Clone, Copy)]
@@ -209,6 +213,51 @@ pub fn value<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
 /// The values of a header in some lines.
 pub fn values<'a>(lines: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
     lines.split(|&c| c == b'\n').filter_map(move |line| value(line, name))
+}
+
+/// The headers of an answer, wherever they are.
+pub trait Headers {
+    /// All values of this one.
+    fn all<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]>;
+
+    /// The first value of this one, whose name has only small letters.
+    fn first<const N: usize>(&self, name: &[u8; N]) -> Option<&[u8]>;
+
+    /// Whether one of the names with these marks may be there.
+    fn may_have(&self, _marks: u64) -> bool {
+        true
+    }
+}
+
+/// The lines of a head as they are.
+impl Headers for [u8] {
+    fn all<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        values(self, name)
+    }
+
+    fn first<const N: usize>(&self, name: &[u8; N]) -> Option<&[u8]> {
+        self.split(|&c| c == b'\n').find_map(|line| value(line, name))
+    }
+}
+
+impl Headers for Response<'_> {
+    #[inline]
+    fn all<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        // Most of the names that are asked for are not there.
+        let headers = if self.may_have(mark(name)) { self.headers } else { &[] };
+        headers.iter().filter(|header| header.0.eq_ignore_ascii_case(name)).map(|header| header.1)
+    }
+
+    #[inline]
+    fn first<const N: usize>(&self, name: &[u8; N]) -> Option<&[u8]> {
+        let headers = if self.may_have(mark(name)) { self.headers } else { &[] };
+        headers.iter().find(|header| is(header.0, name)).map(|header| header.1)
+    }
+
+    #[inline]
+    fn may_have(&self, marks: u64) -> bool {
+        self.lines.names & marks != 0
+    }
 }
 
 /// Finds where lines end. Nowhere else may a head have a control character.
@@ -307,7 +356,7 @@ fn hop_by_hop(name: &[u8]) -> bool {
     mark(name) & OWN_MARKS != 0 && OWN[2..].iter().any(|own| own.eq_ignore_ascii_case(name))
 }
 
-fn number(v: &[u8]) -> Option<u64> {
+pub fn number(v: &[u8]) -> Option<u64> {
     if v.is_empty() || v.len() > 18 {
         return None;
     }
@@ -643,9 +692,10 @@ pub fn response<'a>(b: &'a [u8], to_head: bool, fields: &'a mut Fields<'a>) -> H
 }
 
 impl Response<'_> {
-    /// The first value of a header.
-    pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
-        self.headers.iter().find(|header| header.0.eq_ignore_ascii_case(name)).map(|header| header.1)
+    /// The first value of a header, whose name has only small letters.
+    #[inline]
+    pub fn header<const N: usize>(&self, name: &[u8; N]) -> Option<&[u8]> {
+        self.first(name)
     }
 
     /// Writes the head that goes to the client, up to the lines about the connection and the empty one at the end.
@@ -698,6 +748,11 @@ pub fn reason(status: u16) -> &'static str {
         507 => "Insufficient Storage",
         _ => "",
     }
+}
+
+/// Whether one of the words between the commas of a list is this one.
+pub fn has_word(list: &[u8], word: &str) -> bool {
+    list.split(|&c| c == b',').any(|item| item.trim_ascii().eq_ignore_ascii_case(word.as_bytes()))
 }
 
 /// Writes the start of an answer whose body has this length.

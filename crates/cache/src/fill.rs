@@ -6,8 +6,8 @@ use crate::stored::{Body, Front, Stored};
 use crate::vary::Form;
 use crate::wait::{End, Fetching};
 use crate::{Stale, heads};
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
 
 /// Takes an answer while it comes from the application. Dropped before `commit`, it leaves nothing behind, and one of
 /// those who wait fetches the page.
@@ -94,13 +94,15 @@ impl Fill {
             return None;
         }
         let Draft { mut front, form, room, pieces, body, length, growing, .. } = draft;
+        front.finish(length);
+        let body = Arc::new(Body { pieces: tidy(pieces, length), length, room: Some(body), forms: OnceLock::new() });
+        let stored = Arc::new(Stored { front, body, room: Some(room) });
+        let is_kept = self.job.take()?.keep(stored.clone(), form, now);
+        // Whoever has waited for its end finds it in the store now.
         if let Some(growing) = growing {
             growing.finish(true);
         }
-        front.finish(length);
-        let body = Arc::new(Body { pieces: tidy(pieces, length), length, room: Some(body) });
-        let stored = Arc::new(Stored { front, body, room: Some(room) });
-        self.job.take()?.keep(stored.clone(), form, now).then_some(stored)
+        is_kept.then_some(stored)
     }
 
     /// The application answered 304: the old page is still right, with these lines in place of its old ones.

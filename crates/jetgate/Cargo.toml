@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 cache = { path = "../cache" }
 certificates = { path = "../certificates" }
+compress = { path = "../compress" }
 config = { path = "../config" }
 firewall = { path = "../firewall" }
 io-uring = "0.7.17"
@@ -16,5 +17,8 @@ protocols = { path = "../http", package = "http" }
 tls = { path = "../tls" }
 
 [dev-dependencies]
+brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
+miniz_oxide = { version = "0.9", features = ["std"] }
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+zstd-safe = { version = "8", default-features = false, features = ["std"] }

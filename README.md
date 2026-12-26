@@ -182,10 +182,11 @@ by themselves. Exceptions are written as for ModSecurity, for example `SecRuleRe
 ## What you no longer write
 
 The five lines above get you the certificate from Let's Encrypt and its renewal, HTTP/1.1, HTTP/2 and HTTP/3, the way from `http://` to
-`https://`, post-quantum encryption, the headers that tell your application who is asking, and the OWASP rules in front of all of it.
+`https://`, post-quantum encryption, compression with Zstandard, Brotli and gzip, the headers that tell your application who is asking,
+and the OWASP rules in front of all of it.
 
 <details>
-<summary><b>The same for nginx takes 39 lines, and three more things beside them</b></summary>
+<summary><b>The same for nginx takes 43 lines, and four more things beside them</b></summary>
 
 ```nginx
 load_module modules/ngx_http_modsecurity_module.so;
@@ -194,6 +195,10 @@ http {
     include mime.types;
     modsecurity on;
     modsecurity_rules_file /etc/nginx/modsec/main.conf;
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_types text/css text/javascript application/json application/xml image/svg+xml;
 
     server {
         listen 80;
@@ -233,8 +238,9 @@ http {
 }
 ```
 
-Beside it you need an nginx that has the ModSecurity module, the OWASP rules with their updates, and a program that gets the certificate,
-renews it, and has nginx load it. jetgate reads this file too, and tells you which of its lines you can leave out.
+Beside it you need an nginx that has the ModSecurity module, the OWASP rules with their updates, a program that gets the certificate,
+renews it, and has nginx load it, and modules for Brotli and Zstandard, because nginx comes with gzip only. jetgate reads this file too, and
+tells you which of its lines you can leave out.
 
 </details>
 
@@ -385,8 +391,9 @@ HTTP/2, and WebSocket works over HTTP/2 and HTTP/3 too.
 Certificates from Let's Encrypt, or the issuer that you name, come and renew by themselves, and your own work too. TLS 1.2 and 1.3,
 [post-quantum encryption](#recorded-today-read-tomorrow), sessions that go on without
 another full handshake, and certificates of visitors. Many sites and ports in one configuration,
-its own or that of nginx and Angie. Files with ranges and the
-compressed copies that lie beside them. Groups of applications over TCP or local sockets, with weights and a second try when one is down.
+its own or that of nginx and Angie. Files with ranges. [Compression](docs/compression.md) with Zstandard, Brotli and gzip without a line
+of configuration: a page is made smaller once for all its visitors, and the length of an answer does not give away what it says.
+Groups of applications over TCP or local sockets, with weights and a second try when one is down.
 [A cache](docs/cache.md) that asks your application once however many visitors come, and shows the last good page when the application
 is down. Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
 and access by address. The complete OWASP rules with your exceptions, before your application sees a byte. `jetgate check` for the
@@ -394,7 +401,7 @@ configuration, before you start it.
 
 **In the works, in this order:**
 
-- Compression with gzip, Brotli and Zstandard, PHP through FastCGI, and load balancing with health checks.
+- PHP through FastCGI, and load balancing with health checks.
 - `jetgate reload` and `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.
 

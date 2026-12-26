@@ -1,0 +1,17 @@
+[package]
+name = "compress"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+brotli = { version = "8", default-features = false, features = ["std"] }
+zlib-rs = { version = "0.6", default-features = false, features = ["std"] }
+zstd-safe = { version = "8", default-features = false, features = ["std"] }
+
+# These read what we write, and none of them shares code with it.
+[dev-dependencies]
+brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
+miniz_oxide = { version = "0.9", features = ["std"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
