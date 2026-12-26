@@ -126,6 +126,8 @@ pub struct Connection {
     window: i64,
     /// Streams with heads that have to leave although nothing more was sent.
     unflushed: Vec<StreamId>,
+    /// The buffer of an answer that has left, for the next one. The endpoint drops it when there is nothing to send.
+    pub spare: Vec<u8>,
     readers: Vec<(StreamId, Reader)>,
     incoming: Incoming,
     control: Option<StreamId>,
@@ -154,6 +156,7 @@ impl Connection {
             requests: Map::default(),
             window: limits.connection_window.into(),
             unflushed: Vec::new(),
+            spare: Vec::new(),
             readers: Vec::new(),
             incoming: Incoming::default(),
             control: None,
@@ -418,6 +421,11 @@ impl Connection {
     /// Adds the frame with the head or the trailers of an answer.
     pub fn answer<'a>(&mut self, id: StreamId, status: Option<u16>, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>, end: bool) {
         let Some(request) = self.requests.get_mut(&id).filter(|request| !request.finishing) else { return };
+        if request.unsent.capacity() == 0 {
+            request.unsent = std::mem::take(&mut self.spare);
+            // Enough for the head and a small body.
+            request.unsent.reserve(2048);
+        }
         // The length is not known yet, so it gets four bytes whatever it is.
         let start = request.unsent.len();
         request.unsent.extend_from_slice(&[HEADERS as u8, 0, 0, 0, 0]);
@@ -434,8 +442,10 @@ impl Connection {
             let Some(request) = self.requests.get_mut(&id).filter(|request| !request.finishing) else { return taken };
             let rest = &bytes[taken..];
             if rest.is_empty() {
-                request.finishing = end;
-                self.unflushed.push(id);
+                if end {
+                    request.finishing = true;
+                    self.write(id, &[]);
+                }
                 return taken;
             }
             if request.owed == 0 {
@@ -477,6 +487,9 @@ impl Connection {
             request.unsent.truncate(head);
             request.unsent.drain(..written.min(head));
             taken = written.saturating_sub(head);
+            if request.unsent.is_empty() {
+                self.spare = std::mem::take(&mut request.unsent);
+            }
         }
         if request.unsent.is_empty() {
             taken += write(&bytes[taken..]);

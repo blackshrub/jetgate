@@ -14,7 +14,7 @@ pub fn decode(mut from: &[u8], most: usize) -> Result<Fields, Fault> {
     if needed != 0 || negative {
         return Err(BROKEN);
     }
-    let mut fields = Fields::default();
+    let mut fields = Fields::with_capacity(most.min(2 * from.len()), 16);
     let (mut plain_name, mut plain_value) = (Vec::new(), Vec::new());
     while let Some(&first) = from.first() {
         if first & 0x80 != 0 {

@@ -9,6 +9,11 @@ pub struct Fields {
 }
 
 impl Fields {
+    /// With room for a head, which would otherwise be copied each time it grows.
+    pub(crate) fn with_capacity(text: usize, fields: usize) -> Self {
+        Self { text: Vec::with_capacity(text), ends: Vec::with_capacity(fields) }
+    }
+
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
         self.text.extend_from_slice(name);
         let name_end = self.text.len() as u32;

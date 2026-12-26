@@ -312,6 +312,7 @@ impl Endpoint {
                 return Some(transmit.into());
             }
             connection.queued = false;
+            connection.spare = Vec::new();
             self.look_later(number);
         }
         None
