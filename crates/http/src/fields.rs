@@ -15,8 +15,25 @@ pub(crate) struct Size {
     pub value: u32,
     /// The entry in the tables of a decoder that the field came from, or 0.
     pub entry: u32,
-    /// The field passed `check_field` before.
-    pub checked: bool,
+    pub kind: Kind,
+}
+
+/// What `check_field` found. The table of a decoder remembers it, so the text of a field that comes again is not read again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Kind {
+    /// Not checked yet, or wrong.
+    #[default]
+    Unchecked,
+    Method,
+    Scheme,
+    Authority,
+    Path,
+    Protocol,
+    Host,
+    Length,
+    Cookie,
+    /// It is good, and the rest of the request does not matter for it.
+    Other,
 }
 
 impl Size {
@@ -33,14 +50,13 @@ impl PartialEq for Fields {
 
 impl Fields {
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
-        self.add(name, value, 0, false);
+        self.add(name, value, 0, Kind::Unchecked);
     }
 
-    /// `checked` spares a field that passed `check_field` before from the same check in `check_request`.
-    pub(crate) fn add(&mut self, name: &[u8], value: &[u8], entry: u32, checked: bool) {
+    pub(crate) fn add(&mut self, name: &[u8], value: &[u8], entry: u32, kind: Kind) {
         self.text.extend_from_slice(name);
         self.text.extend_from_slice(value);
-        self.sizes.push(Size { name: name.len() as u32, value: value.len() as u32, entry, checked });
+        self.sizes.push(Size { name: name.len() as u32, value: value.len() as u32, entry, kind });
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + Clone {
@@ -100,7 +116,7 @@ impl Fields {
         self.text.copy_within(joined.., kept_end);
         self.text.truncate(kept_end + both);
         self.sizes.truncate(kept);
-        self.sizes.push(Size { name: name.len() as u32, value: (both - name.len()) as u32, entry: 0, checked: false });
+        self.sizes.push(Size { name: name.len() as u32, value: (both - name.len()) as u32, entry: 0, kind: Kind::Unchecked });
     }
 }
 
@@ -126,62 +142,62 @@ static NAME: [bool; 256] = {
 /// the list. What passes can go to an application that speaks HTTP/1.1: no part of it can be taken for the end of a line.
 pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Option<u64>, Invalid> {
     let [mut method, mut scheme, mut authority, mut path, mut protocol, mut host] = [None; 6];
-    let (mut length, mut cookies, mut first_cookie, mut regular) = (None, 0, 0, false);
-    for (i, ((name, value), size)) in fields.iter().zip(&fields.sizes).enumerate() {
-        if !size.checked {
-            check_field(name, value)?;
-        }
-        if let [b':', pseudo @ ..] = name {
-            let place = match pseudo {
-                b"method" => &mut method,
-                b"scheme" => &mut scheme,
-                b"authority" => &mut authority,
-                b"path" => &mut path,
-                b"protocol" if extended_connect => &mut protocol,
-                _ => return Err(Invalid("unknown pseudo field")),
-            };
-            if regular {
-                return Err(Invalid("pseudo field after other fields"));
-            }
-            if place.replace(value).is_some() {
-                return Err(Invalid("pseudo field twice"));
-            }
+    let (mut length, mut cookies, mut first_cookie, mut regular, mut end) = (None, 0, 0, false, 0);
+    for (i, size) in fields.sizes.iter().enumerate() {
+        let start = end;
+        end += size.both();
+        // Most fields are of this kind, so their text is not even touched.
+        if size.kind == Kind::Other {
+            regular = true;
             continue;
         }
-        regular = true;
-        let twice = match name {
-            b"host" => host.replace(value).is_some(),
-            b"content-length" => length.replace(number(value).ok_or(Invalid("wrong content-length"))?).is_some(),
-            b"cookie" => {
-                first_cookie = if cookies == 0 { i } else { first_cookie };
-                cookies += 1;
-                false
+        let (name, value) = fields.text[start..end].split_at(size.name as usize);
+        let kind = if size.kind == Kind::Unchecked { check_field(name, value)? } else { size.kind };
+        let place = match kind {
+            Kind::Method => &mut method,
+            Kind::Scheme => &mut scheme,
+            Kind::Authority => &mut authority,
+            Kind::Path => &mut path,
+            Kind::Protocol if extended_connect => &mut protocol,
+            Kind::Protocol => return Err(Invalid("unknown pseudo field")),
+            _ => {
+                regular = true;
+                let twice = match kind {
+                    Kind::Host => host.replace(value).is_some(),
+                    Kind::Length => length.replace(number(value).ok_or(Invalid("wrong content-length"))?).is_some(),
+                    Kind::Cookie => {
+                        first_cookie = if cookies == 0 { i } else { first_cookie };
+                        cookies += 1;
+                        false
+                    }
+                    _ => false,
+                };
+                if twice {
+                    return Err(Invalid("host or content-length twice"));
+                }
+                continue;
             }
-            _ => false,
         };
-        if twice {
-            return Err(Invalid("host or content-length twice"));
+        if regular {
+            return Err(Invalid("pseudo field after other fields"));
+        }
+        if place.replace(value).is_some() {
+            return Err(Invalid("pseudo field twice"));
         }
     }
 
     let method: &[u8] = method.ok_or(Invalid("no :method"))?;
-    if !method.iter().all(|&c| NAME[usize::from(c)] || c.is_ascii_uppercase()) {
-        return Err(Invalid("wrong :method"));
-    }
     if method == b"CONNECT" && protocol.is_none() {
         if scheme.is_some() || path.is_some() || authority.is_none() {
             return Err(Invalid("CONNECT goes with :authority only"));
         }
     } else {
-        let (Some(scheme), Some(path)) = (scheme, path) else { return Err(Invalid("no :scheme or no :path")) };
+        let (Some(_), Some(path)) = (scheme, path) else { return Err(Invalid("no :scheme or no :path")) };
         if method != b"CONNECT" && protocol.is_some() {
             return Err(Invalid(":protocol without CONNECT"));
         }
-        if !scheme.iter().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c)) {
-            return Err(Invalid("wrong :scheme"));
-        }
-        let of_server = method == b"OPTIONS" && path == b"*";
-        if !(path[0] == b'/' || of_server) || path.contains(&b'#') {
+        // It stands for the whole server, and there is nothing else to ask about that.
+        if path == b"*" && method != b"OPTIONS" {
             return Err(Invalid("wrong :path"));
         }
     }
@@ -190,9 +206,8 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
     {
         return Err(Invalid("host is not :authority"));
     }
-    let authority = authority.or(host).ok_or(Invalid("no :authority"))?;
-    if authority.is_empty() || !authority.iter().all(|&c| c.is_ascii_graphic() && c != b'@') {
-        return Err(Invalid("wrong :authority"));
+    if authority.or(host).is_none() {
+        return Err(Invalid("no :authority"));
     }
 
     // Browsers send every cookie on its own, because that is shorter with HPACK. Applications expect one field.
@@ -208,20 +223,31 @@ pub fn check_trailers(fields: &Fields) -> Result<(), Invalid> {
         [b':', ..] => Err(Invalid("pseudo field after the body")),
         // An application that takes them for headers would see another request.
         b"content-length" | b"host" => Err(Invalid("host or content-length after the body")),
-        _ => check_field(name, value),
+        _ => check_field(name, value).map(drop),
     })
 }
 
-/// The rules for a field on its own. What passes once always passes, so a table can remember it.
-pub(crate) fn check_field(name: &[u8], value: &[u8]) -> Result<(), Invalid> {
+/// The rules for a field on its own. The same field always gets the same answer, so a table can remember it.
+pub(crate) fn check_field(name: &[u8], value: &[u8]) -> Result<Kind, Invalid> {
     // Neither in names nor in values, except for the tab.
     let control = |found, &c: &u8| found | ((c < 0x20) & (c != b'\t')) | (c == 0x7f);
     if value.iter().fold(name.iter().fold(false, control), control) {
         return Err(Invalid("control character"));
     }
-    if name.starts_with(b":") {
-        let good = !value.is_empty() && value.iter().all(u8::is_ascii_graphic);
-        return if good { Ok(()) } else { Err(Invalid("wrong value of a pseudo field")) };
+    let is_authority = || !value.is_empty() && value.iter().all(|&c| c.is_ascii_graphic() && c != b'@');
+    if let [b':', pseudo @ ..] = name {
+        if value.is_empty() || !value.iter().all(u8::is_ascii_graphic) {
+            return Err(Invalid("wrong value of a pseudo field"));
+        }
+        let (kind, good, reason) = match pseudo {
+            b"method" => (Kind::Method, value.iter().all(|&c| NAME[usize::from(c)] || c.is_ascii_uppercase()), "wrong :method"),
+            b"scheme" => (Kind::Scheme, value.iter().all(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c)), "wrong :scheme"),
+            b"authority" => (Kind::Authority, is_authority(), "wrong :authority"),
+            b"path" => (Kind::Path, value == b"*" || value[0] == b'/' && !value.contains(&b'#'), "wrong :path"),
+            b"protocol" => (Kind::Protocol, true, ""),
+            _ => (Kind::Unchecked, false, "unknown pseudo field"),
+        };
+        return if good { Ok(kind) } else { Err(Invalid(reason)) };
     }
     if name.is_empty() || !name.iter().all(|&c| NAME[usize::from(c)]) {
         return Err(Invalid("wrong field name"));
@@ -232,7 +258,11 @@ pub(crate) fn check_field(name: &[u8], value: &[u8]) -> Result<(), Invalid> {
     match name {
         b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding" | b"upgrade" => Err(Invalid("field of HTTP/1.1")),
         b"te" if value != b"trailers" => Err(Invalid("te other than trailers")),
-        _ => Ok(()),
+        b"host" if !is_authority() => Err(Invalid("wrong :authority")),
+        b"host" => Ok(Kind::Host),
+        b"content-length" => Ok(Kind::Length),
+        b"cookie" => Ok(Kind::Cookie),
+        _ => Ok(Kind::Other),
     }
 }
 

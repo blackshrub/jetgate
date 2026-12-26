@@ -1,6 +1,6 @@
 //! HPACK, the way HTTP/2 writes header fields (RFC 7541). Both directions remember the last fields, so that a field that comes
 //! again takes one byte.
-use crate::fields::{Size, check_field};
+use crate::fields::{Kind, Size, check_field};
 use crate::{Fields, Invalid, huffman, integer};
 use std::collections::VecDeque;
 
@@ -96,8 +96,7 @@ struct Entry {
     start: u32,
     name: u16,
     value: u16,
-    /// The field passed `check_field`.
-    checked: bool,
+    kind: Kind,
 }
 
 impl Default for Table {
@@ -108,11 +107,11 @@ impl Default for Table {
 
 impl Table {
     /// The entry that `age` others came after.
-    fn get(&self, age: usize) -> Option<(Field<'_>, bool)> {
+    fn get(&self, age: usize) -> Option<(Field<'_>, Kind)> {
         let entry = self.entries.get(self.entries.len().checked_sub(age + 1)?)?;
         let text = &self.text[entry.start.wrapping_sub(self.cut) as usize..];
         let field = text[..usize::from(entry.name) + usize::from(entry.value)].split_at(entry.name.into());
-        Some((field, entry.checked))
+        Some((field, entry.kind))
     }
 
     /// Drops the oldest entries until the rest has this size.
@@ -130,7 +129,7 @@ impl Table {
     }
 
     /// An entry that is larger than the table empties it, and that is no error.
-    fn insert(&mut self, name: &[u8], value: &[u8], checked: bool) {
+    fn insert(&mut self, name: &[u8], value: &[u8], kind: Kind) {
         let length = name.len() + value.len();
         self.shrink(self.max.saturating_sub(length + OVERHEAD));
         if length + OVERHEAD > self.max {
@@ -145,7 +144,7 @@ impl Table {
         let start = self.cut.wrapping_add(self.text.len() as u32);
         self.text.extend_from_slice(name);
         self.text.extend_from_slice(value);
-        self.entries.push_back(Entry { start, name: name.len() as u16, value: value.len() as u16, checked });
+        self.entries.push_back(Entry { start, name: name.len() as u16, value: value.len() as u16, kind });
         self.added = self.added.wrapping_add(1);
         self.size += length + OVERHEAD;
     }
@@ -211,11 +210,11 @@ impl Decoder {
             let mut from = 0;
             if first >= 0x80 {
                 let index = number(&mut block, 7)?;
-                let ((name, value), checked) = entry(&self.table, index)?;
+                let ((name, value), kind) = entry(&self.table, index)?;
                 from = self.table.id(index - 1);
                 size += name.len() + value.len() + OVERHEAD;
                 if size <= limit {
-                    fields.add(name, value, from, checked);
+                    fields.add(name, value, from, kind);
                 }
             } else {
                 let remember = first >= 0x40;
@@ -227,11 +226,13 @@ impl Decoder {
                 let name = fields.text.len() - start;
                 string(&mut block, &mut fields.text)?;
                 let (name, value) = fields.text[start..].split_at(name);
-                let checked = remember && check_field(name, value).is_ok();
+                let mut kind = Kind::Unchecked;
                 if remember {
-                    self.table.insert(name, value, checked);
+                    // A wrong field stays unchecked, so it is found out again each time.
+                    kind = check_field(name, value).unwrap_or_default();
+                    self.table.insert(name, value, kind);
                 }
-                let read = Size { name: name.len() as u32, value: value.len() as u32, entry: 0, checked };
+                let read = Size { name: name.len() as u32, value: value.len() as u32, entry: 0, kind };
                 size += read.both() + OVERHEAD;
                 if size <= limit {
                     fields.sizes.push(read);
@@ -280,10 +281,19 @@ fn row(table: &Table, block: &[u8], sizes: &[Size]) -> (usize, usize) {
 }
 
 /// Takes the static table and ours as one list, as the numbers in a header block do.
-fn entry(table: &Table, index: usize) -> Result<(Field<'_>, bool), Invalid> {
+fn entry(table: &Table, index: usize) -> Result<(Field<'_>, Kind), Invalid> {
     let found = match index.checked_sub(1).ok_or(Invalid("header field number 0"))? {
-        // Those with a value are all good. The others are names, to use with a value of the client.
-        known if known < STATIC.len() => Some((STATIC[known], !STATIC[known].1.is_empty())),
+        known if known < STATIC.len() => {
+            // Those with a value that belong in a request. Most others are names, to use with a value of the client.
+            let kind = match known {
+                1 | 2 => Kind::Method,
+                3 | 4 => Kind::Path,
+                5 | 6 => Kind::Scheme,
+                15 => Kind::Other,
+                _ => Kind::Unchecked,
+            };
+            Some((STATIC[known], kind))
+        }
         other => table.get(other - STATIC.len()),
     };
     found.ok_or(Invalid("unknown header field number"))
@@ -426,7 +436,7 @@ impl Encoder {
         }
         write(value, to);
         if high == 0x40 {
-            self.table.insert(name, value, false);
+            self.table.insert(name, value, Kind::Unchecked);
             self.added = self.added.wrapping_add(1);
             self.slots[slot(by_name)] = self.added;
             self.slots[slot(by_both)] = self.added;
@@ -601,11 +611,14 @@ mod tests {
     }
 
     #[test]
-    fn knows_every_static_name() {
-        for (name, _) in STATIC {
+    fn knows_every_static_field() {
+        for (i, (name, value)) in STATIC.into_iter().enumerate() {
             let mut out = Vec::new();
             Encoder::default().field(name, b"!!!!", &mut out);
             assert!(out.len() <= 7, "{}", name.escape_ascii());
+            // Without a value it is a name, and what it is good for depends on the value that the client adds.
+            let kind = if value.is_empty() { Kind::Unchecked } else { check_field(name, value).unwrap_or_default() };
+            assert_eq!(entry(&Table::default(), i + 1), Ok(((name, value), kind)));
         }
     }
 
@@ -722,13 +735,46 @@ mod tests {
     }
 
     #[test]
-    fn a_wrong_field_from_the_table_stays_wrong() {
-        for (name, result) in [(b'b', Ok(None)), (b'B', Err(Invalid("wrong field name")))] {
+    fn a_field_out_of_the_table_gets_the_same_answer() {
+        let wrong = |reason| Err(Invalid(reason));
+        let cases = [
+            ("b", "c", Ok(None)),
+            ("te", "trailers", Ok(None)),
+            ("host", "A", Ok(None)),
+            ("content-length", "7", Ok(Some(7))),
+            (":path", "/b", Ok(None)),
+            ("B", "c", wrong("wrong field name")),
+            ("b", "c\r", wrong("control character")),
+            ("b", "c ", wrong("space around a value")),
+            ("connection", "close", wrong("field of HTTP/1.1")),
+            ("keep-alive", "5", wrong("field of HTTP/1.1")),
+            ("proxy-connection", "close", wrong("field of HTTP/1.1")),
+            ("transfer-encoding", "chunked", wrong("field of HTTP/1.1")),
+            ("upgrade", "h2c", wrong("field of HTTP/1.1")),
+            ("te", "gzip", wrong("te other than trailers")),
+            ("host", "b", wrong("host is not :authority")),
+            ("host", "a@b", wrong("wrong :authority")),
+            ("content-length", "+7", wrong("wrong content-length")),
+            (":method", "G@T", wrong("wrong :method")),
+            (":scheme", "ht_tp", wrong("wrong :scheme")),
+            (":path", "b", wrong("wrong :path")),
+            (":path", "/#b", wrong("wrong :path")),
+            (":path", "*", wrong("wrong :path")),
+            (":authority", "a@b", wrong("wrong :authority")),
+            (":authority", "", wrong("wrong value of a pseudo field")),
+            (":status", "200", wrong("unknown pseudo field")),
+            (":protocol", "websocket", wrong("unknown pseudo field")),
+        ];
+        let good: [(&str, &[u8]); 4] = [(":method", &[0x82]), (":path", &[0x84]), (":scheme", &[0x87]), (":authority", &[1, 1, b'a'])];
+        for (name, value, result) in cases {
+            let others = good.iter().filter(|field| field.0 != name).flat_map(|field| field.1);
+            let literal = [&[0x40, name.len() as u8], name.as_bytes(), &[value.len() as u8], value.as_bytes()].concat();
             let mut decoder = Decoder::default();
-            // The second block names the fields that the first one left in the table.
-            for block in [&[0x82, 0x84, 0x87, 0x41, 1, b'a', 0x40, 1, name, 1, b'c'][..], &[0x82, 0x84, 0x87, 0xbf, 0xbe]] {
-                let mut fields = decoder.decode(block, 1000).unwrap().unwrap();
-                assert_eq!(crate::check_request(&mut fields, false), result);
+            // The second block names the field that the first one left in the table, and the third is the same row again.
+            for field in [&literal[..], &[0xbe], &[0xbe]] {
+                let block: Vec<u8> = others.clone().chain(field).copied().collect();
+                let mut fields = decoder.decode(&block, 1000).unwrap().unwrap();
+                assert_eq!(crate::check_request(&mut fields, false), result, "{name}: {value:?}, {field:?}");
             }
         }
     }
@@ -756,6 +802,10 @@ mod tests {
             fields.iter().for_each(|(name, value)| encoder.field(name.as_bytes(), value.as_bytes(), &mut block));
             let decoded = decoder.decode(&block, 100_000).unwrap().unwrap();
             assert_eq!(decoded, list(&fields), "{round}");
+            // What the table says about a field is what a new check finds.
+            for ((name, value), size) in decoded.iter().zip(&decoded.sizes) {
+                assert!(size.kind == Kind::Unchecked || check_field(name, value) == Ok(size.kind), "{round}");
+            }
             // The next block is always compared with this one.
             let entries = |fields: &Fields| fields.sizes.iter().map(|size| size.entry).collect::<Vec<_>>();
             assert_eq!(entries(&decoder.last), entries(&decoded), "{round}");
