@@ -522,7 +522,6 @@ const NOT_NEEDED: &[&str] = &[
     "ssl_dhparam",
     "ssl_dyn_rec_enable",
     "ssl_early_data",
-    "ssl_ecdh_curve",
     "ssl_ech_file",
     "ssl_engine",
     "ssl_key_log",
@@ -1407,6 +1406,7 @@ const TRANSLATED: &[&str] = &[
     "set_real_ip_from",
     "ssl_certificate",
     "ssl_certificate_key",
+    "ssl_ecdh_curve",
     "ssl_protocols",
     "try_files",
     "types",
@@ -1461,6 +1461,7 @@ impl Translator<'_> {
             "acme_issuer" | "acme_certificate" => {}
             "ssl_certificate"
             | "ssl_certificate_key"
+            | "ssl_ecdh_curve"
             | "ssl_protocols"
             | "ssl_client_certificate"
             | "ssl_verify_client"
@@ -2372,12 +2373,26 @@ impl Translator<'_> {
             }
             out.push(make(server.line, "certificate", vec![chain_, key]));
         }
+        // Such a list replaces the one of OpenSSL, and most lists are older than the key exchange for quantum computers.
+        let mut quantum_safe = false;
+        if let Some(line) = level.one("ssl_ecdh_curve") {
+            let names = line.words[1..].iter().flat_map(|word| word.text.split([':', '/'])).filter(|name| !name.is_empty());
+            let is_safe: Vec<_> = names.map(|name| name == "auto" || name.to_ascii_lowercase().contains("mlkem")).collect();
+            if !is_safe.contains(&true) {
+                let text = "nginx loses the key exchange that is safe from quantum computers through this line. jetgate keeps it on";
+                self.note(line.at(), text);
+            } else if !is_safe.contains(&false) && line.words.get(1).is_some_and(|word| word.text != "auto") {
+                quantum_safe = true;
+                out.push(make(line, "tls", vec![word(&line.words[1], "quantum-safe")]));
+            }
+        }
         if let Some(line) = level.one("ssl_protocols") {
             let versions: Vec<_> = line.words[1..].iter().filter_map(|word| word.text.strip_prefix("TLSv")).collect();
             if versions.iter().any(|version| matches!(*version, "1" | "1.1")) {
                 self.note(line.at(), "TLS 1.0 and 1.1 are no longer safe, and not offered");
             }
             match (versions.contains(&"1.2"), versions.contains(&"1.3")) {
+                _ if quantum_safe => {}
                 (false, true) => out.push(make(line, "tls", vec![word(&line.words[1], "1.3")])),
                 (true, false) => out.push(make(line, "tls", vec![word(&line.words[1], "1.2")])),
                 _ => {}
@@ -2668,6 +2683,21 @@ mod tests {
         assert!(new.contains("upload 50MB") && new.contains("rules watch"), "{new}");
         assert_eq!(config.sites.len(), 1);
         assert_eq!(config.listeners.len(), 4);
+    }
+
+    #[test]
+    fn no_line_takes_the_safe_key_exchange_away() {
+        let with = |curves: &str| {
+            let file = format!("server {{ listen 443 ssl; server_name a.test; ssl_certificate a; ssl_certificate_key b; {curves} }}");
+            let notes = say(&file).2.iter().filter(|text| text.contains("quantum")).count();
+            (good(&file).1.sites[0].tls.quantum_safe, notes)
+        };
+        assert_eq!(with(""), (false, 0));
+        assert_eq!(with("ssl_ecdh_curve auto;"), (false, 0));
+        assert_eq!(with("ssl_ecdh_curve X25519:prime256v1:secp384r1;"), (false, 1));
+        assert_eq!(with("ssl_ecdh_curve ?X25519MLKEM768/X25519:secp384r1;"), (false, 0));
+        assert_eq!(with("ssl_ecdh_curve X25519MLKEM768:SecP256r1MLKEM768; ssl_protocols TLSv1.2 TLSv1.3;"), (true, 0));
+        assert_eq!(with("ssl_ecdh_curve X25519MLKEM768; ssl_protocols TLSv1.3;"), (true, 0));
     }
 
     #[test]

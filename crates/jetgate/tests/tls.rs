@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use rustls::{
     ClientConfig, ClientConnection, RootCertStore, StreamOwned,
-    crypto::aws_lc_rs,
+    crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs, aws_lc_rs::kx_group},
     pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
     version::{TLS12, TLS13},
 };
@@ -59,10 +59,16 @@ fn authority() -> &'static Authority {
 
 /// A client that trusts our authority. It can have a certificate of its own.
 fn client(is_old: bool, own: bool) -> Arc<ClientConfig> {
+    client_with(aws_lc_rs::DEFAULT_KX_GROUPS, is_old, own)
+}
+
+/// The same with these groups for the key exchange.
+fn client_with(groups: &[&'static dyn SupportedKxGroup], is_old: bool, own: bool) -> Arc<ClientConfig> {
     let authority = authority();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from_pem_slice(authority.root.as_bytes()).unwrap()).unwrap();
-    let builder = ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()));
+    let provider = CryptoProvider { kx_groups: groups.to_vec(), ..aws_lc_rs::default_provider() };
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider));
     let builder = builder.with_protocol_versions(&[if is_old { &TLS12 } else { &TLS13 }]).unwrap();
     let config = builder.with_root_certificates(roots);
     let (chain, key) = &authority.signed[2];
@@ -181,6 +187,40 @@ fn each_site_has_its_own_certificate_and_rules() {
     known.get_mut().write_all(to_other.as_bytes()).unwrap();
     let (status, _, said) = answer(&mut known);
     assert_eq!((status, &*said), (200, &b"SUCCESS CN=visitor CN=Middle"[..]));
+}
+
+#[test]
+fn an_old_line_of_nginx_does_not_take_the_safe_key_exchange_away() {
+    let authority = authority();
+    let site = "listen 127.0.0.1:0 ssl; ssl_certificate a.pem; ssl_certificate_key a.key; return 200 \"$ssl_curve $ssl_protocol\";";
+    let file =
+        format!("events {{}}\nhttp {{\n server {{\n server_name site.test; ssl_ecdh_curve X25519:prime256v1:secp384r1; {site}\n }}\n}}\n");
+    let own = [("a.pem", &*authority.signed[0].0), ("a.key", &*authority.signed[0].1)];
+    let server = Server::with(&file, &own);
+    // As a browser of today does it: first the safe one, then the curves.
+    let mut stream = visit(&server, "site.test", &client_with(&[kx_group::X25519MLKEM768, kx_group::X25519], false, false));
+    assert_eq!(String::from_utf8(ask(&mut stream, "/", "").2).unwrap(), "X25519MLKEM768 TLSv1.3");
+    let mut stream = visit(&server, "site.test", &client_with(&[kx_group::X25519], false, false));
+    assert_eq!(String::from_utf8(ask(&mut stream, "/", "").2).unwrap(), "X25519 TLSv1.3");
+}
+
+#[test]
+fn a_site_can_demand_the_safe_key_exchange() {
+    let server = start("tls quantum-safe\n respond 200 \"{tls.group} {tls.quantum}\"", "respond 200 \"{tls.group} {tls.quantum}\"", &[]);
+    let today = client_with(&[kx_group::X25519MLKEM768, kx_group::X25519], false, false);
+    let strongest = client_with(&[kx_group::SECP384R1MLKEM1024], false, false);
+    let old = client_with(&[kx_group::X25519], false, false);
+    let ask_other = |name: &str, client: &Arc<ClientConfig>| {
+        let mut stream = visit(&server, name, client);
+        write!(stream.get_mut(), "GET / HTTP/1.1\r\nHost: {name}\r\n\r\n").ok()?;
+        stream.fill_buf().ok()?;
+        Some(String::from_utf8(answer(&mut stream).2).unwrap())
+    };
+    assert_eq!(ask_other("site.test", &today).unwrap(), "X25519MLKEM768 yes");
+    assert_eq!(ask_other("site.test", &strongest).unwrap(), "SecP384r1MLKEM1024 yes");
+    assert_eq!(ask_other("site.test", &old), None);
+    assert_eq!(ask_other("other.test", &old).unwrap(), "X25519 no");
+    assert_eq!(ask_other("other.test", &client(true, false)).unwrap().split(' ').next_back(), Some("no"));
 }
 
 #[test]

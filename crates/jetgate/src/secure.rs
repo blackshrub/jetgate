@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
     time::SystemTime,
 };
+use tls::rustls::NamedGroup;
 use tls::{Certificate, Clients, Connection, Identity, Rules, Site, Sites, Tls, Version};
 
 /// A port that speaks TLS.
@@ -36,6 +37,7 @@ pub struct Secure {
     pub name: Option<Box<str>>,
     pub version: &'static str,
     pub cipher: &'static str,
+    pub group: Option<NamedGroup>,
     pub is_resumed: bool,
     /// Who the visitor is, if it has shown a certificate.
     pub identity: Option<Box<Identity>>,
@@ -153,7 +155,8 @@ impl<'a> Reader<'a> {
         };
         let version = |version| if version == model::Version::V12 { Version::Tls12 } else { Version::Tls13 };
         let (oldest, newest, ciphers) = (version(tls.oldest), version(tls.newest), tls.ciphers.clone());
-        Site { certificates, rules: Rules { oldest, newest, ciphers, clients, protocols: vec!["h2".to_owned(), "http/1.1".to_owned()] } }
+        let protocols = vec!["h2".to_owned(), "http/1.1".to_owned()];
+        Site { certificates, rules: Rules { oldest, newest, ciphers, quantum_safe: tls.quantum_safe, clients, protocols } }
     }
 }
 
@@ -164,6 +167,7 @@ impl Secure {
             name: connection.server_name().map(Into::into),
             version: connection.version_name(),
             cipher: connection.cipher_name(),
+            group: connection.group(),
             is_resumed: connection.is_resumed(),
             identity: connection.client_certificate().map(|certificate| Box::new(Identity::of(certificate).unwrap_or_default())),
         }

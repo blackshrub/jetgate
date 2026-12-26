@@ -2,6 +2,10 @@
   <source media="(max-width: 600px)" srcset="docs/banner-phone.svg">
   <img src="docs/banner.svg" width="100%" alt="Everyone else hits the wall. jetgate, the fastest web server with its security on.">
 </picture>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/board-phone.svg">
+  <img src="docs/board.svg" width="100%" alt="Post-quantum encryption, on by default. The complete OWASP rules, always on. HTTP/2, 147 of 147 tests. TLS 1.3, no OpenSSL needed. WebSocket, over HTTP/2 too. nginx files, read as they are. HTTP/3 comes next.">
+</picture>
 
 # jetgate: the fastest web server with its security on
 
@@ -11,12 +15,12 @@ Switch the OWASP rules on, and nine of the ten other web servers we tested lose 
 **jetgate answers 31,763. That is 49 times nginx, 42 times Angie and 12 times the next best,** with the same rules on the same two
 processor cores.
 
+<p>
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/speed-dark-phone.svg">
-  <source media="(max-width: 600px)" srcset="docs/speed-light-phone.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img src="docs/speed-light.svg" alt="Requests per second of 15 web servers, as bars on one scale. Without a firewall jetgate reaches 88,197, Angie 56,846 and Caddy 9,942. With the same OWASP rules jetgate reaches 31,763, and none of the other ten more than 2,554. The tables below have every number.">
+  <source media="(max-width: 600px)" srcset="docs/speed-phone.svg">
+  <img src="docs/speed.svg" width="100%" alt="Requests per second of 15 web servers, as bars on one scale. Without a firewall jetgate reaches 88,197, Angie 56,846 and Caddy 9,942. With the same OWASP rules jetgate reaches 31,763, and none of the other ten more than 2,554. The tables below have every number.">
 </picture>
+</p>
 
 jetgate is one program for Linux, written in Rust. It serves your files, stands in front of your application, and reads every
 request with the complete [OWASP Core Rule Set](https://coreruleset.org), the rules that people run in ModSecurity. The check takes
@@ -97,9 +101,44 @@ visitor. As your only firewall it brings four new problems.
 
 Keep the CDN for what it does best, and check on your own server too. At 0.04 ms there is no reason left to leave the door open.
 
+## Recorded today, read tomorrow
+
+Whoever records your encrypted traffic today can keep it and wait. In March 2026 Google
+[estimated](https://research.google/blog/safeguarding-cryptocurrency-by-disclosing-quantum-vulnerabilities-responsibly/) that a
+quantum computer with fewer than 500,000 qubits breaks a 256-bit elliptic curve in a few minutes. Earlier estimates needed about twenty
+times as many. TLS has relied on such curves for years. Nobody has that machine yet. On the day somebody does, everything recorded before
+can be read.
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/quantum-phone.svg">
+  <img src="docs/quantum.svg" width="100%" alt="Two connections, recorded today and opened by a quantum computer tomorrow. The first has one lock, X25519, as before: it is open, and everything can be read. The second has two locks, X25519 and ML-KEM-768: one opens, the other stays shut. That is jetgate.">
+</picture>
+</p>
+
+**jetgate puts a second lock on the connection, and you do not have to know about it.** It agrees on the key in two ways at once: with
+the curve X25519, as before, and with ML-KEM-768, [the standard of NIST](https://csrc.nist.gov/pubs/fips/203/final) against quantum
+computers. Whoever wants to read along has to break both.
+
+- **Your visitors are ready.** 73% of the connections that people make to Cloudflare
+  [are encrypted like this](https://blog.cloudflare.com/project-quantum-leap/) in December 2026. Chrome gets it from jetgate without
+  a line in your configuration.
+- **It does not depend on your system.** nginx has it if it was built with OpenSSL 3.5, and
+  [Ubuntu 24.04 comes with 3.0](https://blog.nginx.org/blog/pqc-nginx). jetgate brings its own cryptography, the same on every Linux.
+- **An old line cannot switch it off.** In nginx, `ssl_ecdh_curve X25519:prime256v1:secp384r1`
+  [takes the second lock away](https://blog.nginx.org/blog/pqc-nginx), and nothing tells you. jetgate reads the same file and keeps both.
+- **You can demand it.** `tls quantum-safe` lets nobody in who has only one lock.
+- **You can see it.** `log access.log "{client} {tls.group} {tls.quantum}"` writes it down for every request, and the developer tools
+  of Chrome show it under Security.
+
+The signature in a certificate is still of the old kind, on every public website. It only has to hold while the visitor connects, so
+nothing that is recorded today depends on it. Chrome [plans the new kind for 2027](https://blog.google/security/cultivating-a-robust-and-efficient-quantum-safe-https/),
+and jetgate will have it.
+
 ## Run it
 
-You need Linux 6.1 or newer (we test on 6.12) and Rust 1.88 or newer.
+You need Linux and Rust 1.88 or newer. jetgate uses `io_uring` where the kernel allows it, and `epoll` where it does not, as in a Docker
+container. It chooses by itself.
 
 ```sh
 git clone https://github.com/blackshrub/jetgate && cd jetgate
@@ -262,8 +301,8 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 
 **Working today:** HTTP/2 and HTTP/1.1 on every port, without a switch. Over TLS, jetgate passes all 147 checks of
 [h2spec](https://github.com/summerwind/h2spec), the test program for HTTP/2, and WebSocket works over it too.
-TLS 1.2 and 1.3 with your certificates, with a key exchange that also holds against the quantum computers of the future,
-sessions that go on without another full handshake, and certificates of visitors. Many sites and ports in one configuration,
+TLS 1.2 and 1.3 with your certificates, [post-quantum encryption](#recorded-today-read-tomorrow), sessions that go on without
+another full handshake, and certificates of visitors. Many sites and ports in one configuration,
 its own or that of nginx and Angie. Files with ranges and the
 compressed copies that lie beside them. Groups of applications over TCP or local sockets, with weights and a second try when one is down.
 Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,

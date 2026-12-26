@@ -157,7 +157,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "certificate /etc/ssl/chain.pem /etc/ssl/key.pem",
         "The certificate and its key. Without this line, jetgate gets one by itself.",
     ),
-    ("tls", Site, "tls 1.2 1.3", "The versions of TLS."),
+    (
+        "tls",
+        Site,
+        "tls 1.2 1.3\ntls quantum-safe",
+        "The versions of TLS. All visitors who can get a key exchange that is safe from quantum computers, and with quantum-safe \
+         nobody gets in without one.",
+    ),
     ("tls-ciphers", Site, "tls-ciphers TLS_AES_128_GCM_SHA256", "The ciphers, the best first."),
     (
         "client-certificates",

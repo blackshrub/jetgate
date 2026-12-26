@@ -19,11 +19,9 @@ OURS = "jetgate"
 FEWER = "Traefik"
 #: Why a server has no number with a firewall.
 WITHOUT_ONE = {"H2O": "no firewall found", "lighttpd": "no firewall found", "Varnish": "not tested", "Pingora": "a library"}
-#: Background, text, quiet text, line, the bars of the others and the bar of jetgate, for GitHub's light and dark pages.
-COLOURS = {
-    "light": ("#ffffff", "#191919", "#5f5f5f", "#c2c2c2", "#949494", "#257de0"),
-    "dark": ("#0d1117", "#efefef", "#a0a0a0", "#474747", "#6e7681", "#338ced"),
-}
+#: Background, text, quiet text, line, the bars of the others and the bar of jetgate. The same as in the banner, so one drawing
+#: fits both the light and the dark pages of GitHub.
+COLOURS = ("#141414", "#ffffff", "#b4b4b4", "#4a4a4a", "#8b8b8b", "#ffc800")
 
 
 def read(kind):
@@ -82,10 +80,10 @@ def tables(without, guarded, memory, more_memory):
     )
 
 
-def chart(all_without, all_guarded, theme, wide):
+def chart(all_without, all_guarded, wide):
     """Both benchmarks as bars on one scale: side by side, or one above the other for a phone."""
     without, guarded = all_without[DIFFERENT], all_guarded[DIFFERENT]
-    page, ink, quiet, line, grey, accent = COLOURS[theme]
+    page, ink, quiet, line, grey, accent = COLOURS
     names = sorted(without, key=lambda n: -without[n][0])
     pitch, thick, label, value = 27, 15, 104, 58
     width = 840 if wide else 360
@@ -141,10 +139,12 @@ def chart(all_without, all_guarded, theme, wide):
     for words in [" ".join(note)] if wide else note:
         text(0, top, words, 12, quiet)
         top += 17
+    side, above = (36, 28) if wide else (18, 20)
+    whole, height = width + 2 * side, top + 2 * above - 12
     return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {top}" width="{width}" height="{top}" role="img" '
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-{side} -{above} {whole} {height}" width="{whole}" height="{height}" role="img" '
         'font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', \'Noto Sans\', Helvetica, Arial, sans-serif" style="font-variant-numeric: tabular-nums">'
-        f'<title>What is left when the firewall is on: requests per second without and with a firewall</title><path d="M0 0h{width}v{top}H0z" fill="{page}"/>'
+        f'<title>What is left when the firewall is on: requests per second without and with a firewall</title><path d="M-{side} -{above}h{whole}v{height}h-{whole}z" fill="{page}"/>'
         + "".join(parts)
         + "</svg>\n"
     )
@@ -177,10 +177,8 @@ def main():
     readme.write_text(words)
     docs = HERE.parent / "docs"
     docs.mkdir(exist_ok=True)
-    for theme in COLOURS:
-        for wide in (True, False):
-            drawing = chart(without, guarded, theme, wide)
-            (docs / f"speed-{theme}{'' if wide else '-phone'}.svg").write_text(drawing)
+    (docs / "speed.svg").write_text(chart(without, guarded, wide=True))
+    (docs / "speed-phone.svg").write_text(chart(without, guarded, wide=False))
     (HERE.parent / "site/src/numbers.json").write_text(numbers(without, guarded, memory, more_memory))
 
 

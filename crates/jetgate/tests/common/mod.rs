@@ -195,12 +195,13 @@ impl Server {
         Self::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules {file}\n{lines}\n}}\n"), &[("rules.conf", rules.unwrap_or(""))])
     }
 
-    /// Starts it with a configuration, and with other files next to it.
+    /// Starts it with a configuration, which may be one of nginx, and with other files next to it.
     pub fn with(config: &str, files: &[(&str, &str)]) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-{}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        for (name, text) in files.iter().chain([&("jetgate.conf", &*format!("workers 2\n{config}"))]) {
+        let workers = if config.contains("http {") { "worker_processes 2;" } else { "workers 2" };
+        for (name, text) in files.iter().chain([&("jetgate.conf", &*format!("{workers}\n{config}"))]) {
             let file = folder.join(name);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, text).unwrap();

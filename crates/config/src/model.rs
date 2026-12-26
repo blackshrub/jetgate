@@ -132,6 +132,8 @@ pub struct Tls {
     pub oldest: Version,
     pub newest: Version,
     pub ciphers: Vec<String>,
+    /// Only visitors whose key exchange holds against a quantum computer get in.
+    pub quantum_safe: bool,
     /// Who has to have signed the certificates of clients, and whether every client needs one.
     pub clients: Option<(PathBuf, bool)>,
 }
@@ -144,6 +146,7 @@ impl Default for Tls {
             oldest: Version::V12,
             newest: Version::V13,
             ciphers: Vec::new(),
+            quantum_safe: false,
             clients: None,
         }
     }

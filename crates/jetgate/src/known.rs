@@ -479,6 +479,11 @@ impl<'s> Known<'s> {
             Value::Tls => self.secure(|secure| secure.version),
             Value::TlsCipher => self.secure(|secure| secure.cipher),
             Value::TlsName => self.secure(|secure| secure.name.as_deref().unwrap_or_default()),
+            Value::TlsGroup => self.secure(|secure| secure.group.map_or("", tls::group_name)),
+            Value::TlsQuantum if self.visitor.secure.as_ref().is_some_and(|secure| secure.group.is_some_and(tls::is_quantum_safe)) => {
+                b"yes"
+            }
+            Value::TlsQuantum => b"no",
             Value::TlsResumed => self.secure(|secure| if secure.is_resumed { "r" } else { "." }),
             Value::TlsClient => self.secure(|secure| if secure.identity.is_some() { "SUCCESS" } else { "NONE" }),
             Value::TlsClientName => self.identity(|identity| &identity.subject),

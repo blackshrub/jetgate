@@ -7,7 +7,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::server::{ClientHello, NoServerSessionStorage, ProducesTickets, ResolvesServerCert, ServerConfig, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::version::{TLS12, TLS13};
-use rustls::{CipherSuite, ProtocolVersion, RootCertStore, SupportedCipherSuite};
+use rustls::{CipherSuite, NamedGroup, ProtocolVersion, RootCertStore, SupportedCipherSuite};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -15,10 +15,32 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 const CHALLENGE: &str = "acme-tls/1";
 
-/// The groups that browsers send a key for. The first one also holds against a quantum computer of the future.
-/// P-384 is left out on purpose: rustls ranks it above X25519 without a look at the keys that were sent, so browsers
-/// without the first group would need a second round trip.
-const GROUPS: [&dyn SupportedKxGroup; 3] = [kx_group::X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1];
+/// The groups for the key exchange. The first three also hold against a quantum computer. Each of them is two exchanges in
+/// one, a curve and ML-KEM, and whoever wants to read along has to break both. rustls takes one of them whenever the visitor
+/// knows one, also if the visitor has only sent a key for a curve and has to be asked again.
+/// P-384 alone is left out on purpose: rustls ranks it above X25519 without a look at the keys that were sent, so browsers
+/// without the first groups would need a second round trip.
+const GROUPS: [&dyn SupportedKxGroup; 5] =
+    [kx_group::X25519MLKEM768, kx_group::SECP384R1MLKEM1024, kx_group::SECP256R1MLKEM768, kx_group::X25519, kx_group::SECP256R1];
+
+/// Whether what is recorded today stays closed when there is a quantum computer. rustls has a function for this too, which
+/// leaves out the group with ML-KEM-1024.
+pub fn is_quantum_safe(group: NamedGroup) -> bool {
+    use NamedGroup::{MLKEM512, MLKEM768, MLKEM1024, X25519MLKEM768, secp256r1MLKEM768, secp384r1MLKEM1024};
+    matches!(group, X25519MLKEM768 | secp384r1MLKEM1024 | secp256r1MLKEM768 | MLKEM512 | MLKEM768 | MLKEM1024)
+}
+
+/// The name that openssl has for the group, which is the one in most logs.
+pub fn group_name(group: NamedGroup) -> &'static str {
+    match group {
+        NamedGroup::X25519MLKEM768 => "X25519MLKEM768",
+        NamedGroup::secp384r1MLKEM1024 => "SecP384r1MLKEM1024",
+        NamedGroup::secp256r1MLKEM768 => "SecP256r1MLKEM768",
+        NamedGroup::X25519 => "X25519",
+        NamedGroup::secp256r1 => "prime256v1",
+        _ => "",
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Version {
@@ -43,6 +65,8 @@ pub struct Rules {
     pub newest: Version,
     /// IANA names such as `TLS_AES_128_GCM_SHA256`. A TLS version without a cipher in the list keeps all of its own.
     pub ciphers: Vec<String>,
+    /// Refuses visitors whose key exchange a quantum computer could undo. TLS 1.2 has no other, so it is refused as well.
+    pub quantum_safe: bool,
     pub clients: Clients,
     /// The protocols for ALPN, the most wanted first.
     pub protocols: Vec<String>,
@@ -51,7 +75,8 @@ pub struct Rules {
 impl Default for Rules {
     fn default() -> Self {
         let protocols = vec!["h2".into(), "http/1.1".into()];
-        Self { oldest: Version::Tls12, newest: Version::Tls13, ciphers: Vec::new(), clients: Clients::NotAsked, protocols }
+        let (oldest, newest, clients) = (Version::Tls12, Version::Tls13, Clients::NotAsked);
+        Self { oldest, newest, ciphers: Vec::new(), quantum_safe: false, clients, protocols }
     }
 }
 
@@ -105,7 +130,7 @@ impl Sites {
         for (number, site) in sites.into_iter().enumerate() {
             let with_number = |problem| (number, problem);
             let keys = Arc::new(Keys(site.certificates.into_iter().map(|certificate| certificate.key).collect()));
-            open.push(fits_quic(&site.rules).map_err(with_number)?.then(|| keys.clone()));
+            open.push(fits_quic(&site.rules).map_err(with_number)?.then(|| (keys.clone(), site.rules.quantum_safe)));
             let same = known.iter().find(|(rules, _)| *rules == site.rules).map(|(_, config)| config.clone());
             let mut config = match same {
                 Some(config) => config,
@@ -136,9 +161,13 @@ fn fits_quic(rules: &Rules) -> Result<bool, Problem> {
 }
 
 fn build(rules: &Rules, resolver: Arc<dyn ResolvesServerCert>, compressed: &Arc<CompressionCache>) -> Result<Arc<ServerConfig>, Problem> {
-    let provider = CryptoProvider { cipher_suites: ciphers(&rules.ciphers)?, kx_groups: GROUPS.to_vec(), ..default_provider() };
-    let provider = Arc::new(provider);
+    let kx_groups = GROUPS.into_iter().filter(|group| !rules.quantum_safe || is_quantum_safe(group.name())).collect();
+    let provider = Arc::new(CryptoProvider { cipher_suites: ciphers(&rules.ciphers)?, kx_groups, ..default_provider() });
     let versions: &[_] = match (rules.oldest, rules.newest) {
+        (_, Version::Tls12) if rules.quantum_safe => {
+            return Err(Problem::new("TLS 1.2 has no key exchange that is safe from quantum computers", "Allow TLS 1.3"));
+        }
+        (_, Version::Tls13) if rules.quantum_safe => &[&TLS13],
         (Version::Tls12, Version::Tls12) => &[&TLS12],
         (Version::Tls12, Version::Tls13) => &[&TLS13, &TLS12],
         (Version::Tls13, Version::Tls13) => &[&TLS13],
@@ -229,10 +258,10 @@ impl ResolvesServerCert for Keys {
     }
 }
 
-/// Those of all sites that HTTP/3 can serve.
+/// Those of all sites that HTTP/3 can serve, and whether a site only lets in visitors who are safe from quantum computers.
 struct ByName {
     find: Arc<Find>,
-    open: Vec<Option<Arc<Keys>>>,
+    open: Vec<Option<(Arc<Keys>, bool)>>,
 }
 
 impl fmt::Debug for ByName {
@@ -244,7 +273,10 @@ impl fmt::Debug for ByName {
 impl ResolvesServerCert for ByName {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let number = hello.server_name().and_then(|name| (self.find)(name)).unwrap_or(0);
-        self.open.get(number)?.as_ref()?.resolve(hello)
+        let (keys, quantum_safe) = self.open.get(number)?.as_ref()?;
+        // One of these groups is always taken when the visitor knows one.
+        let knows_one = || hello.named_groups().is_some_and(|groups| groups.iter().any(|group| is_quantum_safe(*group)));
+        if *quantum_safe && !knows_one() { None } else { keys.resolve(hello) }
     }
 }
 

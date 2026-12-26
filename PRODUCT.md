@@ -15,6 +15,7 @@ disk or the cache.
 ## What it must have
 
 - TLS, HTTP/1.1, HTTP/2 and HTTP/3
+- Encryption that holds against a quantum computer, on by default and for every visitor whose browser can do it
 - Uploads and WebSocket
 - Static files, PHP through FastCGI, and a cache for files and pages that is the fastest of all
 - To stand in front of any other web server, and to keep a service up when parts of it fail: many applications behind one name, health
@@ -101,3 +102,7 @@ disk or the cache.
   check for attacks and sensible limits. The configuration says only what is special about a site.
 - 2026-12-26: the words on GitHub and on the website are as strong as the numbers allow. The claim comes first and the proof
   right below it. The slogan is "Everyone else hits the wall."
+- 2026-12-26: post-quantum encryption is on for everyone and costs nothing. The key exchange always has two locks, a curve and
+  ML-KEM, and no line of an old configuration takes the second one away without a word. Whoever wants can refuse visitors without it.
+- 2026-12-26: the first release waits until one jetgate has replaced nginx, Angie, H2O, HAProxy and Envoy on a server in production,
+  and is faster there than each of them and than the best combination of them. Until then the code is public and the packages wait.

@@ -3,7 +3,7 @@ use rustls::kernel::KernelConnection;
 use rustls::pki_types::CertificateDer;
 use rustls::server::{Acceptor, ServerConnectionData, UnbufferedServerConnection};
 use rustls::unbuffered::{ConnectionState, EncodeError, EncodeTlsData, EncryptError, UnbufferedStatus, WriteTraffic};
-use rustls::{CipherSuite, ExtractedSecrets, HandshakeKind, ProtocolVersion};
+use rustls::{CipherSuite, ExtractedSecrets, HandshakeKind, NamedGroup, ProtocolVersion};
 use std::fmt;
 use std::net::IpAddr;
 use std::ops::Range;
@@ -298,6 +298,11 @@ impl Connection {
             Some(CipherSuite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256) => "ECDHE-RSA-CHACHA20-POLY1305",
             _ => "",
         }
+    }
+
+    /// The group of the key exchange, once the handshake is over. A TLS 1.2 session that goes on has none.
+    pub fn group(&self) -> Option<NamedGroup> {
+        Some(self.opened()?.negotiated_key_exchange_group()?.name())
     }
 
     pub fn is_resumed(&self) -> bool {

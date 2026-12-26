@@ -1,5 +1,6 @@
 //! A rustls client talks to the crate in memory. The certificates are made with openssl for each run.
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{KeyShareSelection, KeyShareSelector};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group::*};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
@@ -328,6 +329,44 @@ fn browsers_need_no_second_round() {
     // For which group the client sends its key is its own choice, so these two are only shown.
     println!("P-256, X25519, X25519MLKEM768 listed: {:?}", run(&[SECP256R1, X25519, X25519MLKEM768]));
     println!("P-384, P-256 listed: {:?}", run(&[SECP384R1, SECP256R1]));
+}
+
+/// Sends a key for the first group only, although it knows more.
+#[derive(Debug)]
+struct OnlyFirst;
+
+impl KeyShareSelector for OnlyFirst {
+    fn select_key_shares(&self, _: Option<usize>, _: &[&'static dyn SupportedKxGroup]) -> KeyShareSelection {
+        KeyShareSelection::new().with(0)
+    }
+}
+
+#[test]
+fn the_key_exchange_holds_against_a_quantum_computer_whenever_the_visitor_knows_one() {
+    use rustls::HandshakeKind::{Full, FullWithHelloRetryRequest as Twice};
+    let strict = Rules { oldest: Version::Tls13, quantum_safe: true, ..Rules::default() };
+    let certificate = certificate("P-256");
+    let tls = server(vec![site(&["example.com"], certificate.clone(), Rules::default()), site(&["strict.test"], certificate, strict)]);
+    let run = |name: &str, groups: &[&'static dyn SupportedKxGroup]| {
+        let mut config = client(groups, None, &[]);
+        config.kx_selector = &OnlyFirst;
+        let mut link = Link::new(&Arc::new(config), name, &tls);
+        link.run().ok()?;
+        let group = link.server.group()?;
+        Some((link.server.handshake()?, tls::group_name(group), tls::is_quantum_safe(group)))
+    };
+    let new: [(&'static dyn SupportedKxGroup, _); 3] =
+        [(X25519MLKEM768, "X25519MLKEM768"), (SECP384R1MLKEM1024, "SecP384r1MLKEM1024"), (SECP256R1MLKEM768, "SecP256r1MLKEM768")];
+    for (group, name) in new {
+        assert_eq!(run("example.com", &[group]), Some((Full, name, true)));
+        // This visitor only sends a key for a curve. It is asked again, because safety is worth a round trip.
+        assert_eq!(run("example.com", &[X25519, group]), Some((Twice, name, true)));
+        assert_eq!(run("strict.test", &[group]), Some((Full, name, true)));
+        assert_eq!(run("strict.test", &[X25519, group]), Some((Twice, name, true)));
+    }
+    assert_eq!(run("example.com", &[X25519]), Some((Full, "X25519", false)));
+    assert_eq!(run("example.com", &[SECP256R1]), Some((Full, "prime256v1", false)));
+    assert_eq!(run("strict.test", &[X25519, SECP256R1, SECP384R1]), None);
 }
 
 #[test]

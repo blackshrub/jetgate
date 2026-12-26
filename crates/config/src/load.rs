@@ -891,11 +891,19 @@ impl Loader {
                 "certificate" => self.certificate(line, &mut draft),
                 "certificates" => self.certificates(line),
                 "tls" => {
-                    let versions: Vec<_> = line.words[1..].iter().map(|word| version(&word.text)).collect();
-                    match (versions.iter().flatten().min(), versions.iter().flatten().max()) {
-                        (Some(&oldest), Some(&newest)) if !versions.contains(&None) => {
-                            (draft.tls.oldest, draft.tls.newest) = (oldest, newest);
+                    let is_safe = |word: &&Word| word.text == "quantum-safe";
+                    let (safe, versions): (Vec<_>, Vec<_>) = line.words[1..].iter().partition(is_safe);
+                    let versions: Vec<_> = versions.iter().map(|word| version(&word.text)).collect();
+                    match (safe.first(), versions.iter().flatten().min(), versions.iter().flatten().max()) {
+                        _ if versions.contains(&None) => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
+                        (Some(_), None | Some(Version::V13), _) => {
+                            (draft.tls.oldest, draft.tls.newest, draft.tls.quantum_safe) = (Version::V13, Version::V13, true);
                         }
+                        (Some(word), ..) => {
+                            let text = "TLS 1.2 has no key exchange that is safe from quantum computers";
+                            self.wrong(word.at, text, Fix::Line("tls quantum-safe".to_owned()));
+                        }
+                        (None, Some(&oldest), Some(&newest)) => (draft.tls.oldest, draft.tls.newest) = (oldest, newest),
                         _ => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
                     }
                 }
