@@ -29,8 +29,8 @@ without them, and both logs must be the same.
   `SETS` and `SEED` make it try others.
 - The operators and transformations give the right result for the 4,482 test vectors of ModSecurity 2 and 3, except for
   those listed in [`crates/firewall/tests/language.rs`](../crates/firewall/tests/language.rs).
-- Of the 1,736 regression tests of ModSecurity 3.0.19, 1,282 run here. 1,255 of them end the same way, and 27 differ on
-  purpose: [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs) says why. The other 454 need
+- Of the 1,736 regression tests of ModSecurity 3.0.19, 1,350 run here. 1,320 of them end the same way, and 30 differ on
+  purpose: [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs) says why. The other 386 need
   something that this firewall leaves out.
 - The detectors for SQL and script injection use the method and the tables of
   [libinjection](https://github.com/libinjection/libinjection), which ModSecurity also uses, in code of our own. They pass
@@ -45,10 +45,10 @@ A rule file that needs one of these does not load, and the message names the lin
 
 - Lua scripts, external programs, `@inspectFile`, GeoIP and remote rules.
 - Look-around and backreferences in regular expressions. All others run in linear time, so `SecPcreMatchLimit` has nothing
-  to limit.
+  to limit and `MSC_PCRE_LIMITS_EXCEEDED` is always 0.
 - XML paths other than `XML:/*` and `XML://@*`, the two that the Core Rule Set uses.
-- Some variables, operators and settings. A quarter of ModSecurity's own tests, 454 of 1,736, need one of them. The Core Rule
-  Set needs none. `NOT_SUPPORTED` in
+- Some variables, operators and settings, such as `ENV`, `@verifyCPF` and `SecUploadFileLimit`. 386 of ModSecurity's own 1,736
+  tests need something from this list. The Core Rule Set needs none. `NOT_SUPPORTED` in
   [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs) lists all that the tests of ModSecurity use.
 
 Settings that have no effect here are printed at the start. Two of them matter most:

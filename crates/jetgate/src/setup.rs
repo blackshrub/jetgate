@@ -171,8 +171,9 @@ impl Live {
             for file in &set.files {
                 let _ = writeln!(text, "Include {}", base.join(file).display());
             }
-            let program = program::load_text(&text, Path::new(""))
+            let mut program = program::load_text(&text, Path::new(""))
                 .map_err(|errors| errors.iter().fold(String::new(), |all, error| format!("{all}{error}\n")))?;
+            program.settings.local_offset = clock::local_offset;
             firewalls.push(Firewall::new(program));
         }
         let mut logs = Vec::new();

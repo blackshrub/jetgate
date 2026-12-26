@@ -9,7 +9,7 @@ use crate::{
     pattern::Pattern,
     program::{Change, Control, Link, Mode, Name, Outcome, PHASES, Pick, Processor, Program, Rule, SetVar, Target},
     template::{Names, Piece, Template, number},
-    transform::{Transform, percent_decode},
+    transform::{Transform, base64_decode, percent_decode},
     vars::{Source, Var, VarSet},
 };
 use std::{
@@ -186,6 +186,8 @@ pub struct Inspection {
     covered: Bits,
     mode: Mode,
     content_type: Span,
+    /// The request line and the headers, if a rule looks at the whole request.
+    head: Span,
     /// How many more arguments the request may have, and the size of those it had.
     arguments_left: usize,
     arguments_size: usize,
@@ -242,6 +244,7 @@ impl Default for Inspection {
             covered: Bits::default(),
             mode: Mode::Off,
             content_type: Span::default(),
+            head: Span::default(),
             arguments_left: 0,
             arguments_size: 0,
             processor: None,
@@ -280,6 +283,8 @@ const FULL: usize = if cfg!(test) { 1 << 20 } else { u32::MAX as usize };
 const KEPT: usize = 1 << 22;
 /// Longer messages are cut in the log.
 const LONGEST_MESSAGE: usize = 512;
+/// What `MODSEC_BUILD` says: ModSecurity 3.0.19, the version whose tests this engine runs.
+const BUILD: &[u8] = b"030019100";
 
 /// Adds a text to the others. There is no room beyond `FULL`.
 pub(crate) fn store(arena: &mut Vec<u8>, s: &[u8]) -> Span {
@@ -385,15 +390,18 @@ impl Firewall {
 
     /// Runs phase 2. `body` is the whole body, or more of its start than the limit allows.
     pub fn request_body(&self, w: &mut Worker, t: &mut Inspection, body: &[u8]) -> Verdict {
+        let mut seen = &body[..0];
         if t.wants_request_body() {
             let s = &self.program.settings;
-            let (seen, is_cut) = within(s.request_limit, body);
+            let is_cut;
+            (seen, is_cut) = within(s.request_limit, body);
             if is_cut && s.refuse_long_request && t.mode == Mode::On {
                 return t.refuse(413, "the request body is longer than SecRequestBodyLimit");
             }
             t.add(&self.program, Var::InboundDataError, b"", if is_cut { b"1" } else { b"0" });
             t.read_body(&self.program, seen);
         }
+        t.join_request(&self.program, seen);
         self.phase(w, t, 2)
     }
 
@@ -778,7 +786,7 @@ impl Inspection {
         self.hidden.clear();
         self.has_hidden.reset(p.rules.len());
         self.mode = p.settings.mode;
-        self.content_type = Span::default();
+        (self.content_type, self.head) = (Span::default(), Span::default());
         (self.arguments_left, self.arguments_size) = (p.settings.arguments, 0);
         self.processor = None;
         self.force_body = false;
@@ -905,8 +913,11 @@ impl Inspection {
     fn read_head(&mut self, p: &Program, r: &Request) {
         use Var::*;
         (self.client, self.server) = (r.client, r.server);
-        if p.used.meets(VarSet::of(&[RemoteAddr])) {
-            self.add(p, RemoteAddr, b"", r.client.ip().to_string().as_bytes());
+        if p.used.meets(VarSet::of(&[RemoteAddr, RemoteHost])) {
+            let address = r.client.ip().to_string();
+            self.add(p, RemoteAddr, b"", address.as_bytes());
+            // A name would take a question to a DNS server.
+            self.add(p, RemoteHost, b"", address.as_bytes());
         }
         let line = [r.method, b" ", r.target, b" ", r.protocol].concat();
         self.add(p, RequestLine, b"", &line);
@@ -924,6 +935,7 @@ impl Inspection {
         percent_decode(path, &mut decoded);
         let path = &decoded[..];
         self.add(p, RequestFilename, b"", path);
+        self.add(p, PathInfo, b"", path);
         let base = path.iter().rposition(|b| matches!(b, b'/' | b'\\')).map_or(0, |n| n + 1);
         self.add(p, RequestBasename, b"", &path[base..]);
         self.add(p, QueryString, b"", query);
@@ -953,6 +965,45 @@ impl Inspection {
                 host.truncate(host.iter().rposition(|b| *b != b'.').map_or(0, |n| n + 1));
                 self.add(p, ServerName, b"", &host);
             }
+        }
+        // Few rules ask for these, so the loop above does not look for them.
+        if p.used.meets(VarSet::of(&[AuthType, RemoteUser])) {
+            self.read_login(p, r.headers);
+        }
+        if p.used.meets(VarSet::of(&[FullRequest, FullRequestLength])) {
+            let mut head = [&line[..], b"\n\n"].concat();
+            for (name, value) in r.headers {
+                head.extend_from_slice(&[name, &b": "[..], trim_blanks(value), b"\n"].concat());
+            }
+            head.push(b'\n');
+            self.head = store(&mut self.arena, &head);
+        }
+    }
+
+    /// Adds the kind of login and the name in it. The application may read either of two headers, so both count.
+    fn read_login(&mut self, p: &Program, headers: &[(&[u8], &[u8])]) {
+        for (_, value) in headers.iter().filter(|h| h.0.eq_ignore_ascii_case(b"authorization")) {
+            let value = trim_blanks(value);
+            let (kind, login) = value.split_at(value.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(value.len()));
+            self.add(p, Var::AuthType, b"", kind);
+            if kind.eq_ignore_ascii_case(b"basic") {
+                let mut text = Vec::new();
+                base64_decode(login, false, &mut text);
+                if let Some(end) = memchr::memchr(b':', &text) {
+                    self.add(p, Var::RemoteUser, b"", &text[..end]);
+                }
+            }
+        }
+    }
+
+    /// Adds the request as one text. `body` is what the rules see of it.
+    fn join_request(&mut self, p: &Program, body: &[u8]) {
+        if p.used.has(Var::FullRequestLength) {
+            self.add(p, Var::FullRequestLength, b"", (self.head.len() + body.len()).to_string().as_bytes());
+        }
+        if p.used.has(Var::FullRequest) {
+            let text = [&self.arena[self.head.range()], body].concat();
+            self.add(p, Var::FullRequest, b"", &text);
         }
     }
 
@@ -1171,6 +1222,8 @@ impl Inspection {
             ReqbodyError | ReqbodyProcessorError => i64::from(self.body_error.is_some()),
             RequestBodyLength => self.body_length as i64,
             UrlencodedError => i64::from(self.bad_url_encoding),
+            // Patterns run in linear time and have no limit to hit.
+            MscPcreError | MscPcreLimitsExceeded => 0,
             MultipartStrictError => i64::from(self.multipart.is_strict_error()),
             MultipartUnmatchedBoundary => i64::from(self.multipart.unmatched_boundary),
             v if v.name().starts_with("MULTIPART_") => i64::from(self.multipart.flags.has(v)),
@@ -1186,7 +1239,8 @@ impl Inspection {
                     self.write_name(p, m, out);
                 }
             }
-            Var::ReqbodyErrorMsg => {
+            Var::ModsecBuild => out.extend_from_slice(BUILD),
+            Var::ReqbodyErrorMsg | Var::ReqbodyProcessorErrorMsg => {
                 let error = self.body_error.unwrap_or_default();
                 // Rules written for ModSecurity 3 look for the reader twice: `JSON parsing error: JSON: ...`.
                 if let Some((reader, _)) = error.split_once(": ") {
@@ -1197,7 +1251,12 @@ impl Inspection {
             }
             Var::ReqbodyProcessor => out.extend_from_slice(self.processor.map_or("", Processor::name).as_bytes()),
             Var::ServerAddr => out.extend_from_slice(self.server.ip().to_string().as_bytes()),
+            Var::Time | Var::TimeDay | Var::TimeHour | Var::TimeMin | Var::TimeMon | Var::TimeSec | Var::TimeWday | Var::TimeYear => {
+                let utc = now().as_secs();
+                out.extend_from_slice(time(var, utc as i64 + (p.settings.local_offset)(utc)).as_bytes());
+            }
             Var::UniqueId => out.extend_from_slice(format!("{:x}{:04x}", now().as_nanos(), self.client.port()).as_bytes()),
+            Var::WebAppId => out.extend_from_slice(p.settings.web_app_id.as_bytes()),
             _ => {}
         }
     }
@@ -1423,6 +1482,28 @@ fn now() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
+/// The part of a local time that one of the variables `TIME...` stands for.
+fn time(var: Var, second: i64) -> String {
+    let (days, second) = (second.div_euclid(86_400), second.rem_euclid(86_400));
+    let (hour, minute, second) = (second / 3600, second / 60 % 60, second % 60);
+    // Years start in March here, which makes a leap day the last day of its year.
+    let (era, of_era) = ((days + 719_468).div_euclid(146_097), (days + 719_468).rem_euclid(146_097));
+    let year = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * year + year / 4 - year / 100);
+    let month = (5 * of_year + 2) / 153;
+    match var {
+        Var::Time => format!("{hour:02}:{minute:02}:{second:02}"),
+        Var::TimeDay => format!("{:02}", of_year - (153 * month + 2) / 5 + 1),
+        Var::TimeHour => format!("{hour:02}"),
+        Var::TimeMin => format!("{minute:02}"),
+        Var::TimeMon => ((month + 2) % 12 + 1).to_string(),
+        Var::TimeSec => format!("{second:02}"),
+        // From 0 for Sunday, as the manual has it. The first day of 1970 was a Thursday.
+        Var::TimeWday => (days + 4).rem_euclid(7).to_string(),
+        _ => (era * 400 + year + i64::from(month > 9)).to_string(),
+    }
+}
+
 fn processor(content_type: &[u8]) -> Option<Processor> {
     let is = |kind: &[u8]| content_type.get(..kind.len()).is_some_and(|c| c.eq_ignore_ascii_case(kind));
     if is(b"application/x-www-form-urlencoded") {
@@ -1483,11 +1564,25 @@ mod tests {
     }
 
     fn send_as(kinds: &[&str], rules: &str, target: &str, body: &[u8], answer: &[u8]) -> (Vec<Verdict>, Vec<u32>, Inspection) {
-        let program = load_text(&format!("SecRuleEngine On\n{rules}"), Path::new("t.conf"));
-        let f = Firewall::new(program.unwrap_or_else(|e| panic!("{}", e[0])));
+        let mut headers = vec![("Host", "Example.ORG.:80")];
+        headers.extend(kinds.iter().map(|k| ("Content-Type", *k)));
+        send_to(program(rules), &headers, target, body, answer)
+    }
+
+    fn program(rules: &str) -> Program {
+        load_text(&format!("SecRuleEngine On\n{rules}"), Path::new("t.conf")).unwrap_or_else(|e| panic!("{}", e[0]))
+    }
+
+    fn send_to(
+        program: Program,
+        headers: &[(&str, &str)],
+        target: &str,
+        body: &[u8],
+        answer: &[u8],
+    ) -> (Vec<Verdict>, Vec<u32>, Inspection) {
+        let f = Firewall::new(program);
         let (mut w, mut t) = (f.worker(), Inspection::default());
-        let mut headers = vec![(b"Host".as_slice(), b"Example.ORG.:80".as_slice())];
-        headers.extend(kinds.iter().map(|k| (b"Content-Type".as_slice(), k.as_bytes())));
+        let headers: Vec<_> = headers.iter().map(|(name, value)| (name.as_bytes(), value.as_bytes())).collect();
         let head = Request {
             method: b"POST",
             target: target.as_bytes(),
@@ -1505,6 +1600,110 @@ mod tests {
         ];
         let ids = t.events().iter().map(|e| f.program.rules[e.rule].id).collect();
         (verdicts, ids, t)
+    }
+
+    /// One rule for each phase, variable and pattern. The pattern has to fit the whole value.
+    fn expect(values: &[(usize, &str, &str)]) -> String {
+        let rule = |(n, (phase, var, value)): (usize, &(usize, &str, &str))| {
+            format!("SecRule {var} \"@rx ^{value}$\" \"id:{},phase:{phase},pass\"\n", n + 1)
+        };
+        values.iter().enumerate().map(rule).collect()
+    }
+
+    /// Checks that each variable has its value.
+    fn check(settings: &str, headers: &[(&str, &str)], body: &[u8], values: &[(usize, &str, &str)]) {
+        let rules = format!("{settings}\n{}", expect(values));
+        let (_, matched, _) = send_to(program(&rules), headers, "/one%20two/three?x=/y", body, b"");
+        let missing: Vec<_> = values.iter().enumerate().filter(|(n, _)| !matched.contains(&(*n as u32 + 1))).collect();
+        assert!(missing.is_empty(), "{missing:?}");
+    }
+
+    #[test]
+    fn knows_the_visitor_and_the_path() {
+        let nobody = [
+            (1, "&AUTH_TYPE", "0"),
+            (1, "&REMOTE_USER", "0"),
+            (1, "REMOTE_HOST", r"0\.0\.0\.0"),
+            (1, "PATH_INFO", "/one two/three"),
+            (1, "REQUEST_URI", r"/one%20two/three\?x=/y"),
+        ];
+        check("", &[], b"", &nobody);
+        check(
+            "",
+            &[("authorization", " Basic  QWxhZGRpbjpvcGVuIHNlc2FtZQ== ")],
+            b"",
+            &[(1, "AUTH_TYPE", "Basic"), (4, "REMOTE_USER", "Aladdin")],
+        );
+        // Without a colon there is no name, and only one kind of login has it in this form.
+        for value in ["Basic QWxhZGRpbg==", "Bearer QWxhZGRpbjpvcGVuIHNlc2FtZQ==", "Basic", ""] {
+            let kind = value.split(' ').next().unwrap_or_default();
+            check("", &[("Authorization", value)], b"", &[(1, "AUTH_TYPE", kind), (1, "&REMOTE_USER", "0")]);
+        }
+        let two = [("Authorization", "Bearer x"), ("Authorization", "basic\tdXNlcjo=")];
+        check("", &two, b"", &[(1, "&AUTH_TYPE", "2"), (1, "AUTH_TYPE", "Bearer"), (1, "AUTH_TYPE", "basic"), (1, "REMOTE_USER", "user")]);
+    }
+
+    #[test]
+    fn joins_the_whole_request() {
+        let headers = [("Host", " a "), ("Content-Type", "application/x-www-form-urlencoded")];
+        let head = r"POST /one%20two/three\?x=/y HTTP/1\.1\n\nHost: a\nContent-Type: application/x-www-form-urlencoded\n\n";
+        let whole = format!("{head}a=b");
+        let none = [(1, "&FULL_REQUEST", "0"), (1, "&FULL_REQUEST_LENGTH", "0")];
+        for (settings, body, text, length) in
+            [("", "a=b", &whole[..], "97"), ("", "", head, "94"), ("SecRequestBodyAccess Off", "a=b", head, "94")]
+        {
+            check(settings, &headers, body.as_bytes(), &none);
+            check(
+                settings,
+                &headers,
+                body.as_bytes(),
+                &[(2, "FULL_REQUEST", text), (3, "FULL_REQUEST", text), (4, "FULL_REQUEST_LENGTH", length)],
+            );
+            check(settings, &headers, body.as_bytes(), &[(2, "FULL_REQUEST_LENGTH", length)]);
+        }
+    }
+
+    #[test]
+    fn knows_itself_and_why_a_body_is_broken() {
+        let fixed =
+            [(1, "MSC_PCRE_ERROR", "0"), (1, "MSC_PCRE_LIMITS_EXCEEDED", "0"), (1, "MODSEC_BUILD", "030019100"), (1, "WEBAPPID", "")];
+        check("SecAuditLogPrefix x", &[], b"", &fixed);
+        check("SecWebAppId \"shop\"", &[], b"", &[(1, "WEBAPPID", "shop")]);
+        let json = [("Content-Type", "application/json")];
+        let reason = "JSON parsing error: JSON: .+";
+        check(JSON, &json, b"{", &[(2, "REQBODY_PROCESSOR_ERROR_MSG", reason), (2, "REQBODY_ERROR_MSG", reason)]);
+        check(JSON, &json, b"{}", &[(2, "REQBODY_PROCESSOR_ERROR_MSG", "")]);
+    }
+
+    /// The reader is chosen by a rule when the type of the body does not choose it.
+    const JSON: &str = "SecAction \"id:99,phase:1,pass,nolog,ctl:requestBodyProcessor=JSON\"";
+
+    #[test]
+    fn tells_the_local_time() {
+        let parts = [
+            (1, "TIME", "03:04:05"),
+            (1, "TIME_DAY", "29"),
+            (1, "TIME_HOUR", "03"),
+            (1, "TIME_MIN", "04"),
+            (1, "TIME_SEC", "05"),
+            (1, "TIME_MON", "2"),
+            (1, "TIME_WDAY", "2"),
+            (1, "TIME_YEAR", "2000"),
+        ];
+        let mut p = program(&expect(&parts));
+        // Makes it 29 February 2000, a Tuesday, whenever the test runs.
+        p.settings.local_offset = |utc| 951_793_445 - utc as i64;
+        assert_eq!(send_to(p, &[], "/", b"", b"").1, (1..=8).collect::<Vec<_>>());
+        for (second, date) in [
+            (-1, "1969-12-31-3"),
+            (0, "1970-1-01-4"),
+            (1_798_329_599, "2026-12-26-6"),
+            (1_798_329_600, "2026-12-27-0"),
+            (4_102_444_800, "2100-1-01-5"),
+            (4_107_542_400, "2100-3-01-1"),
+        ] {
+            assert_eq!([Var::TimeYear, Var::TimeMon, Var::TimeDay, Var::TimeWday].map(|v| time(v, second)).join("-"), date);
+        }
     }
 
     #[test]
