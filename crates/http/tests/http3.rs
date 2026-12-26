@@ -6,6 +6,7 @@ use http::{
 };
 use quinn_proto::{
     ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, ReadError, StreamId, VarInt,
+    WriteError,
 };
 use std::{
     collections::HashMap,
@@ -365,9 +366,10 @@ fn resets() {
     pair.run();
     assert_eq!(pair.heard(), [Heard::Reset(stream)]);
     assert_eq!(pair.code(), None);
-    // A client that does nothing else is sent away.
+    // A client that does nothing else is sent away. Requests that get 431 do not help it.
     for _ in 0..250 {
         if pair.lost.is_none() {
+            pair.ask(&too_large()[1], true);
             let id = pair.ask(GET, false);
             pair.run();
             let _ = pair.quic.send_stream(id).reset(VarInt::from_u32(0x10c));
@@ -412,6 +414,51 @@ fn long_get(size: usize) -> Vec<u8> {
     head.extend_from_slice(&[0x55, 0x7f, (cookie - 127) as u8 | 0x80, ((cookie - 127) >> 7) as u8 | 0x80, ((cookie - 127) >> 14) as u8]);
     head.resize(size + 5, b'a');
     head
+}
+
+/// Heads with more fields than allowed: a frame that is too long, and a short one with 1100 times `:method`.
+fn too_large() -> [Vec<u8>; 2] {
+    [long_get(40_000), [&b"\x01\x44\x4e\0\0"[..], &[0xd1; 1100]].concat()]
+}
+
+/// The whole answer to them.
+fn frame_431() -> Vec<(u64, Vec<u8>)> {
+    vec![(1, b"\0\0\x5f\x09\x03431".to_vec())]
+}
+
+#[test]
+fn heads_that_are_too_large() {
+    // Together they are far larger than the window of the connection, so it has to come back.
+    let mut pair = Pair::new(Limits { connection_window: 50_000, ..Limits::default() }, 0);
+    for head in too_large().iter().cycle().take(40) {
+        let id = pair.ask(&[&head[..], b"\0\x02ab"].concat(), true);
+        let good = pair.ask(GET, true);
+        let stream = pair.request().0;
+        assert_eq!(pair.frames(id), frame_431());
+        pair.server.respond(stream, 200, NONE, true);
+        pair.run();
+        assert_eq!(pair.frames(good).len(), 1);
+    }
+    assert_eq!((pair.code(), pair.heard()), (None, vec![]));
+}
+
+#[test]
+fn heads_that_are_too_large_in_pieces() {
+    // Also when the answer needs many steps, while the rest of the request still comes.
+    for send_window in [1 << 20, 3] {
+        let mut pair = Pair::new(Limits { send_window, ..Limits::default() }, 0);
+        // The first piece ends in the size of the frame or in the fields.
+        for (head, cut) in too_large().iter().zip([3, 500]) {
+            let id = pair.ask(&head[..cut], false);
+            pair.run();
+            assert_eq!(pair.got[&id], (vec![], false));
+            pair.say(id, &[&head[cut..], b"\0\x80\x01\0\0", &[b'a'; 0x10000]].concat(), false);
+            pair.run();
+            assert_eq!(pair.frames(id), frame_431());
+            assert_eq!(pair.quic.send_stream(id).write(b"a"), Err(WriteError::Stopped(VarInt::from_u32(0x100))));
+        }
+        assert_eq!((pair.code(), pair.heard()), (None, vec![]));
+    }
 }
 
 #[test]
@@ -479,16 +526,20 @@ fn many_heads_at_once() {
 
 #[test]
 fn slow_heads_end() {
-    let mut pair = Pair::new(Limits { head: Duration::from_secs(2), ..Limits::default() }, 0);
-    let id = pair.ask(&GET[..5], false);
-    pair.run();
-    for _ in 0..30 {
-        pair.now += Duration::from_millis(100);
-        pair.quic.ping();
+    // One that never gets complete, and one whose 431 finds no room.
+    for (head, send_window) in [(&GET[..5], 1 << 20), (&too_large()[1], 0)] {
+        let mut pair = Pair::new(Limits { head: Duration::from_secs(2), send_window, ..Limits::default() }, 0);
+        let id = pair.ask(head, false);
         pair.run();
+        assert_eq!(pair.resets.get(&id), None);
+        for _ in 0..30 {
+            pair.now += Duration::from_millis(100);
+            pair.quic.ping();
+            pair.run();
+        }
+        assert_eq!(pair.resets.get(&id), Some(&0x107));
+        assert_eq!((pair.code(), pair.heard()), (None, vec![]));
     }
-    assert_eq!(pair.resets.get(&id), Some(&0x107));
-    assert_eq!((pair.code(), pair.heard()), (None, vec![]));
 }
 
 #[test]

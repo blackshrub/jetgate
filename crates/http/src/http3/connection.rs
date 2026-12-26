@@ -234,7 +234,10 @@ impl Connection {
                     if let Ok(Some(_)) = self.quic.recv_stream(id).received_reset() {
                         self.cancel(id, limits, handler)?;
                     } else if request.phase == Phase::Head {
-                        self.read_head(id, limits, handler)?;
+                        // After 431 the rest has no meaning.
+                        if !request.finishing {
+                            self.read_head(id, limits, handler)?;
+                        }
                     } else if std::mem::take(&mut request.reads) {
                         handler.readable(self.stream(id));
                     }
@@ -269,6 +272,8 @@ impl Connection {
             }
             Ok(Item::Body(Body::Reset)) => return self.cancel(id, limits, handler),
             Ok(Item::Body(_)) => {}
+            // In a head, only fields that are too large give this code.
+            Err(Fault::Stream(Code::ExcessiveLoad)) => self.answer(id, Some(431), std::iter::empty(), true),
             Err(Fault::Stream(code)) => {
                 self.abort(id, code);
             }
@@ -286,7 +291,8 @@ impl Connection {
         if self.cancelled > 2 * limits.streams { Err(Code::ExcessiveLoad) } else { Ok(()) }
     }
 
-    /// Ends the requests whose heads take too long. Without this, a client could keep them open for ever with a few bytes.
+    /// Ends the requests whose heads take too long, also those that got 431 and leave no room for it. Without this, a
+    /// client could keep them open for ever with a few bytes.
     pub fn end_slow_heads(&mut self, now: Instant, limits: &Limits) {
         self.heads = None;
         let slow = self.requests.iter().filter(|(_, request)| request.phase == Phase::Head);
@@ -482,7 +488,8 @@ impl Connection {
                 let _ = stream.reset(Code::InternalError.into());
             } else {
                 let _ = stream.finish();
-                self.cancelled = self.cancelled.saturating_sub(1);
+                // A 431 does not pay for a request that was given up.
+                self.cancelled = self.cancelled.saturating_sub(u32::from(request.told));
             }
             // Nobody reads the rest of the request.
             if !request.ended {

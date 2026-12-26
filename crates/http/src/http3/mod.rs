@@ -22,7 +22,8 @@ pub struct Limits {
     pub connection_window: u32,
     /// How much of the answers on one connection may wait for the client.
     pub send_window: u32,
-    /// The size of all fields of a request, with 32 bytes more for each.
+    /// The size of all fields of a request, with 32 bytes more for each. The server does not hear of a head with more, the
+    /// client gets 431.
     pub fields: u32,
     pub idle: Duration,
     /// How long the head of a request may take.
