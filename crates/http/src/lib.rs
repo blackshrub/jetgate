@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod fields;
+pub mod http2;
 pub mod http3;
 pub mod huffman;
 pub mod integer;
