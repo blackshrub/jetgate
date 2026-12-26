@@ -1,4 +1,4 @@
-//! A web server that checks every request: one thread and one io_uring ring per core.
+//! A web server that checks every request: one thread per core, with io_uring or epoll.
 //!
 //! Usage: jetgate [FILE|FOLDER]
 //!
@@ -6,6 +6,7 @@
 mod application;
 mod buffers;
 mod clock;
+mod epoll;
 mod exchange;
 mod files;
 mod http;

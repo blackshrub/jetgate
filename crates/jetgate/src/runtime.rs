@@ -4,6 +4,7 @@
 //! everything that can be waited for looks again.
 use crate::{
     buffers::{Buffers, Kind, Lent},
+    epoll::{self, Epoll, Job},
     part::{Part, Text},
     slab::Slab,
 };
@@ -157,6 +158,8 @@ pub struct Runtime {
     operations: RefCell<Slab<Operation>>,
     /// What the kernel is asked for with the next call.
     queue: RefCell<Vec<squeue::Entry>>,
+    /// What epoll is asked for instead, where there is no io_uring.
+    jobs: Option<&'static RefCell<Vec<Job>>>,
     buffers: RefCell<Buffers>,
     /// Those that found no buffer, for each kind.
     starving: [RefCell<Vec<u32>>; 2],
@@ -170,16 +173,17 @@ pub struct Runtime {
     ring: RawFd,
 }
 
-/// Runs a worker until something fails that cannot be mended. `start` begins the first tasks. `listen` gets what other workers
-/// tell this one, and, with `false`, what this one could not tell another.
-pub fn run(listen: fn(u32, i32, bool), start: impl FnOnce()) -> io::Result<()> {
+/// A ring as the workers need it.
+pub fn ring() -> io::Result<IoUring> {
     let mut builder = IoUring::builder();
     builder.setup_single_issuer().setup_defer_taskrun().setup_submit_all().setup_cqsize(2048);
-    let mut ring: IoUring = builder.build(256)?;
-    let descriptor = ring.as_raw_fd();
-    let (mut submitter, mut submissions, mut completions) = ring.split();
-    // Saves the kernel a look at the table of descriptors with every call. It works without.
-    let _ = submitter.register_ring_fd();
+    builder.build(256)
+}
+
+type Listen = fn(u32, i32, bool);
+
+/// Makes the runtime of this worker.
+fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Listen, ring: RawFd) -> &'static Runtime {
     // Used until the process ends.
     let runtime: &Runtime = Box::leak(Box::new(Runtime {
         tasks: RefCell::default(),
@@ -187,7 +191,8 @@ pub fn run(listen: fn(u32, i32, bool), start: impl FnOnce()) -> io::Result<()> {
         current: Cell::new(NOBODY),
         operations: RefCell::default(),
         queue: RefCell::default(),
-        buffers: RefCell::new(Buffers::new(&submitter)?),
+        jobs,
+        buffers: RefCell::new(buffers),
         starving: Default::default(),
         texts: RefCell::default(),
         now: Cell::new(0),
@@ -195,11 +200,26 @@ pub fn run(listen: fn(u32, i32, bool), start: impl FnOnce()) -> io::Result<()> {
         wheel: RefCell::new(Wheel { slots: (0..SLOTS).map(|_| Vec::new()).collect(), seen: 0, calls: Vec::new() }),
         pause: Cell::new(types::Timespec::new()),
         listen,
-        ring: descriptor,
+        ring,
     }));
     HERE.set(Some(runtime));
     runtime.look_at_clocks();
     runtime.wheel.borrow_mut().seen = runtime.now.get() / TICK;
+    runtime
+}
+
+/// Runs a worker until something fails that cannot be mended. `start` begins the first tasks. `listen` gets what other workers
+/// tell this one, and, with `false`, what this one could not tell another.
+pub fn run(listen: Listen, start: impl FnOnce()) -> io::Result<()> {
+    if epoll::is_needed() {
+        return run_with_epoll(listen, start);
+    }
+    let mut ring = ring()?;
+    let descriptor = ring.as_raw_fd();
+    let (mut submitter, mut submissions, mut completions) = ring.split();
+    // Saves the kernel a look at the table of descriptors with every call. It works without.
+    let _ = submitter.register_ring_fd();
+    let runtime = begin(Buffers::new(Some(&submitter))?, None, listen, descriptor);
     start();
     loop {
         runtime.ready.take().into_iter().for_each(|task| runtime.poll(task));
@@ -226,11 +246,28 @@ pub fn run(listen: fn(u32, i32, bool), start: impl FnOnce()) -> io::Result<()> {
     }
 }
 
+/// The same where there is no io_uring.
+fn run_with_epoll(listen: Listen, start: impl FnOnce()) -> io::Result<()> {
+    let mut epoll = Epoll::new()?;
+    let jobs: &RefCell<Vec<Job>> = Box::leak(Box::default());
+    let runtime = begin(Buffers::new(None)?, Some(jobs), listen, epoll.number());
+    let mut done = Vec::new();
+    start();
+    loop {
+        runtime.ready.take().into_iter().for_each(|task| runtime.poll(task));
+        let is_idle = runtime.ready.borrow().is_empty();
+        epoll.turn(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), is_idle, &mut done)?;
+        runtime.look_at_clocks();
+        done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
+        runtime.feed();
+    }
+}
+
 fn tag(about: u64, what: u32, value: u32) -> u64 {
     about << 56 | u64::from(what & 0xff_ffff) << 32 | u64::from(value)
 }
 
-fn clock(which: libc::clockid_t) -> libc::timespec {
+pub fn clock(which: libc::clockid_t) -> libc::timespec {
     let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: there is room for the answer.
     unsafe { libc::clock_gettime(which, &raw mut time) };
@@ -329,6 +366,9 @@ impl Runtime {
             // The clock that is read here can be a little behind. An entry that has not left yet may read this time instead of
             // its own, which only makes it come too early.
             let time = (tick * TICK).saturating_sub(self.now.get()) + 5;
+            if let Some(jobs) = self.jobs {
+                return jobs.borrow_mut().push(Job::Call(tag(TIME, 0, 0), time));
+            }
             self.pause.set(types::Timespec::from(Duration::from_millis(time)));
             self.push(opcode::Timeout::new(self.pause.as_ptr()).build().user_data(tag(TIME, 0, 0)));
         }
@@ -405,16 +445,25 @@ impl Runtime {
             accepts,
             keep,
         });
-        self.push(entry.user_data(u64::from(number)));
+        match self.jobs {
+            Some(jobs) => jobs.borrow_mut().push(Job::Start(number.into(), ask)),
+            None => self.push(entry.user_data(u64::from(number))),
+        }
         Asked { number, _worker: PhantomData }
     }
 
     fn cancel(&self, number: u32) {
+        if let Some(jobs) = self.jobs {
+            return jobs.borrow_mut().push(Job::Cancel(number.into()));
+        }
         let entry = opcode::AsyncCancel::new(u64::from(number)).build().user_data(tag(IGNORED, 0, 0));
         self.push(entry.flags(squeue::Flags::SKIP_SUCCESS));
     }
 
     pub fn close(&self, descriptor: RawFd) {
+        if let Some(jobs) = self.jobs {
+            return jobs.borrow_mut().push(Job::Close(descriptor));
+        }
         let entry = opcode::Close::new(types::Fd(descriptor)).build().user_data(tag(IGNORED, 0, 0));
         self.push(entry.flags(squeue::Flags::SKIP_SUCCESS));
     }
@@ -426,8 +475,12 @@ impl Runtime {
 
     /// Tells another worker something: 24 bits of `what`, and a value.
     pub fn tell(&self, ring: RawFd, what: u32, value: i32) {
-        let e = opcode::MsgRingData::new(types::Fd(ring), 0, tag(HEARD, what, value as u32), None).build();
-        self.push(e.flags(squeue::Flags::SKIP_SUCCESS).user_data(tag(UNHEARD, what, value as u32)));
+        let (heard, unheard) = (tag(HEARD, what, value as u32), tag(UNHEARD, what, value as u32));
+        if let Some(jobs) = self.jobs {
+            return jobs.borrow_mut().push(Job::Tell(ring, heard, unheard));
+        }
+        let e = opcode::MsgRingData::new(types::Fd(ring), 0, heard, None).build();
+        self.push(e.flags(squeue::Flags::SKIP_SUCCESS).user_data(unheard));
     }
 
     fn complete(&self, tag: u64, result: i32, flags: u32) {
