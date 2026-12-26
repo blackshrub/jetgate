@@ -54,7 +54,7 @@ They stand above the sites, in a site, or in a part of it.
 | --- | --- | --- |
 | `compress off` | Sends texts as they are. | `compress on` |
 | `compress brotli gzip` | Only these. | `zstd brotli gzip` |
-| `compress zstd 6 brotli 5 gzip 9` | How hard to try. zstd: 1 to 19, Brotli: 0 to 11, gzip: 1 to 9. | `zstd 3 brotli 4 gzip 5` |
+| `compress zstd 6 brotli 5 gzip 9` | How hard to try. zstd: 1 to 19, Brotli: 0 to 11, gzip: 1 to 6 for our own engine, 7 to 9 for zlib-rs. | `zstd 3 brotli 4 gzip 5` |
 | `compress over 4KB` | From which size on. | `over 1000` |
 | `compress types application/x-own` | These types too. | |
 | `ready-made off` | Takes no notice of `.br`, `.zst` and `.gz` files. | `ready-made on` |

@@ -5,7 +5,10 @@
 
 mod brotli;
 mod choice;
+mod deflate;
 mod gzip;
+mod huffman;
+mod search;
 mod zstd;
 
 pub use choice::{Codings, wanted};
@@ -94,7 +97,7 @@ impl Encoder {
         match &mut self.engine {
             Engine::Zstd(engine) => engine.begin(length),
             Engine::Brotli(engine) => engine.begin(length),
-            Engine::Gzip(engine) => engine.begin(),
+            Engine::Gzip(engine) => engine.begin(length),
         }
     }
 
