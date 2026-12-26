@@ -59,6 +59,12 @@ pub struct Target {
 
 impl Hosts {
     /// The site for a name in small letters.
+    /// Some site of this port, if there is one.
+    pub fn any(&self) -> Option<Target> {
+        let listed = self.exact.values().next().or_else(|| self.ends.first().or(self.starts.first()).map(|(_, target)| target));
+        listed.or_else(|| self.patterns.first().map(|(_, target)| target)).or(self.other.as_ref()).copied()
+    }
+
     pub fn find(&self, host: &str) -> Option<Target> {
         if let Some(&target) = self.exact.get(host) {
             return Some(target);
@@ -224,7 +230,7 @@ pub struct Respond {
 }
 
 /// Several addresses that do the same work.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Group {
     pub name: String,
     pub members: Vec<Member>,

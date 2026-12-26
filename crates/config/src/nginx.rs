@@ -2,7 +2,7 @@
 use crate::{
     glob,
     load::is_public,
-    tree::{At, Line, Problem, Sources, Word, nearest},
+    tree::{At, Ends, Fix, Line, Problem, Sources, Word, nearest},
     types,
     value::VALUES,
 };
@@ -27,6 +27,9 @@ pub struct Translated {
 pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
     let text = sources.text(file).as_bytes();
     let mut open: Vec<(Line, Vec<Line>)> = Vec::new();
+    // Lines that the reader can do without: the next one, and the blocks that are open now.
+    let (mut skips, mut skipped) = (false, Vec::new());
+    let mut ends = Ends::default();
     let (mut lines, mut words, mut remarks) = (Vec::<Line>::new(), Vec::<Word>::new(), Vec::new());
     let (mut at, mut line, mut start) = (0, 1, 0);
     while let Some(&byte) = text.get(at) {
@@ -41,6 +44,14 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
                 let end = text[at..].iter().position(|&byte| byte == b'\n').map_or(text.len(), |end| at + end);
                 let remark = String::from_utf8_lossy(&text[at..end]).trim_start_matches('#').trim().to_owned();
                 at = end;
+                // Whoever can do without a line says so, and the file stays one that nginx can read.
+                if remark.replace(' ', "").eq_ignore_ascii_case("jetgate:skip") {
+                    match lines.last().is_some_and(|last| words.is_empty() && last.at().line == line) {
+                        true => drop(lines.pop()),
+                        false => skips = true,
+                    }
+                    continue;
+                }
                 // Lines that are switched off, and what tools leave there, help nobody in the new file.
                 if remark.is_empty() || remark.ends_with([';', '{', '}']) || remark.contains("managed by Certbot") {
                     continue;
@@ -53,38 +64,65 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
             b';' | b'{' => {
                 at += 1;
                 if words.is_empty() {
-                    return Err(Problem::new(here, format!("nothing stands before this \"{}\"", char::from(byte))));
+                    return Err(Problem::new(
+                        here,
+                        format!("nothing stands before this \"{}\"", char::from(byte)),
+                        Fix::Here(String::new()),
+                    ));
                 }
                 let new = Line { words: std::mem::take(&mut words), block: None, remarks: std::mem::take(&mut remarks) };
                 if byte == b';' {
-                    lines.push(new);
+                    if !std::mem::take(&mut skips) {
+                        lines.push(new);
+                    }
                 } else if new.name().ends_with("_by_lua_block") {
                     // The inside is another language.
-                    at = end_of_lua(text, at).ok_or_else(|| Problem::new(here, "this block has no end"))?;
+                    at = end_of_lua(text, at).ok_or_else(|| {
+                        Problem::new(new.at(), "this block has no end", Fix::Add("after its last line".to_owned(), "}".to_owned()))
+                    })?;
                     line += text[start..at].iter().filter(|&&byte| byte == b'\n').count() as u32;
                     start = text[..at].iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
                     lines.push(new);
                 } else {
+                    if std::mem::take(&mut skips) {
+                        skipped.push(open.len());
+                    }
                     open.push((new, std::mem::take(&mut lines)));
                 }
             }
             b'}' => {
                 at += 1;
-                if let Some(word) = words.first() {
-                    return Err(Problem::new(word.at, "a semicolon is missing at the end of this line"));
+                if let Some(word) = words.last() {
+                    return Err(no_semicolon(sources, word));
                 }
-                let Some((mut outer, before)) = open.pop() else {
-                    return Err(Problem::new(here, "this \"}\" closes nothing"));
-                };
+                let Some((mut outer, before)) = open.pop() else { return Err(ends.too_many(here)) };
+                ends.close(sources, outer.at(), here);
                 outer.block = Some(std::mem::replace(&mut lines, before));
-                lines.push(outer);
+                if skipped.last() == Some(&open.len()) {
+                    skipped.pop();
+                } else {
+                    lines.push(outer);
+                }
                 remarks.clear();
             }
             _ => {
-                let end = end_of_word(text, at).ok_or_else(|| Problem::new(here, "this quotation mark is never closed"))?;
+                let end = end_of_word(text, at).ok_or_else(|| {
+                    let rest = String::from_utf8_lossy(&text[at..]);
+                    let own = rest.split(['\n', '\r', ';']).next().unwrap_or("");
+                    let fix = Fix::Here(format!("{own}{}", char::from(byte)));
+                    Problem::new(At { length: own.len() as u32, ..here }, "this quotation mark is never closed", fix)
+                })?;
                 let quoted = matches!(byte, b'"' | b'\'');
                 let inner = if quoted { &text[at + 1..end - 1] } else { &text[at..end] };
                 let place = At { length: (end - at) as u32, ..here };
+                // A line that begins with a name of its own was meant to be a new one.
+                let is_first = text[start..at].iter().all(u8::is_ascii_whitespace);
+                let is_free = open.last().is_some_and(|(block, _)| matches!(block.name(), "map" | "geo" | "types" | "split_clients"));
+                if let (Some(last), true, false) = (words.last(), is_first && !quoted && !is_free, words.is_empty())
+                    && is_a_line(&String::from_utf8_lossy(inner))
+                {
+                    return Err(no_semicolon(sources, last));
+                }
                 words.push(Word { text: plain(inner), at: place, quoted, comma: false });
                 line += text[at..end].iter().filter(|&&byte| byte == b'\n').count() as u32;
                 start = text[..end].iter().rposition(|&byte| byte == b'\n').map_or(0, |end| end + 1);
@@ -92,11 +130,11 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
             }
         }
     }
-    if let Some(word) = words.first() {
-        return Err(Problem::new(word.at, "a semicolon is missing at the end of this line"));
+    if let Some(word) = words.last() {
+        return Err(no_semicolon(sources, word));
     }
-    match open.first() {
-        Some((line, _)) => Err(Problem::new(line.at(), "this block has no end")),
+    match open.last() {
+        Some((line, _)) => Err(ends.missing(sources, line.at())),
         None => Ok(lines),
     }
 }
@@ -174,7 +212,7 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
     };
     let mut all = Vec::new();
     for path in files {
-        let file = sources.read(&path).map_err(|why| Problem::new(At::default(), why))?;
+        let file = sources.read(&path).map_err(|why| crate::load::cannot_read(At::default(), &path, why))?;
         let lines = parse(sources, file)?;
         include(sources, lines, path.parent().unwrap_or(Path::new("/")), 0, &mut all)?;
     }
@@ -193,10 +231,12 @@ fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, depth: usize, o
             continue;
         }
         let Some(word) = line.words.get(1).cloned() else {
-            return Err(Problem::new(line.at(), "\"include\" needs the name of a file"));
+            let fix = Fix::Line("include /etc/nginx/conf.d/*.conf;".to_owned());
+            return Err(Problem::new(line.at(), "\"include\" needs the name of a file", fix));
         };
         if depth > 16 {
-            return Err(Problem::new(word.at, "these files include each other"));
+            let fix = Fix::Do("Delete one of these \"include\" lines.".to_owned());
+            return Err(Problem::new(word.at, "these files include each other without end", fix));
         }
         // A copy of the folder may lie somewhere else than its paths say.
         let mut found = glob::find(base, &word.text);
@@ -208,10 +248,10 @@ fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, depth: usize, o
         }
         let name = word.text.rsplit('/').next().unwrap_or("");
         if found.is_empty() && !word.text.contains(['*', '?', '[']) && !STANDARD.contains(&name) {
-            return Err(Problem::new(word.at, format!("there is no file {}", word.text)));
+            return Err(crate::load::no_file(base, &word));
         }
         for path in found {
-            let file = sources.read(&path).map_err(|why| Problem::new(word.at, why))?;
+            let file = sources.read(&path).map_err(|why| crate::load::cannot_read(word.at, &path, why))?;
             let lines = parse(sources, file)?;
             include(sources, lines, base, depth + 1, out)?;
         }
@@ -882,12 +922,12 @@ fn is_fetched(path: &str) -> bool {
 }
 
 impl<'a> Translator<'a> {
-    fn wrong(&mut self, at: At, text: impl Into<String>) {
-        self.problems.push(Problem::new(at, text));
+    fn wrong(&mut self, at: At, text: impl Into<String>, fix: Fix) {
+        self.problems.push(Problem::new(at, text, fix));
     }
 
     fn note(&mut self, at: At, text: impl Into<String>) {
-        self.notes.push(Problem::new(at, text));
+        self.notes.push(Problem::note(at, text));
     }
 
     // Names.
@@ -982,8 +1022,19 @@ impl<'a> Translator<'a> {
                 self.note(from.at, format!("jetgate has no value for ${name}, \"{or}\" stands there now"));
             } else {
                 let known = VARIABLES.iter().map(|(name, _)| *name).chain(self.own.keys().map(String::as_str));
-                let hint = nearest(name, known).map_or(String::new(), |near| format!(". Did you mean ${near}?"));
-                self.wrong(from.at, format!("jetgate has no value for ${name}{hint}"));
+                // Within a longer text only the name is marked, not the whole of it.
+                let shift = from.text.find(&format!("${name}")).filter(|_| !from.quoted || from.at.length as usize == from.text.len() + 2);
+                let at = shift.map_or(from.at, |shift| At {
+                    column: from.at.column + shift as u32 + u32::from(from.quoted),
+                    length: name.len() as u32 + 1,
+                    ..from.at
+                });
+                let fix = match nearest(name, known) {
+                    Some(near) if shift.is_some() => Fix::Here(format!("${near}")),
+                    Some(near) => Fix::Do(format!("Write ${near} instead of ${name}.")),
+                    None => Fix::Skip,
+                };
+                self.wrong(at, format!("jetgate has no value ${name}"), fix);
             }
         }
         out.push_str(rest);
@@ -1028,11 +1079,11 @@ impl<'a> Translator<'a> {
             Fate::Counted => {
                 self.note(line.at(), format!("\"{name}\" is left out: the numbers of the server are where a line \"metrics\" stands"))
             }
-            Fate::Missing(why) => self.wrong(line.at(), format!("\"{name}\" cannot be done yet: {why}")),
+            Fate::Missing(why) => self.wrong(line.at(), format!("jetgate cannot do \"{name}\" yet: {why}"), Fix::Skip),
             Fate::Unknown => {
                 let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied());
-                let hint = nearest(name, known).map_or(String::new(), |near| format!(". Did you mean \"{near}\"?"));
-                self.wrong(line.at(), format!("nobody knows the line \"{name}\"{hint}"));
+                let fix = nearest(name, known).map_or(Fix::Skip, |near| Fix::Here(near.to_owned()));
+                self.wrong(line.at(), format!("neither nginx nor Angie has a line \"{name}\""), fix);
             }
         }
     }
@@ -1139,7 +1190,10 @@ impl<'a> Translator<'a> {
                             }
                             // Names are looked up again by themselves.
                             _ if option.text == "resolve" => {}
-                            _ => self.wrong(option.at, format!("\"{}\" is not known for an application", option.text)),
+                            _ => {
+                                let text = format!("jetgate has nothing like \"{}\" for an address", option.text);
+                                self.wrong(option.at, text, Fix::Here(String::new()));
+                            }
                         }
                     }
                     lines.push(Line { words, ..Line::default() });
@@ -1153,7 +1207,7 @@ impl<'a> Translator<'a> {
                 ("random", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "random")])),
                 ("keepalive", Some(number)) => lines.push(make(line, "keep", vec![number.clone()])),
                 ("sticky" | "sticky_cookie" | "queue" | "feedback" | "backup_switch", _) => {
-                    self.wrong(line.at(), format!("\"{}\" cannot be done yet", line.name()));
+                    self.wrong(line.at(), format!("jetgate cannot do \"{}\" yet", line.name()), Fix::Skip);
                 }
                 (
                     "zone" | "keepalive_timeout" | "keepalive_requests" | "keepalive_time" | "resolver" | "resolver_timeout" | "server",
@@ -1209,7 +1263,7 @@ impl<'a> Translator<'a> {
         for line in block {
             match (line.name(), line.words.get(1)) {
                 ("ranges" | "proxy" | "proxy_recursive" | "delete", _) => {
-                    self.wrong(line.at(), format!("\"{}\" in \"geo\" cannot be done yet", line.name()));
+                    self.wrong(line.at(), format!("jetgate cannot do \"{}\" in \"geo\" yet", line.name()), Fix::Skip);
                 }
                 (key, Some(to)) => {
                     let key = word(&line.words[0], if key == "default" { "else" } else { key });
@@ -1240,6 +1294,54 @@ fn names_that_are_set(lines: &[Line]) -> Vec<&str> {
         lines.iter().filter(|line| line.name() == "set").filter_map(|line| line.words.get(1)?.text.strip_prefix('$')).collect();
     names.extend(lines.iter().flat_map(|line| names_that_are_set(line.block.as_deref().unwrap_or_default())));
     names
+}
+
+/// The next line has begun already, so the one with this word should have ended.
+fn no_semicolon(sources: &Sources, last: &Word) -> Problem {
+    let line = sources.text(last.at.file).lines().nth(last.at.line as usize - 1).unwrap_or("");
+    let own = line.get(last.at.column as usize..).and_then(|rest| rest.get(..last.at.length as usize)).unwrap_or(&last.text);
+    Problem::new(last.at, "a semicolon is missing at the end of this line", Fix::Here(format!("{own};")))
+}
+
+/// Whether nginx has a line of this name.
+fn is_a_line(name: &str) -> bool {
+    TRANSLATED.contains(&name)
+        || family(name).is_some_and(|(_, rest)| matches!(rest, "pass" | "set_header" | "read_timeout"))
+        || !matches!(fate(name), Fate::Unknown)
+}
+
+/// Says a single line of nginx in our language, for somebody who has written it into a file of ours.
+pub fn in_our_words(line: &Line) -> Option<String> {
+    // Caddy has a line "root" too, with a star.
+    if !is_a_line(line.name()) || line.name() == "root" && line.words.len() != 2 {
+        return None;
+    }
+    let mut translator = Translator::default();
+    let lines = [line.clone()];
+    translator.learn(&lines);
+    let mut translator = Translator { own: std::mem::take(&mut translator.own), ..Translator::default() };
+    let level = Level { up: None, lines: &lines };
+    let mut out = Vec::new();
+    match line.name() {
+        "location" => translator.locations(&level, &mut out),
+        "server" => translator.servers(&level, &mut out),
+        name => {
+            translator.settings(&level, &Reach::Named, &mut out);
+            translator.steps(&level, &mut out);
+            if ANSWERS.contains(&name) || matches!(name, "root" | "alias" | "try_files") {
+                translator.answer(&level, line, &Reach::Named, &mut out);
+            }
+        }
+    }
+    if !translator.problems.is_empty() {
+        return None;
+    }
+    if out.is_empty() {
+        return Some("(nothing: the server does this by itself)".to_owned());
+    }
+    let text = crate::tree::write(&out);
+    let short: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty() && line.trim() != "match like nginx").take(12).collect();
+    Some(short.join("\n"))
 }
 
 fn uses_rules(lines: &[Line]) -> bool {
@@ -1377,7 +1479,8 @@ impl Translator<'_> {
                     "max" => "never",
                     "epoch" => "always",
                     text if text == "modified" || text.contains(['@', '$']) => {
-                        return self.wrong(first.at, "only a fixed time can stand after \"expires\" for now");
+                        let text = "jetgate only takes a fixed time after \"expires\" for now";
+                        return self.wrong(line.at(), text, Fix::Line("expires 30d;".to_owned()));
                     }
                     text => text,
                 };
@@ -1435,7 +1538,7 @@ impl Translator<'_> {
                 let inner = Level { up: None, lines: block };
                 let rules = inner.here(&["allow", "deny"]).iter().map(|line| make(line, line.name(), line.words[1..].to_vec())).collect();
                 if let Some(line) = block.iter().find(|line| !matches!(line.name(), "allow" | "deny")) {
-                    self.wrong(line.at(), format!("\"{}\" cannot stand in \"limit_except\" yet", line.name()));
+                    self.wrong(line.at(), format!("jetgate cannot do \"{}\" in \"limit_except\" yet", line.name()), Fix::Skip);
                 }
                 out.push(Line { block: Some(rules), ..make(line, "except", line.words[1..].to_vec()) });
             }
@@ -1446,7 +1549,11 @@ impl Translator<'_> {
                 out.push(make(line, "upload", vec![own(&most)]));
             }
             "modsecurity" | "modsecurity_rules_file" if once("rules") => self.rules(level, line, out),
-            "modsecurity_rules" => self.wrong(line.at(), "write these rules into a file, and name it with \"modsecurity_rules_file\""),
+            "modsecurity_rules" => {
+                let fix =
+                    Fix::Do("Write these rules into a file, and name it here: modsecurity_rules_file /etc/nginx/own.conf;".to_owned());
+                self.wrong(line.at(), "jetgate reads rules only from files", fix);
+            }
             "set_real_ip_from" | "real_ip_header" if once("trust") => {
                 let mut words: Vec<Word> = level.list(&["set_real_ip_from"]).iter().filter_map(|line| line.words.get(1).cloned()).collect();
                 if words.is_empty() {
@@ -1483,9 +1590,11 @@ impl Translator<'_> {
                                 match &*words[0].text {
                                     "default" => {}
                                     "off" => out.push(make(line, "app-redirect", vec![own("off")])),
-                                    text if text.starts_with('~') => {
-                                        self.wrong(line.at(), "patterns cannot stand here yet, only the start of an address")
-                                    }
+                                    text if text.starts_with('~') => self.wrong(
+                                        line.at(),
+                                        "jetgate cannot use a pattern here yet, only the start of an address",
+                                        Fix::Skip,
+                                    ),
                                     _ => {
                                         let words = self.fills(words);
                                         out.push(make(line, "app-redirect", words));
@@ -1514,6 +1623,9 @@ impl Translator<'_> {
                                 if let Some(value) = level.word(&key(rest)).filter(|value| value.text != "0") {
                                     words.extend([own(name), value.clone()]);
                                 }
+                            }
+                            if words.first().is_some_and(|word| word.text == "off") {
+                                words.truncate(1);
                             }
                             out.push(make(line, "retry", words));
                         }
@@ -1679,7 +1791,15 @@ impl Translator<'_> {
             let is_rate = line.name() == "limit_req";
             let Some(name) = (if is_rate { option(line, "zone") } else { line.words.get(1).map(|word| &*word.text) }) else { continue };
             let Some(zone) = self.zones.get(name).copied() else {
-                self.wrong(line.at(), format!("there is no zone \"{name}\""));
+                let near = nearest(name, self.zones.keys().map(String::as_str)).filter(|_| !is_rate);
+                let new = match is_rate {
+                    true => format!("limit_req_zone $binary_remote_addr zone={name}:10m rate=10r/s;"),
+                    false => format!("limit_conn_zone $binary_remote_addr zone={name}:10m;"),
+                };
+                let fix = Fix::Add("above the servers".to_owned(), new);
+                let fix =
+                    near.map_or(fix, |near| Fix::Line(format!("limit_conn {near} {};", line.words.last().map_or("", |word| &word.text))));
+                self.wrong(line.at(), format!("there is no zone \"{name}\", so nobody knows what is counted"), fix);
                 continue;
             };
             let here = &line.words[0];
@@ -1761,7 +1881,8 @@ impl Translator<'_> {
             return out.push(make(line, "cache", vec![word(zone, "off")]));
         }
         if zone.text.contains('$') {
-            return self.wrong(zone.at, "a cache has a fixed name here");
+            let fix = Fix::Here("NAME".to_owned());
+            return self.wrong(zone.at, "jetgate has to know the name of the cache when it starts. Write the name itself", fix);
         }
         let mut words = vec![word(zone, "in"), word(zone, &zone.text)];
         for line in level.list(&[&key("cache_valid")]) {
@@ -1902,7 +2023,8 @@ impl Translator<'_> {
                 }
             }
             _ => {
-                self.wrong(line.at(), "this condition cannot be read");
+                let fix = Fix::Do("Conditions of nginx look like this: if ($request_method = POST) { ... }".to_owned());
+                self.wrong(line.at(), "this condition cannot be read", fix);
                 return None;
             }
         };
@@ -2075,7 +2197,10 @@ impl Translator<'_> {
                         None => listens.push(new),
                     },
                     None if line.words.iter().any(|word| word.text == "quic") => {}
-                    None => self.wrong(line.at(), "this port cannot be read"),
+                    None => {
+                        let word = line.words.get(1).unwrap_or(&line.words[0]);
+                        self.wrong(word.at, "this is neither a port nor an address", Fix::Here("80".to_owned()));
+                    }
                 }
             }
             if !said {
@@ -2089,7 +2214,10 @@ impl Translator<'_> {
                     None if text.starts_with('~') => names.push(self.regex(word)),
                     // Names that nobody can have, for a server that takes everything.
                     None if !text.bytes().any(|byte| byte.is_ascii_alphanumeric()) => {}
-                    None if text.contains('$') => self.wrong(word.at, "write the name itself here"),
+                    None if text.contains('$') => {
+                        let text = "jetgate has to know the names of a site when it starts. Write the name itself";
+                        self.wrong(word.at, text, Fix::Here("example.com".to_owned()));
+                    }
                     None => names.push(self::word(word, text)),
                 }
             }
@@ -2238,7 +2366,8 @@ impl Translator<'_> {
                 self.note(chain.at, "this certificate is still renewed by the program that fetched it, because its name has a star");
             }
             if chain_.text.contains('$') || chain.text.starts_with("data:") {
-                self.wrong(chain.at, "the certificate has to be a file");
+                let fix = Fix::Do("Write the path of the file, or leave out both lines: jetgate gets a certificate by itself.".to_owned());
+                self.wrong(chain.at, "jetgate has to know the file of the certificate when it starts", fix);
                 continue;
             }
             out.push(make(server.line, "certificate", vec![chain_, key]));
@@ -2262,7 +2391,12 @@ impl Translator<'_> {
                     words.extend((asked == "optional").then(|| word(file, "optional")));
                     out.push(make(server.line, "client-certificates", words));
                 }
-                _ => self.wrong(server.line.at(), format!("\"ssl_verify_client {asked}\" cannot be done yet")),
+                _ => {
+                    let fix = Fix::Do(
+                        "Write \"ssl_verify_client optional;\" or \"on\", with \"ssl_client_certificate\" and the file.".to_owned(),
+                    );
+                    self.wrong(server.line.at(), format!("jetgate cannot do \"ssl_verify_client {asked}\" like this yet"), fix);
+                }
             }
         }
     }
@@ -2277,7 +2411,9 @@ impl Translator<'_> {
                 [path] => ("", path),
                 [sign, path] => (&*sign.text, path),
                 _ => {
-                    self.wrong(line.at(), "a path has to follow here");
+                    let sign = line.words.get(1).map_or("/", |word| &*word.text);
+                    let right = if matches!(sign, "~" | "~*") { format!("{sign} \\.png$") } else { "/images/".to_owned() };
+                    self.wrong(line.at(), "\"location\" needs one path", Fix::Line(format!("location {right} {{")));
                     continue;
                 }
             };
@@ -2301,7 +2437,8 @@ impl Translator<'_> {
                     (words, Reach::Start(path.text.clone()))
                 }
                 _ => {
-                    self.wrong(path.at, "this path cannot be read");
+                    let fix = Fix::Here(format!("/{}", path.text));
+                    self.wrong(path.at, "a path begins with \"/\", so this is never asked for", fix);
                     continue;
                 }
             };
@@ -2384,10 +2521,8 @@ impl Translator<'_> {
                 let path = after.find('/').filter(|_| !after.starts_with("unix:")).map(|at| &after[at..]);
                 let has_variables = to.text.contains('$');
                 if has_variables && path.is_some_and(|path| !path.contains('$')) {
-                    self.wrong(
-                        to.at,
-                        "with a variable in the address, nginx replaces the whole path by this one. Write the path with its variables",
-                    );
+                    let text = "with a variable in the address, nginx sends every request to this one path";
+                    self.wrong(to.at, text, Fix::Here(format!("{}$request_uri", to.text.trim_end_matches(path.unwrap_or("")))));
                 }
                 let mut to = self.fill(to);
                 if let Some(rest) = to.text.strip_prefix("http://").map(str::to_owned) {
@@ -2679,8 +2814,8 @@ mod tests {
                 location / { proxy_set_header X-A $remote_adr; proxy_pass http://127.0.0.1:1; }
             }"#);
         assert_eq!(problems.len(), 3, "{problems:?}");
-        assert!(problems.iter().any(|text| text.contains("Did you mean \"proxy_pass\"?")), "{problems:?}");
-        assert!(problems.iter().any(|text| text.contains("Did you mean $remote_addr?")), "{problems:?}");
+        assert!(problems.iter().any(|text| text.contains("has a line \"proxy_pas\"")), "{problems:?}");
+        assert!(problems.iter().any(|text| text.contains("no value $remote_adr")), "{problems:?}");
         assert!(notes.iter().any(|text| text == "\"sendfile\" is not needed"), "{notes:?}");
     }
 

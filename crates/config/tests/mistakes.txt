@@ -1,0 +1,824 @@
+=== nothing is wrong
+example.com, www.example.com {
+    files /var/www
+    /api/* app 127.0.0.1:3000
+}
+localhost:8080 app :3000
+---
+jetgate.conf is fine: 2 sites in 1 file.
+
+  example.com, www.example.com  https      files /var/www
+  localhost:8080                http:8080  app :3000
+
+Put it to work with: jetgate reload
+
+=== a word with a typing mistake
+example.com {
+    flies /var/www
+}
+---
+jetgate.conf:2:5: there is no line "flies"
+  2 |     flies /var/www
+    |     ^^^^^
+  Write this instead:
+    |     files /var/www
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a line of nginx in a file of ours
+localhost {
+    location /api/ {
+        proxy_pass http://127.0.0.1:3000/;
+        proxy_set_header Host $host;
+        proxy_read_timeout 120s;
+    }
+}
+---
+jetgate.conf:2:5: "location" is a line of nginx. jetgate has other words for it
+  2 |     location /api/ {
+    |     ^^^^^^^^
+  Write this instead:
+    |     /api/* {
+    |         timeout answer 120s
+    |         app 127.0.0.1:3000/
+    |     }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a line of Caddy
+example.com {
+    reverse_proxy 127.0.0.1:3000
+}
+---
+jetgate.conf:2:5: "reverse_proxy" has another name here: app
+  2 |     reverse_proxy 127.0.0.1:3000
+    |     ^^^^^^^^^^^^^
+  Write this instead:
+    |     app 127.0.0.1:3000
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== something is missing behind the word
+example.com {
+    app
+    upload big
+    timeout answer
+}
+---
+jetgate.conf:2:5: "app" needs an address
+  2 |     app
+    |     ^^^
+  Write this instead:
+    |     app 127.0.0.1:3000
+
+jetgate.conf:3:12: "upload" needs a size, or the word unlimited
+  3 |     upload big
+    |            ^^^
+  Write this instead:
+    |     upload 50MB
+
+jetgate.conf:4:5: "timeout" needs a time
+  4 |     timeout answer
+    |     ^^^^^^^
+  Write this instead:
+    |     timeout answer 60s
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== an address without a port
+localhost {
+    app 127.0.0.1
+}
+---
+jetgate.conf:2:9: "127.0.0.1" has no port, so nobody knows where the application listens
+  2 |     app 127.0.0.1
+    |         ^^^^^^^^^
+  Write this instead:
+    |     app 127.0.0.1:3000
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a value that does not exist
+example.com {
+    app 127.0.0.1:3000
+    app-header X-Real-IP {clinet}
+}
+---
+jetgate.conf:3:27: there is no value {clinet}
+  3 |     app-header X-Real-IP {clinet}
+    |                           ^^^^^^
+  Write this instead:
+    |     app-header X-Real-IP {client}
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a block without an end
+example.com {
+    files /var/www
+    /api/* {
+        app 127.0.0.1:3000
+}
+---
+jetgate.conf:3:5: this block has no end
+  3 |     /api/* {
+    |     ^^^^^^^^
+  Add this before line 5:
+    |     }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== the brace stands in the next line
+example.com
+{
+    files /var/www
+}
+---
+jetgate.conf is fine: 1 site in 1 file.
+
+  example.com  https  files /var/www
+
+Put it to work with: jetgate reload
+
+=== a brace too many
+example.com {
+    files /var/www
+}
+}
+---
+jetgate.conf:4:1: this "}" closes nothing
+  4 | }
+    | ^
+  Delete it. The block that begins in line 1 has ended in line 3 already.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a block that nobody has written
+example.com {
+    files /var/www
+    try {path} @app
+}
+---
+jetgate.conf:3:16: there is no block @app in this site
+  3 |     try {path} @app
+    |                ^^^^
+  Add this to the site:
+    |     @app app 127.0.0.1:3000
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a name without a certificate
+https://intern {
+    files /var/www
+}
+---
+jetgate.conf:1:1: this site needs a certificate of its own. Nobody gives one for names that are not public
+  1 | https://intern {
+    | ^^^^^^^^^^^^^^
+  Add this to the site, or write http://intern to do without:
+    |     certificate /etc/ssl/intern.pem /etc/ssl/intern.key
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a line at the wrong place
+example.com {
+    files /var/www
+    workers 8
+}
+---
+jetgate.conf:3:5: "workers" holds for the whole server, so it does not belong to one site
+  3 |     workers 8
+    |     ^^^^^^^
+  Move this line out of the block, to the beginning of the file.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== only lines and no site
+files /var/www
+---
+jetgate.conf:1:1: nobody knows which site this is for
+  1 | files /var/www
+    | ^^^^^
+  Write this instead:
+    | example.com {
+    |     files /var/www
+    | }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== nginx without a semicolon
+server {
+    listen 80;
+    server_name example.com
+    root /var/www;
+}
+---
+nginx.conf:3:17: a semicolon is missing at the end of this line
+  3 |     server_name example.com
+    |                 ^^^^^^^^^^^
+  Write this instead:
+    |     server_name example.com;
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== nginx without a semicolon before a brace
+server {
+    listen 80;
+    location / {
+        proxy_pass http://127.0.0.1:3000
+    }
+}
+---
+nginx.conf:4:20: a semicolon is missing at the end of this line
+  4 |         proxy_pass http://127.0.0.1:3000
+    |                    ^^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |         proxy_pass http://127.0.0.1:3000;
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== nginx with a typing mistake
+server {
+    listen 80;
+    server_name example.com;
+    location / {
+        proxy_pas http://127.0.0.1:3000;
+        proxy_set_header X-Real-IP $remote_adr;
+    }
+}
+---
+nginx.conf:5:9: neither nginx nor Angie has a line "proxy_pas"
+  5 |         proxy_pas http://127.0.0.1:3000;
+    |         ^^^^^^^^^
+  Write this instead:
+    |         proxy_pass http://127.0.0.1:3000;
+
+nginx.conf:6:36: jetgate has no value $remote_adr
+  6 |         proxy_set_header X-Real-IP $remote_adr;
+    |                                    ^^^^^^^^^^^
+  Write this instead:
+    |         proxy_set_header X-Real-IP $remote_addr;
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== nginx with something that cannot be done yet
+server {
+    listen 80;
+    server_name example.com;
+    root /var/www;
+    mirror /copy;
+    location /old { mirror /copy; }
+}
+---
+nginx.conf:5:5: jetgate cannot do "mirror" yet: requests are not copied to a second application
+  5 |     mirror /copy;
+    |     ^^^^^^
+  If you can do without it, write this instead. nginx can still read it:
+    |     mirror /copy; # jetgate: skip
+  1 more like this: nginx.conf:6
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== nginx where somebody can do without it
+server {
+    listen 80;
+    server_name example.com;
+    root /var/www;
+    mirror /copy; # jetgate: skip
+    sendfile on;
+    tcp_nopush on;
+}
+---
+nginx.conf is fine: 1 site in 1 file.
+
+  example.com, *  http  files /var/www
+
+Not needed here, because the server does it by itself: sendfile, tcp_nopush
+
+Put it to work with: jetgate reload
+
+=== every value has a unit
+example.com {
+    app 127.0.0.1:3000
+    limit 50 per client
+    timeout answer 60
+    upload 20Mb
+    expires 7days
+}
+---
+jetgate.conf:3:11: "limit" needs how often, like 20/s, or how many connections
+  3 |     limit 50 per client
+    |           ^^
+  Write this instead:
+    |     limit 50/s per client
+
+jetgate.conf:6:13: "expires" needs a time, or never, always or off
+  6 |     expires 7days
+    |             ^^^^^
+  Write this instead:
+    |     expires 7d
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a word that was almost right
+example.com {
+    files /var/www
+    compress gzp
+    expires nver
+    limit 10 conections per client
+    allow privat
+}
+---
+jetgate.conf:3:14: "compress" needs gzip, brotli, zstd, over, types, on or off
+  3 |     compress gzp
+    |              ^^^
+  Write this instead:
+    |     compress gzip
+
+jetgate.conf:4:13: "expires" needs a time, or never, always or off
+  4 |     expires nver
+    |             ^^^^
+  Write this instead:
+    |     expires never
+
+jetgate.conf:5:14: "limit" needs how often, like 20/s, or how many connections
+  5 |     limit 10 conections per client
+    |              ^^^^^^^^^^
+  Write this instead:
+    |     limit 10 connections per client
+
+jetgate.conf:6:11: "allow" needs addresses like 10.0.0.0/8, or all, or private
+  6 |     allow privat
+    |           ^^^^^^
+  Write this instead:
+    |     allow private
+
+4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== words of nginx for one line each
+example.com {
+    root /var/www;
+    client_max_body_size 20m;
+    add_header X-Frame-Options "SAMEORIGIN" always;
+    return 301 https://example.org$request_uri;
+}
+---
+jetgate.conf:2:5: "root" is a line of nginx. jetgate has other words for it
+  2 |     root /var/www;
+    |     ^^^^
+  Write this instead:
+    |     files /var/www
+
+jetgate.conf:3:5: "client_max_body_size" is a line of nginx. jetgate has other words for it
+  3 |     client_max_body_size 20m;
+    |     ^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     upload 20MB
+
+jetgate.conf:4:5: "add_header" is a line of nginx. jetgate has other words for it
+  4 |     add_header X-Frame-Options "SAMEORIGIN" always;
+    |     ^^^^^^^^^^
+  Write this instead:
+    |     header X-Frame-Options SAMEORIGIN
+
+jetgate.conf:5:5: "return" is a line of nginx. jetgate has other words for it
+  5 |     return 301 https://example.org$request_uri;
+    |     ^^^^^^
+  Write this instead:
+    |     redirect https://example.org{uri}
+
+4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== words of Caddy and Apache
+example.com {
+    root * /var/www
+    file_server
+    encode zstd gzip
+    basic_auth /admin
+}
+---
+jetgate.conf:2:5: "root" has another name here: files
+  2 |     root * /var/www
+    |     ^^^^
+  Write this instead:
+    |     files /var/www
+
+jetgate.conf:3:5: "file_server" has another name here: files
+  3 |     file_server
+    |     ^^^^^^^^^^^
+  Write this instead:
+    |     files /var/www
+
+jetgate.conf:4:5: "encode" has another name here: compress
+  4 |     encode zstd gzip
+    |     ^^^^^^
+  Write this instead:
+    |     compress zstd gzip
+
+jetgate.conf:5:5: "basic_auth" has another name here: login
+  5 |     basic_auth /admin
+    |     ^^^^^^^^^^
+  Write this instead:
+    |     /admin login /etc/jetgate/users
+
+4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== two answers in one block
+example.com {
+    app 127.0.0.1:3000
+    redirect https://example.org
+}
+---
+jetgate.conf:3:5: "app" answers here already, and only one can
+  3 |     redirect https://example.org
+    |     ^^^^^^^^
+  Write this instead:
+    |     /path/* redirect https://example.org
+  The other one: jetgate.conf:2
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a path in the wrong block
+example.com {
+    files /var/www
+    /shop/* {
+        /cart/* app 127.0.0.1:4000
+    }
+}
+---
+jetgate.conf:4:9: this is never reached, because the block around it only gets paths that begin with /shop/
+  4 |         /cart/* app 127.0.0.1:4000
+    |         ^^^^^^^
+  Write this instead:
+    |         /shop/cart/* app 127.0.0.1:4000
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a path twice
+example.com {
+    files /var/www
+    /api/* app 127.0.0.1:3000
+    /api/* app 127.0.0.1:4000
+}
+---
+jetgate.conf:4:5: there is a block for this path already
+  4 |     /api/* app 127.0.0.1:4000
+    |     ^^^^^^
+  Put the lines of both into one block.
+  The other one: jetgate.conf:3
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a star in the middle
+example.com {
+    files /var/www
+    /users/*/avatar app 127.0.0.1:3000
+}
+---
+jetgate.conf:3:5: a star may only stand at the end of a path. Anything else is a pattern
+  3 |     /users/*/avatar app 127.0.0.1:3000
+    |     ^^^^^^^^^^^^^^^
+  Write this instead:
+    |     ~ ^/users/[^/]+/avatar$ app 127.0.0.1:3000
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a pattern that cannot be read
+example.com {
+    files /var/www
+    ~ ^/(old|new/.* app 127.0.0.1:3000
+}
+---
+jetgate.conf:3:7: this pattern cannot be read: unclosed group
+  3 |     ~ ^/(old|new/.* app 127.0.0.1:3000
+    |       ^^^^^^^^^^^^^
+  Write this instead:
+    |     ~ ^/(old|new/.*) app 127.0.0.1:3000
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a path as a site
+/api/* {
+    app 127.0.0.1:3000
+}
+---
+jetgate.conf:1:1: "/api/*" is a path, and belongs into the block of a site
+  1 | /api/* {
+    | ^^^^^^
+  Write this instead:
+    | example.com {
+    |     /api/* {
+    |         ...
+    |     }
+    | }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a port that is none
+example.com:80a files /var/www
+---
+jetgate.conf:1:1: "80a" is not a port, which is a number up to 65535
+  1 | example.com:80a files /var/www
+    | ^^^^^^^^^^^^^^^
+  Write this instead:
+    | example.com:80 files /var/www
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a site that does nothing
+example.com
+---
+jetgate.conf:1:1: nothing says what this site should do
+  1 | example.com
+    | ^^^^^^^^^^^
+  Write this instead:
+    | example.com files /var/www
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== two sites with one name
+example.com files /var/www
+example.com app 127.0.0.1:3000
+---
+jetgate.conf:2:1: "example.com" has a site on this port already. That one answers, and this one never does
+  2 | example.com app 127.0.0.1:3000
+    | ^^^^^^^^^^^
+  Put the lines of both into one block, or give this one another name.
+  The other one: jetgate.conf:1
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== two groups with one name
+group shop { 10.0.0.5:8080 }
+group shop { 10.0.0.6:8080 }
+example.com app shop
+---
+jetgate.conf:2:7: there is a group "shop" already, so nobody knows which one is meant
+  2 | group shop { 10.0.0.6:8080 }
+    |       ^^^^
+  Write this instead:
+    | group shop-2 { 10.0.0.6:8080 }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a list without a comma
+example.com {
+    app 10.0.0.5:8080 10.0.0.6:8080
+}
+---
+jetgate.conf:2:9: a comma is missing between these addresses
+  2 |     app 10.0.0.5:8080 10.0.0.6:8080
+    |         ^^^^^^^^^^^^^
+  Write this instead:
+    |     app 10.0.0.5:8080, 10.0.0.6:8080
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a quotation without an end
+example.com {
+    respond 200 "Hello
+}
+---
+jetgate.conf:2:17: this quotation mark is never closed
+  2 |     respond 200 "Hello
+    |                 ^^^^^^
+  Write this instead:
+    |     respond 200 "Hello"
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a file that is not there
+include sites/shop.conf
+example.com files /var/www
+---
+jetgate.conf:1:9: there is no file /etc/jetgate/sites/shop.conf
+  1 | include sites/shop.conf
+    |         ^^^^^^^^^^^^^^^
+  Create it, or delete this line.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== nginx with a block that has no end
+server {
+    listen 80;
+    location /api/ {
+        proxy_pass http://127.0.0.1:3000;
+    location / {
+        root /var/www;
+    }
+}
+---
+nginx.conf:3:5: this block has no end
+  3 |     location /api/ {
+    |     ^^^^^^^^^^^^^^^^
+  Add this before line 8:
+    |     }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== nginx with a zone that nobody has made
+server {
+    listen 80;
+    limit_req zone=login burst=5;
+    root /var/www;
+}
+---
+nginx.conf:3:5: there is no zone "login", so nobody knows what is counted
+  3 |     limit_req zone=login burst=5;
+    |     ^^^^^^^^^
+  Add this above the servers:
+    |     limit_req_zone $binary_remote_addr zone=login:10m rate=10r/s;
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== nginx where a named block is missing
+server {
+    listen 80;
+    root /var/www;
+    location / {
+        try_files $uri @backend;
+    }
+}
+---
+nginx.conf:5:24: there is no block @backend in this site
+  5 |         try_files $uri @backend;
+    |                        ^^^^^^^^
+  Add this to the server:
+    |         location @backend {
+    |             proxy_pass http://127.0.0.1:3000;
+    |         }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a word too many
+example.com {
+    files /var/www /var/other
+    upload 50MB 20MB
+    redirect https://example.org now
+    list on please
+    /old/* try {path} index.html
+}
+---
+jetgate.conf:2:20: nothing may follow here. Is it one name with a space? Then write "/var/www /var/other"
+  2 |     files /var/www /var/other
+    |                    ^^^^^^^^^^
+  Write this instead:
+    |     files /var/www
+
+jetgate.conf:3:17: nothing may follow "50MB" here
+  3 |     upload 50MB 20MB
+    |                 ^^^^
+  Write this instead:
+    |     upload 50MB
+
+jetgate.conf:4:34: "redirect" needs one address, and a number like 302 before it if it is not 301
+  4 |     redirect https://example.org now
+    |                                  ^^^
+  Write this instead:
+    |     redirect https://example.org
+
+jetgate.conf:5:13: nothing may follow "on" here
+  5 |     list on please
+    |             ^^^^^^
+  Write this instead:
+    |     list on
+
+jetgate.conf:6:23: "try" needs at its end a path that begins with /, a number like 404, or an @block
+  6 |     /old/* try {path} index.html
+    |                       ^^^^^^^^^^
+  Write this instead:
+    |     /old/* try {path} /index.html
+
+5 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== other small mistakes
+workers many
+certificates letsencript
+example.com {
+    timeout slow 5s
+    errors 404 @lost
+    app 127.0.0.1:3000 wieght 2
+    tls 1.1
+    match like apache
+    listen everywhere
+    group shop { 10.0.0.5:8080 }
+}
+---
+jetgate.conf:1:9: "workers" needs a number
+  1 | workers many
+    |         ^^^^
+  Write this instead:
+    | workers 8
+
+jetgate.conf:2:14: nobody called "letsencript" is known who gives certificates
+  2 | certificates letsencript
+    |              ^^^^^^^^^^^
+  Write this instead:
+    | certificates letsencrypt
+
+jetgate.conf:4:13: "timeout" needs one of head, body, idle, send, connect, app-send and answer
+  4 |     timeout slow 5s
+    |             ^^^^
+  Write this instead:
+    |     timeout answer 5s
+
+jetgate.conf:5:16: there is no block @lost in this site
+  5 |     errors 404 @lost
+    |                ^^^^^
+  Add this to the site:
+    |     @lost app 127.0.0.1:3000
+
+jetgate.conf:6:24: "wieght" does not belong to an address
+  6 |     app 127.0.0.1:3000 wieght 2
+    |                        ^^^^^^
+  Write this instead:
+    |     app 127.0.0.1:3000 weight 2
+
+jetgate.conf:7:9: "tls" needs 1.2 or 1.3 or both
+  7 |     tls 1.1
+    |         ^^^
+  Write this instead:
+    |     tls 1.2
+
+jetgate.conf:8:16: "match" needs "like nginx"
+  8 |     match like apache
+    |                ^^^^^^
+  Write this instead:
+    |     match like nginx
+
+jetgate.conf:9:12: "listen" needs a port or an address
+  9 |     listen everywhere
+    |            ^^^^^^^^^^
+  Write this instead:
+    |     listen 8080
+
+jetgate.conf:10:5: "group" holds for the whole server, so it does not belong to one site
+  10 |     group shop { 10.0.0.5:8080 }
+     |     ^^^^^
+  Move this line out of the block, to the beginning of the file.
+
+9 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== a word glued to a quotation
+example.com {
+    respond 200 "Hello"World
+}
+---
+jetgate.conf:2:17: a space is missing after this quotation
+  2 |     respond 200 "Hello"World
+    |                 ^^^^^^^
+  Write this instead:
+    |     respond 200 "Hello" World
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+
+=== an empty file
+
+---
+there is no site here, so nobody would get an answer
+  Add this below:
+    | example.com {
+    |     files /var/www
+    | }
+
+1 mistake. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check
+

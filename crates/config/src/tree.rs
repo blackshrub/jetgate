@@ -66,11 +66,43 @@ pub struct Sources(Vec<(PathBuf, String)>);
 pub struct Problem {
     pub at: At,
     pub text: String,
+    /// What has to be done about it.
+    pub fix: Fix,
+    /// The other place that has to do with it.
+    pub see: Option<At>,
+}
+
+/// What somebody has to do about a problem.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Fix {
+    /// It is only good to know.
+    #[default]
+    Nothing,
+    /// The marked text should be this.
+    Here(String),
+    /// The whole line should be this.
+    Line(String),
+    /// This is missing, and here is where it belongs.
+    Add(String, String),
+    /// The line may stay for nginx, and this server can do without it.
+    Skip,
+    /// Everything else, in a sentence.
+    Do(String),
 }
 
 impl Problem {
-    pub fn new(at: At, text: impl Into<String>) -> Self {
-        Self { at, text: text.into() }
+    /// Nobody should have to ask "and now?", so what has to be done belongs to every problem.
+    pub fn new(at: At, text: impl Into<String>, fix: Fix) -> Self {
+        Self { at, text: text.into(), fix, see: None }
+    }
+
+    /// Something that is good to know, and no mistake.
+    pub fn note(at: At, text: impl Into<String>) -> Self {
+        Self::new(at, text, Fix::Nothing)
+    }
+
+    pub fn see(self, other: At) -> Self {
+        Self { see: Some(other), ..self }
     }
 }
 
@@ -102,28 +134,74 @@ impl Sources {
         format!("{}:{}", self.path(at.file).display(), at.line)
     }
 
-    /// Shows a problem with the line it lies in, and points at the word.
+    /// What to do about a problem, and how the line looks then.
+    pub fn advice(&self, problem: &Problem) -> (String, String) {
+        let at = problem.at;
+        let line = self.text(at.file).lines().nth((at.line as usize).wrapping_sub(1)).unwrap_or("");
+        match &problem.fix {
+            Fix::Nothing => <_>::default(),
+            Fix::Do(text) => (text.clone(), String::new()),
+            Fix::Add(place, text) => (format!("Add this {place}:"), text.clone()),
+            Fix::Line(text) => ("Write this instead:".to_owned(), text.trim().to_owned()),
+            Fix::Skip => {
+                // Behind a "{" the remark would count for the first line of the block.
+                let whole =
+                    if line.trim_end().ends_with('{') { format!("# {SKIP}\n{}", line.trim()) } else { format!("{} # {SKIP}", line.trim()) };
+                ("If you can do without it, write this instead. nginx can still read it:".to_owned(), whole)
+            }
+            Fix::Here(text) => {
+                let start = at.column as usize;
+                let (Some(before), Some(after)) = (line.get(..start), line.get(start + at.length as usize..)) else {
+                    return ("Write this instead:".to_owned(), text.clone());
+                };
+                if line.len() > 160 {
+                    return ("Write this instead of the marked text:".to_owned(), text.clone());
+                }
+                ("Write this instead:".to_owned(), format!("{before}{text}{after}").trim().to_owned())
+            }
+        }
+    }
+
+    /// Shows a problem with the line it lies in, points at the word, and says what to do.
     pub fn show(&self, problem: &Problem) -> impl fmt::Display + use<> {
         let at = problem.at;
         let mut out = String::new();
+        let (todo, right) = self.advice(problem);
+        let empty = " ".repeat(at.line.to_string().len());
+        let mut left = String::new();
         if self.0.is_empty() || at.line == 0 {
-            return problem.text.clone();
+            out.push_str(&problem.text);
+        } else {
+            let _ = write!(out, "{}:{}: {}", self.place(at), at.column + 1, problem.text);
+            if let Some(line) = self.text(at.file).lines().nth(at.line as usize - 1) {
+                let start = (at.column as usize).min(line.len());
+                let end = (start + at.length.max(1) as usize).min(line.len().max(start + 1));
+                // A long line is shown around the word.
+                let from = floor(line, if start > 100 { start - 40 } else { 0 });
+                let to = floor(line, (from + 160).min(line.len()));
+                let shown = line[from..to].replace('\t', " ");
+                let before = line.get(from..start).map_or(0, |text| text.chars().count());
+                let marks = line.get(start..end.min(to)).map_or(1, |text| text.chars().count().max(1));
+                let _ = write!(out, "\n  {} | {shown}\n  {empty} | {}{}", at.line, " ".repeat(before), "^".repeat(marks));
+                left = " ".repeat(shown.len() - shown.trim_start().len());
+            }
         }
-        let _ = write!(out, "{}:{}: {}", self.place(at), at.column + 1, problem.text);
-        if let Some(line) = self.text(at.file).lines().nth(at.line as usize - 1) {
-            let start = (at.column as usize).min(line.len());
-            let end = (start + at.length.max(1) as usize).min(line.len().max(start + 1));
-            // A long line is shown around the word.
-            let from = floor(line, if start > 100 { start - 40 } else { 0 });
-            let to = floor(line, (from + 160).min(line.len()));
-            let shown = line[from..to].replace('\t', " ");
-            let before = line.get(from..start).map_or(0, |text| text.chars().count());
-            let marks = line.get(start..end.min(to)).map_or(1, |text| text.chars().count().max(1));
-            let _ = write!(out, "\n    {shown}\n    {}{}", " ".repeat(before), "^".repeat(marks));
+        if !todo.is_empty() {
+            let _ = write!(out, "\n  {todo}");
+        }
+        // What is right stands below what is wrong, so that both can be compared.
+        for line in right.lines() {
+            let _ = write!(out, "\n  {empty} | {left}{line}");
+        }
+        if let Some(other) = problem.see {
+            let _ = write!(out, "\n  The other one: {}", self.place(other));
         }
         out
     }
 }
+
+/// Written as a remark in a file of nginx, it leaves out the next line, or the one it stands behind.
+pub const SKIP: &str = "jetgate: skip";
 
 fn floor(line: &str, mut at: usize) -> usize {
     while !line.is_char_boundary(at) {
@@ -139,6 +217,7 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
     let mut open: Vec<(Vec<Line>, Line)> = Vec::new();
     let mut lines = Vec::new();
     let (mut line, mut remarks) = (Line::default(), Vec::new());
+    let mut ends = Ends::default();
     loop {
         let token = reader.next()?;
         let at = reader.token_at;
@@ -151,15 +230,26 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
             }
             Token::Comma => match line.words.last_mut() {
                 Some(word) => word.comma = true,
-                None => return Err(Problem::new(at, "a comma without anything before it")),
+                None => return Err(Problem::new(at, "nothing stands before this comma", Fix::Here(String::new()))),
             },
             Token::Remark(text) => remarks.push(text),
             Token::Open => {
                 if line.words.is_empty() {
-                    return Err(Problem::new(at, "a block needs a name before the \"{\""));
+                    // Some people write the "{" into the next line.
+                    match lines
+                        .pop_if(|last: &mut Line| last.block.is_none() && last.words.last().is_some_and(|word| word.at.line + 1 == at.line))
+                    {
+                        Some(last) => line = last,
+                        None => {
+                            let fix = if open.is_empty() { "example.com {" } else { "/path/* {" };
+                            let text = "nothing stands before this \"{\", so nobody knows whose block it is";
+                            return Err(Problem::new(at, text, Fix::Here(fix.to_owned())));
+                        }
+                    }
                 }
                 if open.len() >= DEEP {
-                    return Err(Problem::new(at, "too many blocks in each other"));
+                    let fix = Fix::Do(format!("Write it with fewer blocks. {DEEP} in each other are possible."));
+                    return Err(Problem::new(at, "too many blocks in each other", fix));
                 }
                 open.push((std::mem::take(&mut lines), std::mem::take(&mut line)));
             }
@@ -172,14 +262,13 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
                     lines.push(std::mem::take(&mut line));
                 }
                 if token == Token::Close {
-                    let Some((outer, mut opener)) = open.pop() else {
-                        return Err(Problem::new(at, "this \"}\" closes nothing"));
-                    };
+                    let Some((outer, mut opener)) = open.pop() else { return Err(ends.too_many(at)) };
+                    ends.close(sources, opener.at(), at);
                     opener.block = Some(std::mem::replace(&mut lines, outer));
                     lines.push(opener);
                 } else if token == Token::End {
                     return match open.last() {
-                        Some((_, opener)) => Err(Problem::new(opener.at(), "this block is never closed with a \"}\"")),
+                        Some((_, opener)) => Err(ends.missing(sources, opener.at())),
                         None => Ok(lines),
                     };
                 }
@@ -268,7 +357,10 @@ impl Reader<'_> {
             loop {
                 let Some(&byte) = bytes.get(self.at) else {
                     let at = At { file: self.file, line, column: (start - line_start) as u32, length: 1 };
-                    return Err(Problem::new(at, "this quotation mark is never closed"));
+                    let end = self.text[start..].find(['\n', '\r', ';']).map_or(self.text.len(), |end| start + end);
+                    let at = At { length: (end - start) as u32, ..at };
+                    let right = format!("{}{}", &self.text[start..end], char::from(quote));
+                    return Err(Problem::new(at, "this quotation mark is never closed", Fix::Here(right)));
                 };
                 self.at += 1;
                 match byte {
@@ -286,7 +378,8 @@ impl Reader<'_> {
             }
             self.token_at = At { file: self.file, line, column: (start - line_start) as u32, length: (self.at - start) as u32 };
             if !matches!(bytes.get(self.at), None | Some(b' ' | b'\t' | b'\r' | b'\n' | b';' | b',' | b'}')) {
-                return Err(Problem::new(self.token_at, "a space is missing after this quotation"));
+                let right = format!("{} ", &self.text[start..self.at]);
+                return Err(Problem::new(self.token_at, "a space is missing after this quotation", Fix::Here(right)));
             }
         } else {
             while let Some(&byte) = bytes.get(self.at) {
@@ -396,6 +489,47 @@ pub fn nearest<'a>(word: &str, all: impl IntoIterator<Item = &'a str>) -> Option
     (near.0 <= 1 + word.len() / 4 && near.0 < near.1.len()).then_some(near.1)
 }
 
+/// Remembers where blocks end, to say later which "}" is missing or too much.
+#[derive(Default)]
+pub struct Ends {
+    /// The block that ended last, and where.
+    last: Option<(At, At)>,
+    /// A block whose "}" stands further left than its head: probably the end of another one.
+    odd: Option<(At, At)>,
+}
+
+impl Ends {
+    pub fn close(&mut self, sources: &Sources, head: At, end: At) {
+        self.last = Some((head, end));
+        let left = |at: At| {
+            let line = sources.text(at.file).lines().nth(at.line as usize - 1).unwrap_or("");
+            line.len() - line.trim_start().len()
+        };
+        if head.line != end.line && left(end) < left(head) && self.odd.is_none() {
+            self.odd = Some((head, end));
+        }
+    }
+
+    pub fn too_many(&self, at: At) -> Problem {
+        let fix = match self.last {
+            Some((head, end)) => format!("Delete it. The block that begins in line {} has ended in line {} already.", head.line, end.line),
+            None => "Delete it.".to_owned(),
+        };
+        Problem::new(at, "this \"}\" closes nothing", Fix::Do(fix))
+    }
+
+    /// `head` is the innermost block that is open at the end of the file.
+    pub fn missing(&self, sources: &Sources, head: At) -> Problem {
+        let (head, place) = match self.odd {
+            Some((head, end)) => (head, format!("before line {}", end.line)),
+            None => (head, "after its last line".to_owned()),
+        };
+        let line = sources.text(head.file).lines().nth(head.line as usize - 1).unwrap_or("");
+        let whole = At { column: (line.len() - line.trim_start().len()) as u32, length: line.trim().len() as u32, ..head };
+        Problem::new(whole, "this block has no end", Fix::Add(place, "}".to_owned()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,20 +570,6 @@ mod tests {
             // What is written reads the same again.
             assert_eq!(plain(&read(&write(&lines)).unwrap()), expected, "{}", write(&lines));
         }
-    }
-
-    #[test]
-    fn points_at_mistakes() {
-        for (text, expected) in [
-            ("a {\n b", "a.conf:1:1: this block is never closed with a \"}\"\n    a {\n    ^"),
-            ("a\n  }", "a.conf:2:3: this \"}\" closes nothing\n      }\n      ^"),
-            ("a \"b", "a.conf:1:3: this quotation mark is never closed\n    a \"b\n      ^"),
-            ("a \"b\"c", "a.conf:1:3: a space is missing after this quotation\n    a \"b\"c\n      ^^^"),
-            ("{", "a.conf:1:1: a block needs a name before the \"{\"\n    {\n    ^"),
-        ] {
-            assert_eq!(read(text).unwrap_err(), expected);
-        }
-        assert!(read(&"a {\n".repeat(100)).is_err());
     }
 
     #[test]

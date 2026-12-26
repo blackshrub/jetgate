@@ -2,9 +2,9 @@
 use crate::{
     model::*,
     pattern::Pattern,
-    tree::{At, Line, Problem, Word, nearest},
+    tree::{At, Fix, Line, Problem, Word, nearest},
     value::{Text, Value},
-    words::{ELSEWHERE, LINES, Place, example},
+    words::{ELSEWHERE, LINES, Place, examples, most},
 };
 use std::{
     collections::HashMap,
@@ -177,39 +177,107 @@ struct Loader {
     /// The blocks that are called, to see whether they exist.
     called: Vec<(At, String)>,
     ports: HashMap<(Address, bool), usize>,
+    /// Only reads a line that is about to be offered to somebody.
+    trial: bool,
 }
 
 /// Turns lines into a configuration, or says everything that is wrong with them. The second part is worth knowing.
 pub fn load(lines: &[Line]) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
-    let mut loader = Loader::default();
-    loader.learn(lines);
-    loader.config.formats = vec![(
-        "combined".to_owned(),
-        loader.known_text("{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""),
-    )];
-    loader.config.rules.push(RuleSet { built_in: true, files: Vec::new() });
-    let mut base = Base::default();
-    base.settings.types = Arc::new(crate::types::known());
-    base.settings.index = vec![Text::fixed("index.html")];
-    // Settings hold for all sites, wherever they are written.
-    let (sites, others): (Vec<_>, Vec<_>) = lines.iter().partition(|line| loader.is_site(line));
-    for line in &others {
-        loader.top(line, &mut base);
+    Loader::default().load(lines)
+}
+
+/// `example.com files /var/www` is a site too. Gives back the usual form.
+fn whole(line: &Line) -> Line {
+    let is_name = |word: &Word| {
+        let text = &*word.text;
+        !word.quoted && !text.starts_with(['/', '{', '~', '@']) && (text.contains(['.', ':', '*']) || text == "localhost")
+    };
+    let names = line.words.iter().take_while(|word| is_name(word)).count();
+    match line.words.get(names) {
+        Some(next) if names > 0 && (next.text.starts_with('/') || LINES.iter().any(|(name, ..)| *name == next.text)) => {
+            let inner = Line { words: line.words[names..].to_vec(), block: line.block.clone(), remarks: Vec::new() };
+            Line { words: line.words[..names].to_vec(), block: Some(vec![inner]), remarks: line.remarks.clone() }
+        }
+        _ => line.clone(),
     }
-    loader.finish_access(&mut base.settings);
-    if loader.config.issuers.is_empty() {
-        let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
-        loader.config.issuers.push(Issuer { url, email: None, account: None });
+}
+
+/// A line without what stands in its block, as people would write it.
+fn as_written(words: &[Word], has_block: bool) -> String {
+    let line = Line { words: words.to_vec(), ..Line::default() };
+    let text = crate::tree::write(&[line]);
+    if has_block { format!("{} {{", text.trim_end()) } else { text.trim_end().to_owned() }
+}
+
+/// The ciphers that are safe today, by both of their names.
+fn is_cipher(name: &str) -> bool {
+    let known = [
+        "TLS_AES_128_GCM_SHA256",
+        "TLS_AES_256_GCM_SHA384",
+        "TLS_CHACHA20_POLY1305_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+        "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        "ECDHE-ECDSA-AES128-GCM-SHA256",
+        "ECDHE-ECDSA-AES256-GCM-SHA384",
+        "ECDHE-ECDSA-CHACHA20-POLY1305",
+        "ECDHE-RSA-AES128-GCM-SHA256",
+        "ECDHE-RSA-AES256-GCM-SHA384",
+        "ECDHE-RSA-CHACHA20-POLY1305",
+    ];
+    known.contains(&name)
+}
+
+/// Words of Caddy that may have a path behind them.
+const CADDY: &[&str] = &["reverse_proxy", "basic_auth", "basicauth", "redir", "root", "file_server", "encode", "php_fastcgi", "header_up"];
+
+/// The word with another text.
+fn like(word: &Word, text: impl Into<String>) -> Word {
+    Word { text: text.into(), quoted: false, ..word.clone() }
+}
+
+/// Lets somebody correct a typing mistake, or says what else there is to do.
+fn near_or(near: Option<&str>, otherwise: Fix) -> Fix {
+    near.map_or(otherwise, |near| Fix::Here(near.to_owned()))
+}
+
+impl Loader {
+    fn load(mut self, lines: &[Line]) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
+        let loader = &mut self;
+        let lines = &lines.iter().map(whole).collect::<Vec<_>>()[..];
+        loader.learn(lines);
+        loader.config.formats = vec![(
+            "combined".to_owned(),
+            loader.known_text("{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""),
+        )];
+        loader.config.rules.push(RuleSet { built_in: true, files: Vec::new() });
+        let mut base = Base::default();
+        base.settings.types = Arc::new(crate::types::known());
+        base.settings.index = vec![Text::fixed("index.html")];
+        // Settings hold for all sites, wherever they are written.
+        let (sites, others): (Vec<_>, Vec<_>) = lines.iter().partition(|line| loader.is_site(line));
+        for line in &others {
+            loader.top(line, &mut base);
+        }
+        loader.finish_access(&mut base.settings);
+        if loader.config.issuers.is_empty() {
+            let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
+            loader.config.issuers.push(Issuer { url, email: None, account: None });
+        }
+        for line in &sites {
+            loader.site(line, &base);
+        }
+        if sites.is_empty() && loader.problems.is_empty() {
+            let at = lines.first().map(Line::at).unwrap_or_default();
+            let fix = Fix::Add("below".to_owned(), "example.com {\n    files /var/www\n}".to_owned());
+            loader.problems.push(Problem::new(at, "there is no site here, so nobody would get an answer", fix));
+        }
+        loader.config.listeners.sort_by_key(|listener| format!("{:?}", listener.address));
+        if self.problems.is_empty() { Ok((self.config, self.notes)) } else { Err(self.problems) }
     }
-    for line in &sites {
-        loader.site(line, &base);
-    }
-    if sites.is_empty() && loader.problems.is_empty() {
-        let at = lines.first().map(Line::at).unwrap_or_default();
-        loader.problems.push(Problem::new(at, "there is no site here. The shortest one is: example.com { files /var/www }"));
-    }
-    loader.config.listeners.sort_by_key(|listener| format!("{:?}", listener.address));
-    if loader.problems.is_empty() { Ok((loader.config, loader.notes)) } else { Err(loader.problems) }
 }
 
 /// The words of a line between its commas.
@@ -218,29 +286,142 @@ fn items(words: &[Word]) -> impl Iterator<Item = &[Word]> {
 }
 
 impl Loader {
-    fn wrong(&mut self, at: At, text: impl Into<String>) {
-        self.problems.push(Problem::new(at, text));
+    fn wrong(&mut self, at: At, text: impl Into<String>, fix: Fix) {
+        self.problems.push(Problem::new(at, text, fix));
     }
 
-    /// Says what a line needs, with an example.
+    /// Says what a line needs, and how it would be right.
     fn needs<T>(&mut self, line: &Line, at: Option<&Word>, what: &str) -> Option<T> {
-        let name = line.name();
-        let shown = example(name);
-        let shown = if shown.is_empty() { String::new() } else { format!(", for example: {shown}") };
-        self.wrong(at.map_or(line.at(), |word| word.at), format!("\"{name}\" needs {what}{shown}"));
+        if self.trial {
+            self.wrong(line.at(), "", Fix::Nothing);
+            return None;
+        }
+        let (place, fix) = self.right(line, at, what);
+        self.wrong(place.or(at.map(|word| word.at)).unwrap_or(line.at()), format!("\"{}\" needs {what}", line.name()), fix);
         None
+    }
+
+    /// A word that is left out without a sound would be a trap.
+    fn has_too_many(&mut self, line: &Line) -> bool {
+        let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text));
+        let Some(word) = most.checked_add(1).and_then(|first| line.words.get(first)) else { return false };
+        let (_, fix) = if self.trial { (None, Fix::Nothing) } else { self.right(line, Some(word), "") };
+        let before = &line.words[most].text;
+        let text = match before.starts_with('/') {
+            true => format!("nothing may follow here. Is it one name with a space? Then write \"{before} {}\"", word.text),
+            false => format!("nothing may follow \"{before}\" here"),
+        };
+        self.wrong(word.at, text, fix);
+        true
+    }
+
+    /// Looks for the line that was probably meant, with as much as possible of what is there, and says which word is to
+    /// change. Every one is read before it is offered, so it is right.
+    fn right(&self, line: &Line, wrong: Option<&Word>, what: &str) -> (Option<At>, Fix) {
+        let words = &line.words;
+        let at = wrong.and_then(|wrong| words.iter().position(|word| word.at == wrong.at)).unwrap_or(words.len());
+        let examples: Vec<Vec<&str>> = examples(line.name()).lines().map(|text| text.split(' ').collect()).collect();
+        let theirs = || examples.iter().filter_map(|example| example.get(at).copied());
+        let known: Vec<&str> = what.split(|c: char| !c.is_alphanumeric() && c != '-').chain(examples.iter().flatten().copied()).collect();
+        // `rest` words after the place are left out.
+        let with = |at: usize, new: &[&str], rest: usize| -> Vec<Word> {
+            let end = words.get(at.saturating_add(rest)..).unwrap_or_default();
+            words[..at].iter().cloned().chain(new.iter().map(|text| like(&words[0], *text))).chain(end.iter().cloned()).collect()
+        };
+        let mut offers: Vec<Vec<Word>> = Vec::new();
+        // A word with a typing mistake, wherever it stands.
+        for (at, word) in words.iter().enumerate().skip(1) {
+            let near = nearest(&word.text, known.iter().copied().filter(|known| known.len() > 1 && *known != word.text));
+            offers.extend(near.map(|near| with(at, &[near], 1)));
+        }
+        if let Some(own) = words.get(at).map(|word| &*word.text) {
+            // A number without its unit or with a long one, an address without its port.
+            let (number, unit) = own.split_at(own.find(|c: char| !c.is_ascii_digit()).unwrap_or(own.len()));
+            if !number.is_empty() {
+                offers.extend(unit.chars().next().map(|first| with(at, &[&format!("{number}{first}")], 1)));
+                offers.extend(
+                    theirs().map(|text| with(at, &[&format!("{number}{}", text.trim_start_matches(|c: char| c.is_ascii_digit()))], 1)),
+                );
+            }
+            offers.push(with(at, &[&format!("{own}:3000")], 1));
+        }
+        // One word too many.
+        offers.extend((1..words.len()).rev().filter(|_| words.len() > 2).map(|at| with(at, &[], 1)));
+        offers.extend(theirs().map(|text| with(at, &[text], 1)));
+        offers.extend(examples.iter().filter_map(|example| Some(with(at, example.get(at..)?, usize::MAX))));
+        offers.extend(theirs().map(|text| with(at, &[text], 0)));
+        offers.extend(examples.iter().map(|example| example.iter().map(|text| like(&words[0], *text)).collect()));
+        let Some(right) = offers.into_iter().find(|offer| self.reads(offer, line)) else {
+            let form = examples.first().map_or(String::new(), |example| example.join(" "));
+            return (None, Fix::Line(form));
+        };
+        let changed: Vec<usize> = (0..words.len()).filter(|&n| right.get(n).is_none_or(|new| new.text != words[n].text)).collect();
+        match changed[..] {
+            // Everything else stays as it was written.
+            [one] if right.len() == words.len() => (Some(words[one].at), Fix::Here(right[one].text.clone())),
+            _ => (None, Fix::Line(as_written(&right, line.block.is_some()))),
+        }
+    }
+
+    /// Whether these words would be a good line at this place.
+    fn reads(&self, words: &[Word], from: &Line) -> bool {
+        let groups = self.config.groups.iter().map(|group| Group { name: group.name.clone(), ..Group::default() }).collect();
+        let config = Config { groups, ..Config::default() };
+        let trial = Loader { trial: true, known: self.known.clone(), config, ..Loader::default() };
+        let line = Line { words: words.to_vec(), block: from.block.clone(), remarks: Vec::new() };
+        let is_top = LINES.iter().any(|(name, place, ..)| *name == line.name() && *place == Place::Top);
+        let mut site = Line::new(from.at(), ["example.com"]);
+        let mut inner = vec![Line::new(from.at(), ["files", "/var/www"])];
+        let mut all = Vec::new();
+        if is_top {
+            all.push(line)
+        } else {
+            inner.push(line)
+        };
+        site.block = Some(inner);
+        all.push(site);
+        trial.load(&all).is_ok()
     }
 
     fn unknown(&mut self, line: &Line, names: impl Iterator<Item = &'static str>) {
         let name = line.name();
-        let hint = if let Some((_, own)) = ELSEWHERE.iter().find(|(other, _)| *other == name) {
-            format!(". Here it is {own}")
-        } else if name.contains('{') && name.len() > 1 {
-            ". The \"{\" of a block needs a space on both sides".to_owned()
-        } else {
-            nearest(name, names).map_or(String::new(), |near| format!(". Did you mean \"{near}\"?"))
-        };
-        self.wrong(line.at(), format!("there is no line \"{name}\"{hint}"));
+        let elsewhere = ELSEWHERE.iter().find(|(other, _)| *other == name).map(|(_, own)| *own);
+        let at = line.at();
+        if let Some(own) = crate::nginx::in_our_words(line).filter(|_| !self.trial) {
+            let text = format!("\"{name}\" is a line of nginx. jetgate has other words for it");
+            return self.wrong(at, text, Fix::Line(own));
+        }
+        if let Some(own) = elsewhere {
+            let mut words = line.words.clone();
+            words[0].text = own.split(' ').next().unwrap_or(own).to_owned();
+            // Caddy writes the path that a line is for behind its first word.
+            let path = words.get(1).filter(|word| CADDY.contains(&name) && word.text.starts_with(['/', '*'])).map(|word| word.text.clone());
+            let path = path.inspect(|_| drop(words.remove(1))).filter(|path| path != "*").map_or(String::new(), |path| path + " ");
+            let is_line = LINES.iter().any(|(known, ..)| *known == words[0].text);
+            let fix = if !is_line {
+                Fix::Do(format!("Write {own}, for example: example.com {{ files /var/www }}"))
+            } else if self.trial || self.reads(&words, line) {
+                Fix::Line(path + &as_written(&words, line.block.is_some()))
+            } else {
+                let new = Line { words, block: None, remarks: Vec::new() };
+                match self.right(&new, new.words.get(1), "") {
+                    (_, Fix::Here(text)) => Fix::Line(format!("{path}{} {text}", new.name())),
+                    (_, Fix::Line(text)) => Fix::Line(path + &text),
+                    (_, fix) => fix,
+                }
+            };
+            return self.wrong(at, format!("\"{name}\" has another name here: {own}"), fix);
+        }
+        if name.len() > 1 && name.ends_with('{') {
+            let right = format!("{} {{", name.trim_end_matches('{'));
+            return self.wrong(at, "a space is missing before the \"{\"", Fix::Here(right));
+        }
+        let all = Fix::Do(format!("See all words with: jetgate words\n  Or look for one: jetgate words {}", name.trim_matches(['{', '}'])));
+        let is_name = line.block.is_none() && name.contains(['.', ':']) || name == "localhost";
+        if is_name && line.words.len() == 1 {
+            return self.wrong(at, "nothing says what this site should do", Fix::Line(format!("{name} files /var/www")));
+        }
+        self.wrong(at, format!("there is no line \"{name}\""), near_or(nearest(name, names), all));
     }
 
     // Names.
@@ -301,9 +482,10 @@ impl Loader {
 
     fn know(&mut self, at: At, name: String, value: Value) {
         if crate::value::value(&name, &|_| None).is_some() {
-            self.wrong(at, format!("{{{name}}} already means something else"));
+            let fix = Fix::Here(format!("{{my_{}}}", name.replace(['.', '-'], "_")));
+            self.wrong(at, format!("{{{name}}} is a value of the server already"), fix);
         } else if self.known.insert(name.clone(), value).is_some() {
-            self.wrong(at, format!("{{{name}}} was given a value before"));
+            self.wrong(at, format!("{{{name}}} was given a value before"), Fix::Here(format!("{{{name}_2}}")));
         }
     }
 
@@ -318,8 +500,13 @@ impl Loader {
                 let shift = offset as u32 + u32::from(word.quoted);
                 let at = At { column: word.at.column + shift, length: name.len() as u32, ..word.at };
                 let known = crate::value::VALUES.iter().map(|(name, ..)| *name).chain(self.known.keys().map(String::as_str));
-                let hint = nearest(&name, known).map_or(String::new(), |near| format!(". Did you mean {{{near}}}?"));
-                self.wrong(at, format!("there is no value {{{name}}}{hint}"));
+                // Two values that are equally near: the one that is used more often stands first in the table.
+                let all =
+                    Fix::Do("See all values with: jetgate values\n  A brace that is only a brace is written like this: \\{".to_owned());
+                let fix = near_or(nearest(&name, known), all);
+                if !self.trial {
+                    self.wrong(at, format!("there is no value {{{name}}}"), fix);
+                }
                 Text::default()
             }
         }
@@ -330,7 +517,12 @@ impl Loader {
             Ok(pattern) => Some(pattern),
             Err(why) => {
                 let why = why.lines().last().unwrap_or("").trim_start_matches("error: ").to_owned();
-                self.wrong(word.at, format!("this pattern cannot be read: {why}"));
+                let text = &word.text;
+                let offers =
+                    [format!("{text})"), format!("\\{text}"), format!(".{text}"), text.replacen('(', "\\(", 1), text.replacen(')', "", 1)];
+                let right = offers.into_iter().find(|text| Pattern::new(text, any_case).is_ok());
+                let all = "Write a regular expression like in nginx or Perl, for example: ~ ^/img/(.+)\\.png$";
+                self.wrong(word.at, format!("this pattern cannot be read: {why}"), near_or(right.as_deref(), Fix::Do(all.to_owned())));
                 None
             }
         }
@@ -343,6 +535,9 @@ impl Loader {
     }
 
     fn top(&mut self, line: &Line, base: &mut Base) {
+        if self.has_too_many(line) {
+            return;
+        }
         let words = &line.words[1..];
         let first = words.first();
         match (line.name(), first) {
@@ -370,7 +565,11 @@ impl Loader {
             }
             ("cache-store", Some(name)) => {
                 let bytes = words.get(1).and_then(|word| size(&word.text));
-                let idle = words.iter().skip_while(|word| word.text != "idle").nth(1).and_then(|word| time(&word.text));
+                let idle = match words.get(2..).unwrap_or_default() {
+                    [] => None,
+                    [word, idle] if word.text == "idle" && time(&idle.text).is_some() => time(&idle.text),
+                    rest => return self.needs(line, rest.first(), "nothing more, or idle and a time").unwrap_or_default(),
+                };
                 let Some(size) = bytes else { return self.needs(line, words.get(1), "a name and a size").unwrap_or_default() };
                 let idle = idle.unwrap_or(Duration::from_secs(600));
                 self.config.caches.retain(|store| store.name != name.text);
@@ -381,15 +580,15 @@ impl Loader {
                 self.needs(line, None, "more words").unwrap_or_default()
             }
             (name, _) if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Site) => {
-                self.wrong(line.at(), format!("\"{name}\" belongs into a site"));
+                let own = as_written(&line.words, false);
+                let fix = Fix::Line(format!("example.com {{\n    {own}\n    files /var/www\n}}"));
+                self.wrong(line.at(), format!("\"{name}\" says something about one site, so it belongs into its block"), fix);
             }
             _ if self.setting(line, &mut base.settings) => {}
             _ => {
                 if let Some(answer) = self.answer(line, &mut base.settings, None) {
-                    self.wrong(
-                        line.at(),
-                        format!("\"{}\" belongs into a site, for example: example.com {{ {} }}", line.name(), line.name()),
-                    );
+                    let fix = Fix::Line(format!("example.com {{\n    {}\n}}", as_written(&line.words, false)));
+                    self.wrong(line.at(), "nobody knows which site this is for", fix);
                     drop(answer);
                 } else if self.problems.last().is_none_or(|problem| problem.at.line != line.at().line) {
                     self.unknown(line, LINES.iter().map(|(name, ..)| *name));
@@ -418,8 +617,9 @@ impl Loader {
                 email if email.contains('@') => issuer.email = Some(email.to_owned()),
                 other => {
                     let near = nearest(other, ["letsencrypt", "letsencrypt-staging", "zerossl", "google", "buypass", "account"]);
-                    let hint = near.map_or(String::new(), |near| format!(". Did you mean {near}?"));
-                    return self.wrong(word.at, format!("nobody called \"{other}\" is known who gives certificates{hint}"));
+                    let all = "Write letsencrypt, zerossl, google or buypass, or the https:// address of somebody else.";
+                    let text = format!("nobody called \"{other}\" is known who gives certificates");
+                    return self.wrong(word.at, text, near_or(near, Fix::Do(all.to_owned())));
                 }
             }
         }
@@ -435,7 +635,11 @@ impl Loader {
     fn member(&mut self, words: &[Word], port: Option<u16>) -> Option<Member> {
         let (first, rest) = words.split_first()?;
         let Some(address) = address(&first.text, port) else {
-            self.wrong(first.at, format!("\"{}\" is not an address with a port, like 10.0.0.5:8080 or unix:/run/app.sock", first.text));
+            let bare = first.text.trim_end_matches(':');
+            let right = if address(bare, Some(1)).is_some() { format!("{bare}:3000") } else { "127.0.0.1:3000".to_owned() };
+            let what =
+                if right.starts_with(bare) { "has no port, so nobody knows where the application listens" } else { "is not an address" };
+            self.wrong(first.at, format!("\"{}\" {what}", first.text), Fix::Here(right));
             return None;
         };
         let mut member = Member { address, weight: 1, backup: false, down: false, failures: 1, pause: Duration::from_secs(10) };
@@ -450,7 +654,14 @@ impl Loader {
                 _ => false,
             };
             if !is_fine {
-                self.wrong(word.at, "after an address there may be: weight 2, backup, down, failures 3, pause 30s");
+                let near = nearest(&word.text, ["weight", "backup", "down", "failures", "pause"]).filter(|near| *near != word.text);
+                let all = "After an address there may be: weight 2, backup, down, failures 3, pause 30s.\n  Several addresses have a comma between them.";
+                if self::address(&word.text, None).is_some_and(|address| !matches!(address, Address::Name(..)) || word.text.contains(':')) {
+                    let last = &words[words.iter().position(|other| other.at == word.at).unwrap_or(1) - 1];
+                    self.wrong(last.at, "a comma is missing between these addresses", Fix::Here(format!("{},", last.text)));
+                    return None;
+                }
+                self.wrong(word.at, format!("\"{}\" does not belong to an address", word.text), near_or(near, Fix::Do(all.to_owned())));
                 return None;
             }
         }
@@ -478,22 +689,31 @@ impl Loader {
                         ("least-busy", _) => Pick::LeastBusy,
                         ("random", _) => Pick::Random,
                         ("by", Some(text)) => Pick::By(self.text(text)),
-                        _ => return self.wrong(word.at, "one of these is picked: turns, least-busy, random, or by {client}"),
+                        _ => {
+                            let near = nearest(&word.text, ["turns", "least-busy", "random"]).unwrap_or("by {client}");
+                            let text = "this is no way to pick an address. There are turns, least-busy, random, and by with a value";
+                            return self.wrong(word.at, text, Fix::Here(near.to_owned()));
+                        }
                     }
                 }
                 ("keep", Some(word)) => match (word.text.parse(), line.words.get(2).map(|word| time(&word.text))) {
                     (Ok(keep), None) => group.keep = keep,
                     (Ok(keep), Some(Some(time))) => (group.keep, group.keep_time) = (keep, time),
-                    _ => return self.wrong(word.at, "\"keep\" needs a number, and a time if you like: keep 64 60s"),
+                    _ => {
+                        let text = "\"keep\" says how many connections stay open, and how long";
+                        return self.wrong(line.at(), text, Fix::Line("keep 64 60s".to_owned()));
+                    }
                 },
                 _ => group.members.extend(self.member(&line.words, None)),
             }
         }
         if group.members.is_empty() {
-            return self.wrong(line.at(), format!("the group \"{}\" has no address", name.text));
+            let fix = Fix::Add("into its block".to_owned(), "    10.0.0.5:8080".to_owned());
+            return self.wrong(line.at(), format!("the group \"{}\" has no address", name.text), fix);
         }
         if self.config.groups.iter().any(|known| known.name == group.name) {
-            return self.wrong(name.at, format!("there is a group \"{}\" already", name.text));
+            let text = format!("there is a group \"{}\" already, so nobody knows which one is meant", name.text);
+            return self.wrong(name.at, text, Fix::Here(format!("{}-2", name.text)));
         }
         self.config.groups.push(group);
     }
@@ -602,14 +822,23 @@ impl Loader {
         if let Some(port) = port {
             host.port = port.parse().ok();
             if host.port.is_none() {
-                self.wrong(word.at, format!("\"{port}\" is not a port"));
+                let digits: String = port.chars().filter(char::is_ascii_digit).take(4).collect();
+                let right = word.text.replacen(port, if digits.is_empty() { "8080" } else { &digits }, 1);
+                self.wrong(word.at, format!("\"{port}\" is not a port, which is a number up to 65535"), Fix::Here(right));
                 return None;
             }
         }
         let is_fine = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || !byte.is_ascii() || b"-._*[]:".contains(&byte));
         let inner = name.trim_start_matches("*.").trim_end_matches(".*");
         if !is_fine || inner.contains('*') && name != "*" {
-            self.wrong(word.at, format!("\"{}\" is not the name of a site", word.text));
+            let is_path = word.text.starts_with('/');
+            let fix = if is_path {
+                Fix::Line(format!("example.com {{\n    {} {{\n        ...\n    }}\n}}", word.text))
+            } else {
+                Fix::Do("Write a name like example.com, *.example.com, localhost:8080, or * for all names.".to_owned())
+            };
+            let what = if is_path { "is a path, and belongs into the block of a site" } else { "is not the name of a site" };
+            self.wrong(word.at, format!("\"{}\" {what}", word.text), fix);
             return None;
         }
         host.name = if matches!(name, "*" | "_") { String::new() } else { name.to_owned() };
@@ -644,16 +873,18 @@ impl Loader {
                         _ => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
                     }
                 }
-                "tls-ciphers" => draft.tls.ciphers = line.words[1..].iter().map(|word| word.text.clone()).collect(),
-                "client-certificates" => match line.words.get(1) {
-                    Some(file) => {
-                        let optional = line.words.get(2).is_some_and(|word| word.text == "optional");
-                        draft.tls.clients = Some((PathBuf::from(&file.text), !optional));
-                    }
-                    None => self.needs(line, None, "a file").unwrap_or_default(),
+                "tls-ciphers" => match line.words[1..].iter().find(|word| !is_cipher(&word.text)) {
+                    Some(word) => self.needs(line, Some(word), "names like TLS_AES_128_GCM_SHA256").unwrap_or_default(),
+                    None => draft.tls.ciphers = line.words[1..].iter().map(|word| word.text.clone()).collect(),
+                },
+                "client-certificates" => match &line.words[1..] {
+                    [file] => draft.tls.clients = Some((PathBuf::from(&file.text), true)),
+                    [file, word] if word.text == "optional" => draft.tls.clients = Some((PathBuf::from(&file.text), false)),
+                    words => self.needs(line, words.get(1), "a file, and perhaps the word optional").unwrap_or_default(),
                 },
                 name if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Top) => {
-                    self.wrong(line.at(), format!("\"{name}\" belongs above the sites"));
+                    let text = format!("\"{name}\" holds for the whole server, so it does not belong to one site");
+                    self.wrong(line.at(), text, Fix::Do("Move this line out of the block, to the beginning of the file.".to_owned()));
                 }
                 _ => own.push(line.clone()),
             }
@@ -663,9 +894,9 @@ impl Loader {
         let mut area = self.area(&own, base, line, None, &mut draft);
         for (at, name) in std::mem::take(&mut self.called) {
             if !draft.named.contains_key(&name) {
-                let near =
-                    nearest(&name, draft.named.keys().map(String::as_str)).map_or(String::new(), |near| format!(". Did you mean {near}?"));
-                self.wrong(at, format!("there is no block {name} in this site{near}"));
+                let near = nearest(&name, draft.named.keys().map(String::as_str));
+                let new = Fix::Add("to the site".to_owned(), format!("{name} app 127.0.0.1:3000"));
+                self.wrong(at, format!("there is no block {name} in this site"), near_or(near, new));
             }
         }
         self.open_ports(line, &hosts, &mut draft, number);
@@ -734,7 +965,12 @@ impl Loader {
         if with_tls && !draft.has_certificate {
             let names: Vec<String> = hosts.iter().filter(|host| is_public(&host.name)).map(|host| host.name.clone()).collect();
             if names.is_empty() {
-                self.wrong(line.at(), "nobody gives a certificate for this name. Add a line: certificate /path/chain.pem /path/key.pem");
+                let name = hosts.first().map_or("example", |host| &*host.name).trim_start_matches("*.");
+                let name = if name.is_empty() { "example.com" } else { name };
+                let text = "this site needs a certificate of its own. Nobody gives one for names that are not public";
+                let own = format!("certificate /etc/ssl/{name}.pem /etc/ssl/{name}.key");
+                let place = format!("to the site, or write http://{name} to do without");
+                self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
             }
             draft.tls.certificate = Certificate::Automatic { issuer: self.config.issuers.len() - 1, names };
         }
@@ -755,7 +991,10 @@ impl Loader {
                     (_, true) => "another site uses this port with TLS",
                     _ => "another site uses this port without TLS",
                 };
-                return self.wrong(host.at, text);
+                let fix = "Give one of them another port, or write the same words behind \"listen\" in both.".to_owned();
+                let other = listener.hosts.any().map(|target| self.config.sites[target.site].at);
+                self.problems.push(Problem { see: other, ..Problem::new(host.at, text, Fix::Do(fix)) });
+                return;
             }
             let target = Target { site, to_https };
             // The first site of a port takes names that nobody has, unless another one says that it does.
@@ -777,9 +1016,10 @@ impl Loader {
                 match hosts.exact.get(&host.name) {
                     Some(other) if !other.to_https && !to_https && other.site != site => {
                         let other = self.config.sites[other.site].at;
-                        let text = format!("\"{}\" has a site on this port already, in line {}. That one is used", host.name, other.line);
+                        let text = format!("\"{}\" has a site on this port already. That one answers, and this one never does", host.name);
                         if !self.notes.iter().any(|note| note.text == text) {
-                            self.notes.push(Problem::new(host.at, text));
+                            let fix = Fix::Do("Put the lines of both into one block, or give this one another name.".to_owned());
+                            self.notes.push(Problem::new(host.at, text, fix).see(other));
                         }
                     }
                     Some(other) if !other.to_https => {}
@@ -810,7 +1050,7 @@ impl Loader {
                 "~" | "~*" => {
                     at += 1;
                     let Some(next) = next else {
-                        self.wrong(word.at, "a pattern has to follow here");
+                        self.wrong(word.at, "a pattern has to follow here", Fix::Here("~ ^/images/.+\\.png$".to_owned()));
                         break;
                     };
                     self.pattern(next, word.text == "~*").map(Head::Pattern)
@@ -818,7 +1058,7 @@ impl Loader {
                 "^~" | "=" => {
                     at += 1;
                     let Some(next) = next else {
-                        self.wrong(word.at, "a path has to follow here");
+                        self.wrong(word.at, "a path has to follow here", Fix::Here(format!("{} /images/*", word.text)));
                         break;
                     };
                     let path = next.text.trim_end_matches('*').to_owned();
@@ -833,9 +1073,12 @@ impl Loader {
                 }
                 path => match path.strip_suffix('*') {
                     Some(start) if !start.contains('*') => Some(Head::Start(start.to_owned(), !self.alone)),
-                    None => Some(Head::Exact(path.to_owned())),
+                    None if !path.contains('*') => Some(Head::Exact(path.to_owned())),
                     _ => {
-                        self.wrong(word.at, "a star may only stand at the end of a path. For more, write a pattern: ~ ^/a/.+/b$");
+                        let ends = path.ends_with('*');
+                        let inner = path.trim_end_matches('*').replace('.', "\\.").replace('*', "[^/]+");
+                        let fix = Fix::Here(format!("~ ^{inner}{}", if ends { "" } else { "$" }));
+                        self.wrong(word.at, "a star may only stand at the end of a path. Anything else is a pattern", fix);
                         None
                     }
                 },
@@ -850,7 +1093,8 @@ impl Loader {
         } else if let Some(block) = &line.block {
             block.clone()
         } else {
-            self.wrong(line.at(), "what is to be done here? For example: /api/* app 127.0.0.1:4000");
+            let fix = Fix::Line(format!("{} app 127.0.0.1:3000", as_written(&line.words, false)));
+            self.wrong(line.at(), "nothing says what is to be done with this path", fix);
             Vec::new()
         };
         Some((heads, inner))
@@ -868,6 +1112,9 @@ impl Loader {
         for line in lines {
             if let Some((heads, inner)) = self.heads(line) {
                 blocks.extend(heads.into_iter().map(|head| (head, line.clone(), inner.clone())));
+                continue;
+            }
+            if self.has_too_many(line) {
                 continue;
             }
             let problems = self.problems.len();
@@ -891,9 +1138,10 @@ impl Loader {
                 continue;
             }
             if let Some(found) = self.answer(line, &mut own.settings, head) {
-                if let (Some((_, before)), false) = (&asked, matches!(line.name(), "files" | "file")) {
-                    let text = format!("\"{before}\" answers here already. Only one can, except files together with an app");
-                    self.wrong(line.at(), text);
+                if let (Some((other, before)), false) = (&asked, matches!(line.name(), "files" | "file")) {
+                    let text = format!("\"{before}\" answers here already, and only one can");
+                    let fix = Fix::Line(format!("/path/* {}", as_written(&line.words, line.block.is_some())));
+                    self.problems.push(Problem::new(line.at(), text, fix).see(*other));
                 }
                 if !matches!(line.name(), "files" | "file") {
                     asked = Some((line.at(), line.name().to_owned()));
@@ -963,7 +1211,14 @@ impl Loader {
             if let (Some(Head::Start(outer, _) | Head::Exact(outer)), Some(path)) = (around, head.path())
                 && !path.starts_with(&**outer)
             {
-                self.wrong(line.at(), format!("this is never reached, because the block around it only answers {outer}*"));
+                let text = format!("this is never reached, because the block around it only gets paths that begin with {outer}");
+                let inside = format!("{}{}", outer.trim_end_matches('/'), line.name());
+                let fix = if line.name().starts_with('/') {
+                    Fix::Here(inside)
+                } else {
+                    Fix::Do("Move this block out of the one around it.".to_owned())
+                };
+                self.wrong(line.at(), text, fix);
             }
             let from =
                 head.path().filter(|_| !self.alone).and_then(|path| starts.iter().rev().find(|(start, _)| path.starts_with(&**start)));
@@ -978,26 +1233,29 @@ impl Loader {
         for ((head, line, _), below) in blocks.into_iter().zip(found) {
             let Some(below) = below else { continue };
             let number = area.below.len();
-            let is_double = match head {
-                Head::Exact(path) => area.exact.insert(path.into_bytes(), number).is_some(),
+            let other = match head {
+                Head::Exact(path) => area.exact.insert(path.into_bytes(), number),
                 Head::Start(path, first) => {
-                    let is_double = area.starts.iter().any(|(start, ..)| *start == path.as_bytes());
+                    let other = area.starts.iter().find(|(start, ..)| *start == path.as_bytes()).map(|(_, other, _)| *other);
                     area.starts.push((path.into_bytes(), number, first));
-                    is_double
+                    other
                 }
                 Head::Pattern(pattern) => {
                     area.patterns.push((pattern, number));
-                    false
+                    None
                 }
                 Head::Named(name) => {
-                    if draft.named.insert(name.clone(), below).is_some() {
-                        self.wrong(line.at(), format!("there is a block {name} already"));
+                    if let Some(other) = draft.named.insert(name.clone(), below) {
+                        let text = format!("there is a block {name} already, so nobody knows which one is meant");
+                        self.problems.push(Problem::new(line.at(), text, Fix::Here(format!("{name}-2"))).see(other.at));
                     }
                     continue;
                 }
             };
-            if is_double {
-                self.wrong(line.at(), "there is a block for this path already");
+            if let Some(other) = other {
+                let fix = Fix::Do("Put the lines of both into one block.".to_owned());
+                let at = area.below[other].at;
+                self.problems.push(Problem::new(line.at(), "there is a block for this path already", fix).see(at));
             }
             area.below.push(below);
         }
@@ -1007,7 +1265,8 @@ impl Loader {
     /// What people expect of a PHP application: its files, its scripts, and `index.php` for everything else.
     fn php(&mut self, line: &Line, settings: &mut Settings, blocks: &mut Vec<(Head, Line, Vec<Line>)>) {
         if settings.root.is_none() {
-            return self.wrong(line.at(), "php needs to know where the scripts are. Add a line: files /var/www");
+            let fix = Fix::Add("to the site".to_owned(), "files /var/www".to_owned());
+            return self.wrong(line.at(), "nothing says in which folder the scripts are", fix);
         }
         settings.index = vec![Text::fixed("index.php"), Text::fixed("index.html")];
         if settings.tries.is_none() {
@@ -1088,6 +1347,9 @@ impl Loader {
                     Otherwise::Named(last.text.clone())
                 } else if let Some(status) = status(last.text.trim_start_matches('=')) {
                     Otherwise::Status(status)
+                } else if !last.text.starts_with(['/', '{', '=']) {
+                    self.needs::<()>(line, Some(last), "at its end a path that begins with /, a number like 404, or an @block");
+                    return true;
                 } else {
                     Otherwise::Path(self.text(last))
                 };
@@ -1159,7 +1421,10 @@ impl Loader {
                             ("set", Some(name)) if line.words.len() > 2 => {
                                 sets.push((self.slot(name.text.trim_matches(['{', '}'])), self.joined(&line.words[2..])));
                             }
-                            _ => self.wrong(line.at(), "only this may stand here: set {name} {app.header.x-name}"),
+                            _ => {
+                                let fix = Fix::Line("set {who} {app.header.x-user}".to_owned());
+                                self.wrong(line.at(), "in this block, values of the answer are kept, and nothing else", fix);
+                            }
                         }
                     }
                     settings.ask = Some(Ask { path, sets });
@@ -1176,7 +1441,10 @@ impl Loader {
                 for line in line.block.iter().flatten() {
                     match line.name() {
                         "allow" | "deny" => self.access(line, line.name() == "allow", &mut rules),
-                        _ => self.wrong(line.at(), "only allow and deny may stand here"),
+                        _ => {
+                            let text = "only allow and deny may stand in this block";
+                            self.wrong(line.at(), text, Fix::Line("deny all".to_owned()));
+                        }
                     }
                 }
                 let methods = words.iter().map(|word| word.text.to_uppercase()).collect();
@@ -1257,7 +1525,11 @@ impl Loader {
                     Some(file) => Checked::ByFile(PathBuf::from(file)),
                     None => return self.needs(line, None, "checked, any, or a file with the authority").unwrap_or(true),
                 };
-                settings.app_name = words.get(1).filter(|word| word.text == "as").and(words.get(2)).map(|word| self.text(word));
+                settings.app_name = match words.get(1..).unwrap_or_default() {
+                    [] => None,
+                    [word, name] if word.text == "as" => Some(self.text(name)),
+                    rest => return self.needs(line, rest.first(), "nothing more, or as and the name in the certificate").unwrap_or(true),
+                };
             }
             "retry" => self.retry(line, settings),
             "timeout" => {
@@ -1286,8 +1558,9 @@ impl Loader {
                     let name = words.get(1).filter(|word| word.text != "if").map_or("combined", |word| &*word.text);
                     let Some(format) = self.config.formats.iter().position(|(known, _)| known == name) else {
                         let known = self.config.formats.iter().map(|(name, _)| &**name);
-                        let hint = nearest(name, known).map_or(String::new(), |near| format!(". Did you mean {near}?"));
-                        self.wrong(words[1].at, format!("there is no log-format \"{name}\"{hint}"));
+                        let new = format!("log-format {name} \"{{client}} {{request}} {{status}}\"");
+                        let fix = near_or(nearest(name, known), Fix::Add("above the sites".to_owned(), new));
+                        self.wrong(words[1].at, format!("there is no log-format \"{name}\""), fix);
                         return true;
                     };
                     let log = LogFile { path: PathBuf::from(&file.text), format };
@@ -1356,6 +1629,8 @@ impl Loader {
                     Some((_, Some(status))) => page.status = Some(NewStatus::Is(status)),
                     _ => return self.needs(line, Some(word), "a number after \"as\", or the word page").unwrap_or_default(),
                 }
+            } else if !page.to.is_empty() {
+                return self.needs(line, Some(word), "one page, as its last word").unwrap_or_default();
             } else {
                 if word.text.starts_with('@') {
                     self.called.push((word.at, word.text.clone()));
@@ -1473,7 +1748,12 @@ impl Loader {
         if limit.counter == next {
             self.config.counters.push(counter);
         } else if self.config.counters[limit.counter] != counter {
-            return self.wrong(line.at(), format!("another limit is called \"{}\" and counts something else", counter.name));
+            let mut words = line.words.clone();
+            if let Some(name) = words.last_mut() {
+                name.text.push_str("-2");
+            }
+            let text = format!("another limit is called \"{}\" and counts something else", counter.name);
+            return self.wrong(line.at(), text, Fix::Line(as_written(&words, false)));
         }
         settings.limits.push(limit);
     }
@@ -1526,7 +1806,9 @@ impl Loader {
                         };
                         store = self.config.caches.iter().position(|known| known.name == name.text);
                         if store.is_none() {
-                            return self.wrong(name.at, format!("there is no cache-store \"{}\"", name.text));
+                            let near = nearest(&name.text, self.config.caches.iter().map(|store| &*store.name));
+                            let fix = near_or(near, Fix::Add("above the sites".to_owned(), format!("cache-store {} 1GB", name.text)));
+                            return self.wrong(name.at, format!("there is no cache-store \"{}\"", name.text), fix);
                         }
                     } else if let Some(status) = status(&word.text) {
                         statuses.push(status);
@@ -1625,7 +1907,10 @@ impl Loader {
                     Some(by) => match path {
                         Some(path) => Some(NewPath::Start { skip: path.len(), by }),
                         None if matches!(head, Some(Head::Pattern(_) | Head::Named(_))) => {
-                            self.wrong(first.at, "a path cannot stand here, because nobody knows what part of a pattern it replaces");
+                            let bare = first.text.strip_suffix(&*by).unwrap_or(&first.text).to_owned();
+                            let text =
+                                "no path can stand behind the address here, because nobody knows which part of a pattern it replaces";
+                            self.wrong(first.at, text, Fix::Here(bare));
                             return None;
                         }
                         None => Some(NewPath::Start { skip: 1, by }),
@@ -1652,14 +1937,21 @@ impl Loader {
                             let only_if_there = line.words.get(3).is_some_and(|word| word.text == "if-not-empty");
                             fcgi.params.push((name.text.clone(), self.text(value), only_if_there));
                         }
-                        _ => self
-                            .wrong(line.at(), "these may stand here: root /var/www/html, index index.php, split PATTERN, param NAME VALUE"),
+                        _ => self.wrong(
+                            line.at(),
+                            "this cannot stand in the block of php",
+                            Fix::Do("Only these can: root /var/www/html, index index.php, split PATTERN, param NAME VALUE.".to_owned()),
+                        ),
                     }
                 }
                 Some(Answer::Fcgi(fcgi))
             }
             "redirect" | "respond" => self.respond(line).map(Answer::Respond),
-            "metrics" => Some(Answer::Metrics { short: first.is_some_and(|word| word.text == "short") }),
+            "metrics" => match first.map(|word| &*word.text) {
+                None => Some(Answer::Metrics { short: false }),
+                Some("short") => Some(Answer::Metrics { short: true }),
+                Some(_) => self.needs(line, first, "nothing more, or the word short"),
+            },
             _ => None,
         }
     }
@@ -1670,6 +1962,9 @@ impl Loader {
         let rest = &words[usize::from(number.is_some())..];
         let text = if rest.is_empty() { None } else { Some(self.joined(rest)) };
         if line.name() == "redirect" {
+            if let Some(word) = rest.get(1) {
+                return self.needs(line, Some(word), "one address, and a number like 302 before it if it is not 301");
+            }
             if text.is_none() || number.is_some_and(|number| !matches!(number, 301 | 302 | 303 | 307 | 308)) {
                 return self.needs(line, words.first(), "an address");
             }
@@ -1781,7 +2076,13 @@ impl Loader {
             None => (false, false),
             Some("by address") => (true, false),
             Some("by share") => (false, true),
-            _ => return self.wrong(words[3].at, "after the value there may be: by address, or by share"),
+            _ => {
+                let near = nearest(line.words.last().map_or("", |word| &word.text), ["address", "share"]).unwrap_or("address");
+                let mut right = line.words[..4].to_vec();
+                right.extend([like(&words[0], "by"), like(&words[0], near)]);
+                let text = "after the value there may be \"by address\" or \"by share\"";
+                return self.wrong(line.at(), text, Fix::Line(as_written(&right, true)));
+            }
         };
         let mut shared = 0.0;
         for line in block {
@@ -1791,7 +2092,9 @@ impl Loader {
                 }
                 [word, value] => (word.clone(), value),
                 _ => {
-                    self.wrong(line.at(), "a line here is a value and what it becomes, or else and what everything else becomes");
+                    let first = line.words.first().map_or("else", |word| &*word.text);
+                    let text = "a line in this block has two parts: a value, and what it becomes";
+                    self.wrong(line.at(), text, Fix::Line(format!("{first} 1")));
                     continue;
                 }
             };
@@ -1807,7 +2110,8 @@ impl Loader {
                 self.nets(line, &word, &mut |net| map.nets.push((net.unwrap_or(ALL), next)));
             } else if by_share {
                 let Some(part) = text.strip_suffix('%').and_then(|text| text.parse::<f64>().ok()) else {
-                    self.wrong(word.at, "a share is written like 12.5%");
+                    let right = if text.parse::<f64>().is_ok() { format!("{text}%") } else { "12.5%".to_owned() };
+                    self.wrong(word.at, "this is not a share of all requests", Fix::Here(right));
                     continue;
                 };
                 shared += part;
@@ -1853,15 +2157,16 @@ pub fn include(sources: &mut crate::tree::Sources, lines: Vec<Line>, base: &Path
             continue;
         }
         if depth > 8 {
-            return Err(Problem::new(line.at(), "these files include each other"));
+            let fix = Fix::Do("Delete one of these \"include\" lines.".to_owned());
+            return Err(Problem::new(line.at(), "these files include each other without end", fix));
         }
         for word in &line.words[1..] {
             let found = crate::glob::find(base, &word.text);
             if found.is_empty() && !word.text.contains('*') {
-                return Err(Problem::new(word.at, format!("there is no file {}", base.join(&word.text).display())));
+                return Err(no_file(base, word));
             }
             for path in found {
-                let file = sources.read(&path).map_err(|why| Problem::new(word.at, why))?;
+                let file = sources.read(&path).map_err(|why| cannot_read(word.at, &path, why))?;
                 let lines = crate::tree::parse(sources, file)?;
                 all.extend(include(sources, lines, path.parent().unwrap_or(base), depth + 1)?);
             }
@@ -1870,8 +2175,73 @@ pub fn include(sources: &mut crate::tree::Sources, lines: Vec<Line>, base: &Path
     Ok(all)
 }
 
+/// Somebody names a file that is not there. Perhaps another one has almost this name.
+pub(crate) fn no_file(base: &Path, word: &Word) -> Problem {
+    let path = base.join(&word.text);
+    let folder = path.parent().unwrap_or(base);
+    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let files: Vec<String> =
+        std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    let near = nearest(&name, files.iter().map(|file| &**file)).map(|near| word.text.replacen(&name, near, 1));
+    let otherwise = Fix::Do("Create it, or delete this line.".to_owned());
+    Problem::new(word.at, format!("there is no file {}", path.display()), near_or(near.as_deref(), otherwise))
+}
+
+pub(crate) fn cannot_read(at: At, path: &Path, why: String) -> Problem {
+    let fix = if path.exists() {
+        format!("Let the server read it: sudo chmod a+r {}", path.display())
+    } else {
+        "Write the path of a file that is there.".to_owned()
+    };
+    Problem::new(at, why, Fix::Do(fix))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn nobody_ignores_a_word() {
+        // These take a text with spaces, or as many words as people like.
+        let free = "index type header set hide app-header rules respond user login cache-key cache-skip cache-leave-out cache-ignore";
+        let mut accepted = Vec::new();
+        for (text, place) in
+            LINES.iter().filter(|(name, ..)| *name != "include").flat_map(|(_, place, text, _)| text.lines().map(move |l| (l, *place)))
+        {
+            let mut sources = crate::tree::Sources::default();
+            let whole = match place {
+                Place::Top => format!("{text} nonsense\nexample.com files /var/www"),
+                _ => format!("example.com {{\nfiles /var/www\n{text} nonsense\n}}"),
+            };
+            let file = sources.add(Path::new("x"), whole);
+            let is_free = free.split(' ').any(|name| text.split(' ').next() == Some(name));
+            if !is_free && crate::tree::parse(&sources, file).is_ok_and(|lines| load(&lines).is_ok()) {
+                accepted.push(text);
+            }
+        }
+        assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+    }
+
+    #[test]
+    fn every_example_is_right() {
+        let lines: Vec<(&str, Place)> = LINES
+            .iter()
+            .filter(|(name, ..)| *name != "include")
+            .flat_map(|(_, place, text, _)| text.lines().map(|line| (line, *place)))
+            .collect();
+        for (text, place) in lines {
+            let mut sources = crate::tree::Sources::default();
+            let whole = match place {
+                Place::Top => format!("{text}\nexample.com files /var/www"),
+                _ if text.starts_with("files") => format!("example.com {{\n{text}\n}}"),
+                _ => format!("example.com {{\nfiles /var/www\n{text}\n}}"),
+            };
+            let file = sources.add(Path::new("x"), whole);
+            let lines = crate::tree::parse(&sources, file).unwrap();
+            if let Err(problems) = load(&lines) {
+                panic!("{text}: {}", sources.show(&problems[0]));
+            }
+        }
+    }
+
     use super::*;
     use crate::tree::{Sources, parse};
 
@@ -2073,49 +2443,6 @@ mod tests {
         assert_eq!(port(&config, 80).hosts.find("a.test").map(|target| target.site), Some(0));
         assert_eq!(port(&config, 80).hosts.find("b.test").map(|target| target.site), Some(1));
         assert_eq!(notes.len(), 1);
-    }
-
-    #[test]
-    fn problems_say_where_and_what() {
-        for (text, expected) in [
-            ("a.test { flies /srv }", "Did you mean \"files\"?"),
-            ("a.test { root /srv }", "Here it is files"),
-            ("a.test { app 10.0.0.1 }", "is not an address with a port"),
-            ("a.test { header X-Y {clinet} }", "Did you mean {client}?"),
-            ("a.test { listen 80 tls }", "nobody gives a certificate for this name"),
-            ("a.test { /a/* { } /a/* { } }", "there is a block for this path already"),
-            ("a.test { app :1; redirect / }", "\"app\" answers here already"),
-            ("a.test { errors 404 @lost }", "there is no block @lost"),
-            ("a.test { limit 5 per client }", "how often, like 20/s"),
-            ("a.test { ~ (a { respond 200 } }", "this pattern cannot be read"),
-            ("files /srv", "belongs into a site"),
-            ("workers many\na.test { respond 200 }", "\"workers\" needs a number"),
-            ("a.test { workers 2 }", "belongs above the sites"),
-            ("a.test { timeout slow 5s }", "one of head, body, idle"),
-            ("certificates letsencript\na.test { respond 200 }", "Did you mean letsencrypt?"),
-            ("", "there is no site here"),
-        ] {
-            let problem = read(text).err().unwrap_or_else(|| panic!("nothing is wrong with {text}"));
-            assert!(problem.contains(expected), "{text}\n{problem}");
-        }
-    }
-
-    #[test]
-    fn all_examples_can_be_read() {
-        for (name, place, example, _) in LINES {
-            let text = match (*name, place) {
-                ("include" | "match", _) => continue,
-                (_, Place::Top) => format!("{example}\na.test {{ respond 200 }}"),
-                // These need a folder, and this one a name that was given before.
-                ("php", _) => format!("a.test {{ files /var/www; {example} }}"),
-                ("file", _) => format!("a.test {{ ~ ^/(.+)$ {{ {example} }} }}"),
-                ("certificates", _) => format!("{example}\na.test {{ respond 200 }}"),
-                _ => format!("a.test {{ {example}\n }}"),
-            };
-            if let Err(problem) = read(&text) {
-                panic!("{name}\n{problem}");
-            }
-        }
     }
 
     #[test]
