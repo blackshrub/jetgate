@@ -6,9 +6,9 @@ use crate::deflate::Codes;
 
 /// Stands for no piece.
 pub const NONE: u16 = u16::MAX;
-/// The shortest piece, and the longest.
+/// The shortest piece, and the longest. What a long one repeats is mostly in itself, and then nothing has to be worked out anew.
 pub const LEAST: usize = 8;
-pub const MOST: usize = 1024;
+pub const MOST: usize = 8192;
 /// Pieces of this length are found by so many bytes, shorter ones by `LEAST`.
 pub const KEY: usize = 16;
 /// Of pieces that begin alike, so many are looked at.

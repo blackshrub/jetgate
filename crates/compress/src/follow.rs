@@ -18,7 +18,7 @@ const OWN: usize = 512;
 const USUAL: usize = 6;
 const PRICE: usize = 250;
 /// So many letters are written before somebody looks whether there is still room.
-const AT_ONCE: usize = MOST;
+const AT_ONCE: usize = 1024;
 /// Bits are gathered here before they are handed over. A step begins in the first half, and none of them needs the other one.
 const ROOM: usize = 1 << 15;
 
