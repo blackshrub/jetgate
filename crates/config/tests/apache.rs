@@ -155,6 +155,11 @@ fn what_stays_out_is_said_once_for_each_name() {
              See all words with: jetgate words\n\n1 mistake in 1 file",
         ),
         (
+            "Redirect permanent /old",
+            "4:5: \"Redirect permanent /old\" does not say where people go\n  4 |     Redirect permanent /old\n    |     ^^^^^^^^\n  \
+             Write the address after it, such as Redirect permanent /old https://example.com/new\n\n1 mistake in 1 file",
+        ),
+        (
             "SSLEngine on\n    SSLCertificateFile /etc/ssl/example.pem\n    SSLCertificateChainFile /etc/ssl/chain.pem",
             "6:29: jetgate reads a certificate and its chain from one file, and here the chain is in /etc/ssl/chain.pem\n  \
              6 |     SSLCertificateChainFile /etc/ssl/chain.pem\n    |                             ^^^^^^^^^^^^^^^^^^\n  \
@@ -169,4 +174,109 @@ fn what_stays_out_is_said_once_for_each_name() {
         let shown = checked.report(&folder, true);
         assert!(shown.starts_with(&format!("{}/httpd.conf:{said}", folder.display())), "{shown}");
     }
+}
+
+#[test]
+fn redirects_aliases_and_pages_keep_the_order_of_apache() {
+    let (lines, notes) = said(
+        "paths",
+        r#"Listen 80
+DirectoryIndex index.html index.php
+ErrorDocument 500 "Back in a minute"
+Alias /icons/ "/usr/share/apache2/icons/"
+Redirect /help https://help.example.com/
+<VirtualHost *:80>
+    ServerName example.com
+    DocumentRoot /var/www/example
+    DirectoryIndex start.html
+    ErrorDocument 404 /missing.html
+    ErrorDocument 403 https://example.com/login
+    Redirect permanent /old.html /new.html
+    Redirect /shop/ https://shop.example.com/
+    Redirect /find https://find.example.com/?from=old
+    Redirect 303 /shop/cart https://cart.example.com/
+    RedirectPermanent /blog https://blog.example.com
+    Redirect gone /2009
+    RedirectMatch 404 /\.git
+    RedirectMatch 301 ^/post/([0-9]+)$ https://blog.example.com/p/$1
+    AliasMatch ^/docs/(.*)\.pdf$ /var/files/pdf/$1.pdf
+    Alias /docs /usr/share/docs/
+    Alias /docs/old /var/files/old
+    Alias /favicon.ico /var/files/icons/favicon.ico
+    AliasMatch ^/media/(.*)$ /var/files/media/$1
+</VirtualHost>
+<VirtualHost *:80>
+    ServerName example.org
+    DocumentRoot /var/www/org
+    Redirect gone /2009
+    Redirect / https://example.com
+</VirtualHost>
+"#,
+    );
+    let wanted = r#"index index.html index.php
+errors 500 "Back in a minute"
+
+http://example.com, http://* {
+    index start.html
+    errors 404 /missing.html
+    errors 403 https://example.com/login
+    rewrite ^/old\.html(/.*)?$ /new.html{1} 301
+    rewrite ^/shop/(.*)$ https://shop.example.com/{1} 302
+    rewrite ^/find(/.*)?$ https://find.example.com/?from=old{1}? 302
+    rewrite ^/blog(/.*)?$ https://blog.example.com{1} 301
+
+    if {path} ~ ^/2009(/|$) {
+        respond 410
+    }
+
+    if {path} ~ /\.git {
+        respond 404
+    }
+
+    rewrite ^/post/([0-9]+)$ https://blog.example.com/p/{1} 301
+    rewrite ^/help(/.*)?$ https://help.example.com/{1} 302
+    files /var/www/example
+
+    /docs {
+        redirect /docs/{?query}
+    }
+
+    /docs/* {
+        ~ ^/docs/(.*)\.pdf$ {
+            file /var/files/pdf/{1}.pdf
+        }
+
+        files /usr/share/docs
+    }
+
+    /favicon.ico {
+        file /var/files/icons/favicon.ico
+    }
+
+    /media/* {
+        files /var/files/media
+    }
+}
+
+http://example.org {
+    if {path} ~ ^/2009(/|$) {
+        respond 410
+    }
+
+    redirect 302 https://example.com{uri}
+}
+"#;
+    assert_eq!(lines, wanted);
+    let wanted = [
+        "\"Redirect 303 /shop/cart https://cart.example.com/\" never runs: \"Redirect /shop/ https://shop.example.com/\" comes first and \
+         takes its addresses",
+        "\"Alias /docs/old /var/files/old\" never runs: \"Alias /docs /usr/share/docs/\" comes first and takes its addresses",
+        "the pictures in /icons/ are for the lists of Apache, and jetgate draws its own",
+        "Apache sends /page to https://example.compage here, because the address has no / at the end. jetgate sends it to \
+         https://example.com/page",
+    ];
+    for (note, wanted) in notes.iter().zip(wanted) {
+        assert_eq!(note, wanted);
+    }
+    assert_eq!(notes.len(), wanted.len());
 }

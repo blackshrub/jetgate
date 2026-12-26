@@ -7,6 +7,8 @@ use crate::{
 };
 use std::collections::HashSet;
 
+mod paths;
+
 /// What this version cannot translate yet, and what each group decides.
 /// Whoever translates one of these names takes it out of here.
 const LATER: &[(&str, &[&str])] = &[
@@ -95,14 +97,6 @@ const LATER: &[(&str, &[&str])] = &[
     (
         "It changes what visitors get or what the logs say, so nothing goes on without it",
         &[
-            "DirectoryIndex",
-            "Redirect",
-            "RedirectMatch",
-            "RedirectPermanent",
-            "RedirectTemp",
-            "Alias",
-            "AliasMatch",
-            "ErrorDocument",
             "ErrorLog",
             "CustomLog",
             "TransferLog",
@@ -132,7 +126,8 @@ const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparet
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote ";
 
 /// What `translate` looks at in its own places.
-const DONE: &str = " virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
+const DONE: &str = " directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
+     virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
     sslcertificatekeyfile sslcertificatechainfile define undefine ";
 
 fn is_in(list: &str, name: &str) -> bool {
@@ -420,9 +415,13 @@ impl<'a> Sites<'a> {
                 self.certificate(host, &mut lines);
             }
             self.settings(host.lines, &mut lines);
-            if let Some(root) = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot")) {
-                let root = self.path(root);
-                lines.push(make(host.line, "files", vec![root]));
+            // Nobody gets to the files of a site that sends everybody away.
+            if let Some(blocks) = self.ways(host.lines, &mut lines) {
+                if let Some(root) = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot")) {
+                    let root = self.path(root);
+                    lines.push(make(host.line, "files", vec![root]));
+                }
+                lines.extend(blocks);
             }
             if host.first && !host.names.is_empty() {
                 self.said.first_by_chance.push(host.line.at());
@@ -445,7 +444,8 @@ impl<'a> Sites<'a> {
     }
 
     /// The lines that mean the same above the sites and in one of them.
-    fn settings(&mut self, lines: &'a [Line], _out: &mut Vec<Line>) {
+    fn settings(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
+        self.pages(lines, out);
         for line in lines {
             self.other(line);
         }
