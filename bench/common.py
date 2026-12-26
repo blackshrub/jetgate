@@ -7,6 +7,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -140,9 +141,14 @@ def application(port, www, workers):
     return [*program("angie", "/usr/sbin/angie"), "-p", f"{folder}/", "-c", f"{folder}/nginx.conf", "-e", f"{folder}/error.log"]
 
 
-def ours(server, port, backend, workers=1, rules=()):
+def ours(server, port, backend, workers=1, rules=None):
     """The command that runs jetgate."""
-    return [server, f"127.0.0.1:{port}", f"127.0.0.1:{backend}", str(workers), *map(str, rules)]
+    folder = setup("jetgate", port, backend, None, workers).folder
+    (folder / "jetgate.conf").write_text(
+        f"workers {workers}\nlog off\nrules {rules or 'off'}\n"
+        f"* {{\n  listen 127.0.0.1:{port}\n  app 127.0.0.1:{backend}\n}}\n"
+    )
+    return [server, str(folder)]
 
 
 def tree(pid):
@@ -220,8 +226,26 @@ def wrk(cores, port, seconds, connections, more=(), path="/", size=1024):
     return rate, float(slowest[1]) * UNITS[slowest[2]], int(count)
 
 
+@contextlib.contextmanager
+def watched(pids):
+    """A list that fills with the megabytes these processes use while the block runs."""
+    amounts, done = [], threading.Event()
+
+    def watch():
+        while not done.wait(0.3):
+            amounts.append(memory(pids))
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    try:
+        yield amounts
+    finally:
+        done.set()
+        watcher.join()
+
+
 def compare(title, names, pids, load, rounds):
-    """Loads the servers in turn with `load(port)` and prints the best round of each.
+    """Loads the servers in turn with `load(port)` and prints the best round of each, and the most memory it used in any of them.
 
     Other work on the machine can only make a round worse, so the best one says most about the server.
     """
@@ -229,12 +253,13 @@ def compare(title, names, pids, load, rounds):
     for n in range(rounds):
         for port in ports[n % len(ports) :] + ports[: n % len(ports)]:
             before = cpu(pids[port])
-            rate, slowest, count = load(port)
-            results[port].append((rate, slowest, (cpu(pids[port]) - before) / count * 1e6))
+            with watched(pids[port]) as amounts:
+                rate, slowest, count = load(port)
+            results[port].append((rate, slowest, (cpu(pids[port]) - before) / count * 1e6, max(amounts)))
             # wrk leaves up to 64 requests unfinished. A slow server still works on them, and the next one uses the same cores.
             time.sleep(0.3)
-    print(f"\n{title:28}{'requests/s':>12}{'99% within':>14}{'CPU/request':>14}")
+    print(f"\n{title:28}{'requests/s':>12}{'99% within':>14}{'CPU/request':>14}{'memory':>13}")
     for port, runs in results.items():
         rate = max(r[0] for r in runs)
         slowest, cost = (min(r[i] for r in runs) for i in (1, 2))
-        print(f"{names[port]:28}{rate:12,.0f}{slowest:11.2f} ms{cost:11.1f} us", flush=True)
+        print(f"{names[port]:28}{rate:12,.0f}{slowest:11.2f} ms{cost:11.1f} us{max(r[3] for r in runs):10.1f} MB", flush=True)

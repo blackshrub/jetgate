@@ -8,7 +8,7 @@ which runs the servers without a firewall, so the difference is what the firewal
 """
 import sys
 
-from common import SAME, application, compare, content, different, isolate, memory, ours, quiet_cores, rules, running, setup, status, wrk
+from common import SAME, application, compare, content, different, isolate, ours, quiet_cores, rules, running, setup, status, wrk
 from servers import FIREWALLS, program
 
 APPLICATION, FIRST, OURS = 38080, 38081, 38180
@@ -39,7 +39,7 @@ def main():
             what = setup(name, port, APPLICATION, www, 2, rules=setups[base], module=module)
             names[port], commands[port] = name, (cores[:2], configure(command, what))
     names[OURS] = "jetgate"
-    commands[OURS] = (cores[:2], ours(jetgate, OURS, APPLICATION, workers=2, rules=[setups["modsecurity"]]))
+    commands[OURS] = (cores[:2], ours(jetgate, OURS, APPLICATION, workers=2, rules=setups["modsecurity"]))
     commands[APPLICATION] = (cores[2:10], application(APPLICATION, www, 8))
     loads = {"every request different": different(), "same request": SAME}
 
@@ -59,7 +59,6 @@ def main():
                 if group is not together:
                     load(*group, seconds=15)
                 compare(title, group, pids, load, rounds=2)
-        print("\nmemory after the test: " + ", ".join(f"{name} {memory(pids[port]):.1f} MB" for port, name in names.items()))
 
 
 main()

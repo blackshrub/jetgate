@@ -1,10 +1,15 @@
 //! What the server asks the kernel for without a ring.
 use std::{
+    fs::Permissions,
     io::{self, PipeReader, PipeWriter},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::ffi::OsStrExt,
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, PermissionsExt},
+            net::{UnixListener, UnixStream},
+        },
     },
     path::Path,
     ptr,
@@ -107,17 +112,23 @@ pub fn uncork(socket: RawFd) {
     let _ = set(&socket, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
 }
 
+/// The address of this end of a connection.
+pub fn own(socket: RawFd) -> io::Result<SocketAddr> {
+    // SAFETY: the descriptor stays open for the time of the call, and is not closed by it.
+    std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(socket) }).local_addr()
+}
+
 /// Who is on the other side of a connection.
 pub fn peer(socket: RawFd) -> io::Result<SocketAddr> {
     // SAFETY: the descriptor stays open for the time of the call, and is not closed by it.
     std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(socket) }).peer_addr()
 }
 
-fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+fn listen(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
     let raw = Address::from(address);
     let socket = socket(&raw)?;
     set(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
-    set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, is_shared.into())?;
     if address.is_ipv6() {
         // IPv4 has listeners of its own.
         set(&socket, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
@@ -128,15 +139,35 @@ fn listen(address: SocketAddr) -> io::Result<TcpListener> {
         checked(libc::bind(socket.as_raw_fd(), address, length))?;
         checked(libc::listen(socket.as_raw_fd(), 4096))?;
     }
-    Ok(socket.into())
+    Ok(socket)
+}
+
+/// Opens a local socket, once for so many workers. Whatever is left of a server that has ended goes away.
+pub fn listeners_at(path: &Path, count: usize) -> io::Result<Vec<OwnedFd>> {
+    let is_left = |e: &io::Error| {
+        e.kind() == io::ErrorKind::AddrInUse
+            && UnixStream::connect(path).is_err()
+            && path.metadata().is_ok_and(|about| about.file_type().is_socket())
+    };
+    let listener = match UnixListener::bind(path) {
+        Err(e) if is_left(&e) => std::fs::remove_file(path).and_then(|()| UnixListener::bind(path))?,
+        listener => listener?,
+    };
+    // Whoever may use it is decided by the folder it lies in.
+    std::fs::set_permissions(path, Permissions::from_mode(0o666))?;
+    let first = OwnedFd::from(listener);
+    let more = (1..count).map(|_| first.try_clone()).collect::<io::Result<Vec<_>>>()?;
+    Ok(std::iter::once(first).chain(more).collect())
 }
 
 /// One listener per worker, between which the kernel spreads the connections. Port 0 means any free port.
-pub fn listeners(address: SocketAddr, count: usize) -> io::Result<Vec<TcpListener>> {
-    let first = listen(address)?;
-    let address = first.local_addr()?;
-    let more = (1..count).map(|_| listen(address));
-    std::iter::once(Ok(first)).chain(more).collect()
+pub fn listeners(address: SocketAddr, count: usize) -> io::Result<(SocketAddr, Vec<OwnedFd>)> {
+    // Another server of ours would share the port without a word, and visitors would find one or the other.
+    drop(listen(address, false)?);
+    let first = listen(address, true)?;
+    let address = own(first.as_raw_fd())?;
+    let more = (1..count).map(|_| listen(address, true));
+    Ok((address, std::iter::once(Ok(first)).chain(more).collect::<io::Result<_>>()?))
 }
 
 /// Allows as many open connections as the system lets this process ask for.
@@ -217,16 +248,18 @@ impl Pipe {
         io::pipe().map(|(exit, entry)| Self { entry, exit })
     }
 
-    pub fn fill(&self, from: RawFd, most: usize) -> io::Result<usize> {
-        splice(from, self.entry.as_raw_fd(), most, 0)
+    /// Takes something out of a connection, or out of a file at this place.
+    pub fn fill(&self, from: RawFd, at: Option<i64>, most: usize) -> io::Result<usize> {
+        splice(from, at, self.entry.as_raw_fd(), most, 0)
     }
 
     pub fn drain(&self, to: RawFd, length: usize, more_follows: bool) -> io::Result<usize> {
-        splice(self.exit.as_raw_fd(), to, length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
+        splice(self.exit.as_raw_fd(), None, to, length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
     }
 }
 
-fn splice(from: RawFd, to: RawFd, most: usize, flags: u32) -> io::Result<usize> {
-    // SAFETY: no pointer is passed but empty ones.
-    moved(unsafe { libc::splice(from, ptr::null_mut(), to, ptr::null_mut(), most, flags | libc::SPLICE_F_NONBLOCK) })
+fn splice(from: RawFd, mut at: Option<i64>, to: RawFd, most: usize, flags: u32) -> io::Result<usize> {
+    let at = at.as_mut().map_or(ptr::null_mut(), |at| &raw mut *at);
+    // SAFETY: the place lives until the call has returned, and the other pointer is empty.
+    moved(unsafe { libc::splice(from, at, to, ptr::null_mut(), most, flags | libc::SPLICE_F_NONBLOCK) })
 }

@@ -138,7 +138,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("cache-together", Anywhere, "cache-together 5s", "Lets those who want the same wait for one of them."),
     ("cache-ignore", Anywhere, "cache-ignore Set-Cookie", "Headers of the application that the cache does not listen to."),
     ("cache-uses", Anywhere, "cache-uses 2", "Keeps an answer only once it was asked for so often."),
-    ("log", Anywhere, "log /var/log/jetgate/access.log\nlog off", "Writes a line for every request."),
+    (
+        "log",
+        Anywhere,
+        "log /var/log/jetgate/access.log\nlog access.log \"{client} {request} {status}\"\nlog off",
+        "Writes a line for every request.",
+    ),
     // Steps.
     ("set", Anywhere, "set {name} {header.x-name}", "Gives a name to a value."),
     ("rewrite", Anywhere, "rewrite ^/old/(.*)$ /new/{1}", "Changes the path."),

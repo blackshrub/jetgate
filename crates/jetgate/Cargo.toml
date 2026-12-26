@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+config = { path = "../config" }
 firewall = { path = "../firewall" }
 io-uring = "0.7.17"
 libc = "0.2"

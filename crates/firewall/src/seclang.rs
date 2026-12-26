@@ -1,6 +1,7 @@
 //! Reads rule files in the ModSecurity language into plain directives. Meaning is given to them in `program`.
+use crate::source;
 use std::{
-    fmt, fs, io,
+    fmt, io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -43,7 +44,7 @@ pub fn read(path: &Path, out: &mut Vec<Directive>, errors: &mut Vec<Error>) {
 
 fn read_at_depth(path: &Path, depth: u32, out: &mut Vec<Directive>, errors: &mut Vec<Error>) {
     let file: Arc<Path> = path.into();
-    match fs::read_to_string(path) {
+    match source::read(path).and_then(|text| String::from_utf8(text).map_err(io::Error::other)) {
         Ok(text) => parse_at_depth(&text, &file, depth, out, errors),
         Err(e) => errors.push(Error { place: Place { file, line: 0 }, message: e.to_string() }),
     }
@@ -103,13 +104,11 @@ fn expand(file: &Path, pattern: &str) -> io::Result<Vec<PathBuf>> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let Some((before, after)) = name.split_once('*') else { return Ok(vec![path]) };
     let dir = path.parent().unwrap_or(Path::new("."));
-    let mut found: Vec<PathBuf> = fs::read_dir(dir)?
-        .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| {
-            let n = p.file_name().unwrap_or_default().to_string_lossy();
-            n.len() >= before.len() + after.len() && n.starts_with(before) && n.ends_with(after)
-        })
-        .collect();
+    let mut found = source::list(dir)?;
+    found.retain(|p| {
+        let n = p.file_name().unwrap_or_default().to_string_lossy();
+        n.len() >= before.len() + after.len() && n.starts_with(before) && n.ends_with(after)
+    });
     found.sort();
     Ok(found)
 }

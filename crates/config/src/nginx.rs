@@ -2,7 +2,7 @@
 use crate::{
     glob,
     load::is_public,
-    tree::{At, Ends, Fix, Line, Problem, Sources, Word, nearest},
+    tree::{At, Ends, Fix, Line, Problem, Sources, Word, nearest, sorted},
     types,
     value::VALUES,
 };
@@ -1021,7 +1021,7 @@ impl<'a> Translator<'a> {
                 out.push_str(or);
                 self.note(from.at, format!("jetgate has no value for ${name}, \"{or}\" stands there now"));
             } else {
-                let known = VARIABLES.iter().map(|(name, _)| *name).chain(self.own.keys().map(String::as_str));
+                let known = VARIABLES.iter().map(|(name, _)| *name).chain(sorted(&self.own));
                 // Within a longer text only the name is marked, not the whole of it.
                 let shift = from.text.find(&format!("${name}")).filter(|_| !from.quoted || from.at.length as usize == from.text.len() + 2);
                 let at = shift.map_or(from.at, |shift| At {
@@ -1791,7 +1791,7 @@ impl Translator<'_> {
             let is_rate = line.name() == "limit_req";
             let Some(name) = (if is_rate { option(line, "zone") } else { line.words.get(1).map(|word| &*word.text) }) else { continue };
             let Some(zone) = self.zones.get(name).copied() else {
-                let near = nearest(name, self.zones.keys().map(String::as_str)).filter(|_| !is_rate);
+                let near = nearest(name, sorted(&self.zones)).filter(|_| !is_rate);
                 let new = match is_rate {
                     true => format!("limit_req_zone $binary_remote_addr zone={name}:10m rate=10r/s;"),
                     false => format!("limit_conn_zone $binary_remote_addr zone={name}:10m;"),

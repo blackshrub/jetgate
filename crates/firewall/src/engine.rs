@@ -38,6 +38,8 @@ pub struct Request<'a> {
     pub headers: &'a [(&'a [u8], &'a [u8])],
     pub client: SocketAddr,
     pub server: SocketAddr,
+    /// The rules only write down what they find.
+    pub watch: bool,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -351,7 +353,7 @@ impl Firewall {
             self.request_head(
                 &mut w,
                 &mut t,
-                &Request { method, target, protocol: b"HTTP/1.1", headers: &headers, client: address, server: address },
+                &Request { method, target, protocol: b"HTTP/1.1", headers: &headers, client: address, server: address, watch: false },
             );
             self.request_body(&mut w, &mut t, body);
             self.response_head(&mut w, &mut t, b"HTTP/1.1", 200, &[(b"Content-Type", b"text/html")]);
@@ -373,6 +375,9 @@ impl Firewall {
         t.reset(self, t.use_filter);
         if t.mode == Mode::Off {
             return Verdict::Pass;
+        }
+        if r.watch {
+            t.mode = Mode::DetectionOnly;
         }
         t.read_head(&self.program, r);
         self.phase(w, t, 1)
@@ -1490,6 +1495,7 @@ mod tests {
             headers: &headers,
             client: NOWHERE,
             server: NOWHERE,
+            watch: false,
         };
         let verdicts = vec![
             f.request_head(&mut w, &mut t, &head),

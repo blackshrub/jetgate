@@ -4,11 +4,12 @@ use crate::{
     operator::Operator,
     pattern::Pattern,
     seclang::{self, Action, Directive, Error, Key, Place, Selector},
+    source,
     template::{Names, Template},
     transform::{Transform, UnicodeMap},
     vars::{Var, VarSet},
 };
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 pub const PHASES: usize = 5;
 
@@ -403,7 +404,7 @@ impl Reader {
                     },
                     "secunicodemapfile" => {
                         let path = seclang::resolve(&d.place.file, arg(0)?);
-                        let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        let text = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                         let map = UnicodeMap::parse(&String::from_utf8_lossy(&text), arg(1)?);
                         s.unicode = Some(map.ok_or_else(|| format!("{} has no code page {}", path.display(), d.args[1]))?);
                     }

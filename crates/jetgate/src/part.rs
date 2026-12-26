@@ -3,7 +3,7 @@ use crate::{buffers::Lent, runtime};
 use std::{
     mem,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    rc::Rc,
 };
 
 /// Memory to write into. It is used again after it is dropped.
@@ -46,8 +46,7 @@ enum Place {
     Text(Text),
     Lent(Lent),
     Fixed(&'static [u8]),
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the cache"))]
-    Shared(Arc<[u8]>),
+    Shared(Rc<dyn AsRef<[u8]>>),
 }
 
 /// Some bytes, and what keeps them where they are.
@@ -68,9 +67,10 @@ impl Part {
         Self { place: Place::Fixed(bytes), from: 0, to: bytes.len() }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the cache"))]
-    pub fn shared(bytes: Arc<[u8]>, from: usize, to: usize) -> Self {
-        Self { from, to: to.min(bytes.len()), place: Place::Shared(bytes) }
+    /// A part of something that others use too.
+    pub fn shared(bytes: Rc<dyn AsRef<[u8]>>, from: usize, to: usize) -> Self {
+        let to = to.min((*bytes).as_ref().len());
+        Self { from: from.min(to), to, place: Place::Shared(bytes) }
     }
 
     /// Leaves out the first bytes.
@@ -167,7 +167,7 @@ impl Deref for Part {
             Place::Text(text) => &text[..],
             Place::Lent(lent) => lent.bytes(),
             Place::Fixed(bytes) => bytes,
-            Place::Shared(bytes) => bytes,
+            Place::Shared(bytes) => (**bytes).as_ref(),
         };
         &all[self.from..self.to]
     }
@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn splits_and_joins() {
-        let bytes: Arc<[u8]> = Arc::from(&b"0123456789"[..]);
+        let bytes = Rc::new(b"0123456789");
         for part in [Part::fixed(b"0123456789"), Part::shared(bytes, 0, 10), Text::from(b"0123456789".to_vec()).into()] {
             let (mut first, mut second) = part.split(4);
             assert_eq!((&*first, &*second), (&b"0123"[..], &b"456789"[..]));

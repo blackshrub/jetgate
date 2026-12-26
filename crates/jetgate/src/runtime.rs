@@ -236,7 +236,6 @@ impl Runtime {
     }
 
     /// Milliseconds since some fixed time. Exact to a few of them.
-    #[expect(dead_code, reason = "for HTTP/3")]
     pub fn now(&self) -> u64 {
         self.now.get()
     }

@@ -3,11 +3,11 @@ use crate::{
     bytes::ByteSet,
     injection::{sqli, xss},
     pattern::{self, Need, Pattern},
-    seclang,
+    seclang, source,
     template::{Names, Template, number},
 };
 use aho_corasick::{AhoCorasick, AhoCorasickKind};
-use std::{fs, net::IpAddr, path::Path};
+use std::{net::IpAddr, path::Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Text {
@@ -280,7 +280,7 @@ fn phrases(mut list: Vec<Vec<u8>>) -> Result<Operator, String> {
 /// The lines of a data file without comments and empty lines.
 fn lines(place: &Path, path: &str) -> Result<Vec<Vec<u8>>, String> {
     let path = seclang::resolve(place, path);
-    let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(text.split(|b| *b == b'\n').map(|l| l.trim_ascii().to_vec()).filter(|l| !l.is_empty() && l[0] != b'#').collect())
 }
 

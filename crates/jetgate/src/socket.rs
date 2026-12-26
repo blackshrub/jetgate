@@ -198,26 +198,44 @@ impl Drop for Socket {
     }
 }
 
-/// Moves this much from one connection to another, or all there is, without taking it out of the kernel. `each` is called whenever
-/// something has moved.
-pub async fn pump(from: &Socket, to: &Socket, left: &mut Option<u64>, each: impl Fn()) -> io::Result<()> {
+/// Where a long body comes from.
+pub enum Source<'a> {
+    Socket(&'a Socket),
+    /// An open file, and the place where it goes on.
+    File(RawFd, u64),
+}
+
+/// Moves this much to a connection, or all there is, without taking it out of the kernel. `each` is called whenever something has
+/// moved.
+pub async fn pump(mut from: Source<'_>, to: &Socket, left: &mut Option<u64>, each: impl Fn()) -> io::Result<()> {
     to.flush().await?;
     let pipe = PIPES.with_borrow_mut(Vec::pop).map_or_else(Pipe::new, Ok)?;
     let (mut inside, mut moved, mut corked) = (0, 0, false);
     while inside > 0 || *left != Some(0) {
         if inside == 0 {
-            match pipe.fill(from.descriptor, left.map_or(TURN, |left| left.min(TURN as u64) as usize)) {
+            let most = left.map_or(TURN, |left| left.min(TURN as u64) as usize);
+            let filled = match &from {
+                Source::Socket(socket) => pipe.fill(socket.descriptor, None, most),
+                Source::File(file, at) => pipe.fill(*file, Some(*at as i64), most),
+            };
+            match filled {
                 Ok(0) if left.is_none() => break,
                 Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
                 Ok(came) => {
                     inside = came;
+                    if let Source::File(_, at) = &mut from {
+                        *at += came as u64;
+                    }
                     *left = left.map(|left| left - came as u64);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     if corked {
                         net::uncork(to.descriptor);
                     }
-                    from.ready(libc::POLLIN | libc::POLLRDHUP).await?;
+                    match &from {
+                        Source::Socket(socket) => socket.ready(libc::POLLIN | libc::POLLRDHUP).await?,
+                        Source::File(..) => return Err(e),
+                    }
                     continue;
                 }
                 Err(e) => return Err(e),

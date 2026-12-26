@@ -1,0 +1,433 @@
+//! Finds out who answers a request.
+use crate::{
+    files::{Entry, What},
+    known::{Known, clean, encode},
+};
+use config::{
+    model::{Access, Answer, App, Area, Kind, NewStatus, Otherwise, Respond, Settings, Step, Test, Then},
+    value::{Piece, Text, Value},
+};
+use std::{
+    net::{IpAddr, SocketAddr},
+    rc::Rc,
+};
+
+/// So often a request may be sent to another path.
+const TURNS: u8 = 10;
+
+/// What is to be done with a request.
+pub enum Next<'s> {
+    Forward(&'s App),
+    File(Rc<Entry>),
+    /// The application has named a path inside this server that answers.
+    Inside(Vec<u8>),
+    /// An answer with this text, and what kind of text it is if its name does not say so.
+    Say(u16, &'static str, Vec<u8>),
+    /// The visitor has to go to this address.
+    Move(u16, Vec<u8>),
+    /// An error, for which there may be a page.
+    Refuse(u16),
+    /// The connection ends without a word.
+    Drop,
+}
+
+/// What steps have led to.
+enum Turn<'s> {
+    GoOn,
+    /// The steps that follow are left out.
+    Break,
+    /// The path has changed, so another block may have to answer.
+    Again,
+    Done(Next<'s>),
+}
+
+/// Looks at a request for the first time. Returns nothing if the block that was found has to answer.
+pub fn begin<'s>(known: &mut Known<'s>, to_https: bool) -> Option<Next<'s>> {
+    let site = known.site;
+    believe(known, &site.area.settings);
+    if to_https {
+        let mut to = b"https://".to_vec();
+        known.value(&Value::Host, &mut to);
+        to.extend_from_slice(known.target());
+        return Some(Next::Move(if known.is_safe() { 301 } else { 308 }, to));
+    }
+    if let Turn::Done(next) = steps(known, &site.steps) {
+        return Some(next);
+    }
+    find(known)
+}
+
+/// Believes those in front of this server about the address of the visitor. The nearest one that is not trusted is the visitor.
+fn believe(known: &mut Known, settings: &Settings) {
+    known.client = known.visitor.peer;
+    let Some(name) = settings.trust_header.as_deref().filter(|_| !settings.trust.is_empty()) else { return };
+    let is_trusted = |address: IpAddr| settings.trust.iter().any(|net| net.holds(address));
+    let mut client = known.client;
+    let lines: Vec<&[u8]> = known.header(name.as_bytes()).collect();
+    for item in lines.iter().rev().flat_map(|line| line.rsplit(|&c| c == b',')) {
+        if !is_trusted(client.ip()) {
+            break;
+        }
+        let item = std::str::from_utf8(item.trim_ascii()).unwrap_or_default();
+        let address = item.parse().or_else(|_| item.trim_matches(['[', ']']).parse().map(|ip| SocketAddr::new(ip, 0)));
+        let Ok(address) = address else { break };
+        client = address;
+    }
+    known.client = client;
+}
+
+/// Finds the block for the path.
+fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
+    loop {
+        if known.turns == TURNS {
+            return Some(Next::Refuse(500));
+        }
+        known.turns += 1;
+        known.is_final = false;
+        let site = known.site;
+        known.area = site.find(known.path());
+        if let Some(instead) = known.instead.filter(|_| known.area.number == site.area.number) {
+            known.area = instead;
+        }
+        match enter(known) {
+            Turn::Again => {}
+            Turn::Done(next) => return Some(next),
+            _ => return allowed(known),
+        }
+    }
+}
+
+/// Does the steps of a block.
+fn enter<'s>(known: &mut Known<'s>) -> Turn<'s> {
+    let area = known.area;
+    if known.setup.ready(area).trusts_others {
+        believe(known, &area.settings);
+    }
+    if area.steps.is_empty() {
+        return Turn::GoOn;
+    }
+    let turn = steps(known, &area.steps);
+    if let Some(instead) = known.instead.take() {
+        known.area = instead;
+    }
+    turn
+}
+
+fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
+    let mut changed = false;
+    for step in all {
+        match step {
+            Step::Set(slot, text) => {
+                let value = known.filled(text);
+                known.set(*slot, value);
+            }
+            Step::Rewrite { pattern, to, then } => {
+                let path = known.path().to_vec();
+                if !known.fits(pattern, &path) {
+                    continue;
+                }
+                let mut to = known.filled(to);
+                let is_address = to.starts_with(b"http://") || to.starts_with(b"https://");
+                let ends = to.last() == Some(&b'?');
+                if ends {
+                    to.pop();
+                }
+                let has_query = to.contains(&b'?');
+                // What was asked for goes along, unless the new address ends with a question mark.
+                if let Some(query) = known.query().filter(|_| !ends) {
+                    to.push(if has_query { b'&' } else { b'?' });
+                    to.extend_from_slice(query);
+                }
+                match then {
+                    Then::Redirect(status) => return Turn::Done(Next::Move(*status, to)),
+                    _ if is_address => return Turn::Done(Next::Move(302, to)),
+                    _ => known.go_to(&to),
+                }
+                match then {
+                    Then::Again => return Turn::Again,
+                    Then::Stop => {
+                        known.is_final = true;
+                        return Turn::Break;
+                    }
+                    _ => changed = true,
+                }
+            }
+            Step::If(condition) => {
+                if !holds(known, &condition.test) {
+                    continue;
+                }
+                if let Some(area) = &condition.area {
+                    known.instead = Some(area);
+                }
+                match steps(known, &condition.steps) {
+                    Turn::GoOn => {}
+                    turn => return turn,
+                }
+            }
+            Step::Respond(respond) => return Turn::Done(say(known, respond)),
+            Step::Break => return Turn::Break,
+        }
+    }
+    if changed { Turn::Again } else { Turn::GoOn }
+}
+
+fn holds(known: &mut Known, test: &Test) -> bool {
+    match test {
+        Test::Holds(text) => known.holds(text),
+        Test::Is(one, other) => known.filled(one) == known.filled(other),
+        Test::Matches(text, pattern) => {
+            let value = known.filled(text);
+            known.fits(pattern, &value)
+        }
+        Test::Exists(text, kind) => {
+            let entry = known.setup.look(&known.filled(text));
+            match (&entry.what, kind) {
+                (What::File(_), Kind::Anything | Kind::File) | (What::Folder, Kind::Anything | Kind::Folder) => true,
+                (What::File(file), Kind::Program) => file.is_program,
+                (What::Closed, kind) => *kind == Kind::Anything,
+                _ => false,
+            }
+        }
+        Test::Not(test) => !holds(known, test),
+    }
+}
+
+/// Whether the visitor may come in here.
+fn allowed<'s>(known: &Known<'s>) -> Option<Next<'s>> {
+    let settings = &known.area.settings;
+    if settings.internal && !known.is_inside {
+        return Some(Next::Refuse(404));
+    }
+    let lets_in = |access: &Access| {
+        let rule = access.iter().find(|(_, net)| net.is_none_or(|net| net.holds(known.client.ip())));
+        rule.is_none_or(|&(allow, _)| allow)
+    };
+    let method = known.method();
+    let is_listed = |methods: &Vec<String>| methods.iter().any(|one| one.as_bytes() == method || one == "GET" && method == b"HEAD");
+    let others = settings.other_methods.as_ref().filter(|(methods, _)| !is_listed(methods));
+    if !lets_in(&settings.access) || others.is_some_and(|(_, access)| !lets_in(access)) {
+        return Some(Next::Refuse(403));
+    }
+    None
+}
+
+/// Finds the block for another path, and what it answers.
+pub fn go<'s>(known: &mut Known<'s>) -> Next<'s> {
+    known.is_inside = true;
+    find(known).unwrap_or_else(|| answer(known))
+}
+
+/// Goes on in a block that is called by its name.
+fn named<'s>(known: &mut Known<'s>, name: &str) -> Next<'s> {
+    known.turns += 1;
+    let Some(area) = known.site.named.get(name).filter(|_| known.turns < TURNS) else { return Next::Refuse(500) };
+    (known.area, known.is_inside) = (area, true);
+    match enter(known) {
+        Turn::Again => go(known),
+        Turn::Done(next) => next,
+        _ => allowed(known).unwrap_or_else(|| answer(known)),
+    }
+}
+
+/// What the block answers.
+pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
+    let area: &'s Area = known.area;
+    let Some((tries, otherwise)) = &area.settings.tries else { return by(known, &area.answer) };
+    for text in tries {
+        let path = known.filled(text);
+        let Some(found) = lies_at(known, &path) else { continue };
+        if found.is_folder() {
+            // It counts if there is something to show for it.
+            if let Some(next) = folder(known, path) {
+                return next;
+            }
+        } else if path.last() != Some(&b'/') {
+            known.find_at(path);
+            return if matches!((&area.answer, &found.what), (Answer::Files, What::File(_))) {
+                Next::File(found)
+            } else {
+                by(known, &area.answer)
+            };
+        }
+    }
+    match otherwise {
+        Otherwise::Status(status) => Next::Refuse(*status),
+        Otherwise::Path(text) => {
+            let target = known.filled(text);
+            known.go_to(&target);
+            if !target.contains(&b'?') {
+                known.change_query(Vec::new());
+            }
+            go(known)
+        }
+        Otherwise::Named(name) => named(known, name),
+        Otherwise::Answer(answer) => by(known, answer),
+    }
+}
+
+fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
+    match answer {
+        Answer::Files => {
+            let Some(found) = lies_at(known, known.path()) else { return Next::Refuse(404) };
+            match &found.what {
+                What::File(_) => Next::File(found),
+                What::Closed => Next::Refuse(403),
+                _ => {
+                    let path = known.path().to_vec();
+                    folder(known, path).unwrap_or(Next::Refuse(404))
+                }
+            }
+        }
+        Answer::App(app) => Next::Forward(app),
+        Answer::Respond(respond) => say(known, respond),
+        _ => Next::Refuse(404),
+    }
+}
+
+/// What lies at a path. Nothing if nobody may know.
+fn lies_at(known: &Known, path: &[u8]) -> Option<Rc<Entry>> {
+    if is_hidden(path, known.setup.ready(known.area).shows_hidden) {
+        return None;
+    }
+    let found = known.setup.look(&known.file(path)?);
+    (!matches!(found.what, What::Nothing)).then_some(found)
+}
+
+/// Names that begin with a dot are for the people who run the site, but for one.
+fn is_hidden(path: &[u8], shows_hidden: bool) -> bool {
+    let mut names = path.split(|&c| c == b'/').filter(|name| name.first() == Some(&b'.'));
+    let is_known = |name: &[u8]| name != b".." && (shows_hidden || name == b".well-known");
+    !names.all(is_known)
+}
+
+/// A folder is answered with its index. Without a slash at the end of its path, links in it would lead elsewhere.
+fn folder<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Option<Next<'s>> {
+    let settings = &known.area.settings;
+    if path.last() != Some(&b'/') {
+        let mut with_slash = path.clone();
+        with_slash.push(b'/');
+        index(known, &settings.index, &with_slash)?;
+        let mut to = Vec::new();
+        encode(&with_slash, &mut to);
+        if let Some(query) = known.query() {
+            to.push(b'?');
+            to.extend_from_slice(query);
+        }
+        return Some(Next::Move(301, to));
+    }
+    let (new, file) = index(known, &settings.index, &path)?;
+    if known.site.find(&new).number == known.area.number || file.is_none() && known.turns == TURNS {
+        known.find_at(new);
+        return file.map(Next::File);
+    }
+    known.go_to(&new);
+    Some(go(known))
+}
+
+/// The path of the page that stands for a folder, and its file if it is known already.
+fn index(known: &Known, names: &[Text], folder: &[u8]) -> Option<(Vec<u8>, Option<Rc<Entry>>)> {
+    names.iter().find_map(|name| {
+        let name = known.filled(name);
+        if name.first() == Some(&b'/') {
+            return Some((name, None));
+        }
+        let path = [folder, &name].concat();
+        let found = known.setup.look(&known.file(&path)?);
+        found.file().is_some().then_some((path, Some(found)))
+    })
+}
+
+fn say<'s>(known: &Known<'s>, respond: &'s Respond) -> Next<'s> {
+    // Only who runs the site decides that a text is a page. What a visitor has sent may be in it.
+    let is_page =
+        respond.text.as_ref().is_some_and(|text| matches!(text.0.first(), Some(Piece::Fixed(text)) if text.trim_start().starts_with('<')));
+    let kind = if is_page { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" };
+    let text = respond.text.as_ref().map(|text| known.filled(text));
+    match (respond.status, text) {
+        (444, _) => Next::Drop,
+        (status @ (301 | 302 | 303 | 307 | 308), text) => Next::Move(status, text.unwrap_or_default()),
+        (status, Some(text)) => Next::Say(status, kind, text),
+        (status @ 300.., None) => Next::Refuse(status),
+        (status, None) => Next::Say(status, kind, Vec::new()),
+    }
+}
+
+/// Goes on with a path, or with a block, that an application has named.
+pub fn inside<'s>(known: &mut Known<'s>, to: &[u8]) -> Next<'s> {
+    if to.first() == Some(&b'@') {
+        return named(known, &String::from_utf8_lossy(to));
+    }
+    let end = to.iter().position(|&c| c == b'?').unwrap_or(to.len());
+    // It comes as it would in a link, so it may have signs in it that stand for others.
+    let Some(path) = clean(&to[..end]).filter(|_| to.first() == Some(&b'/')) else { return Next::Refuse(404) };
+    let path = path.unwrap_or_else(|| to[..end].to_vec());
+    known.go_to(&path);
+    known.find_at(path);
+    known.change_query(to.get(end + 1..).unwrap_or_default().to_vec());
+    go(known)
+}
+
+/// Whether there is a page for this error.
+pub fn has_page(settings: &Settings, status: u16) -> bool {
+    settings.errors.iter().any(|page| page.statuses.contains(&status))
+}
+
+/// What is answered instead of a plain error. Nothing if there is no page for it, or if the page itself has failed.
+pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
+    if known.is_page {
+        return None;
+    }
+    (known.is_page, known.status) = (true, status);
+    let settings = &known.area.settings;
+    let Some(page) = settings.errors.iter().find(|page| page.statuses.contains(&status)) else {
+        // A folder may have a page of its own for it, as `404.html`.
+        let path = format!("/{status}.html");
+        let file = [known.area, &known.site.area].into_iter().find_map(|area| {
+            let found = known.setup.look(&known.inside(area, path.as_bytes())?);
+            found.file().is_some().then_some(found)
+        })?;
+        known.page_status = Some(status);
+        known.find_at(path.into_bytes());
+        return Some(Next::File(file));
+    };
+    let to = known.filled(&page.to);
+    known.page_status = match page.status {
+        None => Some(status),
+        Some(NewStatus::Is(status)) => Some(status),
+        Some(NewStatus::OfThePage) => None,
+    };
+    known.turns = 0;
+    match to.first() {
+        Some(b'@') => Some(named(known, &String::from_utf8_lossy(&to))),
+        Some(b'/') => {
+            known.gets = true;
+            known.go_to(&to);
+            Some(go(known))
+        }
+        _ => {
+            let status = known.page_status.take().filter(|status| matches!(status, 301 | 303 | 307 | 308)).unwrap_or(302);
+            Some(Next::Move(status, to))
+        }
+    }
+}
+
+/// The type of what is sent, from the end of its name.
+fn kind<'s>(settings: &'s Settings, path: &[u8]) -> Option<&'s String> {
+    let name = path.rsplit(|&c| c == b'/').next()?;
+    let end = &name[name.iter().rposition(|&c| c == b'.')? + 1..];
+    let end = std::str::from_utf8(end).ok()?;
+    settings.types.get(end).or_else(|| settings.types.get(&end.to_ascii_lowercase()))
+}
+
+/// Writes the type of what is sent, with its alphabet if it is a text.
+/// `other` is for what has no name that says it.
+pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
+    let kind = kind(settings, path).map_or(settings.type_of_others.as_str(), |kind| kind);
+    let kind = if kind == "application/octet-stream" && !other.is_empty() { other } else { kind };
+    [b"content-type: ", kind.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
+    let is_text = kind.starts_with("text/") || matches!(kind, "application/javascript" | "application/rss+xml");
+    if let Some(charset) = settings.charset.as_ref().filter(|_| is_text && !kind.contains("charset=")) {
+        [b"; charset=", charset.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
+    }
+    out.extend_from_slice(b"\r\n");
+}

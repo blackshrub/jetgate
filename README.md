@@ -103,31 +103,39 @@ You need Linux 6.1 or newer (we test on 6.12) and Rust 1.88 or newer.
 
 ```sh
 git clone https://github.com/blackshrub/jetgate && cd jetgate
-git clone --depth 1 -b v4.32.0 https://github.com/coreruleset/coreruleset rules/crs
 cargo build --release
 mkdir -p /tmp/www && echo '<h1>It works</h1>' > /tmp/www/index.html
-target/release/jetgate 127.0.0.1:8080 /tmp/www 2 rules/jetgate.conf
+target/release/jetgate /tmp/www
 ```
 
 Then ask for the page in another terminal, and try an attack:
 
 ```sh
-curl -i http://127.0.0.1:8080/
-curl -i 'http://127.0.0.1:8080/?file=../../etc/passwd'
+curl -i http://localhost:8080/
+curl -i 'http://localhost:8080/?file=../../etc/passwd'
 ```
 
-The second answer is `403 Forbidden`, and the first terminal says why.
+The second answer is `403 Forbidden`, and the first terminal says why. The OWASP rules are a part of the program. There is nothing to
+download and nothing to switch on.
 
-The arguments are the address to listen on, a folder or the address of your application (such as `127.0.0.1:3000`), the number
-of cores to use, and the file with the rules. Without that file nothing is checked.
+**A site is a few lines.** Write them into `jetgate.conf` and start `jetgate jetgate.conf`:
 
-**Your own application** may send requests that look like an attack, as with every firewall that uses these rules. Write
-`SecRuleEngine DetectionOnly` into [`rules/jetgate.conf`](rules/jetgate.conf) first. jetgate then writes down what it would refuse
-and lets it pass. Exceptions are written as for ModSecurity, for example with `SecRuleRemoveById` or `SecRuleUpdateTargetById`.
+```
+http://example.com {
+  files /var/www/example
+  /api/* app 127.0.0.1:3000
+  /old/* redirect /new/
+}
+```
 
-**A folder** is read once, at the start, and answered from memory. `index.html` answers for its folder. A browser that accepts it
-gets `NAME.br` or `NAME.gz` in place of `NAME`. `404.html` and `403.html` are the pages for those answers, and `_headers` adds
-headers in the format that Netlify and Cloudflare Pages use.
+**Or keep the file you have.** `jetgate /etc/nginx` reads the configuration of nginx as it is, with every file it includes, and does the
+same for Angie. More than 700 directives that nginx lists for its web server have an answer in our tests: jetgate does the same, or does it
+without the line, or stops and names the file, the line, and what to write instead. It never skips a line in silence.
+
+**Your own application** may send requests that look like an attack, as with every firewall that uses these rules. So start with
+`rules watch`: jetgate then writes down what it would refuse and lets it pass. Files of nginx without rules of their own begin that way
+by themselves. Exceptions are written as for ModSecurity, for example `SecRuleRemoveById 942100`, in a file that you add with
+`rules on exceptions.conf`.
 
 ## The numbers
 
@@ -252,16 +260,17 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 
 ## Where it stands
 
-**Working today:** HTTP/1.1, folders that are answered from memory, your application behind it over TCP or a local socket, forms and
-uploads, WebSocket, time limits, and the complete rule set with exceptions in the language of ModSecurity. The rules read what a visitor
-sends, whether it comes with a length or in chunks, before your application sees a byte of it.
+**Working today:** HTTP/1.1 with many sites and ports in one configuration, its own or that of nginx and Angie. Files with ranges and the
+compressed copies that lie beside them. Groups of applications over TCP or local sockets, with weights and a second try when one is down.
+WebSocket, uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
+and access by address. The complete OWASP rules with your exceptions, before your application sees a byte.
 
 **In the works, in this order:**
 
 - TLS with certificates that come by themselves. HTTP/2 and HTTP/3 are on with it, without a switch.
-- A configuration in which a site takes three lines. jetgate will also read the file you have now, from nginx, Angie, Caddy, Apache or
-  HAProxy, so that moving over means pointing it at that file.
-- A cache.
+- A cache, compression, PHP through FastCGI, and load balancing with health checks.
+- `jetgate check`, `convert` and `reload`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
+- OWASP rules that keep themselves up to date on your server.
 
 What jetgate does not understand, it refuses: there is no free pass around the rules. Until TLS is in, let your present server do that part
 and put jetgate behind it. [`PRODUCT.md`](PRODUCT.md) has the whole plan.

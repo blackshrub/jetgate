@@ -64,10 +64,21 @@ fn files_of(folder: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// Reads a configuration in our own words that lies in no file.
+pub fn check_text(name: &str, text: String) -> Checked {
+    let mut new = Checked::new();
+    let number = new.sources.add(Path::new(name), text);
+    match tree::parse(&new.sources, number) {
+        Ok(lines) => new.lines = lines,
+        Err(problem) => new.problems.push(problem),
+    }
+    new.load();
+    new
+}
+
 /// Reads a file, or a folder of them.
 pub fn check(path: &Path) -> Checked {
-    let mut new =
-        Checked { sources: Sources::default(), kind: Kind::Own, lines: Vec::new(), problems: Vec::new(), notes: Vec::new(), config: None };
+    let mut new = Checked::new();
     let start = if path.is_dir() { first_file(path) } else { path.to_path_buf() };
     let files = if start.is_dir() { files_of(&start) } else { vec![start.clone()] };
     if files.is_empty() {
@@ -103,19 +114,7 @@ pub fn check(path: &Path) -> Checked {
             }
         }
     }
-    // What was not read is not missed here: one mistake should not look like many.
-    if new.problems.is_empty() || new.kind == Kind::Nginx && !new.lines.is_empty() {
-        match load::load(&new.lines) {
-            // nginx starts with a site that never answers, and only warns.
-            Ok((config, notes)) if new.kind == Kind::Nginx || notes.is_empty() => {
-                new.config = Some(config);
-                new.notes.extend(notes);
-            }
-            Ok((_, notes)) => new.problems.extend(notes),
-            Err(problems) if new.kind == Kind::Nginx => new.problems.extend(problems.into_iter().map(for_nginx)),
-            Err(problems) => new.problems.extend(problems),
-        }
-    }
+    new.load();
     new
 }
 
@@ -140,6 +139,27 @@ pub fn count(number: usize, one: &str) -> String {
 }
 
 impl Checked {
+    fn new() -> Self {
+        Self { sources: Sources::default(), kind: Kind::Own, lines: Vec::new(), problems: Vec::new(), notes: Vec::new(), config: None }
+    }
+
+    fn load(&mut self) {
+        // What was not read is not missed here: one mistake should not look like many.
+        if !self.problems.is_empty() && (self.kind != Kind::Nginx || self.lines.is_empty()) {
+            return;
+        }
+        match load::load(&self.lines) {
+            // nginx starts with a site that never answers, and only warns.
+            Ok((config, notes)) if self.kind == Kind::Nginx || notes.is_empty() => {
+                self.config = Some(config);
+                self.notes.extend(notes);
+            }
+            Ok((_, notes)) => self.problems.extend(notes),
+            Err(problems) if self.kind == Kind::Nginx => self.problems.extend(problems.into_iter().map(for_nginx)),
+            Err(problems) => self.problems.extend(problems),
+        }
+    }
+
     pub fn is_fine(&self) -> bool {
         self.problems.is_empty()
     }

@@ -27,18 +27,20 @@ COLOURS = {
 
 
 def read(kind):
-    """The best of all rounds: {load: {server: (requests per second, ms, µs)}}, and the memory of each server in MB."""
+    """The best of all rounds: {load: {server: (requests per second, ms, µs)}}, and the most memory of each server in MB."""
     best, memory = {}, {}
     for path in sorted((HERE / "results").glob(f"{kind}-*.txt")):
         title = None
         for line in path.read_text().splitlines():
             if match := re.match(r"(\S.*?)\s{2,}requests/s", line):
                 title = match[1]
-            elif match := re.match(r"(\S.*?)\s{2,}([\d,]+)\s+([\d.]+) ms\s+([\d.]+) us", line):
+            elif match := re.match(r"(\S.*?)\s{2,}([\d,]+)\s+([\d.]+) ms\s+([\d.]+) us(?:\s+([\d.]+) MB)?", line):
                 new = (int(match[2].replace(",", "")), float(match[3]), float(match[4]))
                 old = best.setdefault(title, {}).get(match[1], new)
                 best[title][match[1]] = (max(new[0], old[0]), min(new[1], old[1]), min(new[2], old[2]))
+                memory[match[1]] = max(float(match[5] or 0), memory.get(match[1], 0))
             elif line.startswith("memory"):
+                # Results of 26 December 2026 and before have the memory in one line at the end.
                 for name, amount in re.findall(r"(\w+) ([\d.]+) MB", line):
                     memory[name] = max(float(amount), memory.get(name, 0))
     return best, memory

@@ -1,36 +1,44 @@
 //! Takes new connections, and gives each to the worker that has the fewest.
 use crate::{
-    application::Application,
-    exchange::{self, Setup},
-    files::Files,
     http1,
-    net::{self, Address},
+    known::Visitor,
+    net,
     runtime::{self, Ask, Keep, here, sleep},
+    setup::{Live, Setup},
     socket::Socket,
 };
-use firewall::engine::Firewall;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     future::poll_fn,
     io,
-    net::{SocketAddr, TcpListener},
-    os::fd::{AsRawFd, RawFd},
+    net::{Ipv4Addr, SocketAddr},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     rc::Rc,
-    sync::atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicI32, AtomicUsize, Ordering::Relaxed},
+    },
     task::Poll,
     time::Duration,
 };
 
-/// Who answers the requests that pass.
-pub enum Origin {
-    Application(Address),
-    Files(Box<Files>),
+/// More workers than this cannot tell each other about connections, nor can they do so for more doors.
+const WORKERS: u32 = 10;
+pub const MOST_WORKERS: usize = 1 << WORKERS;
+pub const MOST_DOORS: usize = 1 << (24 - WORKERS);
+
+/// Where visitors come in.
+pub struct Door {
+    /// Nothing for a local socket.
+    pub address: Option<SocketAddr>,
+    /// The number that the configuration has for it.
+    pub listener: usize,
 }
 
 /// What all workers use.
 pub struct Shared {
-    pub origin: Origin,
-    pub firewall: Option<Firewall>,
+    pub live: Arc<Live>,
+    pub doors: Vec<Door>,
     /// One for each worker.
     pub loads: Vec<Load>,
 }
@@ -51,8 +59,9 @@ impl Default for Load {
 struct Worker {
     number: usize,
     shared: &'static Shared,
-    address: SocketAddr,
     setup: Rc<Setup>,
+    /// How many visitors have come so far.
+    visitors: Cell<u64>,
 }
 
 thread_local! {
@@ -60,21 +69,13 @@ thread_local! {
 }
 
 /// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs.
-pub fn run(number: usize, listener: TcpListener, shared: &'static Shared, ready: impl FnOnce()) -> io::Result<()> {
-    let address = listener.local_addr()?;
-    let origin = match &shared.origin {
-        Origin::Application(address) => exchange::Origin::Application(Application::new(address.clone())),
-        Origin::Files(files) => exchange::Origin::Files(files),
-    };
-    let setup = Rc::new(Setup::new(shared, origin));
-    WORKER.set(Some(Worker { number, shared, address, setup: setup.clone() }));
+pub fn run(number: usize, sockets: Vec<OwnedFd>, shared: &'static Shared, ready: impl FnOnce()) -> io::Result<()> {
+    let setup = Rc::new(Setup::new(shared.live.clone()));
+    WORKER.set(Some(Worker { number, shared, setup, visitors: Cell::new(0) }));
     runtime::run(told, || {
-        here().spawn(async move {
-            if let exchange::Origin::Application(application) = &setup.origin {
-                application.sweep().await;
-            }
+        sockets.into_iter().enumerate().for_each(|(door, socket)| {
+            here().spawn(accept(socket, door));
         });
-        here().spawn(accept(listener));
         shared.loads[number].ring.store(here().ring(), Relaxed);
         ready();
     })
@@ -84,13 +85,18 @@ fn with_worker<T>(what: impl FnOnce(&Worker) -> T) -> Option<T> {
     WORKER.with_borrow(|worker| worker.as_ref().map(what))
 }
 
-async fn accept(listener: TcpListener) {
+/// The configuration that holds from now on.
+pub fn current() -> Option<Rc<Setup>> {
+    with_worker(|worker| worker.setup.clone())
+}
+
+async fn accept(socket: OwnedFd, door: usize) {
     loop {
-        let asked = here().ask(Ask::Accept(listener.as_raw_fd()), Keep::Nothing);
+        let asked = here().ask(Ask::Accept(socket.as_raw_fd()), Keep::Nothing);
         loop {
             let (result, _) = poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await;
             if result >= 0 {
-                with_worker(|worker| worker.place(result));
+                with_worker(|worker| worker.place(result, door));
             }
             if asked.is_over() {
                 if result < 0 {
@@ -104,13 +110,14 @@ async fn accept(listener: TcpListener) {
 }
 
 /// Gets a connection from another worker, or one that another worker could not get.
-fn told(place: u32, descriptor: i32, heard: bool) {
+fn told(what: u32, descriptor: i32, heard: bool) {
+    let (place, door) = (what as usize & (MOST_WORKERS - 1), what as usize >> WORKERS);
     with_worker(|worker| {
         if !heard {
-            worker.shared.loads[place as usize].clients.fetch_sub(1, Relaxed);
+            worker.shared.loads[place].clients.fetch_sub(1, Relaxed);
             worker.shared.loads[worker.number].clients.fetch_add(1, Relaxed);
         }
-        worker.begin(descriptor);
+        worker.begin(descriptor, door);
     });
 }
 
@@ -126,7 +133,7 @@ impl Drop for Counted {
 impl Worker {
     /// Chooses who serves a new client. The kernel spreads few connections unevenly, and the slowest answers come from the worker
     /// with the most.
-    fn place(&self, descriptor: RawFd) {
+    fn place(&self, descriptor: RawFd, door: usize) {
         let loads = &self.shared.loads;
         let clients = |n: usize| loads[n].clients.load(Relaxed);
         let own = clients(self.number);
@@ -140,22 +147,33 @@ impl Worker {
         };
         loads[place].clients.fetch_add(1, Relaxed);
         if place == self.number {
-            self.begin(descriptor);
+            self.begin(descriptor, door);
         } else {
-            here().tell(loads[place].ring.load(Relaxed), place as u32, descriptor);
+            here().tell(loads[place].ring.load(Relaxed), (place | door << WORKERS) as u32, descriptor);
         }
     }
 
     /// Starts to serve a client.
-    fn begin(&self, descriptor: RawFd) {
+    fn begin(&self, descriptor: RawFd, door: usize) {
         let counted = Counted(&self.shared.loads[self.number]);
         let socket = Socket::accepted(descriptor);
-        // Without an address, it has left again.
-        let Ok(address) = net::peer(descriptor) else { return };
-        let (setup, server) = (self.setup.clone(), self.address);
+        let door = &self.shared.doors[door];
+        let (peer, server) = match door.address {
+            Some(address) => {
+                // Without an address, it has left again.
+                let Ok(peer) = net::peer(descriptor) else { return };
+                let is_exact = !address.ip().is_unspecified();
+                (peer, if is_exact { address } else { net::own(descriptor).unwrap_or(address) })
+            }
+            // Whoever may open a local socket is on this machine.
+            None => (SocketAddr::from((Ipv4Addr::LOCALHOST, 0)), SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+        };
+        self.visitors.set(self.visitors.get() + 1);
+        let number = self.visitors.get() * self.shared.loads.len() as u64 + self.number as u64;
+        let visitor = Visitor { peer, server, listener: door.listener, number, requests: Cell::new(0), is_secure: false };
         here().spawn(async move {
             let _counted = counted;
-            http1::serve(socket, address, server, setup).await;
+            http1::serve(socket, visitor).await;
         });
     }
 }

@@ -4,7 +4,14 @@ use crate::{
     tree::At,
     value::{Piece, Text, Value},
 };
-use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 #[derive(Default)]
 pub struct Config {
@@ -21,11 +28,13 @@ pub struct Config {
     pub slots: Vec<String>,
     pub formats: Vec<(String, Text)>,
     pub logs: Vec<LogFile>,
-    /// Every set of rules that is used. The first one is what the server brings with it.
+    /// Every set of rules that a block uses.
     pub rules: Vec<RuleSet>,
     pub caches: Vec<CacheStore>,
     pub issuers: Vec<Issuer>,
     pub dns: Vec<IpAddr>,
+    /// How many blocks there are.
+    pub areas: usize,
 }
 
 /// An address where clients come in.
@@ -48,6 +57,17 @@ pub struct Hosts {
     pub starts: Vec<(String, Target)>,
     pub patterns: Vec<(Pattern, Target)>,
     pub other: Option<Target>,
+    pub first: Option<Target>,
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Ip(ip, port) => write!(f, "{}", SocketAddr::new(*ip, *port)),
+            Self::Name(name, port) => write!(f, "{name}:{port}"),
+            Self::Unix(path) => write!(f, "unix:{}", path.display()),
+        }
+    }
 }
 
 /// The number of a site, and whether this port only sends people to HTTPS.
@@ -58,13 +78,12 @@ pub struct Target {
 }
 
 impl Hosts {
-    /// The site for a name in small letters.
-    /// Some site of this port, if there is one.
+    /// The site that speaks for this port as long as nobody has said a name.
     pub fn any(&self) -> Option<Target> {
-        let listed = self.exact.values().next().or_else(|| self.ends.first().or(self.starts.first()).map(|(_, target)| target));
-        listed.or_else(|| self.patterns.first().map(|(_, target)| target)).or(self.other.as_ref()).copied()
+        self.other.or(self.first)
     }
 
+    /// The site for a name in small letters.
     pub fn find(&self, host: &str) -> Option<Target> {
         if let Some(&target) = self.exact.get(host) {
             return Some(target);
@@ -145,6 +164,8 @@ pub struct Issuer {
 #[derive(Debug, Clone)]
 pub struct Area {
     pub at: At,
+    /// No other block of the configuration has the same.
+    pub number: usize,
     /// Its first words, for people.
     pub title: String,
     pub settings: Settings,
@@ -328,6 +349,45 @@ pub struct Map {
     pub shares: Vec<(u64, usize)>,
     pub values: Vec<Text>,
     pub other: Text,
+}
+
+impl Map {
+    /// The number of the value that belongs to this one, if it is listed.
+    pub fn find(&self, value: &[u8]) -> Option<usize> {
+        if !self.nets.is_empty() {
+            let address = std::str::from_utf8(value).ok()?.parse().ok()?;
+            return self.nets.iter().find(|(net, _)| net.holds(address)).map(|&(_, number)| number);
+        }
+        if !self.shares.is_empty() {
+            let share = u64::from(share(value));
+            return self.shares.iter().find(|&&(end, _)| share < end).map(|&(_, number)| number);
+        }
+        let small = value.to_ascii_lowercase();
+        let end = || self.ends.iter().find(|(end, _)| small.ends_with(end)).map(|&(_, number)| number);
+        let start = || self.starts.iter().find(|(start, _)| small.starts_with(start)).map(|&(_, number)| number);
+        let pattern = || self.patterns.iter().find(|(pattern, _)| pattern.is_match(value)).map(|&(_, number)| number);
+        self.exact.get(&small).copied().or_else(end).or_else(start).or_else(pattern)
+    }
+}
+
+/// Where a value lies among all, evenly spread. It is the one that nginx takes, so everybody stays in the part where they were.
+fn share(value: &[u8]) -> u32 {
+    const MIX: u32 = 0x5bd1_e995;
+    let mut hash = value.len() as u32;
+    let mut words = value.chunks_exact(4);
+    for word in &mut words {
+        let mut k = u32::from_le_bytes([word[0], word[1], word[2], word[3]]).wrapping_mul(MIX);
+        k ^= k >> 24;
+        hash = hash.wrapping_mul(MIX) ^ k.wrapping_mul(MIX);
+    }
+    let rest = words.remainder();
+    if !rest.is_empty() {
+        hash ^= rest.iter().rev().fold(0, |all, &c| all << 8 | u32::from(c));
+        hash = hash.wrapping_mul(MIX);
+    }
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(MIX);
+    hash ^ hash >> 15
 }
 
 /// A range of addresses.

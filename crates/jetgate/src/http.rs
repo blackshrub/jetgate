@@ -1,8 +1,9 @@
 //! HTTP/1.1 head parsing and rewriting. Strict by default: anything ambiguous is refused.
-use std::{mem::MaybeUninit, slice};
+use std::{io::Write, mem::MaybeUninit, slice};
 
 const MAX_HEADERS: usize = 100;
 
+#[derive(Debug, PartialEq)]
 pub enum Head<T> {
     Partial,
     Bad,
@@ -92,7 +93,7 @@ fn is_control(c: u8) -> bool {
     c < 0x20 && c != b'\t' || c == 0x7f
 }
 
-fn is_value(v: &[u8]) -> bool {
+pub fn is_value(v: &[u8]) -> bool {
     !v.iter().any(|&c| is_control(c))
 }
 
@@ -106,8 +107,8 @@ fn token(b: &[u8]) -> &[u8] {
             break;
         }
     }
-    // Nearly always this only sees that the name has ended.
-    while b.get(n).is_some_and(|&c| TOKEN[usize::from(c)]) {
+    // Nearly always this only sees the colon.
+    while b.get(n).is_some_and(|&c| c != b':' && TOKEN[usize::from(c)]) {
         n += 1;
     }
     &b[..n]
@@ -119,30 +120,116 @@ fn is<const N: usize>(name: &[u8], small: &[u8; N]) -> bool {
     name.len() == N && name.iter().zip(small).fold(0, |differs, (&c, &s)| differs | (c | 0x20) ^ s) == 0
 }
 
-/// Whether this can be sent as a header without breaking the message.
-pub fn is_field(name: &[u8], value: &[u8]) -> bool {
-    !name.is_empty() && token(name).len() == name.len() && is_value(value)
-}
-
 pub fn write_field(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
     [name, b": ", value, b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
 }
 
-/// Finds the control characters. In a head only those are allowed that end a line, so each is the end of one or a mistake.
-struct Controls<'a> {
+/// Some names of headers.
+#[derive(Debug, Default, Clone)]
+pub struct Names {
+    names: Vec<Vec<u8>>,
+    marks: u64,
+}
+
+impl Names {
+    pub fn add(&mut self, name: &str) {
+        if !self.has(name.as_bytes()) {
+            self.marks |= mark(name.as_bytes());
+            self.names.push(name.to_ascii_lowercase().into());
+        }
+    }
+
+    pub fn has(&self, name: &[u8]) -> bool {
+        self.marks & mark(name) != 0 && self.names.iter().any(|own| own.eq_ignore_ascii_case(name))
+    }
+}
+
+/// One bit out of 64 for a name. Two names may have the same one, but of those that are used often only a few do.
+pub const fn mark(name: &[u8]) -> u64 {
+    let first = if name.is_empty() { 0 } else { name[0] | 0x20 };
+    1 << (((name.len() * 9) ^ first as usize) & 63)
+}
+
+/// The headers that say something about the message itself, or that end here.
+const OWN: [&[u8]; 10] = [
+    b"host",
+    b"content-length",
+    b"connection",
+    b"keep-alive",
+    b"transfer-encoding",
+    b"te",
+    b"trailer",
+    b"upgrade",
+    // It is answered here.
+    b"expect",
+    b"proxy-connection",
+];
+
+/// The marks of these.
+const OWN_MARKS: u64 = {
+    let (mut marks, mut n) = (0, 0);
+    while n < OWN.len() {
+        marks |= mark(OWN[n]);
+        n += 1;
+    }
+    marks
+};
+
+/// Where the header lines of a head start, and where the last one ends. No head is longer than such a number can say.
+#[derive(Debug, Clone, Copy)]
+pub struct Places {
+    at: [u16; MAX_HEADERS + 1],
+    count: usize,
+}
+
+impl Places {
+    /// Those of a head without a header, whose empty line lies there.
+    pub fn nothing(at: u16) -> Self {
+        Self { at: [at; MAX_HEADERS + 1], count: 0 }
+    }
+
+    /// Where the first one starts.
+    pub fn first(&self) -> usize {
+        self.at[0].into()
+    }
+
+    /// The lines of this head without their ends.
+    pub fn lines<'a>(&'a self, head: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        self.at[..=self.count].windows(2).filter_map(|pair| head.get(pair[0].into()..usize::from(pair[1]) - 2))
+    }
+}
+
+/// The value of a line if it has this name.
+pub fn value<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let (start, rest) = line.split_at_checked(name.len())?;
+    let value = rest.strip_prefix(b":")?;
+    start.eq_ignore_ascii_case(name).then(|| value.trim_ascii())
+}
+
+/// The values of a header in some lines.
+pub fn values<'a>(lines: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    lines.split(|&c| c == b'\n').filter_map(move |line| value(line, name))
+}
+
+/// Finds where lines end. Nowhere else may a head have a control character.
+struct Ends<'a> {
     bytes: &'a [u8],
-    /// Where the block starts that was looked at last, and what in it was not returned yet, one bit for each byte.
+    /// Where the block starts that was looked at last, and the control characters in it that are still to come, one bit for each byte.
     block: usize,
     found: u64,
     next: usize,
 }
 
-impl Iterator for Controls<'_> {
-    type Item = usize;
+impl<'a> Ends<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, block: 0, found: 0, next: 0 }
+    }
 
-    fn next(&mut self) -> Option<usize> {
+    /// Where the line ends that starts here.
+    #[inline(always)]
+    fn after(&mut self, start: usize) -> Head<usize> {
         while self.found == 0 {
-            let rest = self.bytes.get(self.next..).filter(|rest| !rest.is_empty())?;
+            let Some(rest) = self.bytes.get(self.next..).filter(|rest| !rest.is_empty()) else { return Head::Partial };
             self.found = if let Some(block) = rest.first_chunk() {
                 controls(block)
             } else {
@@ -152,10 +239,19 @@ impl Iterator for Controls<'_> {
             };
             self.block = self.next;
             self.next += 64;
+            // The first byte may be the second half of the end before.
+            self.found &= !u64::from(start > self.block);
         }
-        let at = self.block + self.found.trailing_zeros() as usize;
-        self.found &= self.found - 1;
-        Some(at)
+        let place = self.found.trailing_zeros();
+        let end = self.block + place as usize;
+        match self.bytes[end..].first_chunk() {
+            Some(b"\r\n") => {
+                self.found &= !(3 << place);
+                Head::Ok(end)
+            }
+            None if self.bytes[end] == b'\r' => Head::Partial,
+            _ => Head::Bad,
+        }
     }
 }
 
@@ -208,23 +304,20 @@ fn tokens(v: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 fn hop_by_hop(name: &[u8]) -> bool {
-    match name.len() {
-        2 => is(name, b"te"),
-        // It is answered here.
-        6 => is(name, b"expect"),
-        7 => is(name, b"upgrade") || is(name, b"trailer"),
-        10 => is(name, b"connection") || is(name, b"keep-alive"),
-        16 => is(name, b"proxy-connection"),
-        17 => is(name, b"transfer-encoding"),
-        _ => false,
-    }
+    mark(name) & OWN_MARKS != 0 && OWN[2..].iter().any(|own| own.eq_ignore_ascii_case(name))
 }
 
 fn number(v: &[u8]) -> Option<u64> {
-    if v.is_empty() || v.len() > 18 || !v.iter().all(u8::is_ascii_digit) {
+    if v.is_empty() || v.len() > 18 {
         return None;
     }
-    Some(v.iter().fold(0, |n, &c| n * 10 + u64::from(c - b'0')))
+    let mut are_digits = true;
+    let number = v.iter().fold(0u64, |number, c| {
+        let digit = c.wrapping_sub(b'0');
+        are_digits &= digit < 10;
+        number.wrapping_mul(10).wrapping_add(digit.into())
+    });
+    are_digits.then_some(number)
 }
 
 /// The lines of a head, and what the headers say about the message.
@@ -233,13 +326,16 @@ struct Lines<'a> {
     first: &'a [u8],
     /// The header lines as they came, without the empty one at the end.
     raw: &'a [u8],
-    /// Where in `raw` lines lie that end here, and how many such places there are.
-    cuts: [(usize, usize); 4],
-    cut: usize,
+    /// The headers that end here, one bit for each.
+    ends: u128,
+    /// The marks of all names.
+    names: u64,
     /// Not every line has the form in which headers are passed on.
     unusual: bool,
     /// The length of the head.
     used: usize,
+    /// The name that is asked for, as it came.
+    host: &'a [u8],
     length: Option<u64>,
     chunked: bool,
     close: bool,
@@ -256,62 +352,68 @@ struct Lines<'a> {
 impl<'a> Lines<'a> {
     fn read(b: &'a [u8], fields: &mut Fields<'a>) -> Head<Self> {
         let mut lines = Self::default();
-        let mut controls = Controls { bytes: b, block: 0, found: 0, next: 0 };
+        let mut ends = Ends::new(b);
         let mut start = 0;
         loop {
-            let Some(end) = controls.next() else { return Head::Partial };
-            let after = controls.next();
-            match after {
-                _ if b[end] != b'\r' => return Head::Bad,
-                None if end + 1 == b.len() => return Head::Partial,
-                Some(after) if after == end + 1 && b[after] == b'\n' => {}
-                _ => return Head::Bad,
-            }
-            let line = &b[start..end];
+            let end = match ends.after(start) {
+                Head::Ok(end) => end,
+                Head::Partial => return Head::Partial,
+                Head::Bad => return Head::Bad,
+            };
             if start == 0 {
-                (lines.first, lines.used) = (line, end + 2);
+                (lines.first, lines.used) = (&b[..end], end + 2);
             } else if start == end {
                 lines.raw = &b[lines.used..start];
                 lines.used = end + 2;
                 // Both framings at once is how requests are smuggled.
                 return if lines.chunked && lines.length.is_some() { Head::Bad } else { Head::Ok(lines) };
-            } else if lines.header(line, token(&b[start..]), start - lines.used, fields).is_none() {
+            } else if lines.header(&b[start..end], token(&b[start..]), fields).is_none() {
                 return Head::Bad;
             }
             start = end + 2;
         }
     }
 
-    /// Reads a header line, which starts with this name and at this place among the header lines.
+    /// Reads a header line, which starts with this name.
     #[inline(always)]
-    fn header(&mut self, line: &'a [u8], name: &'a [u8], at: usize, fields: &mut Fields<'a>) -> Option<()> {
-        let mut value = line[name.len()..].strip_prefix(b":").filter(|_| !name.is_empty())?;
-        let usual = value.first() == Some(&b' ');
-        while let [b' ' | b'\t', rest @ ..] = value {
-            value = rest;
-        }
-        while let [rest @ .., b' ' | b'\t'] = value {
-            value = rest;
-        }
-        self.unusual |= !usual || name.len() + 2 + value.len() != line.len();
+    fn header(&mut self, line: &'a [u8], name: &'a [u8], fields: &mut Fields<'a>) -> Option<()> {
+        let rest = line[name.len()..].strip_prefix(b":").filter(|_| !name.is_empty())?;
+        // All that comes before a space here is a tab.
+        let is_blank = |c: Option<&u8>| c.is_some_and(|&c| c <= b' ');
+        let value = match rest {
+            [b' ', value @ ..] if !is_blank(value.first()) && !is_blank(value.last()) => value,
+            _ => {
+                self.unusual = true;
+                rest.trim_ascii()
+            }
+        };
+        let mark = mark(name);
+        self.names |= mark;
         fields.push((name, value))?;
+        if mark & OWN_MARKS == 0 { Some(()) } else { self.own(name, value, fields.count - 1) }
+    }
+
+    /// Looks closer at the header with this number, which may be one of ours.
+    fn own(&mut self, name: &'a [u8], value: &'a [u8], number_of_it: usize) -> Option<()> {
         match name.len() {
-            4 if is(name, b"host") => self.hosts += 1,
+            4 if is(name, b"host") => {
+                (self.hosts, self.host) = (self.hosts + 1, value);
+                return Some(());
+            }
             14 if is(name, b"content-length") => {
                 let length = number(value)?;
                 if self.length.is_some_and(|old| old != length) {
                     return None;
                 }
                 self.length = Some(length);
+                return Some(());
             }
-            _ if hop_by_hop(name) => {
-                if let Some(cut) = self.cuts.get_mut(self.cut) {
-                    *cut = (at, at + line.len() + 2);
-                    self.cut += 1;
-                } else {
-                    self.unusual = true;
-                }
-                if is(name, b"connection") {
+            6 if is(name, b"expect") => self.expects |= value.eq_ignore_ascii_case(b"100-continue"),
+            7 if is(name, b"upgrade") => self.upgrade = Some(value),
+            10 if is(name, b"connection") => match value.len() {
+                5 if is(value, b"close") => self.close = true,
+                10 if is(value, b"keep-alive") => self.keep = true,
+                _ => {
                     for t in tokens(value) {
                         if t.eq_ignore_ascii_case(b"close") {
                             self.close = true;
@@ -324,27 +426,36 @@ impl<'a> Lines<'a> {
                         }
                     }
                 }
-                match name.len() {
-                    6 if value.eq_ignore_ascii_case(b"100-continue") => self.expects = true,
-                    7 if is(name, b"upgrade") => self.upgrade = Some(value),
-                    // Nothing else is needed, and what others read differently is how requests are smuggled.
-                    17 if self.chunked || !value.eq_ignore_ascii_case(b"chunked") => return None,
-                    17 => self.chunked = true,
-                    _ => {}
+            },
+            17 if is(name, b"transfer-encoding") => {
+                // Nothing else is needed, and what others read differently is how requests are smuggled.
+                if self.chunked || !value.eq_ignore_ascii_case(b"chunked") {
+                    return None;
                 }
+                self.chunked = true;
             }
-            _ => {}
+            _ if hop_by_hop(name) => {}
+            _ => return Some(()),
         }
+        self.ends |= 1 << number_of_it;
         Some(())
     }
 
-    /// Writes the headers that are for the other side too.
-    fn write(&self, headers: &[Field], out: &mut Vec<u8>) {
+    /// Writes the headers that are for the other side too, without these.
+    fn write(&self, headers: &[Field], without: &Names, out: &mut Vec<u8>) {
         if !self.unusual && !self.nominated {
+            let mut ends = self.ends;
+            if without.marks & self.names != 0 {
+                ends |= headers.iter().enumerate().fold(0, |ends, (n, (name, _))| ends | u128::from(without.has(name)) << n);
+            }
+            let place = |n: usize| headers.get(n).map_or(self.raw.len(), |(name, _)| name.as_ptr() as usize - self.raw.as_ptr() as usize);
             let mut from = 0;
-            for &(start, end) in &self.cuts[..self.cut] {
-                out.extend_from_slice(&self.raw[from..start]);
-                from = end;
+            while ends != 0 {
+                let first = ends.trailing_zeros() as usize;
+                let after = first + (ends >> first).trailing_ones() as usize;
+                out.extend_from_slice(&self.raw[from..place(first)]);
+                from = place(after);
+                ends = ends.checked_shr(after as u32).unwrap_or(0).checked_shl(after as u32).unwrap_or(0);
             }
             return out.extend_from_slice(&self.raw[from..]);
         }
@@ -353,7 +464,7 @@ impl<'a> Lines<'a> {
             connection.any(|h| tokens(h.1).any(|t| t.eq_ignore_ascii_case(name)))
         };
         for (name, value) in headers {
-            if !hop_by_hop(name) && !(self.nominated && is_nominated(name)) {
+            if !hop_by_hop(name) && !without.has(name) && !(self.nominated && is_nominated(name)) {
                 write_field(name, value, out);
             }
         }
@@ -376,7 +487,7 @@ pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>>
     if !(http11 || version == b"HTTP/1.0" && !lines.chunked)
         || method.is_empty()
         // The firewall does not look behind a #.
-        || !target.iter().all(|&c| c > 0x20 && c < 0x7f && c != b'#')
+        || !target.iter().fold(true, |are_fine, &c| are_fine & (c > 0x20) & (c < 0x7f) & (c != b'#'))
         || lines.hosts > 1
         || (http11 && lines.hosts == 0)
     {
@@ -403,15 +514,40 @@ fn path<'a>(method: &[u8], target: &'a [u8], headers: &[Field]) -> Option<&'a [u
 }
 
 impl Request<'_> {
-    pub fn is_safe(&self) -> bool {
-        matches!(self.method, b"GET" | b"HEAD" | b"OPTIONS")
+    /// The name that is asked for, perhaps with a port.
+    pub fn host(&self) -> &[u8] {
+        self.lines.host
     }
 
-    /// Writes the request that goes to the application, up to the lines about its body and the empty one at the end.
-    pub fn write(&self, out: &mut Vec<u8>) {
+    /// The marks of the names of its headers.
+    pub fn names(&self) -> u64 {
+        self.lines.names
+    }
+
+    /// Writes the head as it came, with the empty line at its end, and notes where its lines are.
+    pub fn copy(&self, out: &mut Vec<u8>, places: &mut Places) {
         out.clear();
-        [self.method, b" ", self.target, b" HTTP/1.1\r\n"].iter().for_each(|part| out.extend_from_slice(part));
-        self.lines.write(self.headers, out);
+        [self.method, b" ", self.target, b" ", self.version, b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
+        places.count = self.headers.len();
+        if self.lines.unusual {
+            for ((name, value), at) in self.headers.iter().zip(&mut places.at) {
+                *at = out.len() as u16;
+                write_field(name, value, out);
+            }
+        } else {
+            let from = out.len().wrapping_sub(self.lines.raw.as_ptr() as usize);
+            for ((name, _), at) in self.headers.iter().zip(&mut places.at) {
+                *at = from.wrapping_add(name.as_ptr() as usize) as u16;
+            }
+            out.extend_from_slice(self.lines.raw);
+        }
+        places.at[places.count] = out.len() as u16;
+        out.extend_from_slice(b"\r\n");
+    }
+
+    /// Writes the headers for the application but these.
+    pub fn write(&self, without: &Names, out: &mut Vec<u8>) {
+        self.lines.write(self.headers, without, out);
     }
 }
 
@@ -438,16 +574,20 @@ pub fn response<'a>(b: &'a [u8], to_head: bool, fields: &'a mut Fields<'a>) -> H
 
 impl Response<'_> {
     /// Writes the head that goes to the client, up to the lines about the connection and the empty one at the end.
-    pub fn write(&self, out: &mut Vec<u8>) {
+    pub fn write(&self, without: &Names, out: &mut Vec<u8>) {
         out.clear();
         [b"HTTP/1.1 ", &self.lines.first[9..], b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
-        self.lines.write(self.headers, out);
+        self.lines.write(self.headers, without, out);
     }
 }
 
 pub fn reason(status: u16) -> &'static str {
     match status {
+        101 => "Switching Protocols",
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
         206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
@@ -460,9 +600,19 @@ pub fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
         408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
         413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
         416 => "Range Not Satisfiable",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -470,16 +620,17 @@ pub fn reason(status: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
         _ => "",
     }
 }
 
-/// Writes the start of an answer without a body.
-pub fn write_refusal(status: u16, location: Option<&[u8]>, out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(format!("HTTP/1.1 {status} {}\r\ncontent-length: 0\r\n", reason(status)).as_bytes());
-    if let Some(to) = location.filter(|to| is_value(to)) {
-        write_field(b"location", to, out);
+/// Writes the start of an answer whose body has this length.
+pub fn write_start(status: u16, length: usize, out: &mut Vec<u8>) {
+    let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason(status));
+    // Whoever gets one of these knows that there is no body.
+    if !matches!(status, 204 | 304) {
+        let _ = write!(out, "content-length: {length}\r\n");
     }
 }
 
@@ -573,8 +724,9 @@ mod tests {
     fn req(s: &str) -> Option<String> {
         let (mut out, mut fields) = (Vec::new(), Fields::new());
         let Head::Ok(r) = request(s.as_bytes(), &mut fields) else { return None };
-        r.write(&mut out);
-        Some(String::from_utf8(out).unwrap() + "\r\n")
+        r.write(&Names::default(), &mut out);
+        let line = [r.method, r.target].map(|part| String::from_utf8_lossy(part).into_owned()).join(" ");
+        Some(format!("{line} HTTP/1.1\r\n{}\r\n", String::from_utf8(out).unwrap()))
     }
 
     #[test]
@@ -619,8 +771,16 @@ mod tests {
             for at in [0, 1, 15, 16, 62, 63, 64, 99] {
                 let mut bytes = [b'x'; 100];
                 bytes[at] = c;
-                let found: Vec<usize> = Controls { bytes: &bytes, block: 0, found: 0, next: 0 }.collect();
-                assert_eq!(found, if is_control(c) { vec![at] } else { vec![] }, "{c} at {at}");
+                let expected = if !is_control(c) || c == b'\r' && at == 99 { Head::Partial } else { Head::Bad };
+                assert_eq!(Ends::new(&bytes).after(0), expected, "{c} at {at}");
+                if at < 99 {
+                    (bytes[at], bytes[at + 1]) = (b'\r', b'\n');
+                    let mut ends = Ends::new(&bytes);
+                    assert_eq!((ends.after(0), ends.after(at + 2)), (Head::Ok(at), Head::Partial), "at {at}");
+                    // A second one right behind it is another end, and not the rest of this one.
+                    bytes[at + 1] = b'\r';
+                    assert_eq!(Ends::new(&bytes).after(0), Head::Bad);
+                }
             }
         }
     }

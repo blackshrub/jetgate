@@ -1,12 +1,16 @@
 //! A client that speaks HTTP/1.1, or 1.0.
 use crate::{
-    exchange::{self, Plan, Setup},
+    exchange::{self, Plan},
     http::{self, Body, Chunks, Head},
+    known::Visitor,
     part::{Part, Text},
     runtime::here,
-    socket::{self, Socket},
+    server,
+    setup::Setup,
+    socket::{self, Socket, Source},
 };
-use std::{io, mem, net::SocketAddr, rc::Rc, time::Duration};
+use config::model;
+use std::{io, mem, ops::Range, os::fd::RawFd, time::Duration};
 
 /// The head of a request may be this long.
 const REQUEST_HEAD: usize = 8 * 1024;
@@ -17,12 +21,28 @@ const STEP: usize = 256 * 1024;
 /// So much of a body that nobody wants is read, so that the connection can go on.
 const DRAINED: u64 = 64 * 1024;
 
-/// How long a client may take.
-pub const IDLE: Duration = Duration::from_secs(60);
-const HEAD_TIME: Duration = Duration::from_secs(15);
-pub const STEP_TIME: Duration = Duration::from_secs(60);
 /// How long an answer has time to arrive before the connection is cut.
 const LINGER: Duration = Duration::from_secs(2);
+
+/// How long a client may take, in thousandths of a second.
+#[derive(Default)]
+struct Times {
+    idle: u32,
+    head: u32,
+    body: u32,
+    send: u32,
+}
+
+impl Times {
+    fn new(times: &model::Times) -> Self {
+        let short = |time: Duration| time.as_millis().min(u32::MAX.into()) as u32;
+        Self { idle: short(times.idle), head: short(times.head), body: short(times.body), send: short(times.send) }
+    }
+}
+
+fn limit(time: u32) {
+    here().limit(Duration::from_millis(time.into()));
+}
 
 /// What is still to come of a request's body.
 enum Coming {
@@ -51,10 +71,13 @@ pub struct Client {
     lingers: bool,
     /// The answer goes out in chunks, and whether there was one already.
     chunked: Option<bool>,
+    times: Times,
+    /// The bytes of the last answer, and those of its head.
+    pub sent: (u64, u64),
 }
 
 /// Answers the requests of a client until it leaves.
-pub async fn serve(socket: Socket, address: SocketAddr, server: SocketAddr, setup: Rc<Setup>) {
+pub async fn serve(socket: Socket, visitor: Visitor) {
     let mut client = Client {
         socket,
         held: Part::EMPTY,
@@ -64,45 +87,42 @@ pub async fn serve(socket: Socket, address: SocketAddr, server: SocketAddr, setu
         keep_alive: true,
         lingers: false,
         chunked: None,
+        times: server::current().map_or_else(Times::default, |setup| Times::new(setup.times(visitor.listener))),
+        sent: (0, 0),
     };
+    let mut seen = 0;
+    limit(client.times.idle.max(client.times.head));
     while client.keep_alive {
-        let Ok(Some(plan)) = client.next(&setup, address, server).await else { return };
-        if exchange::run(&setup, &mut exchange::Client::One(&mut client), plan, address).await.is_err() {
+        if client.held.len() <= seen {
+            match client.socket.receive().await {
+                Ok(part) if part.is_empty() => return,
+                Ok(part) if client.held.is_empty() => client.held = part,
+                Ok(part) => client.held.append(&part),
+                Err(_) => return,
+            }
+        }
+        // Whoever waits for a request does not hold on to an old configuration.
+        let Some(setup) = server::current() else { return };
+        let Some(plan) = client.read_head(&setup, &visitor) else {
+            if mem::replace(&mut seen, client.held.len()) == 0 {
+                limit(client.times.head);
+            }
+            continue;
+        };
+        seen = 0;
+        if exchange::run(&setup, &mut exchange::Client::One(&mut client), plan).await.is_err() {
             // An answer that ends early must not look complete.
             return;
         }
+        limit(client.times.idle);
     }
     let _ = client.leave().await;
 }
 
 impl Client {
-    /// Waits for the next request, and has it judged.
-    async fn next(&mut self, setup: &Setup, address: SocketAddr, server: SocketAddr) -> io::Result<Option<Plan>> {
-        here().limit(IDLE);
-        let mut length = 0;
-        loop {
-            if self.held.len() > length {
-                if let Some(plan) = self.read_head(setup, address, server) {
-                    return Ok(Some(plan));
-                }
-                if mem::replace(&mut length, self.held.len()) == 0 {
-                    here().limit(HEAD_TIME);
-                }
-            }
-            let part = self.socket.receive().await?;
-            if part.is_empty() {
-                return Ok(None);
-            }
-            if self.held.is_empty() {
-                self.held = part;
-            } else {
-                self.held.append(&part);
-            }
-        }
-    }
-
-    /// Reads a head if it is complete.
-    fn read_head(&mut self, setup: &Setup, address: SocketAddr, server: SocketAddr) -> Option<Plan> {
+    /// Reads a head if it is complete, and has it judged.
+    fn read_head<'s>(&mut self, setup: &'s Setup, visitor: &'s Visitor) -> Option<Box<Plan<'s>>> {
+        visitor.requests.set(visitor.requests.get() + 1);
         let mut fields = http::Fields::new();
         let status = match http::request(&self.held, &mut fields) {
             Head::Ok(r) if r.used <= REQUEST_HEAD => {
@@ -110,19 +130,24 @@ impl Client {
                     Body::Length(length) => Coming::Left(length),
                     _ => Coming::Chunked(Chunks::default()),
                 };
-                (self.expects, self.http11, self.keep_alive, self.chunked) = (r.expects, r.version == b"HTTP/1.1", r.keep_alive, None);
-                let (plan, used) = (exchange::prepare(setup, &r, address, server), r.used);
+                (self.expects, self.http11, self.chunked) = (r.expects, r.version == b"HTTP/1.1", None);
+                let (plan, used) = (exchange::prepare(setup, visitor, &r), r.used);
+                self.times = Times::new(&plan.settings().times);
+                self.keep_alive = r.keep_alive && self.times.idle > 0;
                 self.held.skip(used);
                 return Some(plan);
             }
-            Head::Partial if self.held.len() < REQUEST_HEAD => return None,
+            Head::Partial if self.held.len() < REQUEST_HEAD => {
+                visitor.requests.set(visitor.requests.get() - 1);
+                return None;
+            }
             Head::Bad => 400,
             _ => 431,
         };
         // Nobody knows where the next request would start.
         (self.held, self.coming, self.chunked) = (Part::EMPTY, Coming::Left(0), None);
         (self.keep_alive, self.lingers) = (false, true);
-        Some(Plan::refuse(status))
+        Some(Plan::refuse(setup, visitor, status))
     }
 
     /// The next part of the request's body, or none at the end.
@@ -175,8 +200,10 @@ impl Client {
             }
         }
         self.end_head(&mut head);
+        let length = head.len() as u64;
         self.frame(&mut head, &mut first, last);
-        here().limit(STEP_TIME);
+        self.sent = ((head.len() + first.len()) as u64, length);
+        limit(self.times.send);
         if first.len() <= SMALL || first.has_room(head.len()) {
             first.prepend(&head);
             return self.socket.send(first, false).await;
@@ -192,6 +219,7 @@ impl Client {
         if !line.is_empty() {
             part.prepend(&line);
         }
+        self.sent.0 += part.len() as u64;
         self.push(part).await
     }
 
@@ -212,11 +240,11 @@ impl Client {
     async fn push(&mut self, mut part: Part) -> io::Result<()> {
         while part.len() > STEP {
             let (piece, rest) = part.split(STEP);
-            here().limit(STEP_TIME);
+            limit(self.times.send);
             self.socket.send(piece, true).await?;
             part = rest;
         }
-        here().limit(STEP_TIME);
+        limit(self.times.send);
         self.socket.send(part, false).await
     }
 
@@ -224,6 +252,7 @@ impl Client {
     pub async fn start_tunnel(&mut self, mut head: Text, mut first: Part) -> io::Result<Part> {
         self.keep_alive = false;
         head.extend_from_slice(b"\r\n");
+        self.sent = ((head.len() + first.len()) as u64, head.len() as u64);
         first.prepend(&head);
         self.socket.send(first, false).await?;
         Ok(mem::replace(&mut self.held, Part::EMPTY))
@@ -237,11 +266,25 @@ impl Client {
     /// Sends the start of a long answer, and the rest right from the connection it comes from.
     pub async fn pump(&mut self, mut head: Text, mut start: Part, from: &Socket, left: u64) -> io::Result<()> {
         self.end_head(&mut head);
+        self.sent = ((head.len() + start.len()) as u64 + left, head.len() as u64);
         start.prepend(&head);
         drop(head);
+        self.pour(start, Source::Socket(from), left).await
+    }
+
+    /// Sends the head of an answer, and a part of a file.
+    pub async fn send_file(&mut self, mut head: Text, file: RawFd, range: Range<u64>) -> io::Result<()> {
+        self.end_head(&mut head);
+        let left = range.end - range.start;
+        self.sent = (head.len() as u64 + left, head.len() as u64);
+        self.pour(head.into(), Source::File(file, range.start), left).await
+    }
+
+    async fn pour(&mut self, start: Part, from: Source<'_>, left: u64) -> io::Result<()> {
         self.socket.flush().await?;
         self.socket.send_now(start);
-        socket::pump(from, &self.socket, &mut Some(left), || here().limit(STEP_TIME)).await
+        let time = self.times.send;
+        socket::pump(from, &self.socket, &mut Some(left), || limit(time)).await
     }
 
     /// Writes what the client has to know about the connection, and the empty line.
@@ -260,14 +303,14 @@ impl Client {
 
     /// Reads what nobody wanted of the request's body, so that the connection can go on.
     pub async fn finish(&mut self) -> io::Result<()> {
-        here().limit(STEP_TIME);
+        limit(self.times.body);
         while self.keep_alive && !self.body().await?.is_empty() {}
         Ok(())
     }
 
     /// Ends the connection, after the client had time to read the answer. Whoever still sends would otherwise lose it.
     async fn leave(&mut self) -> io::Result<()> {
-        here().limit(STEP_TIME);
+        limit(self.times.send);
         self.socket.flush().await?;
         if !self.lingers {
             return Ok(());

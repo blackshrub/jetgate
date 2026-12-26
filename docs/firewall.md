@@ -60,13 +60,26 @@ Where versions 2 and 3 of ModSecurity differ, the firewall follows version 2, fo
 the stricter of the two. One difference matters for rules of your own: `^` and `$` stand for the start and the end of the
 whole value. ModSecurity 3 also matches them at every line.
 
-## To check your rules
+## Rules of your own
 
-This says if they load, and what is wrong with them:
+The OWASP rules are a part of the program, and every site has them without a line. A line with `rules` changes that for all sites, for
+one, or for a path:
 
-```sh
-cargo run --release -p firewall --example check rules/jetgate.conf
 ```
+rules on exceptions.conf   # the OWASP rules, and after them the file
+rules watch                # writes down what would be refused, and lets it pass
+rules own.conf             # only the file
+rules off
+```
+
+The files are written as for ModSecurity. This one leaves out a rule for one field of a form, and another one everywhere:
+
+```
+SecRuleUpdateTargetById 942100 "!ARGS:comment"
+SecRuleRemoveById 920350
+```
+
+A mistake in such a file stops the start, and the message names the line.
 
 ## Tests
 

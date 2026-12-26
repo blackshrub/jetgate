@@ -1,6 +1,7 @@
 //! The form of a configuration before anybody knows what it means: lines of words, and blocks of lines. Files of other servers are
 //! turned into the same form, so there is one place where a line gets its meaning.
 use std::{
+    collections::HashMap,
     fmt::{self, Write},
     fs,
     path::{Path, PathBuf},
@@ -485,8 +486,21 @@ pub fn distance(a: &str, b: &str) -> usize {
 
 /// The word that was probably meant.
 pub fn nearest<'a>(word: &str, all: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let near = all.into_iter().map(|known| (distance(word, known), known)).min()?;
+    // Letters are left out more often than they are mistaken for others. Of two that are equally near, the first is taken.
+    let has_all = |long: &str, short: &str| {
+        let mut letters = long.chars();
+        short.chars().all(|letter| letters.any(|c| c == letter))
+    };
+    let is_odd = |known: &str| !has_all(known, word) && !has_all(word, known);
+    let near = all.into_iter().map(|known| (distance(word, known), known)).min_by_key(|&(far, known)| (far, is_odd(known)))?;
     (near.0 <= 1 + word.len() / 4 && near.0 < near.1.len()).then_some(near.1)
+}
+
+/// Names that lie in no order, in one, so that everybody reads the same advice.
+pub fn sorted<V>(all: &HashMap<String, V>) -> Vec<&str> {
+    let mut all: Vec<&str> = all.keys().map(String::as_str).collect();
+    all.sort_unstable();
+    all
 }
 
 /// Remembers where blocks end, to say later which "}" is missing or too much.
