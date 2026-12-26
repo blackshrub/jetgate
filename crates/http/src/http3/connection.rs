@@ -87,7 +87,7 @@ struct Request {
     ended: bool,
     header: [u8; 16],
     filled: usize,
-    /// The part of a HEADERS frame that is there, when it came in pieces.
+    /// The part of a HEADERS frame that is there, when it came in pieces. It counts in the window of the connection.
     block: Vec<u8>,
     reading: Reading,
     /// Bytes of the frame that still have to come.
@@ -122,6 +122,8 @@ pub struct Connection {
     pub serial: u32,
     pub handshaking: bool,
     requests: Map<StreamId, Request>,
+    /// What the client may send before we take it, less the blocks of all requests. quinn does not know that we keep them.
+    window: i64,
     /// Streams with heads that have to leave although nothing more was sent.
     unflushed: Vec<StreamId>,
     readers: Vec<(StreamId, Reader)>,
@@ -143,13 +145,14 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn new(quic: quinn_proto::Connection, number: u32, serial: u32) -> Self {
+    pub fn new(quic: quinn_proto::Connection, number: u32, serial: u32, limits: &Limits) -> Self {
         Self {
             quic,
             number,
             serial,
             handshaking: true,
             requests: Map::default(),
+            window: limits.connection_window.into(),
             unflushed: Vec::new(),
             readers: Vec::new(),
             incoming: Incoming::default(),
@@ -257,7 +260,11 @@ impl Connection {
         match self.read(id, limits) {
             Ok(Item::Head(fields, length)) => {
                 let end = self.has_ended(id);
-                self.requests.entry(id).and_modify(|request| request.told = true);
+                if let Some(request) = self.requests.get_mut(&id) {
+                    request.told = true;
+                    // Up to here only we waited, for the rest of the head.
+                    request.reads = false;
+                }
                 handler.request(self.stream(id), self.quic.remote_address(), fields, length, end);
             }
             Ok(Item::Body(Body::Reset)) => return self.cancel(id, limits, handler),
@@ -374,15 +381,16 @@ impl Connection {
                     let part = request.rest.split_to(here);
                     request.took(here);
                     let whole = request.reading == Reading::Header;
-                    if !whole || !request.block.is_empty() {
-                        request.block.extend_from_slice(&part);
+                    if whole && request.block.is_empty() {
+                        return request.fields(qpack::decode(&part, limits.fields as usize)?, limits);
                     }
+                    request.block.extend_from_slice(&part);
                     if whole {
-                        let block = if request.block.is_empty() { &part[..] } else { &request.block };
-                        let fields = qpack::decode(block, limits.fields as usize)?;
-                        request.block = Vec::new();
-                        return request.fields(fields, limits);
+                        let block = std::mem::take(&mut request.block);
+                        resize(&mut self.quic, &mut self.window, (block.len() - part.len()) as i64);
+                        return request.fields(qpack::decode(&block, limits.fields as usize)?, limits);
                     }
+                    resize(&mut self.quic, &mut self.window, -(part.len() as i64));
                 }
             }
         }
@@ -480,7 +488,7 @@ impl Connection {
             if !request.ended {
                 let _ = self.quic.recv_stream(id).stop(Code::NoError.into());
             }
-            self.requests.remove(&id);
+            self.forget(id);
         }
         taken
     }
@@ -489,7 +497,16 @@ impl Connection {
     pub fn abort(&mut self, id: StreamId, code: Code) -> bool {
         let _ = self.quic.send_stream(id).reset(code.into());
         let _ = self.quic.recv_stream(id).stop(code.into());
-        self.requests.remove(&id).is_some_and(|request| request.told)
+        self.forget(id).is_some_and(|request| request.told)
+    }
+
+    /// The only way for a request to go, so that its part of the window comes back.
+    fn forget(&mut self, id: StreamId) -> Option<Request> {
+        let request = self.requests.remove(&id)?;
+        if !request.block.is_empty() {
+            resize(&mut self.quic, &mut self.window, request.block.len() as i64);
+        }
+        Some(request)
     }
 }
 
@@ -539,6 +556,15 @@ impl Request {
     }
 }
 
+fn resize(quic: &mut quinn_proto::Connection, window: &mut i64, by: i64) {
+    *window += by;
+    // The last piece can be larger than the room that was left.
+    quic.set_receive_window(VarInt::from_u32((*window).max(0) as u32));
+}
+
+/// The most that is taken from quinn at once. It joins small pieces to large ones, and what waits here is no longer in its window.
+const PIECE: usize = 4096;
+
 enum Piece {
     Bytes(Bytes),
     Nothing,
@@ -549,7 +575,7 @@ enum Piece {
 fn pull(quic: &mut quinn_proto::Connection, id: StreamId) -> Piece {
     let mut stream = quic.recv_stream(id);
     let Ok(mut chunks) = stream.read(true) else { return Piece::Reset };
-    match chunks.next(usize::MAX) {
+    match chunks.next(PIECE) {
         Ok(Some(chunk)) => Piece::Bytes(chunk.bytes),
         Ok(None) => Piece::End,
         Err(ReadError::Blocked) => Piece::Nothing,

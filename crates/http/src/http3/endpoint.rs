@@ -102,7 +102,9 @@ pub struct Endpoint {
 impl Endpoint {
     /// `secret` is the same for all workers, and best also after a restart: clients then hear at once that their connection is gone.
     /// The socket may not let the network split datagrams.
-    pub fn new(tls: Arc<rustls::ServerConfig>, limits: Limits, worker: u8, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
+    pub fn new(tls: Arc<rustls::ServerConfig>, mut limits: Limits, worker: u8, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
+        // Otherwise a head in pieces could wait for room that only its own end gives back.
+        limits.connection_window = limits.connection_window.max(limits.fields);
         let mut transport = TransportConfig::default();
         let idle = u32::try_from(limits.idle.as_millis()).unwrap_or(u32::MAX);
         transport
@@ -188,7 +190,7 @@ impl Endpoint {
                 if number >= self.connections.len() {
                     self.connections.resize_with(number + 1, || None);
                 }
-                self.connections[number] = Some(Box::new(Connection::new(quic, number as u32, self.serial)));
+                self.connections[number] = Some(Box::new(Connection::new(quic, number as u32, self.serial, &self.limits)));
                 self.settle(number, handler);
             }
             Err(error) => {

@@ -18,6 +18,7 @@ pub struct Limits {
     pub handshakes: usize,
     pub streams: u32,
     pub stream_window: u32,
+    /// What the server keeps for one client before it is read, also the heads that are not complete yet. At least `fields`.
     pub connection_window: u32,
     /// How much of the answers on one connection may wait for the client.
     pub send_window: u32,

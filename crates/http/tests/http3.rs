@@ -10,7 +10,7 @@ use quinn_proto::{
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
 
@@ -45,6 +45,23 @@ impl Handler for App {
     }
 }
 
+/// The same certificate for all tests, so that a client can go to the server of another one.
+static TLS: LazyLock<(Arc<rustls::ServerConfig>, ClientConfig)> = LazyLock::new(|| {
+    let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let key = made.signing_key.serialize_der().try_into().unwrap();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let versions = &[&rustls::version::TLS13];
+    let tls = rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions).unwrap();
+    let tls = tls.with_no_client_auth().with_single_cert(vec![made.cert.der().clone()], key).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(made.cert.der().clone()).unwrap();
+    let trust = rustls::ClientConfig::builder_with_provider(provider).with_protocol_versions(versions).unwrap();
+    let mut trust = trust.with_root_certificates(roots).with_no_client_auth();
+    trust.alpn_protocols = vec![b"h3".to_vec()];
+    let trust = quinn_proto::crypto::rustls::QuicClientConfig::try_from(trust).unwrap();
+    (Arc::new(tls), ClientConfig::new(Arc::new(trust)))
+});
+
 struct Pair {
     server: Endpoint,
     app: App,
@@ -62,43 +79,26 @@ struct Pair {
 }
 
 impl Pair {
+    /// A client that has its connection.
     fn new(limits: Limits, faults: u64) -> Self {
-        let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
-        let key = made.signing_key.serialize_der().try_into().unwrap();
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let versions = &[&rustls::version::TLS13];
-        let tls = rustls::ServerConfig::builder_with_provider(provider.clone()).with_protocol_versions(versions).unwrap();
-        let tls = tls.with_no_client_auth().with_single_cert(vec![made.cert.der().clone()], key).unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(made.cert.der().clone()).unwrap();
-        let trust = rustls::ClientConfig::builder_with_provider(provider).with_protocol_versions(versions).unwrap();
-        let mut trust = trust.with_root_certificates(roots).with_no_client_auth();
-        trust.alpn_protocols = vec![b"h3".to_vec()];
-        let trust = quinn_proto::crypto::rustls::QuicClientConfig::try_from(trust).unwrap();
-
-        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"client");
-        let mut client = quinn_proto::Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(key))), None, true, None);
-        let now = Instant::now();
-        let (handle, quic) = client.connect(now, ClientConfig::new(Arc::new(trust)), server_address(), "localhost").unwrap();
-        let server = Endpoint::new(Arc::new(tls), limits, 7, [1; 32]).unwrap();
-        let mut pair = Self {
-            server,
-            app: App::default(),
-            client,
-            handle,
-            quic,
-            lost: None,
-            got: HashMap::new(),
-            resets: HashMap::new(),
-            now,
-            faults,
-        };
+        let mut pair = Self::connect(limits, faults);
         pair.run();
         assert!(!pair.quic.is_handshaking());
         // The control stream with empty settings.
         let control = pair.quic.streams().open(Dir::Uni).unwrap();
         pair.quic.send_stream(control).write(&[0, 4, 0]).unwrap();
         pair
+    }
+
+    /// A client that is about to send its first datagram.
+    fn connect(limits: Limits, faults: u64) -> Self {
+        let (tls, trust) = &*TLS;
+        let key = aws_lc_rs::hmac::Key::new(aws_lc_rs::hmac::HMAC_SHA256, b"client");
+        let mut client = quinn_proto::Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(key))), None, true, None);
+        let now = Instant::now();
+        let (handle, quic) = client.connect(now, trust.clone(), server_address(), "localhost").unwrap();
+        let server = Endpoint::new(tls.clone(), limits, 7, [1; 32]).unwrap();
+        Self { server, app: App::default(), client, handle, quic, lost: None, got: HashMap::new(), resets: HashMap::new(), now, faults }
     }
 
     fn chance(&mut self, one_in: u64) -> bool {
@@ -401,6 +401,80 @@ fn broken_rules() {
     assert_eq!(pair.server.body(stream), Body::Reset);
     pair.run();
     assert_eq!((pair.code(), pair.heard()), (Some(0x105), vec![Heard::Reset(other)]));
+}
+
+/// A GET with a long cookie. The whole frame has `size` bytes and four more.
+fn long_get(size: usize) -> Vec<u8> {
+    let cookie = size - 16 - 5;
+    let mut head = vec![1, 0x80, 0, (size >> 8) as u8, size as u8];
+    head.extend_from_slice(&GET[2..]);
+    // Index 5 is the name `cookie`, and the length follows in base 128 from the part that did not fit into 7 bits.
+    head.extend_from_slice(&[0x55, 0x7f, (cookie - 127) as u8 | 0x80, ((cookie - 127) >> 7) as u8 | 0x80, ((cookie - 127) >> 14) as u8]);
+    head.resize(size + 5, b'a');
+    head
+}
+
+#[test]
+fn heads_in_pieces_count_in_the_window() {
+    let limits = Limits { connection_window: 100_000, head: Duration::from_secs(3), ..Limits::default() };
+    let mut pair = Pair::new(limits, 0);
+    let head = long_get(20_000);
+    let mut open: Vec<_> = (0..50).map(|_| (pair.ask(b"", false), 0)).collect();
+    let mut total = 0;
+    for _ in 0..5 {
+        for (id, sent) in &mut open {
+            let taken = pair.quic.send_stream(*id).write(&head[*sent..15_000]).unwrap_or(0);
+            *sent += taken;
+            total += taken;
+        }
+        pair.run();
+    }
+    // The first bytes of each frame are not kept, and one piece may come on top.
+    assert!((100_000..102_000).contains(&total), "{total}");
+    assert_eq!((pair.heard(), pair.code()), (vec![], None));
+    // The server gives them up after a while. Then there is room again, and a head may still come in pieces.
+    for _ in 0..40 {
+        pair.now += Duration::from_millis(100);
+        pair.quic.ping();
+        pair.run();
+    }
+    assert_eq!(pair.resets.get(&open[0].0), Some(&0x107));
+    for _ in 0..20 {
+        let id = pair.ask(&head[..15_000], false);
+        pair.run();
+        pair.say(id, &head[15_000..], true);
+        let (stream, fields, ..) = pair.request();
+        assert_eq!(fields.get(b"cookie").map(<[u8]>::len), Some(20_000 - 21));
+        pair.server.respond(stream, 204, NONE, true);
+    }
+}
+
+#[test]
+fn one_head_always_fits_into_the_window() {
+    let mut pair = Pair::new(Limits { connection_window: 1000, ..Limits::default() }, 0);
+    let head = long_get(30_000);
+    let id = pair.ask(&head[..29_000], false);
+    pair.run();
+    pair.say(id, &head[29_000..], true);
+    assert_eq!(pair.request().1.get(b"cookie").map(<[u8]>::len), Some(30_000 - 21));
+}
+
+#[test]
+fn many_heads_at_once() {
+    // As a browser does for a page with many parts, also when the network is bad.
+    for faults in 0..=8 {
+        let mut pair = Pair::new(Limits::default(), faults * 0x9e37_79b9);
+        let ids: Vec<_> = (0..100).map(|_| pair.ask(&long_get(4_000), true)).collect();
+        pair.run();
+        let heard = pair.heard();
+        assert_eq!(heard.len(), 100);
+        for event in heard {
+            let Heard::Request(stream, ..) = event else { panic!("{event:?}") };
+            pair.server.respond(stream, 204, NONE, true);
+        }
+        pair.run();
+        assert!(ids.iter().all(|&id| pair.frames(id) == [(1, vec![0, 0, 0xff, 1])]));
+    }
 }
 
 #[test]
