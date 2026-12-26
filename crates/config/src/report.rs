@@ -1,6 +1,6 @@
 //! Reads whatever configuration somebody has, and tells them how it is.
 use crate::{
-    load,
+    apache, load,
     model::{Answer, App, Area, Config, Fcgi, Site, To},
     nginx,
     tree::{self, Fix, Line, Problem, Sources},
@@ -17,6 +17,7 @@ use std::{
 pub enum Kind {
     Own,
     Nginx,
+    Apache,
 }
 
 /// A configuration that was read, and everything there is to say about it.
@@ -36,7 +37,16 @@ const SHOWN: usize = 12;
 /// The file that a folder begins with.
 fn first_file(path: &Path) -> PathBuf {
     let names = ["jetgate.conf", "nginx.conf", "angie.conf"];
-    names.iter().map(|name| path.join(name)).find(|file| file.is_file()).unwrap_or_else(|| path.to_path_buf())
+    names.iter().chain(&apache::MAINS).map(|name| path.join(name)).find(|file| file.is_file()).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// Apache has sections in angle brackets, and names that no other server has.
+fn is_apache(text: &str) -> bool {
+    let names = " serverroot servername serveralias documentroot rewriteengine loadmodule virtualhost directoryindex proxypass customlog ";
+    text.lines().map(str::trim).filter(|line| !line.starts_with('#') && !line.ends_with([';', '{'])).any(|line| {
+        let first = line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+        line.starts_with('<') && line.ends_with('>') || !first.is_empty() && names.contains(&format!(" {first} "))
+    })
 }
 
 /// nginx puts its sites into blocks named "server", and ends its lines with a semicolon.
@@ -77,11 +87,12 @@ pub fn check(path: &Path) -> Checked {
     }
     // One look at the first file is enough: nobody mixes two languages in a folder.
     let text = std::fs::read(&files[0]).map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
-    if is_nginx(&text) {
-        new.kind = Kind::Nginx;
-        match nginx::read(&mut new.sources, &start) {
+    if is_apache(&text) || is_nginx(&text) {
+        new.kind = if is_apache(&text) { Kind::Apache } else { Kind::Nginx };
+        let is_apache = new.kind == Kind::Apache;
+        match if is_apache { apache::read(&mut new.sources, &start) } else { nginx::read(&mut new.sources, &start) } {
             Ok(lines) => {
-                let said = nginx::translate(&lines);
+                let said = if is_apache { apache::translate(&lines) } else { nginx::translate(&lines) };
                 (new.lines, new.problems, new.notes) = (said.lines, said.problems, said.notes);
             }
             Err(problem) => new.problems.push(problem),
@@ -104,19 +115,31 @@ pub fn check(path: &Path) -> Checked {
         }
     }
     // What was not read is not missed here: one mistake should not look like many.
-    if new.problems.is_empty() || new.kind == Kind::Nginx && !new.lines.is_empty() {
+    if new.problems.is_empty() || new.kind != Kind::Own && !new.lines.is_empty() {
         match load::load(&new.lines) {
             // nginx starts with a site that never answers, and only warns.
-            Ok((config, notes)) if new.kind == Kind::Nginx || notes.is_empty() => {
+            Ok((config, notes)) if new.kind != Kind::Own || notes.is_empty() => {
                 new.config = Some(config);
                 new.notes.extend(notes);
             }
             Ok((_, notes)) => new.problems.extend(notes),
             Err(problems) if new.kind == Kind::Nginx => new.problems.extend(problems.into_iter().map(for_nginx)),
+            Err(problems) if new.kind == Kind::Apache => new.problems.extend(problems.into_iter().map(for_apache)),
             Err(problems) => new.problems.extend(problems),
         }
     }
     new
+}
+
+/// Who has a file of Apache open cannot write a line of ours there.
+fn for_apache(problem: Problem) -> Problem {
+    let fix = match problem.fix {
+        Fix::Add(..) | Fix::Line(_) | Fix::Here(_) => {
+            Fix::Do("Does Apache take this line? Then tell us: https://github.com/blackshrub/jetgate/issues".to_owned())
+        }
+        fix => fix,
+    };
+    Problem { fix, ..problem }
 }
 
 /// Who has a file of nginx open needs a line of nginx.
@@ -153,7 +176,7 @@ impl Checked {
         } else {
             self.mistakes(shown, &mut out);
         }
-        if self.kind == Kind::Nginx && !self.notes.is_empty() {
+        if self.kind != Kind::Own && !self.notes.is_empty() {
             self.not_needed(shown, &mut out);
         }
         if self.is_fine() {

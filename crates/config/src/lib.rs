@@ -1,6 +1,7 @@
 //! Reads the configuration of the server: its own language, and the files of other web servers.
 #![forbid(unsafe_code)]
 
+pub mod apache;
 pub mod glob;
 pub mod load;
 pub mod model;
