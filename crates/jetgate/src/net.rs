@@ -153,6 +153,7 @@ pub fn listeners_at(path: &Path, count: usize) -> io::Result<Vec<OwnedFd>> {
         Err(e) if is_left(&e) => std::fs::remove_file(path).and_then(|()| UnixListener::bind(path))?,
         listener => listener?,
     };
+    listener.set_nonblocking(true)?;
     // Whoever may use it is decided by the folder it lies in.
     std::fs::set_permissions(path, Permissions::from_mode(0o666))?;
     let first = OwnedFd::from(listener);

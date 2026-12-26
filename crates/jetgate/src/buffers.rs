@@ -37,7 +37,7 @@ impl Kind {
 }
 
 struct Pool {
-    /// Where the kernel finds the free ones.
+    /// Where the kernel finds the free ones. Without io_uring they are taken from its end.
     ring: *mut BufRingEntry,
     tail: u16,
     memory: *mut u8,
@@ -52,7 +52,8 @@ pub struct Buffers {
 }
 
 impl Buffers {
-    pub fn new(submitter: &Submitter) -> io::Result<Self> {
+    /// Without a ring that takes them, `next` and `take` do.
+    pub fn new(submitter: Option<&Submitter>) -> io::Result<Self> {
         let [short, long] = Kind::ALL.map(|kind| Pool::new(submitter, kind));
         let mut buffers = Self { pools: [short?, long?] };
         Kind::ALL.iter().for_each(|&kind| _ = buffers.grow(kind, FIRST));
@@ -76,6 +77,20 @@ impl Buffers {
         Lent { id, room: ROOM, start: self.pools[usize::from(id) / MOST].start(usize::from(id)), length }
     }
 
+    /// The free buffer that came back last: its number, its start and how much it takes.
+    pub fn next(&self, kind: Kind) -> Option<(u16, *mut u8, usize)> {
+        let pool = &self.pools[kind as usize];
+        let last = pool.tail.checked_sub(1)?;
+        // SAFETY: there is an entry for each free buffer, and there are never more than the ring has places.
+        let id = unsafe { (*pool.ring.add(usize::from(last))).bid() };
+        Some((id, pool.start(usize::from(id)), pool.size - ROOM))
+    }
+
+    /// Takes the buffer that `next` has shown.
+    pub fn take(&mut self, kind: Kind) {
+        self.pools[kind as usize].tail -= 1;
+    }
+
     /// Lets the kernel use a buffer again.
     pub fn give_back(&mut self, id: u16) {
         self.pools[usize::from(id) / MOST].give_back(usize::from(id));
@@ -83,7 +98,7 @@ impl Buffers {
 }
 
 impl Pool {
-    fn new(submitter: &Submitter, kind: Kind) -> io::Result<Self> {
+    fn new(submitter: Option<&Submitter>, kind: Kind) -> io::Result<Self> {
         let size = kind.size();
         let length = MOST * (size + size_of::<BufRingEntry>());
         // SAFETY: a new mapping. Its pages take memory once they are used, and the ring in it is as large as it is said to be.
@@ -97,7 +112,9 @@ impl Pool {
             libc::madvise(memory, length, libc::MADV_NOHUGEPAGE);
             let memory = memory.cast::<u8>();
             let ring = memory.add(MOST * size).cast::<BufRingEntry>();
-            submitter.register_buf_ring_with_flags(ring as u64, MOST as u16, kind as u16, 0)?;
+            if let Some(submitter) = submitter {
+                submitter.register_buf_ring_with_flags(ring as u64, MOST as u16, kind as u16, 0)?;
+            }
             Ok(Self { ring, tail: 0, memory, size, count: 0, returned: false })
         }
     }
