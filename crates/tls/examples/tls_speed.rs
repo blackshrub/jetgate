@@ -42,7 +42,7 @@ fn main() {
 
     println!("{:<34}{:>10}{:>12}{:>15}{:>26}", "handshakes, server side", "a second", "each", "first flight", "allocated");
     handshakes("full, P-256", &ecdsa, &fresh(browser), HandshakeKind::Full, 50);
-    handshakes("full, P-256, only X25519", &ecdsa, &fresh(older), HandshakeKind::Full, 50);
+    handshakes("full with X25519 only, P-256", &ecdsa, &fresh(older), HandshakeKind::Full, 50);
     handshakes("full, RSA 2048", &sites(&["rsa:2048"]), &fresh(browser), HandshakeKind::Full, 20);
     handshakes("full, Ed25519", &sites(&["ed25519"]), &fresh(browser), HandshakeKind::Full, 50);
     let returning = visitor(browser, Resumption::in_memory_sessions(8));
@@ -76,6 +76,8 @@ struct Cost {
 }
 
 impl Cost {
+    /// Never inlined, so that everything below it in a profile is the server's.
+    #[inline(never)]
     fn of<T>(&mut self, call: impl FnOnce() -> T) -> T {
         let before = (ALLOCATIONS.load(Relaxed), ALLOCATED.load(Relaxed), HELD.load(Relaxed));
         COUNTING.store(true, Relaxed);
