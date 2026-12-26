@@ -166,6 +166,22 @@ fn what_stays_out_is_said_once_for_each_name() {
              Put both into one file: cat /etc/ssl/example.pem /etc/ssl/chain.pem > /etc/ssl/example.pem.full. \
              Write that file as SSLCertificateFile, and take out this line.\n\n1 mistake in 1 file",
         ),
+        (
+            "CustomLog /var/log/httpd/example.log combined env=!dontlog",
+            "4:51: \"env=!dontlog\" picks the requests for this log, and this version cannot do that yet, so all of them would be in it\n  4 |     CustomLog /var/log/httpd/example.log combined env=!dontlog\n    |                                                   ^^^^^^^^^^^^\n  Take out env=!dontlog if the log may have every request.\n\n1 mistake in 1 file",
+        ),
+        (
+            "CustomLog /var/log/httpd/example.log \"%h %{TRACE}e\"",
+            "4:46: jetgate has nothing that it could write for %{TRACE}e in a log\n  4 |     CustomLog /var/log/httpd/example.log \"%h %{TRACE}e\"\n    |                                              ^^^^^^^^^\n  Take %{TRACE}e out of the format, or write - in its place so that the others keep theirs.\n\n1 mistake in 1 file",
+        ),
+        (
+            "CustomLog /var/log/httpd/example.log comon",
+            "4:42: no LogFormat has the name \"comon\", so every line of this log would only say \"comon\"\n  4 |     CustomLog /var/log/httpd/example.log comon\n    |                                          ^^^^^\n  Write one of these names: CLF, combined, common, vhost_combined\n\n1 mistake in 1 file",
+        ),
+        (
+            "CustomLog \"|/usr/bin/logger -t httpd\" combined",
+            "4:15: jetgate writes logs only into files, so nothing would get to \"/usr/bin/logger -t httpd\"\n  4 |     CustomLog \"|/usr/bin/logger -t httpd\" combined\n    |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  Write a file here, such as /var/log/apache2/access.log, and let the program read that file.\n\n1 mistake in 1 file",
+        ),
     ];
     for (number, (line, said)) in cases.into_iter().enumerate() {
         let text =
@@ -336,4 +352,48 @@ fn a_site_that_does_more_than_send_people_to_https_stays() {
     let part = "RewriteEngine on\nRewriteCond %{REQUEST_URI} !^/api/\nRewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R,L]";
     let (folder, checked) = folder("way-part", &[("httpd.conf", &with_https(one, part))]);
     assert!(checked.report(&folder, true).contains("cannot translate \"RewriteCond %{REQUEST_URI} !^/api/\" yet"));
+}
+
+#[test]
+fn a_site_with_its_own_logs_leaves_those_above_it() {
+    let (lines, notes) = said(
+        "logs",
+        "ServerRoot /etc/httpd\nListen 80\nErrorLog logs/error_log\nLogLevel warn\n\
+         LogFormat \"%h %l %u %t \\\"%r\\\" %>s %O \\\"%{Referer}i\\\" \\\"%{User-Agent}i\\\"\" combined\n\
+         LogFormat \"%h %l %u %t \\\"%r\\\" %>s %b\" common\nLogFormat \"%{Referer}i -> %U\" referer\n\
+         LogFormat \"{ \\\"at\\\": \\\"%{%Y-%m-%d}t %{%T}t\\\", \\\"by\\\": \\\"%{X-Forwarded-For}i\\\", \\\"took\\\": %D, \\\"%%\\\": \\\"%v:%p%q\\\" }\" json\n\
+         CustomLog logs/access_log common\n\
+         <VirtualHost *:80>\n    ServerName example.com\n    DocumentRoot /var/www/example\n    \
+         CustomLog /var/log/httpd/example.log combined\n    CustomLog /var/log/httpd/example.json JSON\n    \
+         CustomLog /var/log/httpd/tls.log \"%t %a %{SSL_PROTOCOL}x %{SSL_CIPHER}x \\\"%m %U %H\\\" %{sid}C %{Content-Type}o\"\n</VirtualHost>\n\
+         <VirtualHost *:80>\n    ServerName example.org\n    DocumentRoot /var/www/org\n</VirtualHost>\n\
+         <VirtualHost *:80>\n    ServerName example.net\n    DocumentRoot /var/www/net\n    LogFormat \"%V %>s\" common\n    \
+         CustomLog \"|/usr/bin/rotatelogs -l -n 5 /var/log/httpd/net.%Y-%m-%d.log 86400\" common\n    \
+         CustomLog \"|/usr/sbin/cronolog /var/log/httpd/%Y/%m/all.log\" combined\n    TransferLog logs/net_log\n</VirtualHost>\n\
+         <VirtualHost *:80>\n    ServerName quiet.example.net\n    DocumentRoot /var/www/net\n    CustomLog /dev/null common\n</VirtualHost>\n",
+    );
+    assert_eq!(
+        lines,
+        "log-format common \"{client} - {user} [{time}] \\\"{request}\\\" {status} {sent.body}\"\n\
+         log-format json \"\\{ \\\"at\\\": \\\"{time.iso}\\\", \\\"by\\\": \\\"{header.x-forwarded-for}\\\", \\\"took\\\": {seconds}, \
+         \\\"%\\\": \\\"{site}:{port}{?query}\\\" }\"\n\
+         log-format custom_1 \"[{time}] {client} {tls} {tls.cipher} \\\"{method} {path} {protocol}\\\" {cookie.sid} {answer.content-type}\"\n\
+         log-format common_2 \"{host} {status}\"\nlog /etc/httpd/logs/access_log common\n\n\
+         http://example.com, http://* {\n    log off\n    log /var/log/httpd/example.log\n    log /var/log/httpd/example.json json\n    \
+         log /var/log/httpd/tls.log custom_1\n    files /var/www/example\n}\n\n\
+         http://example.org {\n    files /var/www/org\n}\n\n\
+         http://example.net {\n    log off\n    log /var/log/httpd/net.log common_2\n    log /var/log/httpd/all.log\n    \
+         log /etc/httpd/logs/net_log common\n    files /var/www/net\n}\n\n\
+         http://quiet.example.net {\n    log off\n    files /var/www/net\n}\n"
+    );
+    assert_eq!(
+        notes,
+        [
+            "%{%Y-%m-%d}t becomes {time.iso}, which looks like 2026-12-31T23:59:59+00:00",
+            "%D is in seconds here, and Apache writes microseconds",
+            "this log goes straight into /var/log/httpd/net.log, without /usr/bin/rotatelogs. A later version of jetgate keeps logs short by itself",
+            "this log goes straight into /var/log/httpd/all.log, without /usr/sbin/cronolog. A later version of jetgate keeps logs short by itself",
+            "jetgate writes its messages where the system collects them: ErrorLog, LogLevel",
+        ]
+    );
 }

@@ -8,6 +8,7 @@ use crate::{
 use std::collections::HashSet;
 
 mod https;
+mod logs;
 mod paths;
 
 /// What this version cannot translate yet, and what each group decides.
@@ -98,10 +99,6 @@ const LATER: &[(&str, &[&str])] = &[
     (
         "It changes what visitors get or what the logs say, so nothing goes on without it",
         &[
-            "ErrorLog",
-            "CustomLog",
-            "TransferLog",
-            "LogFormat",
             "Header",
             "RequestHeader",
             "ExpiresActive",
@@ -122,14 +119,17 @@ const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparet
     serverlimit maxrequestworkers maxclients maxconnectionsperchild maxrequestsperchild maxmemfree asyncrequestworkerfactor \
     keepalive keepalivetimeout maxkeepaliverequests user group mutex pidfile scoreboardfile defaultruntimedir coredumpdirectory \
     listenbacklog acceptfilter enablesendfile enablemmap loadmodule loadfile serveradmin serversignature servertokens \
-    usecanonicalname usecanonicalphysicalport hostnamelookups loglevel traceenable accessfilename extendedstatus rewriteengine \
+    usecanonicalname usecanonicalphysicalport hostnamelookups traceenable accessfilename extendedstatus rewriteengine \
     typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote ";
 
 /// What `translate` looks at in its own places.
-const DONE: &str = " directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
+const DONE: &str = " customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
      virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
     sslcertificatekeyfile sslcertificatechainfile define undefine ";
+
+/// What is about the messages of the server itself.
+const MESSAGES: &str = " errorlog errorlogformat loglevel ";
 
 fn is_in(list: &str, name: &str) -> bool {
     list.split_ascii_whitespace().any(|word| word == name)
@@ -170,6 +170,9 @@ pub struct Sites<'a> {
     told: HashSet<String>,
     by_itself: Vec<At>,
     for_tls: Vec<At>,
+    messages: Vec<At>,
+    /// The lines `log-format` that go above the sites.
+    formats: Vec<Line>,
 }
 
 /// The lines with this name.
@@ -210,7 +213,16 @@ fn name(from: &Word) -> Word {
 
 impl<'a> Sites<'a> {
     pub fn new(sources: &'a Sources, main: &'a [Line]) -> Self {
-        Self { said: Translated::default(), sources, main, told: HashSet::new(), by_itself: Vec::new(), for_tls: Vec::new() }
+        Self {
+            said: Translated::default(),
+            sources,
+            main,
+            told: HashSet::new(),
+            by_itself: Vec::new(),
+            for_tls: Vec::new(),
+            messages: Vec::new(),
+            formats: Vec::new(),
+        }
     }
 
     /// A name as the user wrote it. The lines only have it in small letters.
@@ -383,6 +395,8 @@ impl<'a> Sites<'a> {
         }
         if is_in(BY_ITSELF, name) {
             self.by_itself.push(line.at());
+        } else if is_in(MESSAGES, name) {
+            self.messages.push(line.at());
         } else if name.starts_with("ssl") && !LATER.iter().any(|(_, names)| names.iter().any(|one| one.eq_ignore_ascii_case(name))) {
             self.for_tls.push(line.at());
         } else if name == "ifmodule" {
@@ -443,11 +457,13 @@ impl<'a> Sites<'a> {
             }
             sites.push(Line { words: names, block: Some(lines), remarks: host.line.remarks.clone() });
         }
-        self.said.lines = top;
+        self.said.lines = self.formats();
+        self.said.lines.extend(top);
         self.said.lines.extend(sites);
         for (lines, why) in [
             (std::mem::take(&mut self.by_itself), "jetgate does this by itself or has no use for it"),
             (std::mem::take(&mut self.for_tls), "TLS is safe here without these lines"),
+            (std::mem::take(&mut self.messages), "jetgate writes its messages where the system collects them"),
         ] {
             let mut names: Vec<_> = lines.iter().map(|at| self.spelled(*at)).collect();
             names.sort_unstable();
@@ -460,6 +476,7 @@ impl<'a> Sites<'a> {
 
     /// The lines that mean the same above the sites and in one of them.
     fn settings(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
+        self.logs(lines, out);
         self.pages(lines, out);
         for line in lines {
             self.other(line);

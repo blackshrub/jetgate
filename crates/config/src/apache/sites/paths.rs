@@ -87,7 +87,7 @@ impl<'a> Sites<'a> {
     }
 
     /// Lines above the sites count for every site, but one word about them is enough.
-    fn once(&mut self, at: At, text: String, fix: Option<&str>) {
+    pub(super) fn once(&mut self, at: At, text: String, fix: Option<&str>) {
         if self.is_new(&format!("{at:?} {text}")) {
             match fix {
                 Some(fix) => self.wrong(at, text, fix),
