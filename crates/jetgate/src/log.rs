@@ -25,6 +25,15 @@ impl Log {
     }
 }
 
+/// What to say about a log that cannot be written.
+pub fn trouble(path: &Path, error: &io::Error) -> String {
+    let cure = match (error.kind(), path.parent()) {
+        (io::ErrorKind::NotFound, Some(folder)) => format!("Make its folder first: mkdir -p {}", folder.display()),
+        _ => "Let the user that runs jetgate write there, or write another path".to_owned(),
+    };
+    format!("the log {} cannot be written: {error}. {cure}", path.display())
+}
+
 /// What a worker has not written yet, for each log.
 #[derive(Default)]
 pub struct Lines(RefCell<Vec<Vec<u8>>>);

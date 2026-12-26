@@ -4,6 +4,7 @@ use crate::{
     model::{Answer, App, Area, Config, Fcgi, Site, To},
     nginx,
     tree::{self, Fix, Line, Problem, Sources},
+    value::{NAMED_VALUES, VALUES},
 };
 use std::{
     collections::BTreeMap,
@@ -29,6 +30,9 @@ pub struct Checked {
     pub notes: Vec<Problem>,
     pub config: Option<Config>,
 }
+
+/// Where lines come from that stand on the command line.
+const GIVEN: &str = "-g";
 
 /// How many different problems and sites fit on a screen.
 const SHOWN: usize = 12;
@@ -65,19 +69,25 @@ fn files_of(folder: &Path) -> Vec<PathBuf> {
 }
 
 /// Reads a configuration in our own words that lies in no file.
-pub fn check_text(name: &str, text: String) -> Checked {
+pub fn check_text(name: &str, text: String, given: &str) -> Checked {
     let mut new = Checked::new();
     let number = new.sources.add(Path::new(name), text);
     match tree::parse(&new.sources, number) {
         Ok(lines) => new.lines = lines,
         Err(problem) => new.problems.push(problem),
     }
+    new.begin_with(given, Path::new("."));
     new.load();
     new
 }
 
 /// Reads a file, or a folder of them.
 pub fn check(path: &Path) -> Checked {
+    check_with(path, "")
+}
+
+/// The same, with lines that count before the first one of the file. They are in its language.
+pub fn check_with(path: &Path, given: &str) -> Checked {
     let mut new = Checked::new();
     let start = if path.is_dir() { first_file(path) } else { path.to_path_buf() };
     let files = if start.is_dir() { files_of(&start) } else { vec![start.clone()] };
@@ -114,6 +124,7 @@ pub fn check(path: &Path) -> Checked {
             }
         }
     }
+    new.begin_with(given, if path.is_dir() { path } else { path.parent().unwrap_or(Path::new(".")) });
     new.load();
     new
 }
@@ -141,6 +152,39 @@ pub fn count(number: usize, one: &str) -> String {
 impl Checked {
     fn new() -> Self {
         Self { sources: Sources::default(), kind: Kind::Own, lines: Vec::new(), problems: Vec::new(), notes: Vec::new(), config: None }
+    }
+
+    fn begin_with(&mut self, given: &str, base: &Path) {
+        if given.is_empty() {
+            return;
+        }
+        let number = self.sources.add(Path::new(GIVEN), given.to_owned());
+        let lines = match self.kind {
+            Kind::Own => tree::parse(&self.sources, number).and_then(|lines| load::include(&mut self.sources, lines, base, 0)),
+            Kind::Nginx => nginx::parse(&self.sources, number).and_then(|lines| {
+                let mut all = Vec::new();
+                nginx::include(&mut self.sources, lines, base, 0, &mut all)?;
+                let said = nginx::translate_main(&all);
+                self.problems.extend(said.problems);
+                self.notes.splice(0..0, said.notes);
+                Ok(said.lines)
+            }),
+        };
+        match lines {
+            Ok(lines) => _ = self.lines.splice(0..0, lines),
+            Err(problem) => self.problems.push(problem),
+        }
+    }
+
+    /// The files that were read, each once, with what is in them.
+    pub fn files(&self) -> Vec<(&Path, &str)> {
+        let mut all: Vec<(&Path, &str)> = Vec::new();
+        for (number, path) in self.sources.paths().enumerate() {
+            if path != Path::new(GIVEN) && all.iter().all(|(known, _)| *known != path) {
+                all.push((path, self.sources.text(number as u32)));
+            }
+        }
+        all
     }
 
     fn load(&mut self) {
@@ -171,18 +215,18 @@ impl Checked {
         if self.is_fine() {
             self.sites(path, shown, &mut out);
         } else {
-            self.mistakes(shown, &mut out);
+            self.mistakes(path, shown, &mut out);
         }
         if self.kind == Kind::Nginx && !self.notes.is_empty() {
             self.not_needed(shown, &mut out);
         }
         if self.is_fine() {
-            out.push_str("\nPut it to work with: jetgate reload\n");
+            let _ = writeln!(out, "\nStart it with: jetgate {}", path.display());
         }
         out
     }
 
-    fn mistakes(&self, shown: usize, out: &mut String) {
+    fn mistakes(&self, path: &Path, shown: usize, out: &mut String) {
         // The same mistake in many files is one thing to think about.
         let mut kinds: Vec<(&Problem, Vec<&Problem>)> = Vec::new();
         let mut sorted: Vec<&Problem> = self.problems.iter().collect();
@@ -214,12 +258,12 @@ impl Checked {
             let _ = write!(out, " in {}", count(files.len(), "file"));
         }
         out.push_str(". jetgate does not start like this. If it is running, it goes on as before.\n");
-        out.push_str("Change the lines above, then look again with: jetgate check\n");
+        let _ = writeln!(out, "Change the lines above, then look again with: jetgate check {}", path.display());
     }
 
     fn sites(&self, path: &Path, shown: usize, out: &mut String) {
         let Some(config) = &self.config else { return };
-        let files = self.sources.paths().count();
+        let files = self.files().len();
         let _ = writeln!(out, "{} is fine: {} in {}.\n", path.display(), count(config.sites.len(), "site"), count(files, "file"));
         let rows: Vec<[String; 3]> = config.sites.iter().enumerate().map(|(number, site)| row(config, number, site)).collect();
         let widths = [0, 1].map(|column| rows.iter().take(shown).map(|row| row[column].chars().count()).max().unwrap_or(0));
@@ -419,14 +463,24 @@ fn limit_text(limit: &crate::model::Limit) -> String {
 
 /// Every word of our language with an example, for those who look for one.
 pub fn words(wanted: Option<&str>) -> String {
+    list("words", crate::words::LINES.iter().map(|(name, _, example, about)| (*name, (*example).to_owned(), *about)), wanted)
+}
+
+/// Every value that can stand in braces, laid out in the same way.
+pub fn values(wanted: Option<&str>) -> String {
+    let all = VALUES.iter().map(|(name, _, about)| (*name, *about)).chain(NAMED_VALUES.iter().copied());
+    list("values", all.map(|(name, about)| (name, format!("{{{name}}}"), about)), wanted.map(|name| name.trim_matches(['{', '}'])))
+}
+
+fn list(what: &str, all: impl Iterator<Item = (&'static str, String, &'static str)>, wanted: Option<&str>) -> String {
     let mut out = String::new();
-    for (name, _, example, about) in crate::words::LINES {
+    for (name, example, about) in all {
         if wanted.is_none_or(|wanted| name.contains(wanted) || about.to_lowercase().contains(&wanted.to_lowercase())) {
             let _ = writeln!(out, "{about}\n    {}\n", example.replace('\n', "\n    "));
         }
     }
     if out.is_empty() {
-        let _ = writeln!(out, "Nothing here has to do with \"{}\". All words: jetgate words", wanted.unwrap_or_default());
+        let _ = writeln!(out, "Nothing here has to do with \"{}\". All {what}: jetgate {what}", wanted.unwrap_or_default());
     }
     out
 }

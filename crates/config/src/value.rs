@@ -98,6 +98,16 @@ values! {
     "process" Process "The number of the process.",
 }
 
+/// Those that go on with a name or are a number, each with an example.
+pub const NAMED_VALUES: &[(&str, &str)] = &[
+    ("header.user-agent", "A header of the request."),
+    ("cookie.session", "A cookie. Its name is written exactly as it is."),
+    ("query.page", "A field of the query. Its name is written exactly as it is."),
+    ("answer.content-type", "A header of the answer."),
+    ("app.header.content-type", "A header of the application's answer."),
+    ("1", "What the first group of the pattern has matched, and so on up to {9}."),
+];
+
 /// Finds the value that a name stands for. `known` gives those that the configuration has made itself.
 pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value> {
     if let Some((_, value, _)) = VALUES.iter().find(|(known, ..)| *known == name) {
@@ -248,6 +258,13 @@ impl fmt::Debug for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn examples_are_values() {
+        for (name, _) in NAMED_VALUES {
+            assert!(value(name, &|_| None).is_some(), "{name}");
+        }
+    }
 
     #[test]
     fn reads_what_is_to_be_filled_in() {

@@ -10,7 +10,7 @@ jetgate.conf is fine: 2 sites in 1 file.
   example.com, www.example.com  https      files /var/www
   localhost:8080                http:8080  app :3000
 
-Put it to work with: jetgate reload
+Start it with: jetgate jetgate.conf
 
 === a word with a typing mistake
 example.com {
@@ -24,7 +24,7 @@ jetgate.conf:2:5: there is no line "flies"
     |     files /var/www
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a line of nginx in a file of ours
 localhost {
@@ -45,7 +45,7 @@ jetgate.conf:2:5: "location" is a line of nginx. jetgate has other words for it
     |     }
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a line of Caddy
 example.com {
@@ -59,7 +59,7 @@ jetgate.conf:2:5: "reverse_proxy" has another name here: app
     |     app 127.0.0.1:3000
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === something is missing behind the word
 example.com {
@@ -87,7 +87,7 @@ jetgate.conf:4:5: "timeout" needs a time
     |     timeout answer 60s
 
 3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === an address without a port
 localhost {
@@ -101,7 +101,7 @@ jetgate.conf:2:9: "127.0.0.1" has no port, so nobody knows where the application
     |     app 127.0.0.1:3000
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a value that does not exist
 example.com {
@@ -116,7 +116,7 @@ jetgate.conf:3:27: there is no value {clinet}
     |     app-header X-Real-IP {client}
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a block without an end
 example.com {
@@ -132,7 +132,7 @@ jetgate.conf:3:5: this block has no end
     |     }
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === the brace stands in the next line
 example.com
@@ -144,7 +144,7 @@ jetgate.conf is fine: 1 site in 1 file.
 
   example.com  https  files /var/www
 
-Put it to work with: jetgate reload
+Start it with: jetgate jetgate.conf
 
 === a brace too many
 example.com {
@@ -158,7 +158,7 @@ jetgate.conf:4:1: this "}" closes nothing
   Delete it. The block that begins in line 1 has ended in line 3 already.
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a block that nobody has written
 example.com {
@@ -173,7 +173,7 @@ jetgate.conf:3:16: there is no block @app in this site
     |     @app app 127.0.0.1:3000
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a name without a certificate
 https://intern {
@@ -187,7 +187,7 @@ jetgate.conf:1:1: this site needs a certificate of its own. Nobody gives one for
     |     certificate /etc/ssl/intern.pem /etc/ssl/intern.key
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a line at the wrong place
 example.com {
@@ -201,7 +201,7 @@ jetgate.conf:3:5: "workers" holds for the whole server, so it does not belong to
   Move this line out of the block, to the beginning of the file.
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === only lines and no site
 files /var/www
@@ -215,7 +215,7 @@ jetgate.conf:1:1: nobody knows which site this is for
     | }
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === nginx without a semicolon
 server {
@@ -231,7 +231,7 @@ nginx.conf:3:17: a semicolon is missing at the end of this line
     |     server_name example.com;
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check nginx.conf
 
 === nginx without a semicolon before a brace
 server {
@@ -248,7 +248,7 @@ nginx.conf:4:20: a semicolon is missing at the end of this line
     |         proxy_pass http://127.0.0.1:3000;
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check nginx.conf
 
 === nginx with a typing mistake
 server {
@@ -273,7 +273,7 @@ nginx.conf:6:36: jetgate has no value $remote_adr
     |         proxy_set_header X-Real-IP $remote_addr;
 
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check nginx.conf
 
 === nginx with something that cannot be done yet
 server {
@@ -292,7 +292,7 @@ nginx.conf:5:5: jetgate cannot do "mirror" yet: requests are not copied to a sec
   1 more like this: nginx.conf:6
 
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check nginx.conf
 
 === nginx where somebody can do without it
 server {
@@ -310,7 +310,7 @@ nginx.conf is fine: 1 site in 1 file.
 
 Not needed here, because the server does it by itself: sendfile, tcp_nopush
 
-Put it to work with: jetgate reload
+Start it with: jetgate nginx.conf
 
 === every value has a unit
 example.com {
@@ -334,7 +334,7 @@ jetgate.conf:6:13: "expires" needs a time, or never, always or off
     |     expires 7d
 
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a word that was almost right
 example.com {
@@ -370,7 +370,7 @@ jetgate.conf:6:11: "allow" needs addresses like 10.0.0.0/8, or all, or private
     |     allow private
 
 4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === words of nginx for one line each
 example.com {
@@ -405,7 +405,7 @@ jetgate.conf:5:5: "return" is a line of nginx. jetgate has other words for it
     |     redirect https://example.org{uri}
 
 4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === words of Caddy and Apache
 example.com {
@@ -440,7 +440,7 @@ jetgate.conf:5:5: "basic_auth" has another name here: login
     |     /admin login /etc/jetgate/users
 
 4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === two answers in one block
 example.com {
@@ -456,7 +456,7 @@ jetgate.conf:3:5: "app" answers here already, and only one can
   The other one: jetgate.conf:2
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a path in the wrong block
 example.com {
@@ -473,7 +473,7 @@ jetgate.conf:4:9: this is never reached, because the block around it only gets p
     |         /shop/cart/* app 127.0.0.1:4000
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a path twice
 example.com {
@@ -489,7 +489,7 @@ jetgate.conf:4:5: there is a block for this path already
   The other one: jetgate.conf:3
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a star in the middle
 example.com {
@@ -504,7 +504,7 @@ jetgate.conf:3:5: a star may only stand at the end of a path. Anything else is a
     |     ~ ^/users/[^/]+/avatar$ app 127.0.0.1:3000
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a pattern that cannot be read
 example.com {
@@ -519,7 +519,7 @@ jetgate.conf:3:7: this pattern cannot be read: unclosed group
     |     ~ ^/(old|new/.*) app 127.0.0.1:3000
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a path as a site
 /api/* {
@@ -537,7 +537,7 @@ jetgate.conf:1:1: "/api/*" is a path, and belongs into the block of a site
     | }
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a port that is none
 example.com:80a files /var/www
@@ -549,7 +549,7 @@ jetgate.conf:1:1: "80a" is not a port, which is a number up to 65535
     | example.com:80 files /var/www
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a site that does nothing
 example.com
@@ -561,7 +561,7 @@ jetgate.conf:1:1: nothing says what this site should do
     | example.com files /var/www
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === two sites with one name
 example.com files /var/www
@@ -574,7 +574,7 @@ jetgate.conf:2:1: "example.com" has a site on this port already. That one answer
   The other one: jetgate.conf:1
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === two groups with one name
 group shop { 10.0.0.5:8080 }
@@ -588,7 +588,7 @@ jetgate.conf:2:7: there is a group "shop" already, so nobody knows which one is 
     | group shop-2 { 10.0.0.6:8080 }
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a list without a comma
 example.com {
@@ -602,7 +602,7 @@ jetgate.conf:2:9: a comma is missing between these addresses
     |     app 10.0.0.5:8080, 10.0.0.6:8080
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a quotation without an end
 example.com {
@@ -616,7 +616,7 @@ jetgate.conf:2:17: this quotation mark is never closed
     |     respond 200 "Hello"
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a file that is not there
 include sites/shop.conf
@@ -628,7 +628,7 @@ jetgate.conf:1:9: there is no file /etc/jetgate/sites/shop.conf
   Create it, or delete this line.
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === nginx with a block that has no end
 server {
@@ -647,7 +647,7 @@ nginx.conf:3:5: this block has no end
     |     }
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check nginx.conf
 
 === nginx with a zone that nobody has made
 server {
@@ -663,7 +663,7 @@ nginx.conf:3:5: there is no zone "login", so nobody knows what is counted
     |     limit_req_zone $binary_remote_addr zone=login:10m rate=10r/s;
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check nginx.conf
 
 === nginx where a named block is missing
 server {
@@ -683,7 +683,7 @@ nginx.conf:5:24: there is no block @backend in this site
     |         }
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check nginx.conf
 
 === a word too many
 example.com {
@@ -725,7 +725,7 @@ jetgate.conf:6:23: "try" needs at its end a path that begins with /, a number li
     |     /old/* try {path} /index.html
 
 5 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === other small mistakes
 workers many
@@ -794,7 +794,7 @@ jetgate.conf:10:5: "group" holds for the whole server, so it does not belong to 
   Move this line out of the block, to the beginning of the file.
 
 9 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a word glued to a quotation
 example.com {
@@ -808,7 +808,7 @@ jetgate.conf:2:17: a space is missing after this quotation
     |     respond 200 "Hello" World
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 
 === an empty file
 
@@ -820,5 +820,5 @@ there is no site here, so nobody would get an answer
     | }
 
 1 mistake. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check
+Change the lines above, then look again with: jetgate check jetgate.conf
 

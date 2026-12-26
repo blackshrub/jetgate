@@ -167,8 +167,7 @@ example.com {
 }
 ```
 
-That is the whole file. The certificate comes from Let's Encrypt, and jetgate renews it. Visitors with `http://` are sent to
-`https://` and get HTTP/2 or HTTP/3. All it takes is that the name points to your server and that ports 80 and 443 are open. With
+That is the whole file. All it takes is that the name points to your server and that ports 80 and 443 are open. With
 `http://example.com` in the first line it works without a certificate.
 
 **Or keep the file you have.** `jetgate /etc/nginx` reads the configuration of nginx as it is, with every file it includes, and does the
@@ -179,6 +178,82 @@ without the line, or stops and names the file, the line, and what to write inste
 `rules watch`: jetgate then writes down what it would refuse and lets it pass. Files of nginx without rules of their own begin that way
 by themselves. Exceptions are written as for ModSecurity, for example `SecRuleRemoveById 942100`, in a file that you add with
 `rules on exceptions.conf`.
+
+## What you no longer write
+
+The five lines above get you the certificate from Let's Encrypt and its renewal, HTTP/1.1, HTTP/2 and HTTP/3, the way from `http://` to
+`https://`, post-quantum encryption, the headers that tell your application who is asking, and the OWASP rules in front of all of it.
+
+<details>
+<summary><b>The same for nginx takes 38 lines, and three more things beside them</b></summary>
+
+```nginx
+load_module modules/ngx_http_modsecurity_module.so;
+events {}
+http {
+    include mime.types;
+    modsecurity on;
+    modsecurity_rules_file /etc/nginx/modsec/main.conf;
+
+    server {
+        listen 80;
+        listen [::]:80;
+        server_name example.com;
+        location /.well-known/acme-challenge/ { root /var/www/certbot; }
+        location / { return 301 https://$host$request_uri; }
+    }
+
+    server {
+        listen 443 ssl;
+        listen [::]:443 ssl;
+        listen 443 quic reuseport;
+        listen [::]:443 quic reuseport;
+        http2 on;
+        server_name example.com;
+
+        ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+        ssl_protocols       TLSv1.2 TLSv1.3;
+        ssl_session_cache   shared:tls:10m;
+        ssl_ecdh_curve      X25519MLKEM768:X25519:prime256v1;
+        add_header          Alt-Svc 'h3=":443"; ma=86400' always;
+
+        root /var/www/example;
+        location /api/ {
+            proxy_pass http://127.0.0.1:3000;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+}
+```
+
+Beside it you need an nginx that has the ModSecurity module, the OWASP rules with their updates, and a program that gets the certificate,
+renews it, and has nginx load it. jetgate reads this file too, and tells you which of its lines you can leave out.
+
+</details>
+
+**Renewing by hand is over.** Let's Encrypt certificates last 90 days today, 64 days from February 2027 and
+[45 days a year later](https://letsencrypt.org/2025/12/02/from-90-to-45). jetgate asks the issuer when it is time, gets the new one and uses
+it at once. No restart, and no visitor loses the connection.
+
+**You see a mistake before your visitors do.** `jetgate check` reads the whole configuration, and says which line is wrong and what to write
+instead:
+
+```
+jetgate.conf:3:10: there is no line "aap"
+  3 |   /api/* aap 127.0.0.1:3000
+    |          ^^^
+  Write this instead:
+    |   /api/* app 127.0.0.1:3000
+```
+
+What your hands know from nginx works as well: `jetgate -t`, `-T`, `-c` and `-g`. `jetgate explain https://example.com/api/users` says which
+line answers an address, and `jetgate words` shows everything that you can write, with an example for each.
 
 ## The numbers
 
@@ -312,12 +387,13 @@ another full handshake, and certificates of visitors. Many sites and ports in on
 its own or that of nginx and Angie. Files with ranges and the
 compressed copies that lie beside them. Groups of applications over TCP or local sockets, with weights and a second try when one is down.
 Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
-and access by address. The complete OWASP rules with your exceptions, before your application sees a byte.
+and access by address. The complete OWASP rules with your exceptions, before your application sees a byte. `jetgate check` for the
+configuration, before you start it.
 
 **In the works, in this order:**
 
 - A cache, compression, PHP through FastCGI, and load balancing with health checks.
-- `jetgate check`, `convert` and `reload`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
+- `jetgate reload` and `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.
 
 What jetgate does not understand, it refuses: there is no free pass around the rules. [`PRODUCT.md`](PRODUCT.md) has the whole plan.

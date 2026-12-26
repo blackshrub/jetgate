@@ -1,0 +1,266 @@
+//! Checks what the command line says, where it says it, and how it ends.
+mod common;
+
+use common::has;
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::{self, Command, Output, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+const GOOD: &str = "http://example.org {\n    rules off\n    respond 200 hello\n}\n";
+
+const NGINX: &str = "events {}\nhttp {\n    include more/*.conf;\n    access_log logs/access.log;\n}\n";
+const MORE: &str = "server {\n    listen 127.0.0.1:0;\n    server_name example.org;\n    return 204;\n}\n";
+
+/// A folder of its own, which is gone after the test.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn with(files: &[(&str, &str)]) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("commands-{}-{}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let folder = Self(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name));
+        fs::create_dir_all(&folder.0).unwrap();
+        for (name, text) in files {
+            let file = folder.0.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        folder
+    }
+
+    /// Runs jetgate in here: how it ends, its output and its errors.
+    fn run(&self, args: &[&str]) -> (i32, String, String) {
+        self.run_as(env!("CARGO_BIN_EXE_jetgate"), args)
+    }
+
+    fn run_as(&self, program: &str, args: &[&str]) -> (i32, String, String) {
+        let Output { status, stdout, stderr } = Command::new(program).args(args).current_dir(&self.0).output().unwrap();
+        (status.code().unwrap(), String::from_utf8(stdout).unwrap(), String::from_utf8(stderr).unwrap())
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Reads one value of JSON and returns what follows it.
+fn json(text: &str) -> &str {
+    let text = text.trim_start();
+    let end = match text.chars().next().unwrap() {
+        '{' => '}',
+        '[' => ']',
+        '"' => {
+            let mut chars = text.char_indices().skip(1);
+            while let Some((at, c)) = chars.next() {
+                match c {
+                    '"' => return &text[at + 1..],
+                    '\\' => assert!("\"\\/bfnrtu".contains(chars.next().unwrap().1), "{text}"),
+                    c => assert!(c >= ' ', "{text}"),
+                }
+            }
+            panic!("a text without an end: {text}");
+        }
+        _ => {
+            let end = text.find([',', '}', ']', '\n']).unwrap_or(text.len());
+            assert!(matches!(&text[..end], "true" | "false" | "null") || text[..end].parse::<f64>().is_ok(), "{text}");
+            return &text[end..];
+        }
+    };
+    let mut rest = text[1..].trim_start();
+    while !rest.starts_with(end) {
+        if end == '}' {
+            assert!(rest.starts_with('"'), "{rest}");
+            rest = json(rest).trim_start().strip_prefix(':').unwrap();
+        }
+        rest = json(rest).trim_start();
+        rest =
+            rest.strip_prefix(',').map_or(rest, |rest| rest.trim_start().strip_prefix(end).map_or(rest, |_| panic!("a comma at the end")));
+        assert!(rest.starts_with(end) || !rest.is_empty(), "{text}");
+    }
+    &rest[1..]
+}
+
+#[test]
+fn a_good_configuration_is_fine() {
+    let folder = Folder::with(&[("jetgate.conf", GOOD)]);
+    for args in [&["check"][..], &["check", "jetgate.conf"], &["check", "-c", "jetgate.conf"]] {
+        let args = if args.len() == 1 { &["check", "."][..] } else { args };
+        let (end, out, errors) = folder.run(args);
+        assert_eq!((end, &*errors), (0, ""), "{out}");
+        has(&out, &["is fine: 1 site in 1 file", "example.org", "answers 200"]);
+    }
+    let (end, out, errors) = folder.run(&["-t", "-p", folder.0.to_str().unwrap(), "-c", "jetgate.conf"]);
+    assert_eq!((end, &*out), (0, ""));
+    has(&errors, &["syntax is ok", "test is successful"]);
+    assert_eq!(folder.run(&["-tq", "."]), (0, String::new(), String::new()));
+}
+
+#[test]
+fn a_mistake_is_shown_with_its_line_and_the_cure() {
+    let folder = Folder::with(&[("jetgate.conf", "http://example.org {\n    rules off\n    fils /var/www/shop\n}\n")]);
+    let wanted = ["jetgate.conf:3:5: ", "3 |     fils /var/www/shop", "files /var/www/shop", "1 mistake in 1 file"];
+    let (end, out, _) = folder.run(&["check", "."]);
+    assert_eq!(end, 1);
+    has(&out, &wanted);
+    // A start says the same.
+    for args in [&["."][..], &["-tq", "."]] {
+        let (end, out, errors) = folder.run(args);
+        assert_eq!((end, &*out), (1, ""));
+        has(&errors, &wanted);
+    }
+    let (end, out, _) = folder.run(&["check", "--json", "."]);
+    assert_eq!(end, 1);
+    assert_eq!(json(&out).trim(), "", "{out}");
+    has(&out, &["\"fine\":false", "\"line\":3", "\"column\":5", "fils"]);
+}
+
+#[test]
+fn a_check_finds_what_only_the_start_would() {
+    let site = "http://example.org https://example.org {\n    rules off\n    certificate no.pem no.key\n    respond 200\n}\n";
+    let folder = Folder::with(&[("jetgate.conf", site)]);
+    let (end, out, _) = folder.run(&["check", "."]);
+    assert_eq!(end, 1, "{out}");
+    has(&out, &["jetgate.conf:3:", "certificate no.pem no.key", "no.pem does not exist", "Correct the path", "1 mistake in 1 file"]);
+    let (end, json_out, _) = folder.run(&["check", "--json", "."]);
+    assert_eq!((end, json(&json_out).trim()), (1, ""));
+    has(&json_out, &["\"line\":3", "no.pem"]);
+    let (end, _, errors) = folder.run(&["."]);
+    assert_eq!((end, errors), (1, out));
+
+    let folder =
+        Folder::with(&[("jetgate.conf", "http://example.org {\n    rules own.conf\n    respond 200\n}\n"), ("own.conf", "SecRule ARGS\n")]);
+    let (end, out, _) = folder.run(&["check", "."]);
+    assert_eq!(end, 1, "{out}");
+    has(&out, &["own.conf", "1 mistake"]);
+}
+
+#[test]
+fn files_of_nginx_are_read_as_nginx_does() {
+    let folder = Folder::with(&[("nginx.conf", NGINX), ("more/site.conf", MORE), ("logs/other.log", "")]);
+    let (end, out, errors) = folder.run(&["-t", "-c", "nginx.conf"]);
+    assert_eq!((end, &*out), (0, ""), "{errors}");
+    has(&errors, &["nginx.conf is fine: 1 site in 2 files", "example.org", "test is successful"]);
+    let (end, out, _) = folder.run(&["-T", "-c", "nginx.conf"]);
+    assert_eq!(end, 0);
+    let [main, more] = ["nginx.conf", "more/site.conf"].map(|name| format!("# configuration file {}:\n", folder.0.join(name).display()));
+    has(&out, &[&format!("{main}{NGINX}"), &format!("{more}{MORE}")]);
+    assert!(!folder.0.join("logs/access.log").exists(), "a check has created a file");
+
+    fs::remove_dir_all(folder.0.join("logs")).unwrap();
+    let (end, _, errors) = folder.run(&["-t", "-c", "nginx.conf"]);
+    assert_eq!(end, 1);
+    has(&errors, &["logs/access.log cannot be written", "mkdir -p ", "test failed"]);
+}
+
+#[test]
+fn lines_from_the_command_line_count_first() {
+    let folder = Folder::with(&[
+        ("nginx.conf", NGINX),
+        ("site.conf", MORE),
+        ("more/site.conf", MORE),
+        ("logs/other.log", ""),
+        ("own/jetgate.conf", GOOD),
+    ]);
+    for file in ["nginx.conf", "site.conf"] {
+        let lines = "daemon off; worker_processes 2; user www-data; pid /run/nginx.pid; error_log /dev/stderr info;";
+        let (end, _, errors) = folder.run(&["-t", "-g", lines, "-c", file]);
+        assert_eq!(end, 0, "{file}: {errors}");
+        assert!(!errors.contains("foreground"), "{errors}");
+        let (end, _, errors) = folder.run(&["-t", "-g", "worker_proceses 2;", "-c", file]);
+        assert_eq!(end, 1, "{file}: {errors}");
+        has(&errors, &["-g:1:1: ", "worker_processes 2;"]);
+    }
+    has(&folder.run(&["-t", "-g", "daemon on;", "-c", "nginx.conf"]).2, &["-g:1: ", "stays in the foreground"]);
+    let (end, out, _) = folder.run(&["check", "-g", "workers 2", "own"]);
+    assert_eq!(end, 0, "{out}");
+    let (end, out, _) = folder.run(&["check", "-g", "daemon off;", "own"]);
+    assert_eq!(end, 1, "{out}");
+    has(&out, &["-g:1:1: "]);
+}
+
+#[test]
+fn it_answers_to_the_name_of_nginx() {
+    let folder = Folder::with(&[("nginx.conf", NGINX), ("more/site.conf", MORE), ("logs/other.log", "")]);
+    let nginx = folder.0.join("nginx");
+    symlink(env!("CARGO_BIN_EXE_jetgate"), &nginx).unwrap();
+    let (_, _, errors) = folder.run_as(nginx.to_str().unwrap(), &["-t"]);
+    assert!(["/etc/nginx/nginx.conf", "/usr/local/nginx/conf/nginx.conf"].iter().any(|path| errors.contains(path)), "{errors}");
+    // As its image for Docker starts it, and as a service of systemd does.
+    for (lines, stays) in [("daemon off;", false), ("daemon on; master_process on;", true)] {
+        let mut command = Command::new(&nginx);
+        let mut server = command.args(["-g", lines, "-c", "nginx.conf"]).current_dir(&folder.0).stderr(Stdio::piped()).spawn().unwrap();
+        let mut said = String::new();
+        for line in BufReader::new(server.stderr.take().unwrap()).lines().map(Result::unwrap) {
+            said += &(line + "\n");
+            if said.contains("listening on 127.0.0.1:") {
+                break;
+            }
+        }
+        server.kill().unwrap();
+        server.wait().unwrap();
+        has(&said, &["listening on 127.0.0.1:"]);
+        assert_eq!(said.contains("stays in the foreground"), stays, "{said}");
+    }
+}
+
+#[test]
+fn a_wrong_command_gets_one_line_that_helps() {
+    let folder = Folder::with(&[("chek/jetgate.conf", "nonsense\n"), ("check/a.txt", ""), ("good.conf", GOOD)]);
+    for (args, wanted) in [
+        (&["chekc"][..], "Did you mean: jetgate check"),
+        (&["relaod"], "Did you mean: jetgate reload"),
+        (&["website"], "See all with: jetgate help"),
+        (&["start"], "jetgate [FILE|FOLDER]"),
+        (&["--jsn"], "Did you mean: --json"),
+        (&["-x"], "jetgate has no option -x"),
+        (&["-c"], "-c needs a file"),
+        (&["-s", "relod"], "Did you mean: jetgate -s reload"),
+        (&["-s", "reload"], "Today, "),
+        (&["convert", "good.conf"], "jetgate check PATH"),
+        (&["words", "--json"], "Only \"jetgate check\" takes --json"),
+        (&["-t", "good.conf", "other.conf"], "good.conf and other.conf"),
+        (&["version", "good.conf"], "good.conf"),
+        (&["help", "chekc"], "Did you mean: jetgate help check"),
+    ] {
+        let (end, out, errors) = folder.run(args);
+        assert_eq!((end, &*out, errors.lines().count()), (2, "", 1), "{args:?}: {errors}");
+        has(&errors, &[wanted]);
+    }
+    // What is there is a path, unless it has the exact name of a command.
+    let (end, _, errors) = folder.run(&["chek"]);
+    assert_eq!(end, 1);
+    has(&errors, &["nonsense"]);
+    let (end, out, errors) = folder.run(&["check", "good.conf"]);
+    assert_eq!(end, 0);
+    has(&out, &["good.conf is fine"]);
+    has(&errors, &["jetgate ./check"]);
+}
+
+#[test]
+fn it_explains_itself() {
+    let folder = Folder::with(&[("jetgate.conf", GOOD)]);
+    for (args, wanted) in [
+        (&["help"][..], &["check [PATH] [--all] [--json]", "-c FILE", "reload"][..]),
+        (&["check", "-h"], &["jetgate check [PATH]", "--json"]),
+        (&["version"], &["jetgate 0."]),
+        (&["words", "certificate"], &["certificate"]),
+        (&["values", "{host}"], &["The name that the visitor asked for, in small letters.\n    {host}\n"]),
+        (&["values", "header"], &["{header.user-agent}"]),
+        (&["explain", "http://example.org/a", "jetgate.conf"], &["example.org/a on port 80", "answers 200"]),
+    ] {
+        let (end, out, errors) = folder.run(args);
+        assert_eq!((end, &*errors), (0, ""), "{args:?}: {out}");
+        has(&out, wanted);
+    }
+    let (end, out, short) = folder.run(&["-v"]);
+    assert_eq!((end, &*out, short.lines().count()), (0, "", 1));
+    let (_, _, long) = folder.run(&["-V"]);
+    has(&long, &[short.trim(), "rustls 0.", "io_uring", "core"]);
+}

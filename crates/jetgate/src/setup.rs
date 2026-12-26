@@ -171,7 +171,7 @@ impl Live {
         for log in &config.logs {
             let path = base.join(&log.path);
             let log = Log::open(&path, config.formats[log.format].1.clone());
-            logs.push(log.map_err(|e| format!("{}: this log cannot be written: {e}\n", path.display()))?);
+            logs.push(log.map_err(|e| log::trouble(&path, &e))?);
         }
         let mut ready: Vec<Ready> = (0..config.areas).map(|_| Ready::default()).collect();
         for site in &config.sites {

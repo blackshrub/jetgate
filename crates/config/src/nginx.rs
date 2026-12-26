@@ -219,7 +219,7 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
     Ok(all)
 }
 
-fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, depth: usize, out: &mut Vec<Line>) -> Result<(), Problem> {
+pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, depth: usize, out: &mut Vec<Line>) -> Result<(), Problem> {
     for mut line in lines {
         if line.name() != "include" {
             if let Some(block) = line.block.take() {
@@ -866,6 +866,16 @@ struct Translator<'a> {
     names: Vec<String>,
 }
 
+/// What `daemon on` asks for, and what happens instead.
+pub const STAYS: &str = "\"daemon on\" does nothing: jetgate stays in the foreground. In a service of systemd, write Type=exec";
+
+/// Says in our language what lines outside of every block say.
+pub fn translate_main(lines: &[Line]) -> Translated {
+    let (mut translator, mut out) = (Translator::default(), Vec::new());
+    lines.iter().for_each(|line| translator.main(line, &mut out));
+    Translated { lines: out, problems: translator.problems, notes: translator.notes, first_by_chance: Default::default() }
+}
+
 /// Says in our language what these lines of nginx say.
 pub fn translate(lines: &[Line]) -> Translated {
     let mut translator = Translator::default();
@@ -1066,6 +1076,7 @@ impl<'a> Translator<'a> {
             ("user", Some(_)) => out.push(make(line, "user", line.words[1..].to_vec())),
             ("worker_processes", Some(number)) if number.text != "auto" => out.push(make(line, "workers", vec![number.clone()])),
             ("worker_processes", _) => {}
+            ("daemon", Some(word)) if word.text == "on" => self.note(line.at(), STAYS),
             _ => self.other(line),
         }
     }
@@ -1080,7 +1091,7 @@ impl<'a> Translator<'a> {
             }
             Fate::Missing(why) => self.wrong(line.at(), format!("jetgate cannot do \"{name}\" yet: {why}"), Fix::Skip),
             Fate::Unknown => {
-                let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied());
+                let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied()).chain(["http", "user", "worker_processes"]);
                 let fix = nearest(name, known).map_or(Fix::Skip, |near| Fix::Here(near.to_owned()));
                 self.wrong(line.at(), format!("neither nginx nor Angie has a line \"{name}\""), fix);
             }

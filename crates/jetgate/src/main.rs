@@ -3,10 +3,12 @@
 //! Usage: jetgate [FILE|FOLDER]
 //!
 //! FILE is a configuration, and FOLDER one with configurations in it, or with files to show on http://localhost:8080.
+//! For everything else: jetgate help
 mod application;
 mod buffers;
 mod certificates;
 mod clock;
+mod commands;
 mod datagram;
 mod epoll;
 mod exchange;
@@ -52,21 +54,8 @@ fn fail(message: impl Display) -> ! {
 }
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let path = args.next().map_or_else(|| PathBuf::from(USUAL), PathBuf::from);
-    let path = std::path::absolute(&path).unwrap_or(path);
-    if args.next().is_some() {
-        eprintln!("usage: jetgate [FILE|FOLDER]");
-        process::exit(2);
-    }
-    let (base, mut checked, shown) = read(&path);
-    let Some(config) = checked.config.take_if(|_| checked.problems.is_empty()) else { fail(checked.report(&path, false).trim_end()) };
-    let workers = config.workers.unwrap_or_else(|| net::cores().len()).clamp(1, server::MOST_WORKERS);
-    // The paths in a configuration start where it lies.
-    if let Err(e) = std::env::set_current_dir(&base) {
-        fail(format_args!("the folder {} cannot be entered: {e}", base.display()));
-    }
-    let live = Live::new(config, &base, &|at| checked.sources.place(at)).unwrap_or_else(|e| fail(e.trim_end()));
+    let (base, live, shown) = commands::run();
+    let workers = live.config.workers.unwrap_or_else(|| net::cores().len()).clamp(1, server::MOST_WORKERS);
     live.ports.notes.iter().for_each(|note| eprintln!("{note}"));
     net::raise_file_limit();
     let (doors, mut ears) = open(&live, &base, workers);
@@ -113,14 +102,15 @@ fn main() {
     });
 }
 
-/// Reads the configuration, and says where its relative paths start. The last one is a folder that has none and is shown as it is.
-fn read(path: &Path) -> (PathBuf, report::Checked, Option<String>) {
-    let checked = report::check(path);
+/// Reads the configuration, with lines that count before it, and says where its relative paths start.
+/// The last one is a folder that has none and is shown as it is.
+fn read(path: &Path, given: &str) -> (PathBuf, report::Checked, Option<String>) {
+    let checked = report::check_with(path, given);
     if path.is_dir() {
         if checked.sources.paths().next().is_none() && path != Path::new(USUAL) {
             // A folder without a configuration is one with files to show.
             let folder = path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
-            let checked = report::check_text("jetgate", format!("localhost:8080 files \"{folder}\"\n"));
+            let checked = report::check_text("jetgate", format!("localhost:8080 files \"{folder}\"\n"), given);
             return (path.to_path_buf(), checked, Some(folder));
         }
         return (path.to_path_buf(), checked, None);

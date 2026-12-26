@@ -96,16 +96,18 @@ pub struct Epoll {
 pub fn is_needed() -> bool {
     static NEEDED: OnceLock<bool> = OnceLock::new();
     *NEEDED.get_or_init(|| {
-        let reason = if env::var_os("JETGATE_WITHOUT_IO_URING").is_some_and(|value| value == "1") {
-            "JETGATE_WITHOUT_IO_URING is set".to_owned()
-        } else if let Err(e) = try_ring() {
-            e.to_string()
-        } else {
-            return false;
-        };
-        eprintln!("using epoll instead of io_uring: {reason}");
-        true
+        let reason = why();
+        reason.iter().for_each(|reason| eprintln!("using epoll instead of io_uring: {reason}"));
+        reason.is_some()
     })
+}
+
+/// Why there can be no io_uring, if that is so.
+pub fn why() -> Option<String> {
+    if env::var_os("JETGATE_WITHOUT_IO_URING").is_some_and(|value| value == "1") {
+        return Some("JETGATE_WITHOUT_IO_URING is set".to_owned());
+    }
+    try_ring().err().map(|e| e.to_string())
 }
 
 /// Finds out whether there is a ring that can do all that is needed.
