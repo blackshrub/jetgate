@@ -419,6 +419,8 @@ pub struct Settings {
     // The application.
     pub app_headers: Vec<(String, Option<Text>)>,
     pub app_certificate: Checked,
+    /// The name that is asked for and checked with TLS. Without it, that of the address.
+    pub app_name: Option<Text>,
     pub hidden: Vec<String>,
     pub retry: Retry,
     /// Rewrites the start of redirects.
@@ -672,6 +674,7 @@ impl Default for Settings {
             trust_header: None,
             app_headers: usual_app_headers(),
             app_certificate: Checked::No,
+            app_name: None,
             hidden: Vec::new(),
             retry: Retry::default(),
             redirects: Vec::new(),

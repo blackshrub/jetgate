@@ -345,14 +345,22 @@ const NOT_NEEDED: &[&str] = &[
     "acme",
     "acme_dns_port",
     "acme_http_port",
+    "acme_shared_zone",
+    "add_header_inherit",
     "aio",
     "aio_write",
+    "auth_delay",
     "autoindex_exact_size",
     "autoindex_format",
     "autoindex_localtime",
+    "brotli_buffers",
+    "brotli_comp_level",
+    "brotli_min_length",
+    "brotli_window",
     "charset_types",
     "chunked_transfer_encoding",
     "client_body_buffer_size",
+    "client_body_early_read",
     "client_body_in_file_only",
     "client_body_in_single_buffer",
     "client_body_temp_path",
@@ -361,16 +369,21 @@ const NOT_NEEDED: &[&str] = &[
     "connection_pool_size",
     "daemon",
     "debug_connection",
+    "debug_points",
     "directio",
     "directio_alignment",
     "early_hints",
     "env",
     "error_log",
+    "error_log_tag",
     "etag",
     "events",
     "fastcgi_index",
     "fastcgi_param",
     "fastcgi_split_path_info",
+    "flv",
+    "google_perftools_profiles",
+    "gunzip_buffers",
     "gzip_buffers",
     "gzip_comp_level",
     "gzip_disable",
@@ -381,11 +394,16 @@ const NOT_NEEDED: &[&str] = &[
     "http2",
     "http2_body_preread_size",
     "http2_chunk_size",
+    "http2_idle_timeout",
     "http2_max_concurrent_pushes",
     "http2_max_concurrent_streams",
+    "http2_max_field_size",
+    "http2_max_header_size",
+    "http2_max_requests",
     "http2_push",
     "http2_push_preload",
     "http2_recv_buffer_size",
+    "http2_recv_timeout",
     "http3",
     "http3_hq",
     "http3_max_concurrent_streams",
@@ -393,10 +411,10 @@ const NOT_NEEDED: &[&str] = &[
     "if_modified_since",
     "ignore_invalid_headers",
     "keepalive_disable",
+    "keepalive_min_timeout",
     "keepalive_requests",
     "keepalive_time",
     "large_client_header_buffers",
-    "limit_conn_dry_run",
     "limit_conn_log_level",
     "limit_req_log_level",
     "lingering_close",
@@ -412,9 +430,18 @@ const NOT_NEEDED: &[&str] = &[
     "max_headers",
     "max_ranges",
     "merge_slashes",
+    "mgmt",
+    "min_delete_depth",
     "modsecurity_transaction_id",
+    "mp4",
+    "mp4_buffer_size",
+    "mp4_limit_rate",
+    "mp4_limit_rate_after",
+    "mp4_max_buffer_size",
+    "mp4_start_key_frame",
     "msie_padding",
     "msie_refresh",
+    "multi_accept",
     "open_file_cache",
     "open_file_cache_errors",
     "open_file_cache_min_uses",
@@ -433,6 +460,8 @@ const NOT_NEEDED: &[&str] = &[
     "read_ahead",
     "real_ip_recursive",
     "recursive_error_pages",
+    "referer_hash_bucket_size",
+    "referer_hash_max_size",
     "request_pool_size",
     "reset_timedout_connection",
     "resolver_timeout",
@@ -454,7 +483,10 @@ const NOT_NEEDED: &[&str] = &[
     "ssl_dyn_rec_enable",
     "ssl_early_data",
     "ssl_ecdh_curve",
+    "ssl_ech_file",
     "ssl_engine",
+    "ssl_key_log",
+    "ssl_object_cache_inheritable",
     "ssl_ocsp",
     "ssl_ocsp_cache",
     "ssl_ocsp_responder",
@@ -469,6 +501,7 @@ const NOT_NEEDED: &[&str] = &[
     "ssl_stapling_verify",
     "ssl_trusted_certificate",
     "ssl_verify_depth",
+    "stall_threshold",
     "status_zone",
     "subrequest_output_buffer_size",
     "tcp_nodelay",
@@ -493,24 +526,24 @@ const NOT_NEEDED: &[&str] = &[
     "zstd_buffers",
     "zstd_comp_level",
     "zstd_min_length",
-    "brotli_buffers",
-    "brotli_comp_level",
-    "brotli_min_length",
-    "brotli_window",
 ];
 
 /// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
 const NOT_NEEDED_THERE: &[&str] = &[
+    "allow_upstream",
+    "bind_dynamic",
     "buffer_size",
     "buffering",
     "buffers",
     "busy_buffers_size",
     "cache_background_update",
+    "cache_convert_head",
     "cache_lock",
     "cache_lock_age",
     "cache_lock_timeout",
     "cache_max_range_offset",
     "cache_revalidate",
+    "catch_stderr",
     "force_ranges",
     "headers_hash_bucket_size",
     "headers_hash_max_size",
@@ -520,61 +553,118 @@ const NOT_NEEDED_THERE: &[&str] = &[
     "max_temp_file_size",
     "pass_header",
     "request_buffering",
+    "request_dynamic",
+    "send_lowat",
     "socket_keepalive",
-    "ssl_protocols",
+    "socket_rcvbuf",
+    "socket_sndbuf",
+    "ssl_certificate_cache",
     "ssl_ciphers",
+    "ssl_conf_command",
+    "ssl_key_log",
+    "ssl_protocols",
     "ssl_server_name",
     "ssl_session_reuse",
+    "ssl_verify_depth",
     "temp_file_write_size",
     "temp_path",
 ];
 
 /// What the server cannot do yet, and what it would change.
 const MISSING: &[(&str, &str)] = &[
-    ("add_trailer", "nothing can be sent behind an answer yet"),
-    ("addition_types", "nothing is added to answers"),
     ("add_after_body", "nothing is added to answers"),
     ("add_before_body", "nothing is added to answers"),
+    ("add_trailer", "nothing can be sent behind an answer yet"),
+    ("add_trailer_inherit", "nothing can be sent behind an answer yet"),
+    ("addition_types", "nothing is added to answers"),
+    ("ancient_browser", "write a \"map\" with {header.user-agent} instead"),
+    ("ancient_browser_value", "write a \"map\" with {header.user-agent} instead"),
+    ("auth_require", "write an \"if\" with \"deny all\" instead"),
+    ("charset_map", "texts are not changed from one encoding into another"),
+    ("create_full_put_path", "files cannot be written over WebDAV"),
+    ("dav_access", "files cannot be written over WebDAV"),
     ("dav_methods", "files cannot be written over WebDAV"),
-    ("disable_symlinks", "links in a folder are followed"),
     ("degradation", "there is no such switch"),
+    ("disable_symlinks", "links in a folder are followed"),
     ("empty_gif", "write the small picture into a file"),
-    ("fastcgi_cache_purge", "one page cannot be taken out of the cache yet"),
-    ("fastcgi_ignore_client_abort", "the application is told when a visitor leaves"),
-    ("flv", "videos are sent as files, without jumping to a time"),
-    ("geoip2", "countries of addresses are not known"),
-    ("geoip_city", "countries of addresses are not known"),
-    ("geoip_country", "countries of addresses are not known"),
     ("grpc_pass", "gRPC is not passed on yet"),
-    ("image_filter", "pictures are not changed"),
+    ("internal_redirect", "write a \"rewrite\" instead"),
+    ("limit_zone", "this old line is called limit_conn_zone now"),
     ("mail", "mail is not passed on"),
-    ("memcached_pass", "memcached is not asked"),
     ("mirror", "requests are not copied to a second application"),
-    ("mp4", "videos are sent as files, without jumping to a time"),
-    ("perl_modules", "there is no Perl inside"),
-    ("proxy_cookie_domain", "cookies of the application are not changed yet"),
-    ("proxy_cookie_flags", "cookies of the application are not changed yet"),
-    ("proxy_cookie_path", "cookies of the application are not changed yet"),
-    ("proxy_cache_purge", "one page cannot be taken out of the cache yet"),
-    ("proxy_ignore_client_abort", "the application is told when a visitor leaves"),
-    ("proxy_bind", "the address that connections go out from cannot be chosen"),
-    ("proxy_method", "the method of a request is not changed"),
-    ("proxy_set_body", "the body of a request is not changed"),
-    ("proxy_store", "answers are not written into files"),
+    ("modern_browser", "write a \"map\" with {header.user-agent} instead"),
+    ("modern_browser_value", "write a \"map\" with {header.user-agent} instead"),
+    ("ntlm", "connections of the application are shared by all visitors"),
+    ("num_map", "a map compares texts, not the size of numbers"),
+    ("override_charset", "texts are not changed from one encoding into another"),
     ("random_index", "a folder has a fixed index"),
     ("scgi_pass", "SCGI is not spoken"),
-    ("secure_link", "links with a signature are not checked yet"),
-    ("secure_link_md5", "links with a signature are not checked yet"),
-    ("secure_link_secret", "links with a signature are not checked yet"),
     ("slice", "large answers are not fetched in slices"),
-    ("ssi", "there are no server side includes"),
+    ("source_charset", "texts are not changed from one encoding into another"),
     ("ssl_crl", "lists of revoked certificates are not read yet"),
+    ("ssl_password_file", "a key with a password cannot be read. Take the password out: openssl pkey -in key.pem -out new.pem"),
+    ("state", "the addresses of a group stand in the configuration"),
+    ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
+    ("sticky", "visitors cannot be kept on one address of the application yet, except with \"pick by\""),
     ("stream", "only HTTP is passed on, not plain TCP and UDP"),
-    ("sub_filter", "the text of answers is not changed"),
-    ("userid", "no cookies are made for statistics"),
+    ("upstream_conf", "the addresses of a group stand in the configuration"),
     ("uwsgi_pass", "uWSGI is reached over HTTP: start it with --http-socket and use \"app\""),
-    ("valid_referers", "write an \"if\" with {header.referer} instead"),
-    ("xslt_stylesheet", "XML is not changed"),
+    ("match", "an application is only left alone after failures, not asked beforehand"),
+    ("status", "the numbers of the server are where a line \"metrics\" stands"),
+];
+
+/// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
+const MISSING_THERE: &[(&str, &str)] = &[
+    ("bind", "the address that connections go out from cannot be chosen"),
+    ("cache_purge", "one page cannot be taken out of the cache yet"),
+    ("cookie_domain", "cookies of the application are not changed yet"),
+    ("cookie_flags", "cookies of the application are not changed yet"),
+    ("cookie_path", "cookies of the application are not changed yet"),
+    ("ignore_client_abort", "the application is told when a visitor leaves"),
+    ("method", "the method of a request is not changed"),
+    ("modifier1", "the server does not speak uWSGI yet"),
+    ("modifier2", "the server does not speak uWSGI yet"),
+    ("pass_trailers", "nothing can be sent behind an answer yet"),
+    ("set_body", "the body of a request is not changed"),
+    ("ssl_certificate", "the server does not show a certificate to an application yet"),
+    ("ssl_certificate_key", "the server does not show a certificate to an application yet"),
+    ("ssl_crl", "lists of revoked certificates are not read yet"),
+    ("ssl_password_file", "a key with a password cannot be read"),
+    ("store", "answers are not written into files"),
+    ("store_access", "answers are not written into files"),
+    ("cache_methods", "only answers to GET and HEAD are kept"),
+    ("pass_request_body", "the body of a request always goes along"),
+    ("pass_request_headers", "the headers of a request always go along"),
+];
+
+/// Modules of nginx, by the first letters of their lines.
+const MODULES: &[(&str, &str)] = &[
+    ("auth_jwt", "signed tokens are not checked yet: let the application do it with \"ask\""),
+    ("auth_oidc", "a login at another service is not there yet: use \"ask\" with a program like oauth2-proxy"),
+    ("oidc_provider", "a login at another service is not there yet: use \"ask\" with a program like oauth2-proxy"),
+    ("charset_", "texts are not changed from one encoding into another"),
+    ("db_", "databases are not asked"),
+    ("f4f", "old formats for videos are not made"),
+    ("geoip", "countries of addresses are not known yet"),
+    ("health_check", "an application is only left alone after failures, not asked beforehand"),
+    ("hls", "old formats for videos are not made"),
+    ("image_filter", "pictures are not changed"),
+    ("js_", "programs of modules do not run here"),
+    ("json_", "JSON is not taken apart"),
+    ("keyval", "there is no table that can be changed while the server runs"),
+    ("lua_", "programs of modules do not run here"),
+    ("memcached_", "memcached is not asked"),
+    ("perl", "programs of modules do not run here"),
+    ("rtmp", "only HTTP is passed on"),
+    ("secure_link", "links with a signature are not checked yet"),
+    ("session_log", "there is one log line for each request, not for each visit"),
+    ("ssi", "there are no server side includes"),
+    ("sub_filter", "the text of answers is not changed yet"),
+    ("tunnel_", "the server is no proxy for browsers"),
+    ("userid", "no cookies are made for statistics"),
+    ("vod_", "videos are sent as files"),
+    ("xml_", "XML is not changed"),
+    ("xslt_", "XML is not changed"),
 ];
 
 /// Two of these in one answer would be a mistake, and errors need them too.
@@ -618,6 +708,31 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("SERVER_PROTOCOL", &["$server_protocol"]),
     ("SERVER_SOFTWARE", &["nginx/$nginx_version", "nginx", "Angie/$angie_version"]),
 ];
+
+/// What becomes of a line that has no translation.
+enum Fate {
+    /// The server does it by itself, or has no such thing.
+    NotNeeded,
+    /// Only for monitoring.
+    Counted,
+    Missing(&'static str),
+    Unknown,
+}
+
+fn fate(name: &str) -> Fate {
+    let there = family(name).map_or("", |(_, rest)| rest);
+    let find = |table: &[(&str, &'static str)], name: &str| table.iter().find(|(known, _)| *known == name).map(|(_, why)| *why);
+    let of_module = MODULES.iter().find(|(start, _)| name.starts_with(start)).map(|(_, why)| *why);
+    if NOT_NEEDED.contains(&name) || NOT_NEEDED_THERE.contains(&there) {
+        Fate::NotNeeded
+    } else if ["otel_", "opentelemetry", "docker_", "metric", "prometheus"].iter().any(|start| name.starts_with(start)) {
+        Fate::Counted
+    } else if name.contains("_by_lua") {
+        Fate::Missing("programs of modules do not run here")
+    } else {
+        find(MISSING, name).or_else(|| find(MISSING_THERE, there)).or(of_module).map_or(Fate::Unknown, Fate::Missing)
+    }
+}
 
 const FAMILIES: [&str; 5] = ["proxy_", "fastcgi_", "uwsgi_", "scgi_", "grpc_"];
 
@@ -708,6 +823,8 @@ struct Translator<'a> {
     /// Those that a table makes. A `set` in a server may give them another value there.
     of_maps: HashSet<String>,
     first_by_chance: Vec<At>,
+    /// The names of the server that is read now.
+    names: Vec<String>,
 }
 
 /// Says in our language what these lines of nginx say.
@@ -759,7 +876,7 @@ fn option<'a>(line: &'a Line, key: &str) -> Option<&'a str> {
 
 /// Where tools keep the certificates that they fetch.
 fn is_fetched(path: &str) -> bool {
-    ["/etc/letsencrypt/", ".acme.sh/", "/etc/acme.sh/", "/dehydrated/", "/lego/", "/var/lib/angie/acme/", "$acme_cert_", "${acme_cert_"]
+    ["/etc/letsencrypt/", ".acme.sh/", "/etc/acme.sh/", "/dehydrated/", "/lego/", "/var/lib/angie/acme/", "$acme_cert", "${acme_cert"]
         .iter()
         .any(|part| path.contains(part))
 }
@@ -818,6 +935,9 @@ impl<'a> Translator<'a> {
             return Some(own.clone());
         }
         if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Some(name.to_owned());
+        }
+        if name == "invalid_referer" {
             return Some(name.to_owned());
         }
         if let Some((_, own)) = VARIABLES.iter().find(|(known, _)| *known == name) {
@@ -903,19 +1023,17 @@ impl<'a> Translator<'a> {
     /// A line that has no translation: is it needed?
     fn other(&mut self, line: &Line) {
         let name = line.name();
-        let there = family(name);
-        if let Some((_, why)) = MISSING.iter().find(|(known, _)| *known == name) {
-            self.wrong(line.at(), format!("\"{name}\" cannot be done yet: {why}"));
-        } else if NOT_NEEDED.contains(&name) || there.is_some_and(|(_, rest)| NOT_NEEDED_THERE.contains(&rest)) {
-            self.note(line.at(), format!("\"{name}\" is not needed"));
-        } else if ["otel_", "opentelemetry", "docker_", "metric", "prometheus"].iter().any(|start| name.starts_with(start)) {
-            self.note(line.at(), format!("\"{name}\" is left out: the numbers of the server are where a line \"metrics\" stands"));
-        } else if ["lua_", "js_", "perl", "vod_", "rtmp"].iter().any(|start| name.starts_with(start)) || name.contains("_by_lua") {
-            self.wrong(line.at(), format!("\"{name}\" cannot be done yet: programs of modules do not run here"));
-        } else {
-            let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied());
-            let hint = nearest(name, known).map_or(String::new(), |near| format!(". Did you mean \"{near}\"?"));
-            self.wrong(line.at(), format!("nobody knows the line \"{name}\"{hint}"));
+        match fate(name) {
+            Fate::NotNeeded => self.note(line.at(), format!("\"{name}\" is not needed")),
+            Fate::Counted => {
+                self.note(line.at(), format!("\"{name}\" is left out: the numbers of the server are where a line \"metrics\" stands"))
+            }
+            Fate::Missing(why) => self.wrong(line.at(), format!("\"{name}\" cannot be done yet: {why}")),
+            Fate::Unknown => {
+                let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied());
+                let hint = nearest(name, known).map_or(String::new(), |near| format!(". Did you mean \"{near}\"?"));
+                self.wrong(line.at(), format!("nobody knows the line \"{name}\"{hint}"));
+            }
         }
     }
 
@@ -945,6 +1063,15 @@ impl<'a> Translator<'a> {
                     }
                     self.note(line.at(), format!("the cache \"{name}\" is in memory here, with {}", words[1].text));
                     out.push(make(line, "cache-store", words));
+                }
+                "acme_issuer" => {
+                    let inner =
+                        |name: &str| line.block.iter().flatten().find(|line| line.name() == name).and_then(|line| line.words.get(1));
+                    if let Some(url) = inner("uri").filter(|url| !url.text.contains("acme-v02.api.letsencrypt.org")) {
+                        let mut words = vec![url.clone()];
+                        words.extend(inner("contact").map(|email| word(email, email.text.trim_start_matches("mailto:"))));
+                        out.push(make(line, "certificates", words));
+                    }
                 }
                 "acme_client" => {
                     let Some(url) = line.words.iter().find(|word| word.text.starts_with("http")) else { continue };
@@ -1228,6 +1355,8 @@ impl Translator<'_> {
             "set" | "if" | "rewrite" | "break" | "return" => {}
             "upstream" | "map" | "geo" | "split_clients" | "log_format" | "limit_req_zone" | "limit_conn_zone" | "resolver"
             | "acme_client" => {}
+            // Certificates come by themselves.
+            "acme_issuer" | "acme_certificate" => {}
             "ssl_certificate"
             | "ssl_certificate_key"
             | "ssl_protocols"
@@ -1265,6 +1394,8 @@ impl Translator<'_> {
                 let speed = if first.text == "0" { "off".to_owned() } else { size(&first.text) };
                 out.push(make(line, "speed", vec![own(&speed)]));
             }
+            "limit_req_dry_run" | "limit_conn_dry_run" => {}
+            "valid_referers" => self.referers(line, out),
             "limit_rate_after" => self.note(line.at(), "the speed is limited from the first byte on"),
             "allow" | "deny" if once("access") => {
                 let lines = level.here(&["allow", "deny"]);
@@ -1421,12 +1552,18 @@ impl Translator<'_> {
                         // The question to `auth_request` never has the body with it.
                         "pass_request_body" if first.text == "on" || matches!(reach, Reach::Exact(_)) => {}
                         "pass_request_headers" if first.text == "on" => {}
-                        "ssl_verify" | "ssl_trusted_certificate" if once("app-certificate") => {
+                        "ssl_verify" | "ssl_trusted_certificate" | "ssl_name" if once("app-certificate") => {
                             let file = level.word(&key("ssl_trusted_certificate"));
                             let checked = level.is_on(&key("ssl_verify"));
-                            let word = if checked { file.cloned().unwrap_or_else(|| own("checked")) } else { own("any") };
-                            out.push(make(line, "app-certificate", vec![word]));
+                            let mut words = vec![if checked { file.cloned().unwrap_or_else(|| own("checked")) } else { own("any") }];
+                            // Without a name, that of the address counts.
+                            if let Some(name) = level.word(&key("ssl_name")).filter(|name| name.text != "$proxy_host") {
+                                words.extend([own("as"), self.fill(name)]);
+                            }
+                            out.push(make(line, "app-certificate", words));
                         }
+                        // These belong to "uwsgi_pass" and "scgi_pass", which cannot be done yet.
+                        "param" => {}
                         _ if is_done_with(rest) => {}
                         _ => self.other(line),
                     }
@@ -1530,6 +1667,9 @@ impl Translator<'_> {
     }
 
     fn limits(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        if level.is_on("limit_req_dry_run") || level.is_on("limit_conn_dry_run") {
+            return self.note(first.at(), "these limits were only tried out, so they are left out");
+        }
         if level.has_above(&["limit_req", "limit_conn"]) {
             out.push(make(first, "limit", vec![word(&first.words[0], "none")]));
         }
@@ -1663,10 +1803,42 @@ impl Translator<'_> {
         }
     }
 
+    /// Says which pages may show the files of this one: `{invalid_referer}` is empty for them, and 1 for others.
+    fn referers(&mut self, line: &Line, out: &mut Vec<Line>) {
+        let here = &line.words[0];
+        let host = |name: &str| {
+            let name: String =
+                name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '/' { c.to_string() } else { format!("\\{c}") }).collect();
+            name.replace("\\*", "[^/]*")
+        };
+        let mut patterns = Vec::new();
+        for word in &line.words[1..] {
+            match &*word.text {
+                "none" => patterns.push("^$".to_owned()),
+                "blocked" => patterns.push("^(?!https?://).+".to_owned()),
+                "server_names" => patterns.extend(self.names.clone().iter().map(|name| format!("^https?://{}(:[0-9]+)?(/|$)", host(name)))),
+                text => patterns.push(match text.strip_prefix('~') {
+                    Some(pattern) => format!("^https?://.*{pattern}"),
+                    None if text.contains('/') => format!("^https?://{}", host(text)),
+                    None => format!("^https?://{}(:[0-9]+)?(/|$)", host(text)),
+                }),
+            }
+        }
+        out.push(make(line, "set", vec![word(here, "{invalid_referer}"), word(here, "1")]));
+        for pattern in patterns {
+            let empty = make(line, "set", vec![word(here, "{invalid_referer}"), Word { quoted: true, ..word(here, "") }]);
+            let test = vec![word(here, "{header.referer}"), word(here, "~*"), word(here, pattern)];
+            out.push(Line { block: Some(vec![empty]), ..make(line, "if", test) });
+        }
+    }
+
     // Steps.
 
     fn set(&mut self, line: &Line) -> Option<Line> {
         let (name, value) = (line.words.get(1)?, line.words.get(2)?);
+        if name.text == "$limit_rate" {
+            return Some(make(line, "speed", vec![word(value, size(&value.text))]));
+        }
         // Debian keeps it from `try_files`. Here it stays by itself.
         if value.text == "$fastcgi_path_info" {
             return None;
@@ -1806,6 +1978,7 @@ fn is_done_with(name: &str) -> bool {
         "cache_valid",
         "ssl_verify",
         "ssl_trusted_certificate",
+        "ssl_name",
         "mirror_request_body",
         "sub_filter_once",
         "sub_filter_types",
@@ -1986,6 +2159,7 @@ impl Translator<'_> {
     fn server(&mut self, server: &Server, http: &Level, out: &mut Vec<Line>) {
         let line = server.line;
         let here = &line.words[0];
+        self.names = server.names.iter().map(|name| name.text.clone()).collect();
         let level = http.below(server.lines);
         let mut lines = vec![make(line, "match", vec![word(here, "like"), word(here, "nginx")])];
         let mut names = Vec::new();
@@ -2471,12 +2645,36 @@ mod tests {
         }
     }
 
+    /// Whatever stands in a file of nginx, somebody has decided what becomes of it.
+    #[test]
+    fn every_line_of_nginx_has_an_answer() {
+        let list = include_str!("../tests/nginx-directives.txt");
+        let mut unknown = Vec::new();
+        for name in list.lines().filter(|line| !line.starts_with('#')).flat_map(|line| line.split_once(": ").unwrap().1.split(' ')) {
+            // Some may only stand in one place.
+            let places = [
+                format!("{name} a b;"),
+                format!("server {{ {name} a b; }}"),
+                format!("server {{ location / {{ {name} a b; }} }}"),
+                format!("upstream u {{ {name} a b; }}"),
+                format!("events {{}} {name} a b; http {{}}"),
+            ];
+            let is_known = |text: &String| !say(text).1.iter().any(|problem| problem.contains("nobody knows the line"));
+            if !places.iter().any(is_known) {
+                unknown.push(name);
+            }
+        }
+        assert_eq!(unknown, Vec::<&str>::new());
+    }
+
     #[test]
     fn what_cannot_be_done_is_said_in_plain_words() {
         let (_, problems, notes) = say(r#"server {
                 server_name x.test;
                 sendfile on;
                 mirror /copy;
+                valid_referers none server_names *.friend.test;
+                if ($invalid_referer) { return 403; }
                 proxy_pas http://127.0.0.1;
                 location / { proxy_set_header X-A $remote_adr; proxy_pass http://127.0.0.1:1; }
             }"#);

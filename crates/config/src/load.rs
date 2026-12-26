@@ -1250,12 +1250,15 @@ impl Loader {
                 }
                 _ => self.needs(line, None, "what is there, and what comes instead").unwrap_or_default(),
             },
-            "app-certificate" => match first.map(|word| &*word.text) {
-                Some("any") => settings.app_certificate = Checked::No,
-                Some("checked") => settings.app_certificate = Checked::ByKnown,
-                Some(file) => settings.app_certificate = Checked::ByFile(PathBuf::from(file)),
-                None => self.needs(line, None, "checked, any, or a file with the authority").unwrap_or_default(),
-            },
+            "app-certificate" => {
+                settings.app_certificate = match first.map(|word| &*word.text) {
+                    Some("any") => Checked::No,
+                    Some("checked") => Checked::ByKnown,
+                    Some(file) => Checked::ByFile(PathBuf::from(file)),
+                    None => return self.needs(line, None, "checked, any, or a file with the authority").unwrap_or(true),
+                };
+                settings.app_name = words.get(1).filter(|word| word.text == "as").and(words.get(2)).map(|word| self.text(word));
+            }
             "retry" => self.retry(line, settings),
             "timeout" => {
                 let time = self.time_of(line, words.get(1));
