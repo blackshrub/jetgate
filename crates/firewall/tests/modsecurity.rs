@@ -115,9 +115,11 @@ const DEVIATIONS: &[(&[&str], u16, &str)] = &[
         "rules see the parts before the broken one",
     ),
     (&["request-body-parser-multipart-part-header-error 7"], 402, "rules see the parts before the broken one"),
+    (&["request-body-parser-multipart-arguments-limit 9"], 405, "an error of the reader is a strict error too, as the manual says"),
     (&["request-body-parser-multipart 51"], 403, "a boundary counts also when no line end follows"),
     (&["request-body-parser-multipart 57"], 200, "the message names the header"),
     (&["request-body-parser-without-library 4"], 200, "a body without a byte cannot be malformed"),
+    (&["request-target-forms 1", "request-target-forms 10"], 200, "REQUEST_URI is not decoded, as in ModSecurity 2"),
     (&["variable-MATCHED_VAR 4", "variable-MATCHED_VAR_NAME 6"], 403, "the next rules can see the last match, as in ModSecurity 2"),
     (&["variable-MULTIPART_PART_HEADERS-limit 12"], 400, "the limit counts everything that is kept"),
 ];
@@ -138,12 +140,6 @@ const NOT_SUPPORTED: &[&str] = &[
     // Things only the application or another module knows.
     "setenv",
     "ENV",
-    "AUTH_TYPE",
-    "REMOTE_HOST",
-    "REMOTE_USER",
-    "PATH_INFO",
-    "WEBAPPID",
-    "MODSEC_BUILD",
     // Collections that outlive the request.
     "setsid",
     "setuid",
@@ -158,19 +154,14 @@ const NOT_SUPPORTED: &[&str] = &[
     "MULTIPART_FILENAME_CHARSET",
     "MULTIPART_FILENAME_LANGUAGE",
     "MULTIPART_CRLF_LF_LINES",
-    "REQBODY_PROCESSOR_ERROR_MSG",
-    "FULL_REQUEST",
     // Patterns that cannot run in linear time, and patterns that a request could change.
     "regex parse error",
     "a pattern cannot contain %{...}",
     "has to name one value, not a pattern",
-    "MSC_PCRE_",
-    // Checks and variables that nobody asked for yet.
+    // Checks that nobody asked for yet.
     "@verifyCPF",
     "@verifySSN",
     "@verifySVNR",
-    "TIME",
-    "SecAuditLogPrefix",
     // A rule cannot test itself.
     "the variable RULE is not supported",
     // Mistakes that ModSecurity 3 lets pass.

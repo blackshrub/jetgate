@@ -595,7 +595,7 @@ fn base64_value(b: u8) -> Option<u32> {
 }
 
 /// Skips every byte that is not a digit, padding too. The extended form also takes the digits of the URL-safe alphabet.
-fn base64_decode(s: &[u8], extended: bool, out: &mut Vec<u8>) {
+pub(crate) fn base64_decode(s: &[u8], extended: bool, out: &mut Vec<u8>) {
     let (mut acc, mut n) = (0u32, 0);
     for &b in s {
         let digit = match b {

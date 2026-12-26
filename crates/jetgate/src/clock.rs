@@ -68,6 +68,20 @@ pub fn read_date(text: &[u8]) -> Option<u64> {
     u64::try_from(days * 86_400 + hour * 3600 + minute * 60 + second).ok()
 }
 
+fn local_time(second: u64) -> libc::tm {
+    // SAFETY: both are kept until the call is over, and all zeros is a time.
+    unsafe {
+        let mut time: libc::tm = mem::zeroed();
+        libc::localtime_r(&(second as libc::time_t), &mut time);
+        time
+    }
+}
+
+/// The seconds that local time is ahead of UTC, which change with summer time.
+pub fn local_offset(second: u64) -> i64 {
+    local_time(second).tm_gmtoff
+}
+
 /// Writes the time of this place as logs have it, `26/Dec/2026:17:00:00 +0700`, or as `2026-12-26T17:00:00+07:00`.
 pub fn local(iso: bool, out: &mut Vec<u8>) {
     thread_local!(static LAST: RefCell<[(u64, Vec<u8>); 2]> = RefCell::default());
@@ -77,12 +91,7 @@ pub fn local(iso: bool, out: &mut Vec<u8>) {
         if *written != second {
             *written = second;
             text.clear();
-            // SAFETY: both are kept until the call is over, and all zeros is a time.
-            let time = unsafe {
-                let mut time: libc::tm = mem::zeroed();
-                libc::localtime_r(&(second as libc::time_t), &mut time);
-                time
-            };
+            let time = local_time(second);
             let (year, month, minutes) = (time.tm_year + 1900, time.tm_mon as usize % 12, time.tm_gmtoff.abs() / 60);
             let sign = if time.tm_gmtoff < 0 { '-' } else { '+' };
             let (hours, minutes) = (minutes / 60, minutes % 60);

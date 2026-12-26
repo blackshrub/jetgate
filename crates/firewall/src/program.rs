@@ -56,6 +56,9 @@ pub struct Settings {
     pub arguments: usize,
     pub separator: u8,
     pub unicode: Option<UnicodeMap>,
+    pub web_app_id: String,
+    /// The seconds that local time is ahead of UTC at a given second since 1970. The server knows the time zone.
+    pub local_offset: fn(u64) -> i64,
 }
 
 impl Default for Settings {
@@ -75,6 +78,8 @@ impl Default for Settings {
             arguments: 1000,
             separator: b'&',
             unicode: None,
+            web_app_id: String::new(),
+            local_offset: |_| 0,
         }
     }
 }
@@ -402,6 +407,7 @@ impl Reader {
                         [b] => s.separator = *b,
                         _ => return Err("SecArgumentSeparator needs one character".into()),
                     },
+                    "secwebappid" => s.web_app_id = arg(0)?.to_owned(),
                     "secunicodemapfile" => {
                         let path = seclang::resolve(&d.place.file, arg(0)?);
                         let text = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -423,7 +429,6 @@ impl Reader {
                     | "secuploadkeepfiles"
                     | "secuploadfilemode"
                     | "secserversignature"
-                    | "secwebappid"
                     | "secsensorid"
                     | "sectmpsaveuploadedfiles"
                     | "secdebuglog"
@@ -432,6 +437,7 @@ impl Reader {
                     | "secauditlog"
                     | "secauditlog2"
                     | "secauditlogparts"
+                    | "secauditlogprefix"
                     | "secauditlogrelevantstatus"
                     | "secauditlogtype"
                     | "secauditlogformat"

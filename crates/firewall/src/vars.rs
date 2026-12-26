@@ -28,11 +28,14 @@ variables! {
     ArgsNames "ARGS_NAMES",
     ArgsPost "ARGS_POST",
     ArgsPostNames "ARGS_POST_NAMES",
+    AuthType "AUTH_TYPE",
     Duration "DURATION",
     Files "FILES",
     FilesCombinedSize "FILES_COMBINED_SIZE",
     FilesNames "FILES_NAMES",
     FilesSizes "FILES_SIZES",
+    FullRequest "FULL_REQUEST",
+    FullRequestLength "FULL_REQUEST_LENGTH",
     Global "GLOBAL",
     HighestSeverity "HIGHEST_SEVERITY",
     InboundDataError "INBOUND_DATA_ERROR",
@@ -41,6 +44,9 @@ variables! {
     MatchedVarName "MATCHED_VAR_NAME",
     MatchedVars "MATCHED_VARS",
     MatchedVarsNames "MATCHED_VARS_NAMES",
+    ModsecBuild "MODSEC_BUILD",
+    MscPcreError "MSC_PCRE_ERROR",
+    MscPcreLimitsExceeded "MSC_PCRE_LIMITS_EXCEEDED",
     MultipartBoundaryQuoted "MULTIPART_BOUNDARY_QUOTED",
     MultipartBoundaryWhitespace "MULTIPART_BOUNDARY_WHITESPACE",
     MultipartDataAfter "MULTIPART_DATA_AFTER",
@@ -59,13 +65,17 @@ variables! {
     MultipartStrictError "MULTIPART_STRICT_ERROR",
     MultipartUnmatchedBoundary "MULTIPART_UNMATCHED_BOUNDARY",
     OutboundDataError "OUTBOUND_DATA_ERROR",
+    PathInfo "PATH_INFO",
     QueryString "QUERY_STRING",
     RemoteAddr "REMOTE_ADDR",
+    RemoteHost "REMOTE_HOST",
     RemotePort "REMOTE_PORT",
+    RemoteUser "REMOTE_USER",
     ReqbodyError "REQBODY_ERROR",
     ReqbodyErrorMsg "REQBODY_ERROR_MSG",
     ReqbodyProcessor "REQBODY_PROCESSOR",
     ReqbodyProcessorError "REQBODY_PROCESSOR_ERROR",
+    ReqbodyProcessorErrorMsg "REQBODY_PROCESSOR_ERROR_MSG",
     RequestBasename "REQUEST_BASENAME",
     RequestBody "REQUEST_BODY",
     RequestBodyLength "REQUEST_BODY_LENGTH",
@@ -92,11 +102,20 @@ variables! {
     ServerName "SERVER_NAME",
     ServerPort "SERVER_PORT",
     Session "SESSION",
+    Time "TIME",
+    TimeDay "TIME_DAY",
     TimeEpoch "TIME_EPOCH",
+    TimeHour "TIME_HOUR",
+    TimeMin "TIME_MIN",
+    TimeMon "TIME_MON",
+    TimeSec "TIME_SEC",
+    TimeWday "TIME_WDAY",
+    TimeYear "TIME_YEAR",
     Tx "TX",
     UniqueId "UNIQUE_ID",
     UrlencodedError "URLENCODED_ERROR",
     User "USER",
+    WebAppId "WEBAPPID",
     XmlAttributes "XML://@*",
     XmlText "XML:/*",
 }
@@ -121,6 +140,9 @@ impl Var {
                     | MatchedVarName
                     | MatchedVars
                     | MatchedVarsNames
+                    | ModsecBuild
+                    | MscPcreError
+                    | MscPcreLimitsExceeded
                     | MultipartBoundaryQuoted
                     | MultipartBoundaryWhitespace
                     | MultipartDataAfter
@@ -139,14 +161,24 @@ impl Var {
                     | ReqbodyErrorMsg
                     | ReqbodyProcessor
                     | ReqbodyProcessorError
+                    | ReqbodyProcessorErrorMsg
                     | RemotePort
                     | RequestBodyLength
                     | Rule
                     | ServerAddr
                     | ServerPort
+                    | Time
+                    | TimeDay
                     | TimeEpoch
+                    | TimeHour
+                    | TimeMin
+                    | TimeMon
+                    | TimeSec
+                    | TimeWday
+                    | TimeYear
                     | UniqueId
                     | UrlencodedError
+                    | WebAppId
             )
     }
 }
