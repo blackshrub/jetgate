@@ -236,7 +236,7 @@ fn nothing_is_left_of_other_answers() {
 
 #[test]
 fn answers_without_anything_in_common() {
-    assert!(learn(&[], NEED).is_none());
+    assert!(learn(&[""; 0], NEED).is_none());
     assert!(learn(&(0..16).map(|seed| noise(5000, seed + 1)).collect::<Vec<_>>(), NEED).is_none());
     assert!(learn(&vec![Vec::new(); 16], NEED).is_none());
     assert!(learn(&vec![b"plain words that everybody gets".to_vec(); 16], NEED).is_none());

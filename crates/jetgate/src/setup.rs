@@ -9,6 +9,7 @@ use crate::{
     learned::Learner,
     limits::Counter,
     log::{self, Log},
+    memory,
     runtime::{here, sleep},
     secure::Ports,
     smaller::{Encoders, Improver, Smaller},
@@ -405,6 +406,7 @@ impl Setup {
         if self.is_tidied.replace(true) {
             return;
         }
+        memory::wake();
         let setup = self.clone();
         here().spawn(async move {
             loop {
@@ -419,7 +421,8 @@ impl Setup {
                     is_done &= !member.look_after();
                 }
                 if is_done {
-                    return setup.is_tidied.set(false);
+                    setup.is_tidied.set(false);
+                    return memory::rest();
                 }
             }
         });

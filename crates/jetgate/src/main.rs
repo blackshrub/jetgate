@@ -22,6 +22,7 @@ mod later;
 mod learned;
 mod limits;
 mod log;
+mod memory;
 mod net;
 mod part;
 mod reuse;
@@ -61,6 +62,7 @@ fn fail(message: impl Display) -> ! {
 }
 
 fn main() {
+    memory::begin();
     let (base, live, shown) = commands::run();
     let workers = live.config.workers.unwrap_or_else(|| net::cores().len()).clamp(1, server::MOST_WORKERS);
     live.ports.notes.iter().for_each(|note| eprintln!("{note}"));

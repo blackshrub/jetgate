@@ -14,6 +14,7 @@ use crate::{
 use std::{
     cmp::Reverse,
     collections::{HashMap, hash_map::Entry},
+    hash::{BuildHasher, RandomState},
 };
 
 /// An atom is never longer than this.
@@ -23,7 +24,7 @@ const PART: usize = 1024;
 /// Atoms are joined so many times at most. Each time twice as many can become one.
 const ROUNDS: usize = 24;
 /// A piece that is shorter than this has to be in half of the samples.
-const RARE: usize = 16;
+const SHORT: usize = 16;
 /// Behind a piece after which so many bytes come on average, they are searched.
 const LONG: usize = 14;
 /// So many places are tried for each repeat.
@@ -39,18 +40,64 @@ const BYTES: usize = 512 * 1024;
 /// How often each letter comes in usual texts.
 const USUAL: [u8; 26] = [85, 21, 45, 34, 112, 18, 25, 30, 75, 2, 11, 55, 30, 67, 72, 32, 2, 76, 57, 70, 36, 10, 13, 3, 18, 3];
 
-/// A text of a sample: where it begins, and which one it is.
-type Place = (usize, u32);
+/// A piece in a sample: where it begins, and which one it is.
+type Place = (u32, u32);
+/// In a list of texts, which ones come one after the other in a sample, this and a length stand for one that too few samples have.
+const RARE: u32 = 1 << 31;
+/// No place.
+const NOWHERE: u32 = u32::MAX;
 
 /// One step in the writing of a text: a repeat, or one letter, which has no distance.
 #[derive(Clone, Copy)]
 struct Go {
-    length: usize,
-    distance: usize,
+    length: u16,
+    distance: u16,
+}
+
+impl Go {
+    const LETTER: Self = Self { length: 1, distance: 0 };
+}
+
+/// Many lists, one behind the other. As one large piece of memory they leave no gaps behind when they are gone.
+#[derive(Clone)]
+struct Lists<T> {
+    all: Vec<T>,
+    ends: Vec<usize>,
+}
+
+impl<T: Copy> Lists<T> {
+    fn new() -> Self {
+        Self { all: Vec::new(), ends: Vec::new() }
+    }
+
+    /// Ends the list that `all` was filled for.
+    fn end(&mut self) {
+        self.ends.push(self.all.len());
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn get(&self, n: usize) -> &[T] {
+        &self.all[n.checked_sub(1).map_or(0, |before| self.ends[before])..self.ends[n]]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[T]> {
+        (0..self.len()).map(|n| self.get(n))
+    }
+
+    fn extend(&mut self, more: &Self) {
+        let start = self.all.len();
+        self.all.reserve_exact(more.all.len());
+        self.all.extend_from_slice(&more.all);
+        self.ends.extend(more.ends.iter().map(|end| start + end));
+    }
 }
 
 /// Learns from answers, each of which went to another visitor. Only what `need` of them have in common may be told to others.
-pub fn learn(samples: &[Vec<u8>], need: usize) -> Option<Common> {
+pub fn learn(samples: &[impl AsRef<[u8]>], need: usize) -> Option<Common> {
+    let samples: &[&[u8]] = &samples.iter().map(AsRef::as_ref).collect::<Vec<_>>();
     // Behind the lists of all samples come those with the parts instead of the long pieces.
     let (texts, lists) = join(samples, need);
     let (kept, lists) = choose(samples.len(), need, &texts, &lists);
@@ -66,11 +113,10 @@ pub fn learn(samples: &[Vec<u8>], need: usize) -> Option<Common> {
         }
     }
     let homes: Vec<(usize, usize)> = homes.into_iter().map(|home| home.expect("it was seen")).collect();
-    let mut fields: Vec<Option<Field>> = lists.iter().map(|_| None).collect();
-    for &(n, _) in &homes {
-        fields[n].get_or_insert_with(|| Field::new(&samples[n % samples.len()], &lists[n], &kept));
-    }
-    let site = Site { samples, kept, lists, homes, fields };
+    // Those of the same sample are written one after the other, so only one sample at a time has to be taken apart.
+    let mut order: Vec<usize> = (0..kept.len()).collect();
+    order.sort_by_key(|&piece| homes[piece].0);
+    let site = Site { samples, kept, lists, homes, order };
 
     // The first codes only know the letters of the pieces.
     let mut counts = Counts::new();
@@ -81,7 +127,7 @@ pub fn learn(samples: &[Vec<u8>], need: usize) -> Option<Common> {
     let mut common = None;
     for _ in 0..FITTINGS {
         let costs = Costs::new(&lengths);
-        let ways: Vec<Vec<Go>> = (0..site.kept.len()).map(|piece| site.parse(piece, &costs)).collect();
+        let ways = site.ways(&costs);
         let count = Count { fresh: [0; 256], counts: Counts::new(), common: &site.build(&ways, &lengths), ways: &ways };
         lengths = count.all(samples).lengths();
         common = Some(site.build(&ways, &lengths));
@@ -90,112 +136,192 @@ pub fn learn(samples: &[Vec<u8>], need: usize) -> Option<Common> {
 }
 
 /// Cuts a text where something new begins: a new one starts at each `<`, `"`, `,` and `}`, and behind each `>` and `:`.
-fn atoms(text: &[u8]) -> Vec<(usize, usize)> {
-    let (mut all, mut start) = (Vec::new(), 0);
-    for at in 1..=text.len() {
+fn atoms(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0;
+    (1..=text.len()).filter_map(move |at| {
         let is_new = |&next| matches!(next, b'<' | b'"' | b',' | b'}') || matches!(text[at - 1], b'>' | b':');
-        if text.get(at).is_none_or(is_new) || at - start == ATOM {
-            all.push((start, at));
-            start = at;
-        }
-    }
-    all
+        let is_over = text.get(at).is_none_or(is_new) || at - start == ATOM;
+        is_over.then(|| &text[std::mem::replace(&mut start, at)..at])
+    })
 }
 
 /// Joins atoms that stand side by side, again and again, for as long as enough samples have the whole. Returns all texts that came up,
 /// and for each sample which of them it consists of, and then for each sample once more which parts it consists of.
-fn join(samples: &[Vec<u8>], need: usize) -> (Vec<&[u8]>, Vec<Vec<Place>>) {
-    let (mut texts, mut numbers) = (Vec::new(), HashMap::new());
-    let mut number = |text| match numbers.entry(text) {
-        Entry::Occupied(known) => *known.get(),
-        Entry::Vacant(new) => {
-            texts.push(text);
-            *new.insert(texts.len() as u32 - 1)
+fn join<'t>(samples: &[&'t [u8]], need: usize) -> (Vec<&'t [u8]>, Lists<u32>) {
+    // Most atoms are in one sample only. They are left out before they cost any memory.
+    let mut rough = Rough::new(samples.iter().map(|text| text.len()).sum::<usize>() / 16);
+    let mut count = 0;
+    for (sample, text) in samples.iter().enumerate() {
+        atoms(text).for_each(|atom| {
+            rough.add(atom, sample);
+            count += 1;
+        });
+    }
+
+    let mut texts = Texts::default();
+    let mut lists: Lists<u32> = Lists::new();
+    lists.all.reserve_exact(count);
+    for text in samples {
+        // Those that nobody else has become one.
+        let mut rare = 0;
+        for atom in atoms(text) {
+            if rough.count(atom) < need {
+                rare += atom.len() as u32;
+                continue;
+            }
+            lists.all.extend((rare > 0).then_some(RARE + rare));
+            lists.all.push(texts.number(atom));
+            rare = 0;
         }
-    };
-    let mut lists: Vec<Vec<Place>> =
-        samples.iter().map(|text| atoms(text).into_iter().map(|(from, to)| (from, number(&text[from..to]))).collect()).collect();
-    let (mut most, mut parts) = (PART, Vec::new());
+        lists.all.extend((rare > 0).then_some(RARE + rare));
+        lists.end();
+    }
+    drop(rough);
+
+    let (mut most, mut parts, mut worths) = (PART, None, Vec::new());
+    // How often each text comes, and how often each pair.
+    let (mut counts, mut pairs) = (Vec::new(), HashMap::<(u32, u32), Pair>::new());
     for _ in 0..ROUNDS {
-        // How often each text comes, and how often each pair, and in how many samples.
-        let mut counts: HashMap<u32, u32> = HashMap::new();
-        let mut pairs: HashMap<(u32, u32), Pair> = HashMap::new();
+        counts.clear();
+        counts.resize(texts.all.len(), 0u32);
+        pairs.clear();
         for (sample, list) in lists.iter().enumerate() {
-            list.iter().for_each(|&(_, text)| *counts.entry(text).or_default() += 1);
-            for (n, pair) in list.windows(2).enumerate() {
-                let end = list.get(n + 2).map_or(samples[sample].len(), |after| after.0);
-                let pair = pairs.entry((pair[0].1, pair[1].1)).or_insert(Pair { length: end - pair[0].0, ..Pair::default() });
+            list.iter().filter(|&&text| text < RARE).for_each(|&text| counts[text as usize] += 1);
+            for pair in list.windows(2).filter(|pair| pair[0].max(pair[1]) < RARE) {
+                let pair = pairs.entry((pair[0], pair[1])).or_default();
                 pair.count += 1;
-                if pair.last != sample + 1 {
-                    (pair.seen, pair.last) = (pair.seen + 1, sample + 1);
+                if pair.last != sample as u32 + 1 {
+                    (pair.seen, pair.last) = (pair.seen + 1, sample as u32 + 1);
                 }
             }
         }
         // The pair that comes most often goes first. Two that are equal must not both win.
-        let worth = |pair: &[Place]| {
-            let (one, two) = (pair[0].1, pair[1].1);
-            let Pair { count, seen, length, .. } = pairs[&(one, two)];
+        let worth = |texts: &Texts, pair: &[u32]| {
+            let (one, two) = (pair[0], pair[1]);
+            let Some(&Pair { count, seen, .. }) = pairs.get(&(one, two)) else { return 0 };
             // The rarer one mostly stands beside the other. Signs like `</div>` stand everywhere, and a site may have many kinds of pages,
             // so neither the more common one nor the number of samples says anything.
-            let belongs = count * 2 >= counts[&one].min(counts[&two]);
+            let belongs = count * 2 >= counts[one as usize].min(counts[two as usize]);
             let order = (one.wrapping_mul(0x9e37_79b1) ^ two).wrapping_mul(0x85eb_ca77);
-            if seen >= need && length <= most && belongs { u64::from(count) << 32 | u64::from(order) } else { 0 }
+            let fits = texts.length(one) + texts.length(two) <= most;
+            if seen as usize >= need && belongs && fits { u64::from(count) << 32 | u64::from(order) } else { 0 }
         };
-        let mut is_over = true;
-        for (text, list) in samples.iter().zip(&mut lists) {
-            let worths: Vec<u64> = list.windows(2).map(worth).chain([0, 0]).collect();
-            let (mut new, mut at, mut before) = (Vec::with_capacity(list.len()), 0, 0);
-            while let Some(&place) = list.get(at) {
-                if worths[at] > before && worths[at] >= worths[at + 1] {
-                    let end = list.get(at + 2).map_or(text.len(), |after| after.0);
-                    new.push((place.0, number(&text[place.0..end])));
+        // The lists get shorter, so they are written over themselves.
+        let (mut is_over, mut many, mut start) = (true, 0, 0);
+        for (n, text) in samples.iter().enumerate() {
+            let list = start..lists.ends[n];
+            worths.clear();
+            worths.extend(lists.all[list.clone()].windows(2).map(|pair| worth(&texts, pair)).chain([0; 2]));
+            let (mut at, mut before, mut place) = (start, 0, 0);
+            while at < list.end {
+                let (one, own) = (lists.all[at], worths[at - start]);
+                let mut length = texts.length(one);
+                if own > before && own >= worths[at - start + 1] {
+                    length += texts.length(lists.all[at + 1]);
+                    lists.all[many] = texts.number(&text[place..place + length]);
                     (at, before, is_over) = (at + 2, 0, false);
                 } else {
-                    new.push(place);
-                    (at, before) = (at + 1, worths[at]);
+                    lists.all[many] = one;
+                    (at, before) = (at + 1, own);
                 }
+                (many, place) = (many + 1, place + length);
             }
-            *list = new;
+            (lists.ends[n], start) = (many, list.end);
+        }
+        lists.all.truncate(many);
+        if many < lists.all.capacity() / 2 {
+            lists.all.shrink_to_fit();
         }
         if is_over && most == MOST {
             break;
         }
         if is_over {
-            (most, parts) = (MOST, lists.clone());
+            (most, parts) = (MOST, Some(lists.clone()));
         }
     }
-    lists.extend(parts);
-    (texts, lists)
+    parts.iter().for_each(|parts| lists.extend(parts));
+    (texts.all, lists)
+}
+
+/// Roughly in how many samples something is. It is never less than the truth, but may be more.
+struct Rough {
+    hash: RandomState,
+    /// With each count stands the last sample, counted from 1.
+    counts: Vec<(u16, u16)>,
+}
+
+impl Rough {
+    fn new(size: usize) -> Self {
+        Self { hash: RandomState::new(), counts: vec![(0, 0); size.next_power_of_two()] }
+    }
+
+    fn slot(&self, what: &[u8]) -> usize {
+        self.hash.hash_one(what) as usize & (self.counts.len() - 1)
+    }
+
+    fn add(&mut self, what: &[u8], sample: usize) {
+        let slot = self.slot(what);
+        let (count, last) = &mut self.counts[slot];
+        if *last != sample as u16 + 1 {
+            (*count, *last) = (*count + 1, sample as u16 + 1);
+        }
+    }
+
+    fn count(&self, what: &[u8]) -> usize {
+        self.counts[self.slot(what)].0.into()
+    }
+}
+
+/// Gives each text a number.
+#[derive(Default)]
+struct Texts<'t> {
+    all: Vec<&'t [u8]>,
+    numbers: HashMap<&'t [u8], u32>,
+}
+
+impl<'t> Texts<'t> {
+    /// How long a text of a list is.
+    fn length(&self, text: u32) -> usize {
+        if text < RARE { self.all[text as usize].len() } else { (text - RARE) as usize }
+    }
+
+    fn number(&mut self, text: &'t [u8]) -> u32 {
+        match self.numbers.entry(text) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                self.all.push(text);
+                *new.insert(self.all.len() as u32 - 1)
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct Pair {
     count: u32,
-    seen: usize,
+    seen: u32,
     /// The last sample that had it, counted from 1.
-    last: usize,
-    length: usize,
+    last: u32,
 }
 
 /// Chooses the texts that become pieces, and says where the samples have them.
-fn choose<'t>(samples: usize, need: usize, texts: &[&'t [u8]], lists: &[Vec<Place>]) -> (Vec<&'t [u8]>, Vec<Vec<Place>>) {
+fn choose<'t>(samples: usize, need: usize, texts: &[&'t [u8]], lists: &Lists<u32>) -> (Vec<&'t [u8]>, Lists<Place>) {
     let is_good = |&(text, seen): &(&[u8], usize)| {
         // Sites never leave these two signs as they are in a text that a visitor has written. So nobody can find out with a text of
         // their own what the pieces are.
         let is_from_the_site = text.iter().any(|sign| matches!(sign, b'<' | b'"'));
-        seen >= need && is_from_the_site && text.len() >= LEAST && (text.len() >= RARE || seen * 2 >= samples)
+        seen >= need && is_from_the_site && text.len() >= LEAST && (text.len() >= SHORT || seen * 2 >= samples)
     };
     // None begins with a letter or a digit, or somebody would have to look for it at nearly every byte.
     let mut skip: Vec<usize> = texts.iter().map(|text| text.iter().take_while(|letter| letter.is_ascii_alphanumeric()).count()).collect();
     // The parts of long pieces are no reason to look at more places. They begin with a sign with which others begin too.
     let mut begins = [false; 256];
-    let whole = count(samples, &lists[..samples], texts, &skip);
+    let whole = count(samples, lists, samples, texts, &skip);
     whole.into_iter().filter(is_good).for_each(|(text, _)| begins[usize::from(text[0])] = true);
-    for &(_, text) in lists[samples..].iter().flatten() {
-        let text = text as usize;
+    for text in (samples..lists.len()).flat_map(|n| lists.get(n)).filter(|&&text| text < RARE).map(|&text| text as usize) {
         skip[text] = texts[text].iter().position(|&sign| begins[usize::from(sign)]).unwrap_or(texts[text].len());
     }
-    let mut good: Vec<_> = count(samples, lists, texts, &skip).into_iter().filter(is_good).collect();
+    let mut good: Vec<_> = count(samples, lists, lists.len(), texts, &skip).into_iter().filter(is_good).collect();
     good.sort_unstable_by_key(|&(text, seen)| (Reverse(seen * text.len()), text));
     let mut room = BYTES;
     let fits = |text: &&[u8]| {
@@ -205,19 +331,29 @@ fn choose<'t>(samples: usize, need: usize, texts: &[&'t [u8]], lists: &[Vec<Plac
     };
     let kept: Vec<_> = good.into_iter().map(|(text, _)| text).filter(fits).take(PIECES).collect();
     let numbers: HashMap<&[u8], u32> = kept.iter().copied().zip(0..).collect();
-    let known = |&(at, text): &Place| {
-        let skip = skip[text as usize];
-        Some((at + skip, *numbers.get(&texts[text as usize][skip..])?))
-    };
-    (kept, lists.iter().map(|list| list.iter().filter_map(known).collect()).collect())
+    let mut places = Lists::new();
+    for list in lists.iter() {
+        let mut at = 0;
+        for &text in list {
+            if text >= RARE {
+                at += text - RARE;
+                continue;
+            }
+            let (all, skip) = (texts[text as usize], skip[text as usize]);
+            places.all.extend(numbers.get(&all[skip..]).map(|&piece| (at + skip as u32, piece)));
+            at += all.len() as u32;
+        }
+        places.end();
+    }
+    (kept, places)
 }
 
-/// In how many samples each text is, without what is skipped of it.
-fn count<'t>(samples: usize, lists: &[Vec<Place>], texts: &[&'t [u8]], skip: &[usize]) -> HashMap<&'t [u8], usize> {
+/// In how many samples each text is, without what is skipped of it. It looks at so many of the lists.
+fn count<'t>(samples: usize, lists: &Lists<u32>, many: usize, texts: &[&'t [u8]], skip: &[usize]) -> HashMap<&'t [u8], usize> {
     // With each of them stands the last sample that had it, counted from 1.
     let mut seen: HashMap<&[u8], (usize, usize)> = HashMap::new();
     for sample in 0..samples {
-        for &(_, text) in lists[sample..].iter().step_by(samples).flatten() {
+        for &text in (sample..many).step_by(samples).flat_map(|n| lists.get(n)).filter(|&&text| text < RARE) {
             let seen = seen.entry(&texts[text as usize][skip[text as usize]..]).or_default();
             if seen.1 != sample + 1 {
                 *seen = (seen.0 + 1, sample + 1);
@@ -230,68 +366,93 @@ fn count<'t>(samples: usize, lists: &[Vec<Place>], texts: &[&'t [u8]], skip: &[u
 /// What there is to repeat in a sample.
 struct Field {
     /// Which place in the list of pieces each byte belongs to.
-    area: Vec<u32>,
-    /// Where each beginning of three bytes is, as far as pieces go.
-    places: HashMap<[u8; 3], Vec<u32>>,
+    area: Vec<u16>,
+    /// Where the three bytes that begin here came last, as far as pieces go.
+    before: Vec<u32>,
 }
-
-/// Belongs to no piece.
-const NOBODY: u32 = u32::MAX;
 
 impl Field {
     fn new(text: &[u8], list: &[Place], kept: &[&[u8]]) -> Self {
-        let mut area = vec![NOBODY; text.len()];
+        let mut area = vec![NONE; text.len()];
         for (n, &(at, piece)) in list.iter().enumerate() {
-            area[at..at + kept[piece as usize].len()].fill(n as u32);
+            area[at as usize..][..kept[piece as usize].len()].fill(n as u16);
         }
-        let mut places: HashMap<[u8; 3], Vec<u32>> = HashMap::new();
-        for (at, three) in text.windows(3).enumerate() {
-            if area[at] != NOBODY {
-                places.entry([three[0], three[1], three[2]]).or_default().push(at as u32);
-            }
+        let (mut before, mut last) = (vec![NOWHERE; text.len()], HashMap::new());
+        for (at, three) in text.windows(3).enumerate().filter(|&(at, _)| area[at] != NONE) {
+            before[at] = last.insert([three[0], three[1], three[2]], at as u32).unwrap_or(NOWHERE);
         }
-        Self { area, places }
+        Self { area, before }
     }
 }
 
 struct Site<'t> {
-    samples: &'t [Vec<u8>],
+    samples: &'t [&'t [u8]],
     /// The pieces, and where each sample has them. Behind the lists of all samples come those with the parts of long pieces.
     kept: Vec<&'t [u8]>,
-    lists: Vec<Vec<Place>>,
+    lists: Lists<Place>,
     /// Where each piece was seen first: the list, and the place in it.
     homes: Vec<(usize, usize)>,
-    fields: Vec<Option<Field>>,
+    /// All pieces, those of the same list side by side.
+    order: Vec<usize>,
+}
+
+/// How each piece is written.
+struct Ways {
+    steps: Vec<Go>,
+    /// From where to where the steps of a piece go.
+    of: Vec<(usize, usize)>,
+}
+
+impl Ways {
+    fn get(&self, piece: usize) -> &[Go] {
+        &self.steps[self.of[piece].0..self.of[piece].1]
+    }
 }
 
 impl Site<'_> {
-    fn home(&self, piece: usize) -> (&[u8], &Field, usize) {
+    /// The sample in which a piece was seen first, the list of its pieces, and where in the sample this one begins.
+    fn home(&self, piece: usize) -> (&[u8], &[Place], usize) {
         let (n, place) = self.homes[piece];
-        (&self.samples[n % self.samples.len()], self.fields[n].as_ref().expect("every home has one"), self.lists[n][place].0)
+        (self.samples[n % self.samples.len()], self.lists.get(n), self.lists.get(n)[place].0 as usize)
     }
 
-    /// The cheapest way to write a piece.
-    fn parse(&self, piece: usize, costs: &Costs) -> Vec<Go> {
-        let (text, field, from) = self.home(piece);
+    /// The cheapest way to write each piece.
+    fn ways(&self, costs: &Costs) -> Ways {
+        let mut ways = Ways { steps: Vec::new(), of: vec![(0, 0); self.kept.len()] };
+        for pieces in self.order.chunk_by(|&one, &other| self.homes[one].0 == self.homes[other].0) {
+            let (text, list, _) = self.home(pieces[0]);
+            let field = Field::new(text, list, &self.kept);
+            for &piece in pieces {
+                let start = ways.steps.len();
+                self.parse(piece, &field, costs, &mut ways.steps);
+                ways.of[piece] = (start, ways.steps.len());
+            }
+        }
+        ways
+    }
+
+    /// Adds the steps of the cheapest way to write a piece.
+    fn parse(&self, piece: usize, field: &Field, costs: &Costs, steps: &mut Vec<Go>) {
+        let (text, _, from) = self.home(piece);
         let many = self.kept[piece].len();
-        let mut best = vec![(u32::MAX, Go { length: 1, distance: 0 }); many + 1];
+        let mut best = vec![(u32::MAX, Go::LETTER); many + 1];
         best[0].0 = 0;
         for at in 0..many {
             let (here, so_far) = (from + at, best[at].0);
             let new = so_far + costs.letters[usize::from(text[here])];
             if new < best[at + 1].0 {
-                best[at + 1] = (new, Go { length: 1, distance: 0 });
+                best[at + 1] = (new, Go::LETTER);
             }
             if at + 3 > many {
                 continue;
             }
-            let Some(places) = field.places.get(&text[here..here + 3]) else { continue };
-            let before = places.partition_point(|&place| (place as usize) < here);
-            let mut longest = 2;
-            for place in places[..before].iter().rev().take(TRIES).map(|&place| place as usize) {
-                if here - place > FAR {
+            let (mut longest, mut next) = (2, field.before[here]);
+            for _ in 0..TRIES {
+                let place = next as usize;
+                if next == NOWHERE || here - place > FAR {
                     break;
                 }
+                next = field.before[place];
                 // It lies in this piece, or completely in another one.
                 let same = |length: &usize| {
                     text[place + length] == text[here + length] && (place >= from || field.area[place + length] == field.area[place])
@@ -304,28 +465,27 @@ impl Site<'_> {
                 for length in longest + 1..=length {
                     let new = far + costs.repeats[length - 3];
                     if new < best[at + length].0 {
-                        best[at + length] = (new, Go { length, distance: here - place });
+                        best[at + length] = (new, Go { length: length as u16, distance: (here - place) as u16 });
                     }
                 }
                 longest = length;
             }
         }
-        let (mut way, mut at) = (Vec::new(), many);
+        let (start, mut at) = (steps.len(), many);
         while at > 0 {
-            way.push(best[at].1);
-            at -= best[at].1.length;
+            steps.push(best[at].1);
+            at -= usize::from(best[at].1.length);
         }
-        way.reverse();
-        way
+        steps[start..].reverse();
     }
 
     /// Whether mostly a long text comes behind each piece.
     fn are_long(&self) -> Vec<bool> {
         let mut gaps = vec![(0, 0); self.kept.len()];
-        for (text, list) in self.samples.iter().cycle().zip(&self.lists) {
+        for (text, list) in self.samples.iter().cycle().zip(self.lists.iter()) {
             for (n, &(at, piece)) in list.iter().enumerate() {
-                let next = list.get(n + 1).map_or(text.len(), |next| next.0);
-                let (gap, sum) = (next - at - self.kept[piece as usize].len(), &mut gaps[piece as usize]);
+                let next = list.get(n + 1).map_or(text.len(), |next| next.0 as usize);
+                let (gap, sum) = (next - at as usize - self.kept[piece as usize].len(), &mut gaps[piece as usize]);
                 *sum = (sum.0 + gap, sum.1 + usize::from(gap > 0));
             }
         }
@@ -335,11 +495,12 @@ impl Site<'_> {
     /// The two that mostly come behind each piece.
     fn successors(&self) -> Vec<[u16; 2]> {
         let mut next = vec![[NONE; 2]; self.kept.len()];
-        for lists in self.lists.chunks(self.samples.len()) {
+        for lists in (0..self.lists.len()).step_by(self.samples.len()) {
+            let lists = (lists..lists + self.samples.len()).map(|n| self.lists.get(n));
             // A part comes behind other parts. Behind all other pieces there may be longer ones.
             let is_new: Vec<bool> = next.iter().map(|next| next[0] == NONE).collect();
             let mut pairs: HashMap<(u32, u32), u32> = HashMap::new();
-            lists.iter().flat_map(|list| list.windows(2)).for_each(|pair| *pairs.entry((pair[0].1, pair[1].1)).or_default() += 1);
+            lists.flat_map(|list| list.windows(2)).for_each(|pair| *pairs.entry((pair[0].1, pair[1].1)).or_default() += 1);
             let mut pairs: Vec<_> = pairs.into_iter().collect();
             pairs.sort_unstable_by_key(|&(pair, count)| (Reverse(count), pair));
             for ((one, two), _) in pairs {
@@ -352,7 +513,7 @@ impl Site<'_> {
     }
 
     /// Writes the pieces in the way that was chosen for each of them.
-    fn build(&self, ways: &[Vec<Go>], lengths: &Lengths) -> Common {
+    fn build(&self, ways: &Ways, lengths: &Lengths) -> Common {
         let first = self.lists.iter().find_map(|list| list.first()).map_or(NONE, |first| first.1 as u16);
         let places = (self.kept.len() * 4).next_power_of_two().max(16);
         let mut common = Common {
@@ -371,7 +532,7 @@ impl Site<'_> {
         for (piece, (next, is_long)) in self.successors().into_iter().zip(self.are_long()).enumerate() {
             let text = self.kept[piece];
             let from = common.words.len() as u32;
-            self.write(piece, &ways[piece], &mut common);
+            self.write(piece, ways.get(piece), &mut common);
             common.pieces.push(Piece {
                 start: common.text.len() as u32,
                 length: text.len() as u32,
@@ -404,39 +565,42 @@ impl Site<'_> {
             }
             (*last, *count) = (piece, *count + 1);
         }
+        common.words.shrink_to_fit();
+        common.others.shrink_to_fit();
+        common.other_words.shrink_to_fit();
         common
     }
 
     fn write(&self, piece: usize, way: &[Go], common: &mut Common) {
-        let (_, field, home) = self.home(piece);
-        let (text, list) = (self.kept[piece], &self.lists[self.homes[piece].0]);
-        let (mut say, mut at) = (Say::new(), 0);
+        let (_, list, home) = self.home(piece);
+        let (text, mut say, mut at) = (self.kept[piece], Say::new(), 0);
         for go in way {
-            if go.distance == 0 {
+            let (go_on, distance) = (usize::from(go.length), usize::from(go.distance));
+            if distance == 0 {
                 say.code(common.codes.letters[usize::from(text[at])]);
                 at += 1;
                 continue;
             }
-            let length = common.codes.repeats[go.length - 3];
+            let length = common.codes.repeats[go_on - 3];
             say.make_room(length & 255);
             let (bits, count) = (say.bits, say.count);
             say.code(length);
-            if go.distance <= at {
-                let less_one = (go.distance - 1) as u16;
+            if distance <= at {
+                let less_one = go.distance - 1;
                 let far = common.codes.distances[distance_symbol(less_one)];
                 say.add(u64::from(far.code) | u64::from(less_one - far.first) << far.length, far.all.into());
             } else {
                 // It is in another piece. If that is not there, the letters are.
                 let mut other = Say { words: Vec::new(), bits, count };
-                text[at..at + go.length].iter().for_each(|&letter| other.code(common.codes.letters[usize::from(letter)]));
+                text[at..at + go_on].iter().for_each(|&letter| other.code(common.codes.letters[usize::from(letter)]));
                 let from = common.other_words.len() as u32;
                 common.other_words.extend(other.end());
                 common.others.push((from, common.other_words.len() as u32));
-                let place = home + at - go.distance;
-                let (start, source) = list[field.area[place] as usize];
-                say.link(source as u16, (at as i32 - (place - start) as i32) as i16, common.others.len() as u32 - 1);
+                let place = home + at - distance;
+                let (start, source) = list[list.partition_point(|known| known.0 as usize <= place) - 1];
+                say.link(source as u16, (at as i32 - (place - start as usize) as i32) as i16, common.others.len() as u32 - 1);
             }
-            at += go.length;
+            at += go_on;
         }
         common.words.extend(say.end());
     }
@@ -556,11 +720,11 @@ struct Count<'a> {
     fresh: [u32; 256],
     counts: Counts,
     common: &'a Common,
-    ways: &'a [Vec<Go>],
+    ways: &'a Ways,
 }
 
 impl Count<'_> {
-    fn all(mut self, samples: &[Vec<u8>]) -> Counts {
+    fn all(mut self, samples: &[&[u8]]) -> Counts {
         let (mut walk, common) = (Walk::new(), self.common);
         for text in samples.iter().take(COUNTED) {
             walk.begin(common);
@@ -624,12 +788,12 @@ impl Steps for Count<'_> {
     fn piece(&mut self, piece: u16, _: u32, _: &[u32]) {
         let text = self.common.text(&self.common.pieces[usize::from(piece)]);
         let mut at = 0;
-        for go in &self.ways[usize::from(piece)] {
+        for go in self.ways.get(piece.into()) {
             match go.distance {
                 0 => self.counts.letters[usize::from(text[at])] += 1,
-                distance => self.counts.repeat(go.length, distance),
+                distance => self.counts.repeat(go.length.into(), distance.into()),
             }
-            at += go.length;
+            at += usize::from(go.length);
         }
     }
 

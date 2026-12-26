@@ -75,8 +75,7 @@ const NEVER: u64 = u64::MAX;
 struct State {
     common: Option<Arc<Common>>,
     /// The answers that it learns from next, whom they went to or will go to, and when the first of them came.
-    answers: Vec<Vec<u8>>,
-    bytes: usize,
+    answers: Answers,
     visitors: Vec<IpAddr>,
     began: u64,
     /// Goes up each time it begins to gather answers.
@@ -94,11 +93,33 @@ struct State {
     rest: u64,
 }
 
+/// Answers, one behind the other. They lie in one large piece of memory, which goes back to the system as a whole.
+#[derive(Default)]
+struct Answers {
+    text: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+impl Answers {
+    fn add(&mut self, text: &[u8]) {
+        self.text.extend_from_slice(text);
+        self.ends.push(self.text.len());
+    }
+
+    fn all(&self) -> Vec<&[u8]> {
+        let starts = [0].iter().chain(&self.ends);
+        starts.zip(&self.ends).map(|(&from, &to)| &self.text[from..to]).collect()
+    }
+}
+
 /// An answer that something can be learned from.
 pub struct Sample {
     learned: Arc<Learned>,
     round: u32,
+    /// What came so far, if more is still to come.
     text: Vec<u8>,
+    /// So many bytes are counted for it.
+    bytes: usize,
 }
 
 /// Counts what is known. No two blocks ever have the same number.
@@ -143,7 +164,7 @@ impl Learned {
             return None;
         }
         state.visitors.push(visitor);
-        Some((Sample { learned: self.clone(), round: state.round, text: Vec::new() }, is_first))
+        Some((Sample { learned: self.clone(), round: state.round, text: Vec::new(), bytes: 0 }, is_first))
     }
 
     /// Whether it still waits for answers. Somebody has to ask every second, or else it would keep them for too long.
@@ -152,36 +173,36 @@ impl Learned {
         if now <= state.began + PATIENCE {
             return !state.visitors.is_empty();
         }
-        if state.answers.len() >= FIRST {
+        if state.answers.ends.len() >= FIRST {
             self.begin(&mut state);
         } else {
-            self.learner.answers.fetch_sub(state.bytes, Relaxed);
-            (state.answers, state.visitors, state.bytes) = (Vec::new(), Vec::new(), 0);
+            self.learner.answers.fetch_sub(state.answers.text.len(), Relaxed);
+            (state.answers, state.visitors) = (Answers::default(), Vec::new());
         }
         false
     }
 
-    /// Takes an answer, and begins to learn once there are enough of them.
-    fn add(self: &Arc<Self>, sample: &mut Sample) {
+    /// Takes an answer, and begins to learn once there are enough of them. Says whether it was still wanted.
+    fn add(self: &Arc<Self>, round: u32, text: &[u8]) -> bool {
         let mut state = lock(&self.state);
-        if state.round != sample.round || state.visitors.is_empty() {
-            return;
+        if state.round != round || state.visitors.is_empty() {
+            return false;
         }
-        state.bytes += sample.text.len();
-        state.answers.push(mem::take(&mut sample.text));
-        if state.answers.len() >= state.size.max(FIRST) || state.bytes >= ENOUGH {
+        state.answers.add(text);
+        if state.answers.ends.len() >= state.size.max(FIRST) || state.answers.text.len() >= ENOUGH {
             self.begin(&mut state);
         }
+        true
     }
 
     /// Lets the thread learn from the answers that have come.
     fn begin(self: &Arc<Self>, state: &mut State) {
         self.wants.store(NEVER, Relaxed);
-        let (answers, bytes) = (mem::take(&mut state.answers), mem::take(&mut state.bytes));
+        let answers = mem::take(&mut state.answers);
         (state.visitors, state.ready) = (Vec::new(), NEVER);
-        let learned = self.clone();
+        let (learned, bytes) = (self.clone(), answers.text.len());
         let is_next = self.learner.thread.add(Box::new(move || {
-            learned.learn(&answers);
+            learned.learn(&answers.all());
             drop(answers);
             learned.learner.answers.fetch_sub(bytes, Relaxed);
         }));
@@ -192,7 +213,7 @@ impl Learned {
     }
 
     /// Finds out what these answers have in common, and keeps that if it is better than what was known before.
-    fn learn(self: &Arc<Self>, answers: &[Vec<u8>]) {
+    fn learn(self: &Arc<Self>, answers: &[&[u8]]) {
         let start = clock::now();
         let new = learn(answers, NEED).map(Arc::new);
         let before = self.common().0;
@@ -266,7 +287,7 @@ impl Learner {
 }
 
 /// Which part of these answers is new for whoever knows this.
-fn new_part(common: &Arc<Common>, answers: &[Vec<u8>]) -> f64 {
+fn new_part(common: &Arc<Common>, answers: &[&[u8]]) -> f64 {
     let (mut encoder, mut out, mut new) = (Encoder::new(Coding::Gzip, 5), Vec::new(), 0);
     encoder.share(Some(common.clone()));
     for text in answers {
@@ -275,7 +296,7 @@ fn new_part(common: &Arc<Common>, answers: &[Vec<u8>]) -> f64 {
         encoder.add(text, Then::Nothing, &mut out);
         new += encoder.new_bytes().unwrap_or(text.len());
     }
-    new as f64 / answers.iter().map(Vec::len).sum::<usize>().max(1) as f64
+    new as f64 / answers.iter().map(|text| text.len()).sum::<usize>().max(1) as f64
 }
 
 impl Sample {
@@ -286,20 +307,26 @@ impl Sample {
             self.learned.learner.answers.fetch_sub(some.len(), Relaxed);
             return None;
         }
-        self.text.reserve_exact(if self.text.is_empty() { some.len() } else { 0 });
-        self.text.extend_from_slice(some);
+        self.bytes += some.len();
+        // Most answers come in one part, and that is not kept here.
+        let is_all = self.text.is_empty() && then == Then::Nothing;
+        if !is_all {
+            self.text.extend_from_slice(some);
+        }
         if then != Then::Nothing && self.text.len() < LONGEST {
             return Some(self);
         }
-        self.learned.clone().add(&mut self);
+        if self.learned.add(self.round, if is_all { some } else { &self.text }) {
+            // They are counted for those that it learns from now.
+            self.bytes = 0;
+        }
         None
     }
 }
 
 impl Drop for Sample {
     fn drop(&mut self) {
-        // Nothing is left here of an answer that something is learned from.
-        self.learned.learner.answers.fetch_sub(self.text.len(), Relaxed);
+        self.learned.learner.answers.fetch_sub(self.bytes, Relaxed);
     }
 }
 
