@@ -1,25 +1,44 @@
 //! Header fields, and the rules that the requests of HTTP/2 and HTTP/3 have in common.
 
 /// Header fields in one piece of memory, in the order they came. Whoever fills it limits the size.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Fields {
     text: Vec<u8>,
-    /// Where the name and where the value of each field ends. The next field starts there.
-    ends: Vec<(u32, u32)>,
+    ends: Vec<End>,
+}
+
+/// Where the name and where the value of a field ends. The next field starts there.
+#[derive(Clone, Copy, Debug)]
+struct End {
+    name: u32,
+    value: u32,
+    /// The field passed `check_field` before.
+    checked: bool,
+}
+
+impl PartialEq for Fields {
+    fn eq(&self, other: &Self) -> bool {
+        self.iter().eq(other.iter())
+    }
 }
 
 impl Fields {
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
+        self.add(name, value, false);
+    }
+
+    /// `checked` spares a field that passed `check_field` before from the same check in `check_request`.
+    pub(crate) fn add(&mut self, name: &[u8], value: &[u8], checked: bool) {
         self.text.extend_from_slice(name);
-        let name_end = self.text.len() as u32;
+        let name = self.text.len() as u32;
         self.text.extend_from_slice(value);
-        self.ends.push((name_end, self.text.len() as u32));
+        self.ends.push(End { name, value: self.text.len() as u32, checked });
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> + Clone {
         let mut start = 0;
-        self.ends.iter().map(move |&(name_end, end)| {
-            let (name_end, end) = (name_end as usize, end as usize);
+        self.ends.iter().map(move |end| {
+            let (name_end, end) = (end.name as usize, end.value as usize);
             let field = (&self.text[start..name_end], &self.text[name_end..end]);
             start = end;
             field
@@ -55,7 +74,8 @@ impl Fields {
         self.text.extend_from_slice(name);
         let (mut start, mut kept, mut kept_end) = (0, 0, 0);
         for i in 0..self.ends.len() {
-            let (name_end, end) = (self.ends[i].0 as usize, self.ends[i].1 as usize);
+            let End { name: name_end, value: end, checked } = self.ends[i];
+            let (name_end, end) = (name_end as usize, end as usize);
             if &self.text[start..name_end] == name {
                 if self.text.len() > joined + name.len() {
                     self.text.extend_from_slice(between);
@@ -64,7 +84,7 @@ impl Fields {
             } else {
                 self.text.copy_within(start..end, kept_end);
                 let moved = start - kept_end;
-                self.ends[kept] = ((name_end - moved) as u32, (end - moved) as u32);
+                self.ends[kept] = End { name: (name_end - moved) as u32, value: (end - moved) as u32, checked };
                 (kept, kept_end) = (kept + 1, end - moved);
             }
             start = end;
@@ -73,7 +93,7 @@ impl Fields {
         self.text.copy_within(joined.., kept_end);
         self.text.truncate(end);
         self.ends.truncate(kept);
-        self.ends.push(((kept_end + name.len()) as u32, end as u32));
+        self.ends.push(End { name: (kept_end + name.len()) as u32, value: end as u32, checked: false });
     }
 }
 
@@ -100,8 +120,10 @@ static NAME: [bool; 256] = {
 pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Option<u64>, Invalid> {
     let [mut method, mut scheme, mut authority, mut path, mut protocol, mut host] = [None; 6];
     let (mut length, mut cookies, mut regular) = (None, 0, false);
-    check_controls(fields)?;
-    for (name, value) in fields.iter() {
+    for ((name, value), end) in fields.iter().zip(&fields.ends) {
+        if !end.checked {
+            check_field(name, value)?;
+        }
         if let [b':', pseudo @ ..] = name {
             let place = match pseudo {
                 b"method" => &mut method,
@@ -114,16 +136,12 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
             if regular {
                 return Err(Invalid("pseudo field after other fields"));
             }
-            if value.is_empty() || !value.iter().all(u8::is_ascii_graphic) {
-                return Err(Invalid("wrong value of a pseudo field"));
-            }
             if place.replace(value).is_some() {
                 return Err(Invalid("pseudo field twice"));
             }
             continue;
         }
         regular = true;
-        check_field(name, value)?;
         let twice = match name {
             b"host" => host.replace(value).is_some(),
             b"content-length" => length.replace(number(value).ok_or(Invalid("wrong content-length"))?).is_some(),
@@ -178,22 +196,25 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
 
 /// Checks the fields after a body.
 pub fn check_trailers(fields: &Fields) -> Result<(), Invalid> {
-    check_controls(fields)?;
     fields.iter().try_for_each(|(name, value)| match name {
+        [b':', ..] => Err(Invalid("pseudo field after the body")),
         // An application that takes them for headers would see another request.
         b"content-length" | b"host" => Err(Invalid("host or content-length after the body")),
         _ => check_field(name, value),
     })
 }
 
-/// Control characters are neither in names nor in values, except for the tab. One look at the whole text is the fastest way.
-fn check_controls(fields: &Fields) -> Result<(), Invalid> {
-    let found = fields.text.iter().fold(false, |found, &c| found | ((c < 0x20) & (c != b'\t')) | (c == 0x7f));
-    if found { Err(Invalid("control character")) } else { Ok(()) }
-}
-
-/// The rules for a single field that is not a pseudo field.
-fn check_field(name: &[u8], value: &[u8]) -> Result<(), Invalid> {
+/// The rules for a field on its own. What passes once always passes, so a table can remember it.
+pub(crate) fn check_field(name: &[u8], value: &[u8]) -> Result<(), Invalid> {
+    // Neither in names nor in values, except for the tab.
+    let control = |found, &c: &u8| found | ((c < 0x20) & (c != b'\t')) | (c == 0x7f);
+    if value.iter().fold(name.iter().fold(false, control), control) {
+        return Err(Invalid("control character"));
+    }
+    if name.starts_with(b":") {
+        let good = !value.is_empty() && value.iter().all(u8::is_ascii_graphic);
+        return if good { Ok(()) } else { Err(Invalid("wrong value of a pseudo field")) };
+    }
     if name.is_empty() || !name.iter().all(|&c| NAME[usize::from(c)]) {
         return Err(Invalid("wrong field name"));
     }
@@ -328,5 +349,10 @@ mod tests {
         for field in [(":path", "/"), ("A", "b"), ("a", "b\n"), ("content-length", "1"), ("host", "a"), ("transfer-encoding", "chunked")] {
             assert!(check_trailers(&fields(&[&[field]])).is_err(), "{field:?}");
         }
+    }
+
+    #[test]
+    fn no_pseudo_fields_after_the_body() {
+        assert_eq!(check_trailers(&fields(&[&[(":path", "/")]])), Err(Invalid("pseudo field after the body")));
     }
 }

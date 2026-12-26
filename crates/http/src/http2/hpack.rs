@@ -1,5 +1,6 @@
 //! HPACK, the way HTTP/2 writes header fields (RFC 7541). Both directions remember the last fields, so that a field that comes
 //! again takes one byte.
+use crate::fields::check_field;
 use crate::{Fields, Invalid, huffman, integer};
 use std::collections::VecDeque;
 
@@ -93,6 +94,8 @@ struct Entry {
     start: u32,
     name: u16,
     value: u16,
+    /// The field passed `check_field`.
+    checked: bool,
 }
 
 impl Default for Table {
@@ -103,10 +106,11 @@ impl Default for Table {
 
 impl Table {
     /// The entry that `age` others came after.
-    fn get(&self, age: usize) -> Option<Field<'_>> {
+    fn get(&self, age: usize) -> Option<(Field<'_>, bool)> {
         let entry = self.entries.get(self.entries.len().checked_sub(age + 1)?)?;
         let text = &self.text[entry.start.wrapping_sub(self.cut) as usize..];
-        Some(text[..usize::from(entry.name) + usize::from(entry.value)].split_at(entry.name.into()))
+        let field = text[..usize::from(entry.name) + usize::from(entry.value)].split_at(entry.name.into());
+        Some((field, entry.checked))
     }
 
     /// Drops the oldest entries until the rest has this size.
@@ -124,7 +128,7 @@ impl Table {
     }
 
     /// An entry that is larger than the table empties it, and that is no error.
-    fn insert(&mut self, name: &[u8], value: &[u8]) {
+    fn insert(&mut self, name: &[u8], value: &[u8], checked: bool) {
         let length = name.len() + value.len();
         self.shrink(self.max.saturating_sub(length + OVERHEAD));
         if length + OVERHEAD > self.max {
@@ -139,7 +143,7 @@ impl Table {
         let start = self.cut.wrapping_add(self.text.len() as u32);
         self.text.extend_from_slice(name);
         self.text.extend_from_slice(value);
-        self.entries.push_back(Entry { start, name: name.len() as u16, value: value.len() as u16 });
+        self.entries.push_back(Entry { start, name: name.len() as u16, value: value.len() as u16, checked });
         self.size += length + OVERHEAD;
     }
 }
@@ -170,27 +174,28 @@ impl Decoder {
             }
             at_start = false;
             if first >= 0x80 {
-                let (name, value) = entry(&self.table, number(&mut block, 7)?)?;
+                let ((name, value), checked) = entry(&self.table, number(&mut block, 7)?)?;
                 size += name.len() + value.len() + OVERHEAD;
                 if size <= limit {
-                    self.fields.push(name, value);
+                    self.fields.add(name, value, checked);
                 }
             } else {
                 let remember = first >= 0x40;
                 self.text.clear();
                 match number(&mut block, if remember { 6 } else { 4 })? {
                     0 => string(&mut block, &mut self.text)?,
-                    index => self.text.extend_from_slice(entry(&self.table, index)?.0),
+                    index => self.text.extend_from_slice(entry(&self.table, index)?.0.0),
                 }
                 let name = self.text.len();
                 string(&mut block, &mut self.text)?;
                 let (name, value) = self.text.split_at(name);
+                let checked = remember && check_field(name, value).is_ok();
                 size += name.len() + value.len() + OVERHEAD;
                 if size <= limit {
-                    self.fields.push(name, value);
+                    self.fields.add(name, value, checked);
                 }
                 if remember {
-                    self.table.insert(name, value);
+                    self.table.insert(name, value, checked);
                 }
             }
             // One byte can stand for 4 KB. A client that means well does not get this far.
@@ -203,9 +208,10 @@ impl Decoder {
 }
 
 /// Takes the static table and ours as one list, as the numbers in a header block do.
-fn entry(table: &Table, index: usize) -> Result<Field<'_>, Invalid> {
+fn entry(table: &Table, index: usize) -> Result<(Field<'_>, bool), Invalid> {
     let found = match index.checked_sub(1).ok_or(Invalid("header field number 0"))? {
-        known if known < STATIC.len() => Some(STATIC[known]),
+        // Those with a value are all good. The others are names, to use with a value of the client.
+        known if known < STATIC.len() => Some((STATIC[known], !STATIC[known].1.is_empty())),
         other => table.get(other - STATIC.len()),
     };
     found.ok_or(Invalid("unknown header field number"))
@@ -346,7 +352,7 @@ impl Encoder {
         }
         write(value, to);
         if high == 0x40 {
-            self.table.insert(name, value);
+            self.table.insert(name, value, false);
             self.added = self.added.wrapping_add(1);
             self.slots[slot(by_name)] = self.added;
             self.slots[slot(by_both)] = self.added;
@@ -356,7 +362,7 @@ impl Encoder {
     /// The last entry with this hash and its number in a header block. It can be another one than you look for.
     fn find(&self, hash: u64) -> Option<(u64, Field<'_>)> {
         let age = usize::from(self.added.wrapping_sub(self.slots[slot(hash)]));
-        Some(((age + STATIC.len() + 1) as u64, self.table.get(age)?))
+        Some(((age + STATIC.len() + 1) as u64, self.table.get(age)?.0))
     }
 }
 
@@ -629,5 +635,17 @@ mod tests {
         assert_eq!(decoder.decode(&[0xbe], 4096), Ok(Some(&mut list(&[("b", "c")]))));
         block.extend([0xbf; 1000]);
         assert!(decoder.decode(&block, 4096).is_err());
+    }
+
+    #[test]
+    fn a_wrong_field_from_the_table_stays_wrong() {
+        for (name, result) in [(b'b', Ok(None)), (b'B', Err(Invalid("wrong field name")))] {
+            let mut decoder = Decoder::default();
+            // The second block names the fields that the first one left in the table.
+            for block in [&[0x82, 0x84, 0x87, 0x41, 1, b'a', 0x40, 1, name, 1, b'c'][..], &[0x82, 0x84, 0x87, 0xbf, 0xbe]] {
+                let fields = decoder.decode(block, 1000).unwrap().unwrap();
+                assert_eq!(crate::check_request(fields, false), result);
+            }
+        }
     }
 }
