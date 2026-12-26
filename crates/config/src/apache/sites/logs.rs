@@ -99,7 +99,7 @@ fn difference(code: &str, name: &str, sign: &str) -> Option<String> {
         _ if code.starts_with(|sign: char| "%!".contains(sign))
             && code[1..].starts_with(|sign: char| sign == '!' || sign.is_ascii_digit()) =>
         {
-            return Some(format!("{code} is in every line here, and Apache writes it only for these answers"));
+            return Some(format!("{code} is in every line here, and Apache writes it only for some answers"));
         }
         _ => return None,
     };
