@@ -88,6 +88,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "http2"
+version = "0.0.1"
+
+[[package]]
 name = "io-uring"
 version = "0.7.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
