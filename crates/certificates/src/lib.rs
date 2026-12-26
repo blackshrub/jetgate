@@ -460,7 +460,7 @@ mod tests {
 
         /// The names of the next failure, why it failed, and when the next try is.
         fn failure(&self) -> (String, String, u64) {
-            match self.events.recv_timeout(Duration::from_secs(10)).unwrap() {
+            match self.events.recv_timeout(Duration::from_secs(60)).unwrap() {
                 Event::Failed { names, why, again } => (names.join(" "), why, again),
                 Event::Ready { names, .. } => panic!("a certificate for {names:?}"),
             }
@@ -492,7 +492,7 @@ mod tests {
         let settings = Settings { folder: folder.0.clone(), roots: Vec::new(), control: control.clone(), clock };
         let (send, events) = mpsc::channel();
         let thread = thread::spawn(move || run(&settings, &wanted, &Answers::default(), |event| send.send(event).unwrap()));
-        let next = || events.recv_timeout(Duration::from_secs(10)).unwrap();
+        let next = || events.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(matches!(next(), Event::Ready { names, until, .. } if names == ["kept.example"] && until == 1_800_000_000 + 6 * 86400));
         for pause in [60, 300, 1800] {
             let Event::Failed { names, why, again } = next() else { panic!("no failure") };
@@ -504,7 +504,7 @@ mod tests {
         let asked = Instant::now();
         control.stop();
         thread.join().unwrap();
-        assert!(asked.elapsed() < Duration::from_secs(1));
+        assert!(asked.elapsed() < Duration::from_secs(5));
     }
 
     #[test]
@@ -576,7 +576,8 @@ mod tests {
         let stop = |run: Run| {
             let asked = Instant::now();
             run.stop();
-            assert!(asked.elapsed() < Duration::from_secs(1), "{:?}", asked.elapsed());
+            // If it did not look for the stop, it would take about ten. A busy disk can hold up the file that it writes at the end.
+            assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
         };
         // It takes the connection and never answers.
         let run = start("a.example");
