@@ -453,6 +453,35 @@ fn each_name_gets_its_certificate_and_its_application_the_text() {
     });
 }
 
+/// Sends the end of the handshake, the text and the word that nothing follows in one piece, and returns all that comes back.
+fn talk_at_once(address: SocketAddr, name: &str, text: &[u8]) -> io::Result<Vec<u8>> {
+    let (mut connection, mut stream) = (tls(name), visit(address));
+    connection.write_tls(&mut stream)?;
+    while connection.is_handshaking() {
+        if connection.read_tls(&mut stream)? == 0 {
+            return Err(ErrorKind::UnexpectedEof.into());
+        }
+        connection.process_new_packets().map_err(io::Error::other)?;
+    }
+    connection.writer().write_all(text)?;
+    connection.send_close_notify();
+    let (mut piece, mut all) = (Vec::new(), Vec::new());
+    while connection.wants_write() {
+        connection.write_tls(&mut piece)?;
+    }
+    stream.write_all(&piece)?;
+    StreamOwned::new(connection, stream).read_to_end(&mut all).map(|_| all)
+}
+
+#[test]
+fn all_that_a_visitor_says_may_come_with_the_end_of_the_handshake() {
+    both(|has_ring| {
+        let config = opened("site.test", "a.pem a.key", &format!("app {}", named("it heard ")));
+        let front = Server::begin(&config, &certificates(), has_ring);
+        assert_eq!(talk_at_once(front.address, "site.test", b"hello").unwrap(), b"it heard hello");
+    });
+}
+
 #[test]
 fn an_application_may_speak_first_and_close_first() {
     both(|has_ring| {
