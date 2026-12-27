@@ -226,7 +226,7 @@ pub struct Older {
     pub line: Line,
     /// How many visitors it has said to have.
     pub left: usize,
-    /// How many requests are still under way there for the applications that are paused.
+    /// How many requests are still under way there: for each address that is paused, and for each address in a group.
     pub busy: BTreeMap<String, u32>,
 }
 

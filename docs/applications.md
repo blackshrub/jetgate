@@ -168,7 +168,9 @@ scripts can rely on them.
   10.0.0.6:8080  shop   well            41
 ```
 
-The command returns exit code 1 if a group has no available server. `jetgate apps --json` prints the same data for scripts.
+The command returns exit code 1 if a group has no available server. `jetgate apps --json` prints the same data for scripts. The number of
+requests includes WebSocket connections and event streams. After a restart of jetgate, it also includes those that the previous process still
+serves.
 
 ## Slow clients
 
