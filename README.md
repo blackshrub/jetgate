@@ -1,144 +1,24 @@
 <picture>
   <source media="(max-width: 600px)" srcset="docs/banner-phone.svg">
-  <img src="docs/banner.svg" width="100%" alt="Everyone else hits the wall. jetgate, the fastest web server with its security on.">
+  <img src="docs/banner.svg" width="100%" alt="Nothing held back. A gate with a jet on its back breaks through a wall of bricks that say PRO, PLUS and ENTERPRISE. Out fly firewall, health checks, live metrics, cache purge and security fixes. jetgate, the web server with one edition. Everything is in it.">
 </picture>
 <picture>
-  <source media="(max-width: 600px)" srcset="docs/board-phone.svg">
-  <img src="docs/board.svg" width="100%" alt="Post-quantum encryption, on by default. The complete OWASP rules, always on. HTTP/2, 147 of 147 tests. TLS 1.3, no OpenSSL needed. WebSocket, over HTTP/2 and HTTP/3 too. nginx files, read as they are. HTTP/3, without a switch.">
+  <source media="(max-width: 600px)" srcset="docs/facts-phone.svg">
+  <img src="docs/facts.svg" width="100%" alt="1 program does what usually takes five. 49 times the speed of nginx, both with the OWASP rules on. 0.04 ms to check a request, 3.1 ms in nginx. 0 functions kept back for a paid edition.">
 </picture>
 
-# jetgate: the fastest web server with its security on
+# jetgate: the web server with nothing held back
 
-Switch the OWASP rules on, and nine of the ten other web servers we tested lose more than 95% of their speed. nginx falls from
-53,536 requests per second to 640.
+F5 sells a six-week head start on the security fixes of nginx. Everybody else, in
+[F5's own words](https://www.f5.com/products/get-f5/nginx-open-source-vs-nginx-one-differences-in-features), "must wait for public
+disclosure to begin patching". Health checks, the firewall, cache purging and the dashboard are kept for those who pay, too.
 
-**jetgate answers 31,763. That is 49 times nginx, 42 times Angie and 12 times the next best,** with the same rules on the same two
-processor cores.
-
-<p>
-<picture>
-  <source media="(max-width: 600px)" srcset="docs/speed-phone.svg">
-  <img src="docs/speed.svg" width="100%" alt="Requests per second of 15 web servers, as bars on one scale. Without a firewall jetgate reaches 88,197, Angie 56,846 and Caddy 9,942. With the same OWASP rules jetgate reaches 31,763, and none of the other ten more than 2,554. The tables below have every number.">
-</picture>
-</p>
-
-jetgate is one program for Linux, written in Rust. It serves your files, stands in front of your application, and reads every
-request with the complete [OWASP Core Rule Set](https://coreruleset.org), the rules that people run in ModSecurity. The check takes
-0.04 ms. In nginx it takes 3.1 ms.
-
-You do not have to believe us. Every number on this page comes from a script in this repository: [run it](#the-numbers).
-
-## The number they leave out
-
-Every web server shows off its speed. Open the speed tests of
-[nginx](https://blog.nginx.org/blog/testing-the-performance-of-nginx-and-nginx-plus-web-servers),
-[HAProxy](https://www.haproxy.com/blog/haproxy-forwards-over-2-million-http-requests-per-second-on-a-single-aws-arm-instance),
-[H2O](https://h2o.examp1e.net/benchmarks.html) and [OpenResty](https://openresty.org/en/benchmark.html), and search for the word
-"firewall". You will find it zero times.
-
-Their numbers are real. They belong to a server that checks nothing and lets everybody in. We chose our own servers by such
-numbers for years. Then we switched the firewall on.
-
-**A web server is only as fast as it is with its security on.** Everything else is the speed of an open door.
-
-### Four famous servers, one speed
-
-Angie, nginx, OpenResty and OpenLiteSpeed run the same firewall, ModSecurity 3. Without it they reach between 41,000 and 57,000
-requests per second. With it all four end between 615 and 755. Whatever made one of them faster than the others is gone, and it no
-longer matters which one you chose.
-
-We are not the first to see this fall:
-
-- An nginx developer [tested nginx with ModSecurity 3](https://github.com/defanator/modsecurity-performance/wiki) from 2017 to
-  2020. In September 2019 it was 103,880 requests per second without the rules and 1,619 with them. That is 1.6%.
-- LiteSpeed [measured a PHP page](https://blog.litespeedtech.com/2019/12/02/modsecurity-performance-apache-nginx-litespeed/) in
-  2019. nginx kept 4.9% of its speed, OpenLiteSpeed 9.0%, and LiteSpeed Enterprise 49.8%. That last one is commercial, and we
-  have not tested it.
-
-## Nine minutes against 43 days
-
-When the hole in Log4j became public in December 2021, Cloudflare saw
-[the first attack nine minutes later](https://blog.cloudflare.com/exploitation-of-cve-2021-44228-before-public-disclosure-and-evolution-of-waf-evasion-patterns/).
-Closing a hole that attackers already use takes
-[43 days](https://www.helpnetsecurity.com/2026/05/20/verizon-2026-dbir-findings/), the median in Verizon's report of 2026.
-
-Something has to stand in front of your application on those 43 days. The rules know how attacks look, and
-[one new rule](https://cheatsheetseries.owasp.org/cheatsheets/Virtual_Patching_Cheat_Sheet.html) covers a hole until the patch is in.
-Whoever takes card payments [has needed such a check](https://www.fastly.com/blog/pci-dss-4-0-demystified) since 31 March 2025. In 2026
-[a scan of 11,100 landing pages](https://www.zyte.com/sowa/2026/barriers/waf) found a firewall in front of 92.4% of them.
-
-So you will run this check, and you will pay for it with every single request.
-
-### The price
-
-| With the OWASP rules on | nginx | jetgate |
-| --- | ---: | ---: |
-| Requests per second on two cores | 640 | **31,763** |
-| 99 of 100 answers at full load | within 417 ms | **within 5 ms** |
-| Processor time that the check adds to a request | 3.1 ms | **0.04 ms** |
-| Cores for 30,000 requests per second | 94 | **2** |
-
-Behind nginx, an application that needs 1 ms for an answer keeps 25% of its speed when the rules are on. Behind jetgate it keeps 96%.
-A slow application hides the price for a while: at 50 ms for each answer nginx still keeps 94%. Then somebody sends a flood. 640
-requests per second are enough to keep two cores of nginx busy with checking alone, and one computer can send that many.
-
-### "Cloudflare does that for me"
-
-A CDN is good at two things that no single server can do: it swallows floods of traffic, and it answers from a cache near the
-visitor. As your only firewall it brings four new problems.
-
-- **It can be passed by.** Whoever knows the address of your server walks around it, unless the server
-  [accepts only the CDN](https://developers.cloudflare.com/fundamentals/security/protect-your-origin-server/). In 2024
-  [a study](https://www.zafran.io/resources/breaking-waf) found 36,000 servers of large companies that answered directly, without the
-  firewall they paid for. In 2015 [another one](https://tom.vg/papers/cloudpiercer_ccs2015.pdf) could find the real address of 71.5% of
-  17,877 protected sites.
-- **Its bad day is your bad day.** On [5 December 2025](https://blog.cloudflare.com/5-december-2025-outage/) Cloudflare changed how its
-  firewall reads requests, to protect its customers from a new hole in React. The change stopped about 28% of its HTTP traffic for
-  25 minutes.
-- **It reads everything.** To check a request it has to decrypt it, with the passwords in it.
-- **The good rules cost extra.** Cloudflare's free plan has a small set of rules. Its version of the OWASP rules
-  [starts with the Pro plan](https://developers.cloudflare.com/waf/managed-rules/).
-
-Keep the CDN for what it does best, and check on your own server too. At 0.04 ms there is no reason left to leave the door open.
-
-## Recorded today, read tomorrow
-
-Whoever records your encrypted traffic today can keep it and wait. In March 2026 Google
-[estimated](https://research.google/blog/safeguarding-cryptocurrency-by-disclosing-quantum-vulnerabilities-responsibly/) that a
-quantum computer with fewer than 500,000 qubits breaks a 256-bit elliptic curve in a few minutes. Earlier estimates needed about twenty
-times as many. TLS has relied on such curves for years. Nobody has that machine yet. On the day somebody does, everything recorded before
-can be read.
-
-<p>
-<picture>
-  <source media="(max-width: 600px)" srcset="docs/quantum-phone.svg">
-  <img src="docs/quantum.svg" width="100%" alt="Two connections, recorded today and opened by a quantum computer tomorrow. The first has one lock, X25519, as before: it is open, and everything can be read. The second has two locks, X25519 and ML-KEM-768: one opens, the other stays shut. That is jetgate.">
-</picture>
-</p>
-
-**jetgate puts a second lock on the connection, and you do not have to know about it.** It agrees on the key in two ways at once: with
-the curve X25519, as before, and with ML-KEM-768, [the standard of NIST](https://csrc.nist.gov/pubs/fips/203/final) against quantum
-computers. Whoever wants to read along has to break both.
-
-- **Your visitors are ready.** 73% of the connections that people make to Cloudflare
-  [are encrypted like this](https://blog.cloudflare.com/project-quantum-leap/) in December 2026. Chrome gets it from jetgate without
-  a line in your configuration, over HTTP/3 as well.
-- **It does not depend on your system.** nginx has it if it was built with OpenSSL 3.5, and
-  [Ubuntu 24.04 comes with 3.0](https://blog.nginx.org/blog/pqc-nginx). jetgate brings its own cryptography, the same on every Linux.
-- **An old line cannot switch it off.** In nginx, `ssl_ecdh_curve X25519:prime256v1:secp384r1`
-  [takes the second lock away](https://blog.nginx.org/blog/pqc-nginx), and nothing tells you. jetgate reads the same file and keeps both.
-- **You can demand it.** `tls quantum-safe` lets nobody in who has only one lock.
-- **You can see it.** `log access.log "{client} {tls.group} {tls.quantum}"` writes it down for every request, and the developer tools
-  of Chrome show it under Security.
-
-The signature in a certificate is still of the old kind, on every public website. It only has to hold while the visitor connects, so
-nothing that is recorded today depends on it. Chrome [plans the new kind for 2027](https://blog.google/security/cultivating-a-robust-and-efficient-quantum-safe-https/),
-and jetgate will have it.
+**jetgate is one free program, and everything it can do is in it.** It is web server, load balancer, cache, firewall and certificate tool
+in one. With the complete OWASP rules on, it answers 31,763 requests per second on two processor cores. nginx answers 640.
 
 ## Run it
 
-You need Linux and Rust 1.88 or newer. jetgate uses `io_uring` where the kernel allows it, and `epoll` where it does not, as in a Docker
-container. It chooses by itself.
+You need Linux and Rust 1.88 or newer.
 
 ```sh
 git clone https://github.com/blackshrub/jetgate && cd jetgate
@@ -147,7 +27,7 @@ mkdir -p /tmp/www && echo '<h1>It works</h1>' > /tmp/www/index.html
 target/release/jetgate /tmp/www
 ```
 
-Then ask for the page in another terminal, and try an attack:
+Ask for the page in another terminal, and then try an attack:
 
 ```sh
 curl -i http://localhost:8080/
@@ -156,10 +36,6 @@ curl -i 'http://localhost:8080/?file=../../etc/passwd'
 
 The second answer is `403 Forbidden`, and the first terminal says why. The OWASP rules are a part of the program. There is nothing to
 download and nothing to switch on.
-
-**For a server with visitors, let the build learn first.** `python3 bench/learn.py` builds jetgate, has visitors of its own use it for
-half a minute, and builds it again with what they needed most lying side by side. First visits gain most. It takes as long as two builds,
-needs `rustup component add llvm-tools` once, and leaves the program in `target/learned/jetgate`.
 
 **A site is a few lines.** Write them into `jetgate.conf` and start `jetgate jetgate.conf`:
 
@@ -171,31 +47,8 @@ example.com {
 }
 ```
 
-That is the whole file. All it takes is that the name points to your server and that ports 80 and 443 are open. With
-`http://example.com` in the first line it works without a certificate.
-
-**Or keep the file you have.** `jetgate /etc/nginx` reads the configuration of nginx as it is, with every file it includes, and does the
-same for Angie. More than 700 directives that nginx lists for its web server have an answer in our tests: jetgate does the same, or does it
-without the line, or stops and names the file, the line, and what to write instead. It never skips a line in silence.
-
-**See first what you gain, on your own pages.** [`bench/compare`](bench/compare) asks your old server and jetgate for the same pages in turns,
-over HTTP/1.1, HTTP/2 and HTTP/3. For each host it says which one was faster, on a first visit and on the pages after it, how many
-bytes each has sent, and where an answer was not the same. So you can move one host after the other, and only those that win.
-
-```sh
-cd bench/compare && cargo build --release
-target/release/compare 192.0.2.10:443 127.0.0.1:8443 pages.txt
-```
-
-**Your own application** may send requests that look like an attack, as with every firewall that uses these rules. So start with
-`rules watch`: jetgate then writes down what it would refuse and lets it pass. Files of nginx without rules of their own begin that way
-by themselves. Exceptions are written as for ModSecurity, for example `SecRuleRemoveById 942100`, in a file that you add with
-`rules on exceptions.conf`.
-
-## What you no longer write
-
-The five lines above get you the certificate from Let's Encrypt and its renewal, HTTP/1.1, HTTP/2 and HTTP/3, the way from `http://` to
-`https://`, post-quantum encryption, compression with Zstandard, Brotli and gzip, the headers that tell your application who is asking,
+That is the whole file. It gets you the certificate from Let's Encrypt and its renewal, HTTP/1.1, HTTP/2 and HTTP/3, the way from `http://`
+to `https://`, post-quantum encryption, compression with Zstandard, Brotli and gzip, the headers that tell your application who is asking,
 and the OWASP rules in front of all of it.
 
 <details>
@@ -257,13 +110,102 @@ tells you which of its lines you can leave out.
 
 </details>
 
-**Renewing by hand is over.** Let's Encrypt certificates last 90 days today, 64 days from February 2027 and
-[45 days a year later](https://letsencrypt.org/2025/12/02/from-90-to-45). jetgate asks the issuer when it is time, gets the new one and uses
-it at once. No restart, and no visitor loses the connection. `jetgate certificates` shows how long each one is good, and
-[a certificate that certbot got](docs/certificates.md) stays in use when you move.
+**Or keep the file you have.** `jetgate /etc/nginx` reads the configuration of nginx or Angie as it is.
+[Moving one site at a time](#move-in-one-site-at-a-time) is further down.
 
-**You see a mistake before your visitors do.** `jetgate check` reads the whole configuration, and says which line is wrong and what to write
-instead:
+## Three things they cannot fix
+
+The others can get faster, and we hope they do. These three things they are built on. Changing one of them would cost them their income,
+their structure, or the files of all their users.
+
+### Too expensive to fix: the paywall
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/six-weeks-phone.svg">
+  <img src="docs/six-weeks.svg" width="100%" alt="A hole is found, and the fix is ready. Who can install it? With the paid nginx: you, from the first day. With the free nginx: you wait six weeks, until it is public. With jetgate: everybody, from the first day.">
+</picture>
+</p>
+
+F5 has [a page that compares the free nginx with the paid one](https://www.f5.com/products/get-f5/nginx-open-source-vs-nginx-one-differences-in-features).
+In 34 of its 75 rows the free one gets 0%, for the firewall, active health checks, cache purging and log messages as JSON among others. A
+company that sells these functions cannot give them away. jetgate has one edition:
+
+| What the others sell | In jetgate, for everybody |
+| --- | --- |
+| Security fixes six weeks before the rest ([F5](https://www.f5.com/products/get-f5/nginx-open-source-vs-nginx-one-differences-in-features)) | On the same day for all |
+| Health checks that find a dead server before your visitors do ([NGINX Plus](https://nginx.org/en/docs/http/ngx_http_upstream_hc_module.html)) | [`check /health`](docs/applications.md) |
+| A firewall ([F5](https://www.f5.com/products/get-f5/nginx-open-source-vs-nginx-one-differences-in-features), [HAProxy Enterprise](https://www.haproxy.com/products/haproxy-enterprise)) | [Always on](docs/firewall.md), with the complete OWASP rules |
+| Taking one page out of the cache, or a whole branch ([NGINX Plus](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_purge)) | [`jetgate purge`](docs/cache.md) |
+| More than 200 numbers about your server, where the free nginx "only offers six metrics" ([F5](https://www.f5.com/products/get-f5/nginx-open-source-vs-nginx-one-differences-in-features)) | [`metrics`](docs/metrics.md) for every site, application, cache and certificate |
+| Taking a server out while people use it ([NGINX Plus](https://nginx.org/en/docs/http/ngx_http_api_module.html)) | [`jetgate pause`](docs/applications.md) |
+| Your own text in every page ([HAProxy Enterprise](https://www.haproxy.com/documentation/haproxy-enterprise/enterprise-modules/response-body-injection/)) | [`replace`](docs/applications.md) |
+| More sites, memory and worker processes ([LiteSpeed](https://docs.litespeedtech.com/licenses/products/lsws/)) | No licence and no limit |
+
+**And jetgate asks nobody for permission.** NGINX Plus reports its use to F5. If the first report does not arrive,
+[its manual says](https://nginx.org/en/docs/ngx_mgmt_module.html), "nginx will stop processing traffic". jetgate reports nothing, and
+there is no licence that can run out.
+
+Some of what the others sell is still missing here, such as logins with OpenID Connect. [It is being built](#in-the-works), and
+everybody gets it.
+
+### Too complex to fix: the chain
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/one-program-phone.svg">
+  <img src="docs/one-program.svg" width="100%" alt="A common way to protect a site: HAProxy shares the load, Varnish caches, nginx serves, Coraza checks, and certbot renews the certificates. Four programs read every request, each in its own way, with five configurations, five logs and five updates. jetgate reads a request once, with one configuration, one log and one update.">
+</picture>
+</p>
+
+A protected site often runs on five programs. Each was made for one job and brings its own configuration, its own log and its own
+updates. Four of them read the same request from the beginning, each in its own way. Where two of them understand it differently,
+[attackers slip a second request through the gap](https://portswigger.net/web-security/request-smuggling).
+
+To make one program out of five, somebody has to start over. We did. jetgate reads a request once, and what the firewall has
+checked is what your application gets.
+
+- **A change reaches everybody.** After a reload, [old processes of nginx](https://nginx.org/en/docs/control.html) go on serving those who
+  are still connected. In jetgate [the same connections](docs/running.md) go on with the new configuration, over HTTP/2, HTTP/3 and
+  WebSocket too. A mistake in the file changes nothing.
+- **Certificates need no second program.** jetgate asks the issuer when it is time, and uses the new one at once. That matters soon: those
+  of Let's Encrypt last 90 days today, and [45 days from February 2028](https://letsencrypt.org/2025/12/02/from-90-to-45).
+- **Whole kinds of holes are gone.** jetgate is written in Rust. Eight of its nine parts are built with unsafe code forbidden, among them
+  those that read requests, check them and keep the cache. The ninth talks to the kernel, and the cryptography is AWS-LC.
+
+### Too big to fix: the old files
+
+```nginx
+server {
+    server_name example.com;
+    root /var/www/example;
+    add_header Strict-Transport-Security "max-age=31536000";
+
+    location /downloads/ {
+        add_header Cache-Control "public";
+    }
+}
+```
+
+Which of the two headers do your downloads get? Only the second. nginx hands headers down
+["if and only if there are no `add_header` directives defined on the current level"](https://nginx.org/en/docs/http/ngx_http_headers_module.html),
+so one harmless line takes the protection away, and nothing tells you. Since version 1.29.3 there is a second directive that repairs this.
+Its default is still the old way, because too many files rely on it.
+
+jetgate had no old files to protect. Here the downloads get both:
+
+```jetgate
+example.com {
+  files /var/www/example
+  header Strict-Transport-Security "max-age=31536000"
+  /downloads/* header Cache-Control public
+}
+```
+
+- **A name that no site has gets no site.** nginx [answers with the first server in the file](https://nginx.org/en/docs/http/request_processing.html).
+  jetgate says `421 Misdirected Request`.
+- **What jetgate does not understand, it refuses.** It never skips a line in silence.
+- **You see a mistake before your visitors do.** `jetgate check` says which line is wrong and what to write instead:
 
 ```text
 jetgate.conf:3:10: there is no line "aap"
@@ -273,8 +215,146 @@ jetgate.conf:3:10: there is no line "aap"
     |   /api/* app 127.0.0.1:3000
 ```
 
-What your hands know from nginx works as well: `jetgate -t`, `-T`, `-c`, `-g` and `-s reload`. `jetgate explain https://example.com/api/users` says which
-line answers an address, and `jetgate words` shows everything that you can write, with an example for each.
+## The fastest one with its security on
+
+Open the speed tests of [nginx](https://blog.nginx.org/blog/testing-the-performance-of-nginx-and-nginx-plus-web-servers),
+[HAProxy](https://www.haproxy.com/blog/haproxy-forwards-over-2-million-http-requests-per-second-on-a-single-aws-arm-instance),
+[H2O](https://h2o.examp1e.net/benchmarks.html) and [OpenResty](https://openresty.org/en/benchmark.html), and search for the word
+"firewall". You will find it zero times. We switched it on.
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/speed-phone.svg">
+  <img src="docs/speed.svg" width="100%" alt="Requests per second of 15 web servers, as bars on one scale. Without a firewall jetgate reaches 88,197, Angie 56,846 and Caddy 9,942. With the same OWASP rules jetgate reaches 31,763, and none of the other ten more than 2,554. The tables below have every number.">
+</picture>
+</p>
+
+Nine of the ten others lose more than 95% of their speed. Without a firewall Angie, nginx, OpenResty and OpenLiteSpeed reach between 41,000
+and 57,000 requests per second. With the same rules on, all four end between 615 and 755.
+
+| With the OWASP rules on | nginx | jetgate |
+| --- | ---: | ---: |
+| Requests per second on two cores | 640 | **31,763** |
+| 99 of 100 answers at full load | within 417 ms | **within 5 ms** |
+| Processor time that the check adds to a request | 3.1 ms | **0.04 ms** |
+| Cores for 30,000 requests per second | 94 | **2** |
+
+With the firewall off, jetgate is the fastest of all 15 as well: 88,197 requests per second, and Angie as the next best 56,846.
+[Every number](#the-numbers) on this page comes from a script in this repository, so you can run it yourself.
+
+### Nine minutes against 43 days
+
+When the hole in Log4j became public in December 2021, Cloudflare saw
+[the first attack nine minutes later](https://blog.cloudflare.com/exploitation-of-cve-2021-44228-before-public-disclosure-and-evolution-of-waf-evasion-patterns/).
+Closing a hole that attackers already use takes
+[43 days](https://www.helpnetsecurity.com/2026/05/20/verizon-2026-dbir-findings/), the median in Verizon's report of 2026.
+
+Something has to stand in front of your application on those 43 days. The rules know how attacks look, and
+[one new rule](https://cheatsheetseries.owasp.org/cheatsheets/Virtual_Patching_Cheat_Sheet.html) covers a hole until the patch is in. At
+0.04 ms there is no reason left to go without them.
+
+<details>
+<summary><b>"Cloudflare does that for me"</b></summary>
+
+A CDN is good at two things that no single server can do: it swallows floods of traffic, and it answers from a cache near the
+visitor. As your only firewall it brings four new problems.
+
+- **It can be passed by.** Whoever knows the address of your server walks around it, unless the server
+  [accepts only the CDN](https://developers.cloudflare.com/fundamentals/security/protect-your-origin-server/). In 2024
+  [a study](https://www.zafran.io/resources/breaking-waf) found 36,000 servers of large companies that answered directly, without the
+  firewall they paid for.
+- **Its bad day is your bad day.** On [5 December 2025](https://blog.cloudflare.com/5-december-2025-outage/) Cloudflare changed how its
+  firewall reads requests, to protect its customers from a new hole in React. The change stopped about 28% of its HTTP traffic for
+  25 minutes.
+- **It reads everything.** To check a request it has to decrypt it, with the passwords in it.
+- **The good rules cost extra.** Cloudflare's free plan has a small set of rules. Its version of the OWASP rules
+  [starts with the Pro plan](https://developers.cloudflare.com/waf/managed-rules/).
+
+Keep the CDN for what it does best, and check on your own server too.
+
+</details>
+
+<details>
+<summary><b>Others have seen the same fall</b></summary>
+
+- An nginx developer [tested nginx with ModSecurity 3](https://github.com/defanator/modsecurity-performance/wiki) from 2017 to
+  2020. In September 2019 it was 103,880 requests per second without the rules and 1,619 with them. That is 1.6%.
+- LiteSpeed [measured a PHP page](https://blog.litespeedtech.com/2019/12/02/modsecurity-performance-apache-nginx-litespeed/) in
+  2019. nginx kept 4.9% of its speed, OpenLiteSpeed 9.0%, and LiteSpeed Enterprise 49.8%. That last one is commercial, and we
+  have not tested it.
+
+</details>
+
+## Recorded today, read tomorrow
+
+Whoever records your encrypted traffic today can keep it and wait. In March 2026 Google
+[estimated](https://research.google/blog/safeguarding-cryptocurrency-by-disclosing-quantum-vulnerabilities-responsibly/) that a
+quantum computer with fewer than 500,000 qubits breaks a 256-bit elliptic curve in a few minutes. TLS has relied on such curves for
+years. Nobody has that machine yet. On the day somebody does, everything recorded before can be read.
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/quantum-phone.svg">
+  <img src="docs/quantum.svg" width="100%" alt="Two connections, recorded today and opened by a quantum computer tomorrow. The first has one lock, X25519, as before: it is open, and everything can be read. The second has two locks, X25519 and ML-KEM-768: one opens, the other stays shut. That is jetgate.">
+</picture>
+</p>
+
+**jetgate puts a second lock on the connection, and you do not have to know about it.** It agrees on the key in two ways at once: with
+the curve X25519, as before, and with ML-KEM-768, [the standard of NIST](https://csrc.nist.gov/pubs/fips/203/final) against quantum
+computers. Whoever wants to read along has to break both.
+
+- **Your visitors are ready.** 73% of the connections that people make to Cloudflare
+  [are encrypted like this](https://blog.cloudflare.com/project-quantum-leap/) in December 2026.
+- **It does not depend on your system.** nginx has it if it was built with OpenSSL 3.5, and
+  [Ubuntu 24.04 comes with 3.0](https://blog.nginx.org/blog/pqc-nginx). jetgate brings its own cryptography, the same on every Linux.
+- **An old line cannot switch it off.** In nginx, `ssl_ecdh_curve X25519:prime256v1:secp384r1`
+  [takes the second lock away](https://blog.nginx.org/blog/pqc-nginx), and nothing tells you. jetgate reads the same file and keeps both.
+- **You can demand it.** `tls quantum-safe` lets nobody in who has only one lock.
+
+The signature in a certificate is still of the old kind, on every public website. It only has to hold while the visitor connects, so
+nothing that is recorded today depends on it.
+
+## Move in, one site at a time
+
+1. **Start with the files you have.** `jetgate /etc/nginx` reads the configuration of nginx or Angie as it is, with every file it includes.
+   More than 700 directives that nginx lists for its web server have an answer in our tests: jetgate does the same, or does it without the
+   line, or stops and names the file, the line, and what to write instead.
+2. **Watch before you refuse.** Your own application may send requests that look like an attack, as with every firewall that uses these
+   rules. With `rules watch` jetgate writes down what it would refuse and lets it pass. Files of nginx without rules of their own begin
+   that way by themselves. Exceptions are written as for ModSecurity, for example `SecRuleRemoveById 942100`.
+3. **Measure your own pages.** [`bench/compare`](bench/compare) asks your old server and jetgate for the same pages in turns, over HTTP/1.1,
+   HTTP/2 and HTTP/3. For each host it says which one was faster and where an answer was not the same. Move only those that win.
+4. **Keep your certificates.** Those that [certbot](docs/certificates.md) got stay in use, and jetgate renews them from then on.
+5. **Let the build learn.** `python3 bench/learn.py` builds jetgate, has visitors of its own use it for half a minute, and builds it again
+   with what they needed most lying side by side. First visits gain most.
+
+What your hands know from nginx works as well: `jetgate -t`, `-T`, `-c`, `-g` and `-s reload`. `jetgate explain https://example.com/api/users`
+says which line answers an address, and `jetgate words` shows everything that you can write, with an example for each.
+
+## Everything in it
+
+| | |
+| --- | --- |
+| **Protocols** | HTTP/1.1, HTTP/2 and HTTP/3 without a switch, all 147 checks of [h2spec](https://github.com/summerwind/h2spec) passed, and WebSocket over all three. [Connections that do not speak HTTP](docs/tcp.md), such as a database or a mail server, get a port or a name of their own |
+| **Encryption** | [Certificates](docs/certificates.md) that come and renew by themselves, TLS 1.2 and 1.3, post-quantum keys, sessions that go on without a full handshake, certificates of visitors |
+| **Applications** | [Groups](docs/applications.md) with weights, health checks and a second try, servers that go out and come back while people use them, [PHP](docs/php.md) in two lines, [a copy of every request](docs/copy.md) for the version you want to try next |
+| **Cache** | [One question to your application](docs/cache.md) however many visitors come, the last good page when the application is down, and a page is gone the moment you say so |
+| **Faster pages** | [Compression](docs/compression.md) without a line of configuration, once for all visitors. What a page needs first [leaves first](docs/order.md), and 103 Early Hints work without a list to write |
+| **Security** | [The complete OWASP rules](docs/firewall.md) with your exceptions, [a login](docs/access.md) in front of any application with Authelia, authentik, oauth2-proxy or your own, links that run out, limits on requests, connections, sizes and time, access by address |
+| **Every day** | [Changes and new versions](docs/running.md) while everybody stays connected, [numbers for Prometheus](docs/metrics.md), [errors](docs/errors.md) that tell people what to do and programs what happened, [headers](docs/headers.md) without those that give away what your application runs on, logs in your format |
+| **Around it** | [Another server in front](docs/behind.md) that says with the PROXY protocol who comes, `io_uring` where the kernel allows it and `epoll` where it does not, as in a Docker container |
+
+If a new version falls over, the one before takes its place back by itself.
+
+## What the security covers
+
+- **Attacks in requests.** The Core Rule Set works unchanged: SQL injection, script injection, access to files outside the
+  site, commands, known attack tools and more. Of its 5,484 official test requests, 5,471 end as the tests ask.
+- **Requests that two programs could read differently,** such as one with two lengths. jetgate refuses them.
+- **Requests made to be slow to check.** The time grows only with the size of a request. The worst 128 KB that we found take 40 ms.
+- **Mistakes in our own code.** The part that checks requests has no unsafe code.
+
+[How the firewall works, how we test it and what it leaves out](docs/firewall.md) has a page of its own.
 
 ## The numbers
 
@@ -286,6 +366,36 @@ Every server runs on the same two processor cores and passes requests on to the 
 requests come over HTTP/1.1 without TLS, from [wrk](https://github.com/wg/wrk) with 64 connections that stay open. No server
 writes an access log. We measured on 26 December 2026. "99% within" is the time in which 99 of 100 requests are answered while
 the server is as busy as it can be. The columns without a unit are requests per second, so more is better.
+
+### With a firewall
+
+Every server checks each request with the Core Rule Set 4.32.0. Before the test started, each of them had to stop the same four
+attacks.
+
+<!-- with -->
+|  | Every request different | Speed left | Same request | 99% within | Processor time | Memory | Firewall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **jetgate** | **31,763** | **36.0%** | **75,710** | **5&nbsp;ms** | **59&nbsp;µs** | **24&nbsp;MB** | **built in** |
+| Zentinel | 2,554 | 14.5% | 3,955 | 49&nbsp;ms | 764&nbsp;µs | 63&nbsp;MB | ZentinelSec, a program beside it |
+| Angie | 755 | 1.3% | 1,221 | 398&nbsp;ms | 2,640&nbsp;µs | 71&nbsp;MB | ModSecurity 3 |
+| OpenResty | 663 | 1.2% | 1,132 | 471&nbsp;ms | 2,991&nbsp;µs | 69&nbsp;MB | ModSecurity 3 |
+| nginx | 640 | 1.2% | 1,013 | 417&nbsp;ms | 3,116&nbsp;µs | 67&nbsp;MB | ModSecurity 3 |
+| OpenLiteSpeed | 615 | 1.5% | 945 | 179&nbsp;ms | 3,249&nbsp;µs | 52&nbsp;MB | ModSecurity 3 |
+| Envoy | 583 | 3.7% | 823 | 190&nbsp;ms | 3,251&nbsp;µs | 157&nbsp;MB | Coraza |
+| HAProxy | 452 | 1.2% | 1,388 | 326&nbsp;ms | 3,943&nbsp;µs | 115&nbsp;MB | Coraza, a program beside it |
+| Caddy | 446 | 4.5% | 1,317 | 241&nbsp;ms | 4,386&nbsp;µs | 136&nbsp;MB | Coraza |
+| Apache | 336 | 1.9% | 592 | 538&nbsp;ms | 5,693&nbsp;µs | 74&nbsp;MB | ModSecurity 2 |
+| Traefik | 260 | 2.4%* | 355 | 59&nbsp;ms | 7,646&nbsp;µs | 2,536&nbsp;MB | Coraza, as WebAssembly |
+<!-- end -->
+
+\* Traefik's firewall needs about 150 MB for each request that runs at the same time. So it was tested with 8 connections, and
+its speed left is compared with its own speed at 8 connections.
+
+When the same request comes again, jetgate remembers which rules its values matched, and is more than twice as fast.
+
+Four servers are missing here. We found no free firewall for H2O and lighttpd that reads these rules. The free
+[one for Varnish](https://github.com/xdecock/vmod-modsecurity) last changed in 2023, and we have not tested it. Pingora is a
+library for building servers, and Zentinel is built on it.
 
 ### Without a firewall
 
@@ -316,36 +426,6 @@ repository, and the tables follow with the next full run.
 
 Varnish is a cache: it answers the
 same request from its memory, without the application, but it passes on every request that has a cookie, as in the first column.
-
-### With a firewall
-
-The same test, but now every server checks each request with the Core Rule Set 4.32.0. Before it started, each of them had to
-stop the same four attacks.
-
-<!-- with -->
-|  | Every request different | Speed left | Same request | 99% within | Processor time | Memory | Firewall |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| **jetgate** | **31,763** | **36.0%** | **75,710** | **5&nbsp;ms** | **59&nbsp;µs** | **24&nbsp;MB** | **built in** |
-| Zentinel | 2,554 | 14.5% | 3,955 | 49&nbsp;ms | 764&nbsp;µs | 63&nbsp;MB | ZentinelSec, a program beside it |
-| Angie | 755 | 1.3% | 1,221 | 398&nbsp;ms | 2,640&nbsp;µs | 71&nbsp;MB | ModSecurity 3 |
-| OpenResty | 663 | 1.2% | 1,132 | 471&nbsp;ms | 2,991&nbsp;µs | 69&nbsp;MB | ModSecurity 3 |
-| nginx | 640 | 1.2% | 1,013 | 417&nbsp;ms | 3,116&nbsp;µs | 67&nbsp;MB | ModSecurity 3 |
-| OpenLiteSpeed | 615 | 1.5% | 945 | 179&nbsp;ms | 3,249&nbsp;µs | 52&nbsp;MB | ModSecurity 3 |
-| Envoy | 583 | 3.7% | 823 | 190&nbsp;ms | 3,251&nbsp;µs | 157&nbsp;MB | Coraza |
-| HAProxy | 452 | 1.2% | 1,388 | 326&nbsp;ms | 3,943&nbsp;µs | 115&nbsp;MB | Coraza, a program beside it |
-| Caddy | 446 | 4.5% | 1,317 | 241&nbsp;ms | 4,386&nbsp;µs | 136&nbsp;MB | Coraza |
-| Apache | 336 | 1.9% | 592 | 538&nbsp;ms | 5,693&nbsp;µs | 74&nbsp;MB | ModSecurity 2 |
-| Traefik | 260 | 2.4%* | 355 | 59&nbsp;ms | 7,646&nbsp;µs | 2,536&nbsp;MB | Coraza, as WebAssembly |
-<!-- end -->
-
-\* Traefik's firewall needs about 150 MB for each request that runs at the same time. So it was tested with 8 connections, and
-its speed left is compared with its own speed at 8 connections.
-
-When the same request comes again, jetgate remembers which rules its values matched, and is more than twice as fast.
-
-Four servers are missing here. We found no free firewall for H2O and lighttpd that reads these rules. The free
-[one for Varnish](https://github.com/xdecock/vmod-modsecurity) last changed in 2023, and we have not tested it. Pingora is a
-library for building servers, and Zentinel is built on it.
 
 ### Not tested yet
 
@@ -387,52 +467,16 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 
 </details>
 
-## What the security covers
+## In the works
 
-- **Attacks in requests.** The Core Rule Set works unchanged: SQL injection, script injection, access to files outside the
-  site, commands, known attack tools and more. Of its 5,484 official test requests, 5,471 end as the tests ask.
-- **Requests that two programs could read differently,** such as one with two lengths. jetgate refuses them.
-- **Requests made to be slow to check.** The time grows only with the size of a request. The worst 128 KB that we found take 40 ms.
-- **Mistakes in our own code.** jetgate is written in Rust, and the part that checks requests has no unsafe code.
-
-[How the firewall works, how we test it and what it leaves out](docs/firewall.md) has a page of its own.
-
-## Where it stands
-
-**Working today:** HTTP/1.1, HTTP/2 and HTTP/3, without a switch. A site with TLS answers in all three, and browsers hear about
-HTTP/3 by themselves. Over TLS, jetgate passes all 147 checks of [h2spec](https://github.com/summerwind/h2spec), the test program for
-HTTP/2, and WebSocket works over HTTP/2 and HTTP/3 too. What a page needs first [leaves first](docs/order.md), in the order the browser
-asks for, and it can fetch the style sheets and fonts of a page before it has the page itself (103 Early Hints, without a list to write).
-[Certificates](docs/certificates.md) from Let's Encrypt, or the issuer that you name, come and renew by themselves. Those of certbot and
-Angie go on in jetgate, and a new file of your own is in use within a minute, without a reload. TLS 1.2 and 1.3,
-[post-quantum encryption](#recorded-today-read-tomorrow), sessions that go on without
-another full handshake, and certificates of visitors. Many sites and ports in one configuration,
-its own or that of nginx and Angie. Files with ranges. [Compression](docs/compression.md) with Zstandard, Brotli and gzip without a line
-of configuration: a page is made smaller once for all its visitors, and the length of an answer does not give away what it says.
-[Groups of applications](docs/applications.md) over TCP or local sockets, with weights, health checks and a second try when one is down.
-One command takes an application out while you work on it, and another puts it back. [PHP](docs/php.md) in two lines, with the cache and
-the rules in front of it.
-[Connections that do not speak HTTP](docs/tcp.md): a database, a mail server or a TURN server gets a port of its own, or a name on port 443
-beside your websites. The `stream` block of nginx works as it is.
-[Another server in front](docs/behind.md) that says with the PROXY protocol who comes. [A login](docs/access.md) in front of any
-application, with Authelia, authentik, oauth2-proxy or your own, links that run out, and [a copy of every request](docs/copy.md) for the
-version that you want to try next.
-[A cache](docs/cache.md) that asks your application once however many visitors come, shows the last good page when the application
-is down, and lets go of a page the moment you say so. [Errors](docs/errors.md) that tell people what to do and programs what happened,
-also without a line. [Headers](docs/headers.md), without those that give away what your application runs on. Uploads, redirects, rewrites,
-logs in your format. Limits on requests, connections, sizes and time, and access by address. The complete OWASP rules with your exceptions,
-before your application sees a byte. `jetgate check` for the configuration, before you start it.
-[Changes and new versions](docs/running.md) while everybody stays connected, over HTTP/3 too: a mistake changes nothing, and if a new
-version falls over, the one before takes its place back by itself.
-[Numbers for Prometheus](docs/metrics.md) in one line: every site, application, cache and certificate, with the reason when an
-application fails.
-
-**In the works, in this order:**
+In this order:
 
 - `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.
+- The rest of what the others sell: visitors who stay with one server, JSON Web Tokens, OpenID Connect, and limits, blocks and purges that
+  several machines share.
 
-What jetgate does not understand, it refuses: there is no free pass around the rules. [`PRODUCT.md`](PRODUCT.md) has the whole plan.
+[`PRODUCT.md`](PRODUCT.md) has the whole plan.
 
 ## License
 

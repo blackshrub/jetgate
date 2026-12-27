@@ -1,6 +1,7 @@
 # jetgate
 
-A web server with full security built in, made to be the fastest one there is.
+A web server with nothing held back: full security, load balancer, cache and certificates in one free program, made to be the fastest one
+there is.
 
 ## Who it is for
 
@@ -31,6 +32,8 @@ disk or the cache.
   - access by address, password or client certificate, for a whole site or a part of it
   - an audit log that leaves out personal data unless you ask for it
   - a process that gives up its rights after the start and runs in a sandbox
+- What others keep for a paid edition, for everybody: health checks, purging, numbers for everything, visitors who stay with one member,
+  logins with JSON Web Tokens and OpenID Connect, and limits, blocks and purges that several machines share
 - Packages, so that `apt install` or its equal on any common Linux distribution is all it takes
 
 ## Out of scope
@@ -106,3 +109,7 @@ disk or the cache.
   ML-KEM, and no line of an old configuration takes the second one away without a word. Whoever wants can refuse visitors without it.
 - 2026-12-26: the first release waits until one jetgate has replaced nginx, Angie, H2O, HAProxy and Envoy on a server in production,
   and is faster there than each of them and than the best combination of them. Until then the code is public and the packages wait.
+- 2026-12-27: there is one edition, and everything is in it. What others keep for a paid edition is built here for everybody, each piece
+  so that it is better in its foundation than the one that is sold. The README and the website open with what the others cannot change:
+  what they live from, how they are built, and what all their users rely on. The speed is the proof. The headline is "Nothing held back."
+  It takes the place of the slogan of 2026-12-26.
