@@ -114,6 +114,8 @@ pub struct Socket {
     /// More has come than was received so far.
     more: Cell<bool>,
     ended: Cell<bool>,
+    /// Leads to an application over TCP. Of a visitor this is not noted.
+    over_tcp: bool,
     secure: Option<Box<RefCell<Secure>>>,
 }
 
@@ -133,6 +135,7 @@ impl Socket {
             is_alone: Cell::new(false),
             more: Cell::new(false),
             ended: Cell::new(false),
+            over_tcp: false,
             secure: None,
         }
     }
@@ -208,11 +211,20 @@ impl Socket {
     }
 
     pub async fn connect(address: &Address) -> io::Result<Self> {
-        let socket = Self::new(net::socket(address)?.into_raw_fd(), false);
+        let mut socket = Self::new(net::socket(address)?.into_raw_fd(), false);
+        socket.over_tcp = address.family() != libc::AF_UNIX;
         let copy = address.copy();
         let ask = Ask::Connect { socket: socket.descriptor, address: (&raw const *copy).cast(), length: address.raw().1 };
         here().ask(ask, Keep::Address(copy)).once().await?;
         Ok(socket)
+    }
+
+    /// Confirms at once what has come of an answer that is not complete. An application that writes in small pieces holds back the next
+    /// one until then (Nagle's algorithm), and the kernel would wait 40 ms for something to send along.
+    pub fn confirm(&self) {
+        if self.over_tcp {
+            net::confirm(self.descriptor);
+        }
     }
 
     /// Much is about to come in, so the next buffers are larger. What is here already can still be taken.

@@ -61,7 +61,7 @@ impl Address {
         Some(whole)
     }
 
-    fn family(&self) -> i32 {
+    pub fn family(&self) -> i32 {
         i32::from(self.raw.ss_family)
     }
 
@@ -425,6 +425,11 @@ pub fn more_has_come(from: RawFd) -> bool {
     // SAFETY: there is room for the one byte that is asked for.
     let looked = moved(unsafe { libc::recv(from, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) });
     !matches!(looked, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+}
+
+/// Confirms at once what has come. Until something is sent again, the kernel does the same with all that follows.
+pub fn confirm(socket: RawFd) {
+    let _ = set(&socket, libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1);
 }
 
 /// A pipe, through which a body moves inside the kernel without being copied.

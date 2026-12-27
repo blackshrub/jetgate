@@ -63,6 +63,8 @@ use upload::{Filed, Framing, Hold, MOST_HELD, hold_body, send_body};
 const ANSWER_HEAD: usize = 64 * 1024;
 /// A longer body stays in the kernel, unless no more than half as much of it is missing.
 const LARGE: u64 = 20 * 1024;
+/// The kernel confirms so much by itself at once, because it is more than one packet.
+const CONFIRMED: usize = 64 * 1024;
 /// So much of an answer is gathered before it is made smaller, as long as its parts follow each other this fast. As a whole it gets
 /// smaller than in parts, the visitor learns its length, and it needs no memory of its own for long.
 const TOGETHER: usize = 128 * 1024;
@@ -1593,6 +1595,7 @@ async fn ask<'s>(
             }
             Read::Partial => {}
         }
+        link.confirm();
         match from_app(client, link).await? {
             Ok(more) if more.is_empty() => return Ok(Asked::Nothing(Fault::closed())),
             Ok(more) if part.is_empty() => part = more,
@@ -1741,6 +1744,9 @@ async fn deliver<'s>(
         // Nothing has been sent yet, so the visitor can still be told.
         Err(e) => return Ok(Some(broken(plan, app, &e))),
     };
+    if !last && part.len() < CONFIRMED {
+        source.link.confirm();
+    }
     if is_watched {
         match Reused::new(inspect_answer(plan, app, &mut source, &mut part, last)).await? {
             Ok(is_last) => last = is_last,

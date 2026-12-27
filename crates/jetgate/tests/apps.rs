@@ -2,13 +2,13 @@
 mod common;
 
 use common::{
-    Server, has,
+    Server, has, next_answer,
     origin::{Origin, reply, target},
     request,
 };
 use std::{
     env, fs,
-    io::{ErrorKind, Read, Write},
+    io::{BufReader, ErrorKind, Read, Write},
     net::TcpStream,
     path::PathBuf,
     process::{self, Command},
@@ -185,6 +185,34 @@ fn a_check_without_a_path_only_opens_a_connection() {
     drop(listener);
     assert!(server.logged(&format!("{address} in the group shop gets no requests until its checks pass: nobody listens there")));
     assert_eq!(who(&server, 4), [good.port()]);
+}
+
+#[test]
+fn an_answer_in_two_small_pieces_comes_at_once() {
+    // Many programs write like this. Their kernel holds back the second piece until the first has been confirmed.
+    let origin = Origin::new(|head, _, stream| {
+        stream.set_nodelay(false).unwrap();
+        let pieces = match target(head) {
+            "/body" => ["HTTP/1.1 200 Fine\r\nContent-Length: 2\r\n\r\n", "HI"],
+            _ => ["HTTP/1.1 200 Fine\r\n", "Content-Length: 2\r\n\r\nHI"],
+        };
+        let _ = pieces.iter().try_for_each(|piece| stream.write_all(piece.as_bytes()));
+    });
+    let server = Server::with(&site(&origin.address.to_string()), &[]);
+    let mut visitor = BufReader::new(server.connect());
+    let mut slowest_of_20 = |path| {
+        let times = (0..20).map(|_| {
+            let start = Instant::now();
+            visitor.get_mut().write_all(request(path, "").as_bytes()).unwrap();
+            assert_eq!(next_answer(&mut visitor), (200, b"HI".to_vec()));
+            start.elapsed()
+        });
+        times.max().unwrap()
+    };
+    for path in ["/body", "/head"] {
+        // By itself the kernel confirms after 40 ms. A busy machine may hold up a request as well, but not in each of five rounds.
+        assert!((0..5).any(|_| slowest_of_20(path) < Duration::from_millis(30)), "{path} waits");
+    }
 }
 
 #[test]
