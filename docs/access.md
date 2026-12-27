@@ -141,7 +141,50 @@ example.com {
 }
 ```
 
+## Links that run out
+
+A link to an invoice or a film should work for an hour, and not for everybody it is passed on to. Your application signs it, and jetgate
+checks that without asking anybody:
+
+```jetgate
+example.com {
+  files /var/www
+
+  /invoices/* signed {query.s} until {query.until} of "{query.until}{path} my-secret"
+}
+```
+
+The signature is the SHA-256 of the text behind `of`. Every language can make one. In a shell it looks like this:
+
+```sh
+path=/invoices/7.pdf
+until=$(($(date +%s) + 3600))
+s=$(printf %s "$until$path my-secret" | openssl dgst -sha256 -binary | basenc --base64url | tr -d =)
+echo "https://example.com$path?until=$until&s=$s"
+```
+
+- Without the right signature the answer is 403, and 410 once the time is over. [`errors`](errors.md) can show a page of yours for both.
+- What stands in the text cannot be changed by the visitor. With `{path}` in it, nobody gets another file. With `{client}` in it, the link
+  only works from one address.
+- Put a long secret of your own in the place of `my-secret`, and leave it at the end.
+- base64 in both alphabets and hexadecimal digits are right, with or without `=` at the end.
+
+## Files that are links
+
+A file of a site can be a symbolic link to any other place of the machine. If several people write into that folder, one of them could show
+the files of another one that way. These lines keep that from happening:
+
+| Line | What it does |
+| --- | --- |
+| `links on` | A link is as good as a file. That is so without a line. |
+| `links same-owner` | Only if a link and its file belong to the same user. |
+| `links off` | No links below the folder of the site. |
+| `links off from /var/www` | No links below this folder, but it may be behind one itself. |
+
+Whoever asks for such a file gets 403, and the log says which one it was. `try` goes on with the next one.
+
 ## Coming from nginx
 
-jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny` and `limit_except` as they are, with the answers that nginx
-gives. One thing is quicker here: a request that goes from one `location` to another is asked about once.
+jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `secure_link` and `disable_symlinks` as they
+are, with the answers that nginx gives. Links that you have signed for nginx go on working. One thing is quicker here: a request that goes
+from one `location` to another is asked about once.

@@ -521,6 +521,7 @@ pub struct Settings {
     pub type_of_others: String,
     /// Bytes in a second, for each answer. Zero: as fast as it goes.
     pub speed: u64,
+    pub replace: Vec<Replace>,
 
     // Files.
     pub root: Option<Folder>,
@@ -530,8 +531,12 @@ pub struct Settings {
     /// What is looked for is a folder only if it ends with a slash, and nobody may see a folder without an index.
     pub like_nginx: bool,
     pub list: bool,
+    /// Whether files may be links, and below which folder that counts. Nothing: below that of the site.
+    pub links: Links,
+    pub links_from: Option<Text>,
 
     // Who may do what.
+    pub signed: Option<Signed>,
     pub access: Access,
     pub login: Option<Login>,
     pub ask: Option<Ask>,
@@ -563,6 +568,8 @@ pub struct Settings {
     pub redirects_as_usual: bool,
     pub cache: Cache,
     pub copies: Vec<CopyTo>,
+    /// It finishes what it has begun, also once the visitor has left.
+    pub app_finishes: bool,
 
     pub times: Times,
     pub logs: Vec<(usize, Option<Text>)>,
@@ -581,6 +588,38 @@ pub enum Change {
     Set(Text),
     Add(Text),
     Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Links {
+    #[default]
+    Followed,
+    /// Only if the link and what it leads to belong to the same user.
+    OfOneOwner,
+    Refused,
+}
+
+/// Links that this server lets in only with the right signature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Signed {
+    /// The signature in the link, and behind a comma until when it is good.
+    pub signature: Text,
+    /// What has to be signed.
+    pub of: Text,
+    pub is_md5: bool,
+    /// Nobody is kept out: `{signed}` says how it is, and the steps of the configuration decide.
+    pub lets_pass: bool,
+}
+
+/// A text in answers that another one takes the place of. Small and capital letters are the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replace {
+    pub from: Text,
+    pub to: Text,
+    /// Only the first one in an answer.
+    pub is_once: bool,
+    /// The types of answers in small letters, or `*`.
+    pub types: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -869,15 +908,20 @@ impl Default for Settings {
             types: Arc::default(),
             type_of_others: "application/octet-stream".to_owned(),
             speed: 0,
+            replace: Vec::new(),
             root: None,
             index: Vec::new(),
             tries: None,
             like_nginx: false,
             list: false,
+            links: Links::Followed,
+            links_from: None,
+            signed: None,
             access: Vec::new(),
             login: None,
             ask: None,
             copies: Vec::new(),
+            app_finishes: false,
             any: false,
             other_methods: None,
             internal: false,

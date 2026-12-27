@@ -111,6 +111,7 @@ pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Opti
 fn listen(ears: Vec<Ear>) {
     for Ear { door, place, connections, datagrams, ways } in ears {
         if let Some(socket) = connections {
+            here().spawn(look_again(Arc::downgrade(&socket), door));
             here().spawn(accept(socket, door));
         }
         if let Some(socket) = datagrams {
@@ -316,6 +317,21 @@ async fn accept(socket: Arc<OwnedFd>, door: usize) {
         && let Some(descriptor) = net::accept(&*socket)
     {
         with_worker(|worker| worker.place(descriptor, door));
+    }
+}
+
+/// Lets in who has knocked while another server went. The kernel wakes one of those who wait at a door, and for a moment that can be one
+/// who is gone already, whose visitor nobody would hear of until the next one comes.
+async fn look_again(socket: std::sync::Weak<OwnedFd>, door: usize) {
+    let mut pause = Duration::from_millis(1);
+    while pause < Duration::from_secs(4) {
+        sleep(pause).await;
+        pause *= 2;
+        // Nobody else may keep a door open that is closed.
+        let Some(socket) = socket.upgrade().filter(|_| !is_closed(door)) else { return };
+        while let Some(descriptor) = net::accept(&*socket) {
+            with_worker(|worker| worker.place(descriptor, door));
+        }
     }
 }
 

@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false }
 cache = { path = "../cache" }
 certificates = { path = "../certificates" }
 compress = { path = "../compress" }

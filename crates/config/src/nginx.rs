@@ -350,6 +350,8 @@ const VARIABLES: &[(&str, &str)] = &[
     ("request_method", "method"),
     ("request_time", "seconds"),
     ("request_uri", "uri"),
+    ("secure_link", "signed"),
+    ("secure_link_expires", "signed.until"),
     ("scheme", "scheme"),
     ("server_addr", "server.address"),
     ("server_name", "site"),
@@ -629,7 +631,6 @@ const MISSING: &[(&str, &str)] = &[
     ("dav_access", "files cannot be written over WebDAV"),
     ("dav_methods", "files cannot be written over WebDAV"),
     ("degradation", "there is no such switch"),
-    ("disable_symlinks", "links in a folder are followed"),
     ("empty_gif", "write the small picture into a file"),
     ("grpc_pass", "gRPC is not passed on yet"),
     ("internal_redirect", "write a \"rewrite\" instead"),
@@ -662,7 +663,6 @@ const MISSING_THERE: &[(&str, &str)] = &[
     ("cookie_domain", "cookies of the application are not changed yet"),
     ("cookie_flags", "cookies of the application are not changed yet"),
     ("cookie_path", "cookies of the application are not changed yet"),
-    ("ignore_client_abort", "the application is told when a visitor leaves"),
     ("method", "the method of a request is not changed"),
     ("modifier1", "the server does not speak uWSGI yet"),
     ("modifier2", "the server does not speak uWSGI yet"),
@@ -698,10 +698,9 @@ const MODULES: &[(&str, &str)] = &[
     ("memcached_", "memcached is not asked"),
     ("perl", "programs of modules do not run here"),
     ("rtmp", "only HTTP is passed on"),
-    ("secure_link", "links with a signature are not checked yet"),
+    ("secure_link_secret", "links are only signed in the newer way: with secure_link and secure_link_md5"),
     ("session_log", "there is one log line for each request, not for each visit"),
     ("ssi", "there are no server side includes"),
-    ("sub_filter", "the text of answers is not changed yet"),
     ("tunnel_", "the server is no proxy for browsers"),
     ("userid", "no cookies are made for statistics"),
     ("vod_", "videos are sent as files"),
@@ -1500,6 +1499,35 @@ impl Translator<'_> {
             "charset" => out.push(make(line, "charset", vec![first.clone()])),
             "default_type" => out.push(make(line, "default-type", vec![first.clone()])),
             "autoindex" => out.push(make(line, "list", vec![first.clone()])),
+            "disable_symlinks" => {
+                let how = match &*first.text {
+                    "off" => "on",
+                    "on" => "off",
+                    _ => "same-owner",
+                };
+                let mut words = vec![own(how)];
+                match line.words.get(2).and_then(|word| word.text.strip_prefix("from=")) {
+                    _ if how == "on" => {}
+                    Some("$document_root") => {}
+                    Some(from) => words.extend([own("from"), self.fill(&own(from))]),
+                    None => words.extend([own("from"), own("/")]),
+                }
+                out.push(make(line, "links", words));
+            }
+            "sub_filter" | "sub_filter_once" | "sub_filter_types" | "sub_filter_last_modified" if once("replace") => {
+                self.replacements(level, line, out);
+            }
+            "secure_link" | "secure_link_md5" if once("signed") => {
+                let (Some(link), Some(text)) = (level.word("secure_link"), level.word("secure_link_md5")) else { return };
+                let (signature, until) = link.text.split_once(',').map_or((&*link.text, None), |(link, until)| (link, Some(until)));
+                let mut words = vec![self.fill(&word(link, signature))];
+                if let Some(until) = until {
+                    words.extend([own("until"), self.fill(&word(link, until))]);
+                }
+                // The steps of the file say what becomes of a wrong one.
+                words.extend([own("of"), self.fill(text), own("md5"), own("pass")]);
+                out.push(make(line, "signed", words));
+            }
             "types" => self.types(line, out),
             "expires" => {
                 let text = match &*first.text {
@@ -1670,6 +1698,7 @@ impl Translator<'_> {
                         "send_timeout" => out.push(make(line, "timeout", vec![own("app-send"), first.clone()])),
                         "read_timeout" => out.push(make(line, "timeout", vec![own("answer"), first.clone()])),
                         "intercept_errors" => out.push(make(line, "errors-from-app", vec![first.clone()])),
+                        "ignore_client_abort" => out.push(make(line, "app-finishes", vec![first.clone()])),
                         "cache" | "cache_valid" if once("cache") => self.cache(level, line, family, out),
                         "cache_purge" if !is_key(line) => self.purge(level, line, out),
                         // That is what the block answers.
@@ -1745,6 +1774,32 @@ impl Translator<'_> {
                 words.extend(new);
                 out.push(make(line, "type", words));
             }
+        }
+    }
+
+    /// Texts that others take the place of.
+    fn replacements(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        if level.has_above(&["sub_filter"]) {
+            out.push(make(first, "replace", vec![word(&first.words[0], "none")]));
+        }
+        let is_once = level.word("sub_filter_once").is_none_or(|word| word.text == "on");
+        let types = level.one("sub_filter_types").map_or(&[][..], |line| &line.words[1..]);
+        for line in level.list(&["sub_filter"]) {
+            let [_, from, to] = &line.words[..] else { continue };
+            let own = |text: &str| word(from, text);
+            let mut words = self.fills(&[from.clone(), to.clone()]);
+            words.extend(is_once.then(|| own("once")));
+            if types.iter().any(|word| word.text == "*") {
+                words.extend(["in", "*"].map(own));
+            } else if !types.is_empty() {
+                words.extend(["in", "text/html"].map(own));
+                words.extend(types.iter().filter(|word| word.text != "text/html").cloned());
+            }
+            out.push(make(line, "replace", words));
+        }
+        if level.is_on("sub_filter_last_modified") {
+            let text = "an answer whose text is changed has no Last-Modified, because it is no longer as old as its file";
+            self.note(first.at(), text);
         }
     }
 
@@ -2220,6 +2275,9 @@ fn is_done_with(name: &str) -> bool {
         "ssl_name",
         "mirror",
         "mirror_request_body",
+        "secure_link",
+        "secure_link_md5",
+        "sub_filter",
         "sub_filter_once",
         "sub_filter_types",
         "sub_filter_last_modified",
@@ -2767,8 +2825,9 @@ mod tests {
     use super::*;
     use crate::{
         load::load,
-        model::{Answer, Config},
+        model::{Answer, Config, Links},
         tree::write,
+        value::Text,
     };
 
     /// What the file says in our language, and the problems and notes about it.
@@ -3125,6 +3184,65 @@ mod tests {
             [copies("/"), copies("/own"), copies("/short"), copies("/none")],
             ["/one true, /two true", "/three false", "/one false, /two false", ""]
         );
+    }
+
+    #[test]
+    fn links_texts_and_signatures_come_along() {
+        let (new, config) = good(
+            r#"
+            server {
+                listen 80;
+                root /var/www;
+                disable_symlinks on;
+                sub_filter one two;
+                location /a/ {
+                    disable_symlinks if_not_owner from=$document_root;
+                    sub_filter '</head>' '<script src="$uri"></script></head>';
+                    sub_filter 'http://' 'https://';
+                    sub_filter_once off;
+                    sub_filter_types text/css application/json;
+                }
+                location /b/ { disable_symlinks on from=/var; sub_filter_types *; sub_filter a b; }
+                location /c/ {
+                    disable_symlinks off;
+                    secure_link $arg_md5,$arg_expires;
+                    secure_link_md5 "$secure_link_expires$uri key";
+                    if ($secure_link = "") { return 403; }
+                    if ($secure_link = "0") { return 410; }
+                    proxy_pass http://127.0.0.1:3000;
+                    proxy_ignore_client_abort on;
+                }
+                location /d/ { secure_link $cookie_s; secure_link_md5 "$uri key"; if ($secure_link = 1) { return 204; } return 403; }
+            }"#,
+        );
+        let site = &config.sites[0];
+        let of = |path: &str| &site.find(path.as_bytes()).settings;
+        assert_eq!((of("/").links, of("/").links_from.is_some()), (Links::Refused, true), "{new}");
+        assert_eq!((of("/a/").links, of("/a/").links_from.is_some()), (Links::OfOneOwner, false));
+        assert_eq!((of("/b/").links, of("/b/").links_from.is_some(), of("/c/").links), (Links::Refused, true, Links::Followed));
+        assert!(new.contains("links off from /\n") && new.contains("links off from /var\n"), "{new}");
+        let replaced = |path: &str| {
+            let text = |text: &Text| text.0.iter().map(|piece| format!("{piece:?}")).collect::<Vec<_>>().len();
+            of(path).replace.iter().map(|one| (text(&one.to), one.is_once, one.types.join(" "))).collect::<Vec<_>>()
+        };
+        let html = "text/html".to_owned();
+        assert_eq!(replaced("/"), [(1, true, html.clone())]);
+        assert_eq!(
+            replaced("/a/"),
+            [(3, false, "text/html text/css application/json".to_owned()), (1, false, "text/html text/css application/json".to_owned())]
+        );
+        assert_eq!(replaced("/b/"), [(1, true, "*".to_owned())]);
+        assert_eq!(replaced("/c/"), [(1, true, html)]);
+        assert!(
+            block(&new, "/c/* {").contains("signed {query.md5} until {query.expires} of \"{signed.until}{path} key\" md5 pass"),
+            "{new}"
+        );
+        assert!(block(&new, "/d/* {").contains("signed {cookie.s} of \"{path} key\" md5 pass"), "{new}");
+        assert!(of("/c/").app_finishes && !of("/a/").app_finishes);
+        let (_, _, notes) = say("server { sub_filter a b; sub_filter_last_modified on; }");
+        assert!(notes.iter().any(|note| note.contains("no Last-Modified")), "{notes:?}");
+        let (_, problems, _) = say("server { location / { secure_link_secret key; } }");
+        assert!(problems[0].contains("secure_link_md5"), "{problems:?}");
     }
 
     #[test]

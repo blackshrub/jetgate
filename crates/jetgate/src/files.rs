@@ -1,8 +1,10 @@
 //! Files as answers. Small ones stay in memory, once for all workers, and the system sends the others by itself.
 use crate::{
     clock,
+    exchange::Changes,
     http::{reason, values, write_field},
     known::Known,
+    links::{self, Rule},
     part::Part,
     route,
     runtime::here,
@@ -47,6 +49,8 @@ pub enum What {
     Folder,
     /// Something is there that cannot be opened, or that is neither a file nor a folder.
     Closed,
+    /// The way there leads through a link that may not be followed.
+    Link,
     Nothing,
 }
 
@@ -163,8 +167,11 @@ impl Shelf {
 }
 
 impl File {
-    fn open(path: &Path, shelf: &Shelf) -> io::Result<Self> {
-        let file = fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)?;
+    fn open(path: &Path) -> io::Result<fs::File> {
+        fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)
+    }
+
+    fn new(file: fs::File, shelf: &Shelf) -> io::Result<Self> {
         let about = file.metadata()?;
         if !about.is_file() {
             return Err(ErrorKind::Unsupported.into());
@@ -241,48 +248,59 @@ impl File {
     }
 }
 
-/// What a worker knows about places in the file system.
+/// What a worker knows about places in the file system. Where links are not followed, the key says it behind the path.
 #[derive(Default)]
 pub struct Files(RefCell<HashMap<Vec<u8>, Rc<Entry>>>);
 
 impl Files {
-    pub fn look(&self, path: &[u8], shelf: &Shelf) -> Rc<Entry> {
+    pub fn look(&self, path: &[u8], rule: Option<Rule>, shelf: &Shelf) -> Rc<Entry> {
+        let Some(rule) = rule else { return self.look_as(path, path, None, shelf) };
+        self.look_as(&[path, &[0, rule.links as u8], rule.from].concat(), path, Some(rule), shelf)
+    }
+
+    fn look_as(&self, key: &[u8], path: &[u8], rule: Option<Rule>, shelf: &Shelf) -> Rc<Entry> {
         let now = here().now();
-        let old = self.0.borrow().get(path).cloned();
+        let old = self.0.borrow().get(key).cloned();
         match old {
             Some(entry) if now < entry.looked.get() + FRESH => entry,
-            old => self.look_again(path, old, now, shelf),
+            old => self.look_again(key, path, rule, old, now, shelf),
         }
     }
 
-    fn look_again(&self, path: &[u8], old: Option<Rc<Entry>>, now: u64, shelf: &Shelf) -> Rc<Entry> {
-        let known = |name: &Path, about: &Metadata, old: Option<&Rc<File>>| {
-            let id = Id::of(about);
-            let same = old.filter(|file| file.id == id).cloned();
-            same.map_or_else(|| File::open(name, shelf).map(Rc::new), Ok)
+    fn look_again(&self, key: &[u8], path: &[u8], rule: Option<Rule>, old: Option<Rc<Entry>>, now: u64, shelf: &Shelf) -> Rc<Entry> {
+        let find = |path: &[u8]| match rule {
+            None => fs::metadata(OsStr::from_bytes(path)).map(|about| (about, None)),
+            Some(rule) => links::open(path, rule),
         };
-        let name = Path::new(OsStr::from_bytes(path));
+        let known = |path: &[u8], about: &Metadata, opened: Option<fs::File>, old: Option<&Rc<File>>| {
+            let id = Id::of(about);
+            if let Some(same) = old.filter(|file| file.id == id) {
+                return Ok(same.clone());
+            }
+            let file = opened.map_or_else(|| File::open(Path::new(OsStr::from_bytes(path))), Ok)?;
+            File::new(file, shelf).map(Rc::new)
+        };
         let old = old.as_deref();
-        let what = match fs::metadata(name) {
-            Ok(about) if about.is_dir() => What::Folder,
-            Ok(about) if about.is_file() => {
+        let what = match find(path) {
+            Ok((about, _)) if about.is_dir() => What::Folder,
+            Ok((about, file)) if about.is_file() => {
                 let old = old.and_then(|entry| if let What::File(file) = &entry.what { Some(file) } else { None });
-                known(name, &about, old).map_or(What::Closed, What::File)
+                known(path, &about, file, old).map_or(What::Closed, What::File)
             }
             Ok(_) => What::Closed,
             Err(e) if e.kind() == ErrorKind::PermissionDenied => What::Closed,
+            Err(e) if rule.is_some() && e.raw_os_error() == Some(links::REFUSED) => What::Link,
             Err(_) => What::Nothing,
         };
         let mut lying = Vec::new();
         if let What::File(file) = &what {
             for (end, coding) in LYING {
                 let path = [path, end.as_bytes()].concat();
-                let name = Path::new(OsStr::from_bytes(&path));
                 // One that is older than the file was made from something else.
-                let Ok(about) = fs::metadata(name) else { continue };
+                let Ok((about, opened)) = find(&path) else { continue };
                 if about.is_file() && about.size() < file.length && Id::of(&about).modified >= file.id.modified {
                     let old = old.and_then(|entry| entry.lying.iter().find(|(other, _)| *other == coding).map(|(_, file)| file));
-                    lying.extend(known(name, &about, old).ok().map(|file| (coding, file)));
+                    lying.extend(known(&path, &about, opened, old).ok().map(|file| (coding, file)));
                 }
             }
             lying.sort_by_key(|(_, file)| file.length);
@@ -295,7 +313,7 @@ impl Files {
                 places.clear();
             }
         }
-        places.insert(path.to_vec(), entry.clone());
+        places.insert(key.to_vec(), entry.clone());
         entry
     }
 
@@ -389,6 +407,8 @@ pub struct Choice {
     pub status: u16,
     pub what: Sent,
     pub range: Range<u64>,
+    /// What changes in it on the way.
+    pub changes: Option<Box<Changes>>,
 }
 
 pub enum Sent {
@@ -396,8 +416,8 @@ pub enum Sent {
     File(Rc<File>),
     /// A smaller form that is in memory.
     Form(Rc<dyn AsRef<[u8]>>),
-    /// All of it in a smaller form that has to be made first.
-    Smaller(Rc<File>, Codings),
+    /// All of it in a smaller form that has to be made first, or with other texts in it.
+    Made(Rc<File>, Codings),
 }
 
 /// Finds out what is sent, and writes the head of the answer up to the lines that are the same for all. Or returns the error, for which
@@ -409,22 +429,26 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
         return Err(405);
     }
     let (settings, ready) = (&known.area.settings, known.setup.ready(known.area));
-    let lying = if settings.compress.ready_made { &entry.lying[..] } else { &[] };
-    let own = ready.smaller.as_ref().filter(|own| own.fits_file(route::kind_of(settings, known.path()), plain.length));
+    let kind = route::kind_of(settings, known.path());
+    let changes = Changes::in_type(known, kind.as_bytes()).filter(|_| plain.length > 0);
+    let is_changed = changes.is_some();
+    let lying = if settings.compress.ready_made && !is_changed { &entry.lying[..] } else { &[] };
+    let own = ready.smaller.as_ref().filter(|own| own.fits_file(kind, plain.length));
     let offered = lying.iter().fold(own.map_or(Codings::NONE, |own| own.offered), |all, (coding, _)| all.with(*coding));
     let codings = if offered.is_empty() { offered } else { compress::wanted(known.header(b"accept-encoding"), offered) };
     let lies = lying.iter().find(|(coding, _)| codings.has(*coding));
     let file = lies.map_or(plain, |(_, file)| file);
 
     let (mut status, mut all) = (known.page_status.unwrap_or(200), 0..file.length);
-    if status == 200 {
+    // Nobody can have a changed one already, because it has no name.
+    if status == 200 && !is_changed {
         let changed = Some((file.date.as_bytes(), file.modified));
         (status, all) = wanted(known, &Offer { etag: Some(file.etag.as_bytes()), changed, length: Some(file.length) })?;
     }
 
     // What this server has made of the file, or will make of it.
     let own = own.filter(|_| lies.is_none() && !codings.is_empty() && status != 206);
-    let form = own.and_then(|_| smaller::smallest(plain.forms(), codings)).map(|which| (which, plain.form(which)));
+    let form = own.filter(|_| !is_changed).and_then(|_| smaller::smallest(plain.forms(), codings)).map(|which| (which, plain.form(which)));
     let is_as_it_is = form.as_ref().is_some_and(|(_, bytes)| (**bytes).as_ref().is_empty());
     let own = own.filter(|_| !is_as_it_is);
     let (mut length, mut coding, mut what) = (Some(all.end - all.start), lies.map(|(coding, _)| *coding), Sent::File(file.clone()));
@@ -438,7 +462,8 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
             (length, coding, all, what) = (Some(size), Some(Coding::ALL[which.kind]), 0..size, Sent::Form(bytes));
         }
         (Some(_), None) if known.is_head() => (length, coding) = (None, codings.quickest()),
-        (Some(_), None) => (length, what) = (None, Sent::Smaller(plain.clone(), codings)),
+        (Some(_), None) => (length, what) = (None, Sent::Made(plain.clone(), codings)),
+        (None, _) if is_changed => (length, what) = (None, Sent::Made(plain.clone(), Codings::NONE)),
         (None, _) => {}
     }
 
@@ -458,7 +483,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     if status == 206 {
         let _ = write!(head, "content-range: bytes {}-{}/{}\r\n", all.start, all.end - 1, file.length);
     }
-    if known.page_status.is_none() {
+    if known.page_status.is_none() && !is_changed {
         if is_free(b"last-modified") {
             write_field(b"last-modified", file.date.as_bytes(), head);
         }
@@ -474,7 +499,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     if !offered.is_empty() && !ready.tells_vary[1] {
         head.extend_from_slice(b"vary: accept-encoding\r\n");
     }
-    Ok(Choice { status, what, range: all })
+    Ok(Choice { status, what, range: all, changes })
 }
 
 #[cfg(test)]

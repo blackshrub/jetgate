@@ -2,15 +2,19 @@
 use crate::{
     application::{self, Member},
     clock,
+    exchange::fault,
+    files::{Entry, What},
     http::{self, Places, values},
+    links::Rule,
     part::Text as Bytes,
     runtime::here,
     secure::Secure,
     setup::Setup,
+    signature,
     told::Told,
 };
 use config::{
-    model::{Answer, Area, Ask, CopyTo, Folder, Map, Purge, Settings, Site, To},
+    model::{Answer, Area, Ask, CopyTo, Folder, Links, Map, Purge, Settings, Signed, Site, To},
     pattern::Pattern,
     value::{Piece, Text, Value},
 };
@@ -147,6 +151,8 @@ pub struct Known<'s> {
     pub is_copied: bool,
     /// What the store of pages has done for it, in the words that nginx uses.
     pub cache: &'static str,
+    /// What came of the last look at the signature of its link, and what was asked for.
+    signed: Cell<Option<(&'s Signed, &'static [u8])>>,
     depth: Cell<u8>,
 }
 
@@ -345,6 +351,7 @@ impl<'s> Known<'s> {
             copies: &[],
             is_copied: false,
             cache: "",
+            signed: Cell::new(None),
             depth: Cell::new(0),
         }
     }
@@ -517,6 +524,33 @@ impl<'s> Known<'s> {
         is_plain.then_some(())
     }
 
+    /// What lies at a place, as far as the links of this block may be followed.
+    pub fn look(&self, area: &Area, path: &[u8]) -> Rc<Entry> {
+        let Settings { links, links_from, root, .. } = &area.settings;
+        if *links == Links::Followed {
+            return self.setup.look(path, None);
+        }
+        let mut from = Vec::new();
+        match (links_from, root) {
+            (Some(text), _) => self.fill(text, &mut from),
+            (None, Some(folder)) => _ = self.root(folder, &mut from),
+            (None, None) => {}
+        }
+        let found = self.setup.look(path, Some(Rule { links: *links, from: &from }));
+        if matches!(found.what, What::Link) {
+            let path = String::from_utf8_lossy(path);
+            let why = match links {
+                Links::OfOneOwner => {
+                    "leads through a link of another user than its file, and \"links same-owner\" keeps those out. Give both \
+                                      to the same user"
+                }
+                _ => "is a link or lies behind one, and \"links off\" keeps those out. Put the file itself there",
+            };
+            fault::say(format!("{path} {why}, or write: links on"), self);
+        }
+        found
+    }
+
     /// The file that belongs to a path. Nothing if the block has no folder.
     pub fn file(&self, path: &[u8]) -> Option<Vec<u8>> {
         let folder = self.area.settings.root.as_ref()?;
@@ -575,6 +609,43 @@ impl<'s> Known<'s> {
             start.eq_ignore_ascii_case(name.as_bytes()).then_some(())?;
             if rest.is_empty() { Some(rest) } else { rest.strip_prefix(b"=") }
         })
+    }
+
+    /// The signature in the link, and until when it is good, if the link says so.
+    fn signature(&self) -> (Vec<u8>, Option<Vec<u8>>) {
+        let Some(rule) = self.area.settings.signed.as_ref().filter(|_| self.depth.get() <= 8) else { return Default::default() };
+        self.depth.set(self.depth.get() + 1);
+        let mut text = self.filled(&rule.signature);
+        self.depth.set(self.depth.get() - 1);
+        let until = text.iter().position(|&c| c == b',').map(|at| text.split_off(at)[1..].to_vec());
+        (text, until)
+    }
+
+    /// `1` if the link is signed as this block wants it, `0` if its time is over, and nothing if it is not. A request that has passed
+    /// keeps its word when it goes on to another path.
+    pub fn signed(&self) -> &'static [u8] {
+        let Some(rule) = &self.area.settings.signed else { return b"" };
+        if let Some((_, says)) = self.signed.get().filter(|(known, _)| *known == rule) {
+            return says;
+        }
+        // A text that is made of the answer finds nothing.
+        self.signed.set(Some((rule, b"")));
+        let (signature, until) = self.signature();
+        let until = until.map(|digits| std::str::from_utf8(&digits).ok().filter(|text| !text.starts_with('+'))?.parse().ok());
+        let is_right = signature::is_right(&signature, &self.filled(&rule.of), rule.is_md5);
+        let says: &[u8] = match until {
+            None if is_right => b"1",
+            Some(Some(until @ 1u64..)) if is_right => {
+                if until < here().second() {
+                    b"0"
+                } else {
+                    b"1"
+                }
+            }
+            _ => b"",
+        };
+        self.signed.set(Some((rule, says)));
+        says
     }
 
     fn map(&self, map: &Map, out: &mut Vec<u8>) {
@@ -690,7 +761,7 @@ impl<'s> Known<'s> {
                 if let Some(folder) = &self.area.settings.root {
                     let _ = self.root(folder, &mut root);
                 }
-                let entry = (*value == Value::RealRoot).then(|| self.setup.look(&root));
+                let entry = (*value == Value::RealRoot).then(|| self.setup.look(&root, None));
                 return out.extend_from_slice(entry.as_ref().map_or(&root, |entry| entry.real(&root)));
             }
             Value::Script => return out.extend_from_slice(&self.script().0),
@@ -720,6 +791,8 @@ impl<'s> Known<'s> {
                 let _ = write!(out, "{:032x}", self.id());
                 return;
             }
+            Value::Signed => self.signed(),
+            Value::SignedUntil => return out.extend_from_slice(&self.signature().1.unwrap_or_default()),
             Value::Status => return write(out, self.status),
             Value::Sent => return write(out, self.sent),
             Value::SentBody => return write(out, self.sent.saturating_sub(self.sent_head)),

@@ -59,6 +59,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Looks for the first of these. The last one is what is done otherwise: a path, a number or an @block.",
     ),
     ("list", Anywhere, "list on", "Shows what is in a folder without an index."),
+    (
+        "links",
+        Anywhere,
+        "links off\nlinks same-owner\nlinks off from /var/www",
+        "Whether files may be links. Counts below the folder of the site, or below the one after from. With same-owner, a link and its file \
+         have to belong to the same user.",
+    ),
     ("type", Anywhere, "type application/wasm wasm", "The type of files with these endings."),
     ("default-type", Anywhere, "default-type text/plain", "The type of all other files."),
     ("charset", Anywhere, "charset utf-8", "Written behind the type of texts, if the application does not say it."),
@@ -86,6 +93,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ),
     ("ready-made", Anywhere, "ready-made on", "Uses files like style.css.br that lie there already."),
     ("speed", Anywhere, "speed 1MB", "How many bytes an answer gets in a second."),
+    (
+        "replace",
+        Anywhere,
+        "replace \"</head>\" \"<script src=/extra.js></script></head>\" once\nreplace http://localhost:3000 https://example.com in text/html text/css",
+        "Changes a text in answers, in all places or only once. Without in and types: in pages, which are text/html.",
+    ),
     // Who may do what.
     ("allow", Anywhere, "allow 10.0.0.0/8\nallow private\nallow all", "Lets these addresses in, and nobody else."),
     ("deny", Anywhere, "deny 203.0.113.7\ndeny all", "Keeps these addresses out."),
@@ -102,6 +115,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Asks an application, or a path of the site, whether a request may pass, and passes on headers of its answer.",
     ),
     ("need", Anywhere, "need any\nneed all", "One of allow, login and ask is enough. Otherwise all of them have to agree."),
+    (
+        "signed",
+        Anywhere,
+        "signed {query.s} until {query.until} of \"{query.until}{path} my-secret\"\nsigned {query.md5},{query.expires} of \"{query.expires}{path} my-secret\" md5\nsigned off",
+        "Lets in only those whose link carries the right signature: the SHA-256 or MD5 of this text, in base64 or hexadecimal digits. The time is in seconds since 1970.",
+    ),
     ("except", Anywhere, "except GET { deny all }", "Rules for all other methods."),
     ("internal", Anywhere, "internal", "Only the server itself may come here."),
     (
@@ -131,6 +150,7 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "copy 127.0.0.1:4000\ncopy 127.0.0.1:4000 without body\ncopy /second\ncopy off",
         "Sends a copy of each request to a second application, or to a path of the site. Nobody waits for it or gets its answer.",
     ),
+    ("app-finishes", Anywhere, "app-finishes on", "Lets the application finish its work when the visitor has left. Otherwise it is told."),
     (
         "app-header",
         Anywhere,
@@ -270,10 +290,11 @@ pub fn most(name: &str, first: &str) -> usize {
         "internal" | "break" => 0,
         "header" | "app-header" if first.starts_with('-') => 1,
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
+        "links" => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
         | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "finish-within" => 1,
+        | "pid-file" | "finish-within" | "app-finishes" => 1,
         "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
         "app-certificate" | "certificate" => 3,
         "cache-store" => 4,
@@ -304,6 +325,9 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("basic_auth", "login"),
     ("basicauth", "login"),
     ("auth_request", "ask"),
+    ("secure_link", "signed"),
+    ("disable_symlinks", "links"),
+    ("sub_filter", "replace"),
     ("forward_auth", "ask"),
     ("mirror", "copy"),
     ("try_files", "try"),

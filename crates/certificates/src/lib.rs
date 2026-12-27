@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 use store::Tries;
-pub use text::day;
+pub use text::{day, from_base64};
 
 /// Who gives the certificates.
 #[derive(Clone, Debug, PartialEq, Eq)]

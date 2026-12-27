@@ -91,10 +91,11 @@ impl Sender {
     }
 }
 
-/// Sends all of a text in a smaller form, which is made first unless somebody has done that already.
+/// Sends all of a text in a smaller form, which is made first unless somebody has done that already. One in which something changes is
+/// made anew for each visitor.
 pub async fn send_smaller(client: &mut Client<'_>, known: &mut Known<'_>, whole: Whole, mut sender: Sender) -> io::Result<()> {
     let length = whole.length();
-    if length <= LONGEST {
+    if length <= LONGEST && sender.changes.is_none() {
         let mut head = sender.head.take().unwrap_or_default();
         if let Some((coding, form)) = form_of(known, &whole, sender.codings).await? {
             let size = (*form).as_ref().len();

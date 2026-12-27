@@ -285,6 +285,48 @@ fn a_client_can_change_its_mind() {
 }
 
 #[test]
+fn an_application_may_finish_for_somebody_who_has_left_over_http2() {
+    let (origin, notes) = worker();
+    let config =
+        format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp {0}\n/finish/* {{ app {0}; app-finishes on }}\n}}", origin.address);
+    let server = Server::with(&config, &[]);
+    let mut client = Client::new(&server);
+    for path in ["/long", "/finish/long", "/finish/short"] {
+        let stream = client.get(path);
+        notes.wait(&format!("{path} begins"));
+        client.frame(RESET, 0, stream, &8u32.to_be_bytes());
+    }
+    // Somebody who leaves in the middle of an answer.
+    let stream = client.get("/finish/short?hasty");
+    while client.answers[&stream].body.is_empty() {
+        assert!(client.read());
+    }
+    drop(client);
+    notes.wait("/long was told");
+    ["/finish/short", "/finish/long", "/finish/short?hasty"].iter().for_each(|path| notes.wait(&format!("{path} has finished")));
+}
+
+#[test]
+fn texts_are_replaced_over_http2_too() {
+    let origin = Origin::new(|head, _, stream| {
+        let text = "<head></head>old ".repeat(if head.contains("/long") { 20_000 } else { 1 });
+        reply(stream, 200, "Content-Type: text/html\r\nETag: \"a\"\r\n", text.as_bytes());
+    });
+    let lines = "replace </head> \"<script></script></head>\" once\nreplace old new";
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\ncompress off\napp {}\n{lines}\n}}", origin.address);
+    let server = Server::with(&config, &[]);
+    let mut client = Client::new(&server);
+    for (path, count) in [("/short", 1), ("/long", 20_000)] {
+        let stream = client.get(path);
+        let answer = client.answer(stream);
+        let wanted = "<head></head>new ".repeat(count).replacen("</head>", "<script></script></head>", 1);
+        assert!(answer.body == wanted.as_bytes(), "{path}");
+        let length = if count == 1 { wanted.len().to_string() } else { String::new() };
+        assert_eq!((answer.status(), answer.field("content-length"), answer.field("etag")), ("200", &*length, ""));
+    }
+}
+
+#[test]
 fn websockets_open_over_http2() {
     let (application, server) = start(Some(RULES));
     let mut client = Client::new(&server);

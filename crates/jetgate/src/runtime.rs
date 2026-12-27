@@ -776,6 +776,20 @@ impl Asked {
         here().operations.borrow()[self.number].result.is_some()
     }
 
+    /// Whether the other side has ended the connection, whatever else has come before. Otherwise the current task is called when something
+    /// comes.
+    pub fn has_ended(&self) -> bool {
+        let runtime = here();
+        let operation = &mut runtime.operations.borrow_mut()[self.number];
+        let last = operation.more_results.back().copied().or(operation.result);
+        let has_ended =
+            operation.finished && last.is_some_and(|(result, _)| result <= 0 && !matches!(-result, libc::ENOBUFS | libc::ECANCELED));
+        if !has_ended {
+            operation.waiting = runtime.current.get();
+        }
+        has_ended
+    }
+
     /// Has the kernel stop. What has come until then can still be taken, up to the moment when it is over.
     pub fn stop(&self) {
         let runtime = here();
@@ -1017,7 +1031,12 @@ mod tests {
             let asked = here().ask(Ask::Accept(listener.as_raw_fd()), Keep::Nothing);
             sleep(Duration::from_millis(5)).await;
             asked.stop();
-            assert_eq!(poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await.0, -libc::ECANCELED);
+            // Another test can have knocked here, looking for a port where nobody listens.
+            let mut last = 0;
+            while last >= 0 {
+                last = poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await.0;
+            }
+            assert_eq!(last, -libc::ECANCELED);
             drop(asked);
             let (mut other, own) = UnixStream::pair().unwrap();
             own.set_nonblocking(true).unwrap();
@@ -1045,10 +1064,12 @@ mod tests {
             })
         }
         async fn use_again() -> usize {
-            let (other, own) = UnixStream::pair().unwrap();
-            own.set_nonblocking(true).unwrap();
-            let held = own.try_clone().unwrap();
-            let number = own.into_raw_fd();
+            let (other, held) = UnixStream::pair().unwrap();
+            held.set_nonblocking(true).unwrap();
+            // The other tests of this program get the lowest numbers that are free, so none of them gets this one once it is closed.
+            // SAFETY: the connection is open, and the call takes no pointer.
+            let number = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 900) };
+            assert!(number >= 900);
             let first = Socket::accepted(number);
             let writer = write_soon(other);
             first.receive().await.unwrap();

@@ -41,8 +41,9 @@ pub(super) struct Heir {
     since: Instant,
     /// What it says before it takes over.
     said: Option<Said>,
-    /// Those who want to know how it goes.
+    /// Those who want to know how it goes, and what they hear once commands find it.
     calls: Vec<Call>,
+    news: String,
     /// The logs were moved away while it started, and it may have opened the old ones.
     pub has_to_reopen: bool,
     /// How many visitors it knows to be left here.
@@ -109,6 +110,7 @@ impl Keeper {
                     since: Instant::now(),
                     said: Some(said),
                     calls: call.into_iter().collect(),
+                    news: String::new(),
                     has_to_reopen: false,
                     told: 0,
                 });
@@ -173,8 +175,11 @@ impl Keeper {
             }
             ("ready", Stage::Starting) => self.hand_over(&rest.split(' ').filter_map(|number| number.parse().ok()).collect::<Vec<_>>()),
             ("well", Stage::Trying) => self.let_go(),
-            // Another one has taken over from that one.
-            ("now", _) => heir.number = rest.parse().unwrap_or(heir.number),
+            // It hears commands from now on, or another one has taken over from it.
+            ("now", _) => {
+                heir.number = rest.parse().unwrap_or(heir.number);
+                heir.calls.drain(..).for_each(|call| call.answer(&Ok(heir.news.clone())));
+            }
             ("reopen", _) => _ = self.reopen(),
             ("stop", _) => self.end(Some(SOON), true, "the server after it ends too"),
             _ => {}
@@ -203,7 +208,7 @@ impl Keeper {
         if left > 0 {
             text += &format!("{} may still get their answers from the one before.\n", count(left, "visitor"));
         }
-        heir.calls.drain(..).for_each(|call| call.answer(&Ok(text.clone())));
+        heir.news = text;
     }
 
     /// The new server has shown that it is well, so this one keeps nothing that it does not need.
@@ -248,6 +253,7 @@ impl Keeper {
         let why = why.unwrap_or_else(|| format!("It has ended {how}, after {}.\n", count(time as usize, "second")));
         let text = format!("The new server has fallen over, and the one before goes on. {why}");
         eprint!("{text}{trouble}");
+        heir.calls.drain(..).for_each(|call| call.answer(&Err(text.clone())));
         self.fallen = Some(text);
     }
 

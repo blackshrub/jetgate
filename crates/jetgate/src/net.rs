@@ -384,6 +384,14 @@ pub fn receive(from: RawFd, text: &mut Vec<u8>, most: usize) -> io::Result<usize
 }
 
 /// Whether something waits to be received, or the other side has closed.
+/// Whether a connection is over in both directions, or broken.
+pub fn is_broken(socket: RawFd) -> bool {
+    let mut look = libc::pollfd { fd: socket, events: 0, revents: 0 };
+    // SAFETY: the kernel writes only into this one, and does not wait.
+    let found = unsafe { libc::poll(&raw mut look, 1, 0) };
+    found > 0 && look.revents & (libc::POLLERR | libc::POLLHUP) != 0
+}
+
 pub fn more_has_come(from: RawFd) -> bool {
     let mut byte = 0u8;
     // SAFETY: there is room for the one byte that is asked for.

@@ -1502,6 +1502,19 @@ impl Loader {
                 settings.tries = Some((self.texts(before), otherwise));
             }
             "list" => settings.list = self.switch(line),
+            "links" => {
+                settings.links = match first.map(|word| &*word.text) {
+                    Some("on") => Links::Followed,
+                    Some("off") => Links::Refused,
+                    Some("same-owner") => Links::OfOneOwner,
+                    _ => return self.needs(line, first, "on, off or same-owner").unwrap_or(true),
+                };
+                settings.links_from = match &words[1..] {
+                    [] => None,
+                    [word, folder] if word.text == "from" => Some(self.text(folder)),
+                    rest => return self.needs(line, rest.first(), "nothing more, or from and a folder").unwrap_or(true),
+                };
+            }
             "type" => {
                 let types = Arc::make_mut(&mut settings.types);
                 match words {
@@ -1523,6 +1536,8 @@ impl Loader {
             "errors" if is_none => settings.errors.clear(),
             "errors" => self.errors(line, settings),
             "errors-from-app" => settings.errors_of_app = self.switch(line),
+            "replace" if words.len() == 1 && is_none => settings.replace.clear(),
+            "replace" => self.replace(line, settings),
             "expires" => {
                 settings.expires = match first.map(|word| &*word.text) {
                     Some("off") => None,
@@ -1578,6 +1593,8 @@ impl Loader {
                 let methods = words.iter().map(|word| word.text.to_uppercase()).collect();
                 settings.other_methods = Some((methods, rules));
             }
+            "signed" if is_off => settings.signed = None,
+            "signed" => self.signed(line, settings),
             "internal" => settings.internal = self.switch(line),
             "limit" if is_none => settings.limits.clear(),
             "limit" => self.limit(line, settings),
@@ -1660,6 +1677,7 @@ impl Loader {
                 };
             }
             "retry" => self.retry(line, settings),
+            "app-finishes" => settings.app_finishes = self.switch(line),
             "timeout" => {
                 let time = self.time_of(line, words.get(1));
                 let times = &mut settings.times;
@@ -1729,6 +1747,58 @@ impl Loader {
             whole.0.extend(next.0);
         }
         whole
+    }
+
+    /// `replace OLD NEW [once] [in TYPE...]`
+    fn replace(&mut self, line: &Line, settings: &mut Settings) {
+        let [from, to, rest @ ..] = &line.words[1..] else {
+            return self.needs(line, None, "the text that is there, and the one that comes in its place").unwrap_or_default();
+        };
+        if from.text.is_empty() {
+            return self.needs(line, Some(from), "a text to look for").unwrap_or_default();
+        }
+        let is_once = rest.first().is_some_and(|word| word.text == "once");
+        let types = match &rest[usize::from(is_once)..] {
+            [] => vec!["text/html".to_owned()],
+            [word, types @ ..] if word.text == "in" && !types.is_empty() => types.iter().map(|word| word.text.to_lowercase()).collect(),
+            [word, ..] => {
+                return self.needs(line, Some(word), "nothing more, the word once, or in and types like text/css").unwrap_or_default();
+            }
+        };
+        if let Some(word) = rest.iter().skip(usize::from(is_once) + 1).find(|word| word.text != "*" && !word.text.contains('/')) {
+            return self.needs(line, Some(word), "types like text/css after in, or * for all").unwrap_or_default();
+        }
+        let (from, to) = (self.text(from), self.text(to));
+        settings.replace.push(Replace { from, to, is_once, types });
+    }
+
+    /// `signed SIGNATURE [until TIME] of TEXT [md5] [pass]`
+    fn signed(&mut self, line: &Line, settings: &mut Settings) {
+        let what = "the signature in the link, the word of, and the text that is signed";
+        let is = |word: Option<&&Word>, text: &str| word.is_some_and(|word| word.text == text && !word.quoted);
+        let mut words = line.words[1..].iter().peekable();
+        let Some(first) = words.next() else { return self.needs(line, None, what).unwrap_or_default() };
+        let mut signature = self.text(first);
+        // The time may also stand behind a comma, as nginx writes it.
+        if words.next_if(|word| is(Some(word), "until")).is_some() || first.comma {
+            let Some(until) = words.next() else { return self.needs(line, None, "a time after until").unwrap_or_default() };
+            signature.0.push(fixed(","));
+            signature.0.extend(self.text(until).0);
+        }
+        if !is(words.peek(), "of") {
+            return self.needs(line, words.next(), what).unwrap_or_default();
+        }
+        let Some(text) = words.nth(1) else { return self.needs(line, None, what).unwrap_or_default() };
+        let mut signed = Signed { signature, of: self.text(text), is_md5: false, lets_pass: false };
+        for word in words {
+            match &*word.text {
+                "md5" => signed.is_md5 = true,
+                "sha256" => signed.is_md5 = false,
+                "pass" => signed.lets_pass = true,
+                _ => return self.needs(line, Some(word), "nothing more, or one of sha256, md5 and pass").unwrap_or_default(),
+            }
+        }
+        settings.signed = Some(signed);
     }
 
     fn header(&mut self, line: &Line, settings: &mut Settings) {

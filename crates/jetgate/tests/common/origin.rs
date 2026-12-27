@@ -1,10 +1,11 @@
 //! An application that answers as a test says.
 use super::content;
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread,
+    time::{Duration, Instant},
 };
 
 pub fn target(head: &str) -> &str {
@@ -63,4 +64,47 @@ impl Origin {
 pub fn reply(stream: &mut TcpStream, status: u16, lines: &str, body: &[u8]) {
     let head = format!("HTTP/1.1 {status} Fine\r\n{lines}Content-Length: {}\r\n\r\n", body.len());
     let _ = stream.write_all(&[head.as_bytes(), body].concat());
+}
+
+/// What an application says about its work.
+#[derive(Clone, Default)]
+pub struct Notes(Arc<Mutex<Vec<String>>>);
+
+impl Notes {
+    #[track_caller]
+    pub fn wait(&self, text: &str) {
+        let start = Instant::now();
+        while !self.0.lock().unwrap().iter().any(|line| line == text) {
+            assert!(start.elapsed() < Duration::from_secs(12), "no {text:?} in {:?}", self.0.lock().unwrap());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// An application that works on its answer for a while, and says how somebody has left it alone meanwhile. The second time it answers at
+/// once.
+pub fn worker() -> (Origin, Notes) {
+    let notes = Notes::default();
+    let all = notes.clone();
+    let origin = Origin::new(move |head, count, stream| {
+        let path = target(head).to_owned();
+        let note = |what: &str| all.0.lock().unwrap().push(format!("{path} {what}"));
+        if count > 0 {
+            return reply(stream, 200, "", b"again");
+        }
+        note("begins");
+        stream.set_read_timeout(Some(Duration::from_millis(if path.contains("short") { 300 } else { 4000 }))).unwrap();
+        // Nothing comes unless the server ends the connection.
+        if stream.read(&mut [0]).is_ok() {
+            return note("was told");
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+        let is_whole = (0..20).all(|_| {
+            thread::sleep(Duration::from_millis(20));
+            stream.write_all(format!("8000\r\n{}\r\n", "x".repeat(0x8000)).as_bytes()).is_ok()
+        });
+        note(if is_whole && stream.write_all(b"0\r\n\r\n").is_ok() { "has finished" } else { "was cut off" });
+        stream.set_read_timeout(None).unwrap();
+    });
+    (origin, notes)
 }

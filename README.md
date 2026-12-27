@@ -404,10 +404,11 @@ Angie go on in jetgate, and a new file of your own is in use within a minute, wi
 another full handshake, and certificates of visitors. Many sites and ports in one configuration,
 its own or that of nginx and Angie. Files with ranges. [Compression](docs/compression.md) with Zstandard, Brotli and gzip without a line
 of configuration: a page is made smaller once for all its visitors, and the length of an answer does not give away what it says.
-Groups of applications over TCP or local sockets, with weights and a second try when one is down. [PHP](docs/php.md) in two lines, with
-the cache and the rules in front of it. [Another server in front](docs/behind.md) that says with the PROXY protocol who comes.
-[A login](docs/access.md) in front of any application, with Authelia, authentik, oauth2-proxy or your own, and
-[a copy of every request](docs/copy.md) for the version that you want to try next.
+[Groups of applications](docs/applications.md) over TCP or local sockets, with weights and a second try when one is down, and another text
+in their answers where you need one. [PHP](docs/php.md) in two lines, with the cache and the rules in front of it.
+[Another server in front](docs/behind.md) that says with the PROXY protocol who comes. [A login](docs/access.md) in front of any
+application, with Authelia, authentik, oauth2-proxy or your own, links that run out, and [a copy of every request](docs/copy.md) for the
+version that you want to try next.
 [A cache](docs/cache.md) that asks your application once however many visitors come, shows the last good page when the application
 is down, and lets go of a page the moment you say so. [Errors](docs/errors.md) that tell people what to do and programs what happened,
 also without a line. [Headers](docs/headers.md), without those that give away what your application runs on. Uploads, redirects, rewrites,

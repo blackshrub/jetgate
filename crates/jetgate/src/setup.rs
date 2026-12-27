@@ -9,6 +9,7 @@ use crate::{
     known::{CONDITIONS, Visitor},
     learned::Learner,
     limits::Counter,
+    links::Rule,
     log::{self, Log},
     memory,
     runtime::{here, sleep},
@@ -103,6 +104,8 @@ pub struct Ready {
     /// The pages that are kept may be different for each visitor.
     pub keeps_personal: bool,
     pub dropped_if_smaller: Dropped,
+    /// The same for an answer in which texts are replaced: nothing that was said about its bytes is true any more.
+    pub dropped_if_changed: Dropped,
     /// Whether the configuration sees to `Vary` itself, for all answers and for good ones.
     pub tells_vary: [bool; 2],
     /// What a script is told, if there is one.
@@ -198,6 +201,10 @@ impl Ready {
         ready.tells_vary = [is_hidden || tells.contains(&true), is_hidden || !tells.is_empty()];
         ready.dropped_if_smaller = ready.dropped.clone();
         ["content-length", "content-encoding", "accept-ranges", "etag"].iter().for_each(|name| ready.dropped_if_smaller.add(name, true));
+        ready.dropped_if_changed = ready.dropped_if_smaller.clone();
+        ["last-modified", "digest", "repr-digest", "content-md5", "content-digest"]
+            .iter()
+            .for_each(|name| ready.dropped_if_changed.add(name, true));
         for (name, value) in &settings.app_headers {
             let host = Piece::Value(Value::Header("host".to_owned()));
             if name.eq_ignore_ascii_case("host") && value.as_ref().is_some_and(|value| value.0 == [host]) {
@@ -214,9 +221,10 @@ impl Ready {
         let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
         let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
         ready.wants_answer = later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
-        // A page for everybody is asked for as it is, and gets smaller here. The rules cannot read an answer that is compressed either.
+        // A page for everybody is asked for as it is, and gets smaller here. The rules cannot read an answer that is compressed either,
+        // and nothing can be replaced in it.
         let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
-        if settings.cache.store.is_some() && ready.smaller.is_some() || is_read {
+        if settings.cache.store.is_some() && ready.smaller.is_some() || is_read || !settings.replace.is_empty() {
             ready.replaced.add(CODINGS);
         }
         let is_told = |(name, _): &(String, Text)| name.eq_ignore_ascii_case(CODINGS);
@@ -517,9 +525,9 @@ impl Setup {
         (&self.live.firewalls[number].firewall, &self.watches[number])
     }
 
-    /// What lies at a place in the file system.
-    pub fn look(&self, path: &[u8]) -> Rc<Entry> {
-        self.files.look(path, &self.live.shelf)
+    /// What lies at a place in the file system. Nothing stands against links unless there is a rule.
+    pub fn look(&self, path: &[u8], rule: Option<Rule>) -> Rc<Entry> {
+        self.files.look(path, rule, &self.live.shelf)
     }
 
     /// A store of pages, and those of them that this worker holds.

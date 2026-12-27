@@ -279,6 +279,16 @@ impl Socket {
         self.ended.get() || self.receiving.borrow().as_ref().is_some_and(Asked::has_result)
     }
 
+    /// Whether nothing more will come. Otherwise the current task is called when something does.
+    pub fn has_ended(&self) -> bool {
+        self.ended.get() || self.receiving.borrow().as_ref().is_some_and(Asked::has_ended)
+    }
+
+    /// Whether the other side has refused what was sent last.
+    pub fn is_broken(&self) -> bool {
+        net::is_broken(self.descriptor)
+    }
+
     /// Has a task called when something comes.
     pub fn call(&self, task: u32) {
         self.receiving.borrow().iter().for_each(|asked| asked.call(task));

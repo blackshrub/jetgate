@@ -54,6 +54,8 @@ values! {
     "peer" Peer "The address that the connection comes from.",
     "forwarded-for" ForwardedFor "The header X-Forwarded-For with this visitor added.",
     "user" User "Who has logged in.",
+    "signed" Signed "1 if the link has the signature that the line signed asks for, 0 if its time is over, otherwise nothing.",
+    "signed.until" SignedUntil "Until when the link is good, as it says itself.",
     "server.address" ServerAddress "The address of this server that the connection came to.",
     "port" ServerPort "Its port.",
     "front.address" FrontAddress "The address that the visitor reached. It is that of the server in front, if that one says so.",

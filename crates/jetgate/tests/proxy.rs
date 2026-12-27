@@ -1,7 +1,7 @@
 //! Checks what clients, the application and the log get.
 mod common;
 
-use common::*;
+use common::{origin::*, *};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -370,5 +370,44 @@ fn a_connection_can_change_its_protocol() {
         assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
         // Whoever does not ask for it gets nothing of the kind.
         assert_eq!(server.get("/upgrade").0, 502);
+    }
+}
+
+#[test]
+fn an_application_is_told_when_a_visitor_leaves_unless_it_has_to_finish() {
+    for has_ring in [true, false] {
+        let (origin, notes) = worker();
+        let config = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nlog access.log\napp {0}\n/finish/* {{ app {0}; app-finishes on }}\n}}",
+            origin.address
+        );
+        let server = Server::begin(&config, &[], has_ring);
+        let leave = |path: &str| {
+            server.connect().write_all(request(path, "").as_bytes()).unwrap();
+            notes.wait(&format!("{path} begins"));
+        };
+        // Whoever only stops sending gets the answer, with a word before it that every client skips.
+        let mut patient = server.connect();
+        patient.write_all(request("/patient", "Connection: close\r\n").as_bytes()).unwrap();
+        patient.shutdown(Shutdown::Write).unwrap();
+        leave("/long");
+        leave("/finish/long");
+        leave("/finish/short");
+        notes.wait("/long was told");
+        notes.wait("/finish/short has finished");
+        notes.wait("/finish/long has finished");
+        has(&server.written("access.log", "/long HTTP"), &["\"GET /long HTTP/1.1\" 499 "]);
+        // Its connection is good for the next one.
+        assert_eq!(server.get("/finish/short"), (200, b"again".to_vec()));
+        let mut answer = Vec::new();
+        patient.read_to_end(&mut answer).unwrap();
+        let rest = answer.strip_prefix(b"HTTP/1.1 100 Continue\r\n\r\n").expect("a word before the answer");
+        assert_eq!((parts(rest).0, parts(rest).1.len()), (200, 20 * 0x8000));
+        // Somebody who leaves in the middle of an answer.
+        let mut hasty = server.connect();
+        hasty.write_all(request("/finish/short?hasty", "").as_bytes()).unwrap();
+        hasty.read_exact(&mut [0; 1000]).unwrap();
+        drop(hasty);
+        notes.wait("/finish/short?hasty has finished");
     }
 }

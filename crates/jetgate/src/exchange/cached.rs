@@ -73,8 +73,8 @@ pub enum Way {
     Here(Text, Body, Part),
     /// It has more pieces than one.
     Long(Pieces, Sender),
-    /// The visitor gets a smaller form that has to be made first.
-    Smaller(Whole, Sender),
+    /// The visitor gets a smaller form that has to be made first, or one with other texts in it.
+    Made(Whole, Sender),
     /// The store wants something to be done first. The text is the key of the page.
     Ask(Found, Text),
     Refuse(u16),
@@ -175,7 +175,7 @@ pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
 /// Answers with a page from the store.
 pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Made>) -> Way {
     let (known, age) = (&mut plan.known, page.age(here().time()));
-    let is_usual = page.status() == 200 && known.page_status.is_none() && known.is_plain();
+    let is_usual = page.status() == 200 && known.page_status.is_none() && known.is_plain() && known.area.settings.replace.is_empty();
     let shaped = if is_usual { Ok(usual(known, page, made, age)) } else { reshaped(known, app, page.status(), page.head(), age) };
     let mut sender = match shaped {
         Ok(sender) => sender,
@@ -185,9 +185,12 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
     if range.is_empty() {
         return Way::Here(sender.head.take().unwrap_or_else(Text::new), sender.body, Part::EMPTY);
     }
+    if sender.changes.is_some() {
+        return Way::Made(Whole::Page(page.clone(), store(known).cloned()), sender);
+    }
     if !sender.codings.is_empty() {
         let Some(which) = smallest(page.forms(), sender.codings) else {
-            return Way::Smaller(Whole::Page(page.clone(), store(known).cloned()), sender);
+            return Way::Made(Whole::Page(page.clone(), store(known).cloned()), sender);
         };
         let form = made.map_or_else(|| form_of_page(page, which), |made| made.form(page, which));
         let (length, mut head) = ((*form).as_ref().len(), sender.head.take().unwrap_or_else(Text::new));
@@ -259,7 +262,7 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sen
         write_field(b"content-encoding", coding.name().as_bytes(), &mut head);
     }
     let length = if known.is_head() { 0 } else { page.length() };
-    Sender { head: Some(head), body: Body::Length(length), range: 0..length, at: 0, codings, kind: None, press: None }
+    Sender { head: Some(head), body: Body::Length(length), range: 0..length, at: 0, codings, kind: None, press: None, changes: None }
 }
 
 /// A page for everybody else, as if the application had just sent it.
@@ -286,7 +289,7 @@ pub async fn go<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
         Way::Here(head, body, part) => client.answer(head, body, part, true).await?,
         // Most requests need none of this, so they should not carry the memory for it.
         Way::Long(pieces, sender) => Reused::new(send_all(client, &mut plan.known, pieces, sender)).await?,
-        Way::Smaller(whole, sender) => Reused::new(send_smaller(client, &mut plan.known, whole, sender)).await?,
+        Way::Made(whole, sender) => Reused::new(send_smaller(client, &mut plan.known, whole, sender)).await?,
         Way::Ask(found, key) => return Reused::new(ask(client, plan, app, found, key)).await,
         Way::Refuse(status) => return Ok(Some(Next::Refuse(status))),
     }
@@ -438,7 +441,7 @@ pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[
     }
     // A part of an answer that is not kept can only come from the application.
     let wants_part = known.method() == b"GET" && known.header(b"range").next().is_some();
-    (plan.asks_page && r.status == 200 && wants_part).then_some(Read::Again)
+    (plan.asks_page && r.status == 200 && wants_part).then_some(Read::Again(false))
 }
 
 /// Keeps an answer that is here as a whole.

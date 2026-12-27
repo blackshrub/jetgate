@@ -6,16 +6,25 @@ use crate::{
     known::Visitor,
     part::{Part, Text},
     reuse::Reused,
-    runtime::{Turn, here},
+    runtime::{Turn, here, sleep},
     server::{self, Counted},
     setup::Setup,
     socket::{self, Socket, Source},
 };
 use config::model::{self, REQUEST_HEAD};
-use std::{future::poll_fn, io, mem, ops::Range, os::fd::RawFd, rc::Rc, task::Poll, time::Duration};
+use std::{
+    future::{pending, poll_fn},
+    io, mem,
+    ops::Range,
+    os::fd::RawFd,
+    rc::Rc,
+    task::Poll,
+    time::Duration,
+};
 
 /// What a client says first that speaks HTTP/2.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n";
+const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 /// A client has to take this much in the time of one step.
 const STEP: usize = 256 * 1024;
 /// So much of a body that nobody wants is read, so that the connection can go on.
@@ -23,7 +32,8 @@ const DRAINED: u64 = 64 * 1024;
 
 /// How long an answer has time to arrive before the connection is cut.
 pub const LINGER: Duration = Duration::from_secs(2);
-/// How long somebody who has only just come may take to say something when the server ends.
+/// How long somebody who has only just come may take to say something when the server ends, and how long an application may work for
+/// somebody who may have left.
 const MOMENT: Duration = Duration::from_secs(1);
 
 /// How long a client may take, in thousandths of a second.
@@ -73,6 +83,8 @@ pub struct Client {
     lingers: bool,
     /// The answer goes out in chunks, and whether there was one already.
     chunked: Option<bool>,
+    /// The application finishes its answer, whether somebody waits for it or not.
+    pub is_held: bool,
     times: Times,
     /// The bytes of the last answer, and those of its head.
     pub sent: (u64, u64),
@@ -89,6 +101,7 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
         keep_alive: true,
         lingers: false,
         chunked: None,
+        is_held: false,
         times: server::current().map_or_else(Times::default, |setup| Times::new(setup.times_for(&visitor))),
         sent: (0, 0),
     };
@@ -180,7 +193,7 @@ impl Client {
         while !self.coming.is_over() {
             if self.held.is_empty() {
                 if mem::take(&mut self.expects) {
-                    self.socket.send(Part::fixed(b"HTTP/1.1 100 Continue\r\n\r\n"), false).await?;
+                    self.socket.send(Part::fixed(CONTINUE), false).await?;
                 }
                 self.held = self.socket.receive().await?;
                 if self.held.is_empty() {
@@ -235,6 +248,22 @@ impl Client {
         let (start, rest) = first.split(STEP);
         self.socket.send_both(head, start, true).await?;
         self.push(rest).await
+    }
+
+    /// Ends if a client who sends nothing more has left altogether. One who still waits skips this answer before the answer, and the
+    /// system of one who has left refuses it.
+    pub async fn has_left(&mut self) {
+        // Most answers come before anybody has to know.
+        sleep(MOMENT).await;
+        if !self.http11 {
+            // It would take this for the answer.
+            return pending().await;
+        }
+        if self.socket.send(Part::fixed(CONTINUE), false).await.is_ok() && self.socket.flush().await.is_ok() {
+            while !self.socket.is_broken() {
+                sleep(MOMENT).await;
+            }
+        }
     }
 
     /// Sends more of the answer's body.

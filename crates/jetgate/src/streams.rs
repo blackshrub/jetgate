@@ -28,6 +28,8 @@ pub struct Stream {
     is_whole: Cell<bool>,
     /// The client does not want an answer any more, or has left.
     is_gone: Cell<bool>,
+    /// Somebody else wants it all the same.
+    is_held: Cell<bool>,
     /// Rings when there is more of the body, or room for more of the answer.
     pub bell: Bell,
     task: Cell<u32>,
@@ -229,15 +231,20 @@ impl Client {
         if first.is_empty() { Ok(()) } else { self.send(first, false).await }
     }
 
-    /// Ends when nobody waits for the answer any more.
-    pub fn gone(&self) -> Rc<Stream> {
+    pub fn stream(&self) -> Rc<Stream> {
         self.stream.clone()
     }
 }
 
 impl Stream {
-    pub fn is_gone(&self) -> bool {
-        self.is_gone.get()
+    /// Whether nobody waits for the answer any more, so that its application can stop.
+    pub fn is_over(&self) -> bool {
+        self.is_gone.get() && !self.is_held.get()
+    }
+
+    /// The application finishes its answer, whether somebody waits for it or not.
+    pub fn hold(&self, is_held: bool) {
+        self.is_held.set(is_held);
     }
 }
 

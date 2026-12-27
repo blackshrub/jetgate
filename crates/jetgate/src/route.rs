@@ -210,7 +210,7 @@ fn holds(known: &mut Known, test: &Test) -> bool {
             known.fits(pattern, &value)
         }
         Test::Exists(text, kind) => {
-            let entry = known.setup.look(&known.filled(text));
+            let entry = known.look(known.area, &known.filled(text));
             match (&entry.what, kind) {
                 (What::File(_), Kind::Anything | Kind::File) | (What::Folder, Kind::Anything | Kind::Folder) => true,
                 (What::File(file), Kind::Program) => file.is_program,
@@ -231,6 +231,13 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     known.question = None;
     if known.is_beside {
         return None;
+    }
+    if settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass) && !known.is_page {
+        match known.signed() {
+            b"1" => {}
+            b"0" => return Some(Next::Refuse(410)),
+            _ => return Some(Next::Refuse(403)),
+        }
     }
     // What the first rule says that fits, if there is one.
     let says = |access: &Access| {
@@ -332,7 +339,7 @@ pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
     let Some((tries, otherwise)) = &area.settings.tries else { return by(known, &area.answer) };
     for text in tries {
         let mut path = known.filled(text);
-        let Some(found) = lies_at(known, &path) else { continue };
+        let Some(found) = lies_at(known, &path).filter(|found| !matches!(found.what, What::Link)) else { continue };
         let is_folder = found.is_folder();
         if area.settings.like_nginx {
             if is_folder != text.ends_with_slash() {
@@ -381,7 +388,7 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
             let Some(found) = lies_at(known, known.path()) else { return Next::Refuse(404) };
             match &found.what {
                 What::File(_) => Next::File(found),
-                What::Closed => Next::Refuse(403),
+                What::Closed | What::Link => Next::Refuse(403),
                 _ => {
                     let path = known.path().to_vec();
                     folder(known, path).unwrap_or(Next::Refuse(if known.area.settings.like_nginx { 403 } else { 404 }))
@@ -405,7 +412,7 @@ fn lies_at(known: &Known, path: &[u8]) -> Option<Rc<Entry>> {
     if is_hidden(path, known.setup.ready(known.area).shows_hidden) {
         return None;
     }
-    let found = known.setup.look(&known.file(path)?);
+    let found = known.look(known.area, &known.file(path)?);
     (!matches!(found.what, What::Nothing)).then_some(found)
 }
 
@@ -448,7 +455,7 @@ fn index(known: &Known, names: &[Text], folder: &[u8]) -> Option<(Vec<u8>, Optio
             return Some((name, None));
         }
         let path = [folder, &name].concat();
-        let found = known.setup.look(&known.file(&path)?);
+        let found = known.look(known.area, &known.file(&path)?);
         found.file().is_some().then_some((path, Some(found)))
     })
 }
@@ -503,7 +510,7 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         // A folder may have a page of its own for it, as `404.html`.
         let path = format!("/{status}.html");
         let file = [known.area, &known.site.area].into_iter().find_map(|area| {
-            let found = known.setup.look(&known.inside(area, path.as_bytes())?);
+            let found = known.look(area, &known.inside(area, path.as_bytes())?);
             found.file().is_some().then_some(found)
         })?;
         known.page_status = Some(status);
@@ -550,11 +557,15 @@ pub fn has_charset(kind: &[u8]) -> bool {
     matches!(&kind[..], b"application/javascript" | b"application/rss+xml") || kind.starts_with(b"text/") && kind != b"text/event-stream"
 }
 
-/// Writes the type of what is sent, with its alphabet if it is a text.
-/// `other` is for what has no name that says it.
-pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
+/// The same with another type for what has no name that says it.
+pub fn kind_or<'s>(settings: &'s Settings, path: &[u8], other: &'s str) -> &'s str {
     let kind = kind_of(settings, path);
-    let kind = if kind == "application/octet-stream" && !other.is_empty() { other } else { kind };
+    if kind == "application/octet-stream" && !other.is_empty() { other } else { kind }
+}
+
+/// Writes the type of what is sent, with its alphabet if it is a text.
+pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
+    let kind = kind_or(settings, path, other);
     [b"content-type: ", kind.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
     if let Some(charset) = settings.charset.as_ref().filter(|_| has_charset(kind.as_bytes()) && !kind.contains("charset=")) {
         [b"; charset=", charset.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
