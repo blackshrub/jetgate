@@ -1,6 +1,7 @@
 //! Runs the server in front of a small application.
 #![allow(dead_code, reason = "no test needs all of it")]
 pub mod authority;
+pub mod bearer;
 pub mod forms;
 pub mod origin;
 pub mod visitors;

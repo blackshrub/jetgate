@@ -11,10 +11,11 @@ use crate::{
     secure::Secure,
     setup::Setup,
     signature,
+    token::Checked,
     told::Told,
 };
 use config::{
-    model::{Answer, Area, Ask, CopyTo, Folder, Links, Map, Purge, Settings, Signed, Site, To},
+    model::{Answer, Area, Ask, CopyTo, Folder, Links, Map, Purge, Settings, Signed, Site, To, Token},
     pattern::Pattern,
     value::{Piece, Text, Value},
 };
@@ -163,6 +164,8 @@ pub struct Known<'s> {
     pub is_endless: bool,
     /// What came of the last look at the signature of its link, and what was asked for.
     signed: Cell<Option<(&'s Signed, &'static [u8])>>,
+    /// What the check of the token has found.
+    token: RefCell<Option<Rc<Checked<'s>>>>,
     depth: Cell<u8>,
 }
 
@@ -365,6 +368,7 @@ impl<'s> Known<'s> {
             store: 0,
             is_endless: false,
             signed: Cell::new(None),
+            token: RefCell::default(),
             depth: Cell::new(0),
         }
     }
@@ -650,6 +654,18 @@ impl<'s> Known<'s> {
         (text, until)
     }
 
+    /// What the check of the token has found that this block asks for. It is checked once, as soon as somebody wants to know.
+    /// In a block that asks for none, this is what was found on the way there.
+    pub fn token(&self) -> Option<Rc<Checked<'s>>> {
+        let area: &'s Area = self.area;
+        let mut found = self.token.borrow_mut();
+        let is_checked = |rule: &Token| found.as_ref().is_some_and(|found| std::ptr::eq(found.rule, rule));
+        if let Some(rule) = area.settings.token.as_deref().filter(|rule| !is_checked(rule)) {
+            *found = Some(Rc::new(Checked::new(self, rule)));
+        }
+        found.clone()
+    }
+
     /// `1` if the link is signed as this block wants it, `0` if its time is over, and nothing if it is not. A request that has passed
     /// keeps its word when it goes on to another path.
     pub fn signed(&self) -> &'static [u8] {
@@ -822,6 +838,12 @@ impl<'s> Known<'s> {
             }
             Value::Answer(name) => return join(values(&self.answer_lines, name.as_bytes()), between(name), out),
             Value::AppHeader(name) => return join(values(&self.reply.lines, name.as_bytes()), between(name), out),
+            Value::Token(name) => {
+                if let Some(token) = self.token() {
+                    token.write(name, out);
+                }
+                return;
+            }
             Value::User => &self.user,
             Value::RequestSize => return write(out, self.size()),
             Value::Id => {

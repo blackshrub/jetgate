@@ -188,6 +188,8 @@ impl Head {
 #[derive(Default)]
 struct Loader {
     config: Config,
+    /// The folder of the configuration.
+    base: PathBuf,
     problems: Vec<Problem>,
     notes: Vec<Problem>,
     /// What the configuration itself has given names to.
@@ -223,8 +225,8 @@ fn number_of<T: PartialEq>(all: &mut Vec<T>, wanted: T) -> usize {
 }
 
 /// Turns lines into a configuration, or says everything that is wrong with them. The second part is worth knowing.
-pub fn load(lines: &[Line]) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
-    Loader::default().load(lines)
+pub fn load(lines: &[Line], base: &Path) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
+    Loader { base: base.to_owned(), ..Loader::default() }.load(lines)
 }
 
 /// `example.com files /var/www` is a site too. Gives back the usual form.
@@ -1827,6 +1829,16 @@ impl Loader {
             // nginx has lines of their own for these.
             settings.app_headers.clear();
         }
+        // Everybody with a token would get what the first of them got.
+        let tells_apart = settings.cache.key.iter().flat_map(Text::values).any(|value| matches!(value, Value::Token(_)));
+        if let Some(at) = settings.token.as_ref().filter(|_| settings.cache.store.is_some() && !tells_apart).map(|token| token.at) {
+            settings.cache.store = None;
+            if self.notes.iter().all(|note| note.at != at) {
+                let text = "the cache keeps no pages behind this line, because its key holds no claim. \
+                            With one, all visitors have pages of their own: cache-key {host}{uri}{token.sub}";
+                self.notes.push(Problem::new(at, text, Fix::Nothing));
+            }
+        }
         let copies = own.copies.iter().map(|(who, with_body)| CopyTo { who: self.beside(who, &settings, &title), with_body: *with_body });
         settings.copies = copies.collect();
         if let Some((who, sets)) = &own.ask {
@@ -2087,6 +2099,8 @@ impl Loader {
                 let allow = line.name() == "allow";
                 self.access(line, allow, &mut settings.access);
             }
+            "token" if is_off => settings.token = None,
+            "token" => settings.token = self.token(line).map(Arc::new).or(settings.token.take()),
             "login" if is_off => settings.login = None,
             "login" => match first {
                 Some(file) => {
@@ -2720,6 +2734,65 @@ impl Loader {
         Some(App { to, tls, path, fcgi: None })
     }
 
+    /// Reads which tokens let a visitor in. The keys are read at once, so that a broken file is found before somebody needs it.
+    fn token(&mut self, line: &Line) -> Option<Token> {
+        /// What each line of the block says, and how it is right.
+        const RIGHT: [(&str, &str, &str); 6] = [
+            ("issuer", "names who makes the tokens, as in their claim iss", "issuer https://accounts.example.com"),
+            ("audience", "names whom the tokens are for, as in their claim aud", "audience shop-api"),
+            ("need", "names a claim, and the values that are good", "need role admin editor"),
+            ("from", "says where the token stands: cookie or header, and a name", "from cookie session"),
+            ("leeway", "says how far the clocks may be apart", "leeway 30s"),
+            ("without-end", "stands alone", "without-end"),
+        ];
+        let [file] = &line.words[1..] else { return self.needs(line, line.words.get(2), "a file with keys") };
+        let (mut wanted, mut needs, mut from) = (tokens::Wanted::default(), Vec::new(), Carrier::Bearer);
+        let texts = |words: &[Word]| words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
+        for line in line.block.iter().flatten() {
+            match (line.name(), &line.words[1..]) {
+                ("issuer", words @ [_, ..]) => wanted.issuers.extend(texts(words)),
+                ("audience", words @ [_, ..]) => wanted.audiences.extend(texts(words)),
+                ("need", [claim, values @ ..]) if !values.is_empty() => needs.push((claim.text.clone(), texts(values))),
+                ("from", [kind, name]) if kind.text == "cookie" => from = Carrier::Cookie(name.text.clone()),
+                ("from", [kind, name]) if kind.text == "header" && is_token(&name.text) => {
+                    let is_usual = name.text.eq_ignore_ascii_case("authorization");
+                    from = if is_usual { Carrier::Bearer } else { Carrier::Header(name.text.clone()) };
+                }
+                ("leeway", [word]) if time(&word.text).is_some() => wanted.leeway = time(&word.text).unwrap_or_default().as_secs(),
+                ("without-end", []) => wanted.may_lack_end = true,
+                (name, _) => {
+                    let names = "this block says which tokens are good, with issuer, audience, need, from, leeway and without-end";
+                    let known = RIGHT.iter().find(|(known, ..)| *known == name);
+                    let text = known.map_or_else(|| names.to_owned(), |(_, says, _)| format!("\"{name}\" {says}"));
+                    self.wrong(line.at(), text, Fix::Line(known.unwrap_or(&RIGHT[2]).2.to_owned()));
+                }
+            }
+        }
+        if file.text.contains("://") {
+            self.wrong(file.at, "jetgate cannot fetch keys yet: save them into a file", Fix::Here("keys.json".to_owned()));
+            return None;
+        }
+        if self.trial {
+            return None;
+        }
+        let path = self.base.join(&file.text);
+        let keys = match std::fs::read(&path) {
+            Ok(text) => tokens::Keys::read(&text).map_err(|why| {
+                let fix = "Save the key set (JWKS) that the issuer of the tokens publishes into this file.";
+                Problem::new(file.at, format!("the keys in {} cannot be used: {why}", path.display()), Fix::Do(fix.to_owned()))
+            }),
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Err(no_file(&self.base, file)),
+            Err(why) => Err(cannot_read(file.at, &path, why.to_string())),
+        };
+        match keys {
+            Ok(keys) => Some(Token { at: line.at(), keys, wanted, needs, from }),
+            Err(problem) => {
+                self.problems.push(problem);
+                None
+            }
+        }
+    }
+
     /// Reads who is asked before a request may pass, and who gets a copy of it. Returns whether the line says so.
     fn second(&mut self, line: &Line, own: &mut Base, head: Option<&Head>) -> bool {
         let words = &line.words[1..];
@@ -3188,7 +3261,7 @@ mod tests {
             };
             let file = sources.add(Path::new("x"), whole);
             let is_free = free.split(' ').any(|name| text.split(' ').next() == Some(name));
-            if !is_free && crate::tree::parse(&sources, file).is_ok_and(|lines| load(&lines).is_ok()) {
+            if !is_free && crate::tree::parse(&sources, file).is_ok_and(|lines| load(&lines, Path::new("")).is_ok()) {
                 accepted.push(text);
             }
         }
@@ -3200,7 +3273,9 @@ mod tests {
         let settings = |lines: &str| {
             let mut sources = crate::tree::Sources::default();
             let file = sources.add(Path::new("x"), format!("example.com {{\napp 1\n{lines}\n}}"));
-            let config = load(&crate::tree::parse(&sources, file).unwrap()).unwrap_or_else(|all| panic!("{}", sources.show(&all[0]))).0;
+            let config = load(&crate::tree::parse(&sources, file).unwrap(), Path::new(""))
+                .unwrap_or_else(|all| panic!("{}", sources.show(&all[0])))
+                .0;
             config.sites[0].area.settings.clone()
         };
         let megabyte = 1 << 20;
@@ -3236,7 +3311,9 @@ mod tests {
             };
             let file = sources.add(Path::new("x"), whole);
             let lines = crate::tree::parse(&sources, file).unwrap();
-            if let Err(problems) = load(&lines) {
+            // There is a file with keys.
+            let base = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests"));
+            if let Err(problems) = load(&lines, base) {
                 panic!("{text}: {}", sources.show(&problems[0]));
             }
         }
@@ -3249,7 +3326,8 @@ mod tests {
         let mut sources = Sources::default();
         let file = sources.add(Path::new("test.conf"), text.to_owned());
         let lines = parse(&sources, file).map_err(|problem| sources.show(&problem).to_string())?;
-        load(&lines).map_err(|problems| problems.iter().map(|problem| sources.show(problem).to_string()).collect::<Vec<_>>().join("\n"))
+        load(&lines, Path::new(""))
+            .map_err(|problems| problems.iter().map(|problem| sources.show(problem).to_string()).collect::<Vec<_>>().join("\n"))
     }
 
     fn good(text: &str) -> Config {

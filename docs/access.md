@@ -119,9 +119,60 @@ To show a page of the site instead of the response of the authentication service
   service.
 - **Protocols:** WebSocket, HTTP/2, HTTP/3 and uploads are supported.
 
+## JSON Web Tokens
+
+`token` admits only clients that present a valid JSON Web Token ([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519)). jetgate verifies the
+token itself and sends no request to an authentication service:
+
+```jetgate
+api.example.com {
+  token keys.json {
+    issuer https://accounts.example.com
+    audience shop-api
+    need role admin editor
+  }
+  app-header X-User {token.sub}
+  app 127.0.0.1:8080
+}
+```
+
+`keys.json` contains the keys of the issuer as a JSON Web Key Set. Identity providers publish it at the address that their OpenID
+configuration lists as `jwks_uri`. jetgate reads the file at startup and at every reload, and reports a file that it cannot use.
+
+Every setting of the block is optional:
+
+| Setting | Meaning |
+| --- | --- |
+| `issuer` | The accepted issuers, compared with the claim `iss`. |
+| `audience` | The accepted recipients, compared with the claim `aud`. |
+| `need` | A claim and its accepted values, one of which is sufficient. If there are several lines, all of them have to be met. |
+| `from` | The location of the token: `cookie` or `header`, and its name. The default is `Authorization: Bearer`. |
+| `leeway` | The permitted difference between the clocks of the issuer and the server. The default is 60 seconds. |
+| `without-end` | Accepts tokens without an expiration time. |
+
+In this example, the token is stored in a cookie. `token off` exempts a path from the check:
+
+```jetgate
+app.example.com {
+  token keys.json { from cookie session }
+  app 127.0.0.1:3000
+
+  /health token off
+}
+```
+
+- **Responses:** a request without a token receives status 401. An invalid token is answered with status 401 and the reason, and a token
+  without a required claim with status 403, as specified in [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750).
+- **Claims:** `{token.sub}` contains the claim `sub`, and `{token.address.country}` contains a claim within an object. The entries of a
+  list are separated by commas. Claims are available in headers, conditions and logs, and as the key of a rate limit. A header that is set
+  with `app-header` replaces the header of the same name that the client has sent.
+- **Algorithms:** RS256, PS256, ES256 and HS256, each also with 384 and 512, and EdDSA. The key determines which algorithms are accepted.
+- **Order of checks:** address rules are evaluated first, then the token, and then the external authentication service.
+- **Cache:** with [`cache`](cache.md), a page is stored only if the key of the cache contains a claim, such as `{token.sub}`.
+
 ## Combining address rules and authentication
 
-By default, a client has to meet all conditions. With `need any`, one condition is sufficient. In this example, clients in the office
+By default, a client has to meet all conditions. With `need any`, one condition is sufficient, including a valid token. In this example, clients in the office
 network do not have to log in:
 
 ```jetgate

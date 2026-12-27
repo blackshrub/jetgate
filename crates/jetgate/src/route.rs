@@ -1,6 +1,7 @@
 //! Finds out who answers a request.
 use crate::{
     files::{Entry, What},
+    http::write_field,
     known::{Known, clean, encode},
 };
 use config::{
@@ -253,7 +254,8 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     let said = says(&settings.access, known.client.ip());
     // Everybody may see the page for an error, but not with a site like nginx.
     let ask = settings.ask.as_ref().filter(|ask| ask.is_short || !known.is_page);
-    if said == Some(false) && !(settings.any && ask.is_some()) {
+    let has_token = settings.token.is_some() && (settings.like_nginx || !known.is_page);
+    if said == Some(false) && !(settings.any && (ask.is_some() || has_token)) {
         return Some(Next::Refuse(403));
     }
     if let Some(purge) = &settings.cache.purge {
@@ -271,7 +273,20 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             return None;
         }
     }
-    let is_enough = settings.any && said == Some(true);
+    let mut is_enough = settings.any && said == Some(true);
+    if has_token && !is_enough {
+        match known.token().and_then(|token| token.refusal()) {
+            None => is_enough = settings.any,
+            // Whoever is asked next may still let them in.
+            Some(_) if settings.any && ask.is_some() => {}
+            Some((status, how)) => {
+                if !known.is_page {
+                    write_field(b"www-authenticate", how.as_bytes(), &mut known.extra);
+                }
+                return Some(Next::Refuse(status));
+            }
+        }
+    }
     known.question = ask.filter(|ask| !is_enough && !known.agreed.is_some_and(|agreed| is_same(agreed, ask)));
     None
 }
@@ -414,7 +429,10 @@ fn numbers<'s>(known: &Known<'s>, is_short: bool) -> Next<'s> {
         return Next::Refuse(405);
     }
     let (settings, client) = (&known.area.settings, known.client.ip());
-    let asks_who = settings.login.is_some() || settings.ask.is_some() || settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass);
+    let asks_who = settings.login.is_some()
+        || settings.token.is_some()
+        || settings.ask.is_some()
+        || settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass);
     let is_known = || known.visitor.secure.as_ref().is_some_and(|secure| secure.identity.is_some());
     let has_certificate = matches!(known.site.tls.clients, Some((_, true))) && is_known();
     // nginx shows them to everybody, and what is translated from it does the same.

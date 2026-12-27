@@ -36,6 +36,13 @@ static SHARED: [(&str, usize, hmac::Algorithm); 3] =
 /// The public keys and shared secrets that tokens are checked with.
 pub struct Keys(Vec<Key>);
 
+/// Secrets do not belong into a log.
+impl std::fmt::Debug for Keys {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} keys", self.0.len())
+    }
+}
+
 struct Key {
     name: Option<String>,
     ways: Ways,

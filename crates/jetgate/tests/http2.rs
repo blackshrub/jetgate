@@ -928,3 +928,18 @@ fn a_visitor_stays_with_one_application_over_http2_too() {
         client.answer(stream).clone()
     });
 }
+
+#[test]
+fn tokens_are_checked_over_http2_too() {
+    use common::bearer::{SECRET, check_tokens, house, keys, lines};
+    let (house, keys) = (house(), keys(&SECRET));
+    let files = [("keys.json", &*keys)];
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\n{}}}\n", lines(&house.address.to_string())), &files);
+    check_tokens(&house, &mut |target, fields| {
+        let mut client = Client::new(&server);
+        let stream = client.ask("GET", target, fields, true);
+        let answer = client.answer(stream);
+        let how = answer.head.iter().find(|(name, _)| name == "www-authenticate").map_or_else(String::new, |(_, how)| how.clone());
+        (answer.status().parse().unwrap(), how)
+    });
+}

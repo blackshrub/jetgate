@@ -9,6 +9,7 @@ fn everybody_sees_what_is_wrong_and_what_is_right() {
     let list = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mistakes.txt");
     let folder = env::temp_dir().join(format!("jetgate-mistakes-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
+    fs::copy(list.with_file_name("keys.json"), folder.join("keys.json")).unwrap();
     let text = fs::read_to_string(&list).unwrap();
     let mut new = String::new();
     for case in text.split("=== ").skip(1) {

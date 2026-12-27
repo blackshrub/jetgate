@@ -3059,7 +3059,7 @@ mod tests {
         let mut sources = Sources::default();
         let file = sources.add(Path::new("new.conf"), new.clone());
         let lines = crate::tree::parse(&sources, file).unwrap_or_else(|problem| panic!("{}\n{new}", sources.show(&problem)));
-        let config = load(&lines).unwrap_or_else(|problems| panic!("{}\n{new}", sources.show(&problems[0])));
+        let config = load(&lines, std::path::Path::new("")).unwrap_or_else(|problems| panic!("{}\n{new}", sources.show(&problems[0])));
         (new, config.0)
     }
 

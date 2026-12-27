@@ -202,13 +202,14 @@ impl Checked {
     }
 
     fn load(&mut self) {
+        let base = self.files().first().and_then(|(path, _)| path.parent()).unwrap_or(Path::new("")).to_owned();
         // What was not read is not missed here: one mistake should not look like many.
         if !self.problems.is_empty() && (self.kind != Kind::Nginx || self.lines.is_empty()) {
             return;
         }
         // In our own language a note with a cure is a mistake. One without a cure is only good to know.
         let is_mistake = |note: &Problem| !matches!(note.fix, crate::tree::Fix::Nothing);
-        match load::load(&self.lines) {
+        match load::load(&self.lines, &base) {
             // nginx starts with a site that never answers, and only warns.
             Ok((config, notes)) if self.kind == Kind::Nginx || !notes.iter().any(is_mistake) => {
                 self.config = Some(config);

@@ -23,6 +23,8 @@ macro_rules! values {
             /// A header of the answer, and of the application's answer.
             Answer(String),
             AppHeader(String),
+            /// A claim of the token that the block asks for.
+            Token(String),
             /// What a group of the last pattern matched.
             Group(usize),
             /// Something that `set` or a named group has filled.
@@ -110,6 +112,7 @@ pub const NAMED_VALUES: &[(&str, &str)] = &[
     ("query.page", "A field of the query. Its name is written exactly as it is."),
     ("answer.content-type", "A header of the answer."),
     ("app.header.content-type", "A header of the application's answer."),
+    ("token.sub", "A claim of the JSON Web Token. A dot leads into an object, as in {token.realm_access.roles}."),
     ("1", "What the first group of the pattern has matched, and so on up to {9}."),
 ];
 
@@ -123,17 +126,18 @@ pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value>
     }
     let small = |rest: &str| rest.to_ascii_lowercase();
     type Make = fn(String) -> Value;
-    let starts: [(&str, Make); 5] = [
+    let starts: [(&str, Make); 6] = [
         ("header.", Value::Header),
         ("cookie.", Value::Cookie),
         ("query.", Value::Field),
         ("answer.", Value::Answer),
         ("app.header.", Value::AppHeader),
+        ("token.", Value::Token),
     ];
     for (start, make) in starts {
         if let Some(rest) = name.strip_prefix(start).filter(|rest| !rest.is_empty()) {
-            // Names of cookies and of query fields are exact.
-            return Some(make(if matches!(start, "cookie." | "query.") { rest.to_owned() } else { small(rest) }));
+            // Names of cookies, query fields and claims are exact.
+            return Some(make(if matches!(start, "cookie." | "query." | "token.") { rest.to_owned() } else { small(rest) }));
         }
     }
     known(name)
@@ -247,6 +251,7 @@ impl fmt::Display for Value {
             Self::Field(name) => write!(f, "{{query.{name}}}"),
             Self::Answer(name) => write!(f, "{{answer.{name}}}"),
             Self::AppHeader(name) => write!(f, "{{app.header.{name}}}"),
+            Self::Token(name) => write!(f, "{{token.{name}}}"),
             Self::Group(number) => write!(f, "{{{number}}}"),
             _ => write!(f, "{{...}}"),
         }

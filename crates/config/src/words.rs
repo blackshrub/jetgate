@@ -117,12 +117,18 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Asks for a name and a password.",
     ),
     (
+        "token",
+        Anywhere,
+        "token keys.json\ntoken keys.json { issuer https://accounts.example.com; audience shop-api; need role admin editor }\ntoken off",
+        "Lets in only those with a good JSON Web Token. In a block stands what it has to say: issuer, audience, need. Also there: from, leeway, without-end.",
+    ),
+    (
         "ask",
         Anywhere,
         "ask 127.0.0.1:9091/verify { pass Remote-User Remote-Groups }\nask /check { set {who} {app.header.x-user} }\nask off",
         "Asks an application, or a path of the site, whether a request may pass, and passes on headers of its answer.",
     ),
-    ("need", Anywhere, "need any\nneed all", "One of allow, login and ask is enough. Otherwise all of them have to agree."),
+    ("need", Anywhere, "need any\nneed all", "One of allow, login, token and ask is enough. Otherwise all of them have to agree."),
     (
         "signed",
         Anywhere,
@@ -374,6 +380,8 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("basic_auth", "login"),
     ("basicauth", "login"),
     ("auth_request", "ask"),
+    ("auth_jwt", "token"),
+    ("jwt", "token"),
     ("secure_link", "signed"),
     ("disable_symlinks", "links"),
     ("sub_filter", "replace"),

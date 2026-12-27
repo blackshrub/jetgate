@@ -74,6 +74,7 @@ impl Folder {
         for name in ["exceptions.conf", "own.conf"] {
             fs::write(folder.0.join(name), "SecRuleEngine On\n").unwrap();
         }
+        fs::write(folder.0.join("keys.json"), include_str!("../../config/tests/keys.json")).unwrap();
         folder
     }
 

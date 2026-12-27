@@ -657,8 +657,9 @@ pub struct Settings {
     pub signed: Option<Signed>,
     pub access: Access,
     pub login: Option<Login>,
+    pub token: Option<Arc<Token>>,
     pub ask: Option<Ask>,
-    /// One of the three above is enough.
+    /// One of the four above is enough.
     pub any: bool,
     /// Rules for all methods but these.
     pub other_methods: Option<(Vec<String>, Access)>,
@@ -819,6 +820,26 @@ pub enum Beside {
     Path(Text),
     /// An application, in a block that says how it is asked.
     App(Arc<Area>),
+}
+
+/// The tokens (JSON Web Tokens, RFC 7519) that let a visitor in.
+#[derive(Debug)]
+pub struct Token {
+    pub at: At,
+    pub keys: tokens::Keys,
+    pub wanted: tokens::Wanted,
+    /// Claims, each with the values of which it has to have one.
+    pub needs: Vec<(String, Vec<String>)>,
+    pub from: Carrier,
+}
+
+/// Where a token stands in a request.
+#[derive(Debug)]
+pub enum Carrier {
+    /// `Authorization: Bearer ...`
+    Bearer,
+    Cookie(String),
+    Header(String),
 }
 
 /// Who is asked whether a request may pass.
@@ -1048,6 +1069,7 @@ impl Default for Settings {
             signed: None,
             access: Vec::new(),
             login: None,
+            token: None,
             ask: None,
             copies: Vec::new(),
             app_finishes: false,

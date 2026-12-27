@@ -239,6 +239,7 @@ version = "0.0.1"
 dependencies = [
  "fancy-regex",
  "firewall",
+ "tokens",
 ]
 
 [[package]]
@@ -470,6 +471,7 @@ dependencies = [
  "quinn-proto",
  "rustls",
  "tls",
+ "tokens",
  "zstd-safe",
 ]
 
