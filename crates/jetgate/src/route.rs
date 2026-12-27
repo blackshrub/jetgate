@@ -34,6 +34,8 @@ pub enum Next<'s> {
     Say(u16, &'static str, Vec<u8>),
     /// The visitor has to go to this address.
     Move(u16, Vec<u8>),
+    /// The visitor has to come again over TLS, to this address.
+    Secure(u16, Vec<u8>),
     /// Somebody else has to say first whether it may pass.
     Ask(&'s Ask),
     /// Pages have to leave a cache.
@@ -74,7 +76,7 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
             let _ = write!(to, ":{port}");
         }
         to.extend_from_slice(known.target());
-        Next::Move(if known.is_safe() { 301 } else { 308 }, to)
+        Next::Secure(if known.is_safe() { 301 } else { 308 }, to)
     });
     if moved.is_some() && known.method() != b"PURGE" {
         return moved;

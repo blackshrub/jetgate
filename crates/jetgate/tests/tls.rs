@@ -235,10 +235,12 @@ fn a_site_can_demand_the_safe_key_exchange() {
 
 #[test]
 fn whoever_speaks_http_at_a_port_for_https_is_told_where_to_go() {
-    let server = start("respond 200", "respond 200", &[]);
+    let server = start("header Strict-Transport-Security max-age=63072000\n respond 200", "respond 200", &[]);
     let head = String::from_utf8(server.send("GET /a?b HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n")).unwrap();
     let place = format!("https://site.test:{}/a?b", server.address.port());
     assert!(head.starts_with("HTTP/1.1 301 ") && head.contains(&format!("\r\nlocation: {place}\r\n")), "{head}");
+    // What the site says about its answers is for those over TLS.
+    assert!(!head.contains("trict-"), "{head}");
 }
 
 #[test]

@@ -683,6 +683,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             }
             Next::Say(status, kind, text) => return say(client, &mut plan.known, status, None, (kind, text)).await,
             Next::Move(status, to) => return say(client, &mut plan.known, status, Some(&to), ("", Vec::new())).await,
+            Next::Secure(status, to) => return lead_to_tls(client, &mut plan.known, status, &to).await,
             Next::Purge(what) => purge::take_out(&plan.known, what),
             Next::Numbers(is_short) => match numbers::page(is_short).await {
                 Some(text) => return send_numbers(client, &mut plan.known, is_short, text).await,
@@ -741,6 +742,19 @@ async fn say(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, to: Op
         write_field(b"location", to, &mut head);
     }
     send_text(client, known, status, head, text).await
+}
+
+/// Leads the visitor to the same address over TLS. The headers of the site are for its answers there. Over plain HTTP anybody on the way
+/// can write them, and a browser has to ignore `Strict-Transport-Security` (RFC 6797, section 7.2).
+async fn lead_to_tls(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, to: &[u8]) -> io::Result<()> {
+    known.status = status;
+    let mut head = Text::new();
+    http::write_start(status, 0, &mut head);
+    if http::is_value(to) {
+        write_field(b"location", to, &mut head);
+    }
+    known.setup.write_date(&mut head);
+    client.answer(head, Body::Length(0), Part::EMPTY, true).await
 }
 
 /// Answers with the numbers of the server. What the configuration says about types is meant for files: a program that gets another one
