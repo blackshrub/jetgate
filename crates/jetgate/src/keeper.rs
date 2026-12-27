@@ -15,7 +15,7 @@ use crate::{
     rights::Rights,
     server::{self, MOST_WORKERS, Shared},
     setup::Live,
-    systemd,
+    spool, systemd,
 };
 use config::{model::Address, report::count};
 use heir::{Heir, PASSED_ON, Stage, TRIAL};
@@ -297,9 +297,14 @@ fn answer(status: i32) -> i32 {
     if libc::WIFSIGNALED(status) { 128 + libc::WTERMSIG(status) } else { libc::WEXITSTATUS(status) }
 }
 
-/// What keeps the workers from files that visitors want.
+/// What keeps the workers from files that visitors want, and from making their own.
 pub fn complain(rights: Option<&Rights>, live: &Live, base: &Path) -> Vec<String> {
-    rights.map_or(Vec::new(), |rights| rights.complain(&live.folders(base)))
+    let mut all = rights.map_or(Vec::new(), |rights| rights.complain(&live.folders(base)));
+    if live.needs_files() {
+        let check = || spool::check(&live.temporary);
+        all.extend(rights.map_or_else(check, |rights| rights.with(check).flatten()));
+    }
+    all
 }
 
 /// How a door is called.

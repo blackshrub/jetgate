@@ -180,7 +180,7 @@ impl Work {
             Ask::Send { to, .. } | Ask::Message(to, _) => (to, OUT),
             Ask::Connect { socket, .. } => (socket, OUT),
             Ask::Ready { descriptor, events } => (descriptor, events as u32),
-            Ask::Read { .. } | Ask::Pass(_) => (-1, 0),
+            Ask::Read { .. } | Ask::Write { .. } | Ask::Pass(_) => (-1, 0),
         }
     }
 
@@ -284,6 +284,10 @@ impl Work {
             Ask::Read { file, at, room, length } => {
                 // SAFETY: the memory is kept until the operation is finished, and is as large as this.
                 Some((outcome(unsafe { libc::pread(file, room.cast(), length, at as i64) }), 0))
+            }
+            Ask::Write { file, at, bytes, length } => {
+                // SAFETY: the bytes are kept until the operation is finished.
+                Some((outcome(unsafe { libc::pwrite(file, bytes.cast(), length, at as i64) }), 0))
             }
             Ask::Ready { events, .. } => Some(((fired & (events as u32 | BROKEN)) as i32, 0)),
             Ask::Pass(time) => {

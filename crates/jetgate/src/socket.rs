@@ -24,6 +24,10 @@ use std::{
 const TURN: usize = 1024 * 1024;
 /// How many pipes are kept for later.
 const KEPT: usize = 64;
+/// With at least this much still to come, larger buffers are worth asking the kernel once more.
+pub const MUCH: u64 = 8 * 1024;
+/// So long an application waits for a visitor, all in all. If that is most of the time that an answer takes, somebody else waits.
+const SLOW: u64 = 250;
 /// A body up to this size is copied behind its head and leaves with it.
 const SMALL: usize = 16 * 1024;
 /// This much of a file is read at once when it has to be encrypted: a few records.
@@ -192,6 +196,13 @@ impl Socket {
         let ask = Ask::Connect { socket: socket.descriptor, address: (&raw const *copy).cast(), length: address.raw().1 };
         here().ask(ask, Keep::Address(copy)).once().await?;
         Ok(socket)
+    }
+
+    /// Much is about to come in, so the next buffers are larger. What is here already can still be taken.
+    pub fn expect_much(&self) {
+        if self.kind.replace(Kind::Long) != Kind::Long {
+            self.receiving.borrow().iter().for_each(Asked::stop);
+        }
     }
 
     /// Lets the kernel receive before anybody waits for it. Nothing can be there yet, and what was sent is not wanted any more.
@@ -480,33 +491,88 @@ pub fn is_of_source(error: &io::Error) -> bool {
     error.get_ref().is_some_and(|error| error.is::<OfSource>())
 }
 
-/// Moves this much to a connection, or all there is, without taking it out of the kernel. `each` is called whenever something has
-/// moved.
-pub async fn pump(mut from: Source<'_>, to: &Socket, left: &mut Option<u64>, each: impl Fn()) -> io::Result<()> {
-    to.flush().await?;
+/// Notices that an application waits for its visitor most of the time.
+pub struct Patience {
+    since: u64,
+    waited: u64,
+    /// So much could wait somewhere else. With more than that left, the application has to wait in any case.
+    most: u64,
+}
+
+impl Patience {
+    pub fn new(most: u64) -> Self {
+        Self { since: here().now(), waited: 0, most }
+    }
+
+    /// Waits for something that the visitor has to do first, while the application still has this much to send. Returns nothing when it has
+    /// waited long enough.
+    pub async fn wait<T>(&mut self, mut what: Pin<&mut impl Future<Output = T>>, left: u64) -> Option<T> {
+        let mut start = None;
+        poll_fn(|context| {
+            let done = what.as_mut().poll(context);
+            let now = here().now();
+            let waited = self.waited + now - *start.get_or_insert(now);
+            if let Poll::Ready(result) = done {
+                self.waited = waited;
+                return Poll::Ready(Some(result));
+            }
+            if left <= self.most {
+                if waited >= SLOW && waited * 4 >= (now - self.since) * 3 {
+                    return Poll::Ready(None);
+                }
+                here().remind(Duration::from_millis(SLOW));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Waits for the side that gets something, but not for ever if somebody else waits too.
+async fn wait_for(to: impl Future<Output = io::Result<()>>, patience: &mut Option<&mut Patience>, left: u64) -> io::Result<bool> {
+    match patience {
+        Some(patience) => patience.wait(pin!(to), left).await.map_or(Ok(false), |done| done.map(|()| true)),
+        None => to.await.map(|()| true),
+    }
+}
+
+/// Moves this much to a connection without taking it out of the kernel. Each side may be silent for so long. If somebody else loses
+/// patience, this returns what was on its way.
+pub async fn pump(
+    mut from: Source<'_>,
+    to: &Socket,
+    left: &mut u64,
+    times: (Duration, Duration),
+    mut patience: Option<&mut Patience>,
+) -> io::Result<Option<Text>> {
+    here().limit(times.1);
+    if !wait_for(to.flush(), &mut patience, *left).await? {
+        return Ok(Some(Text::new()));
+    }
     let pipe = PIPES.with_borrow_mut(Vec::pop).map_or_else(Pipe::new, Ok)?;
     let (mut inside, mut moved, mut corked) = (0, 0, false);
-    while inside > 0 || *left != Some(0) {
+    let mut rest = None;
+    while inside > 0 || *left > 0 {
         if inside == 0 {
-            let most = left.map_or(TURN, |left| left.min(TURN as u64) as usize);
+            let most = (*left).min(TURN as u64) as usize;
             let filled = match &from {
                 Source::Socket(socket) => pipe.fill(socket.descriptor, None, most),
                 Source::File(file, at) => pipe.fill(*file, Some(*at as i64), most),
             };
             match filled {
-                Ok(0) if left.is_none() => break,
                 Ok(0) => return Err(of_source(ErrorKind::UnexpectedEof.into())),
                 Ok(came) => {
                     inside = came;
                     if let Source::File(_, at) = &mut from {
                         *at += came as u64;
                     }
-                    *left = left.map(|left| left - came as u64);
+                    *left -= came as u64;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     if corked {
                         net::uncork(to.descriptor);
                     }
+                    here().limit(times.0);
                     match &from {
                         Source::Socket(socket) => socket.ready(libc::POLLIN | libc::POLLRDHUP).await.map_err(of_source)?,
                         Source::File(..) => return Err(of_source(e)),
@@ -516,26 +582,34 @@ pub async fn pump(mut from: Source<'_>, to: &Socket, left: &mut Option<u64>, eac
                 Err(e) => return Err(of_source(e)),
             }
         }
-        corked = left.is_some_and(|left| left > 0);
+        corked = *left > 0;
         match pipe.drain(to.descriptor, inside, corked) {
             Ok(0) => return Err(ErrorKind::BrokenPipe.into()),
             Ok(went) => (inside, moved) = (inside - went, moved + went),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => to.ready(libc::POLLOUT).await?,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                here().limit(times.1);
+                if !wait_for(to.ready(libc::POLLOUT), &mut patience, *left + inside as u64).await? {
+                    let mut text = Text::new();
+                    pipe.take(inside, &mut text)?;
+                    (rest, inside) = (Some(text), 0);
+                    break;
+                }
+            }
             Err(e) => return Err(e),
         }
-        each();
         if moved >= TURN {
             moved = 0;
             give_way().await;
         }
     }
     // Nothing is left in it that could come out in another body.
+    debug_assert_eq!(inside, 0);
     PIPES.with_borrow_mut(|pipes| {
         if pipes.len() < KEPT {
             pipes.push(pipe);
         }
     });
-    Ok(())
+    Ok(rest)
 }
 
 pub enum Either<A, B> {

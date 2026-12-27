@@ -28,9 +28,10 @@ SecRule REQUEST_FILENAME "@streq /drop" "id:3,phase:1,drop,nolog"
 SecRule RESPONSE_STATUS "@streq 500" "id:4,phase:3,deny,status:503,log,msg:'A broken application'"
 "#;
 
-/// The body the application sends for a size. Two bodies differ from their first bytes on.
+/// The body the application sends for a size. Two bodies differ from their first bytes on, and no part of one is like the next, so that
+/// nothing can change its place.
 pub fn body(size: usize) -> Vec<u8> {
-    (0..size).map(|i| (i * 31 + size) as u8).collect()
+    (0..size).map(|i| (i * 31 + (i >> 8) * 7 + (i >> 16) * 13 + size) as u8).collect()
 }
 
 /// An application that keeps its connections open. The path says what it answers.

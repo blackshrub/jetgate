@@ -15,6 +15,7 @@ use std::{
     alloc::{self, Layout},
     cell::{Cell, RefCell},
     collections::VecDeque,
+    fs::File,
     future::{Future, poll_fn},
     io::{self, ErrorKind},
     marker::PhantomData,
@@ -155,6 +156,13 @@ pub enum Ask {
         room: *mut u8,
         length: usize,
     },
+    /// Writing this into a file from this place on.
+    Write {
+        file: RawFd,
+        at: u64,
+        bytes: *const u8,
+        length: usize,
+    },
     /// Every datagram that comes in at a socket. See `datagrams` for what the message has to say.
     Datagrams(RawFd, *const libc::msghdr),
     /// Sending one message to the address that it names.
@@ -175,6 +183,8 @@ pub enum Keep {
     Part(#[expect(dead_code, reason = "only kept")] Part),
     /// Whoever sends it may want it back: see `take_back`.
     Request(Part),
+    /// The same for what goes into a file. Without the file, its number could belong to another one before the kernel has looked at it.
+    File(Part, #[expect(dead_code, reason = "only kept")] Arc<File>),
     /// Memory that it writes into.
     Room(Text),
     Address(#[expect(dead_code, reason = "only kept")] Box<libc::sockaddr_storage>),
@@ -190,6 +200,8 @@ struct Task {
     /// The tick at which the wheel looks at it.
     looked: u64,
     expired: bool,
+    /// Whether it is called then in any case.
+    is_reminded: bool,
 }
 
 struct Operation {
@@ -417,7 +429,8 @@ impl Runtime {
 
     /// Starts a task. It runs for the first time when the present one waits.
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> u32 {
-        let task = Task { future: Some(Reused::new(future).into_task()), due: NEVER, looked: NEVER, expired: false };
+        let future = Some(Reused::new(future).into_task());
+        let task = Task { future, due: NEVER, looked: NEVER, expired: false, is_reminded: false };
         let number = self.tasks.borrow_mut().insert(task);
         self.ready.borrow_mut().push(number);
         number
@@ -464,7 +477,19 @@ impl Runtime {
         let Some(task) = tasks.get_mut(number) else { return };
         (task.due, task.expired) = (due, false);
         if due < task.looked {
-            self.look_later(number, task);
+            self.look_later(number, task, due);
+        }
+    }
+
+    /// Has the current task called again after this time at the latest, whatever it waits for then.
+    pub fn remind(&self, time: Duration) {
+        let next = (self.now.get() + time.as_millis() as u64) / TICK + 1;
+        let mut tasks = self.tasks.borrow_mut();
+        let number = self.current.get();
+        let Some(task) = tasks.get_mut(number) else { return };
+        task.is_reminded = true;
+        if next < task.looked {
+            self.look_later(number, task, next);
         }
     }
 
@@ -480,9 +505,9 @@ impl Runtime {
         self.tasks.borrow_mut().get_mut(self.current.get()).is_some_and(|task| mem::take(&mut task.expired))
     }
 
-    fn look_later(&self, number: u32, task: &mut Task) {
+    fn look_later(&self, number: u32, task: &mut Task, tick: u64) {
         let mut wheel = self.wheel.borrow_mut();
-        task.looked = task.due.clamp(wheel.seen + 1, wheel.seen + SLOTS - 1);
+        task.looked = tick.clamp(wheel.seen + 1, wheel.seen + SLOTS - 1);
         wheel.slots[(task.looked % SLOTS) as usize].push(number);
         self.arm(&mut wheel, task.looked);
     }
@@ -520,12 +545,15 @@ impl Runtime {
                 // Another task may have its number now, which is looked at in a slot of its own.
                 let Some(task) = tasks.get_mut(number).filter(|task| task.looked <= tick) else { continue };
                 task.looked = NEVER;
-                if task.due <= tick {
+                let is_late = task.due <= tick;
+                if is_late {
                     (task.due, task.expired) = (NEVER, true);
+                } else if task.due != NEVER {
+                    self.look_later(number, task, task.due);
+                }
+                if mem::take(&mut task.is_reminded) || is_late {
                     drop(tasks);
                     self.poll(number);
-                } else if task.due != NEVER {
-                    self.look_later(number, task);
                 }
             }
         }
@@ -559,6 +587,7 @@ impl Runtime {
             }
             Ask::Connect { socket, address, length } => opcode::Connect::new(types::Fd(socket), address, length).build(),
             Ask::Read { file, at, room, length } => opcode::Read::new(types::Fd(file), room, length as u32).offset(at).build(),
+            Ask::Write { file, at, bytes, length } => opcode::Write::new(types::Fd(file), bytes, length as u32).offset(at).build(),
             Ask::Datagrams(from, message) => opcode::RecvMsgMulti::new(types::Fd(from), message, Kind::Wide as u16).build(),
             Ask::Message(to, message) => opcode::SendMsg::new(types::Fd(to), message).build(),
             Ask::Ready { descriptor, events } => opcode::PollAdd::new(types::Fd(descriptor), events as u32).build(),
@@ -805,7 +834,10 @@ impl Asked {
         if !operation.finished {
             return Part::EMPTY;
         }
-        if let Keep::Request(part) = mem::replace(&mut operation.keep, Keep::Nothing) { part } else { Part::EMPTY }
+        match mem::replace(&mut operation.keep, Keep::Nothing) {
+            Keep::Request(part) | Keep::File(part, _) => part,
+            _ => Part::EMPTY,
+        }
     }
 
     /// The memory that a finished operation has written this much into.

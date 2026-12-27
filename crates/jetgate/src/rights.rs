@@ -100,7 +100,7 @@ impl Rights {
     }
 
     /// Does this as somebody with these rights.
-    fn with<T: Send>(&self, what: impl FnOnce() -> T + Send) -> Option<T> {
+    pub fn with<T: Send>(&self, what: impl FnOnce() -> T + Send) -> Option<T> {
         thread::scope(|scope| scope.spawn(|| self.take().ok().map(|()| what())).join().ok().flatten())
     }
 

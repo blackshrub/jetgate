@@ -44,6 +44,7 @@ mod signature;
 mod slab;
 mod smaller;
 mod socket;
+mod spool;
 mod streams;
 mod systemd;
 mod tags;

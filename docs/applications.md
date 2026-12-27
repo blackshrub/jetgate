@@ -27,6 +27,37 @@ If one of them does not answer, the visitor gets the answer of the next one, and
 that changes something, such as a POST, is never sent twice, because it may have arrived. `backup` is for the one that only works when all
 others are gone.
 
+## When a visitor is slow
+
+Most applications can only do a few things at a time: PHP one in each process, Puma one in each thread. A phone on a train should not take
+such a place for a minute, so jetgate does the waiting.
+
+- **A request** reaches your application once all of it is here, up to 1 MB. PHP gets every request as a whole.
+- **An answer** is taken off its hands within a quarter of a second if the visitor cannot keep up, also up to 1 MB. A fast visitor gets
+  everything straight from the application.
+
+More than that can wait in a file. You say how much:
+
+```jetgate
+temporary-files /var/tmp
+
+example.com {
+  app 127.0.0.1:3000
+  buffer requests 100MB
+  buffer answers 1GB
+
+  /live/* buffer off
+}
+```
+
+- Nobody else can open these files, because they have no name. They are gone with the visitor, and with the server, however it ends.
+- All slow visitors together take about 64 MB of memory for each worker at most, and the last tenth of the disk stays free. When there is
+  no more room, the application waits for its visitors as it would without jetgate.
+- If jetgate may not write into the folder, it says so when it starts, and `jetgate -t` does too, with the command that changes it.
+- Live events (`text/event-stream`) always go on at once. Your application can say the same about any answer with the header
+  `X-Accel-Buffering: no`.
+- `buffer off` is for an application that wants to see an upload while it comes in.
+
 ## When a visitor leaves
 
 People close pages that take too long. jetgate then ends its connection to your application at once, and most of them can stop their work
@@ -75,6 +106,9 @@ example.com {
 | `timeout connect 5s` | How long it may take to reach it. | `5s` |
 | `timeout answer 5m` | How long it may be silent before the visitor gets [an error](errors.md). | `60s` |
 | `retry failure timeout 502 503` | When the next one of a group is asked. `off`: never. | `failure timeout` |
+| `buffer requests 100MB` | It gets a request once all of it is here, up to this size. Also `unlimited` and `off`. | `1MB` if the length is known, and all for PHP |
+| `buffer answers 1GB` | So much of an answer waits here for a slow visitor. Also `unlimited` and `off`. | `1MB` |
+| `temporary-files /var/tmp` | The folder for what is more than 1 MB of these. It stands above all sites. | `/var/tmp` |
 | `app-finishes on` | It finishes its work when the visitor has left. | `off` |
 | `app-header X-Real-IP {client}` | A header that it gets, more than [the usual ones](behind.md#what-the-application-learns). | |
 | `app-redirect http://localhost:3000/ /` | Another start for the redirects that it sends. | its own address |
@@ -83,5 +117,10 @@ example.com {
 
 ## Coming from nginx
 
-jetgate reads `proxy_pass`, `upstream`, `proxy_next_upstream`, `proxy_ignore_client_abort`, `sub_filter` and what belongs to them as they
-are. In one place it does more: nginx finds nothing in an answer that is compressed, and you have to take `Accept-Encoding` away yourself.
+jetgate reads `proxy_pass`, `upstream`, `proxy_next_upstream`, `proxy_ignore_client_abort`, `proxy_buffering`, `sub_filter` and what belongs
+to them as they are. Two things are better here:
+
+- nginx holds an answer back until a buffer is full, so whoever sends live events has to find `proxy_buffering off`. jetgate passes on what
+  comes at once, and only collects something when a visitor is slow. The sizes stay those of nginx: whole requests, and up to 1 GB of an
+  answer.
+- nginx finds nothing in an answer that is compressed, and you have to take `Accept-Encoding` away yourself.

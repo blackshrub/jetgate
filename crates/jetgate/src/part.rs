@@ -1,6 +1,7 @@
 //! Bytes on their way, wherever they lie.
 use crate::{buffers::Lent, runtime};
 use std::{
+    collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
     rc::Rc,
@@ -107,6 +108,11 @@ impl Part {
         *self = text.into();
     }
 
+    /// Whether it lies somewhere else in any case, so that it costs no memory of its own.
+    pub fn is_shared(&self) -> bool {
+        matches!(self.place, Place::Shared(_) | Place::Fixed(_))
+    }
+
     /// Whether it lies in a buffer that all connections of the worker share.
     pub fn is_lent(&self) -> bool {
         matches!(self.place, Place::Lent(_))
@@ -184,6 +190,54 @@ impl Deref for Part {
     }
 }
 
+/// What waits for somebody, in the order in which it came.
+///
+/// The library of the system keeps pieces of this size for whoever needs some next. A long one would get new pages from the kernel each time.
+#[derive(Default)]
+pub struct Pieces(VecDeque<Part>);
+
+impl Pieces {
+    const SIZE: usize = 64 * 1024;
+
+    /// Adds a part at the end. Others can use the buffer that it came in again.
+    pub fn add(&mut self, part: Part) {
+        if part.is_empty() {
+            return;
+        }
+        if part.is_shared() {
+            return self.0.push_back(part);
+        }
+        // Each of many small ones would need more room than there is in it.
+        if let Some(last) = self.0.back_mut()
+            && matches!(last.place, Place::Text(_))
+            && last.len() + part.len() <= Self::SIZE
+        {
+            return last.append(&part);
+        }
+        // After the first one, more follow.
+        let mut text = Vec::with_capacity(if self.is_empty() { part.len() } else { Self::SIZE.max(part.len()) });
+        text.extend_from_slice(&part);
+        self.0.push_back(Text::from(text).into());
+    }
+
+    pub fn next(&mut self) -> Option<Part> {
+        self.0.pop_front()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.iter().map(|part| &**part)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How many bytes there are.
+    pub fn size(&self) -> usize {
+        self.iter().map(<[u8]>::len).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,5 +254,22 @@ mod tests {
             second.prepend(b"cd");
             assert_eq!((&*first, &*second), (&b"0123ab"[..], &b"cd567"[..]));
         }
+    }
+
+    #[test]
+    fn pieces_come_out_as_they_went_in() {
+        let mut pieces = Pieces::default();
+        let all: Vec<u8> = (0..300_000u32).map(|n| (n / 7) as u8).collect();
+        for (n, part) in all.chunks(9_000).enumerate() {
+            let shared = n % 11 == 5;
+            pieces.add(if shared { Part::shared(Rc::new(part.to_vec()), 0, part.len()) } else { Text::from(part.to_vec()).into() });
+        }
+        assert_eq!(pieces.size(), all.len());
+        assert!(pieces.iter().count() < 12 && pieces.iter().all(|piece| piece.len() <= Pieces::SIZE), "small ones are put together");
+        let mut came = Vec::new();
+        while let Some(part) = pieces.next() {
+            came.extend_from_slice(&part);
+        }
+        assert!(came == all && pieces.is_empty());
     }
 }

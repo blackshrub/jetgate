@@ -158,6 +158,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ),
     ("app-finishes", Anywhere, "app-finishes on", "Lets the application finish its work when the visitor has left. Otherwise it is told."),
     (
+        "buffer",
+        Anywhere,
+        "buffer requests 10MB\nbuffer answers 1GB\nbuffer answers off",
+        "Keeps slow visitors away from the application: it gets a request once all of it is here, and need not wait until its answer has \
+         left. What is larger is passed on as it comes.",
+    ),
+    (
         "app-header",
         Anywhere,
         "app-header X-Real-IP {client}\napp-header -Accept-Encoding",
@@ -271,6 +278,7 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("user", Top, "user www-data", "Who the server becomes once it has opened its ports."),
     ("pid-file", Top, "pid-file /run/jetgate.pid", "Where scripts find the number of the process."),
     ("finish-within", Top, "finish-within 1h", "How long the last answers may take when the server ends or starts again."),
+    ("temporary-files", Top, "temporary-files /var/tmp", "The folder for what is too large for memory. The files have no names there."),
     ("include", Top, "include sites/*.conf", "Reads other files here."),
     (
         "certificates",
@@ -300,8 +308,8 @@ pub fn most(name: &str, first: &str) -> usize {
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
         | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "finish-within" | "app-finishes" => 1,
-        "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
+        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" => 1,
+        "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
         "app-certificate" | "certificate" => 3,
         "cache-store" => 4,
         _ => usize::MAX,
@@ -325,6 +333,11 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("proxy_set_header", "app-header"),
     ("header_up", "app-header"),
     ("client_max_body_size", "upload"),
+    ("proxy_buffering", "buffer"),
+    ("proxy_request_buffering", "buffer"),
+    ("request_buffers", "buffer"),
+    ("response_buffers", "buffer"),
+    ("proxy_temp_path", "temporary-files"),
     ("limit_req", "limit"),
     ("limit_conn", "limit"),
     ("auth_basic", "login"),

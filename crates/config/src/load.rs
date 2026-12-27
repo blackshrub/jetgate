@@ -598,6 +598,7 @@ impl Loader {
             },
             ("user", Some(word)) => self.config.user = Some((word.text.clone(), words.get(1).map(|word| word.text.clone()))),
             ("pid-file", Some(word)) => self.config.pid_file = Some(PathBuf::from(&word.text)),
+            ("temporary-files", Some(word)) => self.config.temporary = Some(PathBuf::from(&word.text)),
             ("finish-within", Some(word)) => match time(&word.text) {
                 Some(time) => self.config.finish = Some(time),
                 None => self.needs(line, Some(word), "a time").unwrap_or_default(),
@@ -635,7 +636,8 @@ impl Loader {
             }
             ("certificates", Some(_)) => self.certificates(line),
             (
-                "workers" | "user" | "pid-file" | "finish-within" | "dns" | "group" | "map" | "log-format" | "cache-store" | "certificates",
+                "workers" | "user" | "pid-file" | "temporary-files" | "finish-within" | "dns" | "group" | "map" | "log-format"
+                | "cache-store" | "certificates",
                 None,
             ) => self.needs(line, None, "more words").unwrap_or_default(),
             (name, _) if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Site) => {
@@ -1678,6 +1680,20 @@ impl Loader {
             }
             "retry" => self.retry(line, settings),
             "app-finishes" => settings.app_finishes = self.switch(line),
+            "buffer" if is_off => (settings.hold_requests, settings.hold_answers) = (Some(0), Some(0)),
+            "buffer" => {
+                let place = match first.map(|word| &*word.text) {
+                    Some("requests") => &mut settings.hold_requests,
+                    Some("answers") => &mut settings.hold_answers,
+                    _ => return self.needs::<()>(line, first, "requests or answers, and a size").is_none(),
+                };
+                let most = words.get(1).and_then(|word| match &*word.text {
+                    "off" => Some(0),
+                    "unlimited" => Some(u64::MAX),
+                    text => size(text),
+                });
+                *place = most.or_else(|| self.needs(line, words.get(1), "a size, unlimited, or off"));
+            }
             "timeout" => {
                 let time = self.time_of(line, words.get(1));
                 let times = &mut settings.times;
@@ -2597,6 +2613,30 @@ mod tests {
             }
         }
         assert!(accepted.is_empty(), "{}", accepted.join("\n"));
+    }
+
+    #[test]
+    fn everybody_waits_for_as_much_as_is_said() {
+        let settings = |lines: &str| {
+            let mut sources = crate::tree::Sources::default();
+            let file = sources.add(Path::new("x"), format!("example.com {{\napp 1\n{lines}\n}}"));
+            let config = load(&crate::tree::parse(&sources, file).unwrap()).unwrap_or_else(|all| panic!("{}", sources.show(&all[0]))).0;
+            config.sites[0].area.settings.clone()
+        };
+        let megabyte = 1 << 20;
+        for (lines, script, known, unknown, answers) in [
+            ("", u64::MAX, megabyte, 0, megabyte),
+            ("buffer off", 0, 0, 0, 0),
+            ("buffer requests off", 0, 0, 0, megabyte),
+            ("buffer requests 10MB\nbuffer answers 1GB", 10 * megabyte, 10 * megabyte, 10 * megabyte, 1024 * megabyte),
+            ("buffer requests unlimited\nbuffer answers off", u64::MAX, u64::MAX, u64::MAX, 0),
+            ("match like nginx", u64::MAX, u64::MAX, u64::MAX, 1024 * megabyte),
+        ] {
+            let settings = settings(lines);
+            let found =
+                [(true, true), (false, true), (false, false)].map(|(is_script, has_length)| settings.held_request(is_script, has_length));
+            assert_eq!((found, settings.ahead()), ([script, known, unknown], answers), "{lines}");
+        }
     }
 
     #[test]

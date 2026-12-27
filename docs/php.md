@@ -101,6 +101,9 @@ for processes that do nothing. In jetgate such a connection gives way as soon as
 Slow scripts need `timeout answer 5m`, and large uploads `upload 100MB`. Raise `max_execution_time`, `post_max_size` and
 `upload_max_filesize` in PHP as well.
 
+A process is only busy while its script runs. It starts when the whole upload is here, and [a slow visitor](applications.md#when-a-visitor-is-slow)
+does not hold it up afterwards. For downloads of more than 1 MB, say how much may wait: `buffer answers 1GB`.
+
 ## What a script is told
 
 All of `$_SERVER` that nginx and Apache set: `SCRIPT_FILENAME`, `SCRIPT_NAME`, `PATH_INFO`, `DOCUMENT_ROOT`, `REQUEST_URI`, `QUERY_STRING`,

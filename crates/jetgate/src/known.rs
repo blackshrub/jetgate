@@ -84,6 +84,8 @@ pub struct Reply {
     pub lines: Vec<u8>,
     /// When it had the request, if answers are counted.
     pub since: Option<Instant>,
+    /// When it was done, if that was before the visitor had all of it.
+    pub ended: Option<u64>,
 }
 
 pub struct Known<'s> {

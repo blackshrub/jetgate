@@ -1,8 +1,9 @@
 //! An application that answers as a test says.
-use super::content;
+use super::{body, content};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    os::fd::AsRawFd,
     sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
@@ -71,10 +72,18 @@ pub fn reply(stream: &mut TcpStream, status: u16, lines: &str, body: &[u8]) {
 pub struct Notes(Arc<Mutex<Vec<String>>>);
 
 impl Notes {
+    pub fn add(&self, text: &str) {
+        self.0.lock().unwrap().push(text.to_owned());
+    }
+
+    pub fn has(&self, text: &str) -> bool {
+        self.0.lock().unwrap().iter().any(|line| line == text)
+    }
+
     #[track_caller]
     pub fn wait(&self, text: &str) {
         let start = Instant::now();
-        while !self.0.lock().unwrap().iter().any(|line| line == text) {
+        while !self.has(text) {
             assert!(start.elapsed() < Duration::from_secs(12), "no {text:?} in {:?}", self.0.lock().unwrap());
             thread::sleep(Duration::from_millis(5));
         }
@@ -88,7 +97,7 @@ pub fn worker() -> (Origin, Notes) {
     let all = notes.clone();
     let origin = Origin::new(move |head, count, stream| {
         let path = target(head).to_owned();
-        let note = |what: &str| all.0.lock().unwrap().push(format!("{path} {what}"));
+        let note = |what: &str| all.add(&format!("{path} {what}"));
         if count > 0 {
             return reply(stream, 200, "", b"again");
         }
@@ -105,6 +114,39 @@ pub fn worker() -> (Origin, Notes) {
         });
         note(if is_whole && stream.write_all(b"0\r\n\r\n").is_ok() { "has finished" } else { "was cut off" });
         stream.set_read_timeout(None).unwrap();
+    });
+    (origin, notes)
+}
+
+/// More than all the systems between an application and a visitor hold.
+pub const LARGE: usize = 24_000_000;
+
+/// The kernel holds less than usual for this side.
+pub fn hold_little(stream: &TcpStream, option: i32) {
+    let bytes = 32 * 1024;
+    // SAFETY: the call only reads the number.
+    let result = unsafe { libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, option, (&raw const bytes).cast(), 4) };
+    assert_eq!(result, 0);
+}
+
+/// An application that sends large answers, and says when it is done.
+pub fn large_answers() -> (Origin, Notes) {
+    let notes = Notes::default();
+    let all = notes.clone();
+    let origin = Origin::new(move |head, _, stream| {
+        hold_little(stream, libc::SO_SNDBUF);
+        let path = target(head).to_owned();
+        let body = body(LARGE);
+        let more = head.lines().find_map(|line| line.strip_prefix("X-Lines: ")).map(|line| format!("{line}\r\n")).unwrap_or_default();
+        let is_chunked = path.contains("chunks");
+        let length = if is_chunked { "Transfer-Encoding: chunked".to_owned() } else { format!("Content-Length: {}", body.len()) };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\n{more}{length}\r\n\r\n");
+        let is_whole = body.chunks(100_000).all(|piece| {
+            let piece = if is_chunked { [format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat() } else { piece.to_vec() };
+            stream.write_all(&piece).is_ok()
+        });
+        let is_whole = is_whole && (!is_chunked || stream.write_all(b"0\r\n\r\n").is_ok());
+        all.add(&format!("{path} {}", if is_whole { "is done" } else { "was cut off" }));
     });
     (origin, notes)
 }

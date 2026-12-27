@@ -1,5 +1,5 @@
 //! Requests of the server's own that go out beside that of a visitor: the question whether it may pass, and copies of it.
-use super::{Client, MOST_HELD, Plan, answer, fault, hold_body, without};
+use super::{Client, Hold, MOST_HELD, Plan, answer, fault, hold_body, without};
 use crate::{
     http::{self, Body, write_field},
     known::{CONDITIONS, Carried, Known, Visitor},
@@ -196,16 +196,22 @@ enum Whom {
 /// should be.
 pub async fn copy<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, copies: &'s [CopyTo]) -> io::Result<Option<Next<'s>>> {
     let has_body = plan.body != Body::NONE && !plan.known.gets;
-    let mut is_whole = plan.body == Body::Length(plan.held.len() as u64);
+    let is_here = |plan: &Plan<'_>| plan.filed.is_none() && plan.body == Body::Length(plan.has_come());
     let is_small = !matches!(plan.body, Body::Length(length) if length > MOST_HELD);
-    if has_body && !is_whole && is_small && copies.iter().any(|copy| copy.with_body) {
-        match Reused::new(hold_body(client, plan)).await? {
-            Ok(is_all) => is_whole = is_all,
-            Err(status) => return Ok(Some(Next::Refuse(status))),
+    if has_body && !is_here(plan) && is_small && copies.iter().any(|copy| copy.with_body) {
+        let hold = Hold { most: MOST_HELD, memory: MOST_HELD, otherwise: MOST_HELD };
+        if let Err(status) = Reused::new(hold_body(client, plan, hold)).await? {
+            return Ok(Some(Next::Refuse(status)));
         }
     }
+    let is_whole = is_here(plan);
     let known = &plan.known;
-    let body: Option<Rc<Vec<u8>>> = (has_body && is_whole).then(|| Rc::new(plan.held.to_vec()));
+    let body: Option<Rc<Vec<u8>>> = (has_body && is_whole).then(|| {
+        let mut body = Vec::with_capacity(plan.has_come() as usize);
+        body.extend_from_slice(&plan.held);
+        plan.more.iter().for_each(|piece| body.extend_from_slice(piece));
+        Rc::new(body)
+    });
     let site = known.setup.config().sites.iter().position(|site| ptr::eq(site, known.site)).unwrap_or(0);
     for copy in copies {
         let body = if copy.with_body { body.clone() } else { None };

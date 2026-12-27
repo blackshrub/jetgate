@@ -581,7 +581,6 @@ const NOT_NEEDED_THERE: &[&str] = &[
     "allow_upstream",
     "bind_dynamic",
     "buffer_size",
-    "buffering",
     "buffers",
     "busy_buffers_size",
     "cache_background_update",
@@ -597,8 +596,6 @@ const NOT_NEEDED_THERE: &[&str] = &[
     "headers_hash_max_size",
     "http_version",
     "limit_rate",
-    "max_temp_file_size",
-    "request_buffering",
     "request_dynamic",
     "send_lowat",
     "socket_keepalive",
@@ -1137,6 +1134,12 @@ impl<'a> Translator<'a> {
                     }
                     self.note(line.at(), format!("the cache \"{name}\" is in memory here, with {}", words[1].text));
                     out.push(make(line, "cache-store", words));
+                }
+                // One folder is enough, because the files in it have no names.
+                "proxy_temp_path" | "fastcgi_temp_path" | "uwsgi_temp_path" | "scgi_temp_path" | "client_body_temp_path" => {
+                    if let Some(folder) = line.words.get(1).filter(|_| out.iter().all(|line| line.name() != "temporary-files")) {
+                        out.push(make(line, "temporary-files", vec![folder.clone()]));
+                    }
                 }
                 "acme_issuer" => {
                     let inner =
@@ -1702,6 +1705,23 @@ impl Translator<'_> {
                         "read_timeout" => out.push(make(line, "timeout", vec![own("answer"), first.clone()])),
                         "intercept_errors" => out.push(make(line, "errors-from-app", vec![first.clone()])),
                         "ignore_client_abort" => out.push(make(line, "app-finishes", vec![first.clone()])),
+                        "request_buffering" => {
+                            let most = if first.text == "off" { "off" } else { "unlimited" };
+                            out.push(make(line, "buffer", ["requests", most].map(own).into()));
+                        }
+                        "buffering" | "max_temp_file_size" if once("buffer answers") => {
+                            let is_off = level.word(&key("buffering")).is_some_and(|word| word.text == "off");
+                            let most = match level.word(&key("max_temp_file_size")) {
+                                _ if is_off => "off".to_owned(),
+                                None => "1GB".to_owned(),
+                                // Only in memory.
+                                Some(word) if word.text == "0" => "1MB".to_owned(),
+                                Some(word) => size(&word.text),
+                            };
+                            out.push(make(line, "buffer", ["answers", &most].map(own).into()));
+                        }
+                        // The other one of the two has said it.
+                        "buffering" | "max_temp_file_size" => {}
                         "cache" | "cache_valid" if once("cache") => self.cache(level, line, family, out),
                         "cache_purge" if !is_key(line) => self.purge(level, line, out),
                         // That is what the block answers.
@@ -2833,7 +2853,7 @@ mod tests {
     use super::*;
     use crate::{
         load::load,
-        model::{Answer, Config, Links},
+        model::{Answer, Config, IN_MEMORY, Links},
         tree::write,
         value::Text,
     };
@@ -3251,6 +3271,35 @@ mod tests {
         assert!(notes.iter().any(|note| note.contains("no Last-Modified")), "{notes:?}");
         let (_, problems, _) = say("server { location / { secure_link_secret key; } }");
         assert!(problems[0].contains("secure_link_md5"), "{problems:?}");
+    }
+
+    #[test]
+    fn what_waits_for_slow_visitors_comes_along() {
+        let app = "proxy_pass http://127.0.0.1:1;";
+        let (new, config) = good(&format!(
+            "http {{ proxy_temp_path /data/waits 1 2; fastcgi_temp_path /data/other; server {{ listen 80; server_name a.example; \
+             location / {{ {app} }} \
+             location /off/ {{ proxy_buffering off; proxy_request_buffering off; {app} \
+                 location /off/inner/ {{ proxy_max_temp_file_size 20m; {app} }} }} \
+             location /little/ {{ proxy_max_temp_file_size 0; {app} }} \
+             location /some/ {{ proxy_buffering on; proxy_max_temp_file_size 20m; proxy_request_buffering on; {app} }} \
+             location /script/ {{ fastcgi_buffering off; fastcgi_pass 127.0.0.1:2; }} }} }}"
+        ));
+        assert_eq!(config.temporary.as_deref(), Some(Path::new("/data/waits")), "{new}");
+        // nginx takes in every request as a whole, and up to 1 GB of an answer.
+        let (all, usual, memory) = (u64::MAX, 1 << 30, IN_MEMORY);
+        for (path, requests, answers) in [
+            ("/", all, usual),
+            ("/off/", 0, 0),
+            ("/off/inner/", 0, 0),
+            ("/little/", all, memory),
+            ("/some/", all, 20 << 20),
+            ("/script/", all, 0),
+        ] {
+            let settings = &config.sites[0].find(path.as_bytes()).settings;
+            let found = (settings.held_request(false, false), settings.held_request(false, true), settings.ahead());
+            assert_eq!(found, (requests, requests, answers), "{path} in\n{new}");
+        }
     }
 
     #[test]

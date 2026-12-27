@@ -22,6 +22,8 @@ pub struct Config {
     pub pid_file: Option<PathBuf>,
     /// How long the last answers may take when the server ends.
     pub finish: Option<Duration>,
+    /// Where files are made for what does not fit into memory.
+    pub temporary: Option<PathBuf>,
     pub listeners: Vec<Listener>,
     pub sites: Vec<Site>,
     pub groups: Vec<Group>,
@@ -570,6 +572,9 @@ pub struct Settings {
     pub copies: Vec<CopyTo>,
     /// It finishes what it has begun, also once the visitor has left.
     pub app_finishes: bool,
+    /// What `held_request` and `ahead` say, if somebody has written it down.
+    pub hold_requests: Option<u64>,
+    pub hold_answers: Option<u64>,
 
     pub times: Times,
     pub logs: Vec<(usize, Option<Text>)>,
@@ -922,6 +927,8 @@ impl Default for Settings {
             ask: None,
             copies: Vec::new(),
             app_finishes: false,
+            hold_requests: None,
+            hold_answers: None,
             any: false,
             other_methods: None,
             internal: false,
@@ -943,6 +950,26 @@ impl Default for Settings {
             times: Times::default(),
             logs: Vec::new(),
         }
+    }
+}
+
+/// So much of a request or of an answer waits in memory for a slow visitor.
+pub const IN_MEMORY: u64 = 1 << 20;
+
+impl Settings {
+    /// An application gets a request once all of its body is here, up to this size. A script can do nothing before that. Others may
+    /// want to answer while a body comes in that nobody knows the length of.
+    pub fn held_request(&self, is_script: bool, has_length: bool) -> u64 {
+        self.hold_requests.unwrap_or(match (is_script || self.like_nginx, has_length) {
+            (true, _) => u64::MAX,
+            (false, true) => IN_MEMORY,
+            (false, false) => 0,
+        })
+    }
+
+    /// So much of an answer is taken off the application's hands if the visitor is slow.
+    pub fn ahead(&self) -> u64 {
+        self.hold_answers.unwrap_or(if self.like_nginx { 1 << 30 } else { IN_MEMORY })
     }
 }
 

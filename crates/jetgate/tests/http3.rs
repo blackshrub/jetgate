@@ -37,6 +37,8 @@ struct Client {
     answers: HashMap<StreamId, Answer>,
     /// What has come of each stream and is not a whole frame yet.
     rest: HashMap<StreamId, Vec<u8>>,
+    /// It takes what has come, so that more can come.
+    reads: bool,
     left: Option<ConnectionError>,
 }
 
@@ -74,7 +76,8 @@ impl Client {
         let (handle, quic) = endpoint.connect(Instant::now(), config, server.address, "site.test").unwrap();
         let (answers, rest) = (HashMap::new(), HashMap::new());
         let host = "site.test".to_owned();
-        let mut client = Self { socket: socket(), to: server.address, host, endpoint, handle, quic, answers, rest, left: None };
+        let mut client =
+            Self { socket: socket(), to: server.address, host, endpoint, handle, quic, answers, rest, reads: true, left: None };
         client.until(|client| !client.quic.is_handshaking());
         // Its control stream, with settings that say nothing.
         let control = client.quic.streams().open(Dir::Uni).unwrap();
@@ -120,7 +123,9 @@ impl Client {
         while let Some(stream) = self.quic.streams().accept(Dir::Uni) {
             self.rest.insert(stream, Vec::new());
         }
-        self.read();
+        if self.reads {
+            self.read();
+        }
     }
 
     fn read(&mut self) {
@@ -319,6 +324,24 @@ fn many_requests_share_a_connection() {
             })
             .collect();
         visitors.into_iter().for_each(|visitor| visitor.join().unwrap());
+    }
+}
+
+#[test]
+fn an_application_does_not_wait_for_a_visitor_over_http3() {
+    let (origin, notes) = large_answers();
+    let server = two_sites(&format!("app {}\nbuffer answers 100MB", origin.address), "respond 200", &[], true);
+    for path in ["/length", "/chunks"] {
+        let mut client = Client::new(&server);
+        client.reads = false;
+        let large = client.get(path);
+        client.until(|_| notes.has(&format!("{path} is done")));
+        client.reads = true;
+        // In parts, because each has only a while.
+        for part in 1..8 {
+            client.until(|client| client.answers[&large].is_over || client.answers[&large].body.len() > part * LARGE / 8);
+        }
+        assert!(client.answer(large).body == body(LARGE), "{path}");
     }
 }
 

@@ -9,7 +9,7 @@ use crate::{
     runtime::{Turn, here, sleep},
     server::{self, Counted},
     setup::Setup,
-    socket::{self, Socket, Source},
+    socket::{self, MUCH, Patience, Socket, Source},
 };
 use config::model::{self, REQUEST_HEAD};
 use std::{
@@ -195,6 +195,9 @@ impl Client {
                 if mem::take(&mut self.expects) {
                     self.socket.send(Part::fixed(CONTINUE), false).await?;
                 }
+                if !matches!(self.coming, Coming::Left(left) if left < MUCH) {
+                    self.socket.expect_much();
+                }
                 self.held = self.socket.receive().await?;
                 if self.held.is_empty() {
                     return Err(io::ErrorKind::UnexpectedEof.into());
@@ -316,13 +319,26 @@ impl Client {
         self.chunked.is_none() && !self.socket.is_secure()
     }
 
-    /// Sends the start of a long answer, and the rest right from the connection it comes from.
-    pub async fn pump(&mut self, mut head: Text, mut start: Part, from: &Socket, left: u64) -> io::Result<()> {
+    /// Sends the start of a long answer, and the rest right from the connection it comes from, which may be silent for so long. If the
+    /// client is too slow for somebody, this returns what is to be sent next.
+    pub async fn pump(
+        &mut self,
+        mut head: Text,
+        mut start: Part,
+        from: &Socket,
+        left: &mut u64,
+        silence: Duration,
+        patience: Option<&mut Patience>,
+    ) -> io::Result<Option<Part>> {
         self.end_head(&mut head);
-        self.sent = ((head.len() + start.len()) as u64 + left, head.len() as u64);
+        self.sent = ((head.len() + start.len()) as u64 + *left, head.len() as u64);
         start.prepend(&head);
         drop(head);
-        self.pour(start, Source::Socket(from), left).await
+        let rest = self.pour(start, Source::Socket(from), left, silence, patience).await?;
+        if let Some(rest) = &rest {
+            self.sent.0 -= *left + rest.len() as u64;
+        }
+        Ok(rest.map(Part::from))
     }
 
     /// Sends the head of an answer, and a part of a file.
@@ -331,7 +347,7 @@ impl Client {
         let left = range.end - range.start;
         self.sent = (head.len() as u64 + left, head.len() as u64);
         if !self.socket.is_secure() {
-            return self.pour(head.into(), Source::File(file, range.start), left).await;
+            return self.pour(head.into(), Source::File(file, range.start), &mut { left }, Duration::ZERO, None).await.map(|_| ());
         }
         let (mut at, mut head) = (range.start, Some(head));
         while at < range.end {
@@ -347,11 +363,18 @@ impl Client {
         Ok(())
     }
 
-    async fn pour(&mut self, start: Part, from: Source<'_>, left: u64) -> io::Result<()> {
+    async fn pour(
+        &mut self,
+        start: Part,
+        from: Source<'_>,
+        left: &mut u64,
+        silence: Duration,
+        patience: Option<&mut Patience>,
+    ) -> io::Result<Option<Text>> {
         self.socket.flush().await?;
         self.socket.send_now(start);
-        let time = self.times.send;
-        socket::pump(from, &self.socket, &mut Some(left), || limit(time)).await
+        let times = (silence, Duration::from_millis(self.times.send.into()));
+        socket::pump(from, &self.socket, left, times, patience).await
     }
 
     /// Writes what the client has to know about the connection, and the empty line.

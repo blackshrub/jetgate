@@ -6,7 +6,7 @@ use crate::{
     part::Part,
     runtime::{Bell, here, keep_text},
     server::{self, Counted},
-    socket::Socket,
+    socket::{MUCH, Socket},
     streams::{self, Carrier, Incoming, Stream},
 };
 use config::model::REQUEST_HEAD;
@@ -45,6 +45,8 @@ struct Shared {
     is_idle: Cell<bool>,
     /// The client was asked to leave.
     is_leaving: Cell<bool>,
+    /// A long body is about to come.
+    has_much: Cell<bool>,
 }
 
 /// Answers the requests of a client until it leaves. What it has said so far has come already.
@@ -57,6 +59,7 @@ pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Count
         crowd: RefCell::default(),
         is_idle: Cell::new(true),
         is_leaving: Cell::new(false),
+        has_much: Cell::new(false),
     });
     here().limit(times.idle.max(times.head));
     let result = shared.serve(&socket, &Rc::new(visitor), came, times.idle).await;
@@ -115,6 +118,9 @@ impl Shared {
                 (false, _) => here().unlimited(),
             }
         }
+        if self.has_much.take() {
+            socket.expect_much();
+        }
         socket.poll_receive()
     }
 
@@ -153,6 +159,9 @@ struct News<'a> {
 
 impl Handler for News<'_> {
     fn request(&mut self, number: u32, fields: Fields, length: Option<u64>, end: bool) {
+        if !end && length.is_none_or(|length| length >= MUCH) {
+            self.shared.has_much.set(true);
+        }
         let request = Incoming { fields, version: b"HTTP/2.0", length, is_whole: end };
         let stream = streams::start(self.shared.clone(), self.visitor.clone(), number.into(), request);
         self.shared.streams.borrow_mut().push((number, stream));

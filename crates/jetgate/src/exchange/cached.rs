@@ -1,32 +1,27 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Client, Plan, Read, Rest, Sender, Shape, Source, codings_for, conclude, fault, forward, is_replaced, prepare_as, send_smaller,
-    tell_forms, write_path,
+    Client, Plan, Read, Sender, Shape, codings_for, conclude, forward, is_replaced, prepare_as, send_smaller, tell_forms, write_path,
 };
 use crate::{
-    buffers::Kind,
     http::{self, Body, Head, write_field},
     known::{Known, bare},
     part::{Part, Text},
     reuse::Reused,
     route::Next,
-    runtime::{self, Bell, give_way, here},
+    runtime::{self, here},
     smaller::{LONGEST, Smaller, Whole, form_of_page, smallest},
 };
 use cache::{Ask, Coming, Fill, Found, KINDS, Look, More, Settings, Stale, Store, Stored, Which};
 use compress::{Coding, Codings, Then};
 use config::model::{App, To};
 use std::{
-    cell::{Cell, OnceCell, RefCell},
-    collections::VecDeque,
+    cell::{Cell, OnceCell},
     io::{self, ErrorKind, Write},
     rc::Rc,
     sync::Arc,
     time::Duration,
 };
 
-/// More of an answer than this does not wait for a slow visitor, unless it is kept anyway.
-const AHEAD: usize = 128 * 1024;
 /// Whoever has waited for this many others in vain asks the application itself.
 const VAIN: u32 = 2;
 
@@ -462,148 +457,6 @@ pub fn add(fill: &mut Option<Fill>, part: Part) -> Part {
         return part;
     }
     Part::shared(Rc::new(bytes), 0, length)
-}
-
-/// What has come for a visitor and is not on its way yet.
-#[derive(Default)]
-struct Queue {
-    parts: RefCell<VecDeque<Part>>,
-    waiting: Cell<usize>,
-    /// Whether the answer is complete, once nothing more comes, and otherwise what has broken it off.
-    end: Cell<Option<bool>>,
-    broken: Cell<Option<io::Error>>,
-    /// The visitor does not want more of it.
-    is_left: Cell<bool>,
-    filled: Bell,
-    emptied: Bell,
-}
-
-impl Queue {
-    fn put(&self, part: Part) {
-        if !part.is_empty() && !self.is_left.get() {
-            self.waiting.set(self.waiting.get() + part.len());
-            self.parts.borrow_mut().push_back(part);
-            self.filled.ring();
-        }
-    }
-
-    /// Whether `next` has something.
-    fn has_more(&self) -> bool {
-        self.end.get().is_some() || !self.parts.borrow().is_empty()
-    }
-
-    fn finish(&self, result: io::Result<()>) {
-        self.end.set(Some(result.is_ok()));
-        self.broken.set(result.err());
-        self.filled.ring();
-    }
-
-    /// The next part, and whether it is the last one. An error if the application has broken off.
-    fn next(&self) -> Option<io::Result<(Part, bool)>> {
-        let part = self.parts.borrow_mut().pop_front();
-        let is_last = self.end.get() == Some(true) && self.parts.borrow().is_empty();
-        match part {
-            Some(part) => {
-                self.waiting.set(self.waiting.get() - part.len());
-                self.emptied.ring();
-                Some(Ok((part, is_last)))
-            }
-            None if is_last => Some(Ok((Part::EMPTY, true))),
-            None => self.end.get().map(|_| Err(self.broken.take().unwrap_or_else(|| ErrorKind::UnexpectedEof.into()))),
-        }
-    }
-}
-
-/// The visitor's side of it.
-struct Taker(Rc<Queue>);
-
-impl Drop for Taker {
-    fn drop(&mut self) {
-        self.0.is_left.set(true);
-        self.0.parts.borrow_mut().clear();
-        self.0.emptied.ring();
-    }
-}
-
-/// Passes on a long answer while it goes into the store. The application does not have to wait for a slow visitor, and neither do others
-/// who want the same page.
-pub async fn pass_on(
-    client: &mut Client<'_>,
-    plan: &mut Plan<'_>,
-    source: Source,
-    fill: Fill,
-    mut sender: Sender,
-    first: Part,
-) -> io::Result<()> {
-    source.link.kind.set(Kind::Long);
-    let queue = Rc::new(Queue::default());
-    let taker = Taker(queue.clone());
-    if matches!(client, Client::Nobody) {
-        queue.is_left.set(true);
-        collect(source, fill, queue).await;
-        if let Some(e) = taker.0.broken.take() {
-            fault::cut(&plan.known, &e);
-        }
-        return Ok(());
-    }
-    here().spawn(collect(source, fill, queue));
-    let (mut part, mut is_last) = (first, false);
-    loop {
-        if !is_last && !sender.codings.is_empty() && !taker.0.has_more() {
-            // The other task may only need its turn.
-            give_way().await;
-        }
-        let then = if is_last {
-            Then::Nothing
-        } else if taker.0.has_more() {
-            Then::More
-        } else {
-            Then::Pause
-        };
-        if sender.send(client, &mut plan.known, part, then).await? {
-            return Ok(());
-        }
-        // The other task has a limit for the application.
-        here().unlimited();
-        (part, is_last) = taker.0.filled.wait(|| taker.0.next()).await?.inspect_err(|e| fault::cut(&plan.known, e))?;
-        plan.known.reply.size += part.len() as u64;
-    }
-}
-
-/// Takes an answer as fast as it comes, for the store and for the visitor.
-async fn collect(mut source: Source, fill: Fill, queue: Rc<Queue>) {
-    let (mut fill, mut left) = (Some(fill), None);
-    let mut result = Ok(false);
-    while let Ok(false) = result {
-        if fill.is_none() {
-            // It is not kept after all, so the visitor says how fast it goes.
-            here().unlimited();
-            let has_room = || (queue.is_left.get() || queue.waiting.get() <= AHEAD).then_some(());
-            if queue.emptied.wait(has_room).await.is_err() || queue.is_left.get() {
-                return;
-            }
-        }
-        if queue.is_left.get() && !matches!(source.rest, Rest::Left(_)) {
-            // Nobody knows whether it will ever end, so there is a limit once nobody listens.
-            let since = *left.get_or_insert_with(|| here().now());
-            if here().now() - since > source.time.as_millis() as u64 {
-                return;
-            }
-        }
-        result = source.next().await.map(|(part, is_last)| {
-            queue.put(add(&mut fill, part));
-            is_last
-        });
-    }
-    if let Ok(true) = result {
-        if let Some(fill) = fill.take() {
-            fill.commit(here().time());
-        }
-        source.give_back();
-    }
-    // Whoever waits for the page tries again before this visitor learns that it has broken off.
-    drop(fill);
-    queue.finish(result.map(|_| ()));
 }
 
 /// Fetches a page again while visitors still get the old one.

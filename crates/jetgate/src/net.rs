@@ -2,7 +2,7 @@
 use crate::datagram;
 use std::{
     fs::Permissions,
-    io::{self, PipeReader, PipeWriter},
+    io::{self, PipeReader, PipeWriter, Read},
     net::{SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
@@ -419,6 +419,11 @@ impl Pipe {
 
     pub fn drain(&self, to: RawFd, length: usize, more_follows: bool) -> io::Result<usize> {
         splice(self.exit.as_raw_fd(), None, to, length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
+    }
+
+    /// Takes this much out of it into memory. All of it has to be in there already.
+    pub fn take(&self, length: usize, into: &mut Vec<u8>) -> io::Result<()> {
+        Read::take(&self.exit, length as u64).read_to_end(into).map(|_| ())
     }
 }
 

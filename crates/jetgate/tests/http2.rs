@@ -209,6 +209,23 @@ fn an_answer_waits_until_the_client_has_room() {
 }
 
 #[test]
+fn an_application_does_not_wait_for_a_visitor_over_http2() {
+    let (origin, notes) = large_answers();
+    let server = Server::answering(&format!("app {}\nbuffer answers 100MB", origin.address), None);
+    for path in ["/length", "/chunks"] {
+        let mut client = Client::new(&server);
+        client.reads = false;
+        let large = client.get(path);
+        client.until(|client| client.answers[&large].body.len() == 65_535);
+        notes.wait(&format!("{path} is done"));
+        client.reads = true;
+        client.allow(0, 1 << 30);
+        client.allow(large, 1 << 30);
+        assert!(client.answer(large).body == body(LARGE), "{path}");
+    }
+}
+
+#[test]
 fn uploads_arrive_whole() {
     let (application, server) = start(None);
     let mut client = Client::new(&server);

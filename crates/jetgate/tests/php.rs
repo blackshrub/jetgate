@@ -1,7 +1,7 @@
 //! Checks the way to PHP and to other applications that speak FastCGI.
 mod common;
 
-use common::*;
+use common::{origin::*, *};
 use std::{
     fs,
     io::{BufReader, Read, Write},
@@ -40,18 +40,22 @@ struct Scripts {
     address: SocketAddr,
     told: Arc<Mutex<Vec<Told>>>,
     links: Arc<AtomicUsize>,
+    /// The names of those that have answered.
+    done: Notes,
 }
 
 impl Scripts {
     /// Every piece is sent by itself. An empty one is a pause.
     fn start(answer: impl Fn(&Told) -> Vec<Vec<u8>> + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let scripts = Self { address: listener.local_addr().unwrap(), told: Arc::default(), links: Arc::default() };
-        let (told, links, answer) = (scripts.told.clone(), scripts.links.clone(), Arc::new(answer));
+        let address = listener.local_addr().unwrap();
+        let scripts = Self { address, told: Arc::default(), links: Arc::default(), done: Notes::default() };
+        let (told, links, answer, done) = (scripts.told.clone(), scripts.links.clone(), Arc::new(answer), scripts.done.clone());
         thread::spawn(move || {
             for stream in listener.incoming() {
-                let (told, answer, link) = (told.clone(), answer.clone(), links.fetch_add(1, Ordering::Relaxed));
-                thread::spawn(move || serve(stream.unwrap(), link, &told, &*answer));
+                let (told, answer, done) = (told.clone(), answer.clone(), done.clone());
+                let link = links.fetch_add(1, Ordering::Relaxed);
+                thread::spawn(move || serve(stream.unwrap(), link, &told, &*answer, &done));
             }
         });
         scripts
@@ -66,7 +70,7 @@ impl Scripts {
     }
 }
 
-fn serve(mut stream: TcpStream, link: usize, all: &Mutex<Vec<Told>>, answer: &dyn Fn(&Told) -> Vec<Vec<u8>>) {
+fn serve(mut stream: TcpStream, link: usize, all: &Mutex<Vec<Told>>, answer: &dyn Fn(&Told) -> Vec<Vec<u8>>, done: &Notes) {
     let (mut told, mut params) = (Told { link, ..Told::default() }, Vec::new());
     let mut head = [0; 8];
     while stream.read_exact(&mut head).is_ok() && head[0] == 1 {
@@ -88,6 +92,7 @@ fn serve(mut stream: TcpStream, link: usize, all: &Mutex<Vec<Told>>, answer: &dy
                         return;
                     }
                 }
+                done.add(told.get("REQUEST_URI"));
                 if !told.keeps {
                     return;
                 }
@@ -314,6 +319,42 @@ fn a_script_gets_the_whole_body() {
 }
 
 #[test]
+fn a_script_never_waits_for_a_visitor() {
+    let scripts = Scripts::start(|told| {
+        let all = body(if told.get("REQUEST_METHOD") == "GET" { LARGE } else { 0 });
+        let text = format!("Content-Type: a/b\r\n\r\n{}", if all.is_empty() { told.body.len().to_string() } else { String::new() });
+        vec![[out(text), out(all), end(0)].concat()]
+    });
+    let server = site(&scripts, "", "upload 100MB\nbuffer answers 100MB");
+    // It hears of an upload once all of it is here, also of one that does not fit into memory.
+    let body = body(5_000_000);
+    for (line, sent) in [("Content-Length: 5000000", body.clone()), ("Transfer-Encoding: chunked", chunked(&body, 70_000))] {
+        let count = scripts.count();
+        let mut stream = server.connect();
+        let head = format!("POST /app.php HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\nContent-Type: a/b\r\n{line}\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let (first, second) = sent.split_at(4_000_000);
+        stream.write_all(first).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(scripts.count(), count, "{line}");
+        stream.write_all(second).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        assert_eq!(parts(&answer), (200, b"5000000".to_vec()), "{line}");
+        let told = scripts.last();
+        assert!(told.body == body && told.get("CONTENT_LENGTH") == "5000000", "{line}");
+    }
+    // It is done before somebody has read anything.
+    let mut stream = server.connect();
+    hold_little(&stream, libc::SO_RCVBUF);
+    stream.write_all(request("/app.php?large", "Connection: close\r\n").as_bytes()).unwrap();
+    scripts.done.wait("/app.php?large");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    assert!(parts(&answer) == (200, common::body(LARGE)));
+}
+
+#[test]
 fn connections_are_kept_only_if_wanted() {
     let scripts = Scripts::start(|told| match told.get("QUERY_STRING") {
         // It has something to do when the visitor has everything.
@@ -345,12 +386,13 @@ fn connections_are_kept_only_if_wanted() {
 fn nobody_waits_for_a_process_that_does_nothing() {
     // As PHP-FPM does it: a process belongs to one connection until that is closed.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let scripts = Scripts { address: listener.local_addr().unwrap(), told: Arc::default(), links: Arc::default() };
+    let address = listener.local_addr().unwrap();
+    let scripts = Scripts { address, told: Arc::default(), links: Arc::default(), done: Notes::default() };
     for _ in 0..2 {
         let (listener, told, links) = (listener.try_clone().unwrap(), scripts.told.clone(), scripts.links.clone());
         thread::spawn(move || {
             for stream in listener.incoming() {
-                serve(stream.unwrap(), links.fetch_add(1, Ordering::Relaxed), &told, &|_| page("hello"));
+                serve(stream.unwrap(), links.fetch_add(1, Ordering::Relaxed), &told, &|_| page("hello"), &Notes::default());
             }
         });
     }

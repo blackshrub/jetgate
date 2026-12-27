@@ -19,7 +19,7 @@ use crate::{
 };
 use cache::{Near, Store};
 use config::{
-    model::{self, Address, Answer, Area, Change, Config, Expires, Hosts, Otherwise, RuleSet, Settings, Site, Step, Times},
+    model::{self, Address, Answer, Area, Change, Config, Expires, Hosts, IN_MEMORY, Otherwise, RuleSet, Settings, Site, Step, Times},
     tree::At,
     value::{Piece, Text, Value},
 };
@@ -62,6 +62,8 @@ pub struct Live {
     pub machine: String,
     /// What the sites are called in the numbers of the server. Nothing if nobody wants to know those.
     pub names: Vec<String>,
+    /// The folder for what does not fit into memory.
+    pub temporary: Arc<Path>,
 }
 
 /// A firewall, and where its rules come from.
@@ -421,8 +423,10 @@ impl Live {
             let log = Log::open(path.clone(), config.formats[log.format].1.clone(), before.map_or(&[], |before| &before.logs));
             logs.push(log.map_err(|e| log::trouble(&path, &e))?);
         }
+        let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
         Ok(Self {
             config,
+            temporary,
             doors: Vec::new(),
             ports,
             firewalls,
@@ -450,6 +454,14 @@ impl Live {
             Some(base.join(whole))
         };
         blocks(&self.config).into_iter().filter_map(|(_, area)| folder(area)).collect()
+    }
+
+    /// Whether more may have to wait for a slow visitor than fits into memory.
+    pub fn needs_files(&self) -> bool {
+        blocks(&self.config).into_iter().any(|(_, Area { answer, settings, .. })| match answer {
+            Answer::App(app) => settings.ahead().max(settings.held_request(app.fcgi.is_some(), true)) > IN_MEMORY,
+            _ => false,
+        })
     }
 
     /// Gives the stores that go on from before the sizes that they have now.
