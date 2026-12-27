@@ -452,8 +452,10 @@ impl Group {
             let now = clock::now();
             let is_fine = |member: &Member| member.health.is_open(now) && member.has_room();
             let well = |is_backup: bool| all().filter(move |(_, member)| member.is_backup == is_backup && is_fine(member));
-            let Some(is_backup) = [false, true].into_iter().find(|&is_backup| well(is_backup).next().is_some()) else { break };
-            let (number, member) = self.pick(well(is_backup).collect(), key).ok_or(Refused::Nobody)?;
+            // One look, not two: another worker may take the last room between them.
+            let mut well = [false, true].into_iter().map(|is_backup| well(is_backup).collect::<Vec<_>>());
+            let Some(well) = well.find(|well| !well.is_empty()) else { break };
+            let (number, member) = self.pick(well, key).ok_or(Refused::Nobody)?;
             // Another worker may have been faster.
             let Some(busy) = Busy::new(member) else { continue };
             // If it was left out until now, one request finds out whether it is back. The others go elsewhere.
