@@ -241,16 +241,23 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
             let fix = Fix::Do("Delete one of these \"include\" lines.".to_owned());
             return Err(Problem::new(word.at, "these files include each other without end", fix));
         }
-        // A copy of the folder may lie somewhere else than its paths say.
+        let pattern = word.text.find(['*', '?', '[']);
+        let folder = pattern.and_then(|start| word.text[..start].rsplit_once('/')).map(|(folder, _)| folder);
         let mut found = glob::find(base, &word.text);
         let mut rest = word.text.trim_start_matches('/');
-        while found.is_empty() && word.text.starts_with('/') {
+        // A copy of the folder may lie somewhere else than its paths say. If the folder is there, it has no such files, and that is all.
+        let is_elsewhere = word.text.starts_with('/') && !folder.is_some_and(|folder| Path::new(folder).is_dir());
+        while found.is_empty() && is_elsewhere {
             let Some((_, shorter)) = rest.split_once('/') else { break };
+            // Without any folder, a pattern would find the file that it stands in.
+            if pattern.is_some() && !shorter.contains('/') {
+                break;
+            }
             rest = shorter;
             found = glob::find(base, rest);
         }
         let name = word.text.rsplit('/').next().unwrap_or("");
-        if found.is_empty() && !word.text.contains(['*', '?', '[']) && !STANDARD.contains(&name) {
+        if found.is_empty() && pattern.is_none() && !STANDARD.contains(&name) {
             return Err(crate::load::no_file(base, &word));
         }
         for path in found {
@@ -882,7 +889,13 @@ struct Translator<'a> {
 const SET_HEADERS: [&str; 2] = ["proxy_set_header", "grpc_set_header"];
 
 /// What `daemon on` asks for, and what happens instead.
-pub const STAYS: &str = "\"daemon on\" does nothing: jetgate stays in the foreground. In a service of systemd, write Type=notify";
+pub const STAYS: &str = "\"daemon on\" counts only if jetgate is called by the name nginx, angie or openresty. Otherwise it stays in the foreground: \
+in a service of systemd, write Type=notify";
+
+/// Whether these lines tell nginx to stay in the foreground.
+pub fn stays_in_front(lines: &[Line]) -> bool {
+    lines.iter().any(|line| line.name() == "daemon" && line.words.get(1).is_some_and(|word| word.text == "off"))
+}
 
 /// What "api" gives in Angie, and what is there in its place.
 const API: &str = "\"api\" gives JSON in Angie. Here it gives the numbers of jetgate, written for Prometheus and under names of their own";

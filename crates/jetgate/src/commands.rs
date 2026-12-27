@@ -3,10 +3,11 @@ use crate::{
     USUAL,
     control::Server,
     epoll, fail,
-    handover::Program,
+    handover::{Line, Program},
     keeper, log, net,
     rights::Rights,
     setup::{self, Live},
+    systemd,
 };
 use config::{
     model::Address,
@@ -231,6 +232,10 @@ pub struct Start {
     /// The folder that is shown because it has no configuration.
     pub shown: Option<String>,
     pub program: Program,
+    /// It was called as nginx is, and goes to the background as nginx does.
+    pub is_daemon: bool,
+    /// Who waits in the foreground until the server is ready.
+    pub caller: Option<Line>,
 }
 
 /// Does what the command line asks for. Only a start comes back from here.
@@ -262,10 +267,13 @@ pub fn run() -> Start {
     let place = asked.place();
     let mut found = place.read();
     if let Some(live) = found.prepare(false, None) {
+        // systemd wants to hear from the process that it has started, and a container ends with its first one.
+        let is_watched = systemd::is_there() || process::id() == 1;
+        let is_daemon = ["nginx", "angie", "openresty"].contains(&&*asked.name) && !found.checked.is_in_front && !is_watched;
         // Whoever has written "daemon on" waits for a prompt that does not come.
-        let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS);
+        let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS && !is_daemon && !is_watched);
         stays.into_iter().for_each(|note| eprintln!("{}: {}", found.checked.sources.place(note.at), note.text));
-        return Start { place, base: found.base, live, shown: found.shown, program };
+        return Start { place, base: found.base, live, shown: found.shown, program, is_daemon, caller: None };
     }
     fail(found.checked.report(&found.path, false).trim_end())
 }

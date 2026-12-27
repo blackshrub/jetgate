@@ -89,6 +89,10 @@ jetgate can be the first process of a container. `docker stop` gives visitors fi
 `docker exec NAME jetgate reload` works as everywhere else. Where the container may not use `io_uring`, jetgate uses `epoll`. There is
 nothing to set.
 
+In an image that starts nginx, put jetgate at `/usr/sbin/nginx`. Called nginx, angie or openresty, it goes to the background as soon as it
+is ready, as the start scripts in such an image expect. It stays in the foreground with `daemon off;` in the configuration or after `-g`,
+as the first process of a container, and in a service of systemd with `Type=notify`.
+
 ## Logs
 
 A program that moves the logs has to tell the server. In a file of logrotate:

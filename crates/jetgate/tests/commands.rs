@@ -3,8 +3,9 @@ mod common;
 
 use common::has;
 use std::{
-    fs,
-    io::{BufRead, BufReader},
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
     os::unix::fs::symlink,
     path::{Path, PathBuf},
     process::{self, Command, Output, Stdio},
@@ -199,10 +200,19 @@ fn it_answers_to_the_name_of_nginx() {
     symlink(env!("CARGO_BIN_EXE_jetgate"), &nginx).unwrap();
     let (_, _, errors) = folder.run_as(nginx.to_str().unwrap(), &["-t"]);
     assert!(["/etc/nginx/nginx.conf", "/usr/local/nginx/conf/nginx.conf"].iter().any(|path| errors.contains(path)), "{errors}");
-    // As its image for Docker starts it, and as a service of systemd does.
-    for (lines, stays) in [("daemon off;", false), ("daemon on; master_process on;", true)] {
-        let mut command = Command::new(&nginx);
-        let mut server = command.args(["-g", lines, "-c", "nginx.conf"]).current_dir(&folder.0).stderr(Stdio::piped()).spawn().unwrap();
+    // As its image for Docker starts it, as a service of systemd does, and by its own name.
+    let nginx = nginx.to_str().unwrap();
+    for (program, lines, is_service) in [
+        (nginx, "daemon off;", false),
+        (nginx, "daemon on; master_process on;", true),
+        (env!("CARGO_BIN_EXE_jetgate"), "daemon on; master_process on;", false),
+    ] {
+        let mut command = Command::new(program);
+        command.args(["-g", lines, "-c", "nginx.conf"]).current_dir(&folder.0).env_remove("NOTIFY_SOCKET").stderr(Stdio::piped());
+        if is_service {
+            command.env("NOTIFY_SOCKET", "@jetgate-test-where-nobody-listens");
+        }
+        let mut server = command.spawn().unwrap();
         let mut said = String::new();
         for line in BufReader::new(server.stderr.take().unwrap()).lines().map(Result::unwrap) {
             said += &(line + "\n");
@@ -210,11 +220,59 @@ fn it_answers_to_the_name_of_nginx() {
                 break;
             }
         }
+        assert!(server.try_wait().unwrap().is_none(), "{said}");
         server.kill().unwrap();
         server.wait().unwrap();
         has(&said, &["listening on 127.0.0.1:"]);
-        assert_eq!(said.contains("stays in the foreground"), stays, "{said}");
+        assert_eq!(said.contains("stays in the foreground"), program != nginx, "{said}");
     }
+}
+
+/// A server that is nobody's child, and still gone after the test.
+struct Background(i32);
+
+impl Drop for Background {
+    fn drop(&mut self) {
+        // SAFETY: the call takes no pointer.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
+#[test]
+fn called_as_nginx_it_goes_to_the_background() {
+    let folder = Folder::with(&[("nginx.conf", NGINX), ("more/site.conf", MORE), ("logs/other.log", "")]);
+    let [nginx, number, said] = ["nginx", "server.pid", "said"].map(|name| folder.0.join(name));
+    symlink(env!("CARGO_BIN_EXE_jetgate"), &nginx).unwrap();
+    let pid = format!("pid {};", number.display());
+    // The server goes on writing where its caller did. A pipe would stay open with it.
+    let call = || {
+        let mut command = Command::new(&nginx);
+        command.args(["-g", &pid, "-c", "nginx.conf"]).current_dir(&folder.0).env_remove("NOTIFY_SOCKET");
+        let end = command.stderr(File::create(&said).unwrap()).status().unwrap().code();
+        (end, fs::read_to_string(&said).unwrap())
+    };
+    let (end, text) = call();
+    assert_eq!(end, Some(0), "{text}");
+    let server = Background(fs::read_to_string(&number).unwrap().trim().parse().unwrap());
+    let address = text.split("listening on ").nth(1).and_then(|rest| rest.split_whitespace().next()).unwrap();
+    let mut visitor = TcpStream::connect(address).unwrap();
+    visitor.write_all(b"GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    visitor.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 204 "), "{answer}");
+    // No terminal can end it, and the scripts of a system find it by its name.
+    // SAFETY: the call takes no pointer.
+    assert_eq!(unsafe { libc::getsid(server.0) }, server.0);
+    assert_eq!(fs::read_to_string(format!("/proc/{}/comm", server.0)).unwrap(), "nginx\n");
+    drop(server);
+
+    // What keeps it from starting is said before the prompt comes back.
+    let other = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = other.local_addr().unwrap().to_string();
+    fs::write(folder.0.join("more/site.conf"), MORE.replace("127.0.0.1:0", &address)).unwrap();
+    let (end, text) = call();
+    assert_eq!(end, Some(1), "{text}");
+    has(&text, &[&address]);
 }
 
 #[test]
