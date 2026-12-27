@@ -202,6 +202,8 @@ struct Loader {
     ports: HashMap<(Address, bool), usize>,
     /// The addresses that a line with `listen` names.
     chosen: HashSet<Address>,
+    /// The site that is being read sends connections on, with no HTTP in them.
+    passes_on: bool,
     /// Only reads a line that is about to be offered to somebody.
     trial: bool,
     /// How many texts so far fill in a part that a pattern has found.
@@ -303,10 +305,16 @@ impl Loader {
             let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
             loader.config.issuers.push(Issuer { url, email: None, account: None });
         }
+        let (streams, sites): (Vec<&Line>, Vec<&Line>) =
+            sites.into_iter().partition(|line| line.words.iter().any(|word| opens(&word.text).is_some()));
         for line in &sites {
             loader.site(line, &base);
         }
-        if sites.is_empty() && loader.problems.is_empty() {
+        // They come last, because they have to know which ports have websites.
+        for line in &streams {
+            loader.stream(line, &base);
+        }
+        if sites.is_empty() && streams.is_empty() && loader.problems.is_empty() {
             let at = lines.first().map(Line::at).unwrap_or_default();
             let fix = Fix::Add("below".to_owned(), "example.com {\n    files /var/www\n}".to_owned());
             loader.problems.push(Problem::new(at, "there is no site here, so nobody would get an answer", fix));
@@ -316,6 +324,18 @@ impl Loader {
         if self.problems.is_empty() { Ok((self.config, self.notes)) } else { Err(self.problems) }
     }
 }
+
+/// Whether the connections to this name are sent on, and if so, whether jetgate opens their TLS.
+fn opens(name: &str) -> Option<bool> {
+    match &*name.split_once("://")?.0.to_ascii_lowercase() {
+        "tcp" => Some(false),
+        "tls" => Some(true),
+        _ => None,
+    }
+}
+
+/// The lines that hold in a site with `tcp://` or `tls://`.
+const STREAM: [&str; 10] = ["listen", "app", "app-proxy", "allow", "deny", "timeout", "idle", "log", "tls", "certificate"];
 
 /// The words of a line between its commas.
 fn items(words: &[Word]) -> impl Iterator<Item = &[Word]> {
@@ -421,11 +441,15 @@ impl Loader {
     fn reads(&self, words: &[Word], from: &Line) -> bool {
         let groups = self.config.groups.iter().map(|group| Group { name: group.name.clone(), ..Group::default() }).collect();
         let config = Config { groups, ..Config::default() };
-        let trial = Loader { trial: true, known: self.known.clone(), config, ..Loader::default() };
+        let trial = Loader { trial: true, passes_on: false, known: self.known.clone(), config, ..Loader::default() };
         let line = Line { words: words.to_vec(), block: from.block.clone(), remarks: Vec::new() };
         let is_top = LINES.iter().any(|(name, place, ..)| *name == line.name() && *place == Place::Top);
-        let mut site = Line::new(from.at(), ["example.com"]);
-        let mut inner = vec![Line::new(from.at(), ["files", "/var/www"])];
+        let mut site = Line::new(from.at(), [if self.passes_on { "tls://example.com" } else { "example.com" }]);
+        let mut inner = match self.passes_on {
+            true if line.name() == "app" => Vec::new(),
+            true => vec![Line::new(from.at(), ["app", "127.0.0.1:1"])],
+            false => vec![Line::new(from.at(), ["files", "/var/www"])],
+        };
         let mut all = Vec::new();
         if is_top {
             all.push(line)
@@ -441,6 +465,19 @@ impl Loader {
         let name = line.name();
         let elsewhere = ELSEWHERE.iter().find(|(other, _)| *other == name).map(|(_, own)| *own);
         let at = line.at();
+        let is_for_streams = |name: &str| LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Stream);
+        if !self.passes_on && is_for_streams(name) {
+            let text = format!("\"{name}\" is only for sites with tcp:// or tls://, which send connections on as they are");
+            let time = line.words.get(1).filter(|word| time(&word.text).is_some()).map_or("60s", |word| &word.text);
+            let fix = match name {
+                "idle" => Fix::Line(format!("timeout idle {time}")),
+                _ => {
+                    Fix::Do("Take this line out. The application of a website finds the visitor in the header X-Forwarded-For.".to_owned())
+                }
+            };
+            return self.wrong(at, text, fix);
+        }
+        let names = names.filter(|name| self.passes_on || !is_for_streams(name));
         if let Some(own) = crate::nginx::in_our_words(line).filter(|_| !self.trial) {
             let text = format!("\"{name}\" is a line of nginx. jetgate has other words for it");
             return self.wrong(at, text, Fix::Line(own));
@@ -661,6 +698,11 @@ impl Loader {
                 let own = as_written(&line.words, false);
                 let fix = Fix::Line(format!("example.com {{\n    {own}\n    files /var/www\n}}"));
                 self.wrong(line.at(), format!("\"{name}\" says something about one site, so it belongs into its block"), fix);
+            }
+            ("app-proxy" | "idle", _) => {
+                let own = as_written(&line.words, false);
+                let fix = Fix::Line(format!("tcp://turn.example.com {{\n    app 127.0.0.1:5349\n    {own}\n}}"));
+                self.wrong(line.at(), format!("\"{}\" says something about one site, so it belongs into its block", line.name()), fix);
             }
             _ if self.second(line, base, None) || self.setting(line, &mut base.settings) => {}
             _ => {
@@ -945,10 +987,10 @@ impl Loader {
             return Some(host);
         }
         let text = word.text.to_lowercase();
-        let rest = if let Some(rest) = text.strip_prefix("https://") {
+        let rest = if let Some(rest) = text.strip_prefix("https://").or_else(|| text.strip_prefix("tls://")) {
             host.tls = Some(true);
             rest
-        } else if let Some(rest) = text.strip_prefix("http://") {
+        } else if let Some(rest) = text.strip_prefix("http://").or_else(|| text.strip_prefix("tcp://")) {
             host.tls = Some(false);
             rest
         } else {
@@ -1004,23 +1046,7 @@ impl Loader {
                 }
                 "certificate" => self.certificate(line, &mut draft),
                 "certificates" => self.certificates(line),
-                "tls" => {
-                    let is_safe = |word: &&Word| word.text == "quantum-safe";
-                    let (safe, versions): (Vec<_>, Vec<_>) = line.words[1..].iter().partition(is_safe);
-                    let versions: Vec<_> = versions.iter().map(|word| version(&word.text)).collect();
-                    match (safe.first(), versions.iter().flatten().min(), versions.iter().flatten().max()) {
-                        _ if versions.contains(&None) => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
-                        (Some(_), None | Some(Version::V13), _) => {
-                            (draft.tls.oldest, draft.tls.newest, draft.tls.quantum_safe) = (Version::V13, Version::V13, true);
-                        }
-                        (Some(word), ..) => {
-                            let text = "TLS 1.2 has no key exchange that is safe from quantum computers";
-                            self.wrong(word.at, text, Fix::Line("tls quantum-safe".to_owned()));
-                        }
-                        (None, Some(&oldest), Some(&newest)) => (draft.tls.oldest, draft.tls.newest) = (oldest, newest),
-                        _ => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
-                    }
-                }
+                "tls" => self.tls(line, &mut draft),
                 "http3" => match &line.words[1..] {
                     [word] if matches!(&*word.text, "on" | "off") => draft.tls.http3 = word.text == "on",
                     words => self.needs(line, words.last(), "on or off").unwrap_or_default(),
@@ -1065,7 +1091,7 @@ impl Loader {
         for word in line.words[1..].iter().filter(|word| !matches!(&*word.text, "tls" | "proxy" | "default")) {
             found = true;
             let is_port = word.text.trim_start_matches(':').parse::<u16>();
-            let addresses = match (is_port, address(&word.text, Some(if tls { 443 } else { 80 }))) {
+            let addresses = match (is_port, address(&word.text, Some(if tls || self.passes_on { 443 } else { 80 }))) {
                 (Ok(port), _) => vec![Address::Ip(IpAddr::from([0; 4]), port), Address::Ip(IpAddr::from([0u16; 8]), port)],
                 (_, Some(address @ (Address::Ip(..) | Address::Unix(_)))) => vec![address],
                 _ => match lost(&word.text) {
@@ -1077,6 +1103,24 @@ impl Loader {
         }
         if !found {
             self.needs::<()>(line, None, "a port or an address");
+        }
+    }
+
+    fn tls(&mut self, line: &Line, draft: &mut Draft) {
+        let is_safe = |word: &&Word| word.text == "quantum-safe";
+        let (safe, versions): (Vec<_>, Vec<_>) = line.words[1..].iter().partition(is_safe);
+        let versions: Vec<_> = versions.iter().map(|word| version(&word.text)).collect();
+        match (safe.first(), versions.iter().flatten().min(), versions.iter().flatten().max()) {
+            _ if versions.contains(&None) => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
+            (Some(_), None | Some(Version::V13), _) => {
+                (draft.tls.oldest, draft.tls.newest, draft.tls.quantum_safe) = (Version::V13, Version::V13, true);
+            }
+            (Some(word), ..) => {
+                let text = "TLS 1.2 has no key exchange that is safe from quantum computers";
+                self.wrong(word.at, text, Fix::Line("tls quantum-safe".to_owned()));
+            }
+            (None, Some(&oldest), Some(&newest)) => (draft.tls.oldest, draft.tls.newest) = (oldest, newest),
+            _ => self.needs(line, None, "1.2 or 1.3 or both").unwrap_or_default(),
         }
     }
 
@@ -1126,40 +1170,20 @@ impl Loader {
         }
         let with_tls = ports.iter().any(|(_, tls, ..)| *tls);
         if with_tls && (!draft.has_certificate || draft.renews.is_some()) {
-            let names: Vec<String> = hosts.iter().filter(|host| is_public(&host.name)).map(|host| host.name.clone()).collect();
-            let files = match std::mem::take(&mut draft.tls.certificate) {
-                Certificate::Files(files) => files,
-                _ => Vec::new(),
-            };
-            // Whoever wants a certificate for a star has to change the DNS of the domain, and jetgate cannot do that.
             let star = ports.iter().find(|(_, tls, .., host)| *tls && host.name.starts_with("*.")).map(|(.., host)| *host);
-            let out_of_reach = star.or_else(|| hosts.iter().find(|_| names.is_empty()));
-            if let (Some(at), Some(host)) = (draft.renews, out_of_reach) {
-                let name = if host.name.is_empty() { "a site without a name" } else { &host.name };
-                let text = format!("jetgate cannot get the next certificate for {name} by itself");
-                let fix = "Leave out \"renew\", and let the program that made this certificate go on renewing it.";
-                self.wrong(at, text, Fix::Do(fix.to_owned()));
-            } else if names.is_empty() {
-                let name = hosts.first().map_or("example", |host| &*host.name).trim_start_matches("*.");
-                let name = if name.is_empty() { "example.com" } else { name };
-                let text = "this site needs a certificate of its own. Nobody gives one for names that are not public";
-                let own = format!("certificate /etc/ssl/{name}.pem /etc/ssl/{name}.key");
-                let place = format!("to the site, or write http://{name} to do without");
-                self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
-            } else if let Some(host) = star {
-                let (name, base) = (&host.name, host.name.trim_start_matches("*."));
-                let text = format!("jetgate cannot get a certificate for {name} by itself. A name with a star takes a change in the DNS");
-                let own = format!("certificate /etc/ssl/{base}.pem /etc/ssl/{base}.key");
-                let place = format!("to the site, or write each name in place of the star, such as www.{base}");
-                self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
-            }
-            draft.tls.certificate = Certificate::Automatic { issuer: self.config.issuers.len() - 1, names, files };
+            self.automatic(line, &hosts.iter().collect::<Vec<_>>(), star, draft);
         }
         for (address, tls, proxy, to_https, default, host) in ports {
             let next = self.config.listeners.len();
             let number = *self.ports.entry((address.clone(), false)).or_insert(next);
             if number == next {
-                self.config.listeners.push(Listener { address: address.clone(), tls, proxy, hosts: Hosts::default() });
+                self.config.listeners.push(Listener {
+                    address: address.clone(),
+                    tls,
+                    proxy,
+                    hosts: Hosts::default(),
+                    streams: Streams::default(),
+                });
             }
             let listener = &self.config.listeners[number];
             if listener.tls != tls || listener.proxy != proxy {
@@ -1211,16 +1235,356 @@ impl Loader {
         }
     }
 
+    /// Lets jetgate get the certificate of a site by itself. `star` is a name that it can get none for: whoever wants one for a star has
+    /// to change the DNS of the domain, and jetgate cannot do that.
+    fn automatic(&mut self, line: &Line, hosts: &[&Host], star: Option<&Host>, draft: &mut Draft) {
+        let names: Vec<String> = hosts.iter().filter(|host| is_public(&host.name)).map(|host| host.name.clone()).collect();
+        let files = match std::mem::take(&mut draft.tls.certificate) {
+            Certificate::Files(files) => files,
+            _ => Vec::new(),
+        };
+        let out_of_reach = star.or_else(|| hosts.first().copied().filter(|_| names.is_empty()));
+        if let (Some(at), Some(host)) = (draft.renews, out_of_reach) {
+            let name = if host.name.is_empty() { "a site without a name" } else { &host.name };
+            let text = format!("jetgate cannot get the next certificate for {name} by itself");
+            let fix = "Leave out \"renew\", and let the program that made this certificate go on renewing it.";
+            self.wrong(at, text, Fix::Do(fix.to_owned()));
+        } else if names.is_empty() {
+            let name = hosts.first().map_or("example", |host| &*host.name).trim_start_matches("*.");
+            let name = if name.is_empty() { "example.com" } else { name };
+            let text = "this site needs a certificate of its own. Nobody gives one for names that are not public";
+            let own = format!("certificate /etc/ssl/{name}.pem /etc/ssl/{name}.key");
+            let without = if self.passes_on { "tcp" } else { "http" };
+            let place = format!("to the site, or write {without}://{name} to do without");
+            self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
+        } else if let Some(host) = star {
+            let (name, base) = (&host.name, host.name.trim_start_matches("*."));
+            let text = format!("jetgate cannot get a certificate for {name} by itself. A name with a star takes a change in the DNS");
+            let own = format!("certificate /etc/ssl/{base}.pem /etc/ssl/{base}.key");
+            let place = format!("to the site, or write each name in place of the star, such as www.{base}");
+            self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
+        }
+        draft.tls.certificate = Certificate::Automatic { issuer: self.config.issuers.len() - 1, names, files };
+    }
+
+    /// A name in the head of a site with `tcp://` or `tls://`. It is compared with the one in the greeting of TLS.
+    fn greeted(&mut self, word: &Word) -> Option<Host> {
+        if opens(&word.text).is_none() {
+            let text = format!("\"{}\" is a website, and other names of this block send connections on as they are", word.text);
+            self.wrong(word.at, text, Fix::Do("Give the website a block of its own. The two have different lines.".to_owned()));
+            return None;
+        }
+        let (scheme, bare) = word.text.split_once("://")?;
+        if bare.is_empty() || bare.parse::<u16>().is_ok() {
+            let text = if bare.is_empty() { "a name or a port has to follow here" } else { "a port has a colon before it" };
+            self.wrong(word.at, text, Fix::Here(format!("{scheme}://:{}", if bare.is_empty() { "3306" } else { bare })));
+            return None;
+        }
+        let host = self.host(word)?;
+        if let Ok(ip) = host.name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+            let port = host.port.unwrap_or(443);
+            let text = "the greeting of TLS never asks for an address, so nobody would get here";
+            let right = format!("{scheme}://:{port} {{\n    listen {}\n    ...\n}}", Address::Ip(ip, port));
+            self.wrong(word.at, text, Fix::Line(right));
+            return None;
+        }
+        if host.name.ends_with('*') {
+            let text = "with tcp:// and tls://, a star may only stand at the beginning of a name";
+            self.wrong(word.at, text, Fix::Here(format!("{scheme}://*.example.com")));
+            return None;
+        }
+        Some(host)
+    }
+
+    /// Reads a site with `tcp://` or `tls://`. Nobody looks into its connections, so only a few lines hold there.
+    fn stream(&mut self, line: &Line, base: &Base) {
+        let before = self.problems.len();
+        let hosts: Vec<Host> = line.words.iter().filter_map(|word| self.greeted(word)).collect();
+        let has_tls = line.words.iter().any(|word| opens(&word.text) == Some(true));
+        let (mut draft, mut app, mut has_log) = (Draft::default(), None, false);
+        let mut stream = Stream {
+            at: line.at(),
+            names: Vec::new(),
+            tls: None,
+            app: 0,
+            app_proxy: None,
+            connect: base.settings.times.connect,
+            idle: Duration::from_secs(3600),
+            access: Access::new(),
+            logs: Vec::new(),
+        };
+        self.passes_on = true;
+        for own in line.block.iter().flatten() {
+            if self.has_too_many(own) || self.has_lost_block(own, line) {
+                continue;
+            }
+            let words = &own.words[1..];
+            let first = words.first();
+            match own.name() {
+                "listen" | "tls" | "certificate" if !has_tls && self.wants_tls(own, line) => {}
+                "listen" => self.listen(own, &mut draft),
+                "tls" => self.tls(own, &mut draft),
+                "certificate" if first.is_some_and(|word| word.text == "off") => {
+                    let text = "with tls://, jetgate opens TLS, and it cannot do that without a certificate";
+                    let fix = "Take this line out. Or write tcp:// in the head, and the connections go on as they came.";
+                    self.wrong(own.at(), text, Fix::Do(fix.to_owned()));
+                }
+                "certificate" => self.certificate(own, &mut draft),
+                "app" if app.is_some() => {
+                    let text = "\"app\" stands in this site twice, so nobody knows where the connections go";
+                    let fix = "Write all addresses behind one \"app\", with a comma between them.";
+                    self.wrong(own.at(), text, Fix::Do(fix.to_owned()));
+                }
+                "app" => app = self.passed_to(own),
+                "allow" | "deny" => self.access(own, own.name() == "allow", &mut stream.access),
+                "app-proxy" => match first.map(|word| &*word.text) {
+                    Some("v1") => stream.app_proxy = Some(ProxyProtocol::V1),
+                    Some("v2") => stream.app_proxy = Some(ProxyProtocol::V2),
+                    _ => self.needs(own, first, "v1 or v2").unwrap_or_default(),
+                },
+                "idle" => match first.and_then(|word| time(&word.text)).filter(|time| !time.is_zero()) {
+                    Some(time) => stream.idle = time,
+                    None => self.needs(own, first, "a time, such as 1h").unwrap_or_default(),
+                },
+                "timeout" if first.is_some_and(|word| word.text == "connect") => stream.connect = self.time_of(own, words.get(1)),
+                "log" => {
+                    has_log = true;
+                    match words {
+                        [word] if matches!(&*word.text, "off" | "none") && !word.quoted => stream.logs.clear(),
+                        [file] => stream.logs.push(PathBuf::from(&file.text)),
+                        [file, more, ..] => {
+                            let text = "a log of connections has lines of its own form, because there are no requests in it";
+                            self.wrong(more.at, text, Fix::Line(format!("log {}", file.text)));
+                        }
+                        [] => self.needs(own, None, "a file").unwrap_or_default(),
+                    }
+                }
+                _ => self.needs_http(own, line),
+            }
+        }
+        if app.is_none() && self.problems.len() == before {
+            let fix = Fix::Add("to the site".to_owned(), "    app 127.0.0.1:5349".to_owned());
+            self.wrong(line.at(), "nobody knows where the connections of this site go", fix);
+        }
+        if !has_log && !base.settings.logs.is_empty() {
+            let text = "the log above the sites has a line for every request, and a site with tcp:// or tls:// has no requests";
+            let fix = Fix::Do("Give it a log of its own, such as: log /var/log/jetgate/connections.log".to_owned());
+            self.notes.push(Problem::new(line.at(), text, fix));
+        }
+        match stream.access.is_empty() {
+            true => stream.access = base.settings.access.clone(),
+            false => close(&mut stream.access),
+        }
+        // A block may have both kinds of names, such as the port of an application with TLS and the one without.
+        for tls in [false, true] {
+            let own: Vec<&Host> = hosts.iter().filter(|host| host.tls == Some(tls)).collect();
+            let Some(app) = app.filter(|_| !own.is_empty()) else { continue };
+            if tls && (!draft.has_certificate || draft.renews.is_some()) {
+                let star = own.iter().find(|host| host.name.starts_with("*.")).copied();
+                self.automatic(line, &own, star, &mut draft);
+            }
+            self.open_streams(&own, tls, &draft, self.config.streams.len());
+            let names = line.words.iter().filter(|word| opens(&word.text) == Some(tls)).map(|word| word.text.clone()).collect();
+            self.config.streams.push(Stream { names, app, tls: tls.then(|| draft.tls.clone()), ..stream.clone() });
+        }
+        self.passes_on = false;
+    }
+
+    /// Says that a site with `tcp://` leaves TLS to the application, if a line wants it.
+    fn wants_tls(&mut self, line: &Line, title: &Line) -> bool {
+        let word = line.words.iter().find(|word| matches!(&*word.text, "tls" | "certificate"));
+        let Some(word) = word else { return false };
+        let text = "with tcp:// the connections go on as they came, so the application opens TLS and has the certificate";
+        let head = title.name().replacen("tcp", "tls", 1);
+        let fix = format!("Take \"{}\" out. Or write {head} in the head of the site, and jetgate opens TLS.", word.text);
+        self.wrong(word.at, text, Fix::Do(fix));
+        true
+    }
+
+    /// The group that gets the connections of a site. Nothing in `app` may need a request here.
+    fn passed_to(&mut self, line: &Line) -> Option<usize> {
+        let words = &line.words[1..];
+        if words.is_empty() {
+            return self.needs(line, None, "an address");
+        }
+        for word in words {
+            let (scheme, rest) = word.text.split_once("://").unwrap_or(("", &word.text));
+            let is_socket = rest.starts_with('/') || rest.starts_with("unix:");
+            let bare = if is_socket { rest } else { rest.split('/').next().unwrap_or(rest) };
+            let port = match scheme {
+                "https" if !bare.contains(':') => ":443",
+                "http" if !bare.contains(':') => ":80",
+                _ => "",
+            };
+            if word.text.contains('{') {
+                let text = format!("no request is read here that could fill in \"{}\"", word.text);
+                self.wrong(word.at, text, Fix::Here("127.0.0.1:5349".to_owned()));
+                return None;
+            }
+            if bare.len() < word.text.len() {
+                let text = "the connections go on as they are, so only an address and a port may stand here";
+                self.wrong(word.at, text, Fix::Here(format!("{bare}{port}")));
+                return None;
+            }
+        }
+        let (To::Group(number), ..) = self.target(line, words)? else { return None };
+        let group = &self.config.groups[number];
+        let (text, fix) = if group.check.as_ref().is_some_and(|check| check.path.is_some()) {
+            let text = format!("the group \"{}\" is checked with a path, and that needs HTTP", group.name);
+            (text, "Write \"check\" without a path in the group. A connection is enough then.")
+        } else if let Pick::By(by) = &group.pick
+            && by.to_string() != "{client}"
+        {
+            let text = format!("the group \"{}\" picks by {by}, and no request is read here that has it", group.name);
+            (text, "Write \"pick by {client}\" in the group, or make another group for this site.")
+        } else {
+            return Some(number);
+        };
+        self.wrong(line.words[1].at, text, Fix::Do(fix.to_owned()));
+        None
+    }
+
+    /// What to say about a line that means nothing where nobody looks into the connections.
+    fn needs_http(&mut self, line: &Line, title: &Line) {
+        let (name, at, head) = (line.name(), line.at(), title.name());
+        let (scheme, bare) = head.split_once("://").unwrap_or(("tcp", head));
+        let place = LINES.iter().find(|(known, ..)| *known == name).map(|(_, place, ..)| *place);
+        let is_path = name.starts_with(['/', '~', '@', '*', '=', '^']);
+        if place == Some(Place::Top) {
+            let text = format!("\"{name}\" holds for the whole server, so it does not belong to one site");
+            return self.wrong(at, text, Fix::Do("Move this line out of the block, to the beginning of the file.".to_owned()));
+        }
+        if place.is_none() && !is_path {
+            return self.unknown(line, STREAM.into_iter());
+        }
+        let missing = match name {
+            "limit" => Some("Take this line out. Who may come at all is said with \"allow\" and \"deny\"."),
+            "tls-ciphers" | "client-certificates" => {
+                Some("Take this line out. Or write tcp:// in the head, and let the application open TLS and see to this.")
+            }
+            _ => None,
+        };
+        if let Some(fix) = missing {
+            let text = format!("\"{name}\" does not work with {scheme}:// yet");
+            return self.wrong(at, text, Fix::Do(fix.to_owned()));
+        }
+        let what = line.words.get(1).map_or("", |word| &word.text);
+        let time = line.words.get(2).filter(|word| time(&word.text).is_some()).map_or("1h", |word| &word.text);
+        let fix = match (name, what) {
+            ("timeout", "idle") => Fix::Line(format!("idle {time}")),
+            ("app-header", _) => Fix::Line("app-proxy v2".to_owned()),
+            _ => {
+                let website = if bare.starts_with(':') { format!("example.com{bare}") } else { bare.to_owned() };
+                Fix::Do(format!("Take this out. Or make it a website, if HTTP is spoken here: write {website} in place of {head}."))
+            }
+        };
+        let shown = match name {
+            _ if is_path => format!("\"{name}\" is a path. Paths need"),
+            "timeout" => format!("\"timeout {what}\" needs"),
+            _ => format!("\"{name}\" needs"),
+        };
+        self.wrong(at, format!("{shown} HTTP, and with {scheme}:// nobody looks into the connections"), fix);
+    }
+
+    /// Tells the ports which connections go on to a site. Their websites are known by now.
+    fn open_streams(&mut self, hosts: &[&Host], tls: bool, draft: &Draft, stream: usize) {
+        self.chosen.extend(draft.listens.iter().map(|(address, ..)| address.clone()));
+        for host in hosts {
+            let port = host.port.unwrap_or(443);
+            let everywhere = [IpAddr::from([0; 4]), IpAddr::from([0u16; 8])].map(|ip| (Address::Ip(ip, port), false, false, false));
+            let ports = if draft.listens.is_empty() { &everywhere[..] } else { &draft.listens };
+            for (address, _, proxy, default) in ports {
+                let next = self.config.listeners.len();
+                let number = *self.ports.entry((address.clone(), false)).or_insert(next);
+                if number == next {
+                    let (hosts, streams) = (Hosts::default(), Streams::default());
+                    self.config.listeners.push(Listener { address: address.clone(), tls, proxy: *proxy, hosts, streams });
+                }
+                let gets_all = *default || host.name.is_empty();
+                let listener = &mut self.config.listeners[number];
+                // A website that only sends people to HTTPS must not take a port away.
+                let only_sends = listener.hosts.first.is_some() && listener.hosts.all().all(|target| target.to_https);
+                if only_sends && (gets_all || tls || listener.proxy != *proxy) {
+                    (listener.hosts, listener.tls, listener.proxy) = (Hosts::default(), tls, *proxy);
+                    let text = format!("this site has port {port}, so nobody who comes with http:// is sent to https:// there");
+                    if !self.notes.iter().any(|note| note.text == text) {
+                        let fix = Fix::Do("Give this site another port if they should be.".to_owned());
+                        self.notes.push(Problem::new(host.at, text, fix));
+                    }
+                }
+                if let Some((text, fix, see)) = self.collision(number, host, tls, *proxy, gets_all, stream) {
+                    self.problems.push(Problem { see: Some(see), ..Problem::new(host.at, text, Fix::Do(fix.to_owned())) });
+                    return;
+                }
+                let listener = &mut self.config.listeners[number];
+                listener.tls |= tls;
+                let streams = &mut listener.streams;
+                if gets_all {
+                    streams.other = Some(stream);
+                }
+                if let Some(end) = host.name.strip_prefix('*') {
+                    streams.ends.push((end.to_owned(), stream));
+                    streams.ends.sort_by_key(|(end, _)| std::cmp::Reverse(end.len()));
+                } else if !host.name.is_empty() {
+                    streams.exact.insert(host.name.clone(), stream);
+                }
+            }
+        }
+    }
+
+    /// Why a port cannot send these connections on, what to do about it, and the site that is in the way.
+    fn collision(&self, port: usize, host: &Host, tls: bool, proxy: bool, all: bool, own: usize) -> Option<(String, &'static str, At)> {
+        const APART: &str = "Give one of them another port, or write the same words behind \"listen\" in both.";
+        let Listener { hosts, streams, .. } = &self.config.listeners[port];
+        let website = |target: Target| self.config.sites[target.site].at;
+        let stream = |&number: &usize| self.config.streams.get(number).map(|stream| stream.at);
+        let any_stream = streams.exact.values().chain(streams.ends.iter().map(|(_, number)| number)).chain(&streams.other).find_map(stream);
+        let end = host.name.strip_prefix('*');
+        let site = hosts.any().map(website);
+        if let Some(see) = site.or(any_stream).filter(|_| self.config.listeners[port].proxy != proxy) {
+            let with = if proxy { "without" } else { "with" };
+            return Some((format!("another site uses this port {with} the PROXY protocol"), APART, see));
+        }
+        if let Some(see) = site.filter(|_| tls && !self.config.listeners[port].tls) {
+            return Some(("another site uses this port without TLS".to_owned(), APART, see));
+        }
+        if let Some(see) = site.filter(|_| all) {
+            let text = "this port has websites too, so not everybody who comes there can be sent on".to_owned();
+            let fix = "Write a name in the head, such as tcp://turn.example.com, and only those who ask for it are sent on. Or take another port.";
+            return Some((text, fix, see));
+        }
+        let same = match end {
+            Some(end) => hosts.ends.iter().find(|(other, _)| other == end).map(|(_, target)| *target),
+            None => hosts.exact.get(&host.name).copied(),
+        };
+        if let Some(target) = same.filter(|target| !target.to_https) {
+            let text = format!("\"{}\" is a website on this port as well, and only one of them can have the name", host.name);
+            return Some((text, "Give one of them another name or another port.", website(target)));
+        }
+        let same = match end {
+            Some(end) => streams.ends.iter().find(|(other, _)| other == end).map(|(_, number)| number),
+            None => streams.exact.get(&host.name),
+        };
+        let taken = same.or(streams.other.as_ref().filter(|_| all)).filter(|number| **number != own);
+        let text = match same {
+            Some(_) => format!("\"{}\" is sent on by another site on this port already", host.name),
+            None => "another site gets everybody on this port already".to_owned(),
+        };
+        let fix = "Write the addresses of both behind one \"app\", or give this one another name or another port.";
+        taken.and_then(stream).map(|see| (text, fix, see))
+    }
+
     /// A port whose sites have names that only this machine can mean is not opened for others.
     fn stay_inside(&mut self) {
         let is_loopback = |name: &str| name.trim_start_matches('[').trim_end_matches(']').parse().is_ok_and(|ip: IpAddr| ip.is_loopback());
         let is_ours = |name: &String| name == "localhost" || name.ends_with(".localhost") || is_loopback(name);
         let taken: HashSet<Address> = self.config.listeners.iter().map(|listener| listener.address.clone()).collect();
-        for Listener { address, hosts, .. } in &mut self.config.listeners {
+        for Listener { address, hosts, streams, .. } in &mut self.config.listeners {
             let Address::Ip(ip, port) = *address else { continue };
             let inside = Address::Ip(if ip.is_ipv4() { [127, 0, 0, 1].into() } else { std::net::Ipv6Addr::LOCALHOST.into() }, port);
             let are_ours = hosts.exact.keys().all(is_ours) && hosts.ends.iter().all(|(end, _)| is_ours(end));
-            let are_all = hosts.other.is_none() && hosts.starts.is_empty() && hosts.patterns.is_empty();
+            let are_ours = are_ours && streams.exact.keys().all(is_ours) && streams.ends.iter().all(|(end, _)| is_ours(end));
+            let are_all = streams.other.is_none() && hosts.other.is_none() && hosts.starts.is_empty() && hosts.patterns.is_empty();
             if ip.is_unspecified() && are_ours && are_all && !self.chosen.contains(address) && !taken.contains(&inside) {
                 *address = inside;
             }
@@ -2694,6 +3058,7 @@ mod tests {
             let mut sources = crate::tree::Sources::default();
             let whole = match place {
                 Place::Top => format!("{text} nonsense\nexample.com files /var/www"),
+                Place::Stream => format!("tcp://example.com {{\napp 1\n{text} nonsense\n}}"),
                 _ => format!("example.com {{\nfiles /var/www\n{text} nonsense\n}}"),
             };
             let file = sources.add(Path::new("x"), whole);
@@ -2740,6 +3105,7 @@ mod tests {
             let mut sources = crate::tree::Sources::default();
             let whole = match place {
                 Place::Top => format!("{text}\nexample.com files /var/www"),
+                Place::Stream => format!("tcp://example.com {{\napp 1\n{text}\n}}"),
                 _ if text.starts_with("files") => format!("example.com {{\n{text}\n}}"),
                 _ => format!("example.com {{\nfiles /var/www\n{text}\n}}"),
             };

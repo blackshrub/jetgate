@@ -26,6 +26,8 @@ pub struct Config {
     pub temporary: Option<PathBuf>,
     pub listeners: Vec<Listener>,
     pub sites: Vec<Site>,
+    /// Sites with `tcp://` or `tls://` in their head.
+    pub streams: Vec<Stream>,
     pub groups: Vec<Group>,
     /// Counters that limits use.
     pub counters: Vec<Counter>,
@@ -51,6 +53,49 @@ pub struct Listener {
     /// Another server in front says who the client is, with the PROXY protocol.
     pub proxy: bool,
     pub hosts: Hosts,
+    /// The names whose connections are sent on, beside those of the websites.
+    pub streams: Streams,
+}
+
+/// Which connections are sent on, by the name in their TLS greeting. The numbers are places in `Config::streams`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Streams {
+    pub exact: HashMap<String, usize>,
+    /// `*.example.com` without the star, the longest first.
+    pub ends: Vec<(String, usize)>,
+    /// Who gets everybody else. Such a port has no websites.
+    pub other: Option<usize>,
+}
+
+impl Streams {
+    pub fn is_empty(&self) -> bool {
+        !self.has_names() && self.other.is_none()
+    }
+
+    /// Whether somebody has to read the greeting to know where a connection goes.
+    pub fn has_names(&self) -> bool {
+        !self.exact.is_empty() || !self.ends.is_empty()
+    }
+}
+
+impl Listener {
+    /// The stream for the name in a greeting, in small letters, or for a connection without a name. If there is none, the connection
+    /// is for the websites of this port, and if there are none either, for nobody.
+    pub fn stream(&self, name: Option<&str>) -> Option<usize> {
+        let Streams { exact, ends, other } = &self.streams;
+        let Some(name) = name else { return *other };
+        if let Some(&number) = exact.get(name) {
+            return Some(number);
+        }
+        let is_end = |end: &str| name.len() > end.len() && name.ends_with(end);
+        let found = ends.iter().find(|(end, _)| is_end(end));
+        // A website that has the whole name, or more of it, comes first.
+        let has_more = |end: &str| found.is_none_or(|(own, _)| end.len() > own.len());
+        if self.hosts.exact.contains_key(name) || self.hosts.ends.iter().any(|(end, _)| is_end(end) && has_more(end)) {
+            return None;
+        }
+        found.map(|&(_, number)| number).or(*other)
+    }
 }
 
 /// Which site belongs to a name.
@@ -115,6 +160,34 @@ pub enum Address {
     Ip(IpAddr, u16),
     Name(String, u16),
     Unix(PathBuf),
+}
+
+/// A site with `tcp://` or `tls://`: its connections go on to an application, whatever is spoken in them.
+#[derive(Debug, Clone)]
+pub struct Stream {
+    pub at: At,
+    /// As they were written.
+    pub names: Vec<String>,
+    /// With it, jetgate opens TLS and sends on what is inside. Without it, a connection goes on as it came.
+    pub tls: Option<Tls>,
+    /// The number of the group that it goes to.
+    pub app: usize,
+    /// Tells the application who the visitor is.
+    pub app_proxy: Option<ProxyProtocol>,
+    /// How long the application may take to accept a connection.
+    pub connect: Duration,
+    /// A connection on which nothing has moved for so long is ended.
+    pub idle: Duration,
+    pub access: Access,
+    /// The files that get a line for every connection.
+    pub logs: Vec<PathBuf>,
+}
+
+/// The versions of the PROXY protocol: one line of text, or a few bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyProtocol {
+    V1,
+    V2,
 }
 
 #[derive(Debug)]
