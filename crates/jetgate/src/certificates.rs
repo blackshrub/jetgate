@@ -1,6 +1,12 @@
 //! Certificates that the server gets and renews by itself. One thread orders them, and the workers answer when an issuer checks a name.
+mod files;
+mod list;
+
+pub use files::Files;
+pub use list::list;
+
 use crate::{clock, setup::Live};
-use certificates::{Control, Event, Issuer, Settings, Wanted, run};
+use certificates::{Control, Event, Issuer, Settings, Wanted, covers, run};
 use config::model::{self, Certificate};
 use std::{
     collections::HashMap,
@@ -9,8 +15,8 @@ use std::{
     io,
     os::unix::fs::DirBuilderExt,
     path::{self, Path, PathBuf},
-    process,
-    sync::Arc,
+    process, slice,
+    sync::{Arc, Mutex, PoisonError},
     thread,
     time::Duration,
 };
@@ -30,8 +36,12 @@ struct Order {
     said: String,
 }
 
+/// Why there is no new certificate for a name, and when the next try is.
+type Problems = Mutex<HashMap<String, (String, u64)>>;
+
 struct Keeper {
     live: Arc<Live>,
+    problems: Arc<Problems>,
     orders: Vec<Order>,
     /// The order that each name belongs to.
     places: HashMap<String, usize>,
@@ -41,6 +51,7 @@ struct Keeper {
 pub struct Running {
     control: Arc<Control>,
     thread: thread::JoinHandle<()>,
+    problems: Arc<Problems>,
 }
 
 impl Running {
@@ -48,14 +59,21 @@ impl Running {
     pub fn stop(&self) {
         self.control.stop();
     }
+
+    /// What has gone wrong with the certificate for a name, if it is still so.
+    fn problem(&self, name: &str) -> Option<String> {
+        let problems = self.problems.lock().unwrap_or_else(PoisonError::into_inner);
+        let (why, again) = problems.get(name)?;
+        Some(if *again > 0 { format!("{why} Next try: {}.", clock::date(*again)) } else { why.clone() })
+    }
 }
 
 /// Uses the certificates that are stored, and starts the thread that gets the others and renews all of them. The one from `before`
 /// has to end first, because they write to the same folder.
-pub fn start(live: Arc<Live>, before: Option<Running>) -> Option<Running> {
+pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Running> {
     before.iter().for_each(Running::stop);
     let is_start = before.is_none();
-    let mut keeper = Keeper::new(live);
+    let mut keeper = Keeper::new(live, base);
     if keeper.orders.is_empty() {
         return None;
     }
@@ -77,28 +95,39 @@ pub fn start(live: Arc<Live>, before: Option<Running>) -> Option<Running> {
             wanted.names.join(", ")
         );
     }
-    let control = Arc::<Control>::default();
+    let (control, problems) = (Arc::<Control>::default(), keeper.problems.clone());
     let settings = settings(control.clone());
     let thread = thread::spawn(move || {
         before.into_iter().for_each(|before| _ = before.thread.join());
-        wait_for(&settings.folder, &settings.control);
+        wait_for(&settings.folder, &settings.control, |why| {
+            eprintln!("{why}");
+            keeper.orders.iter().for_each(|order| keeper.note(&order.wanted.names, why, 0));
+        });
         run(&settings, &wanted, &answers, |event| keeper.take(event, false));
     });
-    Some(Running { control, thread })
+    Some(Running { control, thread, problems })
 }
 
 impl Keeper {
     /// Each site gets a certificate. Those on several ports that share a name share the certificate too.
-    fn new(live: Arc<Live>) -> Self {
+    fn new(live: Arc<Live>, base: &Path) -> Self {
         let (mut orders, mut places): (Vec<Order>, HashMap<String, usize>) = Default::default();
         for (number, site) in live.config.sites.iter().enumerate() {
-            let Certificate::Automatic { issuer, names } = &site.tls.certificate else { continue };
+            let Certificate::Automatic { issuer, names, files } = &site.tls.certificate else { continue };
             let place = names.iter().find_map(|name| places.get(name)).copied().unwrap_or(orders.len());
             if place == orders.len() {
-                let wanted = Wanted { names: Vec::new(), issuer: issuer_from(&live.config.issuers[*issuer]), profile: None };
+                let issuer = issuer_from(&live.config.issuers[*issuer]);
+                let wanted = Wanted { names: Vec::new(), issuer, profile: None, files: Vec::new() };
                 orders.push(Order { wanted, sites: Vec::new(), shown: None, said: String::new() });
             }
             orders[place].sites.push(number);
+            for (chain, key) in files {
+                let pair = (base.join(chain), base.join(key));
+                let known = &mut orders[place].wanted.files;
+                if !known.contains(&pair) {
+                    known.push(pair);
+                }
+            }
             for name in names {
                 places.entry(name.clone()).or_insert_with(|| {
                     orders[place].wanted.names.push(name.clone());
@@ -106,13 +135,25 @@ impl Keeper {
                 });
             }
         }
-        Self { live, orders, places }
+        Self { live, problems: Arc::default(), orders, places }
+    }
+
+    /// Keeps what has gone wrong for whoever asks.
+    fn note(&self, names: &[String], why: &str, again: u64) {
+        let mut problems = self.problems.lock().unwrap_or_else(PoisonError::into_inner);
+        problems.extend(names.iter().map(|name| (name.clone(), (why.to_owned(), again))));
     }
 
     /// Has the workers use what is new. At the start nothing is said, because the thread tells all of it once more.
     fn take(&mut self, event: Event, is_start: bool) {
         let (Event::Ready { names, .. } | Event::Failed { names, .. }) = &event;
         let Some(&place) = names.iter().find_map(|name| self.places.get(name)) else { return };
+        match &event {
+            Event::Ready { names, .. } => {
+                self.problems.lock().unwrap_or_else(PoisonError::into_inner).retain(|name, _| !covers(names, name));
+            }
+            Event::Failed { names, why, again } => self.note(names, why, *again),
+        }
         let order = &mut self.orders[place];
         match event {
             Event::Ready { names, chain, key, until } => {
@@ -124,8 +165,8 @@ impl Keeper {
                     Ok(certificate) => certificate,
                     Err(problem) => return eprintln!("{}: the new certificate cannot be used. {problem}", names.join(", ")),
                 };
-                let lacks: Vec<_> = order.wanted.names.iter().filter(|name| !names.contains(name)).cloned().collect();
-                order.sites.iter().for_each(|&site| self.live.ports.renew(site, &certificate, lacks.clone()));
+                let lacks: Vec<_> = order.wanted.names.iter().filter(|name| !covers(&names, name)).cloned().collect();
+                order.sites.iter().for_each(|&site| self.live.ports.renew(site, slice::from_ref(&certificate), lacks.clone()));
                 (order.shown, order.said) = (first, String::new());
                 if !is_start {
                     eprintln!("{}: the certificate is here and in use. It is good until {}.", names.join(", "), clock::date(until));
@@ -161,15 +202,15 @@ fn roots() -> Vec<CertificateDer<'static>> {
     roots
 }
 
-/// Comes back once the folder can be written, or nobody wants anything any more.
-fn wait_for(folder: &Path, control: &Control) {
+/// Comes back once the folder can be written, or nobody wants anything any more. Until then, it says once why not.
+fn wait_for(folder: &Path, control: &Control, say: impl Fn(&str)) {
     let mut is_said = false;
     while let Err(error) = try_to_write(folder) {
         if !is_said {
             let place = folder.display();
-            eprintln!(
+            say(&format!(
                 "No certificate can be ordered, because {place} cannot be written: {error}. Start jetgate as root, or with JETGATE_STATE=FOLDER for a folder of its own."
-            );
+            ));
         }
         is_said = true;
         if control.wait(Duration::from_secs(60)) {

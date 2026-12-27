@@ -214,8 +214,9 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "certificate",
         Site,
-        "certificate /etc/ssl/chain.pem /etc/ssl/key.pem",
-        "The certificate and its key. Without this line, jetgate gets one by itself.",
+        "certificate /etc/ssl/chain.pem /etc/ssl/key.pem\ncertificate /etc/letsencrypt/live/example.com/fullchain.pem /etc/letsencrypt/live/example.com/privkey.pem renew",
+        "The certificate and its key. Without this line, jetgate gets one by itself. With renew, it uses this one now and gets the next one. \
+         Without renew, put a new one into the same files, and it is in use within a minute.",
     ),
     (
         "tls",
@@ -272,8 +273,8 @@ pub fn most(name: &str, first: &str) -> usize {
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
         | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
         | "pid-file" | "finish-within" => 1,
-        "login" | "app-redirect" | "timeout" | "certificate" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
-        "app-certificate" => 3,
+        "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
+        "app-certificate" | "certificate" => 3,
         "cache-store" => 4,
         _ => usize::MAX,
     }

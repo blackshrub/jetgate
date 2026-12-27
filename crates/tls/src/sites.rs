@@ -342,6 +342,13 @@ impl Tls {
         }
     }
 
+    /// The certificates that new visitors of this site get, without those of their authorities.
+    pub fn shown(&self, site: usize) -> Vec<CertificateDer<'static>> {
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        let keys = current.sites.keys.get(site).map(|keys| keys.0.read().unwrap_or_else(PoisonError::into_inner));
+        keys.iter().flat_map(|keys| keys.iter()).filter_map(|key| key.cert.first().cloned()).collect()
+    }
+
     /// Answers `acme-tls/1` for this name with a certificate and key in DER, before any site, until `end_challenge`.
     pub fn challenge(&self, name: &str, certificate: Vec<u8>, key: Vec<u8>) -> Result<(), Problem> {
         let damaged = |_| Problem::new("The key for the challenge cannot be read", "Give it in DER, as PKCS#8");

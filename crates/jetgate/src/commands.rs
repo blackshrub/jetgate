@@ -123,9 +123,11 @@ The answer is 0 if it runs, and 3 if it does not.",
     ),
     (
         "certificates",
-        "",
-        "Shows the certificates and how long they are good.",
-        Later("Today, see it for one file with: openssl x509 -noout -subject -enddate -in FILE"),
+        "[PATH]",
+        "Shows how long the certificate of each name is good, and who renews it.
+It asks the running server, so this is what visitors get. The answer is 0 if all is well, and 1 if one is missing, has ended or
+ends soon, for whoever watches over the server.",
+        Now(certificates),
     ),
     (
         "members",
@@ -453,6 +455,18 @@ fn purge(asked: &mut Asked) -> bool {
     }
     let page = asked.free.remove(0);
     give(&asked.server("purge"), &format!("purge {}", page.to_string_lossy()))
+}
+
+/// The list is the result, also if something is wrong with it.
+fn certificates(asked: &mut Asked) -> bool {
+    match asked.server("certificates").ask("certificates") {
+        Ok(Err(text)) => {
+            tell(&text);
+            false
+        }
+        Ok(Ok(text)) => tell(&text),
+        Err(e) => fail(format_args!("The server has not answered: {e}")),
+    }
 }
 
 fn give(server: &Server, word: &str) -> bool {

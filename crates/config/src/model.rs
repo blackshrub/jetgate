@@ -172,8 +172,8 @@ pub enum Certificate {
     /// None was asked for.
     #[default]
     None,
-    /// Ordered from this issuer, for these names.
-    Automatic { issuer: usize, names: Vec<String> },
+    /// Ordered from this issuer, for these names. Pairs of chain and key that are there already are used until a new one is due.
+    Automatic { issuer: usize, names: Vec<String>, files: Vec<(PathBuf, PathBuf)> },
     /// Pairs of chain and key.
     Files(Vec<(PathBuf, PathBuf)>),
 }

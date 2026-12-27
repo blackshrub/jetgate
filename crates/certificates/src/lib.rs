@@ -8,9 +8,9 @@ mod store;
 mod text;
 
 use acme::{Account, Issued, Problem};
-use der::Certificate;
+pub use der::{Certificate, covers};
 use rustls::{
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    pki_types::{CertificateDer, PrivateKeyDer},
     sign::CertifiedKey,
 };
 use std::{
@@ -25,6 +25,7 @@ use std::{
     time::Duration,
 };
 use store::Tries;
+pub use text::day;
 
 /// Who gives the certificates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -177,6 +178,16 @@ pub struct Wanted {
     pub issuer: Issuer,
     /// A kind of certificate that the issuer offers. Without one it takes its usual kind, for addresses the short-lived one.
     pub profile: Option<String>,
+    /// Chains and keys that another program got for these names. The best of them is used at once, also when that program renews it
+    /// later, and one is ordered only when it is due.
+    pub files: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Whether one of the certificates in these files, each with its key, can be used at once for all of these names. If not, it says why.
+pub fn check(files: &[(PathBuf, PathBuf)], names: &[String], now: u64) -> Result<(), String> {
+    let (best, _) = store::look(files, names, now)?;
+    let lacks: Vec<_> = names.iter().filter(|name| !covers(&best.names, name)).map(String::as_str).collect();
+    if lacks.is_empty() { Ok(()) } else { Err(format!("The certificate that is there is not for {}.", lacks.join(", "))) }
 }
 
 pub struct Settings {
@@ -234,9 +245,9 @@ pub fn run(settings: &Settings, wanted: &[Wanted], answers: &Answers, mut tell: 
     }
 }
 
-fn ready(certificate: &Certificate, issued: Issued) -> Event {
-    let chain = issued.chain.into_iter().map(CertificateDer::from).collect();
-    Event::Ready { names: certificate.names.clone(), chain, key: PrivatePkcs8KeyDer::from(issued.key).into(), until: certificate.until }
+fn ready(certificate: &Certificate, issued: &Issued) -> Event {
+    let chain = issued.chain.iter().cloned().map(CertificateDer::from).collect();
+    Event::Ready { names: certificate.names.clone(), chain, key: issued.key.clone_key(), until: certificate.until }
 }
 
 /// The accounts in use, by the directory of their issuer.
@@ -264,6 +275,8 @@ struct Task<'a> {
     /// Its folder in the store.
     entry: String,
     held: Option<Certificate>,
+    /// What came from the files of another program, until it is in the store too.
+    brought: Option<Issued>,
     /// When to renew it.
     renew: u64,
     /// `next` is also the time of the next work if nothing has failed.
@@ -277,7 +290,7 @@ impl<'a> Task<'a> {
         let mut seen = std::collections::HashSet::new();
         names.retain(|name| seen.insert(name.clone()));
         let entry = store::entry(&names, &wanted.issuer.directory, wanted.profile.as_deref());
-        Self { wanted, names, entry, held: None, renew: 0, tries: Tries::default() }
+        Self { wanted, names, entry, held: None, brought: None, renew: 0, tries: Tries::default() }
     }
 
     /// Goes on where the last run ended, so that a restart asks the issuer nothing, however often it happens.
@@ -292,16 +305,44 @@ impl<'a> Task<'a> {
         tries.ask = tries.ask.min(latest);
         match store::load(&settings.folder, &self.entry) {
             Ok(Some((certificate, issued))) if certificate.until > now => {
-                tell(ready(&certificate, issued));
-                self.renew = certificate.from + (certificate.until - certificate.from) / 3 * 2;
+                tell(ready(&certificate, &issued));
+                self.renew = certificate.renewal();
                 self.held = Some(certificate);
             }
             Ok(_) => {}
             Err(why) => tell(Event::Failed { names: self.names.clone(), why, again: self.tries.next.max(now) }),
         }
+        if let Err(why) = self.look(now, tell)
+            && self.held.is_none()
+        {
+            let why = format!("{why} A new one is ordered.");
+            tell(Event::Failed { names: self.names.clone(), why, again: self.tries.next.max(now) });
+        }
         if self.tries.next > now {
             tell(Event::Failed { names: self.tries.names.clone(), why: self.tries.why.clone(), again: self.tries.next });
         }
+    }
+
+    /// Takes what another program keeps in its files, if that is better than what is here. It may go on renewing for as long as it likes.
+    /// If there is nothing for today, it says why.
+    fn look(&mut self, now: u64, tell: &mut impl FnMut(Event)) -> Result<(), String> {
+        if self.wanted.files.is_empty() {
+            return Ok(());
+        }
+        let is_better = |found: &Certificate, held: &Certificate| {
+            (found.lasts(now) || found.until > held.until) && found.rank(&self.names) > held.rank(&self.names)
+        };
+        let (found, issued) = store::look(&self.wanted.files, &self.names, now)?;
+        if self.held.as_ref().is_none_or(|held| is_better(&found, held)) {
+            tell(ready(&found, &issued));
+            self.renew = found.renewal();
+            (self.held, self.brought) = (Some(found), Some(issued));
+            if self.is_good_for(&self.names, now) {
+                // Whatever went wrong before, nothing has to be ordered now.
+                self.tries = Tries { next: now, ask: self.tries.ask, ..Tries::default() };
+            }
+        }
+        Ok(())
     }
 
     /// Ends the pause after a failure. It still counts as one, so the test server of the issuer goes first.
@@ -314,12 +355,19 @@ impl<'a> Task<'a> {
 
     /// Whether the certificate has all these names and need not be renewed yet.
     fn is_good_for(&self, names: &[String], now: u64) -> bool {
-        now < self.renew && self.held.as_ref().is_some_and(|held| names.iter().all(|name| held.names.contains(name)))
+        now < self.renew && self.held.as_ref().is_some_and(|held| names.iter().all(|name| covers(&held.names, name)))
     }
 
     fn work(&mut self, accounts: &mut Accounts, answers: &Answers, tell: &mut impl FnMut(Event)) {
         let settings = accounts.settings;
         let now = (settings.clock)();
+        let _ = self.look(now, tell);
+        if let Some(issued) = self.brought.take() {
+            // From now on a restart finds it, also when the other program is gone with all its files.
+            let _ = store::save(&settings.folder, &self.entry, &issued);
+            self.keep(settings);
+        }
+        self.show(settings);
         if self.tries.failures == 0 && now >= self.tries.ask {
             self.ask_when(accounts, now);
         }
@@ -343,16 +391,21 @@ impl<'a> Task<'a> {
             names.clear();
             failed = Some(why.into());
         }
-        while !names.is_empty() && !(failed.is_some() && self.is_good_for(&names, now)) {
+        // If a name fails, the others can wait for it as long as the old certificate does: it is good for all of them.
+        let can_wait = |task: &Self, names: &[String]| {
+            task.held.as_ref().is_some_and(|held| held.lasts(now) && names.iter().all(|name| covers(&held.names, name)))
+        };
+        while !names.is_empty() && !(failed.is_some() && can_wait(self, &names)) {
             match self.order(&names, accounts, answers, now) {
                 Ok((certificate, issued)) => {
                     let saved = store::save(&settings.folder, &self.entry, &issued);
-                    tell(ready(&certificate, issued));
+                    tell(ready(&certificate, &issued));
                     let life = certificate.until.saturating_sub(certificate.from);
                     // Not at once again, also when the clock is wrong and the new one looks old already.
                     self.tries.ask = now + (life / 4).clamp(60, 86400);
                     self.renew = (certificate.from + life / 3 * 2).max(self.tries.ask);
                     self.held = Some(certificate);
+                    self.show(settings);
                     is_saved = saved.is_ok();
                     if let Err(why) = saved {
                         tell(Event::Failed { names: names.clone(), why, again: self.renew });
@@ -397,6 +450,13 @@ impl<'a> Task<'a> {
         self.tries = tries;
         self.keep(settings);
         tell(Event::Failed { names: self.tries.names.clone(), why: self.tries.why.clone(), again: self.tries.next });
+    }
+
+    /// Lets other programs find the certificate by its name.
+    fn show(&self, settings: &Settings) {
+        if self.held.is_some() {
+            let _ = store::link(&settings.folder, &self.entry, &self.names);
+        }
     }
 
     /// If this fails, what was written before the try holds: the pause after a restart is only shorter then.
@@ -466,6 +526,14 @@ mod tests {
             }
         }
 
+        /// When the certificate ends that comes next.
+        fn ready(&self) -> u64 {
+            match self.events.recv_timeout(Duration::from_secs(60)).unwrap() {
+                Event::Ready { until, .. } => until,
+                Event::Failed { names, why, .. } => panic!("no certificate for {names:?}: {why}"),
+            }
+        }
+
         fn stop(self) {
             self.control.stop();
             self.thread.join().unwrap();
@@ -475,7 +543,7 @@ mod tests {
 
     fn wanted(names: &str, listener: &str) -> Wanted {
         let issuer = Issuer { directory: format!("https://{listener}/dir"), staging: None, email: None, binding: None };
-        Wanted { names: names.split(' ').map(str::to_string).collect(), issuer, profile: None }
+        Wanted { names: names.split(' ').map(str::to_string).collect(), issuer, profile: None, files: Vec::new() }
     }
 
     #[test]
@@ -483,7 +551,7 @@ mod tests {
         let folder = store::tests::Folder::new("run");
         let (time, control) = (Arc::new(AtomicU64::new(1_800_000_000)), Arc::new(Control::default()));
         let issuer = Issuer { directory: "https://127.0.0.1:1/dir".into(), staging: None, email: None, binding: None };
-        let wanted = |name: &str| Wanted { names: vec![name.into()], issuer: issuer.clone(), profile: None };
+        let wanted = |name: &str| Wanted { names: vec![name.into()], issuer: issuer.clone(), profile: None, files: Vec::new() };
         let wanted = [wanted("Kept.example"), wanted("new.example")];
         let entry = Task::new(&wanted[0]).entry;
         store::save(&folder.0, &entry, &store::tests::issued("kept.example", 1_800_000_000)).unwrap();
@@ -507,11 +575,8 @@ mod tests {
         assert!(asked.elapsed() < Duration::from_secs(5));
     }
 
-    #[test]
-    fn a_restart_keeps_the_pause_until_the_owner_asks() {
-        const START: u64 = 1_800_000_000;
-        let (folder, time) = (store::tests::Folder::new("restart"), Arc::new(AtomicU64::new(START)));
-        // An issuer that hangs up on everyone and counts.
+    /// An issuer that hangs up on everyone, and how many have asked it.
+    fn rude_issuer() -> (String, impl Fn() -> u64) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (place, asked) = (listener.local_addr().unwrap().to_string(), Arc::new(AtomicU64::new(0)));
         let count = asked.clone();
@@ -520,7 +585,93 @@ mod tests {
                 count.fetch_add(1, Ordering::SeqCst);
             }
         });
-        let asked = || asked.load(Ordering::SeqCst);
+        (place, move || asked.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn what_another_program_got_is_used_at_once_and_again_after_it_renews() {
+        const START: u64 = 1_800_000_000;
+        const DAY: u64 = 86400;
+        let (folder, others) = (store::tests::Folder::new("own"), store::tests::Folder::new("others"));
+        let (time, (place, asked)) = (Arc::new(AtomicU64::new(START)), rude_issuer());
+        let mut wanted = wanted("a.example", &place);
+        wanted.files = vec![(others.0.join("other/chain.pem"), others.0.join("other/key.pem"))];
+        // The other program gets certificates for six days.
+        let renew = |at: u64| store::save(&others.0, "other", &store::tests::issued("a.example", at)).unwrap();
+        let start = || Run::start(&folder.0, &time, false, vec![wanted.clone()]);
+        let text = |path: &Path| std::fs::read_to_string(path).unwrap();
+        renew(START - DAY);
+        let run = start();
+        assert_eq!(run.ready(), START + 5 * DAY);
+        // Everybody finds it by its name, and a restart also when the other program is gone.
+        let live = folder.0.join("live/a.example/chain.pem");
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !live.exists() {
+            assert!(std::time::Instant::now() < end, "it is not in the store");
+            thread::sleep(Duration::from_millis(5));
+        }
+        run.stop();
+        assert_eq!(text(&live), text(&wanted.files[0].0));
+        std::fs::remove_dir_all(&others.0).unwrap();
+        let run = start();
+        assert_eq!(run.ready(), START + 5 * DAY);
+        // The other program renews it in time.
+        renew(START + 3 * DAY);
+        time.store(START + 3 * DAY + 1, Ordering::SeqCst);
+        run.control.wake();
+        assert_eq!((run.ready(), asked()), (START + 9 * DAY, 0));
+        // The next time it does not. Then one is ordered, and the old one stays until the new one is here.
+        time.store(START + 7 * DAY + 1, Ordering::SeqCst);
+        run.control.wake();
+        assert_eq!((run.failure().2, asked()), (START + 7 * DAY + 1 + 60, 1));
+        // It was only late.
+        renew(START + 7 * DAY);
+        time.store(START + 7 * DAY + 61, Ordering::SeqCst);
+        run.control.wake();
+        assert_eq!((run.ready(), asked()), (START + 13 * DAY, 1));
+        run.stop();
+        assert_eq!(text(&live), text(&wanted.files[0].0));
+    }
+
+    #[test]
+    fn files_that_are_no_good_are_named_and_a_new_one_is_ordered() {
+        const START: u64 = 1_800_000_000;
+        let (folder, others) = (store::tests::Folder::new("none"), store::tests::Folder::new("bad"));
+        for (entry, name, at) in [("old", "a.example", START - 10 * 86400), ("other", "b.example", START), ("star", "*.a.example", START)] {
+            store::save(&others.0, entry, &store::tests::issued(name, at)).unwrap();
+        }
+        let file = |entry: &str, name: &str| others.0.join(entry).join(name);
+        let pair = |entry: &str| (file(entry, "chain.pem"), file(entry, "key.pem"));
+        let check = |files: &[(PathBuf, PathBuf)], names: &str| {
+            let names: Vec<_> = names.split(' ').map(str::to_owned).collect();
+            check(files, &names, START).map_err(|why| why.replace(&format!("{}/", others.0.display()), ""))
+        };
+        let say = |text: &str| Err(text.to_owned());
+        assert_eq!(check(&[pair("other")], "b.example"), Ok(()));
+        assert_eq!(check(&[pair("old"), pair("star")], "x.a.example"), Ok(()));
+        assert_eq!(check(&[pair("old")], "a.example"), say("The certificate in old/chain.pem ended on 2027-01-11."));
+        assert_eq!(check(&[pair("other")], "b.example c.example"), say("The certificate that is there is not for c.example."));
+        assert_eq!(check(&[pair("star")], "a.example"), say("The certificate in star/chain.pem is not for a.example."));
+        let gone = "none/chain.pem cannot be read: No such file or directory (os error 2).";
+        assert_eq!(check(&[pair("none")], "a.example"), say(gone));
+        let mixed = (file("other", "chain.pem"), file("old", "key.pem"));
+        let why = "The certificate in other/chain.pem and the key in old/key.pem do not belong together, or one of them is broken.";
+        assert_eq!(check(&[mixed], "b.example"), say(why));
+
+        let (time, (place, asked)) = (Arc::new(AtomicU64::new(START)), rude_issuer());
+        let mut wanted = wanted("a.example", &place);
+        wanted.files = vec![pair("old")];
+        let run = Run::start(&folder.0, &time, false, vec![wanted]);
+        assert!(run.failure().1.ends_with("ended on 2027-01-11. A new one is ordered."));
+        assert_eq!((run.failure().2, asked()), (START + 60, 1));
+        run.stop();
+    }
+
+    #[test]
+    fn a_restart_keeps_the_pause_until_the_owner_asks() {
+        const START: u64 = 1_800_000_000;
+        let (folder, time) = (store::tests::Folder::new("restart"), Arc::new(AtomicU64::new(START)));
+        let (place, asked) = rude_issuer();
         let start = |hurried: bool, names: &[&str]| {
             Run::start(&folder.0, &time, hurried, names.iter().map(|names| wanted(names, &place)).collect())
         };

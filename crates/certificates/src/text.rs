@@ -86,6 +86,12 @@ pub fn to_digits(at: u64) -> String {
     format!("{year:04}{month:02}{day:02}{:02}{:02}{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
+/// Writes the day of a certificate for people, such as `2026-12-26`.
+pub fn day(at: u64) -> String {
+    let digits = to_digits(at);
+    format!("{}-{}-{}", &digits[..4], &digits[4..6], &digits[6..8])
+}
+
 /// Reads `2026-12-26T14:30:00Z`, also with a fraction of a second or another time zone.
 pub fn from_date(text: &str) -> Option<u64> {
     let (time, zone) = (text.get(..19)?, text.get(19..)?);

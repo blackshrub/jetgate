@@ -83,6 +83,11 @@ impl Certificate {
         }
     }
 
+    /// The certificate of the site itself, without those of its authorities.
+    pub fn first(&self) -> Option<&CertificateDer<'static>> {
+        self.key.cert.first()
+    }
+
     /// The end of its validity in seconds since 1970.
     pub fn expires(&self) -> Option<u64> {
         self.expires

@@ -242,7 +242,7 @@ impl Keeper {
         }
         self.ending = None;
         self.shared.come_back(self.doors.ears(self.shared.loads.len()));
-        self.certificates = certificates::start(self.live.clone(), self.certificates.take());
+        self.certificates = certificates::start(self.live.clone(), &self.base, self.certificates.take());
         self.control = Control::open().ok();
         let trouble = self.write_number().err().map_or(String::new(), |why| why + "\n");
         let why = why.unwrap_or_else(|| format!("It has ended {how}, after {}.\n", count(time as usize, "second")));

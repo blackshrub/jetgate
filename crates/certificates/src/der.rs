@@ -26,6 +26,7 @@ const AUTHORITY_KEY: &[u8] = &[0x55, 0x1d, 0x23];
 const ACME_IDENTIFIER: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x1f];
 const WANTED_EXTENSIONS: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
 /// "ECDSA with SHA-256", as a whole element.
+const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 const ECDSA: &[u8] = &[LIST, 10, IDENTIFIER, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
 /// "Public key on the curve P-256", as a whole element.
 const P256: &[u8] =
@@ -155,8 +156,16 @@ pub struct Certificate {
     pub from: u64,
     pub until: u64,
     pub names: Vec<String>,
+    /// Its key is of the old kind. Each visit costs the server many times as much work with it.
+    is_rsa: bool,
     serial: Vec<u8>,
     authority: Option<Vec<u8>>,
+}
+
+/// Whether a certificate with these names is good for this one. A star stands for exactly one part.
+pub fn covers(names: &[String], name: &str) -> bool {
+    let above = name.split_once('.').filter(|(part, _)| !part.is_empty()).map(|(_, above)| above);
+    names.iter().any(|known| known == name || known.strip_prefix("*.").is_some_and(|rest| Some(rest) == above))
 }
 
 impl Certificate {
@@ -176,9 +185,10 @@ impl Certificate {
                 _ => None,
             }
         };
-        let mut certificate = Self { from: date()?, until: date()?, names: Vec::new(), serial, authority: None };
+        let mut certificate = Self { from: date()?, until: date()?, names: Vec::new(), is_rsa: false, serial, authority: None };
         content.take(LIST)?;
-        content.take(LIST)?;
+        let kind = Reader(content.take(LIST)?).take(LIST).and_then(|kind| Reader(kind).take(IDENTIFIER));
+        certificate.is_rsa = kind == Some(RSA);
         content.take(0x81);
         content.take(0x82);
         let mut extensions = Reader(content.take(0xa3).and_then(|list| Reader(list).take(LIST)).unwrap_or_default());
@@ -196,6 +206,26 @@ impl Certificate {
             }
         }
         Some(certificate)
+    }
+
+    /// To choose between two: the one for more of these names, then the one with the quicker key, then the one that lasts longer.
+    pub fn rank(&self, names: &[String]) -> (usize, bool, u64) {
+        (names.iter().filter(|name| covers(&self.names, name)).count(), !self.is_rsa, self.until)
+    }
+
+    /// Whether more than a sixth of its lifetime is left, so that there is still time for more tries to renew it.
+    pub fn lasts(&self, now: u64) -> bool {
+        self.until.saturating_sub(now) > self.until.saturating_sub(self.from) / 6
+    }
+
+    /// Whether it has ended, or whoever renews it should have done so long ago. A month is enough for everybody.
+    pub fn is_ending(&self, now: u64) -> bool {
+        !self.lasts(now) && self.until.saturating_sub(now) < 30 * 86_400
+    }
+
+    /// After two thirds of its lifetime, if the issuer says nothing else.
+    pub fn renewal(&self) -> u64 {
+        self.from + self.until.saturating_sub(self.from) / 3 * 2
     }
 
     /// What the issuer calls it when it is asked for the best time of the renewal (RFC 9773).
@@ -233,6 +263,15 @@ mod tests {
 
     fn names() -> Vec<String> {
         ["example.com", "www.example.com", "192.0.2.7", "2001:db8::7"].map(String::from).to_vec()
+    }
+
+    #[test]
+    fn a_star_stands_for_one_part() {
+        let covers = |names: &str, name: &str| covers(&names.split(' ').map(str::to_owned).collect::<Vec<_>>(), name);
+        assert!(covers("a.example b.example", "b.example") && covers("*.a.example", "x.a.example"));
+        for name in ["a.example", "x.y.a.example", ".a.example", "xa.example"] {
+            assert!(!covers("*.a.example", name), "{name}");
+        }
     }
 
     #[test]

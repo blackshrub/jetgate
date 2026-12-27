@@ -2,7 +2,7 @@
 mod heir;
 
 use crate::{
-    CONNECTIONS, certificates,
+    CONNECTIONS, certificates, clock,
     commands::{Place, Start},
     control::{self, Call, Control},
     doors::{Door, Doors},
@@ -131,6 +131,7 @@ struct Keeper {
     shared: &'static Shared,
     rights: Option<Rights>,
     certificates: Option<certificates::Running>,
+    files: certificates::Files,
     signals: Signals,
     control: Option<Control>,
     /// Where the number of this process stands.
@@ -189,7 +190,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         Err(e) => fail(format_args!("the workers cannot be reached: {e}")),
     };
     let live = Arc::new(live);
-    let certificates = certificates::start(live.clone(), None);
+    let certificates = certificates::start(live.clone(), &base, None);
+    let files = certificates::Files::new(&live, &base);
     let (is_ready, all_ready) = mpsc::channel::<()>();
     for number in 0..workers {
         // With a core for each worker, the scheduler could only put two of them on the same one.
@@ -243,6 +245,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         shared,
         rights,
         certificates,
+        files,
         signals,
         control: control.ok(),
         pid_file: None,
@@ -342,6 +345,9 @@ impl Keeper {
                 self.tidy();
             }
             self.look_at_trial();
+            if self.files.time().is_some_and(|time| time.is_zero()) {
+                self.files.look(&self.live);
+            }
             if self.is_done() {
                 self.finish();
             }
@@ -368,7 +374,7 @@ impl Keeper {
             Some(_) => Some(WHILE),
             None => self.has_rest.then_some(WHILE),
         };
-        let times = [pulse, trial, glance, self.heir_time()];
+        let times = [pulse, trial, glance, self.heir_time(), self.files.time()];
         let time = times.into_iter().flatten().min().map_or(-1, |time| time.as_millis() as i32 + 1);
         let ask = |descriptor: RawFd| libc::pollfd { fd: descriptor, events: libc::POLLIN, revents: 0 };
         let mut asked = vec![ask(self.signals.0.as_raw_fd())];
@@ -426,6 +432,10 @@ impl Keeper {
             "reload" => self.reload(),
             "reopen" => self.reopen(),
             "status" => Ok(self.status()),
+            "certificates" => {
+                self.files.look(&self.live);
+                certificates::list(&self.live, self.certificates.as_ref(), &self.files, clock::since_1970() / 1000)
+            }
             word if word.starts_with("purge ") => Ok(purge::by_name(&self.live.stores, word["purge ".len()..].trim())),
             "restart" => return self.restart(call),
             word @ ("stop" | "quit") => {
@@ -477,7 +487,8 @@ impl Keeper {
         live.ports.notes.iter().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
         live.resize_stores();
         let live = Arc::new(live);
-        self.certificates = certificates::start(live.clone(), self.certificates.take());
+        self.certificates = certificates::start(live.clone(), &found.base, self.certificates.take());
+        self.files = certificates::Files::new(&live, &found.base);
         let is_heard = self.shared.change(&live, ears);
         let old = mem::replace(&mut self.live, live);
         (self.base, self.read, self.has_rest) = (found.base, Instant::now(), true);

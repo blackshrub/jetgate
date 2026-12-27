@@ -1,4 +1,5 @@
 //! Which certificate and which rules of TLS hold at which port.
+use crate::clock;
 use certificates::Answers;
 use config::{
     model::{self, Config, Hosts},
@@ -12,7 +13,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
     time::SystemTime,
 };
-use tls::rustls::NamedGroup;
+use tls::rustls::{NamedGroup, pki_types::CertificateDer};
 use tls::{Certificate, Clients, Connection, Identity, Rules, Site, Sites, Tls, Version};
 
 /// A port that speaks TLS.
@@ -113,6 +114,18 @@ impl Ports {
                 }
             }
         }
+        for site in &config.sites {
+            let model::Certificate::Automatic { names, files, .. } = &site.tls.certificate else { continue };
+            let files: Vec<_> = files.iter().map(|(chain, key)| (base.join(chain), base.join(key))).collect();
+            if files.is_empty() {
+                continue;
+            }
+            if let Err(why) = certificates::check(&files, names, clock::since_1970() / 1000) {
+                let then =
+                    "jetgate orders a new one when it starts. Until that is here, visitors of these names get the site with http:// only.";
+                reader.notes.push(format!("{}: {why} {then}", place(site.tls.at)));
+            }
+        }
         let is_waiting = |site: &model::Site| matches!(site.tls.certificate, model::Certificate::Automatic { .. });
         let lacks = config.sites.iter().map(|site| RwLock::new((!is_waiting(site)).then(Vec::new))).collect();
         if reader.problems.is_empty() { Ok(Self { ports, rules, lacks, answers, notes: reader.notes }) } else { Err(reader.problems) }
@@ -123,14 +136,20 @@ impl Ports {
         self.ports[listener].as_ref()
     }
 
-    /// New visitors of a site get this certificate from now on, however they come. It lacks these names.
-    pub fn renew(&self, site: usize, certificate: &Certificate, lacks: Vec<String>) {
+    /// New visitors of a site get these certificates from now on, however they come. They lack these names.
+    pub fn renew(&self, site: usize, certificates: &[Certificate], lacks: Vec<String>) {
         for port in self.ports.iter().flatten() {
             if let Some(place) = port.sites.iter().position(|&own| own == site) {
-                port.tls.renew(place, vec![certificate.clone()]);
+                port.tls.renew(place, certificates.to_vec());
             }
         }
         *self.lacks[site].write().unwrap_or_else(PoisonError::into_inner) = Some(lacks);
+    }
+
+    /// The certificates that new visitors of a site get, without those of their authorities.
+    pub fn shown(&self, site: usize) -> Vec<CertificateDer<'static>> {
+        let place = |port: &Arc<Port>| Some(port.tls.shown(port.sites.iter().position(|&own| own == site)?));
+        self.ports.iter().flatten().find_map(place).unwrap_or_default()
     }
 
     /// Whether the site has a certificate for this name.

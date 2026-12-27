@@ -12,7 +12,11 @@ use aws_lc_rs::{
     rand::SystemRandom,
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair},
 };
-use rustls::{crypto::aws_lc_rs::default_provider, sign::CertifiedKey};
+use rustls::{
+    crypto::aws_lc_rs::default_provider,
+    pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer},
+    sign::CertifiedKey,
+};
 use std::{
     net::IpAddr,
     sync::Arc,
@@ -41,7 +45,7 @@ impl<T: Into<String>> From<T> for Problem {
 /// A new certificate with the ones that lead to an authority, and its key.
 pub struct Issued {
     pub chain: Vec<Vec<u8>>,
-    pub key: Vec<u8>,
+    pub key: PrivateKeyDer<'static>,
 }
 
 /// An account at an issuer, with the connection to it.
@@ -369,7 +373,7 @@ impl Account {
         if !certificate.is_some_and(|certificate| names.iter().all(|name| certificate.names.contains(name))) {
             return Err(format!("{} sent something else than the certificate for {}.", self.issuer, names.join(", ")).into());
         }
-        Ok(Issued { chain, key: key.pkcs8 })
+        Ok(Issued { chain, key: PrivatePkcs8KeyDer::from(key.pkcs8).into() })
     }
 
     /// When the issuer wants a certificate to be renewed, from and until, and after how many seconds to ask again.

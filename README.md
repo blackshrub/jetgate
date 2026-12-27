@@ -246,7 +246,8 @@ tells you which of its lines you can leave out.
 
 **Renewing by hand is over.** Let's Encrypt certificates last 90 days today, 64 days from February 2027 and
 [45 days a year later](https://letsencrypt.org/2025/12/02/from-90-to-45). jetgate asks the issuer when it is time, gets the new one and uses
-it at once. No restart, and no visitor loses the connection.
+it at once. No restart, and no visitor loses the connection. `jetgate certificates` shows how long each one is good, and
+[a certificate that certbot got](docs/certificates.md) stays in use when you move.
 
 **You see a mistake before your visitors do.** `jetgate check` reads the whole configuration, and says which line is wrong and what to write
 instead:
@@ -388,7 +389,8 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 **Working today:** HTTP/1.1, HTTP/2 and HTTP/3, without a switch. A site with TLS answers in all three, and browsers hear about
 HTTP/3 by themselves. Over TLS, jetgate passes all 147 checks of [h2spec](https://github.com/summerwind/h2spec), the test program for
 HTTP/2, and WebSocket works over HTTP/2 and HTTP/3 too.
-Certificates from Let's Encrypt, or the issuer that you name, come and renew by themselves, and your own work too. TLS 1.2 and 1.3,
+[Certificates](docs/certificates.md) from Let's Encrypt, or the issuer that you name, come and renew by themselves. Those of certbot and
+Angie go on in jetgate, and a new file of your own is in use within a minute, without a reload. TLS 1.2 and 1.3,
 [post-quantum encryption](#recorded-today-read-tomorrow), sessions that go on without
 another full handshake, and certificates of visitors. Many sites and ports in one configuration,
 its own or that of nginx and Angie. Files with ranges. [Compression](docs/compression.md) with Zstandard, Brotli and gzip without a line

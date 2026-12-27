@@ -3,14 +3,18 @@ use crate::{
     acme::Issued,
     der::{Certificate, Key},
     json::{Value, quote},
-    text::{base64url, from_pem, to_pem},
+    text::{base64url, day, from_pem, to_pem},
 };
 use aws_lc_rs::digest::{SHA256, digest};
-use rustls::{crypto::aws_lc_rs::default_provider, pki_types::CertificateDer, pki_types::PrivatePkcs8KeyDer, sign::CertifiedKey};
+use rustls::{
+    crypto::aws_lc_rs::default_provider,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    sign::CertifiedKey,
+};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions, Permissions},
     io::{self, ErrorKind, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
 };
 
@@ -116,8 +120,64 @@ pub fn load_tries(folder: &Path, entry: &str) -> Option<Tries> {
 pub fn save(folder: &Path, entry: &str, issued: &Issued) -> Result<(), String> {
     make_folder(folder).map_err(|error| format!("The folder {} cannot be written: {error}.", folder.display()))?;
     let chain = issued.chain.iter().map(|certificate| to_pem(CHAIN, certificate)).collect();
+    let kind = match issued.key {
+        PrivateKeyDer::Pkcs1(_) => "RSA PRIVATE KEY",
+        PrivateKeyDer::Sec1(_) => "EC PRIVATE KEY",
+        _ => KEY,
+    };
     // The key comes first: `load` counts on it.
-    write(&folder.join(entry), &[("key.pem", to_pem(KEY, &issued.key)), ("chain.pem", chain)])
+    write(&folder.join(entry), &[("key.pem", to_pem(kind, issued.key.secret_der())), ("chain.pem", chain)])
+}
+
+/// Other programs that need the certificate of a name, such as a mail server, find it at a place that stays the same.
+pub fn link(folder: &Path, entry: &str, names: &[String]) -> io::Result<()> {
+    let (live, target) = (folder.join("live"), Path::new("..").join(entry));
+    make_folder(&live)?;
+    for name in names {
+        let path = live.join(plain(name));
+        if fs::read_link(&path).is_ok_and(|now| now == target) {
+            continue;
+        }
+        let _ = fs::remove_file(new(&path));
+        symlink(&target, new(&path))?;
+        fs::rename(new(&path), path)?;
+    }
+    Ok(())
+}
+
+/// Reads a chain and its key, and makes sure that they belong together.
+fn read(chain: &Path, key: &Path) -> Result<(Certificate, Issued), String> {
+    let text = |path: &Path| fs::read(path).map_err(|error| format!("{} cannot be read: {error}.", path.display()));
+    let texts = (text(chain)?, text(key)?);
+    let read = || {
+        let chain = CertificateDer::pem_slice_iter(&texts.0).collect::<Result<Vec<_>, _>>().ok()?;
+        let key = PrivateKeyDer::from_pem_slice(&texts.1).ok()?;
+        let certificate = Certificate::read(chain.first()?)?;
+        let issued = Issued { chain: chain.iter().map(|one| one.to_vec()).collect(), key: key.clone_key() };
+        CertifiedKey::from_der(chain, key, &default_provider()).ok()?;
+        Some((certificate, issued))
+    };
+    let (chain, key) = (chain.display(), key.display());
+    read().ok_or_else(|| format!("The certificate in {chain} and the key in {key} do not belong together, or one of them is broken."))
+}
+
+/// The best certificate that another program keeps in these files, each with its key. If there is none for today, it says why.
+pub fn look(files: &[(PathBuf, PathBuf)], names: &[String], now: u64) -> Result<(Certificate, Issued), String> {
+    let (mut best, mut wrong) = (None::<(Certificate, Issued)>, Vec::new());
+    for (path, key) in files {
+        match read(path, key) {
+            Err(why) => wrong.push(why),
+            Ok((found, _)) if found.until <= now => {
+                wrong.push(format!("The certificate in {} ended on {}.", path.display(), day(found.until)));
+            }
+            Ok((found, _)) if found.rank(names).0 == 0 => {
+                wrong.push(format!("The certificate in {} is not for {}.", path.display(), names.join(", ")));
+            }
+            Ok(found) if best.as_ref().is_none_or(|best| found.0.rank(names) > best.0.rank(names)) => best = Some(found),
+            Ok(_) => {}
+        }
+    }
+    best.ok_or_else(|| wrong.join(" "))
 }
 
 /// `None` if there is nothing yet.
@@ -126,22 +186,15 @@ pub fn load(folder: &Path, entry: &str) -> Result<Option<(Certificate, Issued)>,
     if !folder.join("key.pem").exists() && !folder.join("chain.pem").exists() {
         return Ok(None);
     }
-    let key = fs::read_to_string(folder.join("key.pem")).ok().and_then(|text| from_pem(KEY, &text)?.pop());
-    let read = |name: &str| {
-        let (chain, key) = (from_pem(CHAIN, &fs::read_to_string(folder.join(name)).ok()?)?, key.clone()?);
-        let certificate = Certificate::read(chain.first()?)?;
-        let ders = chain.iter().cloned().map(CertificateDer::from).collect();
-        CertifiedKey::from_der(ders, PrivatePkcs8KeyDer::from(key.clone()).into(), &default_provider()).ok()?;
-        Some((certificate, Issued { chain, key }))
-    };
     // If the machine stopped between the two files, the new key is in place and its chain is not yet.
-    let found = read("chain.pem").or_else(|| read("chain.pem.new"));
+    let found = ["chain.pem", "chain.pem.new"].iter().find_map(|chain| read(&folder.join(chain), &folder.join("key.pem")).ok());
     found.map(Some).ok_or_else(|| format!("The certificate in {} is broken. A new one is ordered.", folder.display()))
 }
 
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use rustls::pki_types::PrivatePkcs8KeyDer;
 
     /// An empty folder that is gone after the test.
     pub struct Folder(pub PathBuf);
@@ -162,7 +215,7 @@ pub mod tests {
 
     pub fn issued(name: &str, now: u64) -> Issued {
         let key = Key::new().unwrap();
-        Issued { chain: vec![key.sign_itself(name, &[], now).unwrap()], key: key.pkcs8 }
+        Issued { chain: vec![key.sign_itself(name, &[], now).unwrap()], key: PrivatePkcs8KeyDer::from(key.pkcs8).into() }
     }
 
     #[test]

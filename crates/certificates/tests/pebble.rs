@@ -118,7 +118,7 @@ impl Lab {
     fn wanted(&self, names: &[&str]) -> Wanted {
         let directory = format!("https://{HOME}:{}/dir", self.issuer);
         let issuer = Issuer { staging: Some(directory.clone()), directory, email: Some("owner@a.example".into()), binding: None };
-        Wanted { names: names.iter().map(ToString::to_string).collect(), issuer, profile: None }
+        Wanted { names: names.iter().map(ToString::to_string).collect(), issuer, profile: None, files: Vec::new() }
     }
 
     fn run(&self, wanted: Wanted, now: u64) -> Server {
@@ -343,6 +343,45 @@ fn a_renewal_after_two_thirds_of_the_lifetime() {
     assert!(server.events.try_recv().is_err(), "It is too early to renew.");
     server.move_to(start + 62 * DAY);
     assert!(lab.check(&server, "DNS:a.example").0 != first);
+}
+
+#[test]
+#[ignore = "needs Pebble"]
+fn what_another_program_got_is_renewed_here_and_no_name_is_lost() {
+    let lab = Lab::new(true, "");
+    lab.address("a.example", HOME);
+    let start = now();
+    let [chain, key] = ["other.pem", "other.key"].map(|name| lab.folder.join(name));
+    let mut make = Command::new("openssl");
+    make.args(
+        "req -x509 -newkey rsa:2048 -nodes -days 90 -subj /CN=a.example -addext subjectAltName=DNS:a.example,DNS:b.example".split(' '),
+    );
+    said(make.arg("-keyout").arg(&key).arg("-out").arg(&chain));
+    let mut wanted = lab.wanted(&["a.example", "b.example"]);
+    wanted.profile = Some("default".into());
+    wanted.files = vec![(chain.clone(), key)];
+    let server = lab.run(wanted, start);
+    let Event::Ready { chain: used, .. } = server.next() else { panic!("the certificate that is there is not used") };
+    assert_eq!(used[0], CertificateDer::from_pem_file(chain).unwrap());
+    server.move_to(start + 58 * DAY);
+    thread::sleep(Duration::from_secs(1));
+    assert!(server.events.try_recv().is_err(), "It is too early to renew.");
+    // One of the names leads nowhere any more. The old certificate is good for both, so nobody gets one with less.
+    server.move_to(start + 62 * DAY);
+    assert_eq!(server.failure().0, ["b.example"]);
+    // Before it ends, the others get theirs.
+    server.move_to(start + 80 * DAY);
+    lab.check(&server, "DNS:a.example");
+    let (names, _, again) = server.failure();
+    assert_eq!(names, ["b.example"]);
+    lab.address("b.example", HOME);
+    server.move_to(again);
+    let (certificate, _) = lab.check(&server, "DNS:a.example, DNS:b.example");
+    thread::sleep(Duration::from_millis(200));
+    // Other programs find the new one at the same place, under each name.
+    for name in ["a.example", "b.example"] {
+        assert_eq!(CertificateDer::from_pem_file(lab.folder.join("store/live").join(name).join("chain.pem")).unwrap(), certificate);
+    }
 }
 
 #[test]

@@ -842,6 +842,8 @@ struct Draft {
     listens: Vec<(Address, bool, bool, bool)>,
     tls: Tls,
     has_certificate: bool,
+    /// The first of its names where jetgate gets the next certificate by itself, although it has files.
+    renews: Option<At>,
     named: HashMap<String, Arc<Area>>,
 }
 
@@ -1006,7 +1008,11 @@ impl Loader {
     fn certificate(&mut self, line: &Line, draft: &mut Draft) {
         draft.has_certificate = true;
         draft.tls.at = line.at();
-        let files: Vec<_> = line.words[1..].iter().map(|word| PathBuf::from(&word.text)).collect();
+        let mut files: Vec<_> = line.words[1..].iter().map(|word| PathBuf::from(&word.text)).collect();
+        if files.len() > 1 && line.words.last().is_some_and(|word| word.text == "renew" && !word.quoted) {
+            files.pop();
+            draft.renews = line.words.last().map(|word| word.at);
+        }
         match &files[..] {
             [off] if off.as_os_str() == "off" => draft.tls.certificate = Certificate::None,
             [chain, key] => match &mut draft.tls.certificate {
@@ -1044,17 +1050,35 @@ impl Loader {
             }
         }
         let with_tls = ports.iter().any(|(_, tls, ..)| *tls);
-        if with_tls && !draft.has_certificate {
+        if with_tls && (!draft.has_certificate || draft.renews.is_some()) {
             let names: Vec<String> = hosts.iter().filter(|host| is_public(&host.name)).map(|host| host.name.clone()).collect();
-            if names.is_empty() {
+            let files = match std::mem::take(&mut draft.tls.certificate) {
+                Certificate::Files(files) => files,
+                _ => Vec::new(),
+            };
+            // Whoever wants a certificate for a star has to change the DNS of the domain, and jetgate cannot do that.
+            let star = ports.iter().find(|(_, tls, .., host)| *tls && host.name.starts_with("*.")).map(|(.., host)| *host);
+            let out_of_reach = star.or_else(|| hosts.iter().find(|_| names.is_empty()));
+            if let (Some(at), Some(host)) = (draft.renews, out_of_reach) {
+                let name = if host.name.is_empty() { "a site without a name" } else { &host.name };
+                let text = format!("jetgate cannot get the next certificate for {name} by itself");
+                let fix = "Leave out \"renew\", and let the program that made this certificate go on renewing it.";
+                self.wrong(at, text, Fix::Do(fix.to_owned()));
+            } else if names.is_empty() {
                 let name = hosts.first().map_or("example", |host| &*host.name).trim_start_matches("*.");
                 let name = if name.is_empty() { "example.com" } else { name };
                 let text = "this site needs a certificate of its own. Nobody gives one for names that are not public";
                 let own = format!("certificate /etc/ssl/{name}.pem /etc/ssl/{name}.key");
                 let place = format!("to the site, or write http://{name} to do without");
                 self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
+            } else if let Some(host) = star {
+                let (name, base) = (&host.name, host.name.trim_start_matches("*."));
+                let text = format!("jetgate cannot get a certificate for {name} by itself. A name with a star takes a change in the DNS");
+                let own = format!("certificate /etc/ssl/{base}.pem /etc/ssl/{base}.key");
+                let place = format!("to the site, or write each name in place of the star, such as www.{base}");
+                self.wrong(line.at(), text, Fix::Add(place, format!("    {own}")));
             }
-            draft.tls.certificate = Certificate::Automatic { issuer: self.config.issuers.len() - 1, names };
+            draft.tls.certificate = Certificate::Automatic { issuer: self.config.issuers.len() - 1, names, files };
         }
         for (address, tls, proxy, to_https, default, host) in ports {
             let next = self.config.listeners.len();

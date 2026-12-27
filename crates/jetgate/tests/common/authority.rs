@@ -14,6 +14,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const NAMES: [&str; 3] = ["site.test", "other.test", "visitor"];
@@ -89,6 +90,35 @@ pub fn signed_again(name: &str) -> (String, String) {
     fs::write(desk.0.join("middle"), chain).unwrap();
     fs::write(desk.0.join("middle.key"), key).unwrap();
     desk.sign(name)
+}
+
+/// The same with a certificate that is good from this day until that one, both counted from now.
+pub fn signed_between(name: &str, from: i64, until: i64) -> (String, String) {
+    signed_for(&[name], from * 86_400, until * 86_400)
+}
+
+/// The same for several names, with the times in seconds.
+pub fn signed_for(names: &[&str], from: i64, until: i64) -> (String, String) {
+    let name = names[0];
+    let desk = Desk::new();
+    let (chain, key) = &authority().middle;
+    let settings = "[req]\ndistinguished_name=dn\n[dn]\n[ca]\ndefault_ca=own\n[own]\ndatabase=index\nnew_certs_dir=.\ncertificate=middle\n\
+                    private_key=middle.key\nserial=serial\ndefault_md=sha256\npolicy=any\n[any]\ncommonName=supplied\n";
+    let names = format!("subjectAltName=DNS:{}\nbasicConstraints=critical,CA:FALSE\n", names.join(",DNS:"));
+    for (file, text) in
+        [("middle", &**chain), ("middle.key", key), ("conf", settings), ("index", ""), ("serial", "01\n"), ("names", &names)]
+    {
+        fs::write(desk.0.join(file), text).unwrap();
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
+    let time = |after: i64| {
+        let time = Command::new("date").args(["-u", "-d", &format!("@{}", now + after), "+%Y%m%d%H%M%SZ"]).output().unwrap();
+        String::from_utf8(time.stdout).unwrap().trim().to_owned()
+    };
+    desk.openssl(&format!("{NEW} -subj /CN={name} -keyout {name}.key -out {name}.csr"));
+    let times = format!("-startdate {} -enddate {}", time(from), time(until));
+    desk.openssl(&format!("ca -config conf -batch -notext -in {name}.csr -extfile names {times} -out {name}"));
+    (desk.read(name) + chain, desk.read(&format!("{name}.key")))
 }
 
 /// A client that trusts our authority. It can have a certificate of its own.

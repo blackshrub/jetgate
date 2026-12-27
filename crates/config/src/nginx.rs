@@ -2479,9 +2479,6 @@ impl Translator<'_> {
         for (chain, key) in chains.iter().zip(&keys) {
             let (Some(chain), Some(key)) = (chain.words.get(1), key.words.get(1)) else { continue };
             let is_fetched = is_fetched(&chain.text);
-            if is_fetched && can_get {
-                continue;
-            }
             let of_angie = |word: &Word, file: &str| {
                 let name = word.text.trim_start_matches('$').trim_matches(['{', '}']);
                 let name = name.strip_prefix("acme_cert_key_").or_else(|| name.strip_prefix("acme_cert_"))?;
@@ -2489,6 +2486,14 @@ impl Translator<'_> {
             };
             let chain_ = of_angie(chain, "certificate.pem").unwrap_or_else(|| chain.clone());
             let key = of_angie(key, "private.key").unwrap_or_else(|| key.clone());
+            if is_fetched && can_get {
+                // It is used from the first moment on, and nothing is ordered before it is due. nginx knows some of them only by a variable.
+                if !chain_.text.contains('$') && !key.text.contains('$') {
+                    let renew = word(&chain_, "renew");
+                    out.push(make(server.line, "certificate", vec![chain_, key, renew]));
+                }
+                continue;
+            }
             if is_fetched {
                 self.note(chain.at, "this certificate is still renewed by the program that fetched it, because its name has a star");
             }
@@ -2835,7 +2840,8 @@ mod tests {
             .replace("include snippets/fastcgi-php.conf;", "")
             .as_str(),
         );
-        assert!(!new.contains("letsencrypt") && !new.contains("301"), "{new}");
+        let renewed = "certificate /etc/letsencrypt/live/example.com/fullchain.pem /etc/letsencrypt/live/example.com/privkey.pem renew";
+        assert!(new.contains(renewed) && !new.contains("301"), "{new}");
         assert!(new.contains("example.com, www.example.com, https://* {"), "{new}");
         assert!(new.contains("try {path} {path}/ /index.php{?query}"), "{new}");
         assert!(new.contains("php unix:/run/php/php-fpm.sock"), "{new}");
