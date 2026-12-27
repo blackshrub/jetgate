@@ -177,6 +177,7 @@ example.com {
 | `buffer answers 1GB` | So much of an answer waits here for a slow visitor. Also `unlimited` and `off`. | `1MB` |
 | `temporary-files /var/tmp` | The folder for what is more than 1 MB of these. It stands above all sites. | `/var/tmp` |
 | `app-finishes on` | It finishes its work when the visitor has left. | `off` |
+| `early-hints off` | Browsers hear [what a page needs](order.md#while-the-application-still-works) only from the page itself. | `on` |
 | `app-header X-Real-IP {client}` | A header that it gets, more than [the usual ones](behind.md#what-the-application-learns). | |
 | `app-redirect http://localhost:3000/ /` | Another start for the redirects that it sends. | its own address |
 | `hide X-Cache-Status` | A header of its answers that [stays inside](headers.md). | |

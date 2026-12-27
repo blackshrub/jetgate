@@ -41,6 +41,7 @@ mod ahead;
 mod beside;
 mod cached;
 pub mod fault;
+pub mod hints;
 pub mod purge;
 mod replace;
 mod script;
@@ -50,6 +51,7 @@ use ahead::{Room, Taker};
 use beside::Aside;
 pub use cached::Made;
 use fault::Fault;
+use hints::Learner;
 pub use replace::Changes;
 use script::Records;
 pub use script::{Param, params};
@@ -89,6 +91,8 @@ pub struct Plan<'s> {
     is_spent: bool,
     /// All of the request has left.
     is_sent: bool,
+    /// The browser knows what the page will need, as far as we do.
+    is_told: bool,
     /// What the client wants to speak instead of HTTP.
     upgrade: Option<Vec<u8>>,
     /// The number of the rules that watch it, and what they have seen.
@@ -131,6 +135,7 @@ impl<'s> Plan<'s> {
             weight: Weight::default(),
             is_spent: false,
             is_sent: false,
+            is_told: false,
             upgrade: None,
             inspection: None,
             is_judged: false,
@@ -853,6 +858,7 @@ struct Answer {
     records: Option<Box<Records>>,
     /// So much of it does not wait for a slow visitor.
     ahead: u64,
+    learner: Option<Box<Learner>>,
 }
 
 /// How the visitor gets an answer.
@@ -995,8 +1001,8 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
     match shape.apply(&mut plan.known, app, &r) {
         Ok(sender) => {
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
-            let (used, body, reusable) = (r.head_len, r.body, r.reusable);
-            Read::Answer(Answer { sender, used, body, reusable, upgrades, is_watched, records: None, ahead })
+            let (used, body, reusable, learner) = (r.head_len, r.body, r.reusable, Learner::new(&plan.known, &r));
+            Read::Answer(Answer { sender, used, body, reusable, upgrades, is_watched, records: None, ahead, learner })
         }
         Err(status) => {
             // Others ask for the page without the conditions of this visitor.
@@ -1252,6 +1258,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
     let Some(group) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
+    hints::tell(client, plan);
     // Others get what goes into the store.
     client.hold(settings.app_finishes || plan.fill.is_some());
     if !plan.known.gets && !plan.is_spent {
@@ -1450,6 +1457,7 @@ async fn ask<'s>(
             Read::Elsewhere(status) => return Ok(Asked::Nothing(Fault::new(status, "", Reason::Status))),
             Read::Again(asks_page) => return Ok(Asked::Again(asks_page)),
             Read::Interim(used) => {
+                hints::hand_on(client, &plan.known, &part[..used]);
                 part.skip(used);
                 if !part.is_empty() {
                     continue;
@@ -1476,6 +1484,7 @@ struct Source {
     length: Option<u64>,
     /// How long the application may be silent.
     time: Duration,
+    learner: Option<Box<Learner>>,
 }
 
 impl Source {
@@ -1483,6 +1492,9 @@ impl Source {
     fn take(&mut self, part: &mut Part, with_head: bool) -> io::Result<bool> {
         let (is_last, more) = self.rest.take(part, with_head)?;
         self.reusable &= !more;
+        if self.learner.as_mut().is_some_and(|learner| learner.read(part, is_last)) {
+            self.learner = None;
+        }
         Ok(is_last)
     }
 
@@ -1509,7 +1521,7 @@ impl Source {
     }
 
     fn give_back(self) {
-        let Self { busy, link, rest, reusable, length, time } = self;
+        let Self { busy, link, rest, reusable, length, time, .. } = self;
         let Rest::Records(mut records) = rest else { return give_back(&busy.0, link, reusable, length) };
         if records.is_done() {
             return give_back(&busy.0, link, reusable && records.is_free(), length);
@@ -1578,7 +1590,7 @@ async fn deliver<'s>(
     mut part: Part,
 ) -> io::Result<Option<Next<'s>>> {
     let time = plan.settings().times.answer;
-    let Answer { mut sender, body, reusable, upgrades, is_watched, records, ahead, .. } = answer;
+    let Answer { mut sender, body, reusable, upgrades, is_watched, records, ahead, learner, .. } = answer;
     if upgrades {
         let head = sender.head.take().unwrap_or_else(Text::new);
         Reused::new(tunnel(client, head, part, &link, time.max(SILENCE))).await?;
@@ -1594,7 +1606,7 @@ async fn deliver<'s>(
     let length = if let Body::Length(length) = body { Some(length + 512).filter(|&whole| whole <= LARGE) } else { Some(0) };
     // An answer that came before the whole request did ends the connection it came on.
     let reusable = reusable && plan.is_sent && !link.is_sending();
-    let mut source = Source { busy, link, rest, reusable, length, time };
+    let mut source = Source { busy, link, rest, reusable, length, time, learner };
     let mut last = match source.take(&mut part, true) {
         Ok(is_last) => is_last,
         // Nothing has been sent yet, so the visitor can still be told.

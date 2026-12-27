@@ -199,7 +199,7 @@ impl Answer {
         let text = |part: &[u8]| String::from_utf8(part.to_vec()).unwrap();
         let head: Vec<_> = fields.map(|(name, value)| (text(name), text(value))).collect();
         if head[0].1.starts_with('1') {
-            self.interim.push(head[0].1.clone());
+            self.interim.push(head.iter().map(|(_, value)| &**value).collect::<Vec<_>>().join(" "));
         } else {
             self.head = head;
         }

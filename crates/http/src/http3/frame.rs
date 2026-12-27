@@ -1,5 +1,6 @@
 //! Numbers and frames, and the streams on which a client only sends, RFC 9114 sections 6 and 7.
 use super::Code;
+use crate::Priority;
 
 pub const DATA: u64 = 0;
 pub const HEADERS: u64 = 1;
@@ -8,6 +9,8 @@ pub const SETTINGS: u64 = 4;
 const PUSH_PROMISE: u64 = 5;
 pub const GOAWAY: u64 = 7;
 const MAX_PUSH_ID: u64 = 13;
+/// For a request. The one for a push has the next number.
+const PRIORITY_UPDATE: u64 = 0xf0700;
 /// More than any client has to say in one frame of its control stream.
 const MOST: u64 = 1024;
 
@@ -35,7 +38,7 @@ pub fn header(bytes: &[u8]) -> Option<(u64, u64, usize)> {
 
 /// Frames that never belong on the stream of a request: those of the control stream, of pushes, and of HTTP/2.
 pub fn is_misplaced(kind: u64) -> bool {
-    matches!(kind, 2..=9 | MAX_PUSH_ID)
+    matches!(kind, 2..=9 | MAX_PUSH_ID | PRIORITY_UPDATE | 0xf0701)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -52,6 +55,8 @@ pub struct Incoming {
     settings: bool,
     push: u64,
     goaway: Option<u64>,
+    /// Requests whose answers are wanted sooner or later than the client said first.
+    pub changed: Vec<(u64, Priority)>,
 }
 
 /// One of those streams.
@@ -144,6 +149,18 @@ impl Incoming {
                         reader.buffer.clear();
                     }
                 }
+                // It only matters for an answer that is on the way, so one that is too long can be left out.
+                PRIORITY_UPDATE if size <= MOST => {
+                    if reader.buffer.len() as u64 == used as u64 + size {
+                        let (id, start) = varint(&reader.buffer[used..]).ok_or(Code::Frame)?;
+                        // The two lowest bits tell who has opened a stream, and that it goes both ways.
+                        if id % 4 != 0 {
+                            return Err(Code::Id);
+                        }
+                        self.changed.push((id, Priority::default().read(&reader.buffer[used + start..])));
+                        reader.buffer.clear();
+                    }
+                }
                 DATA | HEADERS | PUSH_PROMISE | 2 | 6 | 8 | 9 => return Err(Code::FrameUnexpected),
                 _ => {
                     reader.skip = size;
@@ -217,7 +234,7 @@ mod tests {
 
     #[test]
     fn one_way_streams() {
-        let cases: [(&[u8], Result<bool, Code>); 24] = [
+        let cases: [(&[u8], Result<bool, Code>); 29] = [
             // SETTINGS with a field size and a reserved one, an unknown frame, MAX_PUSH_ID, GOAWAY.
             (&[0, 4, 5, 6, 0x40, 0x64, 0x21, 1, 0x21, 3, 9, 9, 9, 13, 1, 4, 7, 1, 0], Ok(true)),
             (&[0, 4, 0], Ok(true)),
@@ -236,6 +253,12 @@ mod tests {
             (&[0, 4, 0, 7, 1, 4, 7, 1, 8], Err(Code::Id)),
             (&[0, 4, 0, 3, 1, 0], Err(Code::Id)),
             (&[0, 4, 0, 7, 2, 0, 0], Err(Code::Frame)),
+            // PRIORITY_UPDATE for a request, for one of the server, without a number, for a push, and one that nobody reads.
+            (&[0, 4, 0, 0x80, 0x0f, 7, 0, 4, 8, b'u', b'=', b'1'], Ok(true)),
+            (&[0, 4, 0, 0x80, 0x0f, 7, 0, 4, 9, b'u', b'=', b'1'], Err(Code::Id)),
+            (&[0, 4, 0, 0x80, 0x0f, 7, 0, 0], Err(Code::Frame)),
+            (&[0, 4, 0, 0x80, 0x0f, 7, 1, 4, 8, b'u', b'=', b'1'], Ok(true)),
+            (&[0, 4, 0, 0x80, 0x0f, 7, 0, 0x80, 1, 0, 0, 0], Ok(true)),
             (&[1, 0], Err(Code::StreamCreation)),
             (&[0x21, 1, 2, 3], Ok(false)),
             (&[2, 0x20, 0x20], Ok(true)),

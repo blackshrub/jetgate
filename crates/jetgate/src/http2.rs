@@ -11,7 +11,7 @@ use crate::{
 };
 use config::model::REQUEST_HEAD;
 use protocols::{
-    Fields,
+    Fields, Priority, Row,
     http2::{Code, Connection, Handler, Limits},
 };
 use std::{
@@ -33,14 +33,19 @@ const LIMITS: Limits = Limits {
 };
 /// Once so much waits for the piece before it to leave, no answer adds more.
 const AHEAD: usize = 64 * 1024;
+/// More than this waits until it is known who else has something to send, if the client says what it needs first.
+const LITTLE: usize = 4096;
 
 struct Shared {
     http: RefCell<Connection>,
     streams: RefCell<Vec<(u32, Rc<Stream>)>>,
     /// Rings when there is something to send.
     bell: Bell,
-    /// Those that wait until something has left.
-    crowd: RefCell<Vec<Rc<Stream>>>,
+    /// Those that wait for their turn to send. Whoever has waited longest comes first.
+    crowd: RefCell<Vec<(u32, Rc<Stream>)>>,
+    /// Whose turn it is, or 0.
+    called: Cell<u32>,
+    row: Cell<Row>,
     /// No request is open.
     is_idle: Cell<bool>,
     /// The client was asked to leave.
@@ -57,6 +62,8 @@ pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Count
         streams: RefCell::default(),
         bell: Bell::default(),
         crowd: RefCell::default(),
+        called: Cell::new(0),
+        row: Cell::default(),
         is_idle: Cell::new(true),
         is_leaving: Cell::new(false),
         has_much: Cell::new(false),
@@ -104,11 +111,11 @@ impl Shared {
                     // Whoever only waits should not hold memory.
                     keep_text(mem::take(http.output()));
                 }
+                drop(http);
+                self.call();
                 break;
             }
             socket.send_all(http.output())?;
-            drop(http);
-            self.crowd.take().iter().for_each(|stream| stream.bell.ring());
         }
         if is_idle != self.is_idle.replace(is_idle) || has_to_leave {
             // The requests have limits of their own.
@@ -143,6 +150,30 @@ impl Shared {
         Ok(())
     }
 
+    /// Tells the one that is wanted first that there is room.
+    fn call(&self) {
+        let mut crowd = self.crowd.borrow_mut();
+        if crowd.is_empty() || self.called.get() != 0 || self.http.borrow_mut().output().len() >= AHEAD {
+            return;
+        }
+        let next = (0..crowd.len()).min_by_key(|&i| crowd[i].1.place.get()).unwrap_or(0);
+        let (number, stream) = crowd.remove(next);
+        self.called.set(number);
+        stream.bell.ring();
+    }
+
+    /// Whether somebody else may want to send something that is needed sooner.
+    fn has_to_wait(&self, size: usize) -> bool {
+        size > LITTLE && self.row.get().is_wanted && self.streams.borrow().len() > 1
+    }
+
+    fn place(&self, number: u32, priority: Option<Priority>) -> u32 {
+        let mut row = self.row.get();
+        let place = row.place(number.into(), priority);
+        self.row.set(row);
+        place
+    }
+
     fn with_stream(&self, number: u32, what: impl FnOnce(&Stream)) {
         // Most often it is one of the last.
         if let Some((_, stream)) = self.streams.borrow().iter().rev().find(|(own, _)| *own == number) {
@@ -162,8 +193,10 @@ impl Handler for News<'_> {
         if !end && length.is_none_or(|length| length >= MUCH) {
             self.shared.has_much.set(true);
         }
+        let place = self.shared.place(number, fields.priority);
         let request = Incoming { fields, version: b"HTTP/2.0", length, is_whole: end };
         let stream = streams::start(self.shared.clone(), self.visitor.clone(), number.into(), request);
+        stream.place.set(place);
         self.shared.streams.borrow_mut().push((number, stream));
     }
 
@@ -182,6 +215,11 @@ impl Handler for News<'_> {
     fn writable(&mut self, number: u32) {
         self.shared.with_stream(number, |stream| stream.bell.ring());
     }
+
+    fn prioritized(&mut self, number: u32, priority: Priority) {
+        let place = self.shared.place(number, Some(priority));
+        self.shared.with_stream(number, |stream| stream.place.set(place));
+    }
 }
 
 impl Carrier for Shared {
@@ -189,8 +227,8 @@ impl Carrier for Shared {
         self.bell.ring();
         let (mut http, number) = (self.http.borrow_mut(), number as u32);
         let before = http.output().len();
-        if status == 100 {
-            http.informational(number, status, []);
+        if status < 200 {
+            http.informational(number, status, http::lines(head));
         } else {
             http.respond(number, status, http::lines(head), is_last);
         }
@@ -198,19 +236,41 @@ impl Carrier for Shared {
     }
 
     fn send(&self, number: u128, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize {
+        let number = number as u32;
+        let is_called = self.called.get() == number;
+        if is_called {
+            self.called.set(0);
+        }
         let mut http = self.http.borrow_mut();
-        if http.output().len() >= AHEAD {
-            self.crowd.borrow_mut().push(stream.clone());
-            return 0;
+        let (mut piece, mut taken) = (0, 0);
+        // The end alone always leaves, as nobody would come back with it.
+        if bytes.is_empty() || http.output().len() < AHEAD && (is_called || !self.has_to_wait(bytes.len())) {
+            piece = bytes.len().min(AHEAD);
+            taken = http.send(number, &bytes[..piece], is_last && piece == bytes.len());
+        }
+        drop(http);
+        // Without room at the client it hears from there when to go on.
+        if taken == piece && piece < bytes.len() {
+            let mut crowd = self.crowd.borrow_mut();
+            if crowd.iter().all(|(own, _)| *own != number) {
+                crowd.push((number, stream.clone()));
+            }
+        }
+        // The next part of this answer may be on its way. If it comes before this one has left, it goes first again.
+        if is_called && (is_last || taken < bytes.len()) {
+            self.call();
         }
         self.bell.ring();
-        let piece = bytes.len().min(AHEAD);
-        let taken = http.send(number as u32, &bytes[..piece], is_last && piece == bytes.len());
-        if taken == piece && piece < bytes.len() {
-            // It has room for more, but the others get their turn first.
-            self.crowd.borrow_mut().push(stream.clone());
-        }
         taken
+    }
+
+    fn leave(&self, number: u128) {
+        let number = number as u32;
+        self.crowd.borrow_mut().retain(|(own, _)| *own != number);
+        if self.called.get() == number {
+            self.called.set(0);
+            self.bell.ring();
+        }
     }
 
     /// It comes by itself.

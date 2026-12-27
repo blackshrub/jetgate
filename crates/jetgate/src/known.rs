@@ -413,6 +413,11 @@ impl<'s> Known<'s> {
         &self.head[self.method + 1..][..self.target]
     }
 
+    /// The path as the visitor has asked for it, whatever has become of it since.
+    pub fn asked_path(&self) -> &[u8] {
+        &self.target()[..self.path_length]
+    }
+
     /// What a log says about the request. The query may hold secrets, so it is left out.
     pub fn asked(&self) -> Vec<u8> {
         let mut asked = [self.method(), b" "].concat();

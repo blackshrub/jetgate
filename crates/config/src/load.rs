@@ -1753,6 +1753,7 @@ impl Loader {
             }
             "retry" => self.retry(line, settings),
             "app-finishes" => settings.app_finishes = self.switch(line),
+            "early-hints" => settings.early_hints = self.switch(line),
             "buffer" if is_off => (settings.hold_requests, settings.hold_answers) = (Some(0), Some(0)),
             "buffer" => {
                 let place = match first.map(|word| &*word.text) {

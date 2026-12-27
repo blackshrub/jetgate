@@ -1,6 +1,6 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Client, Plan, Read, Sender, Shape, codings_for, conclude, forward, is_replaced, prepare_as, send_smaller, tell_forms, write_path,
+    Client, Plan, Read, Sender, Shape, codings_for, conclude, forward, hints, is_replaced, prepare_as, send_smaller, tell_forms, write_path,
 };
 use crate::{
     http::{self, Body, Head, write_field},
@@ -331,6 +331,7 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
                 return forward(client, plan, app).await;
             }
             Found::Wait(mut ticket) => {
+                hints::tell(client, plan);
                 here().limit(settings.cache.together.unwrap_or_default());
                 let (call, make) = runtime::call();
                 ticket.on_news(make);

@@ -156,6 +156,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "copy 127.0.0.1:4000\ncopy 127.0.0.1:4000 without body\ncopy /second\ncopy off",
         "Sends a copy of each request to a second application, or to a path of the site. Nobody waits for it or gets its answer.",
     ),
+    (
+        "early-hints",
+        Anywhere,
+        "early-hints off",
+        "Whether browsers hear what a page needs while the application still works on it. On without this line.",
+    ),
     ("app-finishes", Anywhere, "app-finishes on", "Lets the application finish its work when the visitor has left. Otherwise it is told."),
     (
         "buffer",
@@ -315,7 +321,7 @@ pub fn most(name: &str, first: &str) -> usize {
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
         | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" => 1,
+        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" => 1,
         "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
         "app-certificate" | "certificate" => 3,
         "cache-store" => 4,

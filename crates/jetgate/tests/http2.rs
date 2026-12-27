@@ -19,6 +19,7 @@ const PING: u8 = 6;
 const LEAVE: u8 = 7;
 const WINDOW: u8 = 8;
 const MORE: u8 = 9;
+const PRIORITY: u8 = 16;
 
 struct Client {
     stream: BufReader<TcpStream>,
@@ -26,6 +27,8 @@ struct Client {
     decoder: Decoder,
     encoder: Encoder,
     answers: HashMap<u32, Answer>,
+    /// Whose data came, one after the other.
+    order: Vec<u32>,
     last: u32,
     /// It says that it has read what came, so that more can come.
     reads: bool,
@@ -46,6 +49,7 @@ impl Client {
             decoder: Decoder::default(),
             encoder: Encoder::default(),
             answers: HashMap::new(),
+            order: Vec::new(),
             last: 0,
             reads: true,
             left: None,
@@ -127,6 +131,9 @@ impl Client {
                 let answer = self.answers.get_mut(&stream).unwrap();
                 answer.body.extend_from_slice(&content);
                 answer.is_over = flags & 1 == 1;
+                if self.order.last() != Some(&stream) {
+                    self.order.push(stream);
+                }
                 if self.reads && length > 0 {
                     let is_over = answer.is_over;
                     self.allow(0, length);
@@ -172,6 +179,13 @@ fn start(rules: Option<&str>) -> (Application, Server) {
     (application, server)
 }
 
+/// The same with a store for answers.
+fn start_storing() -> (Application, Server) {
+    let application = Application::start();
+    let server = Server::answering(&format!("cache 1m\napp http://{}", application.address), None);
+    (application, server)
+}
+
 #[test]
 fn many_requests_share_a_connection() {
     let (application, server) = start(Some(RULES));
@@ -206,6 +220,98 @@ fn an_answer_waits_until_the_client_has_room() {
     let answer = client.answer(large);
     assert_eq!(answer.field("content-length"), "3000000");
     assert!(answer.body == body(3_000_000));
+}
+
+/// Asks for stored answers, with these priorities, while the connection has no room. Returns their numbers.
+fn ask_without_room(client: &mut Client, priorities: &[&str]) -> Vec<u32> {
+    let stored = client.get("/bytes/200000");
+    client.answer(stored);
+    let left: u32 = 65_535;
+    client.reads = false;
+    let first = client.ask("GET", &format!("/bytes/{left}"), &[("priority", "u=0, i")], true);
+    client.answer(first);
+    fn more(priority: &str) -> Vec<(&str, &str)> {
+        if priority.is_empty() { vec![] } else { vec![("priority", priority)] }
+    }
+    let asked: Vec<u32> = priorities.iter().map(|&priority| client.ask("GET", "/bytes/200000", &more(priority), true)).collect();
+    client.until(|client| asked.iter().all(|stream| !client.answers[stream].head.is_empty()));
+    client.order.clear();
+    asked
+}
+
+#[test]
+fn what_a_page_needs_first_comes_first() {
+    let (_application, server) = start_storing();
+    let mut client = Client::with_window(&server, 1 << 30);
+    let asked = ask_without_room(&mut client, &["i", "i", "u=1", "", "u=0", "", "u=5"]);
+    let [picture, other, font, script, style, second, late] = asked[..] else { unreachable!() };
+    client.allow(0, 1 << 30);
+    asked.iter().for_each(|&stream| assert!(client.answer(stream).body == body(200_000)));
+    // Scripts one after the other, pictures in turns.
+    assert_eq!(client.order[..6], [style, font, script, second, picture, other]);
+    assert!(client.order.len() > 8 && client.order.last() == Some(&late), "{:?}", client.order);
+}
+
+#[test]
+fn a_client_can_want_something_sooner() {
+    let (_application, server) = start_storing();
+    let mut client = Client::with_window(&server, 1 << 30);
+    let asked = ask_without_room(&mut client, &["u=2", "u=4", "u=3", "u=1"]);
+    let [script, picture, other, given_up] = asked[..] else { unreachable!() };
+    client.frame(PRIORITY, 0, 0, &[&picture.to_be_bytes()[..], b"u=0"].concat());
+    // The one that would be next does not hold up the others.
+    client.frame(RESET, 0, given_up, &[0, 0, 0, 8]);
+    client.allow(0, 1 << 30);
+    for stream in [script, picture, other] {
+        assert!(client.answer(stream).body == body(200_000));
+    }
+    assert_eq!(client.order, [picture, script, other]);
+}
+
+#[test]
+fn who_says_nothing_gets_all_at_once() {
+    let (_application, server) = start_storing();
+    let mut client = Client::with_window(&server, 1 << 30);
+    let stored = client.get("/bytes/200000");
+    client.answer(stored);
+    client.reads = false;
+    let first = client.get("/bytes/65535");
+    client.answer(first);
+    let asked: Vec<u32> = (0..3).map(|_| client.get("/bytes/200000")).collect();
+    client.until(|client| asked.iter().all(|stream| !client.answers[stream].head.is_empty()));
+    client.order.clear();
+    client.allow(0, 1 << 30);
+    asked.iter().for_each(|&stream| assert!(client.answer(stream).body == body(200_000)));
+    // Each of them gets a part before one is whole.
+    let mut first = client.order[..3].to_vec();
+    first.sort_unstable();
+    assert!(first == asked && client.order.len() > 6, "{:?}", client.order);
+}
+
+/// The end of an answer has no bytes, and can come while the ones before it still wait.
+/// The end of an answer comes while another one has filled the connection.
+#[test]
+fn a_slow_visitor_learns_that_the_answer_is_over() {
+    let origin = Origin::new(|head, _, stream| {
+        if target(head) == "/large" {
+            let _ = stream.write_all(format!("HTTP/1.1 200 Fine\r\nContent-Length: {LARGE}\r\n\r\n").as_bytes());
+            let _ = stream.write_all(&body(LARGE));
+            return;
+        }
+        let _ = stream.write_all(b"HTTP/1.1 200 Fine\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n");
+        thread::sleep(Duration::from_millis(500));
+        let _ = stream.write_all(b"0\r\n\r\n");
+    });
+    let server = Server::answering(&format!("app {}", origin.address), None);
+    let mut client = Client::with_window(&server, 1 << 30);
+    client.allow(0, 1 << 30);
+    let small = client.get("/small");
+    client.until(|client| client.answers[&small].body == b"hello");
+    let large = client.get("/large");
+    thread::sleep(Duration::from_millis(900));
+    client.stream.get_ref().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    assert!(client.answer(large).body == body(LARGE));
+    assert_eq!(client.answer(small).body, b"hello");
 }
 
 #[test]
@@ -605,4 +711,101 @@ fn requests_are_counted_over_http2_too() {
     });
     // All of them share one connection.
     has(&page, &["\njetgate_connections 1\n", "\njetgate_connections_total 1\n"]);
+}
+
+/// What a browser sends that opens a page.
+const OPENS: [(&str, &str); 2] = [("sec-fetch-dest", "document"), ("sec-fetch-mode", "navigate")];
+
+/// An application that names other files on each page, and does so in the middle of a tag.
+fn pages() -> Origin {
+    Origin::new(|head, _, stream| {
+        let path = target(head);
+        let (kind, page) = match path {
+            "/data" => ("application/json", String::new()),
+            // Made for whoever asks, by the cookie or by the address.
+            _ if path.starts_with("/account") => {
+                let who = head.lines().find_map(|line| line.strip_prefix("cookie: ")).unwrap_or("nobody");
+                ("text/html", format!("<link rel=stylesheet href=/of/{who}.css>"))
+            }
+            _ => ("text/html; charset=utf-8", format!("<link rel=stylesheet href=/own{path}.css>")),
+        };
+        if path == "/early" {
+            let _ = stream.write_all(b"HTTP/1.1 103 Early Hints\r\nX-Secret: 1\r\nLink: </told.css>; rel=preload; as=style\r\n\r\n");
+        }
+        let page = format!("<html><head><link rel=stylesheet href='/all.css'>{page}</head><body>hello");
+        let _ = stream.write_all(format!("HTTP/1.1 200 Fine\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n\r\n", page.len()).as_bytes());
+        for part in page.as_bytes().chunks(30) {
+            let _ = stream.write_all(part);
+            thread::sleep(Duration::from_millis(2));
+        }
+    })
+}
+
+#[test]
+fn a_browser_hears_early_what_a_page_needs() {
+    let origin = pages();
+    let server = Server::answering(&format!("app {}\n/off early-hints off", origin.address), None);
+    let mut client = Client::new(&server);
+    let mut open = |path: &str, more: &[(&str, &str)]| {
+        let stream = client.ask("GET", path, &[&OPENS[..], more].concat(), true);
+        let answer = client.answer(stream);
+        assert_eq!(answer.status(), "200", "{path}");
+        assert!(answer.body.ends_with(b"hello"));
+        answer.interim.clone()
+    };
+    let told = |names: &str| {
+        vec![format!("103 {}", names.split(' ').map(|name| format!("<{name}>; rel=preload; as=style")).collect::<Vec<_>>().join(", "))]
+    };
+    // The first two answers teach: an address has to come twice.
+    assert_eq!(open("/a", &[]), [""; 0]);
+    assert_eq!(open("/a", &[]), [""; 0]);
+    assert_eq!(open("/a", &[]), told("/all.css /own/a.css"));
+    // Nobody has opened these, but they are of the same host.
+    assert_eq!(open("/b", &[]), [""; 0]);
+    assert_eq!(open("/c", &[]), told("/all.css"));
+    assert_eq!(open("/c", &[]), told("/all.css"));
+    assert_eq!(open("/c?page=2", &[("cookie", "a=1")]), told("/all.css /own/c.css"));
+    // What somebody who is known gets stays with them.
+    for _ in 0..3 {
+        assert_eq!(open("/account", &[("cookie", "secret")]), told("/all.css"));
+        assert_eq!(open("/account?token=secret", &[]), told("/all.css"));
+    }
+    assert_eq!(open("/off", &[]), [""; 0]);
+    // The application's own word goes on as well, without anything else.
+    assert_eq!(open("/early", &[]), [told("/all.css"), told("/told.css")].concat());
+
+    // A program does not have to know what a 103 is.
+    for more in [&[][..], &[("sec-fetch-dest", "empty")], &[("sec-fetch-dest", "iframe")]] {
+        for path in ["/a", "/early"] {
+            let stream = client.ask("GET", path, more, true);
+            assert_eq!(client.answer(stream).interim, [""; 0], "{path} {more:?}");
+        }
+    }
+    let stream = client.ask("HEAD", "/a", &OPENS, true);
+    assert_eq!(client.answer(stream).interim, [""; 0]);
+}
+
+/// Visitors who wait for a page that somebody else has asked for hear it too, and a page out of the store comes at once.
+#[test]
+fn hints_come_before_a_page_that_is_made_for_many() {
+    let origin = Origin::new(|_, _, stream| {
+        thread::sleep(Duration::from_millis(300));
+        let page = "<link rel=stylesheet href=/a.css><body>hello";
+        let _ = stream
+            .write_all(format!("HTTP/1.1 200 Fine\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{page}", page.len()).as_bytes());
+    });
+    let server = Server::answering(&format!("app {}\ncache 1s\ncache-stale off", origin.address), None);
+    let mut client = Client::new(&server);
+    let open = |client: &mut Client| client.ask("GET", "/", &OPENS, true);
+    for _ in 0..2 {
+        let stream = open(&mut client);
+        assert_eq!(client.answer(stream).interim, [""; 0]);
+        thread::sleep(Duration::from_millis(1200));
+    }
+    let (first, second) = (open(&mut client), open(&mut client));
+    for stream in [first, second] {
+        assert_eq!(client.answer(stream).interim, ["103 </a.css>; rel=preload; as=style"]);
+    }
+    let stored = open(&mut client);
+    assert_eq!(client.answer(stored).interim, [""; 0]);
 }

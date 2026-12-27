@@ -433,6 +433,112 @@ fn large_answer(limits: Limits, faults: u64) {
     assert!(frames[1].1 == whole);
 }
 
+/// A request that says how soon its answer is wanted, unless this is empty.
+fn wanted(priority: &str) -> Vec<u8> {
+    let mut block = GET[2..].to_vec();
+    if !priority.is_empty() {
+        block.extend_from_slice(b"\x27\x01priority");
+        block.push(priority.len() as u8);
+        block.extend_from_slice(priority.as_bytes());
+    }
+    [&[1, block.len() as u8][..], &block].concat()
+}
+
+/// A client that has asked for these, and what the server knows them by.
+fn asked<const N: usize>(priorities: [&str; N]) -> (Pair, [StreamId; N], [Stream; N]) {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let ids = priorities.map(|priority| pair.ask(&wanted(priority), true));
+    pair.run();
+    let mut heard = pair.heard().into_iter();
+    let streams = priorities.map(|_| match heard.next() {
+        Some(Heard::Request(stream, _, _, true)) => stream,
+        other => panic!("{other:?}"),
+    });
+    for stream in streams {
+        pair.server.respond(stream, 200, NONE, false);
+    }
+    (pair, ids, streams)
+}
+
+/// As before, and the server has already said everything.
+fn answered<const N: usize>(priorities: [&str; N]) -> (Pair, [StreamId; N]) {
+    let (mut pair, ids, streams) = asked(priorities);
+    let page = vec![7; 900_000 / N];
+    for stream in streams {
+        assert_eq!(pair.server.send(stream, &page, true), page.len());
+    }
+    (pair, ids)
+}
+
+#[test]
+fn answers_come_as_soon_as_they_are_wanted() {
+    let (mut pair, ids) = answered(["u=4", "u=1", "i", "u=0, i", "u=1"]);
+    let row = [3, 1, 4, 2, 0].map(|i| ids[i]);
+    while !row.iter().all(|id| pair.got[id].1) {
+        assert!(pair.round(1) || pair.round(100));
+        let open = row.iter().position(|id| !pair.got[id].1).unwrap_or(row.len());
+        // The last packet of one has room for the start of the next.
+        let sizes = row.map(|id| pair.got[&id].0.len());
+        assert!(sizes.iter().skip(open + 1).all(|&size| size == 0), "{sizes:?}");
+    }
+}
+
+#[test]
+fn answers_that_help_in_parts_take_turns() {
+    // So do all of a client that says nothing.
+    for priorities in [["u=5, i"; 3], [""; 3]] {
+        let (mut pair, ids) = answered(priorities);
+        while !ids.iter().any(|id| pair.got[id].1) {
+            assert!(pair.round(1) || pair.round(100));
+        }
+        let sizes = ids.map(|id| pair.got[&id].0.len());
+        assert!(sizes.iter().all(|&size| size > 250_000), "{sizes:?}");
+    }
+}
+
+#[test]
+fn a_client_can_want_an_answer_sooner() {
+    let (mut pair, ids) = answered(["u=4, i"; 3]);
+    while pair.got[&ids[0]].0.is_empty() {
+        pair.round(1);
+    }
+    // It says so on its control stream, also about a request that has not come yet.
+    let control = StreamId::from(VarInt::from_u32(2));
+    for id in [40, 8] {
+        pair.say(control, &[0x80, 0x0f, 7, 0, 7, id, b'u', b'=', b'2', b',', b' ', b'i'], false);
+    }
+    while !pair.got[&ids[2]].1 {
+        // The others only get what was on its way, until this one is whole.
+        let sizes = ids.map(|id| pair.got[&id].0.len());
+        assert!(sizes[..2].iter().all(|&size| size < 40_000), "{sizes:?}");
+        assert!(pair.round(1) || pair.round(100));
+    }
+    pair.run();
+    assert!(pair.is_connected() && ids.iter().all(|id| pair.got[id].1));
+}
+
+/// All of them wait for room, and the server only keeps so much.
+#[test]
+fn the_answer_that_is_wanted_first_gets_the_room() {
+    let (mut pair, ids, streams) = asked(["u=6", "u=1", "u=3"]);
+    let whole = vec![7; 2_000_000];
+    let (mut left, mut ends) = ([whole.len(); 3], Vec::new());
+    let mut told = vec![0, 1, 2];
+    while ends.len() < 3 {
+        assert!(told.is_sorted_by_key(|&i| [2, 0, 1][i]) || left == [whole.len(); 3], "{told:?}");
+        for i in std::mem::take(&mut told) {
+            left[i] -= pair.server.send(streams[i], &whole[..left[i]], true);
+        }
+        assert!(pair.round(1) || pair.round(100));
+        for heard in pair.heard() {
+            let Heard::Writable(stream) = heard else { panic!("{heard:?}") };
+            told.extend(streams.iter().position(|own| *own == stream));
+        }
+        ends.extend((0..3).filter(|&i| pair.got[&ids[i]].1 && !ends.contains(&i)).collect::<Vec<_>>());
+    }
+    assert_eq!(ends, [1, 2, 0]);
+}
+
 #[test]
 fn answer_larger_than_the_window() {
     large_answer(Limits::default(), 0);

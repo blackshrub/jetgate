@@ -590,6 +590,8 @@ pub struct Settings {
     pub copies: Vec<CopyTo>,
     /// It finishes what it has begun, also once the visitor has left.
     pub app_finishes: bool,
+    /// Browsers hear what a page needs before the page comes.
+    pub early_hints: bool,
     /// What `held_request` and `ahead` say, if somebody has written it down.
     pub hold_requests: Option<u64>,
     pub hold_answers: Option<u64>,
@@ -945,6 +947,7 @@ impl Default for Settings {
             ask: None,
             copies: Vec::new(),
             app_finishes: false,
+            early_hints: true,
             hold_requests: None,
             hold_answers: None,
             any: false,
