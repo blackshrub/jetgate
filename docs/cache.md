@@ -1,6 +1,8 @@
-# The cache in jetgate
+# Response cache
 
-One line, and your application answers once for all who want the same. Over HTTP/1.1, HTTP/2 and HTTP/3, with nothing else to install:
+The cache stores responses of application servers in memory and delivers them to all clients that request the same content. Use it to reduce
+the load on an application and to keep a site available when the application fails. It supports HTTP/1.1, HTTP/2 and HTTP/3 and requires no
+additional software.
 
 ```jetgate
 example.com {
@@ -14,55 +16,63 @@ example.com {
 }
 ```
 
-## What it does without being asked
+## Default functions
 
-- **A thousand visitors, one request.** When many want a page that is not there yet, one request goes to the application. The others get
-  the page while it still comes in, not after its last byte.
-- **Nobody waits for a renewal.** When a page is old, visitors get the one that is there, and jetgate fetches the new one behind it. If the
-  application sent an `ETag` or a `Last-Modified`, jetgate only asks whether the page has changed.
-- **Your site stays up when your application does not.** If the application is down or takes too long, the last good page stands in.
-- **Ranges and conditions are answered from the whole page.** The first visitor may ask for a part of a video. The application sends
-  all of it once, and everybody gets the part they want. What must not be shared is asked for exactly as the visitor asked.
-- **Nobody can poison a page.** Headers that make an application write another page than the address says, such as `X-Original-URL`,
-  `X-Rewrite-Url` or `Forwarded`, do not reach it when the answer is meant for everybody. The OWASP rules judge a request before the
-  cache is asked, and an answer before it is kept.
+The `cache` line enables the following functions:
 
-## How long a page is kept
+- **Request coalescing:** if several clients request a page that is not in the cache, jetgate sends one request to the application server.
+  The other clients receive the response while it arrives, without waiting for its last byte.
+- **Background updates:** when a stored response has expired, clients receive the stored response while jetgate fetches a new one. If the
+  application server sent an `ETag` or a `Last-Modified` header, jetgate only asks whether the content has changed.
+- **Stale content:** if the application server cannot be reached or exceeds its time limit, clients receive the last valid response.
+- **Range and conditional requests** are answered from the complete stored response. If the first client requests a part of a video, the
+  application server sends the whole video once, and each client receives the requested part. Requests for content that must not be shared
+  are forwarded exactly as the client sent them.
+- **Protection against cache poisoning:** headers that cause an application to return a page other than the one in the address, such as
+  `X-Original-URL`, `X-Rewrite-Url` or `Forwarded`, are not forwarded if the response is intended for all clients. The OWASP rules evaluate
+  a request before the cache is consulted, and a response before it is stored.
 
-The first of these that is there counts, as in nginx:
+## Time to live
 
-1. `X-Accel-Expires` from the application
+The time to live of a response is determined by the first of these values that is present, in the same order as in nginx:
+
+1. `X-Accel-Expires` from the application server
 2. `Cache-Control: s-maxage`, then `max-age`
 3. `Expires`
-4. the line `cache`: `cache 10m` for 200, 301 and 302, `cache 200 10m 404 1m any 10s` to say it for each status
+4. the `cache` line: `cache 10m` applies to status 200, 301 and 302, and `cache 200 10m 404 1m any 10s` sets the time for each status
 
-`stale-while-revalidate` and `stale-if-error` add to what `cache-stale` allows. `must-revalidate` forbids old pages, whatever the line says.
+`stale-while-revalidate` and `stale-if-error` extend what `cache-stale` permits. `must-revalidate` prohibits the use of stale content,
+regardless of the configuration.
 
-## What is never kept
+## Responses that are not stored
 
-- An answer with `Set-Cookie`, `Cache-Control: private`, `no-store` or `no-cache`, or `Vary: *`.
-- The answer to a request with `Authorization`, unless the application says `public`, `s-maxage` or `must-revalidate`.
-- An answer to anything but `GET` and `HEAD`, a part of a page, and an answer that broke off.
+- Responses with `Set-Cookie`, with `Cache-Control: private`, `no-store` or `no-cache`, or with `Vary: *`.
+- Responses to requests with `Authorization`, unless the application server sends `public`, `s-maxage` or `must-revalidate`.
+- Responses to methods other than `GET` and `HEAD`, partial responses, and responses that were interrupted.
 
-An application with `Vary` gets a copy for each kind of visitor. `Vary: Accept-Encoding` does not make a copy for each spelling.
+For a response with `Vary`, the cache stores one copy for each variant. Different spellings of `Accept-Encoding` do not create additional
+copies.
 
-**An application that knows its visitors by a cookie and says nothing about it needs one more line.** `cache-private {cookie.session}`
-gives those who have this cookie answers of their own, and never shows them to anybody else. In nginx this takes `proxy_cache_bypass` and
-`proxy_no_cache` together, and with only one of them the page of one visitor can go to all others.
+## Personalized content
 
-## Taking pages out before their time
+**An application that identifies users by a cookie and does not declare this in its response headers requires the line
+`cache-private {cookie.session}`.** Clients with this cookie receive responses of their own, which are never delivered to other clients. In
+nginx, this requires `proxy_cache_bypass` and `proxy_no_cache` together. With only one of them, the page of one user can be delivered to all
+others.
 
-A page has changed, and nobody should see the old one any more. On the server:
+## Cache purge
+
+A purge removes stored responses before their time to live has expired. On the server, use the command:
 
 ```sh
 jetgate purge https://example.com/news/today
 jetgate purge 'https://example.com/news/*'
 ```
 
-A star at the end stands for all that begin so, and `jetgate purge '*'` empties the cache. The next visitor gets the new page, whichever
-worker answers.
+An asterisk at the end selects all addresses that begin with the text before it. `jetgate purge '*'` empties the cache. The purge applies to
+all workers, and the next client receives a new response.
 
-An application can say it with a request. One line allows that:
+An application can purge the cache with an HTTP request. This requires one line:
 
 ```jetgate
 example.com {
@@ -77,11 +87,13 @@ curl -X PURGE https://example.com/news/today
 curl -X PURGE 'https://example.com/news/*'
 ```
 
-The answer says how many pages were taken out. Only this machine may ask, over HTTP as well as HTTPS. `cache-purge from 10.0.0.0/8` lets
-others do it, and everybody else gets a 403. **If a proxy, a tunnel or a load balancer runs on the same machine, say so with
-[`trust` or `proxy`](behind.md).** Without that line, its visitors look like this machine and can empty your cache.
+The response states the number of removed pages. By default, only requests from the same machine are accepted, over HTTP and HTTPS.
+`cache-purge from 10.0.0.0/8` permits other addresses. All others receive status 403.
 
-An application that knows only the keys of its pages gets an address of its own for them:
+**If a proxy, a tunnel or a load balancer runs on the same machine, declare it with [`trust` or `proxy`](behind.md).** Otherwise requests
+from its clients appear to come from the same machine, and these clients can purge the cache.
+
+For an application that knows only the cache keys of its pages, configure a separate address:
 
 ```jetgate
 example.com {
@@ -95,55 +107,55 @@ example.com {
 }
 ```
 
-`curl -H 'X-Purge-Key: example.com/news/*' https://example.com/purge` takes out the news. `default` is the usual store, and `or 404` is the
-answer if there was nothing to take out.
+`curl -H 'X-Purge-Key: example.com/news/*' https://example.com/purge` removes all pages below `/news/`. `default` is the name of the
+standard store, and `or 404` sets the status of the response if no page was found.
 
-## All lines
+## Directive reference
 
-| Line | What it does | Without it |
+| Line | Description | Default |
 | --- | --- | --- |
-| `cache 10m` | Keeps answers this long if they do not say it themselves. | nothing is kept |
-| `cache off` | Switches it off again for a part of the site. | |
-| `cache-private {cookie.session}` | Visitors with one of these get answers of their own that nobody else sees. | |
-| `cache-key {host}{uri}` | What makes two requests the same. | scheme, host, path, query and application |
-| `cache-stale failure timeout updating 500` | When an old page is good enough. `off`: never. | `updating failure timeout` |
-| `cache-together 5s` | So long, others wait for the one who fetches the page. | `5s` |
-| `cache-ignore Set-Cookie` | Headers of the application that the cache does not listen to. The cookie itself is never kept. | |
-| `cache-uses 2` | Keeps a page only once it was asked for so often. | `1` |
-| `cache-skip {query.fresh}` | Asks the application, and keeps its answer for all. | |
-| `cache-leave-out {cookie.session}` | Does not keep the answer. What is there is still sent. | |
-| `cache-purge from private` | Who may take pages out with the method `PURGE`. | `PURGE` goes to the application |
-| `cache-purge if {header.x-gone}` | Takes the page out if one of these is there, whatever the method. The answer is an empty 204. | |
-| `purge default {header.x-key}` | In a block: takes out the page with this key. | |
-| `cache-store pictures 1GB idle 7d` | Above the sites: a store of its own, for `cache 7d in pictures`. | one of 256 MB for all sites |
+| `cache 10m` | Time to live of responses that do not specify one. | responses are not stored |
+| `cache off` | Disables the cache for a part of the site. | |
+| `cache-private {cookie.session}` | Clients with one of these values receive responses of their own, which are not delivered to others. | |
+| `cache-key {host}{uri}` | The cache key, which determines which requests are equivalent. | scheme, host, path, query and application |
+| `cache-stale failure timeout updating 500` | Conditions for the delivery of stale content. `off` disables it. | `updating failure timeout` |
+| `cache-together 5s` | Maximum time for which requests wait for another request that fetches the same page. | `5s` |
+| `cache-ignore Set-Cookie` | Response headers that the cache disregards. The cookie itself is never stored. | |
+| `cache-uses 2` | Number of requests for a page after which it is stored. | `1` |
+| `cache-skip {query.fresh}` | With one of these values, the request is sent to the application server, and the new response is stored for all clients. | |
+| `cache-leave-out {cookie.session}` | With one of these values, the response is not stored. A response that is already stored is still delivered. | |
+| `cache-purge from private` | Addresses that may remove pages with the method `PURGE`. | `PURGE` is forwarded to the application server |
+| `cache-purge if {header.x-gone}` | Removes the page if one of these values is present, for any method. The response is an empty 204. | |
+| `purge default {header.x-key}` | In a block: removes the page with this cache key. | |
+| `cache-store pictures 1GB idle 7d` | Above the sites: a separate store, used by `cache 7d in pictures`. | one store of 256 MB for all sites |
 
-A value counts as there when it is neither empty nor `0`.
+A value is present if it is neither empty nor `0`.
 
-## What happened to a request
+## Cache status
 
-`{cache}` says it, in a header as above or in the log:
+The value `{cache}` contains the cache status of a request. Use it in a response header, as in the first example, or in the log:
 
 | Value | Meaning |
 | --- | --- |
-| `HIT` | From the cache. |
-| `MISS` | From the application, and kept if it may be. |
-| `EXPIRED` | The old page was too old. This one is new. |
-| `REVALIDATED` | The application said that the old page is still right. |
-| `STALE` | An old page: a new one is fetched behind it, or the application has failed. |
-| `UPDATING` | An old page, because somebody else is fetching the new one. |
-| `BYPASS` | `cache-private` or `cache-skip` sent this request to the application. |
-| empty | The cache has nothing to do with this request. |
+| `HIT` | The response came from the cache. |
+| `MISS` | The response came from the application server and was stored if permitted. |
+| `EXPIRED` | The stored response had expired. The client received a new one. |
+| `REVALIDATED` | The application server confirmed that the stored response is still valid. |
+| `STALE` | Stale content, delivered during a background update or because the application server failed. |
+| `UPDATING` | Stale content, delivered while another request fetches the new response. |
+| `BYPASS` | `cache-private` or `cache-skip` sent the request to the application server. |
+| empty | The cache is not used for this request. |
 
-## Coming from nginx
+## Migrating from nginx
 
 jetgate reads `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_key`, `proxy_cache_bypass`, `proxy_no_cache`,
-`proxy_cache_use_stale`, `proxy_cache_lock`, `proxy_cache_min_uses`, `proxy_cache_purge` and `proxy_ignore_headers`, and their `fastcgi_`
-relatives, as they are. `proxy_cache_purge` is read in the three ways in which people write it: with `PURGE from`, with a zone and a key,
-and with a variable, as in NGINX Plus. Three things are different:
+`proxy_cache_use_stale`, `proxy_cache_lock`, `proxy_cache_min_uses`, `proxy_cache_purge`, `proxy_ignore_headers` and the corresponding
+`fastcgi_` directives unchanged. `proxy_cache_purge` is supported in its three forms: with `PURGE from`, with a zone and a key, and with a
+variable as in NGINX Plus. Three differences apply:
 
-- Pages are kept in memory only, at most 256 MB for each `proxy_cache_path`. After a restart the cache is empty.
-- What nginx does only with a line, jetgate always does: one request at a time for a page, renewal in the background, and `If-Modified-Since`
-  to the application.
-- Answers from the cache have an `Age` header, as RFC 9111 wants.
+- Responses are stored in memory only, with a maximum of 256 MB for each `proxy_cache_path`. The cache is empty after a restart.
+- Request coalescing, background updates and conditional requests to the application server are always enabled. In nginx, each requires a
+  directive.
+- Responses from the cache have an `Age` header, as specified in RFC 9111.
 
-`jetgate check` names every line that has no effect here.
+`jetgate check` reports every line that has no effect in jetgate.

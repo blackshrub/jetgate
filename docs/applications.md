@@ -1,4 +1,7 @@
-# Your application behind jetgate
+# Reverse proxy and load balancing
+
+jetgate forwards requests to application servers as a reverse proxy and distributes them across the servers of a group. Use it for every
+application that listens on a TCP port or a Unix socket.
 
 ```jetgate
 example.com {
@@ -6,10 +9,12 @@ example.com {
 }
 ```
 
-This is enough for nearly every application. It gets the address and the name that the visitor used, WebSocket and uploads work, and its
-answers are compressed. The rest of this page is for those that need something else.
+This configuration is sufficient for most applications. The application server receives the address of the client and the requested host
+name, WebSocket connections and uploads are supported, and responses are compressed.
 
-## More than one
+## Server groups
+
+A group lists several application servers for the same site:
 
 ```jetgate
 group shop {
@@ -23,9 +28,15 @@ shop.example.com {
 }
 ```
 
-If one of them does not answer, the visitor gets the answer of the next one, and jetgate leaves the first alone for 10 seconds. A request
-that changes something, such as a POST, is never sent twice, because it may have arrived. `backup` is for the one that only works when all
-others are gone. With `pick`, the group says who gets the next request:
+- **Retries:** if a server does not respond, jetgate sends the request to the next one in the group and does not use the failed server for
+  10 seconds.
+- **Requests that change data:** `GET`, `HEAD` and `OPTIONS` requests can be repeated. A request with another method, such as `POST`, is not
+  sent a second time, because the first server may already have processed it.
+- **Backup servers:** a server marked `backup` receives requests only when no other server in the group is available.
+
+## Load balancing methods
+
+The `pick` line selects the server for the next request:
 
 ```jetgate
 group shop {
@@ -39,12 +50,16 @@ shop.example.com {
 }
 ```
 
-- Without it, they take turns. `pick random` is one of them by chance, and `pick by {client}` always the same one for the same visitor.
-- `failures 3 pause 30s` leaves an application alone for 30 seconds after three requests in a row without an answer.
+- Without `pick`, the servers take turns (round robin).
+- `pick least-busy` selects the server with the fewest requests in progress, in relation to its weight.
+- `pick random` selects a server at random.
+- `pick by {client}` always selects the same server for the same client address.
+- `failures 3 pause 30s` takes a server out of use for 30 seconds after three consecutive requests without a response.
 
-## Who is well
+## Health checks
 
-An application can take connections and still be of no use, for example without its database. Most have an address that says how they are:
+An application server can accept connections and still be unable to work, for example without its database. Health checks request a status
+address at a fixed interval and take servers that fail out of use:
 
 ```jetgate
 group shop {
@@ -58,20 +73,21 @@ shop.example.com {
 }
 ```
 
-jetgate asks each of them for `/health` every 2 seconds. After two bad answers in a row nobody is sent there any more, and after two good
-ones it is back. If a request finds out first that nobody is there, this counts at once, and all workers know it.
+jetgate requests `/health` from each server every 2 seconds. After two consecutive failures the server receives no more requests, and after
+two consecutive successes it returns to service. If a client request is the first to find that a server cannot be reached, this takes effect
+immediately and for all workers.
 
-- A good answer has a status from 200 to 399. You can say it more exactly: `check /health status 200 204`.
-- `within 1s` is how long an answer may take, `fails 3 passes 1` how many it takes to change something, and `host shop.example.com` the
-  name in the question.
-- `check every 5s` without a path only opens a connection. This is for PHP-FPM, which does not speak HTTP, and for groups that only
-  sites with `tcp://` and `tls://` use.
-- When none of them is well, visitors still get to one. A bad answer may be better than none.
+- A check succeeds with a status from 200 to 399. `check /health status 200 204` names the accepted codes.
+- `within 1s` sets the maximum response time, `fails 3 passes 1` the number of consecutive results that change the state, and
+  `host shop.example.com` the host name in the request.
+- `check every 5s` without a path only opens a connection. Use it for PHP-FPM, which does not speak HTTP, and for groups that are used only
+  by sites with `tcp://` and `tls://`.
+- If no server in the group is healthy, jetgate still forwards requests to one of them instead of rejecting them.
 
-## No more than it can do
+## Connection limits and request queue
 
-Many applications get slower with each request that they work on at the same time, until nobody gets an answer. You can say how many
-each of them takes, and how many may wait:
+Many applications slow down with every request that they process at the same time. `limit` sets the maximum number of concurrent requests
+for a server, and `queue` the number of requests that may wait:
 
 ```jetgate
 group shop {
@@ -85,15 +101,16 @@ shop.example.com {
 }
 ```
 
-- `limit 100` holds for all workers together. A WebSocket counts for as long as it is open.
-- When both have 100 requests, 50 more wait for up to 10 seconds, and whoever came first is next. All others get 503 at once, and so does
-  a request whose time is over. Without `queue`, nobody waits.
-- Whoever closes the page makes room for the next one.
-- A `backup` gets requests when all others are at their limit.
+- `limit 100` applies to all workers together. A WebSocket connection counts for as long as it is open.
+- When both servers have reached 100 requests, up to 50 more wait for a maximum of 10 seconds, in the order of their arrival. Any further
+  request receives status 503 immediately, and so does a request whose waiting time has expired. Without `queue`, no request waits.
+- A client that disconnects gives up its place in the queue.
+- A `backup` server receives requests when all other servers have reached their limit.
 
-## A visitor stays with one of them
+## Sticky sessions
 
-Some applications keep a basket or a half finished upload in their own memory. Each visitor then has to come back to the same one:
+Some applications keep session data, such as a shopping cart or an unfinished upload, in the memory of one server. Sticky sessions send each
+client to the server that answered its first request:
 
 ```jetgate
 group shop {
@@ -107,37 +124,41 @@ shop.example.com {
 }
 ```
 
-- Whoever is new goes where `pick` says, and gets a cookie named `shop-server` with the answer. It lasts for 1 hour, and then the visitor
-  is new again. Without a time, it ends with the browser.
-- The cookie holds a hash, and only your server has the key to it, so nobody can find out an address with it. The key is in
-  `/var/lib/jetgate/sticky.key`, so visitors stay after a restart as well.
-- The application does not get this cookie, and scripts in the page cannot read it.
-- An application that is paused still answers its own visitors, and new ones go elsewhere.
-- If one fails, or is no longer in the group, its visitors go to another one and get a new cookie.
-- If one is at its `limit`, its visitors wait for it as long as `queue` allows, and then go to another one. Without `queue` they do that
-  at once. They keep their cookie, so the next request goes to their own one again.
-- An answer that others may get too comes without the cookie: one for the `cache`, or one with `cache-control: public`.
-- Two groups behind one name need two names for their cookies.
-- With `tcp://` nobody reads a cookie. Write `pick by {client}` there.
+- **Assignment:** `pick` selects the server for a new client. The response sets a cookie named `shop-server`, which is valid for 1 hour.
+  After that, the client is assigned again. Without a time, the cookie ends with the browser session.
+- **Content of the cookie:** the cookie contains a keyed hash, which does not reveal the address of the server. The key is stored in
+  `/var/lib/jetgate/sticky.key`, so assignments remain valid after a restart.
+- **Visibility:** the cookie is not forwarded to the application server, and scripts in the page cannot read it.
+- **Paused servers:** a paused server continues to serve the clients assigned to it. New clients are assigned to other servers.
+- **Failed or removed servers:** the clients of a server that fails or is no longer in the group are assigned to another server and receive
+  a new cookie.
+- **Servers at their limit:** if the assigned server has reached its `limit`, its clients wait for as long as `queue` allows and are then
+  sent to another server. Without `queue`, this happens immediately. The cookie does not change, so the next request goes to the assigned
+  server again.
+- **Shared responses:** a response that other clients may receive carries no cookie. This applies to responses for the `cache` and to
+  responses with `cache-control: public`.
+- **Several groups:** two groups under one host name require two different cookie names.
+- **TCP sites:** sites with `tcp://` cannot read cookies. Use `pick by {client}` there.
 
-## A new version of your application
+## Draining a server
 
-Run the new one next to the old one, with both in the group. Then say who gets the requests:
+To replace a version of an application without interruption, run the new version next to the previous one, with both in the group. Then move
+the requests:
 
 ```sh
-jetgate resume 10.0.0.6:8080 --wait 1m   # the new one, as soon as it is well
-jetgate pause 10.0.0.5:8080 --wait 5m    # the old one finishes what it has begun
+jetgate resume 10.0.0.6:8080 --wait 1m   # activates the new version once it is healthy
+jetgate pause 10.0.0.5:8080 --wait 5m    # drains the previous version
 ```
 
-After the second line, nobody uses the old one any more, and you can stop it. Both end with 0 only if it worked, so a script can rely on
-them.
+After the second command, the previous version is no longer in use and can be stopped. Both commands return exit code 0 only on success, so
+scripts can rely on them.
 
-- WebSocket and downloads count too. `--wait 5m` gives them five minutes, and after that says how many are left.
-- It stays paused until you say `resume`, also when jetgate or the whole machine starts again.
-- The last one that can answer is only paused with `--force`. A typing mistake does not take your site down.
-- If no other application has the same port, the port is enough: `jetgate pause 8080`.
+- Requests in progress include WebSocket connections and downloads. `--wait 5m` allows them five minutes and then reports how many remain.
+- A server stays paused until `jetgate resume`, including after a restart of jetgate or of the machine.
+- The last available server of a group is paused only with `--force`, so a typing error does not interrupt the service.
+- If no other application server uses the same port, the port is sufficient: `jetgate pause 8080`.
 
-`jetgate apps` shows all of them:
+`jetgate apps` shows the state of all application servers:
 
 ```text
   Application    Group  State     Requests
@@ -145,18 +166,18 @@ them.
   10.0.0.6:8080  shop   well            41
 ```
 
-It ends with 1 when a group has nobody who can answer. `jetgate apps --json` is for scripts.
+The command returns exit code 1 if a group has no available server. `jetgate apps --json` prints the same data for scripts.
 
-## When a visitor is slow
+## Slow clients
 
-Most applications can only do a few things at a time: PHP one in each process, Puma one in each thread. A phone on a train should not take
-such a place for a minute, so jetgate does the waiting.
+Most application servers process a limited number of requests at a time: PHP one for each process, Puma one for each thread. jetgate buffers
+requests and responses, so that a client on a slow connection does not occupy one of them.
 
-- **A request** reaches your application once all of it is here, up to 1 MB. PHP gets every request as a whole.
-- **An answer** is taken off its hands within a quarter of a second if the visitor cannot keep up, also up to 1 MB. A fast visitor gets
-  everything straight from the application.
+- **Requests** are forwarded once they have been received completely, up to 1 MB. PHP always receives complete requests.
+- **Responses** are buffered, up to 1 MB, when a client reads more slowly than the application server sends. The application server is
+  released within 250 milliseconds. A fast client receives the response directly.
 
-More than that can wait in a file. You say how much:
+Larger requests and responses can be buffered in temporary files:
 
 ```jetgate
 temporary-files /var/tmp
@@ -170,20 +191,22 @@ example.com {
 }
 ```
 
-- Nobody else can open these files, because they have no name. They are gone with the visitor, and with the server, however it ends.
-- All slow visitors together take about 64 MB of memory for each worker at most, and the last tenth of the disk stays free. When there is
-  no more room, the application waits for its visitors as it would without jetgate.
-- If jetgate may not write into the folder, it says so when it starts, and `jetgate -t` does too, with the command that changes it.
-- Live events (`text/event-stream`) always go on at once. Your application can say the same about any answer with the header
+- The temporary files have no name in the file system, so no other user can open them. They are removed when the client disconnects and when
+  jetgate ends, also after a crash.
+- Buffers in memory are limited to about 64 MB for each worker, and temporary files leave the last 10 percent of the disk free. When this
+  space is used up, the application server waits for the client, as it would without jetgate.
+- If jetgate has no write access to the folder, it reports this at startup and in `jetgate -t`, together with the command that corrects it.
+- Event streams (`text/event-stream`) are always forwarded immediately. An application can request the same for any response with the header
   `X-Accel-Buffering: no`.
-- `buffer off` is for an application that wants to see an upload while it comes in.
+- `buffer off` is intended for applications that process an upload while it is being received.
 
-## When a visitor leaves
+## Client disconnects
 
-People close pages that take too long. jetgate then ends its connection to your application at once, and most of them can stop their work
-early: Node.js has `req.on("close")` for that, Go has the context of the request, and PHP ends the script as soon as it writes something.
+When a client disconnects before the response is complete, jetgate closes the connection to the application server immediately, so that the
+application can stop its work. Node.js reports this with `req.on("close")`, Go with the context of the request, and PHP ends the script at
+its next output.
 
-Some work has to be finished all the same, such as an import that somebody has begun with a click:
+Use `app-finishes on` for work that has to be completed, such as an import:
 
 ```jetgate
 example.com {
@@ -193,15 +216,15 @@ example.com {
 }
 ```
 
-An answer that goes into [the cache](cache.md) is finished without that line, because the next visitor gets it.
+- A response that will be stored in the [cache](cache.md) is always completed, because it is used for later requests.
+- A client that closes only its sending direction is still connected and receives the response. Over HTTP/1.1 this cannot be distinguished
+  from a disconnect, so jetgate sends `100 Continue` after one second. A connected client ignores it, and the connection of a disconnected
+  client rejects it.
 
-Somebody who only says that nothing more will come has not left, and gets the answer as usual. Over HTTP/1.1 the two look the same, so
-jetgate sends `100 Continue` after a second. Clients skip that, and whoever has left does not take it.
+## Response rewriting
 
-## Another text in its answers
-
-Some applications write an address into their pages that nobody can reach from outside. Others have no place for the one script that you
-need in every page:
+`replace` changes text in the responses of an application, for example an internal address that clients cannot reach, or to add a script to
+every page:
 
 ```jetgate
 example.com {
@@ -211,70 +234,74 @@ example.com {
 }
 ```
 
-- Without `in`, only pages change, which have the type `text/html`. `in *` stands for all types.
-- Small and capital letters are the same when jetgate looks for the text.
-- The new text can have values in it, such as `{client}`, and each visitor gets their own. The cache keeps the page as your application has
-  sent it.
-- It works in files too, and with compression: jetgate asks the application for the plain text, and compresses what comes out.
-- A page in which something may change has no `ETag` and no `Last-Modified`, and nobody can ask for a part of it.
+- Without `in`, only responses of the type `text/html` are changed. `in *` selects all types.
+- The search is not case-sensitive.
+- The new text can contain variables such as `{client}`, which are filled in for each client. The cache stores the response as the
+  application server sent it.
+- Rewriting also applies to files and works with compression: jetgate requests an uncompressed response from the application server and
+  compresses the result.
+- A response that may be changed has no `ETag` and no `Last-Modified` header, and range requests are not available for it.
 
-## All lines
+## Directive reference
 
-| Line | What it does | Without it |
+For a site or a path:
+
+| Line | Description | Default |
 | --- | --- | --- |
-| `app 127.0.0.1:3000` | Where the application is: an address, a group, `unix:/run/app.sock`. | |
-| `timeout connect 5s` | How long it may take to reach it. | `5s` |
-| `timeout answer 5m` | How long it may be silent before the visitor gets [an error](errors.md). | `60s` |
-| `retry failure timeout 502 503` | When the next one of a group is asked. `off`: never. | `failure timeout` |
-| `buffer requests 100MB` | It gets a request once all of it is here, up to this size. Also `unlimited` and `off`. | `1MB` if the length is known, and all for PHP |
-| `buffer answers 1GB` | So much of an answer waits here for a slow visitor. Also `unlimited` and `off`. | `1MB` |
-| `temporary-files /var/tmp` | The folder for what is more than 1 MB of these. It stands above all sites. | `/var/tmp` |
-| `app-finishes on` | It finishes its work when the visitor has left. | `off` |
-| `early-hints off` | Browsers hear [what a page needs](order.md#before-the-page) only from the page itself. | `on` |
-| `app-header X-Real-IP {client}` | A header that it gets, more than [the usual ones](behind.md#what-the-application-learns). | |
-| `app-redirect http://localhost:3000/ /` | Another start for the redirects that it sends. | its own address |
-| `hide X-Cache-Status` | A header of its answers that [stays inside](headers.md). | |
-| `replace old new once` | Another text in its answers. `off` ends those of the site. | |
+| `app 127.0.0.1:3000` | The application server: an address, a group or a Unix socket such as `unix:/run/app.sock`. | |
+| `timeout connect 5s` | Maximum time to establish a connection. | `5s` |
+| `timeout answer 5m` | Maximum time without data from the application server before the client receives [an error](errors.md). | `60s` |
+| `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. | `failure timeout` |
+| `buffer requests 100MB` | Requests up to this size are received completely before they are forwarded. Also `unlimited` and `off`. | `1MB` if the length is known, no limit for PHP |
+| `buffer answers 1GB` | Amount of a response that is buffered for a slow client. Also `unlimited` and `off`. | `1MB` |
+| `temporary-files /var/tmp` | Folder for buffered data above 1 MB. This line stands above all sites. | `/var/tmp` |
+| `app-finishes on` | The application server completes its work after the client has disconnected. | `off` |
+| `early-hints off` | `off`: browsers learn [which files a page needs](order.md#before-the-page) only from the page itself. | `on` |
+| `app-header X-Real-IP {client}` | An additional request header, besides [the standard ones](behind.md#what-the-application-learns). | |
+| `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in redirects from the application server. | its own address |
+| `hide X-Cache-Status` | A response header that is [not sent to clients](headers.md). | |
+| `replace old new once` | Replaces text in responses. `off` disables the replacements of the site. | |
 
-In a group:
+For a group:
 
-| In its block | What it does | Without it |
+| In its block | Description | Default |
 | --- | --- | --- |
-| `10.0.0.5:8080 weight 2` | It gets twice as many requests as one with `weight 1`. | `weight 1` |
-| `10.0.0.5:8080 backup` | It only gets requests when no other one can answer. | |
-| `10.0.0.5:8080 down` | It gets none. For a while, `jetgate pause` is easier. | |
-| `10.0.0.5:8080 failures 3 pause 30s` | How many failures in a row it takes, and how long it is left alone then. | `failures 1 pause 10s` |
-| `10.0.0.5:8080 limit 100` | [So many requests at a time](#no-more-than-it-can-do) at most. | any number |
-| `queue 50 10s` | So many requests wait while all are at their limit, and for how long. | nobody waits |
-| `sticky shop-server 1h` | A visitor stays with the one that answered first. The cookie has this name, and lasts so long. | no cookie; without a time it ends with the browser |
-| `pick least-busy` | Who gets the next request: also `turns`, `random`, and `by` with a value. | `turns` |
-| `keep 64 60s` | So many connections stay open for each worker, for so long. | `keep 64 60s` |
-| `check /health every 2s` | How jetgate finds out [who is well](#who-is-well). | requests find out |
+| `10.0.0.5:8080 weight 2` | The server receives twice as many requests as a server with `weight 1`. | `weight 1` |
+| `10.0.0.5:8080 backup` | The server receives requests only when no other server is available. | |
+| `10.0.0.5:8080 down` | The server receives no requests. For a temporary change, use `jetgate pause`. | |
+| `10.0.0.5:8080 failures 3 pause 30s` | Number of consecutive failures after which the server is not used, and the duration. | `failures 1 pause 10s` |
+| `10.0.0.5:8080 limit 100` | Maximum number of [concurrent requests](#connection-limits-and-request-queue). | no limit |
+| `queue 50 10s` | Number of requests that wait when all servers have reached their limit, and the maximum waiting time. | no request waits |
+| `sticky shop-server 1h` | Name and lifetime of the cookie for [sticky sessions](#sticky-sessions). | no cookie; without a time, the cookie ends with the browser session |
+| `pick least-busy` | Load balancing method. Also `turns`, `random`, and `by` with a value. | `turns` |
+| `keep 64 60s` | Number of idle connections that each worker keeps open, and for how long. | `keep 64 60s` |
+| `check /health every 2s` | Path and interval of the [health checks](#health-checks). | only client requests detect failures |
 
-## Coming from nginx
+## Migrating from nginx
 
-jetgate reads `proxy_pass`, `upstream`, `proxy_next_upstream`, `proxy_ignore_client_abort`, `proxy_buffering`, `sub_filter` and what belongs
-to them as they are. Two things are better here:
+jetgate reads `proxy_pass`, `upstream`, `proxy_next_upstream`, `proxy_ignore_client_abort`, `proxy_buffering`, `sub_filter` and the related
+directives unchanged. Two differences apply:
 
-- nginx holds an answer back until a buffer is full, so whoever sends live events has to find `proxy_buffering off`. jetgate passes on what
-  comes at once, and only collects something when a visitor is slow. The sizes stay those of nginx: whole requests, and up to 1 GB of an
-  answer.
-- nginx finds nothing in an answer that is compressed, and you have to take `Accept-Encoding` away yourself.
+- **Buffering:** nginx holds a response back until a buffer is full, so event streams require `proxy_buffering off`. jetgate forwards data
+  as it arrives and buffers only for slow clients. The nginx sizes are kept: complete requests, and up to 1 GB of a response.
+- **Rewriting:** `sub_filter` in nginx does not find text in a compressed response, so `Accept-Encoding` has to be removed in the
+  configuration. jetgate requires no such line.
 
-`max_conns` and `queue` become [`limit` and `queue`](#no-more-than-it-can-do). The number holds for all workers together here, also without
-`zone`, and a request that finds no room gets 503 and not 502. A `queue` without a time waits for a minute, as in nginx.
+`max_conns` and `queue` are translated to [`limit` and `queue`](#connection-limits-and-request-queue). The limit applies to all workers
+together, also without `zone`. A request that finds no capacity receives status 503, where nginx sends 502. A `queue` without a time waits
+for 60 seconds, as in nginx.
 
-`health_check` and `match` of NGINX Plus work too. A check looks at the status and not at the text, and `jetgate check` names the lines
-that say more.
+`health_check` and `match` of NGINX Plus are supported. A health check evaluates the status code and not the body of the response.
+`jetgate check` reports the lines that require more.
 
-## Coming from HAProxy
+## Migrating from HAProxy
 
 | HAProxy | jetgate |
 | --- | --- |
 | `server a 10.0.0.5:8080 check inter 2s fall 3 rise 2` | `10.0.0.5:8080`, and for the group `check every 2s fails 3 passes 2` |
-| `option httpchk GET /health` | the path behind `check` |
+| `option httpchk GET /health` | the path after `check` |
 | `http-check expect status 200` | `check /health status 200` |
 | `balance leastconn`, `balance source` | `pick least-busy`, `pick by {client}` |
 | `set server shop/a state maint` | `jetgate pause 10.0.0.5:8080` |
 | `set server shop/a state ready` | `jetgate resume 10.0.0.5:8080` |
-| `show stat` | `jetgate apps --json`, and [the numbers](metrics.md) |
+| `show stat` | `jetgate apps --json` and the [metrics](metrics.md) |
