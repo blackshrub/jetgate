@@ -266,7 +266,8 @@ For a site or a path:
 Request headers whose names contain characters other than letters, digits and hyphens are not forwarded. Many application servers treat
 `X_Forwarded_For` and `X-Forwarded-For` as the same variable, so a client could forge its address. With `app-underscore on`, names with an
 underscore are permitted, except for those that correspond to a header set by jetgate, and `{header.api-key}` also stands for a header named
-`api_key`. The settings of an nginx configuration for such names are applied in the same way.
+`api_key`. In an nginx configuration,
+`underscores_in_headers on;` has the same effect.
 
 For a group:
 
