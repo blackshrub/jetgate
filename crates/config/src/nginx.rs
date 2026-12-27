@@ -811,6 +811,8 @@ struct Server<'a> {
     listens: Vec<Listen>,
     /// Without those that mean nothing.
     names: Vec<Word>,
+    /// jetgate gets the next certificates of all who come here, so nobody else has to prove anything.
+    renewed: bool,
     /// Why it has no place here.
     needless: Option<&'static str>,
 }
@@ -870,8 +872,9 @@ struct Translator<'a> {
     /// These lines stand in a file of ours, where an application gets the usual headers without a line.
     is_piece: bool,
     first_by_chance: Vec<At>,
-    /// The names of the server that is read now.
+    /// The names of the server that is read now, and whether jetgate gets their next certificates.
     names: Vec<String>,
+    renewed: bool,
     /// The ports of `http`, each with the server that has it.
     websites: Vec<(Listen, At)>,
 }
@@ -952,6 +955,17 @@ fn is_fetched(path: &str) -> bool {
     ["/etc/letsencrypt/", ".acme.sh/", "/etc/acme.sh/", "/dehydrated/", "/lego/", "/var/lib/angie/acme/", "$acme_cert", "${acme_cert"]
         .iter()
         .any(|part| path.contains(part))
+}
+
+/// jetgate can prove by itself only that it answers for a name, not for all names below another one.
+fn can_get(names: &[Word]) -> bool {
+    !names.is_empty() && names.iter().all(|name| !name.text.contains(['*', '~']) && is_public(&name.text))
+}
+
+/// Whether jetgate gets the next certificates of a server. It does if it knows the program that has fetched them until now.
+fn is_renewed(names: &[Word], level: &Level) -> bool {
+    let is_known = |chain: &&Line| chain.words.get(1).is_some_and(|path| is_fetched(&path.text));
+    can_get(names) && level.list(&["ssl_certificate"]).iter().all(is_known)
 }
 
 impl<'a> Translator<'a> {
@@ -2464,9 +2478,30 @@ fn is_only_a_way_to_https(lines: &[Line], names: &[Word]) -> bool {
     is_all && found
 }
 
-/// The path that an issuer of certificates asks. The server answers there by itself.
+/// The path that an issuer of certificates asks. For what jetgate has ordered, it answers there before any line of a site.
 fn is_challenge(line: &Line) -> bool {
     line.words.iter().any(|word| word.text.trim_start_matches('^').starts_with("/.well-known/acme-challenge"))
+}
+
+/// Whether another program needs such a path. A folder for its files is only left over once jetgate gets the certificates. Whatever
+/// else stands there may hand the question on, and then somebody waits for it.
+fn is_needed(line: &Line, is_renewed: bool) -> bool {
+    let of_a_folder = ["root", "alias", "index", "autoindex", "default_type", "types", "charset", "add_header", "expires"];
+    let of_everybody = ["allow", "satisfy", "auth_basic", "auth_request", "modsecurity", "access_log", "log_not_found"];
+    let is_only_a_folder = line.block.iter().flatten().all(|line| match line.name() {
+        "try_files" => line.words.last().is_some_and(|last| last.text.starts_with('=')),
+        // Nobody is to see the folder itself.
+        "return" => matches!(&line.words[1..], [status] if status.text.starts_with('4')),
+        name => of_a_folder.contains(&name) || of_everybody.contains(&name) || NOT_NEEDED.contains(&name),
+    });
+    !is_renewed || !is_only_a_folder
+}
+
+/// Whether another program needs one of the paths in these lines.
+fn has_needed(lines: &[Line], is_renewed: bool) -> bool {
+    lines.iter().filter(|line| line.name() == "location").any(|line| {
+        if is_challenge(line) { is_needed(line, is_renewed) } else { has_needed(line.block.as_deref().unwrap_or_default(), is_renewed) }
+    })
 }
 
 impl Translator<'_> {
@@ -2519,7 +2554,7 @@ impl Translator<'_> {
             } else {
                 None
             };
-            servers.push(Server { line, lines, listens, names, needless });
+            servers.push(Server { line, lines, listens, names, renewed: false, needless });
         }
         share_ports(&mut servers);
         for server in &servers {
@@ -2534,9 +2569,35 @@ impl Translator<'_> {
             .filter(|server| server.is_usual() && server.has(443))
             .flat_map(|server| server.names.iter().map(|name| name.text.clone()))
             .collect();
+        let renewed: HashSet<String> = servers
+            .iter()
+            .filter(|server| server.listens.iter().any(|listen| listen.tls) && is_renewed(&server.names, &http.below(server.lines)))
+            .flat_map(|server| server.names.iter().map(|name| name.text.clone()))
+            .collect();
+        // Issuers ask at port 80. For names that only have HTTPS, the default server answers there.
+        let at_80 = servers.iter().filter(|server| server.has(80)).flat_map(|server| &server.names);
+        let mut known: HashSet<String> = at_80.map(|name| name.text.clone()).collect();
+        let others = servers.iter().filter(|server| server.is_usual()).flat_map(|server| &server.names);
+        let others: Vec<Word> = others.filter(|name| !name.text.starts_with('~') && known.insert(name.text.clone())).cloned().collect();
+        for server in &mut servers {
+            let mut names = server.names.clone();
+            if server.listens.iter().any(|listen| listen.default && listen.is(80, false)) {
+                names.extend(others.iter().cloned());
+            }
+            server.renewed = !names.is_empty() && names.iter().all(|name| renewed.contains(&name.text));
+            // The way to HTTPS that such a name gets by itself would lead past the other program.
+            if server.is_usual()
+                && !server.has(443)
+                && has_needed(server.lines, server.renewed)
+                && is_only_a_way_to_https(server.lines, &server.names)
+            {
+                server.names = names;
+            }
+        }
         for server in servers.iter_mut().filter(|server| server.is_usual()) {
             let has_other = !server.names.is_empty() && server.names.iter().all(|name| secure.contains(&name.text));
-            if !server.has(443) && has_other && is_only_a_way_to_https(server.lines, &server.names) {
+            let is_way = has_other && is_only_a_way_to_https(server.lines, &server.names);
+            if !server.has(443) && is_way && !has_needed(server.lines, server.renewed) {
                 server.needless = Some("visitors of port 80 are sent to HTTPS anyway");
             } else if server.has(443)
                 && server
@@ -2568,6 +2629,7 @@ impl Translator<'_> {
         let line = server.line;
         let here = &line.words[0];
         self.names = server.names.iter().map(|name| name.text.clone()).collect();
+        self.renewed = server.renewed;
         let level = http.below(server.lines);
         let mut lines = vec![make(line, "match", vec![word(here, "like"), word(here, "nginx")])];
         let mut names = Vec::new();
@@ -2632,8 +2694,7 @@ impl Translator<'_> {
     fn tls(&mut self, server: &Line, names: &[Word], level: &Level, out: &mut Vec<Line>) {
         let chains = level.list(&["ssl_certificate"]);
         let keys = level.list(&["ssl_certificate_key"]);
-        // jetgate can prove by itself only that it answers for a name, not for all names below another one.
-        let can_get = !names.is_empty() && names.iter().all(|name| !name.text.contains(['*', '~']) && is_public(&name.text));
+        let can_get = can_get(names);
         for (chain, key) in chains.iter().zip(&keys) {
             let (Some(chain), Some(key)) = (chain.words.get(1), key.words.get(1)) else { continue };
             let is_fetched = is_fetched(&chain.text);
@@ -2711,7 +2772,7 @@ impl Translator<'_> {
 
     fn locations(&mut self, level: &Level, around: &Reach, out: &mut Vec<Line>) {
         for line in level.here(&["location"]) {
-            if is_challenge(line) {
+            if is_challenge(line) && !is_needed(line, self.renewed) {
                 self.note(line.at(), "certificates come by themselves, so this path is not needed");
                 continue;
             }
@@ -3448,5 +3509,51 @@ mod tests {
         assert!(new.contains("certificate /etc/letsencrypt/live/example.com/fullchain.pem"), "{new}");
         assert!(new.contains("example.com, *.example.com"), "{new}");
         assert!(notes.iter().any(|text| text.contains("still renewed")), "{notes:?}");
+    }
+
+    #[test]
+    fn proofs_go_to_whoever_gets_the_certificate() {
+        let folder = "default_type text/plain; root /var/www/html; allow all; access_log off; log_not_found off; try_files $uri =404;";
+        let path = |lines: &str| format!("location ^~ /.well-known/acme-challenge/ {{ {lines} }}");
+        let way = |start: &str, lines: &str| {
+            let hidden = "location = /.well-known/acme-challenge/ { return 404; }";
+            format!("server {{ {start} {hidden} {} location / {{ return 301 https://$host$request_uri; }} }}\n", path(lines))
+        };
+        let secure = |file: &str| {
+            let certificate = format!("ssl_certificate {file}; ssl_certificate_key /etc/ssl/example.com.key;");
+            let lines = format!("{certificate} {} location / {{ return 200; }}", path(folder));
+            format!("server {{ listen 443 ssl; server_name example.com; {lines} }}\n")
+        };
+        let known = secure("/etc/letsencrypt/live/example.com/fullchain.pem");
+        let (own, everybody) = ("listen 80; server_name example.com;", "listen 80 default_server; server_name _;");
+
+        // Certbot leaves its files in a folder, and from now on jetgate gets the certificate.
+        for start in [own, everybody] {
+            let file = way(start, folder) + &known;
+            let (new, _) = good(&file);
+            assert!(!new.contains("acme-challenge"), "{new}");
+            let notes = say(&file).2;
+            assert!(notes.iter().any(|text| text == "certificates come by themselves, so this path is not needed"), "{notes:?}");
+        }
+        assert_eq!(good(&(way(own, folder) + &known)).1.sites.len(), 1);
+
+        // Nobody can say who brings this certificate, or for whom one is fetched where no server has HTTPS.
+        let (new, config) = good(&(way(own, folder) + &secure("/etc/ssl/example.com.pem")));
+        assert!(new.contains("http://example.com") && new.matches("/var/www/html").count() == 2, "{new}");
+        assert_eq!(config.sites.len(), 2);
+        assert!(good(&way(own, folder)).0.contains("/var/www/html"));
+
+        // Something else answers there, whoever gets the certificate of the site.
+        for (lines, wanted) in [
+            ("proxy_pass http://127.0.0.1:8888;", "app 127.0.0.1:8888"),
+            ("return 301 http://proofs.example.net$request_uri;", "http://proofs.example.net"),
+        ] {
+            let (new, config) = good(&(way(own, lines) + &known));
+            assert!(new.contains("http://example.com") && new.contains(wanted), "{new}");
+            assert_eq!(config.sites.len(), 2);
+            // The default server is asked for a name that only has HTTPS.
+            let (new, _) = good(&(way(everybody, lines) + &known));
+            assert!(new.contains("http://example.com, http://* {") && new.contains(wanted), "{new}");
+        }
     }
 }

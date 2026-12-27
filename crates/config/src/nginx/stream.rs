@@ -167,7 +167,14 @@ impl Translator<'_> {
         let mut servers: Vec<Server> = Vec::new();
         for line in around.level.here(&["server"]) {
             let lines = line.block.as_deref().unwrap_or_default();
-            servers.push(Server { line, lines, listens: self.stream_ports(line, lines), names: Vec::new(), needless: None });
+            servers.push(Server {
+                line,
+                lines,
+                listens: self.stream_ports(line, lines),
+                names: Vec::new(),
+                renewed: false,
+                needless: None,
+            });
         }
         share_ports(&mut servers);
         for number in 0..servers.len() {
