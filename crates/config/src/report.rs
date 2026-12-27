@@ -233,7 +233,7 @@ impl Checked {
         } else {
             self.mistakes(path, shown, &mut out);
         }
-        if self.kind == Kind::Nginx && !self.notes.is_empty() {
+        if !self.notes.is_empty() {
             self.not_needed(shown, &mut out);
         }
         if self.is_fine() {

@@ -133,7 +133,7 @@ fn sending_people_to_https_takes_no_port_away() {
     let config = checked.config.as_ref().unwrap();
     assert_eq!(to(config, 80, None), "tcp://:80");
     assert!(port(config, 80).hosts.any().is_none() && port(config, 443).hosts.any().is_some());
-    let shown = notes(&checked);
+    let shown = checked.report(Path::new("jetgate.conf"), true);
     assert!(shown.contains("this site has port 80, so nobody who comes with http:// is sent to https:// there"), "{shown}");
 }
 
