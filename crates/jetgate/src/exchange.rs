@@ -110,6 +110,7 @@ pub struct Plan<'s> {
     /// It waits so long until it is its turn.
     wait: Duration,
     places: Vec<Place<'s>>,
+    attempts: Vec<Attempt<'s>>,
     /// It is a request of a visitor, and somebody wants to know how many there are.
     counting: Option<Counting<'s>>,
 }
@@ -120,6 +121,28 @@ struct Place<'s>(&'s Counter, u64);
 impl Drop for Place<'_> {
     fn drop(&mut self) {
         self.0.leave(self.1);
+    }
+}
+
+/// A request that counts for a limit only if it ends with one of these numbers.
+struct Attempt<'s> {
+    counter: &'s Counter,
+    statuses: &'s [(u16, u16)],
+    most: u32,
+    key: u64,
+    came: u64,
+    /// It is more than a question, like a form with a password. It holds a place until its end is known, and counts if nobody waits for
+    /// the end: guessing would cost nothing otherwise for those who hang up in time.
+    is_deed: bool,
+    has_place: bool,
+    is_bad: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if self.is_bad || self.has_place {
+            self.counter.end(self.key, self.is_bad, self.has_place, self.came);
+        }
     }
 }
 
@@ -147,6 +170,7 @@ impl<'s> Plan<'s> {
             asks_page: false,
             wait: Duration::ZERO,
             places: Vec::new(),
+            attempts: Vec::new(),
             counting: None,
         })
     }
@@ -260,6 +284,39 @@ fn challenge(setup: &Setup, visitor: &Visitor, r: &http::Request) -> Option<Vec<
     setup.live.ports.answers.token(std::str::from_utf8(token).ok()?).map(String::into_bytes)
 }
 
+/// Refuses somebody who is over a limit. Nothing has been tried then, so it counts nowhere.
+fn turn_away<'s>(attempts: &mut Vec<Attempt>, settings: &Settings) -> Next<'s> {
+    attempts.drain(..).for_each(|mut attempt| attempt.is_bad = false);
+    Next::Refuse(settings.limit_status)
+}
+
+/// Waits while others hold all places of a limit that counts only bad ends, until it is known how those have ended.
+async fn queue(gone: impl Future<Output = ()>, plan: &mut Plan<'_>) -> io::Result<()> {
+    let (settings, attempts) = (plan.settings(), &mut plan.attempts);
+    let wait = async {
+        let (mut left, mut pause) = (settings.times.answer, Duration::from_millis(5));
+        for attempt in attempts.iter_mut().filter(|attempt| attempt.is_deed && !attempt.has_place) {
+            loop {
+                match attempt.counter.attempt(attempt.key, attempt.most, true, here().now()) {
+                    limits::Verdict::Pass => break,
+                    limits::Verdict::Wait(_) if !left.is_zero() => sleep(pause).await,
+                    _ => return false,
+                }
+                (left, pause) = (left.saturating_sub(pause), (pause * 2).min(Duration::from_millis(200)));
+            }
+            attempt.has_place = true;
+        }
+        true
+    };
+    let end = first_of(pin!(wait), pin!(gone)).await;
+    match end {
+        Either::First(true) => {}
+        Either::First(false) => plan.next = turn_away(&mut plan.attempts, settings),
+        Either::Second(()) => return Err(ErrorKind::ConnectionAborted.into()),
+    }
+    Ok(())
+}
+
 /// Says what stands against a request before its body is here.
 fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Option<Next<'s>> {
     let (known, settings) = (&plan.known, plan.settings());
@@ -278,19 +335,27 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
             continue;
         }
         if counter.counts_connections() {
-            plan.places.push(Place(
-                counter,
-                match counter.enter(&key, limit.burst) {
-                    Some(place) => place,
-                    None => return Some(Next::Refuse(settings.limit_status)),
-                },
-            ));
+            match counter.enter(&key, limit.burst) {
+                Some(place) => plan.places.push(Place(counter, place)),
+                None => return Some(turn_away(&mut plan.attempts, settings)),
+            }
+            continue;
+        }
+        if !limit.statuses.is_empty() {
+            let (key, came, is_deed) = (counter.number(&key), here().now(), !matches!(r.method, b"GET" | b"HEAD" | b"OPTIONS"));
+            let has_place = match counter.attempt(key, limit.burst, is_deed, came) {
+                limits::Verdict::Pass => is_deed,
+                limits::Verdict::Wait(_) => false,
+                limits::Verdict::Refuse => return Some(turn_away(&mut plan.attempts, settings)),
+            };
+            let (statuses, most) = (&*limit.statuses, limit.burst);
+            plan.attempts.push(Attempt { counter, statuses, most, key, came, is_deed, has_place, is_bad: is_deed });
             continue;
         }
         match counter.request(&key, limit.burst, limit.waiting, here().now()) {
             limits::Verdict::Pass => {}
             limits::Verdict::Wait(time) => plan.wait = plan.wait.max(time),
-            limits::Verdict::Refuse => return Some(Next::Refuse(settings.limit_status)),
+            limits::Verdict::Refuse => return Some(turn_away(&mut plan.attempts, settings)),
         }
     }
     let number = settings.rules?;
@@ -515,7 +580,10 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
         sleep(plan.wait).await;
     }
     let mut result = Ok(());
-    if plan.body != Body::NONE && !plan.is_judged && plan.inspection.is_some() {
+    if !plan.is_judged && plan.attempts.iter().any(|attempt| attempt.is_deed && !attempt.has_place) {
+        result = Reused::new(queue(client.gone(), &mut plan)).await;
+    }
+    if result.is_ok() && plan.body != Body::NONE && !plan.is_judged && plan.inspection.is_some() {
         // Few requests have a body, and the others should not carry the memory for it.
         result = Reused::new(inspect_body(client, &mut plan)).await;
     }
@@ -525,6 +593,15 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
             Either::First(result) => result,
             Either::Second(()) => Err(ErrorKind::ConnectionAborted.into()),
         };
+    }
+    if !plan.attempts.is_empty() {
+        // Before the answer leaves, so that the next guess finds this one counted.
+        let is_known = result.is_ok() || client.sent().0 > 0;
+        let status = plan.known.status;
+        for attempt in plan.attempts.iter_mut().filter(|_| is_known) {
+            attempt.is_bad = attempt.statuses.iter().any(|&(first, last)| (first..=last).contains(&status));
+        }
+        plan.attempts.clear();
     }
     let has_logs = !plan.settings().logs.is_empty();
     if result.is_ok() && (has_logs || plan.inspection.is_some() || plan.counting.is_some()) {

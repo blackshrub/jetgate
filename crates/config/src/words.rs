@@ -134,8 +134,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "limit",
         Anywhere,
-        "limit 20/s per client\nlimit 20/s per client burst 40 wait 10\nlimit 10 connections per client\nlimit none",
-        "How many requests or connections one visitor may have.",
+        "limit 20/s per client\nlimit 20/s per client burst 40 wait 10\nlimit 5/m per client for 401 403\nlimit 10 connections per client\nlimit none",
+        "How many requests or connections one visitor may have. With \"for\", only requests that end with these numbers count.",
     ),
     ("limit-status", Anywhere, "limit-status 429", "The number for those over a limit."),
     ("upload", Anywhere, "upload 50MB\nupload unlimited", "How large the body of a request may be."),

@@ -2409,7 +2409,7 @@ impl Loader {
         }
     }
 
-    /// `limit 20/s per client burst 40 wait 10 as api`, `limit 10 connections per client`
+    /// `limit 20/s per client burst 40 wait 10 as api`, `limit 10 connections per client`, `limit 5/m per client for 401 403`
     fn limit(&mut self, line: &Line, settings: &mut Settings) {
         let words = &line.words[1..];
         let what = words.first().and_then(|word| rate(&word.text));
@@ -2419,9 +2419,9 @@ impl Loader {
             (None, Some(many), Some("connections" | "connection")) => (0, many, 2),
             _ => return self.needs(line, words.first(), "how often, like 20/s, or how many connections").unwrap_or_default(),
         };
-        let mut limit = Limit { counter: 0, burst, waiting: 0 };
+        let mut limit = Limit { counter: 0, burst, waiting: 0, statuses: Vec::new() };
         let mut key = Text::from(Value::Client);
-        let mut name = None;
+        let (mut name, mut waits) = (None, None);
         while let Some(word) = words.get(at) {
             let next = words.get(at + 1);
             let number = next.and_then(|word| word.text.parse::<u32>().ok());
@@ -2430,10 +2430,30 @@ impl Loader {
                 ("per", Some(next), _) if next.text == "client" => {}
                 ("per", Some(next), _) => key = self.text(next),
                 ("burst", _, Some(number)) if rate > 0 => limit.burst = number,
-                ("wait", _, Some(number)) if rate > 0 => limit.waiting = number,
+                ("wait", _, Some(number)) if rate > 0 => (limit.waiting, waits) = (number, Some(at - 2)),
                 ("as", Some(next), _) => name = Some(next.text.clone()),
-                _ => return self.needs(line, Some(word), "per, burst, wait or as").unwrap_or_default(),
+                ("for", ..) if rate > 0 => {
+                    at -= 1;
+                    let before = limit.statuses.len();
+                    while let Some(range) = words.get(at).and_then(|word| statuses(&word.text)) {
+                        limit.statuses.push(range);
+                        at += 1;
+                    }
+                    if limit.statuses.len() == before {
+                        let what = "the numbers of the answers that count behind \"for\", like 401 403";
+                        return self.needs(line, Some(next.unwrap_or(word)), what).unwrap_or_default();
+                    }
+                }
+                _ if rate > 0 => return self.needs(line, Some(word), "per, for, burst, wait or as").unwrap_or_default(),
+                _ => return self.needs(line, Some(word), "per or as, because it counts connections").unwrap_or_default(),
             }
+        }
+        if let (Some(place), false) = (waits, limit.statuses.is_empty()) {
+            let mut right = line.words.clone();
+            let at = right.drain(place + 1..place + 3).next().map_or(line.at(), |word| word.at);
+            let text =
+                "\"wait\" does not go with \"for\". Nobody knows before the answer whether a request counts, so none can wait for its turn";
+            return self.wrong(at, text, Fix::Line(as_written(&right, false)));
         }
         limit.waiting = limit.waiting.min(limit.burst);
         let name = name.unwrap_or_else(|| format!("line {}:{}", line.at().file, line.at().line));

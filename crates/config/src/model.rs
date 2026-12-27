@@ -885,6 +885,8 @@ pub struct Limit {
     pub burst: u32,
     /// So many of those wait until it is their turn.
     pub waiting: u32,
+    /// Only requests that end with one of these numbers count, from one to another. Empty: all of them.
+    pub statuses: Vec<(u16, u16)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

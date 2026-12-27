@@ -1382,3 +1382,48 @@ jetgate.conf:3:45: with tls://, jetgate opens TLS, and it cannot do that without
 3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a limit that waits for what nobody knows yet
+example.com {
+    app 127.0.0.1:3000
+    limit 5/m per client burst 3 wait 2 for 200
+}
+---
+jetgate.conf:3:34: "wait" does not go with "for". Nobody knows before the answer whether a request counts, so none can wait for its turn
+  3 |     limit 5/m per client burst 3 wait 2 for 200
+    |                                  ^^^^
+  Write this instead:
+    |     limit 5/m per client burst 3 for 200
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a limit without the numbers that count
+example.com {
+    app 127.0.0.1:3000
+    limit 5/m per client for wrong
+}
+---
+jetgate.conf:3:30: "limit" needs the numbers of the answers that count behind "for", like 401 403
+  3 |     limit 5/m per client for wrong
+    |                              ^^^^^
+  Write this instead:
+    |     limit 5/m per client for 401
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== connections do not end with a number
+example.com {
+    app 127.0.0.1:3000
+    limit 10 connections per client for 200
+}
+---
+jetgate.conf:3:37: "limit" needs per or as, because it counts connections
+  3 |     limit 10 connections per client for 200
+    |                                     ^^^
+  Write this instead:
+    |     limit 10 connections per client
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
