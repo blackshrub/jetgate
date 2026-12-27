@@ -75,7 +75,9 @@ impl Folder {
         let mut problems: Vec<String> = all.map(|rest| rest.split("\",\"todo\"").next().unwrap().to_owned()).collect();
         assert_eq!(run.status.success(), problems.is_empty(), "{said}");
         // Only the machine of the reader has these.
-        problems.retain(|problem| !problem.contains("No such file") && !problem.contains("this machine has no user"));
+        let is_of_reader =
+            |problem: &str| ["No such file", " does not exist", "this machine has no user"].iter().any(|text| problem.contains(text));
+        problems.retain(|problem| !is_of_reader(problem));
         problems
     }
 

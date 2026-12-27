@@ -43,6 +43,7 @@ mod socket;
 mod streams;
 mod systemd;
 mod tags;
+mod told;
 
 use handover::Task;
 use std::{fmt::Display, process};

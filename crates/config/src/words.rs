@@ -102,7 +102,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "rules on\nrules on /etc/jetgate/own.conf\nrules watch\nrules off",
         "The rules that every request has to pass: on, watch, off, or files.",
     ),
-    ("trust", Anywhere, "trust 10.0.0.0/8 from X-Forwarded-For", "Believes these addresses when they say who the visitor is."),
+    (
+        "trust",
+        Anywhere,
+        "trust 10.0.0.0/8 from X-Forwarded-For\ntrust 10.0.0.0/8 from proxy",
+        "Believes these addresses when they say who the visitor is, in a header or with the PROXY protocol.",
+    ),
     // The application.
     (
         "app-header",
@@ -167,7 +172,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("if", Anywhere, "if {method} is POST { respond 405 }", "Does this only for some requests."),
     ("break", Anywhere, "break", "Leaves out the steps that follow."),
     // A site.
-    ("listen", Site, "listen 8080\nlisten 127.0.0.1:8080\nlisten 8443 tls", "The addresses and ports of this site."),
+    (
+        "listen",
+        Site,
+        "listen 8080\nlisten 127.0.0.1:8080\nlisten 8443 tls\nlisten 10.0.0.5:8443 tls proxy",
+        "The addresses and ports of this site. With proxy, a server in front says who comes.",
+    ),
     (
         "certificate",
         Site,

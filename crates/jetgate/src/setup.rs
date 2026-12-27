@@ -231,10 +231,6 @@ impl Ready {
 fn missing(config: &Config) -> Vec<(At, &'static str)> {
     use config::model::{Answer, Checked, Otherwise};
     let mut all = Vec::new();
-    for listener in &config.listeners {
-        let at = listener.hosts.any().map_or_else(Default::default, |target| config.sites[target.site].at);
-        all.extend(listener.proxy.then_some((at, "listen with proxy")));
-    }
     for area in config.sites.iter().flat_map(|site| site.areas()) {
         let settings = &area.settings;
         let mut say = |is_so: bool, what| all.extend(is_so.then_some((area.at, what)));

@@ -334,6 +334,8 @@ const VARIABLES: &[(&str, &str)] = &[
     ("proxy_port", "app.port"),
     ("proxy_protocol_addr", "client"),
     ("proxy_protocol_port", "client.port"),
+    ("proxy_protocol_server_addr", "front.address"),
+    ("proxy_protocol_server_port", "front.port"),
     ("query_string", "query"),
     ("realip_remote_addr", "peer"),
     ("realpath_root", "root"),
@@ -1574,6 +1576,8 @@ impl Translator<'_> {
                 if words.is_empty() {
                     return;
                 }
+                // Whoever comes through a local socket has the address of this machine here.
+                words.iter_mut().filter(|word| word.text == "unix:").for_each(|word| word.text = "127.0.0.1".to_owned());
                 let header = level.word("real_ip_header").map_or("X-Real-IP", |word| &word.text);
                 words.extend([own("from"), own(if header == "proxy_protocol" { "proxy" } else { header })]);
                 out.push(make(line, "trust", words));
@@ -2334,6 +2338,11 @@ impl Translator<'_> {
                 words.extend(flags.iter().filter(|(is_on, _)| *is_on).map(|(_, flag)| word(here, *flag)));
                 lines.push(make(line, "listen", words));
             }
+            if server.listens.iter().any(|listen| listen.proxy) && level.word("real_ip_header").is_none() {
+                let text = "$remote_addr is the visitor that the server in front names, also for limits and \"allow\". nginx takes the address of \
+                            that server without \"real_ip_header proxy_protocol\"";
+                self.note(line.at(), text);
+            }
             names.extend(server.names.iter().cloned());
             if names.is_empty() && server.listens.iter().any(|listen| listen.default) {
                 names.push(word(here, "*"));
@@ -2726,6 +2735,20 @@ mod tests {
         assert!(with(""));
         assert!(with("listen 443 quic reuseport; add_header Alt-Svc 'h3=\":443\"';"));
         assert!(!with("http3 off;"));
+    }
+
+    #[test]
+    fn a_server_in_front_says_who_comes() {
+        let with = |lines: &str| {
+            let file = format!("server {{ listen 8080 proxy_protocol; server_name a.test; {lines} return 200; }}");
+            let (config, notes) = (good(&file).1, say(&file).2);
+            let settings = &config.sites[0].area.settings;
+            assert!(config.listeners[0].proxy);
+            (settings.trust.len(), settings.trust_header.clone(), notes.iter().any(|text| text.contains("that the server in front names")))
+        };
+        assert_eq!(with(""), (0, None, true));
+        assert_eq!(with("set_real_ip_from 10.0.0.0/8; set_real_ip_from unix:; real_ip_header proxy_protocol;"), (2, None, false));
+        assert_eq!(with("set_real_ip_from 10.0.0.0/8; real_ip_header X-Real-IP;"), (1, Some("x-real-ip".to_owned()), false));
     }
 
     #[test]

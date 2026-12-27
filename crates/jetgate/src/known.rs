@@ -7,9 +7,10 @@ use crate::{
     runtime::here,
     secure::Secure,
     setup::Setup,
+    told::Told,
 };
 use config::{
-    model::{Area, Folder, Map, Site},
+    model::{Area, Folder, Map, Settings, Site},
     pattern::Pattern,
     value::{Piece, Text, Value},
 };
@@ -28,6 +29,8 @@ pub struct Visitor {
     /// Where it comes from, and the address that it reached.
     pub peer: SocketAddr,
     pub server: SocketAddr,
+    /// What the server in front has said about it, if the door is only for such servers.
+    pub told: Option<Box<Told>>,
     pub door: usize,
     pub number: u64,
     pub requests: Cell<u64>,
@@ -35,6 +38,23 @@ pub struct Visitor {
     pub secure: Option<Box<Secure>>,
     /// The main block of the site whose answers have said last that HTTP/3 is there too.
     pub told_quic: Cell<usize>,
+}
+
+impl Visitor {
+    /// Where it comes from, as far as the connection itself says so.
+    pub fn origin(&self, settings: &Settings) -> SocketAddr {
+        let is_named = || settings.trust.iter().any(|net| net.holds(self.peer.ip()));
+        match &self.told {
+            // Whoever reaches such a door is believed, unless the configuration names those who are.
+            Some(told) if settings.trust_header.is_some() || settings.trust.is_empty() || is_named() => told.from,
+            _ => self.peer,
+        }
+    }
+
+    /// The address that it has asked for, which may be that of the server in front.
+    pub fn reached(&self) -> SocketAddr {
+        self.told.as_ref().map_or(self.server, |told| told.to)
+    }
 }
 
 /// What the last pattern found.
@@ -243,7 +263,7 @@ impl<'s> Known<'s> {
             is_inside: false,
             is_page: false,
             page_status: None,
-            client: visitor.peer,
+            client: visitor.origin(&site.area.settings),
             groups: Groups::default(),
             slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![Vec::new(); setup.config().slots.len()] },
             user: Vec::new(),
@@ -543,6 +563,8 @@ impl<'s> Known<'s> {
             }
             Value::ServerAddress => return write_ip(self.visitor.server.ip(), out),
             Value::ServerPort => return write(out, self.visitor.server.port()),
+            Value::FrontAddress => return write_ip(self.visitor.reached().ip(), out),
+            Value::FrontPort => return write(out, self.visitor.reached().port()),
             Value::ServerName => self.setup.live.machine.as_bytes(),
             Value::Site => self.site.names.first().map_or(&b""[..], |name| name.as_bytes()),
             Value::File => return out.extend_from_slice(&self.file(self.path()).unwrap_or_default()),

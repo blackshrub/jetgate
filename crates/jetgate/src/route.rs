@@ -68,7 +68,7 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
 
 /// Believes those in front of this server about the address of the visitor. The nearest one that is not trusted is the visitor.
 fn believe(known: &mut Known, settings: &Settings) {
-    known.client = known.visitor.peer;
+    known.client = known.visitor.origin(settings);
     let Some(name) = settings.trust_header.as_deref().filter(|_| !settings.trust.is_empty()) else { return };
     let is_trusted = |address: IpAddr| settings.trust.iter().any(|net| net.holds(address));
     let mut client = known.client;

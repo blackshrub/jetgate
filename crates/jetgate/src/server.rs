@@ -1,5 +1,6 @@
 //! Takes new connections, and gives each to the worker that has the fewest.
 use crate::{
+    clock,
     doors::{Door, Ear, Ways},
     http1, http2, http3,
     known::Visitor,
@@ -11,6 +12,7 @@ use crate::{
     secure::{Port, Secure},
     setup::{Live, Setup},
     socket::Socket,
+    told,
 };
 use protocols::http3::{Arrival, Home};
 use std::{
@@ -23,7 +25,7 @@ use std::{
     rc::{Rc, Weak},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
     task::Poll,
@@ -355,7 +357,7 @@ impl Worker {
     fn visitor(&self, door: usize, peer: SocketAddr, server: SocketAddr, secure: Option<Box<Secure>>) -> Visitor {
         self.visitors.set(self.visitors.get() + 1);
         let number = self.visitors.get() * self.shared.loads.len() as u64 + self.number as u64;
-        Visitor { peer, server, door, number, requests: Cell::new(0), secure, told_quic: Cell::new(usize::MAX) }
+        Visitor { peer, server, told: None, door, number, requests: Cell::new(0), secure, told_quic: Cell::new(usize::MAX) }
     }
 
     /// Has the datagrams of a door looked after.
@@ -409,10 +411,12 @@ impl Worker {
         let visitor = self.visitor(door, peer, server, None);
         // The door may have been closed since then, and another one taken its place.
         let Some(door) = live.door(&visitor) else { return };
-        match live.ports.at(door.listener) {
-            Some(port) => here().spawn(greet(socket, visitor, port.clone(), counted)),
-            None => here().spawn(http1::serve(socket, visitor, Part::EMPTY, counted)),
-        };
+        let port = live.ports.at(door.listener).cloned();
+        if live.config.listeners[door.listener].proxy {
+            here().spawn(introduce(socket, visitor, port, counted));
+        } else {
+            meet(socket, visitor, port, Part::EMPTY, counted);
+        }
     }
 }
 
@@ -437,17 +441,69 @@ pub fn guest(door: usize, arrival: Arrival) -> Guest {
     found.expect("only a worker has visitors")
 }
 
+/// Begins with a visitor of whom these bytes have come already.
+fn meet(socket: Socket, visitor: Visitor, port: Option<Arc<Port>>, came: Part, counted: Counted) {
+    match port {
+        Some(port) => here().spawn(greet(socket, visitor, port, came, counted)),
+        None => here().spawn(http1::serve(socket, visitor, came, counted)),
+    };
+}
+
+/// Gives a visitor as long as anybody has of whom nothing is known yet.
+fn limit(visitor: &Visitor) {
+    if let Some(setup) = current() {
+        here().limit(setup.times_for(visitor).head);
+    }
+}
+
+/// Lets the server in front say who the visitor is, before anything else is read.
+async fn introduce(socket: Socket, mut visitor: Visitor, port: Option<Arc<Port>>, counted: Counted) {
+    limit(&visitor);
+    let mut came = Part::EMPTY;
+    let (used, said) = loop {
+        match told::read(&came) {
+            told::Read::Told(used, said) => break (used, said),
+            told::Read::Bad => return complain(&visitor),
+            told::Read::Partial => {}
+        }
+        match socket.receive().await {
+            // Some look whether there is somebody, and leave again.
+            Ok(part) if part.is_empty() => return,
+            Ok(part) if came.is_empty() => came = part,
+            Ok(part) => came.append(&part),
+            Err(_) => return,
+        }
+    };
+    came.skip(used);
+    visitor.told = said.map(Box::new);
+    meet(socket, visitor, port, came, counted);
+}
+
+/// Says that somebody has come to a door where only servers may come that say who their visitor is. Once a minute is enough.
+fn complain(visitor: &Visitor) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (now, last) = (clock::now() / 60_000 + 1, LAST.load(Relaxed));
+    if now != last && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        let (server, peer) = (visitor.server, visitor.peer.ip());
+        eprintln!(
+            "{server}: {peer} did not begin with the PROXY protocol, so its connection was closed. Have the server in front send it, or \
+             take the word \"proxy\" out of the line with \"listen\""
+        );
+    }
+}
+
 /// Goes through the handshake with a new client, and finds out what it speaks. All that is needed for it is given back then:
 /// another task serves the client.
-async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, counted: Counted) {
-    if let Some(setup) = current() {
-        here().limit(setup.times_for(&visitor).head);
+async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, mut came: Part, counted: Counted) {
+    limit(&visitor);
+    if came.is_empty() {
+        let Ok(first) = socket.receive().await else { return };
+        came = first;
     }
-    let Ok(mut came) = socket.receive().await else { return };
     // Some speak HTTP at a port for HTTPS. They are told where to go.
     if !came.is_empty() && !came[0].is_ascii_uppercase() {
         Turn::to_begin(HANDSHAKE).await;
-        let connection = port.tls.connection(Some(visitor.server.ip()));
+        let connection = port.tls.connection(Some(visitor.reached().ip()));
         match socket.encrypt(connection, came).await {
             Ok(first) => came = first,
             Err(_) => return,

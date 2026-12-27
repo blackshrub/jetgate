@@ -182,7 +182,7 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
         !ports.fits(secure, target.site) || r.version == b"HTTP/3.0" && !is_reachable()
     };
     let https = |target: Target| match port {
-        Some(_) if visitor.secure.is_none() => Some(visitor.server.port()),
+        Some(_) if visitor.secure.is_none() => Some(visitor.reached().port()),
         // Until the certificate is there, the site itself answers.
         _ => (target.to_https && ports.covers(target.site, bare(r.host()))).then_some(443),
     };
