@@ -47,8 +47,9 @@ the last visitor who is still there has everything.
 **A new version that does not work does no harm.** If it does not start, the command says why, and the old server never stopped
 answering. If it falls over in the first ten seconds, the old server takes its place back by itself. `jetgate status` tells you about it.
 
-A supervisor sees one process all the time. systemd hears which process it should look at from now on. For everything else, the first
-process stays as a small stand-in, passes signals on, and ends when the last server has ended.
+A supervisor sees one process all the time. systemd hears which process it should look at from now on. If that one is killed
+while the old server still finishes its connections, the old server ends at once, and systemd starts the service again. For everything
+else, the first process stays as a small stand-in, passes signals on, and ends when the last server has ended.
 
 ## With systemd
 

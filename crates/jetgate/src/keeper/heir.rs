@@ -245,6 +245,13 @@ impl Keeper {
     fn lose_heir(&mut self, why: Option<String>) {
         let Some(mut heir) = self.heir.take() else { return };
         if heir.stage == Stage::Settled {
+            if systemd::is_there() {
+                // systemd looks at the new one, but does not hear that it is gone while its parent, this one, is there. Until then nobody
+                // answers. How it has ended is not asked for here: only then systemd sees a failure, and starts the service again.
+                eprintln!("ending at once, because the server after it has ended, so that systemd can start the service again");
+                self.status = Some(UNKNOWN);
+                self.finish();
+            }
             // Whoever watches over the servers should see how the last one has ended.
             self.status = end_of(heir.number).or(Some(UNKNOWN));
             return self.end(Some(SOON), true, "the server after it has ended");

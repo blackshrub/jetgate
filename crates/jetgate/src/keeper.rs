@@ -23,7 +23,6 @@ use crate::{
 use config::{model::Address, report::count};
 use heir::{Heir, PASSED_ON, Stage, TRIAL};
 use std::{
-    env,
     fmt::Write as _,
     fs::{self, File},
     io::{self, Read},
@@ -232,7 +231,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let is_main = gift.is_none();
     // Only the first server has somebody who waits for it. If that is systemd, it can be told to look at another one, but the first process
     // of a container cannot leave, whoever watches over it.
-    let is_followed = !is_main || (env::var_os("NOTIFY_SOCKET").is_some() && process::id() != 1);
+    let is_followed = !is_main || (systemd::is_there() && process::id() != 1);
     let mut older = Vec::new();
     let mut trial = None;
     if let (Some(line), Some(gift)) = (line, gift) {
