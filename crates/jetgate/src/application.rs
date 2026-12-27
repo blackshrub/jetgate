@@ -413,6 +413,9 @@ impl Group {
     pub fn choose(&self, key: &[u8], tried: u64, own: Option<usize>) -> Result<(usize, Busy), Refused> {
         // Nobody overtakes those who wait.
         let line = self.queue.as_ref().filter(|(queue, ..)| queue.length() > 0);
+        if line.is_none() && own.is_none() {
+            return self.look(key, tried);
+        }
         let front = line.map_or_else(Front::default, |(queue, ..)| queue.front());
         if let Some(own) = own.filter(|&own| self.answers_its_own(own, tried)) {
             if front.leaves(Some(self.members[own].id()))
