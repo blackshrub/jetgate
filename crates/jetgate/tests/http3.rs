@@ -480,9 +480,12 @@ fn browsers_hear_that_there_is_http3() {
     let offer = |port: &str| Some(format!("h3=\":{port}\"; ma=86400"));
     assert_eq!(told(&server, "site.test", &["site.test:8443", "site.test:8443"]), [offer("8443"), None]);
     assert_eq!(told(&server, "site.test", &["site.test", "other.test", "other.test"]), [offer("443"), offer("443"), None]);
+    // Also those who are there with HTTP/3, or they forget it after a day.
     let mut client = Client::new(&server);
-    let stream = client.get("/");
-    assert_eq!(client.answer(stream).field("alt-svc"), "");
+    for said in ["h3=\":443\"; ma=86400", ""] {
+        let stream = client.get("/");
+        assert_eq!(client.answer(stream).field("alt-svc"), said);
+    }
     // A site that wants none is not there for those who come with HTTP/3, also not over the connection of another site.
     for lines in ["http3 off\n respond 200 b", "tls 1.2\n respond 200 b", "client-certificates root.pem optional\n respond 200 b"] {
         let server = two_sites("respond 200 a", lines, &[], true);

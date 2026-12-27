@@ -746,10 +746,13 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     }
 }
 
-/// Says that the site speaks HTTP/3 too, once for each connection. Browsers remember it, and come with it the next time.
+/// Says that the site speaks HTTP/3 too, once for each connection. Browsers remember it for a day, and come with it the next time.
+///
+/// Who comes with HTTP/3 hears it as well: that makes the day begin again. And whoever came because of the DNS hears it here for the
+/// first time. Until then Chrome does not know that it may ask for everything at once, and holds back all scripts and pictures but six.
 fn offer_quic(known: &Known, head: &mut Vec<u8>) {
     let (visitor, site) = (known.visitor, known.site.area.number);
-    if visitor.told_quic.get() == site || known.protocol() == b"HTTP/3.0" {
+    if visitor.told_quic.get() == site {
         return;
     }
     visitor.told_quic.set(site);
