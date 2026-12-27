@@ -38,6 +38,8 @@ pub enum Next<'s> {
     Ask(&'s Ask),
     /// Pages have to leave a cache.
     Purge(&'s TakeOut),
+    /// The numbers of the server, all of them or the few that nginx has.
+    Numbers(bool),
     /// An error, for which there may be a page.
     Refuse(u16),
     /// The connection ends without a word.
@@ -239,18 +241,13 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             _ => return Some(Next::Refuse(403)),
         }
     }
-    // What the first rule says that fits, if there is one.
-    let says = |access: &Access| {
-        let rule = access.iter().find(|(_, net)| net.is_none_or(|net| net.holds(known.client.ip())));
-        rule.map(|&(allow, _)| allow)
-    };
     let method = known.method();
     let is_listed = |methods: &Vec<String>| methods.iter().any(|one| one.as_bytes() == method || one == "GET" && method == b"HEAD");
     let others = settings.other_methods.as_ref().filter(|(methods, _)| !is_listed(methods));
-    if others.is_some_and(|(_, access)| says(access) == Some(false)) {
+    if others.is_some_and(|(_, access)| says(access, known.client.ip()) == Some(false)) {
         return Some(Next::Refuse(403));
     }
-    let said = says(&settings.access);
+    let said = says(&settings.access, known.client.ip());
     // Everybody may see the page for an error, but not with a site like nginx.
     let ask = settings.ask.as_ref().filter(|ask| ask.is_short || !known.is_page);
     if said == Some(false) && !(settings.any && ask.is_some()) {
@@ -403,8 +400,41 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
         }
         Answer::Respond(respond) => say(known, respond),
         Answer::Purge(what) => Next::Purge(what),
-        _ => Next::Refuse(404),
+        Answer::Metrics { short } => numbers(known, *short),
+        Answer::Nobody => Next::Refuse(404),
     }
+}
+
+/// The numbers of the server are for its owner. Unless the configuration says who may read them, that is only somebody on this machine.
+fn numbers<'s>(known: &Known<'s>, is_short: bool) -> Next<'s> {
+    if !matches!(known.method(), b"GET" | b"HEAD") {
+        return Next::Refuse(405);
+    }
+    let (settings, client) = (&known.area.settings, known.client.ip());
+    let asks_who = settings.login.is_some() || settings.ask.is_some() || settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass);
+    let is_known = || known.visitor.secure.as_ref().is_some_and(|secure| secure.identity.is_some());
+    let has_certificate = matches!(known.site.tls.clients, Some((_, true))) && is_known();
+    // nginx shows them to everybody, and what is translated from it does the same.
+    let is_said = settings.like_nginx || settings.internal || asks_who || has_certificate || says(&settings.access, client) == Some(true);
+    // Somebody behind another server on this machine is somewhere else.
+    let is_sent_on = [&b"x-forwarded-for"[..], b"forwarded"].iter().any(|name| known.header(name).next().is_some());
+    let is_unknown = is_sent_on && known.client == known.visitor.origin(settings);
+    let is_here = !is_sent_on && (client.to_canonical().is_loopback() || client == known.visitor.server.ip());
+    if is_said || is_here {
+        return Next::Numbers(is_short);
+    }
+    let then = match is_unknown {
+        // Whoever lets in the server in front lets in all that come through it.
+        true => format!("You come through {client}. Say with \"trust\" that it may be believed, and with \"allow\" who may read them.\n"),
+        false => format!("This line lets {client} read them too: allow {client}\n"),
+    };
+    Next::Say(403, "text/plain", format!("Only this machine may read the numbers of the server. {then}").into_bytes())
+}
+
+/// What the first rule says that fits an address, if there is one.
+fn says(access: &Access, client: IpAddr) -> Option<bool> {
+    let rule = access.iter().find(|(_, net)| net.is_none_or(|net| net.holds(client)));
+    rule.map(|&(allow, _)| allow)
 }
 
 /// What lies at a path. Nothing if nobody may know.

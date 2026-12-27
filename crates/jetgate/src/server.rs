@@ -6,6 +6,7 @@ use crate::{
     known::Visitor,
     mail::Mailbox,
     net,
+    numbers::Handshakes,
     part::Part,
     rights::Rights,
     runtime::{self, Ask, Keep, Turn, here, sleep},
@@ -83,6 +84,7 @@ struct Worker {
     endpoints: HashMap<(usize, usize), Rc<http3::Shared>>,
     /// How many visitors have come so far.
     visitors: Cell<u64>,
+    handshakes: RefCell<Handshakes>,
 }
 
 thread_local! {
@@ -92,7 +94,8 @@ thread_local! {
 /// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs, and lets nobody in until it is told.
 pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Option<&Rights>, ready: impl FnOnce()) -> io::Result<()> {
     let setup = Rc::new(Setup::new(live, None));
-    WORKER.set(Some(Worker { number, shared, setup, old: Vec::new(), endpoints: HashMap::new(), visitors: Cell::new(0) }));
+    let (old, endpoints, visitors, handshakes) = Default::default();
+    WORKER.set(Some(Worker { number, shared, setup, old, endpoints, visitors, handshakes }));
     runtime::run(told, || {
         // From here on, it can reach no more than what visitors may see.
         rights.map(Rights::take).transpose()?;
@@ -152,6 +155,16 @@ pub fn current() -> Option<Rc<Setup>> {
     with_worker(|worker| worker.setup.clone())
 }
 
+/// The number of this worker, and what it shares with the others.
+pub fn place() -> Option<(usize, &'static Shared)> {
+    with_worker(|worker| (worker.number, worker.shared))
+}
+
+/// How many visitors have come to this worker so far, and their handshakes.
+pub fn arrivals() -> Option<(u64, Handshakes)> {
+    with_worker(|worker| (worker.visitors.get(), worker.handshakes.borrow().clone()))
+}
+
 pub fn is_ending() -> bool {
     IS_ENDING.load(Relaxed)
 }
@@ -181,8 +194,18 @@ pub fn is_closed_for_quic(door: usize) -> bool {
 }
 
 impl Shared {
-    /// Has all workers do something, and waits until all of them have done it. Returns whether that worked.
-    pub fn tell_all(&self, mut letter: impl FnMut(usize) -> Box<dyn FnOnce() + Send>) -> bool {
+    /// Has one worker do something.
+    pub fn tell(&self, worker: usize, letter: impl FnOnce() + Send + 'static) {
+        self.loads[worker].mail.put(letter);
+    }
+
+    /// Has all workers do something, and waits until all of them have done it. Returns whether that worked. No worker may call this,
+    /// because it would wait for itself.
+    pub fn tell_all(&self, letter: impl FnMut(usize) -> Box<dyn FnOnce() + Send>) -> bool {
+        self.tell_all_within(PATIENCE, letter)
+    }
+
+    pub fn tell_all_within(&self, time: Duration, mut letter: impl FnMut(usize) -> Box<dyn FnOnce() + Send>) -> bool {
         let (is_done, all_done) = mpsc::channel::<()>();
         for (number, load) in self.loads.iter().enumerate() {
             let (letter, is_done) = (letter(number), is_done.clone());
@@ -193,7 +216,7 @@ impl Shared {
         }
         drop(is_done);
         // It ends with an error when nobody can say anything any more.
-        all_done.recv_timeout(PATIENCE) == Err(mpsc::RecvTimeoutError::Disconnected)
+        all_done.recv_timeout(time) == Err(mpsc::RecvTimeoutError::Disconnected)
     }
 
     /// Goes on with another configuration. Visitors who are here notice nothing, unless their door is gone.
@@ -461,6 +484,7 @@ pub fn guest(door: usize, arrival: Arrival) -> Guest {
         arrival.to.into_iter().for_each(|ip| server.set_ip(ip));
         let port = known.and_then(|door| live.ports.at(door.listener));
         let secure = port.map(|port| Box::new(Secure::with_quic(arrival.handshake, port)));
+        secure.iter().for_each(|secure| worker.handshakes.borrow_mut().add(secure));
         Guest { visitor: Rc::new(worker.visitor(door, arrival.from, server, secure)), _counted: Counted(load) }
     });
     found.expect("only a worker has visitors")
@@ -531,10 +555,14 @@ async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, mut ca
         let connection = port.tls.connection(Some(visitor.reached().ip()));
         match socket.encrypt(connection, came).await {
             Ok(first) => came = first,
-            Err(_) => return,
+            Err(_) => {
+                with_worker(|worker| worker.handshakes.borrow_mut().failed += 1);
+                return;
+            }
         }
     }
     visitor.secure = socket.with_tls(|connection| Box::new(Secure::new(connection, &port)));
+    visitor.secure.iter().for_each(|secure| _ = with_worker(|worker| worker.handshakes.borrow_mut().add(secure)));
     if came.is_empty() && visitor.secure.is_none() {
         return;
     }

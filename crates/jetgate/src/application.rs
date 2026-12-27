@@ -2,6 +2,7 @@
 use crate::{
     clock,
     net::Address,
+    numbers::{OfMember, Reason},
     runtime::{here, sleep},
     server,
     socket::Socket,
@@ -124,6 +125,7 @@ pub struct Member {
     sweeper: Cell<Option<u32>>,
     /// Known once a request had to wait for a process.
     waiting: OnceCell<Arc<AtomicU32>>,
+    numbers: Rc<RefCell<OfMember>>,
 }
 
 /// A request on a new connection, which may have to wait for a process.
@@ -171,7 +173,25 @@ impl Member {
             keep_time: group.keep_time.as_millis() as u64,
             sweeper: Cell::new(None),
             waiting: OnceCell::new(),
+            numbers: Rc::default(),
         }
+    }
+
+    /// What this worker has counted, and how it is at the moment.
+    pub fn numbers(&self) -> OfMember {
+        let mut numbers = self.numbers.borrow().clone();
+        (numbers.busy, numbers.idle) = (self.busy.get().into(), self.idle.borrow().len() as u64);
+        numbers.is_up = (!self.is_down).then(|| self.until.get() <= clock::now());
+        numbers
+    }
+
+    /// Counts an answer, and how long it took until its head was here.
+    pub fn count_answer(&self, status: u16, time: Duration) {
+        self.numbers.borrow_mut().answered(status, time);
+    }
+
+    pub fn count_failure(&self, why: Reason) {
+        self.numbers.borrow_mut().failed(why);
     }
 
     /// Sees to it that a request gets a process, until what this returns is dropped: connections that nobody uses give way.
@@ -294,15 +314,19 @@ impl Drop for Busy {
 }
 
 impl Group {
-    /// Members that were in the group before, just as they are now, go on with their connections and with what is known about them.
+    /// Members that were in the group before, just as they are now, go on with their connections and with what is known about them. Of
+    /// one that is different now, only what was counted stays.
     pub fn new(group: &model::Group, names: &Names, before: Option<&Self>) -> Self {
         let mut before = before.map_or_else(Vec::new, |before| before.members.clone());
         let members = group.members.iter().map(|member| {
-            let new = Member::new(member, group, names);
-            match before.iter().position(|old| old.is_like(&new)) {
-                Some(place) => before.swap_remove(place),
-                None => Rc::new(new),
+            let mut new = Member::new(member, group, names);
+            if let Some(place) = before.iter().position(|old| old.is_like(&new)) {
+                return before.swap_remove(place);
             }
+            if let Some(place) = before.iter().position(|old| old.name == new.name) {
+                new.numbers = before.swap_remove(place).numbers.clone();
+            }
+            Rc::new(new)
         });
         Self { members: members.collect(), pick: group.pick.clone(), turn: Cell::new(0) }
     }

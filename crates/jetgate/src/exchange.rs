@@ -8,13 +8,14 @@ use crate::{
     http1,
     known::{Known, Reply, Visitor, bare, encode, is_condition, port},
     limits::{self, Counter},
+    numbers::{self, Counting, Reason},
     part::{Part, Text},
     reuse::Reused,
     route::{self, Next},
     runtime::{give_way, here, sleep},
     setup::Setup,
     smaller::{Press, TextKind, Whole},
-    socket::{Either, Socket, first_of, pump_both},
+    socket::{self, Either, Socket, first_of, pump_both},
     streams, tags,
 };
 use cache::{Fill, Stale, Stored};
@@ -32,7 +33,7 @@ use std::{
     rc::Rc,
     sync::Arc,
     task::Poll,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod beside;
@@ -65,6 +66,8 @@ const MOST_HELD: u64 = 64 << 20;
 const SILENCE: Duration = Duration::from_secs(300);
 /// An application that names a file for us to send says with these headers how it is to be sent.
 const WITH_A_FILE: [&[u8]; 5] = [b"content-type", b"content-disposition", b"set-cookie", b"cache-control", b"expires"];
+/// The type of an answer in which one event after the other comes. How long it lasts says nothing about how fast anybody is.
+const EVENTS: &[u8] = b"text/event-stream";
 
 /// What is to be done with a request. Nothing in it points to where the request came in.
 pub struct Plan<'s> {
@@ -93,6 +96,8 @@ pub struct Plan<'s> {
     /// It waits so long until it is its turn.
     wait: Duration,
     places: Vec<Place<'s>>,
+    /// It is a request of a visitor, and somebody wants to know how many there are.
+    counting: Option<Counting<'s>>,
 }
 
 /// Counts a connection for as long as its request is answered.
@@ -122,6 +127,7 @@ impl<'s> Plan<'s> {
             asks_page: false,
             wait: Duration::ZERO,
             places: Vec::new(),
+            counting: None,
         })
     }
 
@@ -129,7 +135,9 @@ impl<'s> Plan<'s> {
     pub fn refuse(setup: &'s Rc<Setup>, visitor: &'s Visitor, status: u16) -> Reused<Self> {
         let target = setup.listener(visitor).and_then(|listener| setup.hosts(listener).any());
         let site = &setup.config().sites[target.map_or(0, |target| target.site)];
-        Self::new(Known::nothing(setup, visitor, site), Next::Refuse(status))
+        let mut plan = Self::new(Known::nothing(setup, visitor, site), Next::Refuse(status));
+        plan.counting = Counting::begin(setup, site);
+        plan
     }
 
     pub fn settings(&self) -> &'s Settings {
@@ -182,8 +190,11 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
     let hosts = setup.hosts(listener);
     // Only an old client says no name, and no other site can be mistaken for the first one then.
     let found = if r.host().is_empty() { hosts.any() } else { site_for(hosts, r.host()) };
-    let site = found.or_else(|| hosts.any()).map_or(0, |target| target.site);
-    let mut plan = Plan::new(Known::nothing(setup, visitor, &setup.config().sites[site]), Next::Drop);
+    let site = &setup.config().sites[found.or_else(|| hosts.any()).map_or(0, |target| target.site)];
+    let mut plan = Plan::new(Known::nothing(setup, visitor, site), Next::Drop);
+    if !is_renewal {
+        plan.counting = Counting::begin(setup, site);
+    }
     (plan.body, plan.in_chunks) = (r.body, r.body == Body::Chunked);
     plan.upgrade = r.upgrade.map(<[u8]>::to_vec);
     let is_path = plan.known.read(r);
@@ -496,16 +507,24 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
         };
     }
     let has_logs = !plan.settings().logs.is_empty();
-    if result.is_ok() && (has_logs || plan.inspection.is_some()) {
+    if result.is_ok() && (has_logs || plan.inspection.is_some() || plan.counting.is_some()) {
         // The answer leaves before anything else is done.
         result = client.flush().await;
     }
+    let counting = plan.counting.take().map(|counting| (counting.time(), counting));
+    let mut verdict = None;
     if let Some((number, mut t)) = plan.inspection.take() {
-        conclude(setup, number, &mut t, plan.known.client);
+        verdict = Some(conclude(setup, number, &mut t, plan.known.client, plan.is_judged));
         setup.inspections.borrow_mut().push(t);
     }
+    if has_logs || counting.is_some() {
+        note_end(client, &mut plan.known, result.is_ok());
+    }
     if has_logs {
-        write_down(setup, client, &mut plan.known, result.is_ok());
+        write_down(setup, &plan.known);
+    }
+    if let Some((time, counting)) = counting {
+        counting.end(&plan.known, time, verdict);
     }
     result?;
     client.finish().await
@@ -554,6 +573,10 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             Next::Say(status, kind, text) => return say(client, &mut plan.known, status, None, (kind, text)).await,
             Next::Move(status, to) => return say(client, &mut plan.known, status, Some(&to), ("", Vec::new())).await,
             Next::Purge(what) => purge::take_out(&plan.known, what),
+            Next::Numbers(is_short) => match numbers::page(is_short).await {
+                Some(text) => return send_numbers(client, &mut plan.known, is_short, text).await,
+                None => Next::Refuse(503),
+            },
             Next::Ask(question) => match Box::pin(beside::ask(client, plan, question)).await? {
                 Some(next) => next,
                 None => return Ok(()),
@@ -607,6 +630,18 @@ async fn say(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, to: Op
         write_field(b"location", to, &mut head);
     }
     send_text(client, known, status, head, text).await
+}
+
+/// Answers with the numbers of the server. What the configuration says about types is meant for files: a program that gets another one
+/// than it knows reads nothing.
+async fn send_numbers(client: &mut Client<'_>, known: &mut Known<'_>, is_short: bool, text: String) -> io::Result<()> {
+    let mut head = Text::new();
+    http::write_start(200, text.len(), &mut head);
+    write_field(b"content-type", if is_short { b"text/plain" } else { numbers::KIND }, &mut head);
+    if !known.setup.ready(known.area).dropped.has(b"cache-control") {
+        write_field(b"cache-control", b"no-store", &mut head);
+    }
+    send_text(client, known, 200, head, text.into_bytes()).await
 }
 
 async fn send_text(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, mut head: Text, text: Vec<u8>) -> io::Result<()> {
@@ -705,7 +740,7 @@ fn offer_quic(known: &Known, head: &mut Vec<u8>) {
 }
 
 /// Lets the rules judge the request as a whole, and writes down what they found.
-fn conclude(setup: &Setup, number: usize, t: &mut Inspection, client: SocketAddr) {
+fn conclude(setup: &Setup, number: usize, t: &mut Inspection, client: SocketAddr, is_judged: bool) -> numbers::Verdict {
     let (firewall, watch) = setup.firewall(number);
     firewall.finish(&mut watch.borrow_mut(), t);
     let mut log = Vec::new();
@@ -721,15 +756,24 @@ fn conclude(setup: &Setup, number: usize, t: &mut Inspection, client: SocketAddr
         // A log that cannot be written must not stop the server.
         let _ = io::stderr().write_all(&log);
     }
+    match (is_judged, log.is_empty()) {
+        (true, _) => numbers::Verdict::Refused,
+        (false, true) => numbers::Verdict::Passed,
+        (false, false) => numbers::Verdict::Noticed,
+    }
 }
 
-/// Adds the request to the logs that want to have it.
-fn write_down(setup: &Rc<Setup>, client: &Client<'_>, known: &mut Known<'_>, is_answered: bool) {
+/// Notes what the visitor has got in the end.
+fn note_end(client: &Client<'_>, known: &mut Known<'_>, is_answered: bool) {
     (known.sent, known.sent_head) = client.sent();
     if !is_answered && known.sent == 0 && known.status != 444 {
         // Whoever asked has left before there was an answer. nginx has given this a number too.
         known.status = 499;
     }
+}
+
+/// Adds the request to the logs that want to have it.
+fn write_down(setup: &Rc<Setup>, known: &Known<'_>) {
     for (number, condition) in &known.area.settings.logs {
         if condition.as_ref().is_none_or(|text| known.holds(text)) {
             setup.log_lines.add(known, *number, &setup.live.logs[*number]);
@@ -879,14 +923,19 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
         return Read::Interim(r.head_len);
     }
     if upgrades && (plan.upgrade.is_none() || r.upgrade.is_none()) {
+        Fault::new(502, "it goes on in another protocol, and nobody has asked for that", Reason::Invalid).log(&plan.known);
         return Read::Stop(plan.failed(app, 502), false);
     }
     let (setup, settings) = (plan.known.setup, plan.settings());
+    plan.known.reply.status = r.status;
     if has_others && settings.retry.statuses.contains(&r.status) {
         return Read::Elsewhere(r.status);
     }
     let ready = setup.ready(plan.known.area);
-    plan.known.reply.status = r.status;
+    if plan.counting.is_some() {
+        let kind = r.header(b"content-type").unwrap_or_default();
+        plan.known.is_endless = upgrades || kind.get(..EVENTS.len()).is_some_and(|start| start.eq_ignore_ascii_case(EVENTS));
+    }
     if ready.wants_reply || plan.known.is_beside {
         plan.known.reply.lines.clear();
         r.headers.iter().for_each(|(name, value)| write_field(name, value, &mut plan.known.reply.lines));
@@ -1208,7 +1257,8 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         let Some((number, member)) = chosen else { return Ok(Some(plan.failed(app, status))) };
         let busy = Busy::new(member);
         let member = &busy.0;
-        plan.known.reply = Reply { member: Some(member.clone()), ..Reply::default() };
+        let since = plan.known.setup.counts().then(Instant::now);
+        plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
         let used = if is_again { None } else { member.used() };
         let is_fresh = used.is_none();
         let link = match used {
@@ -1227,6 +1277,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                 let wait = app.fcgi.as_ref().filter(|fcgi| fcgi.keeps && is_fresh).map(|_| member.wait());
                 let asked = ask(client, plan, app, &link, whole, has_others).await?;
                 drop(wait);
+                plan.known.reply.count();
                 match asked {
                     Asked::Answer(answer, part) => {
                         member.has_answered();
@@ -1349,7 +1400,7 @@ async fn ask<'s>(
                 }
                 Err(_) => {
                     let why = "the script has written something else in front of its headers. Its own log may say what";
-                    return Ok(Asked::Nothing(Fault::new(502, why)));
+                    return Ok(Asked::Nothing(Fault::new(502, why, Reason::Invalid)));
                 }
             }
         }
@@ -1363,7 +1414,7 @@ async fn ask<'s>(
             Read::Stop(next, is_whole) => {
                 return Ok(Asked::Stop(next, is_whole && records.is_none_or(|records| records.is_free())));
             }
-            Read::Elsewhere(status) => return Ok(Asked::Nothing(Fault::new(status, ""))),
+            Read::Elsewhere(status) => return Ok(Asked::Nothing(Fault::new(status, "", Reason::Status))),
             Read::Again(asks_page) => return Ok(Asked::Again(asks_page)),
             Read::Interim(used) => {
                 part.skip(used);
@@ -1490,7 +1541,7 @@ async fn deliver<'s>(
     let mut last = match source.take(&mut part, true) {
         Ok(is_last) => is_last,
         // Nothing has been sent yet, so the visitor can still be told.
-        Err(e) => return Ok(Some(plan.failed(app, status_of(&e)))),
+        Err(e) => return Ok(Some(broken(plan, app, &e))),
     };
     if is_watched {
         match Reused::new(inspect_answer(plan, app, &mut source, &mut part, last)).await? {
@@ -1506,7 +1557,7 @@ async fn deliver<'s>(
                     part.append(&more);
                     last = is_last;
                 }
-                Some(Err(e)) => return Ok(Some(plan.failed(app, status_of(&e)))),
+                Some(Err(e)) => return Ok(Some(broken(plan, app, &e))),
                 None => break,
             }
         }
@@ -1552,7 +1603,12 @@ async fn deliver<'s>(
     {
         plan.known.reply.size += left;
         let head = sender.head.take().unwrap_or_else(Text::new);
-        one.pump(head, part, &source.link, left).await?;
+        let sent = one.pump(head, part, &source.link, left).await;
+        sent.inspect_err(|e| {
+            if socket::is_of_source(e) {
+                fault::cut(&plan.known, e)
+            }
+        })?;
         source.reusable &= source.link.is_empty();
         source.give_back();
         return Ok(None);
@@ -1567,10 +1623,8 @@ async fn deliver<'s>(
             }
             return Err(e);
         }
-        (part, last) = match next {
-            Some(next) => next?,
-            None => source.next().await?,
-        };
+        let next = if let Some(next) = next { next } else { source.next().await };
+        (part, last) = next.inspect_err(|e| fault::cut(&plan.known, e))?;
         plan.known.reply.size += part.len() as u64;
     }
     sender.send(client, &mut plan.known, part, Then::Nothing).await?;
@@ -1597,8 +1651,7 @@ async fn inspect_answer<'s>(
                 last = is_last;
                 whole.extend_from_slice(&next);
             }
-            // Nothing has been sent yet, so an answer that breaks off can still be told as an error.
-            Err(e) => return Ok(Err(plan.failed(app, status_of(&e)))),
+            Err(e) => return Ok(Err(broken(plan, app, &e))),
         }
     }
     let verdict = firewall.response_body(&mut watch.borrow_mut(), t, Some(&whole));
@@ -1620,6 +1673,12 @@ fn give_back(member: &Rc<Member>, link: Socket, reusable: bool, length: Option<u
 
 fn status_of(error: &io::Error) -> u16 {
     if error.kind() == ErrorKind::TimedOut { 504 } else { 502 }
+}
+
+/// What is done if an answer breaks off before anything of it was sent. The visitor can still be told.
+fn broken<'s>(plan: &mut Plan<'s>, app: &'s App, error: &io::Error) -> Next<'s> {
+    fault::cut(&plan.known, error);
+    plan.failed(app, status_of(error))
 }
 
 /// How an application finds the end of a body that is still coming.
@@ -1702,14 +1761,16 @@ async fn send_body(client: &mut Client<'_>, plan: &mut Plan<'_>, link: &Socket, 
         here().limit(times.body);
         let part = match first_of(pin!(link.receive()), pin!(client.body())).await {
             // Nobody waits for the application as long as the body is not here.
-            Either::First(Err(e)) if e.kind() == ErrorKind::TimedOut => return Ok(Err(Fault::new(408, ""))),
+            Either::First(Err(e)) if e.kind() == ErrorKind::TimedOut => return Ok(Err(Fault::of_client(408))),
             Either::First(answer) => return Ok(answer.map_err(|e| Fault::silent(&e, times.answer))),
             Either::Second(Ok(part)) => part,
-            Either::Second(Err(e)) => return Ok(Err(Fault::new(fault_of_client(e)?, ""))),
+            Either::Second(Err(e)) => return Ok(Err(Fault::of_client(fault_of_client(e)?))),
         };
         plan.known.body += part.len() as u64;
+        // A slow visitor says nothing about how fast the application is.
+        plan.known.reply.restart();
         if settings.upload > 0 && plan.known.body > settings.upload {
-            return Ok(Err(Fault::new(413, "")));
+            return Ok(Err(Fault::of_client(413)));
         }
         let is_over = part.is_empty();
         let part = if is_over { framing.end() } else { framing.frame(part) };

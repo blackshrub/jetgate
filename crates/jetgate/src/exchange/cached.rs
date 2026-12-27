@@ -1,7 +1,7 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Client, Plan, Read, Rest, Sender, Shape, Source, codings_for, conclude, forward, is_replaced, prepare_as, send_smaller, tell_forms,
-    write_path,
+    Client, Plan, Read, Rest, Sender, Shape, Source, codings_for, conclude, fault, forward, is_replaced, prepare_as, send_smaller,
+    tell_forms, write_path,
 };
 use crate::{
     buffers::Kind,
@@ -134,6 +134,7 @@ pub fn key(known: &Known, app: &App) -> Text {
 pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
     (plan.fill, plan.old, plan.asks_page, plan.known.cache) = (None, None, false, "");
     let Some((number, settings)) = store_for(plan) else { return Way::Past };
+    plan.known.store = *number;
     let known = &plan.known;
     let setup = known.setup;
     let holds = |texts: &[config::value::Text]| texts.iter().any(|text| known.holds(text));
@@ -468,8 +469,9 @@ pub fn add(fill: &mut Option<Fill>, part: Part) -> Part {
 struct Queue {
     parts: RefCell<VecDeque<Part>>,
     waiting: Cell<usize>,
-    /// Whether the answer is complete, once nothing more comes.
+    /// Whether the answer is complete, once nothing more comes, and otherwise what has broken it off.
     end: Cell<Option<bool>>,
+    broken: Cell<Option<io::Error>>,
     /// The visitor does not want more of it.
     is_left: Cell<bool>,
     filled: Bell,
@@ -490,8 +492,9 @@ impl Queue {
         self.end.get().is_some() || !self.parts.borrow().is_empty()
     }
 
-    fn finish(&self, is_whole: bool) {
-        self.end.set(Some(is_whole));
+    fn finish(&self, result: io::Result<()>) {
+        self.end.set(Some(result.is_ok()));
+        self.broken.set(result.err());
         self.filled.ring();
     }
 
@@ -506,7 +509,7 @@ impl Queue {
                 Some(Ok((part, is_last)))
             }
             None if is_last => Some(Ok((Part::EMPTY, true))),
-            None => self.end.get().map(|_| Err(ErrorKind::UnexpectedEof.into())),
+            None => self.end.get().map(|_| Err(self.broken.take().unwrap_or_else(|| ErrorKind::UnexpectedEof.into()))),
         }
     }
 }
@@ -536,8 +539,11 @@ pub async fn pass_on(
     let queue = Rc::new(Queue::default());
     let taker = Taker(queue.clone());
     if matches!(client, Client::Nobody) {
-        drop(taker);
+        queue.is_left.set(true);
         collect(source, fill, queue).await;
+        if let Some(e) = taker.0.broken.take() {
+            fault::cut(&plan.known, &e);
+        }
         return Ok(());
     }
     here().spawn(collect(source, fill, queue));
@@ -559,7 +565,7 @@ pub async fn pass_on(
         }
         // The other task has a limit for the application.
         here().unlimited();
-        (part, is_last) = taker.0.filled.wait(|| taker.0.next()).await??;
+        (part, is_last) = taker.0.filled.wait(|| taker.0.next()).await?.inspect_err(|e| fault::cut(&plan.known, e))?;
         plan.known.reply.size += part.len() as u64;
     }
 }
@@ -567,8 +573,8 @@ pub async fn pass_on(
 /// Takes an answer as fast as it comes, for the store and for the visitor.
 async fn collect(mut source: Source, fill: Fill, queue: Rc<Queue>) {
     let (mut fill, mut left) = (Some(fill), None);
-    let mut is_whole = false;
-    while !is_whole {
+    let mut result = Ok(false);
+    while let Ok(false) = result {
         if fill.is_none() {
             // It is not kept after all, so the visitor says how fast it goes.
             here().unlimited();
@@ -581,14 +587,15 @@ async fn collect(mut source: Source, fill: Fill, queue: Rc<Queue>) {
             // Nobody knows whether it will ever end, so there is a limit once nobody listens.
             let since = *left.get_or_insert_with(|| here().now());
             if here().now() - since > source.time.as_millis() as u64 {
-                break;
+                return;
             }
         }
-        let Ok((part, is_last)) = source.next().await else { break };
-        queue.put(add(&mut fill, part));
-        is_whole = is_last;
+        result = source.next().await.map(|(part, is_last)| {
+            queue.put(add(&mut fill, part));
+            is_last
+        });
     }
-    if is_whole {
+    if let Ok(true) = result {
         if let Some(fill) = fill.take() {
             fill.commit(here().time());
         }
@@ -596,7 +603,7 @@ async fn collect(mut source: Source, fill: Fill, queue: Rc<Queue>) {
     }
     // Whoever waits for the page tries again before this visitor learns that it has broken off.
     drop(fill);
-    queue.finish(is_whole);
+    queue.finish(result.map(|_| ()));
 }
 
 /// Fetches a page again while visitors still get the old one.
@@ -618,7 +625,7 @@ fn renew(known: &Known, key: Text, old: Arc<Stored>, fill: Fill) {
         }
         if let Some((number, mut inspection)) = plan.inspection.take() {
             if plan.is_judged {
-                conclude(&setup, number, &mut inspection, plan.known.client);
+                conclude(&setup, number, &mut inspection, plan.known.client, true);
             }
             setup.inspections.borrow_mut().push(inspection);
         }

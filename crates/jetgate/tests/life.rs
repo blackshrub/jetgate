@@ -32,7 +32,12 @@ fn ask_on(stream: &mut TcpStream, target: &str) {
 
 /// Whether nobody listens at an address any more.
 fn is_closed(address: SocketAddr) -> bool {
-    TcpStream::connect(address).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+    // Where another connection had the same two ports a moment ago, the kernel says nothing for a minute. The next one has other ports.
+    let mut last = ErrorKind::TimedOut;
+    while last == ErrorKind::TimedOut {
+        last = TcpStream::connect_timeout(&address, Duration::from_secs(1)).map_or_else(|e| e.kind(), |_| ErrorKind::Other);
+    }
+    last == ErrorKind::ConnectionRefused
 }
 
 #[test]

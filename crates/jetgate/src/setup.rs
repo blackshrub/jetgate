@@ -1,6 +1,6 @@
 //! The configuration, made ready for the workers.
 use crate::{
-    application::{self, Found, Group, Names as Lookup},
+    application::{self, Found, Group, Member, Names as Lookup},
     clock,
     doors::Door,
     exchange::{Made, Param, params},
@@ -12,13 +12,14 @@ use crate::{
     links::Rule,
     log::{self, Log},
     memory,
+    numbers::OfSite,
     runtime::{here, sleep},
     secure::Ports,
     smaller::{Encoders, Improver, Smaller},
 };
 use cache::{Near, Store};
 use config::{
-    model::{self, Area, Change, Config, Expires, Hosts, RuleSet, Site, Step, Times},
+    model::{self, Address, Answer, Area, Change, Config, Expires, Hosts, Otherwise, RuleSet, Settings, Site, Step, Times},
     tree::At,
     value::{Piece, Text, Value},
 };
@@ -59,6 +60,8 @@ pub struct Live {
     learner: Arc<Learner>,
     /// The name of this machine.
     pub machine: String,
+    /// What the sites are called in the numbers of the server. Nothing if nobody wants to know those.
+    pub names: Vec<String>,
 }
 
 /// A firewall, and where its rules come from.
@@ -110,6 +113,8 @@ pub struct Ready {
     pub tells_vary: [bool; 2],
     /// What a script is told, if there is one.
     pub params: Vec<Param>,
+    /// Which of the names in the numbers belongs to the site whose main block this is.
+    counted: Option<usize>,
 }
 
 const CODINGS: &str = "accept-encoding";
@@ -244,25 +249,54 @@ impl Ready {
 
 /// What this version cannot do yet, and where it is asked for.
 fn missing(config: &Config) -> Vec<(At, &'static str)> {
-    use config::model::{Answer, Checked, Otherwise};
     let mut all = Vec::new();
-    for area in config.sites.iter().flat_map(|site| site.areas()) {
+    for (_, area) in blocks(config) {
         let settings = &area.settings;
         let mut say = |is_so: bool, what| all.extend(is_so.then_some((area.at, what)));
         say(settings.login.is_some(), "login");
         say(settings.list, "list");
         say(settings.speed > 0, "speed");
-        say(settings.app_certificate != Checked::No, "app-certificate");
-        let other = settings
-            .tries
-            .as_ref()
-            .and_then(|(_, otherwise)| if let Otherwise::Answer(answer) = otherwise { Some(&**answer) } else { None });
-        for answer in [Some(&area.answer), other].into_iter().flatten() {
-            say(matches!(answer, Answer::Metrics { .. }), "metrics");
-            say(matches!(answer, Answer::App(app) if app.tls), "applications behind https");
+        say(settings.app_certificate != model::Checked::No, "app-certificate");
+        say(answers(area).any(|answer| matches!(answer, Answer::App(app) if app.tls)), "applications behind https");
+    }
+    all
+}
+
+/// What a block answers, and what it does if a file is not there.
+fn answers(area: &Area) -> impl Iterator<Item = &Answer> {
+    let otherwise = area.settings.tries.as_ref().map(|(_, otherwise)| otherwise);
+    let other = otherwise.and_then(|otherwise| if let Otherwise::Answer(answer) = otherwise { Some(&**answer) } else { None });
+    [Some(&area.answer), other].into_iter().flatten()
+}
+
+/// Where everybody can read the numbers of the server, as nginx has it without a word about it.
+pub fn open_numbers(config: &Config) -> Vec<At> {
+    let is_near = |address: &Address| match address {
+        Address::Ip(ip, _) => ip.to_canonical().is_loopback(),
+        Address::Name(name, _) => name == "localhost",
+        Address::Unix(_) => true,
+    };
+    let far = config.listeners.iter().filter(|listener| !is_near(&listener.address));
+    let reached: Vec<usize> = far.flat_map(|listener| listener.hosts.all()).map(|target| target.site).collect();
+    let is_open = |site: &Site, settings: &Settings| {
+        let asks = settings.internal || settings.login.is_some() || settings.ask.is_some() || settings.signed.is_some();
+        let for_all = settings.access.iter().find(|(_, net)| net.is_none()).map(|&(allow, _)| allow);
+        !asks && !matches!(site.tls.clients, Some((_, true))) && for_all.unwrap_or(settings.like_nginx)
+    };
+    let mut all = Vec::new();
+    for (site, area) in blocks(config) {
+        let shows = answers(area).any(|answer| matches!(answer, Answer::Metrics { .. }));
+        let is_reached = || reached.iter().any(|&number| std::ptr::eq(&config.sites[number], site));
+        if shows && is_open(site, &area.settings) && is_reached() && !all.contains(&area.at) {
+            all.push(area.at);
         }
     }
     all
+}
+
+/// The name of a site in the numbers of the server.
+fn name_of(site: &Site) -> &str {
+    site.names.first().map_or("_", |name| name)
 }
 
 impl Judge {
@@ -362,6 +396,11 @@ impl Live {
             let smaller = Smaller::new(&area.settings.compress, &learner, same);
             ready[area.number] = Ready::new(area, &site.area, &config, &firewalls, smaller);
         }
+        let mut names = Vec::new();
+        if blocks(&config).iter().flat_map(|(_, area)| answers(area)).any(|answer| matches!(answer, Answer::Metrics { .. })) {
+            names = config.sites.iter().map(|site| name_of(site).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
+            config.sites.iter().for_each(|site| ready[site.area.number].counted = names.iter().position(|name| name == name_of(site)));
+        }
         let counters = config.counters.iter().enumerate().map(|(number, counter)| {
             let same = before.and_then(|before| Some(before.counters[same_counter(&config, number, &before.config)?].clone()));
             same.unwrap_or_else(|| Arc::new(Counter::new(counter.rate)))
@@ -397,6 +436,7 @@ impl Live {
             improver: before.map(|before| before.improver.clone()).unwrap_or_default(),
             learner,
             machine,
+            names,
         })
     }
 
@@ -458,6 +498,8 @@ pub struct Setup {
     is_tidied: Cell<bool>,
     /// Another one has taken its place, and only those who still get an answer from it need it.
     is_old: Cell<bool>,
+    /// What this worker has counted for each site, by the names in `live`.
+    pub counted: Vec<Rc<RefCell<OfSite>>>,
 }
 
 impl Setup {
@@ -473,7 +515,12 @@ impl Setup {
                 before.and_then(|before| before.live.firewalls.iter().position(|old| Arc::ptr_eq(old, judge)).map(|n| &before.watches[n]));
             same.cloned().unwrap_or_else(|| Rc::new(RefCell::new(judge.firewall.worker())))
         });
+        let counted = live.names.iter().map(|name| {
+            let same = before.and_then(|before| Some(&before.counted[before.live.names.iter().position(|old| old == name)?]));
+            same.cloned().unwrap_or_default()
+        });
         Self {
+            counted: counted.collect(),
             groups: groups.collect(),
             others: before.map(|before| before.others.clone()).unwrap_or_default(),
             files: before.map(|before| before.files.clone()).unwrap_or_default(),
@@ -535,7 +582,26 @@ impl Setup {
         (&self.live.stores[number], self.near[number].get_or_init(Near::default))
     }
 
-    /// The group for an address that is written in a request or worked out from it.
+    /// Where the requests of a site are counted. Nothing if nobody wants to know.
+    pub fn numbers(&self, site: &Site) -> Option<&RefCell<OfSite>> {
+        self.ready(&site.area).counted.map(|number| &*self.counted[number])
+    }
+
+    /// Whether anything is counted.
+    pub fn counts(&self) -> bool {
+        !self.counted.is_empty()
+    }
+
+    /// All applications, with the name of the group of each, and whether the configuration has it.
+    pub fn members(&self) -> Vec<(String, Rc<Member>, bool)> {
+        let of_group = |name: &String, group: &Group, is_known: bool| {
+            let members = group.members().iter().map(|member| (name.clone(), member.clone(), is_known));
+            members.collect::<Vec<_>>()
+        };
+        let known = self.config().groups.iter().zip(&self.groups).flat_map(|(about, group)| of_group(&about.name, group, true));
+        known.chain(self.others.borrow().iter().flat_map(|(name, group)| of_group(name, group, false))).collect()
+    }
+
     /// Closes the connections to an application that nobody uses.
     pub fn let_go(&self, name: &str) {
         let others = self.others.borrow();
@@ -543,6 +609,7 @@ impl Setup {
         members.filter(|member| member.name == name).for_each(|member| member.let_go());
     }
 
+    /// The group for an address that is written in a request or worked out from it.
     pub fn other(&self, address: String) -> Option<Rc<Group>> {
         if let Some(number) = self.config().groups.iter().position(|group| group.name == address) {
             return Some(self.groups[number].clone());

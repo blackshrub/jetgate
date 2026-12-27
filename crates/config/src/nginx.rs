@@ -864,6 +864,9 @@ const SET_HEADERS: [&str; 2] = ["proxy_set_header", "grpc_set_header"];
 /// What `daemon on` asks for, and what happens instead.
 pub const STAYS: &str = "\"daemon on\" does nothing: jetgate stays in the foreground. In a service of systemd, write Type=notify";
 
+/// What "api" gives in Angie, and what is there in its place.
+const API: &str = "\"api\" gives JSON in Angie. Here it gives the numbers of jetgate, written for Prometheus and under names of their own";
+
 /// Says in our language what lines outside of every block say.
 pub fn translate_main(lines: &[Line]) -> Translated {
     let (mut translator, mut out) = (Translator::default(), Vec::new());
@@ -2762,7 +2765,12 @@ impl Translator<'_> {
                 }
             }
             "fastcgi_pass" => self.php(level, line, out),
-            _ => out.push(make(line, "metrics", if line.name() == "stub_status" { vec![word(here, "short")] } else { Vec::new() })),
+            name => {
+                if name == "api" {
+                    self.note(line.at(), API);
+                }
+                out.push(make(line, "metrics", if name == "stub_status" { vec![word(here, "short")] } else { Vec::new() }));
+            }
         }
         Self::keep_remarks(line, before, out);
     }

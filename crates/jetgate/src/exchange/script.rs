@@ -3,6 +3,7 @@ use super::{ANSWER_HEAD, Plan, fault::Fault};
 use crate::{
     http::{self, Field, Names, hop_by_hop, write_field},
     known::Known,
+    numbers::Reason,
     part::{Part, Text as Bytes},
     tags,
 };
@@ -231,8 +232,8 @@ impl Records {
     /// Why there is no answer, although the request has ended.
     pub fn why_not(&self) -> Fault {
         match self.is_refused {
-            true => Fault::new(503, "it has no room for another request. Let it run more processes at once"),
-            false => Fault::new(502, "the script ended without an answer. The log of the application may say why"),
+            true => Fault::new(503, "it has no room for another request. Let it run more processes at once", Reason::Closed),
+            false => Fault::new(502, "the script ended without an answer. The log of the application may say why", Reason::Closed),
         }
     }
 

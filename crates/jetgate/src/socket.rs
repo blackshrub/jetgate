@@ -8,6 +8,8 @@ use crate::{
 use io_uring::cqueue;
 use std::{
     cell::{Cell, RefCell},
+    error::Error,
+    fmt,
     future::{Future, poll_fn},
     io::{self, ErrorKind},
     mem,
@@ -457,6 +459,27 @@ pub enum Source<'a> {
     File(RawFd, u64),
 }
 
+/// An error on the side that something comes from.
+#[derive(Debug)]
+struct OfSource(io::Error);
+
+impl fmt::Display for OfSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for OfSource {}
+
+fn of_source(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), OfSource(error))
+}
+
+/// Whether `pump` has failed because of where it takes from. Otherwise it was the side that gets it.
+pub fn is_of_source(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<OfSource>())
+}
+
 /// Moves this much to a connection, or all there is, without taking it out of the kernel. `each` is called whenever something has
 /// moved.
 pub async fn pump(mut from: Source<'_>, to: &Socket, left: &mut Option<u64>, each: impl Fn()) -> io::Result<()> {
@@ -472,7 +495,7 @@ pub async fn pump(mut from: Source<'_>, to: &Socket, left: &mut Option<u64>, eac
             };
             match filled {
                 Ok(0) if left.is_none() => break,
-                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+                Ok(0) => return Err(of_source(ErrorKind::UnexpectedEof.into())),
                 Ok(came) => {
                     inside = came;
                     if let Source::File(_, at) = &mut from {
@@ -485,12 +508,12 @@ pub async fn pump(mut from: Source<'_>, to: &Socket, left: &mut Option<u64>, eac
                         net::uncork(to.descriptor);
                     }
                     match &from {
-                        Source::Socket(socket) => socket.ready(libc::POLLIN | libc::POLLRDHUP).await?,
-                        Source::File(..) => return Err(e),
+                        Source::Socket(socket) => socket.ready(libc::POLLIN | libc::POLLRDHUP).await.map_err(of_source)?,
+                        Source::File(..) => return Err(of_source(e)),
                     }
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(of_source(e)),
             }
         }
         corked = left.is_some_and(|left| left > 0);

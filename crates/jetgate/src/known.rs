@@ -25,6 +25,7 @@ use std::{
     mem,
     net::{IpAddr, SocketAddr},
     rc::Rc,
+    time::Instant,
 };
 use tls::Identity;
 
@@ -81,6 +82,8 @@ pub struct Reply {
     pub size: u64,
     /// Its header lines, if somebody wants to know them.
     pub lines: Vec<u8>,
+    /// When it had the request, if answers are counted.
+    pub since: Option<Instant>,
 }
 
 pub struct Known<'s> {
@@ -149,8 +152,11 @@ pub struct Known<'s> {
     /// Who gets a copy of it, and whether they have it already.
     pub copies: &'s [CopyTo],
     pub is_copied: bool,
-    /// What the store of pages has done for it, in the words that nginx uses.
+    /// What the store of pages has done for it, in the words that nginx uses, and the number of that store.
     pub cache: &'static str,
+    pub store: usize,
+    /// The answer goes on for as long as both sides want.
+    pub is_endless: bool,
     /// What came of the last look at the signature of its link, and what was asked for.
     signed: Cell<Option<(&'s Signed, &'static [u8])>>,
     depth: Cell<u8>,
@@ -351,6 +357,8 @@ impl<'s> Known<'s> {
             copies: &[],
             is_copied: false,
             cache: "",
+            store: 0,
+            is_endless: false,
             signed: Cell::new(None),
             depth: Cell::new(0),
         }
@@ -786,7 +794,7 @@ impl<'s> Known<'s> {
             Value::Answer(name) => return join(values(&self.answer_lines, name.as_bytes()), between(name), out),
             Value::AppHeader(name) => return join(values(&self.reply.lines, name.as_bytes()), between(name), out),
             Value::User => &self.user,
-            Value::RequestSize => return write(out, self.head.len() as u64 + self.body),
+            Value::RequestSize => return write(out, self.size()),
             Value::Id => {
                 let _ = write!(out, "{:032x}", self.id());
                 return;
@@ -848,9 +856,26 @@ impl<'s> Known<'s> {
     pub fn protocol(&self) -> &[u8] {
         &self.head[self.method + self.target + 2..self.places.first() - 2]
     }
+
+    /// How many bytes have come for it.
+    pub fn size(&self) -> u64 {
+        self.head.len() as u64 + self.body
+    }
 }
 
 impl Reply {
+    /// The application has got more of the request just now, so its time begins again.
+    pub fn restart(&mut self) {
+        self.since.iter_mut().for_each(|since| *since = Instant::now());
+    }
+
+    /// Counts what it has answered, if it has.
+    pub fn count(&self) {
+        if let (Some(member), Some(since), 1..) = (&self.member, self.since, self.status) {
+            member.count_answer(self.status, since.elapsed());
+        }
+    }
+
     fn name(&self) -> &str {
         self.member.as_ref().map_or("", |member| &member.name)
     }

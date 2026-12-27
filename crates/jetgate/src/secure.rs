@@ -1,5 +1,5 @@
 //! Which certificate and which rules of TLS hold at which port.
-use crate::clock;
+use crate::{certificates::Troubles, clock};
 use certificates::Answers;
 use config::{
     model::{self, Config, Hosts},
@@ -36,6 +36,8 @@ pub struct Ports {
     lacks: Vec<RwLock<Option<Vec<String>>>>,
     /// What the server says when an issuer of certificates checks its names.
     pub answers: Arc<Answers>,
+    /// What stands in the way of new certificates.
+    pub troubles: Troubles,
     /// What the owner should know.
     pub notes: Vec<String>,
 }
@@ -128,7 +130,10 @@ impl Ports {
         }
         let is_waiting = |site: &model::Site| matches!(site.tls.certificate, model::Certificate::Automatic { .. });
         let lacks = config.sites.iter().map(|site| RwLock::new((!is_waiting(site)).then(Vec::new))).collect();
-        if reader.problems.is_empty() { Ok(Self { ports, rules, lacks, answers, notes: reader.notes }) } else { Err(reader.problems) }
+        if !reader.problems.is_empty() {
+            return Err(reader.problems);
+        }
+        Ok(Self { ports, rules, lacks, answers, troubles: Troubles::default(), notes: reader.notes })
     }
 
     /// What a listener needs, if it speaks TLS.

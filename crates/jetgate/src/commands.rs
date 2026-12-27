@@ -1,5 +1,13 @@
 //! What the command line asks for.
-use crate::{USUAL, control::Server, epoll, fail, handover::Program, keeper, log, net, rights::Rights, setup::Live};
+use crate::{
+    USUAL,
+    control::Server,
+    epoll, fail,
+    handover::Program,
+    keeper, log, net,
+    rights::Rights,
+    setup::{self, Live},
+};
 use config::{
     model::Address,
     report::{self, Checked},
@@ -515,7 +523,9 @@ impl Found {
             seen.borrow_mut().push(at);
             sources.place(at)
         };
+        let open = if is_check { setup::open_numbers(&config) } else { Vec::new() };
         let live = Live::new(config, &self.base, &place, before);
+        self.checked.notes.extend(open.into_iter().map(|at| Problem::note(at, OPEN_NUMBERS)));
         match &live {
             Ok(live) if is_check => {
                 addresses(live, &self.base, &mut wrong);
@@ -534,6 +544,10 @@ impl Found {
         live.ok().filter(|_| self.checked.is_fine())
     }
 }
+
+/// What somebody should know who shows the numbers of the server to everybody.
+const OPEN_NUMBERS: &str = "everybody can read the numbers of the server here, the names of all sites and applications among them. \
+                            To show them to one address only, write \"allow\" with this address and \"deny all\" behind it";
 
 /// Finds out whether there is a place for each address, without opening it.
 fn addresses(live: &Live, base: &Path, wrong: &mut String) {

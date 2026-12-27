@@ -3,7 +3,7 @@ mod files;
 mod list;
 
 pub use files::Files;
-pub use list::list;
+pub use list::{list, numbers};
 
 use crate::{clock, setup::Live};
 use certificates::{Control, Event, Issuer, Settings, Wanted, covers, run};
@@ -36,12 +36,39 @@ struct Order {
     said: String,
 }
 
-/// Why there is no new certificate for a name, and when the next try is.
-type Problems = Mutex<HashMap<String, (String, u64)>>;
+/// What keeps names from having a good certificate, for whoever asks.
+#[derive(Default)]
+pub struct Troubles {
+    /// Why there is no new one for a name, and when the next try is.
+    orders: Mutex<HashMap<String, (String, u64)>>,
+    /// Why the files that somebody else writes cannot be used, by the number of the site.
+    files: Mutex<HashMap<usize, String>>,
+}
+
+impl Troubles {
+    fn of_name(&self, name: &str) -> Option<String> {
+        let orders = self.orders.lock().unwrap_or_else(PoisonError::into_inner);
+        let (why, again) = orders.get(name)?;
+        Some(if *again > 0 { format!("{why} Next try: {}.", clock::date(*again)) } else { why.clone() })
+    }
+
+    fn of_site(&self, site: usize) -> Option<String> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner).get(&site).cloned()
+    }
+
+    fn note_files(&self, sites: &[usize], why: Option<&str>) {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        for &site in sites {
+            match why {
+                Some(why) => _ = files.insert(site, why.to_owned()),
+                None => _ = files.remove(&site),
+            }
+        }
+    }
+}
 
 struct Keeper {
     live: Arc<Live>,
-    problems: Arc<Problems>,
     orders: Vec<Order>,
     /// The order that each name belongs to.
     places: HashMap<String, usize>,
@@ -51,20 +78,12 @@ struct Keeper {
 pub struct Running {
     control: Arc<Control>,
     thread: thread::JoinHandle<()>,
-    problems: Arc<Problems>,
 }
 
 impl Running {
     /// It ends within a second, and nobody has to wait for it.
     pub fn stop(&self) {
         self.control.stop();
-    }
-
-    /// What has gone wrong with the certificate for a name, if it is still so.
-    fn problem(&self, name: &str) -> Option<String> {
-        let problems = self.problems.lock().unwrap_or_else(PoisonError::into_inner);
-        let (why, again) = problems.get(name)?;
-        Some(if *again > 0 { format!("{why} Next try: {}.", clock::date(*again)) } else { why.clone() })
     }
 }
 
@@ -95,7 +114,7 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
             wanted.names.join(", ")
         );
     }
-    let (control, problems) = (Arc::<Control>::default(), keeper.problems.clone());
+    let control = Arc::<Control>::default();
     let settings = settings(control.clone());
     let thread = thread::spawn(move || {
         before.into_iter().for_each(|before| _ = before.thread.join());
@@ -105,7 +124,7 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
         });
         run(&settings, &wanted, &answers, |event| keeper.take(event, false));
     });
-    Some(Running { control, thread, problems })
+    Some(Running { control, thread })
 }
 
 impl Keeper {
@@ -135,13 +154,13 @@ impl Keeper {
                 });
             }
         }
-        Self { live, problems: Arc::default(), orders, places }
+        Self { live, orders, places }
     }
 
     /// Keeps what has gone wrong for whoever asks.
     fn note(&self, names: &[String], why: &str, again: u64) {
-        let mut problems = self.problems.lock().unwrap_or_else(PoisonError::into_inner);
-        problems.extend(names.iter().map(|name| (name.clone(), (why.to_owned(), again))));
+        let mut orders = self.live.ports.troubles.orders.lock().unwrap_or_else(PoisonError::into_inner);
+        orders.extend(names.iter().map(|name| (name.clone(), (why.to_owned(), again))));
     }
 
     /// Has the workers use what is new. At the start nothing is said, because the thread tells all of it once more.
@@ -150,7 +169,8 @@ impl Keeper {
         let Some(&place) = names.iter().find_map(|name| self.places.get(name)) else { return };
         match &event {
             Event::Ready { names, .. } => {
-                self.problems.lock().unwrap_or_else(PoisonError::into_inner).retain(|name, _| !covers(names, name));
+                let orders = &self.live.ports.troubles.orders;
+                orders.lock().unwrap_or_else(PoisonError::into_inner).retain(|name, _| !covers(names, name));
             }
             Event::Failed { names, why, again } => self.note(names, why, *again),
         }

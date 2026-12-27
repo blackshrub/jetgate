@@ -416,6 +416,8 @@ logs in your format. Limits on requests, connections, sizes and time, and access
 before your application sees a byte. `jetgate check` for the configuration, before you start it.
 [Changes and new versions](docs/running.md) while everybody stays connected, over HTTP/3 too: a mistake changes nothing, and if a new
 version falls over, the one before takes its place back by itself.
+[Numbers for Prometheus](docs/metrics.md) in one line: every site, application, cache and certificate, with the reason when an
+application fails.
 
 **In the works, in this order:**
 

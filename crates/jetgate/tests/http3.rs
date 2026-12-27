@@ -755,3 +755,16 @@ fn only_what_is_new_gets_compressed_over_http3_too() {
         (answer.field("content-encoding").to_owned(), answer.body.clone())
     });
 }
+
+#[test]
+fn requests_are_counted_over_http3_too() {
+    for has_ring in [true, false] {
+        let server = two_sites("respond 204\n/numbers {\nmetrics\n}", "respond 200", &[], has_ring);
+        let mut client = Client::new(&server);
+        let page = check_counts("HTTP/3", &mut |path| {
+            let stream = client.get(path);
+            client.answer(stream).clone()
+        });
+        has(&page, &["\njetgate_connections 1\n", "\njetgate_tls_handshakes_total{version=\"TLSv1.3\",resumed=\"no\"} 1\n"]);
+    }
+}

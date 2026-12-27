@@ -14,6 +14,7 @@ use std::{
     },
     path::Path,
     ptr,
+    sync::OnceLock,
 };
 
 /// So many bytes of datagrams may wait for a worker, and as many for the network.
@@ -325,22 +326,23 @@ pub fn expect_connections(count: usize) {
     }
 }
 
-/// The processor cores this process may use.
-pub fn cores() -> Vec<usize> {
+/// The processor cores this process may use. It has to be asked before any thread stays on one of them.
+pub fn cores() -> &'static [usize] {
+    static CORES: OnceLock<Vec<usize>> = OnceLock::new();
     // SAFETY: the set is plain numbers, for which zeros are valid, and its real size is passed.
-    unsafe {
+    CORES.get_or_init(|| unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::sched_getaffinity(0, size_of_val(&set), &raw mut set);
         (0..libc::CPU_SETSIZE as usize).filter(|&core| libc::CPU_ISSET(core, &set)).collect()
-    }
+    })
 }
 
-/// Keeps this thread on one core.
-pub fn stay_on(core: usize) {
+/// Keeps this thread on these cores. A thread begins on those of the one that has started it.
+pub fn stay_on(cores: &[usize]) {
     // SAFETY: as above. If it fails, the scheduler goes on choosing.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(core, &mut set);
+        cores.iter().for_each(|&core| libc::CPU_SET(core, &mut set));
         libc::sched_setaffinity(0, size_of_val(&set), &raw const set);
     }
 }
@@ -383,7 +385,6 @@ pub fn receive(from: RawFd, text: &mut Vec<u8>, most: usize) -> io::Result<usize
     Ok(count)
 }
 
-/// Whether something waits to be received, or the other side has closed.
 /// Whether a connection is over in both directions, or broken.
 pub fn is_broken(socket: RawFd) -> bool {
     let mut look = libc::pollfd { fd: socket, events: 0, revents: 0 };
@@ -392,6 +393,7 @@ pub fn is_broken(socket: RawFd) -> bool {
     found > 0 && look.revents & (libc::POLLERR | libc::POLLHUP) != 0
 }
 
+/// Whether something waits to be received, or the other side has closed.
 pub fn more_has_come(from: RawFd) -> bool {
     let mut byte = 0u8;
     // SAFETY: there is room for the one byte that is asked for.

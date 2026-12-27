@@ -11,7 +11,7 @@ use crate::{
     fail,
     handover::{self, Gift, Line, Older, Program},
     log::{self, Log},
-    memory, net,
+    memory, net, numbers,
     rights::Rights,
     server::{self, MOST_WORKERS, Shared},
     setup::Live,
@@ -190,12 +190,13 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         Err(e) => fail(format_args!("the workers cannot be reached: {e}")),
     };
     let live = Arc::new(live);
+    numbers::note_configuration(true);
     let certificates = certificates::start(live.clone(), &base, None);
     let files = certificates::Files::new(&live, &base);
     let (is_ready, all_ready) = mpsc::channel::<()>();
     for number in 0..workers {
         // With a core for each worker, the scheduler could only put two of them on the same one.
-        let core = (cores.len() == workers).then(|| cores[number]);
+        let core = (cores.len() == workers).then(|| &cores[number..=number]);
         let (live, rights, is_ready) = (live.clone(), rights.clone(), is_ready.clone());
         let work = move || {
             core.into_iter().for_each(net::stay_on);
@@ -434,7 +435,7 @@ impl Keeper {
             "status" => Ok(self.status()),
             "certificates" => {
                 self.files.look(&self.live);
-                certificates::list(&self.live, self.certificates.as_ref(), &self.files, clock::since_1970() / 1000)
+                certificates::list(&self.live, clock::since_1970() / 1000)
             }
             word if word.starts_with("purge ") => Ok(purge::by_name(&self.live.stores, word["purge ".len()..].trim())),
             "restart" => return self.restart(call),
@@ -461,6 +462,7 @@ impl Keeper {
         systemd::say_reloading();
         let result = self.change();
         self.is_refused = result.is_err();
+        numbers::note_configuration(!self.is_refused);
         let (Ok(text) | Err(text)) = &result;
         eprint!("{text}");
         self.notify(&format!("READY=1\nSTATUS={}", self.about()));

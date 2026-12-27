@@ -476,3 +476,20 @@ pub fn check_forms(small: &str, large: &str, ask: &mut dyn FnMut(&str, &str, &st
         assert!(answer.is_over && answer.body.is_empty(), "{path}");
     }
 }
+
+/// Checks that requests over HTTP/2 or HTTP/3 are counted like all others. The site answers with 204, and with its numbers at `/numbers`.
+#[track_caller]
+pub fn check_counts(protocol: &str, get: &mut dyn FnMut(&str) -> Answer) -> String {
+    (0..3).for_each(|_| assert_eq!(get("/").status(), "204"));
+    let start = Instant::now();
+    loop {
+        let answer = get("/numbers");
+        assert_eq!((answer.status(), answer.field("cache-control")), ("200", "no-store"));
+        let page = String::from_utf8(answer.body).unwrap();
+        if page.contains(&format!(",protocol=\"{protocol}\",code=\"204\"}} 3\n")) {
+            return page;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{page}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}

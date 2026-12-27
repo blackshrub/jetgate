@@ -577,3 +577,15 @@ fn only_what_is_new_gets_compressed_over_http2_too() {
         (answer.field("content-encoding").to_owned(), answer.body.clone())
     });
 }
+
+#[test]
+fn requests_are_counted_over_http2_too() {
+    let server = Server::answering("respond 204\n/numbers {\nmetrics\n}", None);
+    let mut client = Client::new(&server);
+    let page = check_counts("HTTP/2", &mut |path| {
+        let stream = client.get(path);
+        client.answer(stream).clone()
+    });
+    // All of them share one connection.
+    has(&page, &["\njetgate_connections 1\n", "\njetgate_connections_total 1\n"]);
+}

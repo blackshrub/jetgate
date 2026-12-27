@@ -1,5 +1,5 @@
 //! What goes wrong with an application: the status that the visitor gets, and the line in the log that says why.
-use crate::{clock, known::Known, rights};
+use crate::{clock, known::Known, numbers::Reason, rights};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -20,11 +20,18 @@ pub struct Fault {
     pub status: u16,
     /// Empty if there was one, and only another application may have a better one.
     why: Cow<'static, str>,
+    /// What it is counted as. Nothing if the application cannot help it.
+    reason: Option<Reason>,
 }
 
 impl Fault {
-    pub fn new(status: u16, why: impl Into<Cow<'static, str>>) -> Self {
-        Self { status, why: why.into() }
+    pub fn new(status: u16, why: impl Into<Cow<'static, str>>, reason: Reason) -> Self {
+        Self { status, why: why.into(), reason: Some(reason) }
+    }
+
+    /// The visitor has not sent what belongs to the request.
+    pub fn of_client(status: u16) -> Self {
+        Self { status, why: "".into(), reason: None }
     }
 
     /// Nobody could be reached.
@@ -40,22 +47,23 @@ impl Fault {
             }
             _ => format!("it cannot be reached: {e}").into(),
         };
-        Self::new(super::status_of(e), why)
+        Self::new(super::status_of(e), why, Reason::Unreachable)
     }
 
     /// It was reached, but then nothing came.
     pub fn silent(e: &io::Error, time: Duration) -> Self {
         match e.kind() {
             ErrorKind::TimedOut => {
-                Self::new(504, format!("no answer within {}. If it needs longer, write: timeout answer {}", said(time), said(time * 5)))
+                let why = format!("no answer within {}. If it needs longer, write: timeout answer {}", said(time), said(time * 5));
+                Self::new(504, why, Reason::Timeout)
             }
             ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => Self::closed(),
-            _ => Self::new(502, format!("the connection broke before there was an answer: {e}")),
+            _ => Self::new(502, format!("the connection broke before there was an answer: {e}"), Reason::Closed),
         }
     }
 
     pub fn closed() -> Self {
-        Self::new(502, CLOSED)
+        Self::new(502, CLOSED, Reason::Closed)
     }
 
     /// What came is not what the configuration says. Applications that speak FastCGI have a name of their own there.
@@ -64,16 +72,35 @@ impl Fault {
             true => "the answer is not FastCGI. If it speaks HTTP, write \"app\" in front of its address",
             false => "the answer is not HTTP. If it speaks FastCGI, as PHP-FPM does, write \"php\" in front of its address",
         };
-        Self::new(502, why)
+        Self::new(502, why, Reason::Invalid)
     }
 
-    /// Writes down why, with the request that has shown it.
+    /// Counts it, and writes down why, with the request that has shown it.
     pub fn log(&self, known: &Known) {
-        let Some(member) = known.reply.member.as_ref().filter(|_| !self.why.is_empty()) else { return };
+        let Some(member) = &known.reply.member else { return };
+        self.reason.into_iter().for_each(|reason| member.count_failure(reason));
+        if self.why.is_empty() {
+            return;
+        }
         let is_misled = self.why == CLOSED && known.area.fcgi().is_none() && is_like_php(&member.name);
         let hint = if is_misled { ". PHP-FPM does so if it is asked in HTTP: write \"php\" instead of \"app\"" } else { "" };
         say(format!("{}: {}{hint}", member.name, self.why), known);
     }
+}
+
+/// Counts an answer that has broken off, and writes down why. The visitor sees at most that something is missing.
+pub fn cut(known: &Known, e: &io::Error) {
+    let Some(member) = &known.reply.member else { return };
+    member.count_failure(Reason::Cut);
+    let why: Cow<'static, str> = match e.kind() {
+        ErrorKind::TimedOut => "it stopped in the middle of its answer, and nothing more came for a long time".into(),
+        ErrorKind::InvalidData => "the body of its answer is not written as HTTP has it, so nobody knows where it ends".into(),
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => {
+            "it closed the connection in the middle of its answer. The log of the application may say why".into()
+        }
+        _ => format!("the connection broke in the middle of its answer: {e}").into(),
+    };
+    say(format!("{}: {why}", member.name), known);
 }
 
 /// Writes a line into the log, with the request that it is about. The same one comes once a minute at most.

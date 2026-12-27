@@ -76,13 +76,8 @@ impl Files {
                 }
                 group.wrong = Some((why, is_said || !is_new));
             }
+            live.ports.troubles.note_files(&group.sites, group.wrong.as_ref().map(|(why, _)| &**why));
         }
-    }
-
-    /// Why the files of a site cannot be used as they are now.
-    pub fn problem(&self, site: usize) -> Option<&str> {
-        let group = self.groups.iter().find(|group| group.sites.contains(&site))?;
-        group.wrong.as_ref().map(|(why, _)| &**why)
     }
 }
 

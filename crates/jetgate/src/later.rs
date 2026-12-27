@@ -1,4 +1,5 @@
 //! Work that can wait, and that nobody else should notice.
+use crate::net;
 use std::{
     sync::{OnceLock, mpsc},
     thread,
@@ -31,6 +32,8 @@ impl Later {
         let (sender, jobs) = mpsc::sync_channel::<Job>(MOST);
         let nice = self.nice;
         let work = move || {
+            // A worker has started it, which may have a core of its own that it needs for its visitors.
+            net::stay_on(net::cores());
             // SAFETY: this only changes how often this thread gets a processor.
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
             jobs.into_iter().for_each(|job| job());

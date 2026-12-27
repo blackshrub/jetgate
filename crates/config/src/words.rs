@@ -43,7 +43,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Sends visitors to another address, with 301 or the number before it.",
     ),
     ("respond", Anywhere, "respond 404 \"Nothing here\"\nrespond 204", "Answers with a number, and a text if there is one."),
-    ("metrics", Anywhere, "metrics\nmetrics short", "Answers with the numbers of the server."),
+    (
+        "metrics",
+        Anywhere,
+        "metrics\nmetrics short",
+        "Answers with the numbers of the server for Prometheus, or with the few that nginx has. Only this machine may read them, unless \
+         \"allow\" or a login says who else.",
+    ),
     (
         "purge",
         Anywhere,

@@ -1,5 +1,4 @@
 //! What `jetgate certificates` shows.
-use super::{Files, Running};
 use crate::setup::Live;
 use certificates::{Certificate, covers, day};
 use config::{model, report::count};
@@ -35,8 +34,7 @@ pub fn names(live: &Live) -> BTreeMap<usize, BTreeSet<String>> {
     all
 }
 
-/// The certificates in use. It is an error if somebody has to do something about one of them.
-pub fn list(live: &Live, running: Option<&Running>, files: &Files, now: u64) -> Result<String, String> {
+fn rows(live: &Live, now: u64) -> BTreeSet<Row> {
     let mut rows = BTreeSet::new();
     for (site, mut names) in names(live) {
         let shown: Vec<_> = live.ports.shown(site).iter().map(|one| Certificate::read(one)).collect();
@@ -56,9 +54,27 @@ pub fn list(live: &Live, running: Option<&Running>, files: &Files, now: u64) -> 
             let fitting = shown.iter().enumerate().filter_map(|(at, one)| Some((at, one.as_ref()?)));
             let found = fitting.filter(|(_, one)| covers(&one.names, &name)).min_by_key(|(_, one)| one.until);
             let path = paths.get(found.map_or(0, |(at, _)| at));
-            rows.insert(row(name, found.map(|(_, one)| one), path, running, files.problem(site), now));
+            let troubles = &live.ports.troubles;
+            let known = if path.is_some() { troubles.of_site(site) } else { troubles.of_name(&name) };
+            rows.insert(row(name, found.map(|(_, one)| one), path, known, now));
         }
     }
+    rows
+}
+
+/// When the certificate for each name ends, if there is one, and whether something is wrong with it. Of a name that several sites have,
+/// the first end counts.
+pub fn numbers(live: &Live, now: u64) -> BTreeMap<String, (Option<u64>, bool)> {
+    let mut all = BTreeMap::new();
+    for Row { until, name, trouble, .. } in rows(live, now) {
+        all.entry(name).or_insert((until, false)).1 |= trouble.is_some();
+    }
+    all
+}
+
+/// The certificates in use. It is an error if somebody has to do something about one of them.
+pub fn list(live: &Live, now: u64) -> Result<String, String> {
+    let rows = rows(live, now);
     let width = rows.iter().map(|row| row.name.chars().count()).max().unwrap_or_default().max(4);
     let mut out = format!("  {:<width$}  Days  Good until  Renewed\n", "Name");
     let mut troubles = Vec::<(&str, Vec<&str>)>::new();
@@ -80,11 +96,12 @@ pub fn list(live: &Live, running: Option<&Running>, files: &Files, now: u64) -> 
     }
 }
 
-fn row(name: String, found: Option<&Certificate>, path: Option<&String>, running: Option<&Running>, wrong: Option<&str>, now: u64) -> Row {
+/// `path` is where somebody else puts the certificate, and `trouble` what has gone wrong with getting a new one.
+fn row(name: String, found: Option<&Certificate>, path: Option<&String>, mut trouble: Option<String>, now: u64) -> Row {
     let own = path.map(|path| format!("not by jetgate, in {path}"));
     let by = own.unwrap_or_else(|| found.map_or("by jetgate".to_owned(), |one| format!("by jetgate, about {}", day(one.renewal()))));
-    let mut trouble = path.map_or_else(|| running.and_then(|running| running.problem(&name)), |_| wrong.map(str::to_owned));
-    let is_bad = wrong.is_some() || found.is_none_or(|one| one.is_ending(now));
+    let is_wrong = path.is_some() && trouble.is_some();
+    let is_bad = is_wrong || found.is_none_or(|one| one.is_ending(now));
     if trouble.is_none() && is_bad {
         let more = "See how jetgate can do that by itself with: jetgate words certificate";
         trouble = Some(match (found, path) {
