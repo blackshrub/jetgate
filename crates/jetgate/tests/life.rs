@@ -516,7 +516,7 @@ fn nobody_notices_that_another_server_takes_over() {
         drop((tunnel, heard));
         // Whoever has started the first one can still talk to it.
         wait_until("somebody small stands in", || threads(first) == Some(1));
-        assert!(!server.say("status").1.contains("the server before this one"));
+        wait_until("the new one knows it", || !server.say("status").1.contains("the server before this one"));
         server.write(&site("three", &application));
         assert_eq!(unsafe { libc::kill(first as i32, libc::SIGHUP) }, 0);
         wait_until("the change", || server.get("/").1 == b"three");

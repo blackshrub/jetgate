@@ -248,7 +248,7 @@ CASES = (
 def inspection(w):
     turn, count = 3.4, len(CASES)
     whole, part = turn * count, 100 / count
-    style = f".c{{opacity:0;animation:c {whole:g}s linear infinite}}@keyframes c{{0%,{part - 0.6:.1f}%{{opacity:1}}{part:.1f}%,99.4%{{opacity:0}}100%{{opacity:1}}}}"
+    style = f".c{{opacity:0;animation:c {whole:g}s linear infinite}}@keyframes c{{0%,{part - 0.01:.2f}%{{opacity:1}}{part:.2f}%,99.99%{{opacity:0}}100%{{opacity:1}}}}"
     style += f".g{{transform-box:fill-box;transform-origin:0 0;animation:g {whole:g}s cubic-bezier(.2,.7,.2,1) infinite}}@keyframes g{{0%{{transform:scaleX(0)}}{part * 0.3:.1f}%,100%{{transform:scaleX(1)}}}}"
     style += "@media(prefers-reduced-motion:reduce){.c{opacity:0!important;animation:none!important}.c1{opacity:1!important}.g{animation:none!important}}"
     wide = w == WIDE
