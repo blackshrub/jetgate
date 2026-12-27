@@ -5,7 +5,8 @@ use regex_automata::{
     Input,
     hybrid::dfa::DFA,
     meta::{Cache, Config, Regex},
-    util::{iter::Searcher, syntax},
+    nfa::thompson::{NFA, State},
+    util::{iter::Searcher, look, syntax},
 };
 use regex_syntax::{
     ParserBuilder,
@@ -548,6 +549,52 @@ pub fn names_untidy(pattern: &str) -> bool {
     syntax::parse_with(&translate(pattern.as_bytes()), &syntax()).map_or(true, |hir| edges(&hir).is_untidy)
 }
 
+/// Whether a pattern fits any address once that is decoded and tidied. `%2e`, `//` and `/../` fit none: they are only about how it was
+/// typed. A pattern that cannot be read here counts as one that fits.
+pub fn fits_tidy(pattern: &str) -> bool {
+    let config = NFA::config().nfa_size_limit(Some(64 << 20));
+    let nfa = NFA::compiler().configure(config).syntax(syntax()).build(&translate(pattern.as_bytes()));
+    let Ok(nfa) = nfa else { return true };
+    // Every way through the pattern, with the end of the address so far, and whether the pattern wants nothing more to follow.
+    let mut open = vec![(nfa.start_unanchored(), *b"^^^", false)];
+    let mut seen = HashSet::new();
+    while let Some(way @ (id, end, is_over)) = open.pop() {
+        if !seen.insert(way) {
+            continue;
+        }
+        let follow = |sign: u8| match nfa.state(id) {
+            State::ByteRange { trans } => trans.matches_byte(sign).then_some(trans.next),
+            State::Sparse(ways) => ways.matches_byte(sign),
+            State::Dense(ways) => ways.matches_byte(sign),
+            _ => None,
+        };
+        match nfa.state(id) {
+            State::Match { .. } if !is_over || !(end.ends_with(b"/.") || end == *b"/..") => return true,
+            State::Look { look: look::Look::Start, .. } if end != *b"^^^" => {}
+            State::Look { look: side, next } => open.push((*next, end, is_over || *side == look::Look::End)),
+            State::Capture { next, .. } => open.push((*next, end, is_over)),
+            State::Union { alternates } => open.extend(alternates.iter().map(|next| (*next, end, is_over))),
+            State::BinaryUnion { alt1, alt2 } => open.extend([*alt1, *alt2].map(|next| (next, end, is_over))),
+            _ if is_over => {}
+            _ => open.extend((0..=255).filter_map(|sign| Some((follow(sign)?, tidy_end(end, sign)?, false)))),
+        }
+    }
+    false
+}
+
+/// The last three signs of a tidy address after one more: `^` stands for one that is not there yet, `0` for all that can follow `%`,
+/// `x` for the others. None if no tidy address goes on like that.
+fn tidy_end(end: [u8; 3], sign: u8) -> Option<[u8; 3]> {
+    let sign = match sign {
+        b'/' | b'.' | b'%' => sign,
+        _ if sign.is_ascii_hexdigit() => b'0',
+        _ => b'x',
+    };
+    let all = [end[0], end[1], end[2], sign];
+    let is_typed = [&b"//"[..], b"/./", b"/../", b"%00"].iter().any(|part| all.ends_with(part));
+    (!is_typed && (end[2] != b'^' || sign == b'/')).then_some([end[1], end[2], sign])
+}
+
 /// Which signs a pattern can begin and end with, as far as they matter in an address.
 #[derive(Clone, Copy, Default)]
 struct Edges {
@@ -680,6 +727,18 @@ mod tests {
             r"^/user/[0-9]+/\w+",
         ] {
             assert!(!names_untidy(pattern), "{pattern}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_can_fit_no_address_that_is_tidy() {
+        for pattern in
+            ["%2e", "%2[EF]", "(%2e|%2f)", "%[0-9a-f]{2}", "//", "//+", "/+/", r"/\./", r"/\.\.?/", r"(^|/)\.\.(/|$)", "(//|%2e)x"]
+        {
+            assert!(!fits_tidy(pattern), "{pattern}");
+        }
+        for pattern in [r"[\w.-]+", "%", "100%$", "%2e?", r"\.\.", "/../", "(/|x)/", "(//|x)", "^/private", "(?!x)y"] {
+            assert!(fits_tidy(pattern), "{pattern}");
         }
     }
 

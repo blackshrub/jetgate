@@ -6,7 +6,7 @@ use crate::{
     tree::write,
     value::{plain, value},
 };
-use firewall::pattern::names_untidy;
+use firewall::pattern::{fits_tidy, names_untidy};
 
 const NAMES: &str = " setenvif setenvifnocase browsermatch browsermatchnocase setenv unsetenv passenv ";
 
@@ -452,8 +452,18 @@ impl<'a> Sites<'a> {
         let name = seen.to_ascii_lowercase();
         let shown = self.shown(mark.line);
         let is_name = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
-        if name == "request_uri" && !mark.is_inside && test(mark.line).is_some_and(|(_, pattern)| names_untidy(&pattern.text)) {
+        let untidy = test(mark.line).filter(|(_, pattern)| name == "request_uri" && names_untidy(&pattern.text));
+        if untidy.is_some() && !mark.is_inside {
             return Some(self.typed(&mark.line.words[0]));
+        }
+        if untidy.is_some_and(|(_, pattern)| !fits_tidy(&pattern.text)) {
+            let text = format!(
+                "\"{shown}\" goes by how an address was typed, and in a section the address is already decoded and tidied, \
+                 so this line never fits and keeps out nobody"
+            );
+            let fix = format!("Write it outside of all sections, where the address counts as it was typed: {shown}");
+            self.once(mark.line.at(), text, Some(&fix));
+            return None;
         }
         self.asks |= name == "request_uri";
         let ours = match &*name {

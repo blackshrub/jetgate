@@ -21,10 +21,16 @@ use marks::Asker;
 /// Whoever translates one of these names takes it out of here.
 const LATER: &[(&str, &[&str])] = &[
     (
+        "It can decide who may see what, so nothing goes on without it. jetgate has a line for that: if {method} is POST { deny all }",
+        &["Limit"],
+    ),
+    (
+        "It can decide who may see what, so nothing goes on without it. jetgate has a line for that: except GET { deny all }",
+        &["LimitExcept"],
+    ),
+    (
         "It can decide who may see what, so nothing goes on without it",
         &[
-            "Limit",
-            "LimitExcept",
             "If",
             "ElseIf",
             "Else",

@@ -344,6 +344,16 @@ fn a_variable_of_apache_decides_who_gets_in() {
         ("Location /club", one("127.0.0.1"), &[("/club/a.txt", "", "200")]),
         ("Location /club", both("127.0.0.1"), &[("/club/a.txt", bad, "403"), ("/club/a.txt", "", "200")]),
         ("Location /club", both("192.0.2.7"), &[("/club/a.txt", "", "403")]),
+        (
+            "Location /club",
+            "<RequireAny>\nRequire ip 192.0.2.7\nRequire env good\n</RequireAny>".to_owned(),
+            &[("/club/a.txt", "", "403"), ("/club/a.txt", key, "200")],
+        ),
+        (
+            "Location /club",
+            "<RequireAll>\nRequire all granted\n<RequireNone>\nRequire env bad\n</RequireNone>\n</RequireAll>".to_owned(),
+            &[("/club/a.txt", bad, "403"), ("/club/a.txt", "", "200")],
+        ),
         ("Location /club", "Order deny,allow\nDeny from 127.0.0.0/8\nAllow from 127.0.0.1".to_owned(), &[("/club/a.txt", "", "200")]),
         ("Location /club", "Order deny,allow\nDeny from 127.0.0.0/8\nAllow from 127.0.0.9".to_owned(), &[("/club/a.txt", "", "403")]),
         // Apache comes to `SetEnv` too late.

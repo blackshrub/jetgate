@@ -639,14 +639,32 @@ fn a_pattern_about_the_typing_goes_by_the_address_as_it_was_typed() {
     ] {
         assert!(text.contains(part), "{part}\n{text}");
     }
-    // In a section Apache looks at the tidy one, whatever the pattern is.
-    let (text, _) = said("apache-typed-inside", &site(&format!("<Location /x>\nSetEnvIf Request_URI %2e bad\n{door}")));
-    assert!(text.contains("map {bad} from {asked} {\n    ~ %2e 1\n}\n") && !text.contains("{typed}"), "{text}");
+    // In a section Apache looks at the tidy one, and this pattern can fit that as well.
+    let (text, _) = said("apache-typed-inside", &site(&format!("<Location /x>\nSetEnvIf Request_URI [\\w.-]+ bad\n{door}")));
+    assert!(text.contains("map {bad} from {asked} {\n    ~ [\\w.-]+ 1\n}\n") && !text.contains("{typed}"), "{text}");
 }
 
 #[test]
 fn rules_that_would_leave_a_folder_open_are_refused() {
     let cases = [
+        (
+            "<Location /x>\nSetEnvIf Request_URI %2e bad\nOrder allow,deny\nAllow from all\nDeny from env=bad\n</Location>",
+            ":6:1: \"SetEnvIf Request_URI %2e bad\" goes by how an address was typed, and in a section the address is already decoded and tidied, so this line never fits and keeps out nobody\n  \
+             6 | SetEnvIf Request_URI %2e bad\n    | ^^^^^^^^\n  \
+             Write it outside of all sections, where the address counts as it was typed: SetEnvIf Request_URI %2e bad\n",
+        ),
+        (
+            "<Directory /var/www/x>\n<Limit POST>\nRequire all denied\n</Limit>\n</Directory>",
+            ":6:2: this version cannot translate \"<Limit POST>\" yet\n  \
+             6 | <Limit POST>\n    |  ^^^^^\n  \
+             It can decide who may see what, so nothing goes on without it. jetgate has a line for that: if {method} is POST { deny all }. Write the sites in our own language for now. See all words with: jetgate words\n",
+        ),
+        (
+            "<Directory /var/www/x>\n<LimitExcept GET>\nRequire all denied\n</LimitExcept>\n</Directory>",
+            ":6:2: this version cannot translate \"<LimitExcept GET>\" yet\n  \
+             6 | <LimitExcept GET>\n    |  ^^^^^^^^^^^\n  \
+             It can decide who may see what, so nothing goes on without it. jetgate has a line for that: except GET { deny all }. Write the sites in our own language for now. See all words with: jetgate words\n",
+        ),
         (
             "SetEnv bad 1\n<Location /x>\n<RequireAll>\nRequire all granted\nRequire not env bad\n</RequireAll>\n</Location>",
             ":9:1: \"Require not env bad\" should keep somebody out, but Apache fills in SetEnv only after it has decided who gets in, so it keeps out nobody\n  \
