@@ -95,6 +95,12 @@ fn run(server: &Server, words: &[&str]) -> (i32, String) {
     (run.status.code().unwrap(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
 }
 
+/// How many requests are under way for each application, as scripts read it.
+fn counted(server: &Server) -> Vec<u32> {
+    let all = run(server, &["apps", "--json"]).1;
+    all.split("\"requests\":").skip(1).map(|rest| rest.split('}').next().unwrap().parse().unwrap()).collect()
+}
+
 /// The ports of the applications that have answered so many requests, each on a connection of its own.
 fn who(server: &Server, count: usize) -> Vec<String> {
     let mut all: Vec<String> = (0..count).map(|_| String::from_utf8(server.get("/").1).unwrap()).collect();
@@ -209,6 +215,47 @@ fn one_that_is_paused_finishes_what_it_has_begun() {
         let (code, said) = run(&server, &["resume", &first.address(), "--wait"]);
         has(&said, &[&format!("{} gets requests again.", first.address()), "It is well."]);
         assert_eq!((code, who(&server, 6)), (0, vec![first.port()]));
+    }
+}
+
+#[test]
+fn what_the_server_before_still_works_on_is_counted() {
+    for has_ring in [true, false] {
+        let (first, second) = (Backend::new(), Backend::new());
+        let state = State::new();
+        let mut server = state.launch(&site(&format!("{}\n{} backup", first.address(), second.address())), has_ring);
+        let mut slow = server.connect();
+        slow.write_all(request("/slow", "Connection: close\r\n").as_bytes()).unwrap();
+        let mut socket = server.connect();
+        socket.write_all(request("/upgrade", "Connection: Upgrade\r\nUpgrade: websocket\r\n").as_bytes()).unwrap();
+        until("it has not got both", || first.origin.count("/slow") + first.origin.count("/upgrade") == 2);
+        until("they are not counted", || counted(&server) == [2, 0]);
+
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        // Whoever has said "restart" does not have to wait for the right number.
+        assert_eq!(counted(&server), [2, 0]);
+        let mut own = server.connect();
+        own.write_all(request("/slow", "Connection: close\r\n").as_bytes()).unwrap();
+        until("the one of the new server is not counted", || counted(&server) == [3, 0]);
+        let list = run(&server, &["apps"]).1;
+        let row = list.lines().find(|line| line.contains(&first.address())).unwrap();
+        assert_eq!(row.split_whitespace().collect::<Vec<_>>(), [&first.address(), "shop", "well", "3"], "{list}");
+        // It stays right while the server before has not said yet that it has heard of this.
+        assert_eq!(run(&server, &["pause", &first.port()]).0, 0);
+        assert_eq!(counted(&server), [3, 0]);
+
+        first.is_free.store(1, SeqCst);
+        for stream in [&mut slow, &mut own] {
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            has(&answer, &["HTTP/1.1 200", &first.port()]);
+        }
+        until("only the connection that stays is left", || counted(&server) == [1, 0]);
+        drop(socket);
+        until("nothing is left", || counted(&server) == [0, 0]);
+        let (code, said) = run(&server, &["pause", &first.port(), "--wait", "10s"]);
+        assert_eq!(code, 0, "{said}");
     }
 }
 

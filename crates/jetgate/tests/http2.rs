@@ -476,6 +476,45 @@ fn websockets_open_over_http2() {
 }
 
 #[test]
+fn a_tunnel_over_http2_ends_soon_when_only_one_side_is_done() {
+    for has_ring in [true, false] {
+        let (origin, notes) = common::origin::switcher();
+        let lines = common::origin::half_closed(&origin);
+        let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
+        let server = Server::begin(&config, &[], has_ring);
+        let mut client = Client::new(&server);
+        let open = |client: &mut Client, path| {
+            let fields = [
+                (":method", "CONNECT"),
+                (":protocol", "websocket"),
+                (":scheme", "http"),
+                (":authority", "example.org"),
+                (":path", path),
+                ("sec-websocket-version", "13"),
+            ];
+            client.start(&fields, false)
+        };
+        // Once the application is done, nothing more can come in this stream, and nobody has to wait.
+        let stream = open(&mut client, "/ends");
+        assert_eq!(client.answer(stream).body, b"HI");
+        notes.wait("/ends");
+        // The visitor is done, and the application does not react.
+        let start = std::time::Instant::now();
+        let stream = open(&mut client, "/stays");
+        client.until(|client| client.answers[&stream].body == b"HI");
+        client.data(stream, b"", true);
+        assert!(client.answer(stream).reset.is_some());
+        let time = start.elapsed().as_millis();
+        assert!((500..5000).contains(&time), "{time} ms");
+        // As long as the other side speaks, it may finish.
+        let stream = open(&mut client, "/counts");
+        client.data(stream, b"", true);
+        let answer = client.answer(stream);
+        assert_eq!((&answer.body[..], answer.reset), (&b"HI0123456789"[..], None));
+    }
+}
+
+#[test]
 fn files_come_over_http2() {
     let text = "0123456789".repeat(50_000);
     let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n";

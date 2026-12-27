@@ -268,8 +268,13 @@ impl End for Client {
         self.send(part, false).await
     }
 
-    async fn close(&self) -> io::Result<()> {
-        self.send(Part::EMPTY, true).await
+    async fn close(&self) -> io::Result<bool> {
+        // An answer that is complete ends its stream in both directions.
+        self.send(Part::EMPTY, true).await.map(|()| false)
+    }
+
+    fn hurry(&self, time: Duration) {
+        self.patience.set(time);
     }
 }
 

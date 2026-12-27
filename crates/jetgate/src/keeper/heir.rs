@@ -10,7 +10,7 @@ use crate::{
 use config::report::count;
 use std::{
     collections::BTreeMap,
-    io, ptr,
+    io, mem, ptr,
     time::{Duration, Instant},
 };
 
@@ -50,7 +50,7 @@ pub(super) struct Heir {
     pub has_to_reopen: bool,
     /// How many visitors it knows to be left here.
     told: usize,
-    /// How many requests it knows to be under way here for each application that is paused.
+    /// How many requests it knows to be under way here: for each address that is paused, and for each address in a group.
     pub told_busy: BTreeMap<String, u32>,
 }
 
@@ -184,8 +184,12 @@ impl Keeper {
             // It hears commands from now on, or another one has taken over from it.
             ("now", _) => {
                 heir.number = rest.parse().unwrap_or(heir.number);
-                heir.told_busy.clear();
-                heir.calls.drain(..).for_each(|call| call.answer(&Ok(heir.news.clone())));
+                // Another one may listen now, so all of it is said once more.
+                heir.told_busy.values_mut().for_each(|told| *told = u32::MAX);
+                let (calls, news) = (mem::take(&mut heir.calls), heir.news.clone());
+                // Whoever has waited for the restart, and asks the new server next, finds these requests counted there.
+                self.tell_busy();
+                calls.into_iter().for_each(|call| call.answer(&Ok(news.clone())));
             }
             ("reopen", _) => _ = self.reopen(),
             ("pause" | "resume", _) => self.follow_pause(rest, word == "pause"),

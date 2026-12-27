@@ -67,7 +67,7 @@ const LARGE: u64 = 20 * 1024;
 const TOGETHER: usize = 128 * 1024;
 const SOON: Duration = Duration::from_millis(2);
 
-/// How long a connection that no longer speaks HTTP may at least be silent.
+/// How long a connection that no longer speaks HTTP may at least be silent, as long as neither side is done.
 const SILENCE: Duration = Duration::from_secs(300);
 /// An application that names a file for us to send says with these headers how it is to be sent.
 const WITH_A_FILE: [&[u8]; 5] = [b"content-type", b"content-disposition", b"set-cookie", b"cache-control", b"expires"];
@@ -1703,7 +1703,8 @@ async fn deliver<'s>(
     let Answer { mut sender, body, reusable, upgrades, is_watched, records, ahead, learner, .. } = answer;
     if upgrades {
         let head = sender.head.take().unwrap_or_else(Text::new);
-        Reused::new(tunnel(client, head, part, &link, time.max(SILENCE))).await?;
+        let times = (time.max(SILENCE), plan.settings().times.half_closed);
+        Reused::new(tunnel(client, head, part, &link, times)).await?;
         return Ok(None);
     }
     let rest = match (records, body) {
@@ -1905,17 +1906,18 @@ fn broken<'s>(plan: &mut Plan<'s>, app: &'s App, error: &io::Error) -> Next<'s> 
     plan.failed(app, status_of(error))
 }
 
-/// Passes on everything in both directions until one side ends the connection.
-async fn tunnel(client: &mut Client<'_>, head: Text, first: Part, link: &Socket, silence: Duration) -> io::Result<()> {
+/// Passes on everything in both directions until both sides are done, or nothing has come for too long. The second time counts once one
+/// side is done.
+async fn tunnel(client: &mut Client<'_>, head: Text, first: Part, link: &Socket, times: (Duration, Duration)) -> io::Result<()> {
     match client {
         Client::One(client) => {
             let held = client.start_tunnel(head, first).await?;
             link.send(held, false).await?;
-            pump_both(&client.socket, link, silence).await
+            pump_both(&client.socket, link, times).await
         }
         Client::Many(client) => {
-            client.start_tunnel(head, first, silence).await?;
-            pump_both(*client, link, silence).await
+            client.start_tunnel(head, first, times.0).await?;
+            pump_both(*client, link, times).await
         }
         Client::Nobody | Client::Aside(_) => Ok(()),
     }

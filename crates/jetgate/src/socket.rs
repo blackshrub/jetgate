@@ -635,8 +635,10 @@ pub trait End {
     /// What comes in next, or nothing once the other side is done.
     async fn next(&self) -> io::Result<Part>;
     async fn pass(&self, part: Part) -> io::Result<()>;
-    /// Nothing follows.
-    async fn close(&self) -> io::Result<()>;
+    /// Nothing follows. Returns whether something may still come from there.
+    async fn close(&self) -> io::Result<bool>;
+    /// From now on it has only so much time to take a part.
+    fn hurry(&self, _time: Duration) {}
 }
 
 impl End for Socket {
@@ -648,40 +650,54 @@ impl End for Socket {
         self.send(part, false).await
     }
 
-    async fn close(&self) -> io::Result<()> {
+    async fn close(&self) -> io::Result<bool> {
         self.finish().await?;
         self.end();
-        Ok(())
+        Ok(true)
     }
 }
 
-/// Passes on what comes in at one end until its other side is done. Both directions count as life.
-async fn pass_on(from: &impl End, to: &impl End, silence: Duration) -> io::Result<()> {
+/// Passes on what comes in at one end until its other side is done. Both directions count as life. Returns whether the other direction
+/// may go on after that.
+async fn pass_on(from: &impl End, to: &impl End, silence: &Cell<Duration>, after: Duration, is_passing: &Cell<bool>) -> io::Result<bool> {
     loop {
         let part = from.next().await?;
-        here().limit(silence);
         if part.is_empty() {
+            // The other side may finish what it has to say. One that does not answer any more, like a phone that sleeps, would hold the
+            // connection for as long as two sides that are well may be silent.
+            silence.set(after);
+            from.hurry(after);
+            to.hurry(after);
+            here().limit(after);
             return to.close().await;
         }
+        here().limit(silence.get());
+        is_passing.set(true);
         to.pass(part).await?;
+        is_passing.set(false);
     }
 }
 
-/// Connects two ends with each other until both sides are done, or nothing has come for this long.
-pub async fn pump_both(a: &impl End, b: &impl End, silence: Duration) -> io::Result<()> {
-    here().limit(silence);
-    let (mut there, mut back) = (pin!(pass_on(a, b, silence)), pin!(pass_on(b, a, silence)));
+/// Connects two ends with each other until both sides are done, or nothing has come for the first of these times. Once one side is done,
+/// the second one counts.
+pub async fn pump_both(a: &impl End, b: &impl End, times: (Duration, Duration)) -> io::Result<()> {
+    here().limit(times.0);
+    let silence = Cell::new(times.0);
+    let (to_b, to_a) = (Cell::new(false), Cell::new(false));
+    let mut there = pin!(pass_on(a, b, &silence, times.1, &to_b));
+    let mut back = pin!(pass_on(b, a, &silence, times.1, &to_a));
+    // Whether a direction is done, and whether nothing more can come in it. What is on its way then still arrives.
     let (mut there_done, mut back_done) = (false, false);
+    let (mut there_dry, mut back_dry) = (false, false);
     poll_fn(|context| {
         if !there_done && let Poll::Ready(result) = there.as_mut().poll(context) {
-            result?;
-            there_done = true;
+            (there_done, back_dry) = (true, !result?);
         }
         if !back_done && let Poll::Ready(result) = back.as_mut().poll(context) {
-            result?;
-            back_done = true;
+            (back_done, there_dry) = (true, !result?);
         }
-        if there_done && back_done { Poll::Ready(Ok(())) } else { Poll::Pending }
+        let is_over = there_done || there_dry && !to_b.get();
+        if is_over && (back_done || back_dry && !to_a.get()) { Poll::Ready(Ok(())) } else { Poll::Pending }
     })
     .await
 }

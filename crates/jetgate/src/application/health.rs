@@ -267,6 +267,18 @@ pub fn busy(address: &str) -> u32 {
     all.known.iter().filter(|((_, name), _)| name == address).filter_map(|(_, known)| known.upgrade()).map(|health| health.busy()).sum()
 }
 
+/// What servers call an address in one of the groups when they tell each other about it.
+pub fn in_group(group: &str, address: &str) -> String {
+    format!("{group}\n{address}")
+}
+
+/// How many requests are under way for each address in each group, without those that have none.
+pub fn busy_in_groups() -> BTreeMap<String, u32> {
+    let all = lock(&ALL);
+    let each = all.known.iter().filter_map(|((group, address), known)| Some((in_group(group, address), known.upgrade()?.busy())));
+    each.filter(|(_, busy)| *busy > 0).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

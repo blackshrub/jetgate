@@ -929,7 +929,7 @@ jetgate.conf:2:14: nobody called "letsencript" is known who gives certificates
   Write this instead:
     | certificates letsencrypt
 
-jetgate.conf:4:13: "timeout" needs one of head, body, idle, send, connect, app-send and answer
+jetgate.conf:4:13: "timeout" needs one of head, body, idle, send, connect, app-send, answer and half-closed
   4 |     timeout slow 5s
     |             ^^^^
   Write this instead:
