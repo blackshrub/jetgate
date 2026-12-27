@@ -626,3 +626,146 @@ fn rules_that_would_leave_a_folder_open_are_refused() {
     let report = checked.report(&folder, true);
     assert!(report.contains(&format!("lets {}/.htaccess count, and this version does not read it", root.display())), "{report}");
 }
+
+/// Texts get smaller without a line for it, so only what differs from that becomes one.
+#[test]
+fn compression_becomes_a_line_only_where_it_differs() {
+    let (written, notes) = said(
+        "smaller",
+        "Listen 80\n\
+         AddType model/stl .stl\n\
+         AddOutputFilterByType DEFLATE text/html application/json model/obj\n\
+         DeflateCompressionLevel 9\n\
+         BrotliCompressionQuality 5\n\
+         AddOutputFilter INCLUDES .shtml\n\
+         <VirtualHost *:80>\n\
+         ServerName example.com\n\
+         DocumentRoot /var/www\n\
+         AddOutputFilter deflate html .stl\n\
+         <Location /raw>\n\
+         SetOutputFilter NONE\n\
+         </Location>\n\
+         <Location /raw/data>\n\
+         SetOutputFilter BROTLI_COMPRESS;DEFLATE\n\
+         </Location>\n\
+         <Files *.obj>\n\
+         SetOutputFilter NONE\n\
+         </Files>\n\
+         </VirtualHost>\n\
+         <VirtualHost *:80>\n\
+         ServerName example.org\n\
+         SetOutputFilter DEFLATE\n\
+         </VirtualHost>\n\
+         ",
+    );
+    assert_eq!(
+        written,
+        "type model/stl stl\n\
+         compress types model/obj\n\
+         \n\
+         http://example.com, http://* {\n    \
+         compress types model/obj model/stl\n    \
+         files /var/www\n\
+         \n    \
+         /raw {\n        \
+         compress off\n    \
+         }\n\
+         \n    \
+         /raw/* {\n        \
+         compress off\n\
+         \n        \
+         /raw/data {\n            \
+         compress types model/obj model/stl\n        \
+         }\n\
+         \n        \
+         /raw/data/* {\n            \
+         compress types model/obj model/stl\n        \
+         }\n    \
+         }\n\
+         \n    \
+         *.obj {\n        \
+         compress off\n    \
+         }\n\
+         }\n\
+         \n\
+         http://example.org {}\n\
+         "
+    );
+    assert_eq!(
+        notes,
+        [
+            "\"AddOutputFilter INCLUDES .shtml\" does nothing, because no line allows it with \"Options Includes\"",
+            "\"SetOutputFilter BROTLI_COMPRESS;DEFLATE\" is about all answers. Pictures, films and archives stay as they are here: they do not get smaller",
+            "\"SetOutputFilter DEFLATE\" is about all answers. Pictures, films and archives stay as they are here: they do not get smaller",
+            "jetgate makes texts smaller without a line for it, for each browser in the best way it knows",
+            "jetgate does this by itself or has no use for it: BrotliCompressionQuality, DeflateCompressionLevel"
+        ]
+    );
+}
+
+#[test]
+fn filters_that_do_something_else_say_what_to_write() {
+    let (folder, checked) = folder(
+        "smaller-wrong",
+        &[(
+            "httpd.conf",
+            "Listen 80\n\
+         <VirtualHost *:80>\n\
+         ServerName example.com\n\
+         DocumentRoot /var/www\n\
+         AddOutputFilterByType SUBSTITUTE;DEFLATE text/html\n\
+         AddOutputFilter DEFLATE .xyzzy\n\
+         AddOutputFilterByType DEFLATE\n\
+         SetOutputFilter RATE_LIMIT\n\
+         AddOutputFilter INCLUDES .shtml\n\
+         SetOutputFilter proxy-html\n\
+         <Location />\n\
+         Options +Includes\n\
+         </Location>\n\
+         </VirtualHost>\n\
+         ",
+        )],
+    );
+    let report = checked.report(&folder, false).replace(&format!("{}/", folder.display()), "");
+    assert_eq!(
+        report.replace(&*folder.to_string_lossy(), "FOLDER"),
+        "httpd.conf:5:1: \"AddOutputFilterByType SUBSTITUTE;DEFLATE text/html\" sends answers through \"SUBSTITUTE\", which jetgate does not have\n  \
+         5 | AddOutputFilterByType SUBSTITUTE;DEFLATE text/html\n    \
+         | ^^^^^^^^^^^^^^^^^^^^^\n  \
+         Write it into the site in our own language: replace \"old\" \"new\"\n\
+         \n\
+         httpd.conf:6:25: nobody says which type the files with the ending .xyzzy have, and jetgate goes by types\n  \
+         6 | AddOutputFilter DEFLATE .xyzzy\n    \
+         |                         ^^^^^^\n  \
+         Write their type above this line, like: AddType text/plain .xyzzy\n\
+         \n\
+         httpd.conf:7:1: \"AddOutputFilterByType DEFLATE\" is not whole\n  \
+         7 | AddOutputFilterByType DEFLATE\n    \
+         | ^^^^^^^^^^^^^^^^^^^^^\n  \
+         Write it like: AddOutputFilterByType DEFLATE text/html\n\
+         \n\
+         httpd.conf:8:1: \"SetOutputFilter RATE_LIMIT\" sends answers through \"RATE_LIMIT\", which jetgate does not have\n  \
+         8 | SetOutputFilter RATE_LIMIT\n    \
+         | ^^^^^^^^^^^^^^^\n  \
+         Write it into the site in our own language: speed 400KB\n\
+         \n\
+         httpd.conf:9:1: \"AddOutputFilter INCLUDES .shtml\" sends answers through \"INCLUDES\", which jetgate does not have\n  \
+         9 | AddOutputFilter INCLUDES .shtml\n    \
+         | ^^^^^^^^^^^^^^^\n  \
+         Let the application put the parts of these pages together, or write whole pages.\n\
+         \n\
+         httpd.conf:10:1: \"SetOutputFilter proxy-html\" sends answers through \"proxy-html\", which jetgate does not have\n  \
+         10 | SetOutputFilter proxy-html\n     \
+         | ^^^^^^^^^^^^^^^\n  \
+         Take the line out if you can do without it.\n\
+         \n\
+         httpd.conf:12:1: \"Options +Includes\" lets files run as programs, and jetgate does not do that\n  \
+         12 | Options +Includes\n     \
+         | ^^^^^^^\n  \
+         Take +Includes out if no page needs it, or let an app answer these addresses\n\
+         \n\
+         7 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
+         Change the lines above, then look again with: jetgate check FOLDER\n\
+         "
+    );
+}

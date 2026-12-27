@@ -12,6 +12,7 @@ mod https;
 mod logs;
 mod paths;
 mod sections;
+mod smaller;
 
 /// What this version cannot translate yet, and what each group decides.
 /// Whoever translates one of these names takes it out of here.
@@ -82,7 +83,6 @@ const LATER: &[(&str, &[&str])] = &[
             "php_admin_flag",
         ],
     ),
-    ("It changes what visitors get or what the logs say, so nothing goes on without it", &["AddOutputFilterByType", "SetOutputFilter"]),
 ];
 
 /// What jetgate does by itself.
@@ -92,7 +92,9 @@ const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparet
     listenbacklog acceptfilter enablesendfile enablemmap loadmodule loadfile serveradmin serversignature servertokens \
     usecanonicalname usecanonicalphysicalport hostnamelookups traceenable accessfilename extendedstatus rewriteengine \
     typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
-    deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote ";
+    deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote \
+    deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
+    brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ";
 
 /// What `translate` looks at in its own places.
 const DONE: &str = " customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
@@ -100,7 +102,8 @@ const DONE: &str = " customlog transferlog logformat directoryindex redirect red
     sslcertificatekeyfile sslcertificatechainfile define undefine header requestheader \
     expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset \
     directory directorymatch files filesmatch location locationmatch require requireall requireany requirenone \
-    order allow deny allowoverride allowoverridelist options ";
+    order allow deny allowoverride allowoverridelist options \
+    addoutputfilterbytype addoutputfilter setoutputfilter ";
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
@@ -462,6 +465,8 @@ impl<'a> Sites<'a> {
         self.logs(lines, out);
         self.answers(lines, out);
         self.pages(lines, out);
+        let around = [self.main];
+        self.smaller(lines, if std::ptr::eq(lines, self.main) { &[] } else { &around }, out);
         for line in lines {
             self.other(line);
         }
