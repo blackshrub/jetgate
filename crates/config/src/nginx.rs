@@ -12,6 +12,8 @@ use std::{
     path::Path,
 };
 
+mod stream;
+
 /// What came out.
 #[derive(Default)]
 pub struct Translated {
@@ -647,7 +649,7 @@ const MISSING: &[(&str, &str)] = &[
     ("state", "the addresses of a group stand in the configuration"),
     ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
     ("sticky", "visitors cannot be kept on one address of the application yet, except with \"pick by\""),
-    ("stream", "only HTTP is passed on, not plain TCP and UDP"),
+    ("stream", "it has to stand beside \"http\", not in it"),
     ("upstream_conf", "the addresses of a group stand in the configuration"),
     ("uwsgi_pass", "uWSGI is reached over HTTP: start it with --http-socket and use \"app\""),
     ("status", "the numbers of the server are where a line \"metrics\" stands"),
@@ -875,20 +877,28 @@ pub fn translate_main(lines: &[Line]) -> Translated {
 /// Says in our language what these lines of nginx say.
 pub fn translate(lines: &[Line]) -> Translated {
     let mut translator = Translator::default();
-    let inside: Vec<Line> =
-        lines.iter().filter(|line| line.name() == "http").flat_map(|line| line.block.clone().unwrap_or_default()).collect();
-    let has_http = lines.iter().any(|line| line.name() == "http");
+    let inside = |name: &str| -> Vec<Line> {
+        lines.iter().filter(|line| line.name() == name).flat_map(|line| line.block.clone().unwrap_or_default()).collect()
+    };
+    let has = |name: &str| lines.iter().any(|line| line.name() == name);
+    let (websites, streams) = (inside("http"), inside("stream"));
     // A single file of `conf.d` or `sites-enabled` is the inside of `http`.
-    let http: &[Line] = if has_http { &inside } else { lines };
+    let is_piece = !has("http") && !has("stream");
+    let http: &[Line] = if is_piece { lines } else { &websites };
     let mut out = Vec::new();
-    if has_http {
-        for line in lines.iter().filter(|line| line.name() != "http") {
+    if !is_piece {
+        for line in lines.iter().filter(|line| !matches!(line.name(), "http" | "stream")) {
             translator.main(line, &mut out);
         }
     }
     let mut translator = Translator { problems: translator.problems, notes: translator.notes, ..Translator::default() };
     translator.learn(http);
-    translator.http(http, &mut out);
+    if is_piece || has("http") {
+        translator.http(http, &mut out);
+    }
+    if has("stream") {
+        translator.streams(&streams, &mut out);
+    }
     Translated { lines: out, problems: translator.problems, notes: translator.notes, first_by_chance: translator.first_by_chance }
 }
 
@@ -1440,7 +1450,7 @@ fn uses_rules(lines: &[Line]) -> bool {
 }
 
 /// Lines outside of `http` that say something here too.
-const MAIN: &[&str] = &["http", "user", "worker_processes", "pid", "worker_shutdown_timeout"];
+const MAIN: &[&str] = &["http", "stream", "user", "worker_processes", "pid", "worker_shutdown_timeout"];
 
 /// Lines that have a translation, for suggestions.
 const TRANSLATED: &[&str] = &[
@@ -2634,7 +2644,8 @@ impl Translator<'_> {
                 continue;
             }
             if is_fetched {
-                self.note(chain.at, "this certificate is still renewed by the program that fetched it, because its name has a star");
+                let why = if server.names.is_empty() { "the server has no name" } else { "its name has a star" };
+                self.note(chain.at, format!("this certificate is still renewed by the program that fetched it, because {why}"));
             }
             if chain_.text.contains('$') || chain.text.starts_with("data:") {
                 let fix = Fix::Do("Write the path of the file, or leave out both lines: jetgate gets a certificate by itself.".to_owned());
@@ -2921,7 +2932,7 @@ mod tests {
     };
 
     /// What the file says in our language, and the problems and notes about it.
-    fn say(text: &str) -> (String, Vec<String>, Vec<String>) {
+    pub(super) fn say(text: &str) -> (String, Vec<String>, Vec<String>) {
         let mut sources = Sources::default();
         let file = sources.add(Path::new("nginx.conf"), text.to_owned());
         let lines = parse(&sources, file).unwrap_or_else(|problem| panic!("{}", sources.show(&problem)));
@@ -2931,7 +2942,7 @@ mod tests {
     }
 
     /// The same without anything to complain about, read again by our own loader.
-    fn good(text: &str) -> (String, Config) {
+    pub(super) fn good(text: &str) -> (String, Config) {
         let (new, problems, _) = say(text);
         assert_eq!(problems, Vec::<String>::new(), "{new}");
         let mut sources = Sources::default();
