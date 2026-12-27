@@ -1,0 +1,530 @@
+//! Does what a worker asks for where io_uring is missing, too old or forbidden. Every operation is tried at once, and again
+//! when epoll says that it can go on. The results look like those of io_uring, so nothing else has to know.
+use crate::{
+    buffers::{Buffers, Kind},
+    datagram, net,
+    runtime::{self, Ask},
+};
+use io_uring::{Probe, opcode};
+use std::{
+    collections::BTreeSet,
+    env,
+    io::{self, ErrorKind},
+    mem,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    ptr,
+    sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock},
+};
+
+// The flags of a result, as io_uring has them. The number of the buffer is in the upper half.
+const BUFFER: u32 = 1;
+const MORE: u32 = 2;
+const NOT_EMPTY: u32 = 4;
+
+/// The result of what cannot be done yet.
+const LATER: i32 = -libc::EAGAIN;
+/// So many results of one operation come in a turn, so that a busy socket does not hold up the others.
+const AT_ONCE: usize = 8;
+/// While there is other work, epoll is only asked after so many turns.
+const TURNS: u32 = 4;
+/// How many descriptors epoll names at once.
+const NAMED: usize = 256;
+const IN: u32 = libc::EPOLLIN as u32;
+const OUT: u32 = libc::EPOLLOUT as u32;
+/// Epoll says these without being asked. Whatever waits learns what has happened when it is tried again.
+const BROKEN: u32 = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
+/// Stands for the mailbox, where the number of a descriptor would be.
+const MAIL: u64 = u64::MAX;
+const MILLISECOND: u64 = 1_000_000;
+
+/// The tag of an operation, its result, and flags.
+pub type Done = (u64, i32, u32);
+
+/// What a worker wants done.
+pub enum Job {
+    Start(u64, Ask),
+    Cancel(u64),
+    Close(RawFd),
+    /// Calls with this tag after so many milliseconds.
+    Call(u64, u64),
+    /// Gives another worker a result with the first tag. If that fails, the second one comes back.
+    Tell(RawFd, u64, u64),
+}
+
+/// Where other workers leave what they tell this one.
+struct Mailbox {
+    letters: Mutex<Vec<u64>>,
+    bell: OwnedFd,
+}
+
+/// The number of a worker is its place in here.
+static MAILBOXES: RwLock<Vec<&'static Mailbox>> = RwLock::new(Vec::new());
+
+/// An operation that is not finished.
+struct Work {
+    ask: Ask,
+    /// How much was sent, or whether a connection is on its way.
+    progress: usize,
+    /// When to go on, if it does not wait for a descriptor.
+    due: Option<u64>,
+}
+
+#[derive(Default)]
+struct Watch {
+    /// What epoll looks for. With nothing, it does not know the descriptor.
+    events: u32,
+    /// The operations that wait.
+    waiting: Vec<u64>,
+}
+
+pub struct Epoll {
+    epoll: OwnedFd,
+    mailbox: &'static Mailbox,
+    number: RawFd,
+    /// By the numbers of the operations.
+    works: Vec<Option<Work>>,
+    /// By the numbers of the descriptors.
+    watches: Vec<Watch>,
+    /// When to call, in nanoseconds, and with which tag.
+    calls: BTreeSet<(u64, u64)>,
+    events: Vec<libc::epoll_event>,
+    /// Turns since epoll was asked.
+    turns: u32,
+}
+
+/// Whether the workers have to do without io_uring. All of them do the same, or they could not tell each other anything.
+pub fn is_needed() -> bool {
+    static NEEDED: OnceLock<bool> = OnceLock::new();
+    *NEEDED.get_or_init(|| {
+        let reason = why();
+        reason.iter().for_each(|reason| eprintln!("using epoll instead of io_uring: {reason}"));
+        reason.is_some()
+    })
+}
+
+/// Why there can be no io_uring, if that is so.
+pub fn why() -> Option<String> {
+    if env::var_os("JETGATE_WITHOUT_IO_URING").is_some_and(|value| value == "1") {
+        return Some("JETGATE_WITHOUT_IO_URING is set".to_owned());
+    }
+    try_ring().err().map(|e| e.to_string())
+}
+
+/// Finds out whether there is a ring that can do all that is needed.
+fn try_ring() -> io::Result<()> {
+    // Its settings came with Linux 6.1, later than receiving and accepting many times for one request.
+    let ring = runtime::ring()?;
+    let mut probe = Probe::new();
+    ring.submitter().register_probe(&mut probe)?;
+    let is_complete = [
+        opcode::AcceptMulti::CODE,
+        opcode::RecvMulti::CODE,
+        opcode::Send::CODE,
+        opcode::RecvMsgMulti::CODE,
+        opcode::SendMsg::CODE,
+        opcode::Connect::CODE,
+        opcode::Read::CODE,
+        opcode::PollAdd::CODE,
+        opcode::Timeout::CODE,
+        opcode::AsyncCancel::CODE,
+        opcode::Close::CODE,
+        opcode::MsgRingData::CODE,
+    ]
+    .iter()
+    .all(|&code| probe.is_supported(code));
+    if is_complete { Ok(()) } else { Err(io::Error::new(ErrorKind::Unsupported, "the kernel does not have all of it")) }
+}
+
+/// What a system call has returned, as io_uring says it.
+fn outcome(result: isize) -> i32 {
+    if result < 0 { -io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO) } else { result as i32 }
+}
+
+fn owned(descriptor: i32) -> io::Result<OwnedFd> {
+    if descriptor < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: it was just made, and nobody else has it.
+    Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+fn now() -> u64 {
+    let time = runtime::clock(libc::CLOCK_MONOTONIC);
+    time.tv_sec as u64 * 1000 * MILLISECOND + time.tv_nsec as u64
+}
+
+impl Mailbox {
+    fn letters(&self) -> MutexGuard<'_, Vec<u64>> {
+        self.letters.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn put(&self, letter: u64) {
+        let mut letters = self.letters();
+        letters.push(letter);
+        // Those after the first are found together with it.
+        if letters.len() == 1 {
+            let one = 1_u64;
+            // SAFETY: these are eight bytes.
+            unsafe { libc::write(self.bell.as_raw_fd(), (&raw const one).cast(), 8) };
+        }
+    }
+}
+
+impl Work {
+    /// The descriptor it waits for, and what has to happen there.
+    fn wanted(&self) -> (RawFd, u32) {
+        match self.ask {
+            // Of the workers that share a local listener, only one has to wake up.
+            Ask::Accept(listener) => (listener, IN | libc::EPOLLEXCLUSIVE as u32),
+            Ask::Receive { from, .. } | Ask::Datagrams(from, _) => (from, IN),
+            Ask::Send { to, .. } | Ask::Message(to, _) => (to, OUT),
+            Ask::Connect { socket, .. } => (socket, OUT),
+            Ask::Ready { descriptor, events } => (descriptor, events as u32),
+            Ask::Read { .. } | Ask::Write { .. } | Ask::Pass(_) => (-1, 0),
+        }
+    }
+
+    /// Whether others have the descriptor too, and may close it without a word: the sockets of a door belong to all of a server.
+    fn is_shared(&self) -> bool {
+        matches!(self.ask, Ask::Accept(_) | Ask::Datagrams(..) | Ask::Message(..))
+    }
+
+    /// Goes on with it. Returns its last result, or nothing if it has to wait. `fired` is what epoll has said.
+    fn go_on(&mut self, tag: u64, fired: u32, buffers: &mut Buffers, done: &mut Vec<Done>) -> Option<(i32, u32)> {
+        match self.ask {
+            Ask::Accept(listener) => {
+                for _ in 0..AT_ONCE {
+                    let flags = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+                    // SAFETY: without room for it, the address is not written.
+                    match outcome(unsafe { libc::accept4(listener, ptr::null_mut(), ptr::null_mut(), flags) } as isize) {
+                        LATER => return None,
+                        client @ 0.. => done.push((tag, client, MORE)),
+                        error => return Some((error, 0)),
+                    }
+                }
+                None
+            }
+            Ask::Receive { from, kind, always, .. } => {
+                for _ in 0..AT_ONCE {
+                    let Some((id, start, room)) = buffers.next(kind) else {
+                        return net::more_has_come(from).then_some((-libc::ENOBUFS, 0));
+                    };
+                    // SAFETY: the buffer is free and has this much room.
+                    let result = match outcome(unsafe { libc::recv(from, start.cast(), room, 0) }) {
+                        LATER => return None,
+                        came @ 1.. => came,
+                        last => return Some((last, 0)),
+                    };
+                    buffers.take(kind);
+                    let is_full = result as usize == room;
+                    let flags = BUFFER | u32::from(id) << 16 | if is_full { NOT_EMPTY } else { 0 };
+                    if !always {
+                        return Some((result, flags));
+                    }
+                    done.push((tag, result, flags | MORE));
+                    // Trying again would find nothing. Whatever comes now, epoll says it.
+                    if !is_full {
+                        break;
+                    }
+                }
+                None
+            }
+            Ask::Datagrams(from, _) => {
+                for _ in 0..AT_ONCE {
+                    let Some((id, start, room)) = buffers.next(Kind::Wide) else { return Some((-libc::ENOBUFS, 0)) };
+                    // SAFETY: the buffer is free and has this much room.
+                    let result = match outcome(unsafe { datagram::receive(from, start, room) }) {
+                        LATER => return None,
+                        came @ 0.. => came,
+                        error => return Some((error, 0)),
+                    };
+                    buffers.take(Kind::Wide);
+                    done.push((tag, result, BUFFER | u32::from(id) << 16 | MORE));
+                }
+                None
+            }
+            Ask::Message(to, message) => {
+                // SAFETY: the message is kept until the operation is finished.
+                match outcome(unsafe { libc::sendmsg(to, message, libc::MSG_NOSIGNAL) }) {
+                    LATER => None,
+                    result => Some((result, 0)),
+                }
+            }
+            Ask::Send { to, bytes, length, more } => {
+                let flags = libc::MSG_NOSIGNAL | if more { libc::MSG_MORE } else { 0 };
+                // SAFETY: the bytes are kept until the operation is finished, and so many of them are left.
+                match outcome(unsafe { libc::send(to, bytes.add(self.progress).cast(), length - self.progress, flags) }) {
+                    LATER => None,
+                    sent @ 0.. => {
+                        self.progress += sent as usize;
+                        (self.progress >= length).then_some((length as i32, 0))
+                    }
+                    error => Some((if self.progress > 0 { self.progress as i32 } else { error }, 0)),
+                }
+            }
+            Ask::Connect { socket, .. } if self.progress > 0 => {
+                let (mut error, mut size) = (0, size_of::<i32>() as u32);
+                // SAFETY: there is room for the answer.
+                let result = unsafe { libc::getsockopt(socket, libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut error).cast(), &raw mut size) };
+                Some((if result < 0 { outcome(-1) } else { -error }, 0))
+            }
+            Ask::Connect { socket, address, length } => {
+                // SAFETY: the address is kept until the operation is finished.
+                let result = outcome(unsafe { libc::connect(socket, address, length) } as isize);
+                if result == -libc::EINPROGRESS {
+                    self.progress = 1;
+                } else if result == LATER {
+                    // The queue of a local socket is full, and nothing says when it has room again.
+                    self.due = Some(now() + 2 * MILLISECOND);
+                } else {
+                    return Some((result, 0));
+                }
+                None
+            }
+            Ask::Read { file, at, room, length } => {
+                // SAFETY: the memory is kept until the operation is finished, and is as large as this.
+                Some((outcome(unsafe { libc::pread(file, room.cast(), length, at as i64) }), 0))
+            }
+            Ask::Write { file, at, bytes, length } => {
+                // SAFETY: the bytes are kept until the operation is finished.
+                Some((outcome(unsafe { libc::pwrite(file, bytes.cast(), length, at as i64) }), 0))
+            }
+            Ask::Ready { events, .. } => Some(((fired & (events as u32 | BROKEN)) as i32, 0)),
+            Ask::Pass(time) => {
+                // SAFETY: the time is kept until the operation is finished. It is seconds and nanoseconds, like this one.
+                let time = unsafe { time.cast::<libc::timespec>().read() };
+                self.due = Some(now() + time.tv_sec as u64 * 1000 * MILLISECOND + time.tv_nsec as u64);
+                None
+            }
+        }
+    }
+}
+
+impl Epoll {
+    pub fn new() -> io::Result<Self> {
+        // SAFETY: these only make new descriptors.
+        let epoll = owned(unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) })?;
+        // SAFETY: as above.
+        let bell = owned(unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) })?;
+        // Each ring counts as something new, so nobody has to read the number of rings.
+        let mut event = libc::epoll_event { events: IN | libc::EPOLLET as u32, u64: MAIL };
+        // SAFETY: the event is only read.
+        if unsafe { libc::epoll_ctl(epoll.as_raw_fd(), libc::EPOLL_CTL_ADD, bell.as_raw_fd(), &raw mut event) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Used until the process ends.
+        let mailbox: &Mailbox = Box::leak(Box::new(Mailbox { letters: Mutex::default(), bell }));
+        let mut mailboxes = MAILBOXES.write().unwrap_or_else(PoisonError::into_inner);
+        mailboxes.push(mailbox);
+        Ok(Self {
+            epoll,
+            mailbox,
+            number: mailboxes.len() as RawFd - 1,
+            works: Vec::new(),
+            watches: Vec::new(),
+            calls: BTreeSet::new(),
+            events: vec![libc::epoll_event { events: 0, u64: 0 }; NAMED],
+            turns: 0,
+        })
+    }
+
+    /// The number under which other workers can tell this one something.
+    pub fn number(&self) -> RawFd {
+        self.number
+    }
+
+    /// Does these jobs. If nothing has come of them and the worker `is_idle`, waits until something happens.
+    pub fn turn(&mut self, jobs: &mut Vec<Job>, buffers: &mut Buffers, is_idle: bool, done: &mut Vec<Done>) -> io::Result<()> {
+        jobs.drain(..).for_each(|job| self.begin(job, buffers, done));
+        let is_idle = is_idle && done.is_empty();
+        self.turns += 1;
+        if !is_idle && self.turns < TURNS {
+            return Ok(());
+        }
+        self.turns = 0;
+        let time = match self.calls.first() {
+            _ if !is_idle => 0,
+            Some((due, _)) => due.saturating_sub(now()).div_ceil(MILLISECOND).min(i32::MAX as u64) as i32,
+            None => -1,
+        };
+        // SAFETY: there is room for so many events.
+        let named = unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), self.events.as_mut_ptr(), NAMED as i32, time) };
+        if named < 0 {
+            let error = io::Error::last_os_error();
+            return if error.kind() == ErrorKind::Interrupted { Ok(()) } else { Err(error) };
+        }
+        for place in 0..named as usize {
+            let event = self.events[place];
+            if event.u64 == MAIL {
+                let letters = mem::take(&mut *self.mailbox.letters());
+                done.extend(letters.into_iter().map(|tag| (tag, 0, 0)));
+            } else {
+                self.fire(event.u64 as usize, event.events, buffers, done);
+            }
+        }
+        while let Some(&(due, tag)) = self.calls.first()
+            && due <= now()
+        {
+            self.calls.pop_first();
+            match self.works.get_mut(tag as usize) {
+                Some(Some(work)) if !matches!(work.ask, Ask::Pass(_)) => {
+                    work.due = None;
+                    self.go_on(tag, buffers, done);
+                }
+                work => {
+                    work.into_iter().for_each(|work| *work = None);
+                    done.push((tag, -libc::ETIME, 0));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn begin(&mut self, job: Job, buffers: &mut Buffers, done: &mut Vec<Done>) {
+        match job {
+            Job::Start(tag, ask) => {
+                // Nothing can be there yet, or it has just been tried in vain.
+                let waits_first = matches!(ask, Ask::Receive { later: true, .. } | Ask::Ready { .. });
+                let number = tag as usize;
+                if self.works.len() <= number {
+                    self.works.resize_with(number + 1, || None);
+                }
+                self.works[number] = Some(Work { ask, progress: 0, due: None });
+                if waits_first { self.wait(tag, done) } else { self.go_on(tag, buffers, done) }
+            }
+            Job::Cancel(tag) => {
+                // It may be finished already.
+                let Some(work) = self.works.get_mut(tag as usize).and_then(Option::take) else { return };
+                if let Some(due) = work.due {
+                    self.calls.remove(&(due, tag));
+                } else if let Some(watch) = self.watches.get_mut(work.wanted().0 as usize) {
+                    watch.waiting.retain(|&other| other != tag);
+                    if work.is_shared() {
+                        self.leave(work.wanted().0);
+                    }
+                }
+                done.push((tag, -libc::ECANCELED, 0));
+            }
+            Job::Close(descriptor) => {
+                // The next descriptor may get the same number, and must not inherit anything.
+                if let Some(watch) = self.watches.get_mut(descriptor as usize) {
+                    for tag in watch.waiting.drain(..) {
+                        self.works[tag as usize] = None;
+                        done.push((tag, -libc::ECANCELED, 0));
+                    }
+                }
+                // Closing it is not enough: a program that is being started has it too for a moment, and so long epoll would go on.
+                self.leave(descriptor);
+                // SAFETY: whoever asked for this has given it up.
+                unsafe { libc::close(descriptor) };
+            }
+            Job::Call(tag, time) => _ = self.call_at(now() + time * MILLISECOND, tag),
+            Job::Tell(worker, heard, unheard) => {
+                let mailbox = MAILBOXES.read().unwrap_or_else(PoisonError::into_inner).get(worker as usize).copied();
+                match mailbox {
+                    Some(mailbox) => mailbox.put(heard),
+                    None => done.push((unheard, -libc::EBADF, 0)),
+                }
+            }
+        }
+    }
+
+    /// Has this tag called at this time or right after it. Returns when, which no other call has.
+    fn call_at(&mut self, mut due: u64, tag: u64) -> u64 {
+        while !self.calls.insert((due, tag)) {
+            due += 1;
+        }
+        due
+    }
+
+    fn go_on(&mut self, tag: u64, buffers: &mut Buffers, done: &mut Vec<Done>) {
+        let Some(work) = &mut self.works[tag as usize] else { return };
+        let Some((result, flags)) = work.go_on(tag, 0, buffers, done) else { return self.wait(tag, done) };
+        let shared = work.is_shared().then(|| work.wanted().0);
+        self.finish(tag, result, flags, done);
+        shared.into_iter().for_each(|descriptor| self.leave(descriptor));
+    }
+
+    fn finish(&mut self, tag: u64, result: i32, flags: u32, done: &mut Vec<Done>) {
+        self.works[tag as usize] = None;
+        done.push((tag, result, flags));
+    }
+
+    /// Has an operation called when it can go on.
+    fn wait(&mut self, tag: u64, done: &mut Vec<Done>) {
+        let Some(work) = &self.works[tag as usize] else { return };
+        let (descriptor, events) = work.wanted();
+        if let Some(due) = work.due {
+            let due = self.call_at(due, tag);
+            self.works[tag as usize].iter_mut().for_each(|work| work.due = Some(due));
+            return;
+        }
+        let number = descriptor as usize;
+        if self.watches.len() <= number {
+            self.watches.resize_with(number + 1, Watch::default);
+        }
+        let all = self.watches[number].events | events;
+        if all != self.watches[number].events
+            && let Err(e) = self.look_for(descriptor, all)
+        {
+            return self.finish(tag, -e.raw_os_error().unwrap_or(libc::EIO), 0, done);
+        }
+        self.watches[number].waiting.push(tag);
+    }
+
+    /// Has epoll look for these from now on, or forget the descriptor if there are none.
+    fn look_for(&mut self, descriptor: RawFd, events: u32) -> io::Result<()> {
+        let watch = &mut self.watches[descriptor as usize];
+        let how = match (watch.events, events) {
+            (0, 0) => return Ok(()),
+            (0, _) => libc::EPOLL_CTL_ADD,
+            (_, 0) => libc::EPOLL_CTL_DEL,
+            _ => libc::EPOLL_CTL_MOD,
+        };
+        let mut event = libc::epoll_event { events, u64: descriptor as u64 };
+        // SAFETY: the event is only read.
+        if unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), how, descriptor, &raw mut event) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        watch.events = events;
+        Ok(())
+    }
+
+    /// Has epoll forget a descriptor when nobody waits for it. Once it is closed, the next one with this number must not inherit
+    /// anything.
+    fn leave(&mut self, descriptor: RawFd) {
+        if self.watches.get(descriptor as usize).is_some_and(|watch| watch.events != 0 && watch.waiting.is_empty()) {
+            let _ = self.look_for(descriptor, 0);
+            self.watches[descriptor as usize].events = 0;
+        }
+    }
+
+    /// Goes on with what waits for a descriptor.
+    fn fire(&mut self, descriptor: usize, fired: u32, buffers: &mut Buffers, done: &mut Vec<Done>) {
+        let mut waiting = mem::take(&mut self.watches[descriptor].waiting);
+        let (mut is_wanted, mut is_shared, mut wanted) = (false, false, 0);
+        waiting.retain(|&tag| {
+            let Some(work) = &mut self.works[tag as usize] else { return false };
+            let events = work.wanted().1;
+            wanted |= events;
+            if fired & (events | BROKEN) == 0 {
+                return true;
+            }
+            is_wanted = true;
+            is_shared |= work.is_shared();
+            let last = work.go_on(tag, fired, buffers, done);
+            if let Some((result, flags)) = last {
+                self.finish(tag, result, flags, done);
+            }
+            last.is_none()
+        });
+        self.watches[descriptor].waiting = waiting;
+        if !is_wanted {
+            // Nobody waits for this any more, and epoll would say it again and again. Until then it costs nothing to leave it,
+            // and mostly somebody waits for it again soon.
+            let _ = self.look_for(descriptor as RawFd, wanted);
+        } else if is_shared {
+            self.leave(descriptor as RawFd);
+        }
+    }
+}

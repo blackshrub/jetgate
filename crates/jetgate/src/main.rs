@@ -1,25 +1,62 @@
-//! A web server that checks every request: one thread and one io_uring ring per core.
+//! A web server that checks every request: one thread per core, with io_uring or epoll.
 //!
-//! Usage: jetgate LISTEN APPLICATION THREADS [RULES]
+//! Usage: jetgate [FILE|FOLDER]
 //!
-//! APPLICATION is the address that gets the requests, or a folder whose files answer them.
+//! FILE is a configuration, and FOLDER one with configurations in it, or with files to show on http://localhost:8080.
+//! For everything else: jetgate help
 mod application;
 mod buffers;
+mod certificates;
+mod clock;
+mod commands;
+mod control;
+mod datagram;
+mod doors;
+mod epoll;
+mod errors;
 mod exchange;
 mod files;
+mod handover;
 mod http;
 mod http1;
+mod http2;
+mod http3;
+mod keeper;
+mod known;
+mod later;
+mod learned;
+mod limits;
+mod links;
+mod log;
+mod mail;
+mod memory;
 mod net;
+mod numbers;
 mod part;
+mod reuse;
+mod rights;
+mod route;
 mod runtime;
+mod secure;
 mod server;
+mod setup;
+mod signature;
 mod slab;
+mod smaller;
 mod socket;
+mod spool;
+mod streams;
+mod systemd;
+mod tags;
+mod told;
 
-use files::Files;
-use firewall::{engine::Firewall, program};
-use server::{Load, Origin, Shared};
-use std::{fmt::Display, net::SocketAddr, path::Path, process, thread};
+use handover::Task;
+use std::{fmt::Display, process};
+
+/// Where a configuration is if nobody says it.
+const USUAL: &str = "/etc/jetgate";
+/// So many open connections for each worker are nothing unusual. Room for them takes 32 KB.
+const CONNECTIONS: usize = 4096;
 
 fn fail(message: impl Display) -> ! {
     eprintln!("{message}");
@@ -27,59 +64,10 @@ fn fail(message: impl Display) -> ! {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let ([_, listen, application, threads] | [_, listen, application, threads, _]) = &args[..] else {
-        eprintln!("usage: jetgate LISTEN APPLICATION THREADS [RULES]");
-        process::exit(2);
-    };
-    let listen: SocketAddr = listen.parse().unwrap_or_else(|_| fail(format_args!("{listen} is not an address")));
-    let threads = threads.parse().ok().filter(|&n| n > 0).unwrap_or_else(|| fail(format_args!("{threads} is not a number of threads")));
-    let firewall = args.get(4).map(|rules| match program::load(Path::new(rules)) {
-        Ok(program) => {
-            program.notes.iter().for_each(|n| eprintln!("note: {n}"));
-            Firewall::new(program)
-        }
-        Err(errors) => {
-            errors.iter().for_each(|e| eprintln!("{e}"));
-            process::exit(2);
-        }
-    });
-    let origin = if let Ok(address) = application.parse::<SocketAddr>() {
-        Origin::Application(address.into())
-    } else if let Some(address) = application.strip_prefix("unix:").and_then(|path| net::Address::unix(Path::new(path))) {
-        Origin::Application(address)
-    } else {
-        let files = Files::load(Path::new(application))
-            .unwrap_or_else(|e| fail(format_args!("{application} is neither an address nor a folder that can be read: {e}")));
-        eprintln!("answering {} files from {application}", files.count());
-        Origin::Files(Box::new(files))
-    };
-    net::raise_file_limit();
-    let listeners = net::listeners(listen, threads).unwrap_or_else(|e| fail(format_args!("cannot listen on {listen}: {e}")));
-    let address = listeners[0].local_addr().unwrap_or(listen);
-    // Used until the process ends.
-    let shared: &Shared = Box::leak(Box::new(Shared { origin, firewall, loads: (0..threads).map(|_| Load::default()).collect() }));
-    let cores = net::cores();
-    let work = move |number: usize, listener, ready: fn(SocketAddr)| {
-        // With a core for each worker, the scheduler could only put two of them on the same one.
-        if cores.len() == threads {
-            net::stay_on(cores[number]);
-        }
-        if let Err(e) = server::run(number, listener, shared, || ready(address)) {
-            fail(format_args!("a worker cannot go on: {e}"));
-        }
-    };
-    let mut listeners = listeners.into_iter().enumerate();
-    let first = listeners.next();
-    for (number, listener) in listeners {
-        let work = work.clone();
-        thread::spawn(move || work(number, listener, |_| {}));
-    }
-    // This thread is a worker too.
-    if let Some((number, listener)) = first {
-        work(number, listener, |address| {
-            eprintln!("listening on {address}");
-            net::forget_code();
-        });
+    memory::begin();
+    match handover::task() {
+        Some(Task::StandIn) => keeper::stand_in(),
+        Some(Task::TakeOver(line)) => keeper::run(commands::run(), Some(line)),
+        None => keeper::run(commands::run(), None),
     }
 }

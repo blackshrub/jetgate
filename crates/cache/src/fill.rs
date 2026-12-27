@@ -1,0 +1,271 @@
+use crate::coming::{Coming, Growing};
+use crate::room::{PAGE, PIECE, Room};
+use crate::shard::{New, Place};
+use crate::store::Errand;
+use crate::stored::{Body, Front, Stored};
+use crate::vary::Form;
+use crate::wait::{End, Fetching};
+use crate::{Stale, heads};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, OnceLock};
+
+/// Takes an answer while it comes from the application. Dropped before `commit`, it leaves nothing behind, and one of
+/// those who wait fetches the page.
+pub struct Fill {
+    /// None: nothing is kept any more.
+    job: Option<Box<Job>>,
+}
+
+pub struct Job {
+    pub errand: Errand,
+    pub place: Place,
+    pub fetching: Arc<Fetching>,
+    pub old: Option<Arc<Stored>>,
+    /// It was here before, not long ago.
+    pub regular: bool,
+    /// The last answer could not be kept.
+    pub alone: bool,
+    pub draft: Option<Draft>,
+}
+
+pub struct Draft {
+    front: Front,
+    form: Form,
+    room: Room,
+    pieces: Vec<Arc<[u8]>>,
+    body: Room,
+    length: u64,
+    /// What the application said.
+    expected: Option<u64>,
+    /// The same page for those who send it while it comes in.
+    growing: Option<Arc<Growing>>,
+}
+
+/// Pages in smaller pieces than this are put together in larger ones.
+const SMALL: u64 = 64 * 1024;
+const LARGE: usize = 256 * 1024;
+
+impl Fill {
+    pub(crate) fn new(job: Job) -> Self {
+        Self { job: Some(Box::new(job)) }
+    }
+
+    pub(crate) fn nothing() -> Self {
+        Self { job: None }
+    }
+
+    /// Whether the answer will probably be kept. If not, the request goes to the application best as the visitor sent it.
+    pub fn is_likely(&self) -> bool {
+        self.job.as_ref().is_some_and(|job| !job.alone)
+    }
+
+    /// The page as the others see it who send it already. Nothing before its head is here, or if nobody knows its length.
+    pub fn coming(&self) -> Option<Coming> {
+        self.job.as_ref()?.draft.as_ref()?.growing.clone().map(Coming::new)
+    }
+
+    /// The head of the final answer, as `name: value\r\n`. False: the page is not kept, and nobody waits for it any more.
+    pub fn head(&mut self, status: u16, lines: &[u8], now: u64) -> bool {
+        let Some(job) = &mut self.job else { return false };
+        job.draft = job.draft(status, lines, now);
+        if job.draft.is_none() {
+            // After an error one tries at a time. All at once would not help an application in trouble.
+            self.end(if status < 500 { End::NotKept } else { End::GivenUp });
+            return false;
+        }
+        true
+    }
+
+    /// The next piece of the body. With the first one, those who wait can start to send the page. False: the page is not kept, and
+    /// nobody else sends it.
+    pub fn piece(&mut self, piece: Arc<[u8]>, now: u64) -> bool {
+        let Some(job) = &mut self.job else { return false };
+        let kept = job.add(piece, now).is_some();
+        if !kept {
+            self.end(End::NotKept);
+        }
+        kept
+    }
+
+    /// The answer is complete. None: it is not in the store, for example because it was shorter than announced.
+    pub fn commit(mut self, now: u64) -> Option<Arc<Stored>> {
+        let draft = self.job.as_mut()?.draft.take()?;
+        if draft.expected.is_some_and(|length| length != draft.length) {
+            return None;
+        }
+        let Draft { mut front, form, room, pieces, body, length, growing, .. } = draft;
+        front.finish(length);
+        let job = self.job.take()?;
+        // Many applications make the same page again and again. Then all that was made of the old one is still right.
+        let same = job.old.as_ref().map(|old| &old.body).filter(|old| old.length == length && is_same(&old.pieces, &pieces));
+        let new = || Arc::new(Body { pieces: tidy(pieces, length), length, room: Some(body), forms: OnceLock::new() });
+        let stored = Arc::new(Stored { front, body: same.cloned().unwrap_or_else(new), room: Some(room) });
+        let is_kept = job.keep(stored.clone(), form, now);
+        // Whoever has waited for its end finds it in the store now.
+        if let Some(growing) = growing {
+            growing.finish(true);
+        }
+        is_kept.then_some(stored)
+    }
+
+    /// The application answered 304: the old page is still right, with these lines in place of its old ones.
+    /// Gives the page to send. None: there was no old page.
+    pub fn refresh(mut self, lines: &[u8], now: u64) -> Option<Arc<Stored>> {
+        let job = self.job.as_ref()?;
+        let (old, errand) = (job.old.clone()?, &job.errand);
+        let lines = old.front.renewed(lines);
+        let (mut front, keep) = Front::read(old.status(), &lines, &errand.head, &errand.settings, now);
+        front.finish(old.length());
+        let form = errand.store.numbered(front.form(&errand.head));
+        let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
+        let room = if keep { errand.store.make_room(bytes, now) } else { None };
+        let keep = room.is_some();
+        let stored = Arc::new(Stored { front, body: old.body.clone(), room });
+        match self.job.take_if(|_| keep) {
+            Some(job) => _ = job.keep(stored.clone(), form, now),
+            None => self.end(End::NotKept),
+        }
+        Some(stored)
+    }
+
+    /// The application failed. Gives the old page if it is good enough, and then the fetch is over. None: go on with
+    /// the answer of the application, if there is one.
+    pub fn fall_back(&mut self, why: Stale, now: u64) -> Option<Arc<Stored>> {
+        let job = self.job.as_ref()?;
+        let old = job.old.clone().filter(|old| old.good_enough(why, &job.errand.settings, now))?;
+        job.errand.store.lane().stale.fetch_add(1, Relaxed);
+        self.end(End::GivenUp);
+        Some(old)
+    }
+
+    /// The operator does not want this page in the store. Those who wait fetch it for themselves.
+    pub fn refuse(mut self) {
+        self.end(End::NotKept);
+    }
+
+    fn end(&mut self, end: End) {
+        if let Some(job) = self.job.take() {
+            job.leave(end);
+        }
+    }
+}
+
+impl Drop for Fill {
+    fn drop(&mut self) {
+        self.end(End::GivenUp);
+    }
+}
+
+impl Job {
+    fn draft(&self, status: u16, lines: &[u8], now: u64) -> Option<Draft> {
+        let (errand, store) = (&self.errand, &self.errand.store);
+        let (front, keep) = Front::read(status, lines, &errand.head, &errand.settings, now);
+        let expected = heads::value(lines, "content-length").and_then(|value| std::str::from_utf8(value).ok()?.parse().ok());
+        if !keep || expected.is_some_and(|length: u64| length > store.page_limit()) {
+            return None;
+        }
+        let form = store.numbered(front.form(&errand.head));
+        let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
+        // With a known length there is room for all of it from the start, so that nothing can stop those who send it already.
+        let all = expected.map_or(0, |length| length + PIECE * (1 + length / LARGE as u64));
+        if bytes + all > store.page_limit() {
+            return None;
+        }
+        let (room, body) = (store.make_room(bytes, now)?, store.make_room(all, now)?);
+        let growing = expected.map(|length| Growing::new(front.clone(), form.clone(), length));
+        Some(Draft { front, form, room, pieces: Vec::new(), body, length: 0, expected, growing })
+    }
+
+    /// None: too large, no room, or somebody ended this fetch.
+    fn add(&mut self, piece: Arc<[u8]>, now: u64) -> Option<()> {
+        let (store, draft) = (&self.errand.store, self.draft.as_mut()?);
+        let (bytes, is_over) = (piece.len() as u64, self.fetching.is_over());
+        draft.length += bytes;
+        match (&draft.growing, draft.expected) {
+            (Some(growing), Some(expected)) => {
+                // Two hold it here: the draft, and the fetch that it was shown to.
+                let is_sent = Arc::strong_count(growing) > 2;
+                if draft.length > expected || is_over && !is_sent {
+                    return None;
+                }
+                growing.add(piece.clone());
+                if draft.pieces.is_empty() {
+                    self.fetching.show(growing.clone());
+                }
+            }
+            _ => {
+                if is_over || draft.room.bytes() + draft.body.bytes() + bytes + PIECE > store.page_limit() {
+                    return None;
+                }
+                draft.body.join(store.make_room(bytes + PIECE, now)?);
+            }
+        }
+        draft.pieces.push(piece);
+        Some(())
+    }
+
+    /// Puts the page into the store and ends all fetches of it. False: this one was ended before.
+    fn keep(self, stored: Arc<Stored>, form: Form, now: u64) -> bool {
+        let (errand, (number, asked, _)) = (self.errand, self.place);
+        let mut gone = Vec::new();
+        let mut shard = errand.store.part(number).write();
+        if !shard.fetching.contains_key(&self.place) {
+            return false;
+        }
+        let stopped = shard.stop(|place, _| (place.0, place.1) == (number, asked));
+        shard.note(number, now, errand.store.idle()).alone = false;
+        shard.put(New { id: (number, form.number), key: errand.key, form, stored, regular: self.regular }, now, &mut gone);
+        drop(shard);
+        stopped.iter().for_each(|fetching| fetching.finish(End::Kept));
+        true
+    }
+
+    fn leave(self, end: End) {
+        if let Some(growing) = self.draft.as_ref().and_then(|draft| draft.growing.as_ref()) {
+            growing.finish(false);
+        }
+        let (number, form, _) = self.place;
+        let store = &self.errand.store;
+        let mut shard = store.part(number).write();
+        let running = shard.fetching.remove(&self.place).is_some();
+        let mut gone = None;
+        if running && end == End::NotKept {
+            shard.note(number, self.fetching.since, store.idle()).alone = true;
+            // The application has something newer, so the old page has no use any more.
+            gone = self.old.as_ref().and_then(|old| shard.take_if((number, form), |stored| Arc::ptr_eq(stored, old)));
+        }
+        drop(shard);
+        drop(gone);
+        self.fetching.finish(end);
+    }
+}
+
+/// Whether two texts of the same length are the same, however they are cut into pieces.
+fn is_same(one: &[Arc<[u8]>], other: &[Arc<[u8]>]) -> bool {
+    let (mut others, mut left) = (other.iter(), &[][..]);
+    one.iter().all(|piece| {
+        let mut piece = &piece[..];
+        while !piece.is_empty() {
+            if left.is_empty() {
+                let Some(next) = others.next() else { return false };
+                left = next;
+            }
+            let (head, rest) = piece.split_at(piece.len().min(left.len()));
+            let (start, more) = left.split_at(head.len());
+            if head != start {
+                return false;
+            }
+            (piece, left) = (rest, more);
+        }
+        true
+    })
+}
+
+/// Puts small pieces together, so that nobody has to send many of them.
+fn tidy(pieces: Vec<Arc<[u8]>>, length: u64) -> Box<[Arc<[u8]>]> {
+    if pieces.len() < 2 || length / pieces.len() as u64 >= SMALL {
+        return pieces.into();
+    }
+    let whole = pieces.concat();
+    whole.chunks(LARGE).map(Into::into).collect()
+}

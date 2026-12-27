@@ -1,56 +1,453 @@
 //! The applications behind the server, and the connections to them.
-use crate::{net::Address, runtime::here, socket::Socket};
+pub mod check;
+pub mod health;
+
+use crate::{
+    clock,
+    net::Address,
+    numbers::{OfMember, Reason},
+    runtime::{here, sleep},
+    server,
+    socket::Socket,
+};
+use config::model::{self, Config, Pick};
+use health::Health;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
+    collections::HashMap,
     future::poll_fn,
+    hash::{DefaultHasher, Hash, Hasher},
     io,
+    net::{SocketAddr, ToSocketAddrs},
+    rc::Rc,
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError, RwLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     task::Poll,
     time::Duration,
 };
 
-const CONNECT_TIME: Duration = Duration::from_secs(5);
+/// The addresses that a name has at the moment.
+pub type Found = Arc<RwLock<Vec<SocketAddr>>>;
 
-pub struct Application {
-    address: Address,
-    /// Connections that wait for a request.
-    idle: RefCell<Vec<Socket>>,
-    /// The task that removes those which the application has closed.
-    sweeper: Cell<Option<u32>>,
+/// Names of applications. They are looked up again and again, so an application may move.
+#[derive(Clone, Default)]
+pub struct Names(Arc<RwLock<HashMap<(String, u16), Found>>>);
+
+const LOOKED_UP_AGAIN: Duration = Duration::from_secs(10);
+
+/// PHP-FPM and its like keep a process busy with each connection, also with one that nobody uses. A request that has waited this long may
+/// be waiting for such a process.
+const LET_GO: Duration = Duration::from_millis(5);
+/// How many requests wait for each of these applications, in all workers together.
+static WAITING: LazyLock<Mutex<HashMap<String, Arc<AtomicU32>>>> = LazyLock::new(Mutex::default);
+
+impl Names {
+    /// Looks up the names of this configuration that nobody has looked up yet. They stay known for as long as somebody has the result.
+    pub fn add(&self, config: &Config) -> Vec<Found> {
+        let members = config.groups.iter().flat_map(|group| &group.members);
+        let names =
+            members.filter_map(|member| if let model::Address::Name(name, port) = &member.address { Some((name, port)) } else { None });
+        names.map(|(name, &port)| self.get(name, port)).collect()
+    }
+
+    /// The addresses of a name. One that is new is looked up at once.
+    fn get(&self, name: &str, port: u16) -> Found {
+        let key = (name.to_owned(), port);
+        if let Some(found) = self.0.read().unwrap_or_else(PoisonError::into_inner).get(&key) {
+            return found.clone();
+        }
+        let found = Found::default();
+        look_up(name, port, &found);
+        self.0.write().unwrap_or_else(PoisonError::into_inner).entry(key).or_insert(found).clone()
+    }
+
+    /// Looks all names up again until nobody needs them any more.
+    pub fn keep_fresh(&self) {
+        let names = Arc::downgrade(&self.0);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(LOOKED_UP_AGAIN);
+                let Some(names) = names.upgrade() else { return };
+                let all: Vec<_> = {
+                    let mut names = names.write().unwrap_or_else(PoisonError::into_inner);
+                    // Some are left of a configuration from before, or of an address that was only in one request.
+                    names.retain(|_, found| Arc::strong_count(found) > 1);
+                    names.iter().map(|(key, found)| (key.clone(), found.clone())).collect()
+                };
+                all.iter().for_each(|((name, port), found)| look_up(name, *port, found));
+            }
+        });
+    }
 }
 
-impl Application {
-    pub fn new(address: Address) -> Self {
-        Self { address, idle: RefCell::default(), sweeper: Cell::new(None) }
+fn look_up(name: &str, port: u16, found: &Found) {
+    // While nobody answers, the old addresses are the best guess.
+    let Ok(addresses) = (name, port).to_socket_addrs() else { return };
+    let mut addresses: Vec<SocketAddr> = addresses.collect();
+    addresses.sort();
+    addresses.dedup();
+    if !addresses.is_empty() && *found.read().unwrap_or_else(PoisonError::into_inner) != addresses {
+        *found.write().unwrap_or_else(PoisonError::into_inner) = addresses;
+    }
+}
+
+enum Place {
+    Fixed(Address),
+    Named(Found),
+}
+
+/// Several addresses that do the same work.
+pub struct Group {
+    members: Vec<Rc<Member>>,
+    pick: Pick,
+    turn: Cell<u64>,
+}
+
+pub struct Member {
+    /// As it was written.
+    pub name: String,
+    place: Place,
+    weight: u32,
+    is_backup: bool,
+    is_down: bool,
+    /// After so many failures in a row it is left alone for a while. Zero: never.
+    failures: u32,
+    pause: Duration,
+    /// What all workers know about it.
+    pub health: Arc<Health>,
+    credit: Cell<i64>,
+    turn: Cell<usize>,
+    /// Requests of this worker that it is working on. Others may read it.
+    busy: Arc<AtomicU32>,
+    /// Connections that wait for a request, and since when.
+    idle: RefCell<Vec<(Socket, u64)>>,
+    keep: usize,
+    keep_time: u64,
+    /// The task that removes those which the application has closed.
+    sweeper: Cell<Option<u32>>,
+    /// Known once a request had to wait for a process.
+    waiting: OnceCell<Arc<AtomicU32>>,
+    numbers: Rc<RefCell<OfMember>>,
+}
+
+/// A request on a new connection, which may have to wait for a process.
+pub struct Wait {
+    waiting: Arc<AtomicU32>,
+    _still: Rc<()>,
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        self.waiting.fetch_sub(1, Relaxed);
+    }
+}
+
+/// An address as the configuration has it.
+pub fn written(address: &model::Address) -> String {
+    match address {
+        model::Address::Ip(ip, port) => SocketAddr::new(*ip, *port).to_string(),
+        model::Address::Name(name, port) => format!("{name}:{port}"),
+        model::Address::Unix(path) => format!("unix:{}", path.display()),
+    }
+}
+
+impl Member {
+    fn new(member: &model::Member, group: &model::Group, names: &Names) -> Self {
+        let place = match &member.address {
+            model::Address::Ip(ip, port) => Place::Fixed(SocketAddr::new(*ip, *port).into()),
+            model::Address::Unix(path) => Address::unix(path).map_or_else(|| Place::Named(Found::default()), Place::Fixed),
+            model::Address::Name(name, port) => Place::Named(names.get(name, *port)),
+        };
+        let name = written(&member.address);
+        let health = Health::of(&group.name, &name);
+        health.expect_checks(group.check.is_some());
+        Self {
+            name,
+            place,
+            weight: member.weight,
+            is_backup: member.backup,
+            is_down: member.down,
+            failures: member.failures,
+            pause: member.pause,
+            busy: health.count(),
+            health,
+            credit: Cell::new(0),
+            turn: Cell::new(0),
+            idle: RefCell::default(),
+            keep: group.keep,
+            keep_time: group.keep_time.as_millis() as u64,
+            sweeper: Cell::new(None),
+            waiting: OnceCell::new(),
+            numbers: Rc::default(),
+        }
+    }
+
+    /// What this worker has counted, and how it is at the moment.
+    pub fn numbers(&self) -> OfMember {
+        let mut numbers = self.numbers.borrow().clone();
+        (numbers.busy, numbers.idle) = (self.busy.load(Relaxed).into(), self.idle.borrow().len() as u64);
+        numbers.is_up = self.is_wanted().then(|| self.health.is_open(clock::now()));
+        numbers.is_paused = self.health.is_paused();
+        numbers
+    }
+
+    /// Whether requests may go there at all.
+    fn is_wanted(&self) -> bool {
+        !self.is_down && !self.health.is_paused()
+    }
+
+    /// Counts an answer, and how long it took until its head was here.
+    pub fn count_answer(&self, status: u16, time: Duration) {
+        self.numbers.borrow_mut().answered(status, time);
+    }
+
+    pub fn count_failure(&self, why: Reason) {
+        self.numbers.borrow_mut().failed(why);
+    }
+
+    /// Sees to it that a request gets a process, until what this returns is dropped: connections that nobody uses give way.
+    pub fn wait(&self) -> Wait {
+        let find = || {
+            let mut all = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+            all.retain(|_, waiting| Arc::strong_count(waiting) > 1);
+            all.entry(self.name.clone()).or_default().clone()
+        };
+        let waiting = self.waiting.get_or_init(find).clone();
+        waiting.fetch_add(1, Relaxed);
+        let still = Rc::new(());
+        let (name, is_waiting) = (self.name.clone(), Rc::downgrade(&still));
+        here().spawn(async move {
+            sleep(LET_GO).await;
+            if is_waiting.strong_count() > 0 {
+                server::let_go(&name);
+            }
+        });
+        Wait { waiting, _still: still }
+    }
+
+    /// Closes the connections that nobody uses.
+    pub fn let_go(&self) {
+        self.idle.take();
+    }
+
+    /// Whether the configuration says the same about both.
+    fn is_like(&self, other: &Self) -> bool {
+        let words =
+            |member: &Self| (member.weight, member.is_backup, member.is_down, member.failures, member.pause, member.keep, member.keep_time);
+        self.name == other.name && words(self) == words(other)
     }
 
     /// A connection that is still open, and that has carried requests before.
     pub fn used(&self) -> Option<Socket> {
         let mut idle = self.idle.borrow_mut();
-        std::iter::from_fn(|| idle.pop()).find(|socket| !socket.is_disturbed())
+        std::iter::from_fn(|| idle.pop()).map(|(socket, _)| socket).find(|socket| !socket.is_disturbed())
     }
 
-    pub async fn connect(&self) -> io::Result<Socket> {
-        here().limit(CONNECT_TIME);
-        Socket::connect(&self.address).await
+    pub async fn connect(&self, time: Duration) -> io::Result<Socket> {
+        here().limit(time);
+        let found = match &self.place {
+            Place::Fixed(address) => return Socket::connect(address).await,
+            Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).clone(),
+        };
+        let mut last = io::Error::from(io::ErrorKind::HostUnreachable);
+        for _ in 0..found.len().min(3) {
+            self.turn.set(self.turn.get().wrapping_add(1));
+            match Socket::connect(&found[self.turn.get() % found.len()].into()).await {
+                Ok(socket) => return Ok(socket),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
     }
 
     /// Keeps a connection for the next request.
-    pub fn keep(&self, socket: Socket) {
+    pub fn keep(self: &Rc<Self>, socket: Socket) {
+        let is_wanted = self.waiting.get().is_some_and(|waiting| waiting.load(Relaxed) > 0);
+        // One that is paused may be about to end, and would wait for them.
+        if is_wanted || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
+            return;
+        }
         // Shows at once if the application closes it.
         socket.receive_later();
-        if let Some(sweeper) = self.sweeper.get() {
-            socket.call(sweeper);
-        }
-        self.idle.borrow_mut().push(socket);
+        let sweeper = self.sweeper.get().unwrap_or_else(|| {
+            let member = Rc::downgrade(self);
+            let sweeper = here().spawn(async move {
+                poll_fn::<(), _>(|_| {
+                    let Some(member) = member.upgrade() else { return Poll::Ready(()) };
+                    let now = clock::now();
+                    member.idle.borrow_mut().retain(|(socket, since)| !socket.is_disturbed() && now < since + member.keep_time);
+                    Poll::Pending
+                })
+                .await;
+            });
+            self.sweeper.set(Some(sweeper));
+            sweeper
+        });
+        socket.call(sweeper);
+        self.idle.borrow_mut().push((socket, clock::now()));
     }
 
-    /// Removes the connections that the application closes.
-    pub async fn sweep(&self) {
-        self.sweeper.set(Some(here().current()));
-        poll_fn::<(), _>(|_| {
-            self.idle.borrow_mut().retain(|socket| !socket.is_disturbed());
-            Poll::Pending
-        })
-        .await;
+    /// Has connections closed that have waited too long. Returns whether there are any that wait.
+    pub fn look_after(&self) -> bool {
+        let waits = !self.idle.borrow().is_empty();
+        if let Some(sweeper) = self.sweeper.get().filter(|_| waits) {
+            here().wake(sweeper);
+        }
+        waits
     }
+
+    pub fn has_failed(&self, why: impl FnOnce() -> String) {
+        self.health.has_failed(self.failures, self.pause, why);
+    }
+}
+
+/// Counts a request for as long as an application works on it.
+pub struct Busy(pub Rc<Member>);
+
+impl Busy {
+    pub fn new(member: Rc<Member>) -> Self {
+        // Nobody else writes it.
+        member.busy.store(member.busy.load(Relaxed) + 1, Relaxed);
+        Self(member)
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.busy.store(self.0.busy.load(Relaxed).saturating_sub(1), Relaxed);
+    }
+}
+
+impl Group {
+    /// Members that were in the group before, just as they are now, go on with their connections and with what is known about them. Of
+    /// one that is different now, only what was counted stays.
+    pub fn new(group: &model::Group, names: &Names, before: Option<&Self>) -> Self {
+        let mut before = before.map_or_else(Vec::new, |before| before.members.clone());
+        let members = group.members.iter().map(|member| {
+            let mut new = Member::new(member, group, names);
+            if let Some(place) = before.iter().position(|old| old.is_like(&new)) {
+                return before.swap_remove(place);
+            }
+            if let Some(place) = before.iter().position(|old| old.name == new.name) {
+                new.numbers = before.swap_remove(place).numbers.clone();
+            }
+            Rc::new(new)
+        });
+        Self { members: members.collect(), pick: group.pick.clone(), turn: Cell::new(0) }
+    }
+
+    pub fn members(&self) -> &[Rc<Member>] {
+        &self.members
+    }
+
+    /// Whether there is somebody who has not been asked yet.
+    pub fn has_more(&self, tried: u64) -> bool {
+        self.members.iter().enumerate().any(|(n, member)| member.is_wanted() && (n >= 64 || tried >> n & 1 == 0))
+    }
+
+    /// Whether nobody gets a request because somebody has said so.
+    pub fn is_paused(&self) -> bool {
+        !self.members.iter().any(|member| member.is_wanted()) && self.members.iter().any(|member| !member.is_down)
+    }
+
+    /// What decides who gets a request, if that is a value.
+    pub fn key(&self) -> Option<&config::value::Text> {
+        if let Pick::By(text) = &self.pick { Some(text) } else { None }
+    }
+
+    /// Chooses who gets a request. `tried` has one bit for each that has failed with it.
+    pub fn choose(&self, key: &[u8], tried: u64) -> Option<(usize, &Rc<Member>)> {
+        let is_new = |n: usize| n >= 64 || tried >> n & 1 == 0;
+        if let [only] = &self.members[..] {
+            let chosen = (is_new(0) && only.is_wanted()).then_some((0, only))?;
+            only.health.try_anyway();
+            return Some(chosen);
+        }
+        let all = || self.members.iter().enumerate().filter(|(n, member)| is_new(*n) && member.is_wanted());
+        loop {
+            let now = clock::now();
+            let well = |is_backup: bool| all().filter(move |(_, member)| member.is_backup == is_backup && member.health.is_open(now));
+            let Some(is_backup) = [false, true].into_iter().find(|&is_backup| well(is_backup).next().is_some()) else { break };
+            let chosen = self.pick(well(is_backup).collect(), key)?;
+            // If it was left out until now, one request finds out whether it is back. The others go elsewhere.
+            if chosen.1.health.takes(now, chosen.1.pause) {
+                return Some(chosen);
+            }
+        }
+        // All of them have failed lately. One of them may be back.
+        let chosen = self.pick(all().collect(), key)?;
+        chosen.1.health.try_anyway();
+        Some(chosen)
+    }
+
+    fn pick<'a>(&self, all: Vec<(usize, &'a Rc<Member>)>, key: &[u8]) -> Option<(usize, &'a Rc<Member>)> {
+        let share = |member: &Member| f64::from(member.busy.load(Relaxed) + 1) / f64::from(member.weight.max(1));
+        let hash = |what: &dyn Fn(&mut DefaultHasher)| {
+            let mut hasher = DefaultHasher::new();
+            what(&mut hasher);
+            hasher.finish()
+        };
+        self.turn.set(self.turn.get() + 1);
+        match self.pick {
+            Pick::By(_) if !key.is_empty() => {
+                // Whoever leaves or comes changes nothing for the others.
+                let score = |member: &Member| {
+                    let place = hash(&|hasher| (key, &member.name).hash(hasher));
+                    f64::from(member.weight.max(1)) / -((place as f64 + 1.0) / 2f64.powi(64)).ln()
+                };
+                all.into_iter().max_by(|a, b| score(a.1).total_cmp(&score(b.1)))
+            }
+            Pick::Random => {
+                let chosen =
+                    |n: u64| all.get(hash(&|hasher| (self.turn.get(), n, clock::now()).hash(hasher)) as usize % all.len().max(1)).copied();
+                [chosen(0)?, chosen(1)?].into_iter().min_by(|a, b| share(a.1).total_cmp(&share(b.1)))
+            }
+            _ => {
+                let least = all.iter().map(|(_, member)| share(member)).fold(f64::INFINITY, f64::min);
+                let all: Vec<_> =
+                    all.into_iter().filter(|(_, member)| !matches!(self.pick, Pick::LeastBusy) || share(member) <= least).collect();
+                let whole: i64 = all.iter().map(|(_, member)| i64::from(member.weight.max(1))).sum();
+                all.iter().for_each(|(_, member)| member.credit.set(member.credit.get() + i64::from(member.weight.max(1))));
+                let best = all.into_iter().rev().max_by_key(|(_, member)| member.credit.get())?;
+                best.1.credit.set(best.1.credit.get() - whole);
+                Some(best)
+            }
+        }
+    }
+}
+
+/// The group for an address that is only known now, as `host:port` or `unix:/path`. The rest is the path behind it.
+pub fn split(address: &[u8]) -> Option<(String, &[u8])> {
+    if address.starts_with(b"unix:") {
+        let end = address
+            .windows(2)
+            .position(|pair| pair == b":/")
+            .and_then(|first| address[first + 2..].windows(2).position(|pair| pair == b":/").map(|next| first + 2 + next));
+        let (socket, rest) = end.map_or((address, &b""[..]), |end| (&address[..end], &address[end + 1..]));
+        return Some((String::from_utf8(socket.to_vec()).ok()?, rest));
+    }
+    let start = address.strip_prefix(b"http://").unwrap_or(address);
+    let end = start.iter().position(|&c| matches!(c, b'/' | b'?')).unwrap_or(start.len());
+    let host = std::str::from_utf8(&start[..end]).ok()?;
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']');
+    (!host.is_empty() && host.chars().all(is_plain)).then(|| (host.to_owned(), &start[end..]))
+}
+
+/// A group with one address.
+pub fn single(text: &str, names: &Names) -> Option<Group> {
+    let address = text;
+    let address = if let Some(path) = address.strip_prefix("unix:") {
+        model::Address::Unix(path.into())
+    } else if let Ok(address) = address.parse::<SocketAddr>() {
+        model::Address::Ip(address.ip(), address.port())
+    } else {
+        let (name, port) = address.rsplit_once(':').map_or(Some((address, 80)), |(name, port)| Some((name, port.parse().ok()?)))?;
+        name.parse().map_or_else(|_| model::Address::Name(name.to_owned(), port), |ip| model::Address::Ip(ip, port))
+    };
+    let member = model::Member { address, weight: 1, backup: false, down: false, failures: 0, pause: Duration::ZERO };
+    let name = text.to_owned();
+    let group = model::Group { name, members: vec![member], keep: 64, keep_time: Duration::from_secs(60), ..Default::default() };
+    Some(Group::new(&group, names, None))
 }

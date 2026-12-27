@@ -2,14 +2,18 @@
 use crate::{
     buffers::Kind,
     net::{self, Address, Pipe},
-    part::Part,
+    part::{Part, Text},
     runtime::{Ask, Asked, Keep, give_way, here, received},
 };
 use io_uring::cqueue;
 use std::{
     cell::{Cell, RefCell},
+    error::Error,
+    fmt,
     future::{Future, poll_fn},
     io::{self, ErrorKind},
+    mem,
+    ops::Range,
     os::fd::{AsRawFd, IntoRawFd, RawFd},
     pin::{Pin, pin},
     task::Poll,
@@ -20,9 +24,80 @@ use std::{
 const TURN: usize = 1024 * 1024;
 /// How many pipes are kept for later.
 const KEPT: usize = 64;
+/// With at least this much still to come, larger buffers are worth asking the kernel once more.
+pub const MUCH: u64 = 8 * 1024;
+/// So long an application waits for a visitor, all in all. If that is most of the time that an answer takes, somebody else waits.
+const SLOW: u64 = 250;
+/// A body up to this size is copied behind its head and leaves with it.
+const SMALL: usize = 16 * 1024;
+/// This much of a file is read at once when it has to be encrypted: a few records.
+const PIECE: u64 = 64 * 1024;
 
 thread_local! {
     static PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
+    /// Where the text lies in what was received last.
+    static PLACES: RefCell<Vec<Range<usize>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The encryption of a connection.
+struct Secure {
+    connection: tls::Connection,
+    /// The start of a record that has not come completely.
+    pending: Vec<u8>,
+    /// Records that have to leave before all others.
+    waiting: Vec<u8>,
+    /// The other side does not go on without them.
+    is_urgent: bool,
+}
+
+impl Secure {
+    /// Decrypts what has come. The text stays where it is, as far as possible. Also returns whether it was the last.
+    fn open(&mut self, mut part: Part) -> io::Result<(Part, bool)> {
+        let mut joined = mem::take(&mut self.pending);
+        let is_joined = !joined.is_empty();
+        if is_joined {
+            joined.extend_from_slice(&part);
+            part = Part::EMPTY;
+        }
+        PLACES.with_borrow_mut(|places| {
+            let bytes = if is_joined { &mut joined[..] } else { part.bytes_mut().unwrap_or_default() };
+            let result = self.connection.receive(bytes, places, &mut self.waiting);
+            let received = result.map_err(|e| {
+                self.is_urgent = true;
+                io::Error::new(ErrorKind::InvalidData, e)
+            })?;
+            // The first ticket can leave with the first answer. All else is waited for.
+            self.is_urgent |= !(received.ready && self.connection.version_name() == "TLSv1.3");
+            let Some(first) = places.first().cloned() else {
+                if received.used == 0 && is_joined {
+                    self.pending = joined;
+                } else {
+                    self.pending.extend_from_slice(&bytes[received.used..]);
+                }
+                return Ok((Part::EMPTY, received.closed));
+            };
+            let mut end = first.end;
+            for place in &places[1..] {
+                bytes.copy_within(place.clone(), end);
+                end += place.len();
+            }
+            self.pending.extend_from_slice(&bytes[received.used..]);
+            if is_joined {
+                part = Text::from(joined).into();
+            }
+            part.shorten(end);
+            part.skip(first.start);
+            Ok((part, received.closed))
+        })
+    }
+
+    /// Encrypts these, behind what waits.
+    fn seal(&mut self, parts: &[&[u8]]) -> io::Result<Part> {
+        let mut text = Text::new();
+        text.append(&mut self.waiting);
+        self.connection.send(parts, &mut text).map_err(|e| io::Error::new(ErrorKind::BrokenPipe, e))?;
+        Ok(text.into())
+    }
 }
 
 pub struct Socket {
@@ -34,9 +109,12 @@ pub struct Socket {
     pub kind: Cell<Kind>,
     /// The kernel receives without being asked each time.
     always: bool,
+    /// Slow connections have all buffers. The kernel only says when something has come, and memory is found for it then.
+    is_alone: Cell<bool>,
     /// More has come than was received so far.
     more: Cell<bool>,
     ended: Cell<bool>,
+    secure: Option<Box<RefCell<Secure>>>,
 }
 
 impl Socket {
@@ -52,9 +130,64 @@ impl Socket {
             sending: RefCell::default(),
             kind: Cell::new(Kind::Short),
             always,
+            is_alone: Cell::new(false),
             more: Cell::new(false),
             ended: Cell::new(false),
+            secure: None,
         }
+    }
+
+    /// Goes through the handshake of TLS, whose first bytes have come already. Returns what has come with its end.
+    pub async fn encrypt(&mut self, connection: tls::Connection, mut came: Part) -> io::Result<Part> {
+        let secure = Secure { connection, pending: Vec::new(), waiting: Vec::new(), is_urgent: false };
+        self.secure = Some(Box::new(RefCell::new(secure)));
+        loop {
+            let (part, is_last) = self.open(came)?;
+            if is_last {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+            if self.with_tls(tls::Connection::ready) == Some(true) {
+                return Ok(part);
+            }
+            came = poll_fn(|_| {
+                self.say_waiting();
+                self.poll_bytes()
+            })
+            .await?;
+            if came.is_empty() {
+                return Err(ErrorKind::UnexpectedEof.into());
+            }
+        }
+    }
+
+    /// Decrypts what has come, and answers what TLS itself has asked.
+    fn open(&self, part: Part) -> io::Result<(Part, bool)> {
+        let Some(secure) = &self.secure else { return Ok((part, false)) };
+        let opened = secure.borrow_mut().open(part);
+        self.say_waiting();
+        opened
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.secure.is_some()
+    }
+
+    /// Looks at the encryption, if there is any.
+    pub fn with_tls<T>(&self, look: impl FnOnce(&tls::Connection) -> T) -> Option<T> {
+        self.secure.as_ref().map(|secure| look(&secure.borrow().connection))
+    }
+
+    /// Sends what the other side waits for, once nothing else is on its way.
+    fn say_waiting(&self) {
+        let Some(mut secure) = self.secure.as_ref().map(|secure| secure.borrow_mut()) else { return };
+        if !secure.is_urgent || secure.waiting.is_empty() {
+            return;
+        }
+        if self.sending.borrow().as_ref().is_some_and(|(asked, _)| asked.next().is_none()) {
+            return;
+        }
+        secure.is_urgent = false;
+        self.start(Text::from(mem::take(&mut secure.waiting)).into(), false);
     }
 
     pub async fn connect(address: &Address) -> io::Result<Self> {
@@ -65,8 +198,16 @@ impl Socket {
         Ok(socket)
     }
 
-    /// Lets the kernel receive before anybody waits for it. Nothing can be there yet.
+    /// Much is about to come in, so the next buffers are larger. What is here already can still be taken.
+    pub fn expect_much(&self) {
+        if self.kind.replace(Kind::Long) != Kind::Long {
+            self.receiving.borrow().iter().for_each(Asked::stop);
+        }
+    }
+
+    /// Lets the kernel receive before anybody waits for it. Nothing can be there yet, and what was sent is not wanted any more.
     pub fn receive_later(&self) {
+        self.sending.take();
         let mut receiving = self.receiving.borrow_mut();
         if receiving.is_none() {
             *receiving = Some(self.ask_to_receive(true));
@@ -74,11 +215,35 @@ impl Socket {
     }
 
     fn ask_to_receive(&self, later: bool) -> Asked {
+        if here().has_no_buffers() {
+            self.is_alone.set(true);
+            return here().ask(Ask::Ready { descriptor: self.descriptor, events: libc::POLLIN }, Keep::Nothing);
+        }
         here().ask(Ask::Receive { from: self.descriptor, kind: self.kind.get(), always: self.always, later }, Keep::Nothing)
     }
 
     /// The next bytes that come in, or none at the end.
     pub fn poll_receive(&self) -> Poll<io::Result<Part>> {
+        if self.secure.is_none() {
+            return self.poll_bytes();
+        }
+        loop {
+            self.say_waiting();
+            let part = match self.poll_bytes() {
+                Poll::Ready(Ok(part)) if !part.is_empty() => part,
+                other => return other,
+            };
+            let opened = self.open(part);
+            self.ended.set(!matches!(opened, Ok((_, false))));
+            match opened {
+                Ok((part, _)) if part.is_empty() => {}
+                opened => return Poll::Ready(opened.map(|(part, _)| part)),
+            }
+        }
+    }
+
+    /// The next bytes as they come in.
+    fn poll_bytes(&self) -> Poll<io::Result<Part>> {
         let mut receiving = self.receiving.borrow_mut();
         while !self.ended.get() {
             let asked = receiving.get_or_insert_with(|| self.ask_to_receive(false));
@@ -87,6 +252,19 @@ impl Socket {
             };
             if asked.is_over() {
                 *receiving = None;
+            }
+            if self.is_alone.take() && result >= 0 {
+                let (mut text, room) = (Text::new(), self.kind.get().size());
+                match net::receive(self.descriptor, &mut text, room) {
+                    Ok(0) => self.ended.set(true),
+                    Ok(count) => {
+                        self.more.set(count == room);
+                        return Poll::Ready(Ok(text.into()));
+                    }
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                    Err(e) => return Poll::Ready(Err(e)),
+                }
+                continue;
             }
             self.more.set(cqueue::sock_nonempty(flags));
             let part = received(result, flags);
@@ -114,6 +292,16 @@ impl Socket {
         self.ended.get() || self.receiving.borrow().as_ref().is_some_and(Asked::has_result)
     }
 
+    /// Whether nothing more will come. Otherwise the current task is called when something does.
+    pub fn has_ended(&self) -> bool {
+        self.ended.get() || self.receiving.borrow().as_ref().is_some_and(Asked::has_ended)
+    }
+
+    /// Whether the other side has refused what was sent last.
+    pub fn is_broken(&self) -> bool {
+        net::is_broken(self.descriptor)
+    }
+
     /// Has a task called when something comes.
     pub fn call(&self, task: u32) {
         self.receiving.borrow().iter().for_each(|asked| asked.call(task));
@@ -122,35 +310,81 @@ impl Socket {
     /// Waits until what was sent before has left, then starts to send this. `more` says that something follows at once.
     pub async fn send(&self, part: Part, more: bool) -> io::Result<()> {
         self.flush().await?;
-        self.start_to_send(part, more);
+        if let Some(secure) = &self.secure {
+            if !part.is_empty() {
+                let sealed = secure.borrow_mut().seal(&[&part])?;
+                self.start(sealed, more);
+            }
+        } else {
+            self.start(part, more);
+        }
         Ok(())
     }
 
-    /// Starts to send, when nothing else is being sent.
+    /// Sends the head of an answer and the start of its body, in as few packets as possible.
+    pub async fn send_both(&self, head: Text, mut part: Part, more: bool) -> io::Result<()> {
+        self.flush().await?;
+        if let Some(secure) = &self.secure {
+            let sealed = secure.borrow_mut().seal(&[&head, &part])?;
+            self.start(sealed, more);
+        } else if part.len() <= SMALL || part.has_room(head.len()) {
+            part.prepend(&head);
+            self.start(part, more);
+        } else {
+            self.start(head.into(), true);
+            self.flush().await?;
+            self.start(part, more);
+        }
+        Ok(())
+    }
+
+    /// Starts to send something unencrypted, when nothing else is being sent.
     pub fn start_to_send(&self, part: Part, more: bool) {
+        debug_assert!(self.secure.is_none(), "it would leave as it is");
+        self.start(part, more);
+    }
+
+    /// Has the kernel send this.
+    fn start(&self, part: Part, more: bool) {
         let length = part.len();
         if length > 0 {
             let ask = Ask::Send { to: self.descriptor, bytes: part.as_ptr(), length, more };
-            *self.sending.borrow_mut() = Some((here().ask(ask, Keep::Part(part)), length));
+            // Only requests to applications may have to go again.
+            let keep = if self.always || part.is_lent() { Keep::Part(part) } else { Keep::Request(part) };
+            *self.sending.borrow_mut() = Some((here().ask(ask, keep), length));
         }
+    }
+
+    /// Starts to send all of these bytes, when nothing else is being sent.
+    pub fn send_all(&self, bytes: &mut Vec<u8>) -> io::Result<()> {
+        let part = if let Some(secure) = &self.secure {
+            let sealed = secure.borrow_mut().seal(&[bytes])?;
+            bytes.clear();
+            sealed
+        } else {
+            Text::from(mem::take(bytes)).into()
+        };
+        self.start(part, false);
+        Ok(())
     }
 
     /// Waits until everything has left. An error says that it could not, or not completely.
     pub async fn flush(&self) -> io::Result<()> {
-        poll_fn(|_| {
-            let mut sending = self.sending.borrow_mut();
-            let Some((asked, length)) = &*sending else { return Poll::Ready(Ok(())) };
-            let Some((result, _)) = asked.next() else {
-                return if here().is_late() { Poll::Ready(Err(ErrorKind::TimedOut.into())) } else { Poll::Pending };
-            };
-            let whole = result == *length as i32;
-            *sending = None;
-            Poll::Ready(if whole { Ok(()) } else { Err(ErrorKind::BrokenPipe.into()) })
-        })
-        .await
+        poll_fn(|_| self.poll_flush()).await
     }
 
-    /// What was sent last, once the kernel is done with it.
+    pub fn poll_flush(&self) -> Poll<io::Result<()>> {
+        let mut sending = self.sending.borrow_mut();
+        let Some((asked, length)) = &*sending else { return Poll::Ready(Ok(())) };
+        let Some((result, _)) = asked.next() else {
+            return if here().is_late() { Poll::Ready(Err(ErrorKind::TimedOut.into())) } else { Poll::Pending };
+        };
+        let whole = result == *length as i32;
+        *sending = None;
+        Poll::Ready(if whole { Ok(()) } else { Err(ErrorKind::BrokenPipe.into()) })
+    }
+
+    /// The request that was sent last, once the kernel is done with it.
     pub async fn take_back(&self) -> Part {
         let Some((asked, _)) = self.sending.take() else { return Part::EMPTY };
         let _ = poll_fn(|_| if asked.next().is_some() { Poll::Ready(()) } else { Poll::Pending }).await;
@@ -166,7 +400,23 @@ impl Socket {
         here().ask(Ask::Ready { descriptor: self.descriptor, events }, Keep::Nothing).once().await.map(|_| ())
     }
 
-    /// Tells the other side that nothing more comes.
+    /// Waits until everything has left, and says that nothing follows if that has to be said.
+    pub async fn finish(&self) -> io::Result<()> {
+        self.flush().await?;
+        if let Some(secure) = &self.secure {
+            let mut text = Text::new();
+            {
+                let mut secure = secure.borrow_mut();
+                text.append(&mut secure.waiting);
+                secure.connection.close(&mut text);
+            }
+            self.start(text.into(), false);
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Closes the way out.
     pub fn end(&self) {
         net::shut(self.descriptor, false);
     }
@@ -198,51 +448,168 @@ impl Drop for Socket {
     }
 }
 
-/// Moves this much from one connection to another, or all there is, without taking it out of the kernel. `each` is called whenever
-/// something has moved.
-pub async fn pump(from: &Socket, to: &Socket, left: &mut Option<u64>, each: impl Fn()) -> io::Result<()> {
-    to.flush().await?;
+/// Reads a part of a file into memory, as much of it as is sent at once.
+pub async fn read(file: RawFd, range: Range<u64>) -> io::Result<Part> {
+    let length = (range.end - range.start).min(PIECE) as usize;
+    let mut text = Text::new();
+    text.reserve(length);
+    let ask = Ask::Read { file, at: range.start, room: text.as_mut_ptr(), length };
+    let asked = here().ask(ask, Keep::Room(text));
+    let (result, _) = poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await;
+    match result {
+        0 => Err(ErrorKind::UnexpectedEof.into()),
+        1.. => Ok(asked.take_text(result as usize).into()),
+        error => Err(io::Error::from_raw_os_error(-error)),
+    }
+}
+
+/// Where a long body comes from.
+pub enum Source<'a> {
+    Socket(&'a Socket),
+    /// An open file, and the place where it goes on.
+    File(RawFd, u64),
+}
+
+/// An error on the side that something comes from.
+#[derive(Debug)]
+struct OfSource(io::Error);
+
+impl fmt::Display for OfSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Error for OfSource {}
+
+fn of_source(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), OfSource(error))
+}
+
+/// Whether `pump` has failed because of where it takes from. Otherwise it was the side that gets it.
+pub fn is_of_source(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|error| error.is::<OfSource>())
+}
+
+/// Notices that an application waits for its visitor most of the time.
+pub struct Patience {
+    since: u64,
+    waited: u64,
+    /// So much could wait somewhere else. With more than that left, the application has to wait in any case.
+    most: u64,
+}
+
+impl Patience {
+    pub fn new(most: u64) -> Self {
+        Self { since: here().now(), waited: 0, most }
+    }
+
+    /// Waits for something that the visitor has to do first, while the application still has this much to send. Returns nothing when it has
+    /// waited long enough.
+    pub async fn wait<T>(&mut self, mut what: Pin<&mut impl Future<Output = T>>, left: u64) -> Option<T> {
+        let mut start = None;
+        poll_fn(|context| {
+            let done = what.as_mut().poll(context);
+            let now = here().now();
+            let waited = self.waited + now - *start.get_or_insert(now);
+            if let Poll::Ready(result) = done {
+                self.waited = waited;
+                return Poll::Ready(Some(result));
+            }
+            if left <= self.most {
+                if waited >= SLOW && waited * 4 >= (now - self.since) * 3 {
+                    return Poll::Ready(None);
+                }
+                here().remind(Duration::from_millis(SLOW));
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+/// Waits for the side that gets something, but not for ever if somebody else waits too.
+async fn wait_for(to: impl Future<Output = io::Result<()>>, patience: &mut Option<&mut Patience>, left: u64) -> io::Result<bool> {
+    match patience {
+        Some(patience) => patience.wait(pin!(to), left).await.map_or(Ok(false), |done| done.map(|()| true)),
+        None => to.await.map(|()| true),
+    }
+}
+
+/// Moves this much to a connection without taking it out of the kernel. Each side may be silent for so long. If somebody else loses
+/// patience, this returns what was on its way.
+pub async fn pump(
+    mut from: Source<'_>,
+    to: &Socket,
+    left: &mut u64,
+    times: (Duration, Duration),
+    mut patience: Option<&mut Patience>,
+) -> io::Result<Option<Text>> {
+    here().limit(times.1);
+    if !wait_for(to.flush(), &mut patience, *left).await? {
+        return Ok(Some(Text::new()));
+    }
     let pipe = PIPES.with_borrow_mut(Vec::pop).map_or_else(Pipe::new, Ok)?;
     let (mut inside, mut moved, mut corked) = (0, 0, false);
-    while inside > 0 || *left != Some(0) {
+    let mut rest = None;
+    while inside > 0 || *left > 0 {
         if inside == 0 {
-            match pipe.fill(from.descriptor, left.map_or(TURN, |left| left.min(TURN as u64) as usize)) {
-                Ok(0) if left.is_none() => break,
-                Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            let most = (*left).min(TURN as u64) as usize;
+            let filled = match &from {
+                Source::Socket(socket) => pipe.fill(socket.descriptor, None, most),
+                Source::File(file, at) => pipe.fill(*file, Some(*at as i64), most),
+            };
+            match filled {
+                Ok(0) => return Err(of_source(ErrorKind::UnexpectedEof.into())),
                 Ok(came) => {
                     inside = came;
-                    *left = left.map(|left| left - came as u64);
+                    if let Source::File(_, at) = &mut from {
+                        *at += came as u64;
+                    }
+                    *left -= came as u64;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     if corked {
                         net::uncork(to.descriptor);
                     }
-                    from.ready(libc::POLLIN | libc::POLLRDHUP).await?;
+                    here().limit(times.0);
+                    match &from {
+                        Source::Socket(socket) => socket.ready(libc::POLLIN | libc::POLLRDHUP).await.map_err(of_source)?,
+                        Source::File(..) => return Err(of_source(e)),
+                    }
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(of_source(e)),
             }
         }
-        corked = left.is_some_and(|left| left > 0);
+        corked = *left > 0;
         match pipe.drain(to.descriptor, inside, corked) {
             Ok(0) => return Err(ErrorKind::BrokenPipe.into()),
             Ok(went) => (inside, moved) = (inside - went, moved + went),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => to.ready(libc::POLLOUT).await?,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                here().limit(times.1);
+                if !wait_for(to.ready(libc::POLLOUT), &mut patience, *left + inside as u64).await? {
+                    let mut text = Text::new();
+                    pipe.take(inside, &mut text)?;
+                    (rest, inside) = (Some(text), 0);
+                    break;
+                }
+            }
             Err(e) => return Err(e),
         }
-        each();
         if moved >= TURN {
             moved = 0;
             give_way().await;
         }
     }
     // Nothing is left in it that could come out in another body.
+    debug_assert_eq!(inside, 0);
     PIPES.with_borrow_mut(|pipes| {
         if pipes.len() < KEPT {
             pipes.push(pipe);
         }
     });
-    Ok(())
+    Ok(rest)
 }
 
 pub enum Either<A, B> {
@@ -261,22 +628,45 @@ pub async fn first_of<A, B>(mut a: Pin<&mut impl Future<Output = A>>, mut b: Pin
     .await
 }
 
-/// Passes on what comes in at one connection until its other side is done. Both directions count as life.
-async fn pass_on(from: &Socket, to: &Socket, silence: Duration) -> io::Result<()> {
-    loop {
-        let part = from.receive().await?;
-        here().limit(silence);
-        if part.is_empty() {
-            to.flush().await?;
-            to.end();
-            return Ok(());
-        }
-        to.send(part, false).await?;
+/// One end of a tunnel.
+pub trait End {
+    /// What comes in next, or nothing once the other side is done.
+    async fn next(&self) -> io::Result<Part>;
+    async fn pass(&self, part: Part) -> io::Result<()>;
+    /// Nothing follows.
+    async fn close(&self) -> io::Result<()>;
+}
+
+impl End for Socket {
+    async fn next(&self) -> io::Result<Part> {
+        self.receive().await
+    }
+
+    async fn pass(&self, part: Part) -> io::Result<()> {
+        self.send(part, false).await
+    }
+
+    async fn close(&self) -> io::Result<()> {
+        self.finish().await?;
+        self.end();
+        Ok(())
     }
 }
 
-/// Connects two connections with each other until both sides are done, or nothing has come for this long.
-pub async fn pump_both(a: &Socket, b: &Socket, silence: Duration) -> io::Result<()> {
+/// Passes on what comes in at one end until its other side is done. Both directions count as life.
+async fn pass_on(from: &impl End, to: &impl End, silence: Duration) -> io::Result<()> {
+    loop {
+        let part = from.next().await?;
+        here().limit(silence);
+        if part.is_empty() {
+            return to.close().await;
+        }
+        to.pass(part).await?;
+    }
+}
+
+/// Connects two ends with each other until both sides are done, or nothing has come for this long.
+pub async fn pump_both(a: &impl End, b: &impl End, silence: Duration) -> io::Result<()> {
     here().limit(silence);
     let (mut there, mut back) = (pin!(pass_on(a, b, silence)), pin!(pass_on(b, a, silence)));
     let (mut there_done, mut back_done) = (false, false);

@@ -2,14 +2,14 @@
 """Every server without a firewall, jetgate too: forwarding requests to an application, on two cores each.
 
 usage: bench/proxy.py JETGATE [NAME...]
-JETGATE is the binary to test. NAME limits the test to some of the other servers. It takes about five minutes and needs root,
+JETGATE is the binary to test. NAME limits the test to some of the other servers. It takes about six minutes and needs root,
 wrk and curl. IMAGES is the folder that images.sh made, and sources.sh builds the rest. bench/firewall.py does the same with a
 firewall in every server, and its two loads are the first two here.
 """
 import functools
 import sys
 
-from common import SAME, application, compare, content, different, isolate, memory, ours, quiet_cores, running, setup, wrk
+from common import SAME, application, compare, content, different, isolate, ours, quiet_cores, running, setup, wrk
 from servers import SERVERS, program
 
 APPLICATION, FIRST, OURS = 38080, 38081, 38180
@@ -39,8 +39,8 @@ def main():
     with running(commands, names) as pids:
         for title, (connections, more, path, size) in loads.items():
             load = functools.partial(wrk, cores[10:], seconds=1, connections=connections, more=more, path=path, size=size)
-            compare(title, names, pids, load, rounds=3)
-        print("\nmemory after the test: " + ", ".join(f"{name} {memory(pids[port]):.1f} MB" for port, name in names.items()))
+            # With few connections one interruption by other work on the machine decides the 99%, so they get more rounds.
+            compare(title, names, pids, load, rounds=6 if connections == 8 else 3)
 
 
 main()

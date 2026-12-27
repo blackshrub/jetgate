@@ -1,0 +1,157 @@
+//! Pages that are sent while they come in, and those that a thread finds again without asking the store.
+mod common;
+use cache::{Ask, Coming, Found, Look, More, Near};
+use common::{Calls, MINUTE, NOW, Site, complete, kind};
+use std::sync::Arc;
+
+fn text(coming: &Coming, number: usize) -> String {
+    match coming.piece(number) {
+        More::Piece(piece) => String::from_utf8_lossy(&piece).into_owned(),
+        More::Later => "later".into(),
+        More::End => "end".into(),
+        More::Broken => "broken".into(),
+    }
+}
+
+fn head(length: usize, more: &str) -> Vec<u8> {
+    format!("Content-Length: {length}\r\n{MINUTE}{more}").into_bytes()
+}
+
+#[test]
+fn those_who_wait_get_a_page_while_it_comes_in() {
+    let site = Site::new(1 << 20, |_| ());
+    let mut fill = site.fetch("/", "", NOW);
+    let (ticket, calls) = site.wait("/", NOW);
+    assert!(fill.head(200, &head(12, ""), NOW));
+    assert!(ticket.coming(NOW).is_none() && calls.count() == 0, "there is nothing to send yet");
+    assert!(fill.piece(b"one "[..].into(), NOW));
+    assert_eq!(calls.count(), 1);
+    let mut coming = ticket.coming(NOW).unwrap();
+    assert_eq!((coming.status(), coming.length(), coming.age(NOW + 3000)), (200, 12, 3));
+    assert!(coming.head().ends_with(b"Content-Length: 12\r\n"));
+    let more = Calls::default();
+    coming.on_more(1, more.hook());
+    assert_eq!((text(&coming, 0), text(&coming, 1), more.count()), ("one ".into(), "later".into(), 0));
+    assert!(fill.piece(b"two "[..].into(), NOW));
+    assert_eq!((text(&coming, 1), text(&coming, 2), more.count()), ("two ".into(), "later".into(), 1));
+    // One who comes later sees all of it.
+    let (late, _) = site.wait("/", NOW);
+    assert_eq!(text(&late.coming(NOW).unwrap(), 0), "one ");
+    coming.on_more(2, more.hook());
+    assert!(fill.piece(b"last"[..].into(), NOW));
+    assert!(fill.commit(NOW).is_some());
+    assert_eq!((text(&coming, 2), text(&coming, 3), more.count()), ("last".into(), "end".into(), 2));
+    assert_eq!(kind(&ticket.again(NOW)), "fresh");
+}
+
+#[test]
+fn a_page_that_breaks_off_is_no_whole_one() {
+    let site = Site::new(1 << 20, |_| ());
+    let (mut fill, ticket) = (site.fetch("/", "", NOW), site.wait("/", NOW).0);
+    fill.head(200, &head(8, ""), NOW);
+    fill.piece(b"half"[..].into(), NOW);
+    let mut coming = ticket.coming(NOW).unwrap();
+    drop(fill);
+    assert_eq!((text(&coming, 0), text(&coming, 1)), ("half".into(), "broken".into()));
+    let late = Calls::default();
+    coming.on_more(1, late.hook());
+    assert_eq!((late.count(), kind(&ticket.again(NOW))), (1, "fetch"));
+    // More than was said is wrong too.
+    let mut fill = site.fetch("/more", "", NOW);
+    fill.head(200, &head(2, ""), NOW);
+    let coming = fill.coming().unwrap();
+    assert!(!fill.piece(b"three"[..].into(), NOW));
+    assert_eq!(text(&coming, 0), "broken");
+}
+
+#[test]
+fn a_purge_does_not_cut_off_those_who_send_a_page_already() {
+    let site = Site::new(1 << 20, |_| ());
+    let (mut fill, ticket) = (site.fetch("/", "", NOW), site.wait("/", NOW).0);
+    fill.head(200, &head(8, ""), NOW);
+    assert!(fill.piece(b"half"[..].into(), NOW));
+    let coming = ticket.coming(NOW).unwrap();
+    site.store.purge(b"/");
+    assert!(fill.piece(b"rest"[..].into(), NOW));
+    assert!(fill.commit(NOW).is_none(), "it may be from before the purge");
+    assert_eq!((text(&coming, 1), text(&coming, 2)), ("rest".into(), "end".into()));
+    // Without them there is no reason to go on.
+    let mut fill = site.fetch("/", "", NOW);
+    fill.head(200, &head(8, ""), NOW);
+    site.store.purge(b"/");
+    assert!(!fill.piece(b"half"[..].into(), NOW));
+}
+
+#[test]
+fn another_form_or_an_unknown_length_is_waited_for_or_fetched() {
+    let site = Site::new(4 << 20, |_| ());
+    let mut fill = site.fetch("/", "Accept-Language: de\r\n", NOW);
+    let Found::Wait(german) = site.ask("/", "Accept-Language: de\r\n", NOW) else { panic!() };
+    let Found::Wait(french) = site.ask("/", "Accept-Language: fr\r\n", NOW) else { panic!() };
+    fill.head(200, &head(1, "Vary: Accept-Language\r\n"), NOW);
+    assert!(fill.piece(b"x"[..].into(), NOW));
+    assert!(german.coming(NOW).is_some() && french.coming(NOW).is_none());
+    assert_eq!(kind(&french.again(NOW)), "fetch", "not one to wait for");
+    let mut fill = site.fetch("/chunks", "", NOW);
+    let (ticket, calls) = site.wait("/chunks", NOW);
+    assert!(fill.head(200, MINUTE.as_bytes(), NOW) && fill.coming().is_none());
+    assert_eq!((calls.count(), ticket.coming(NOW).is_none()), (0, true));
+    // Many small pieces become a few large ones.
+    (0..100).for_each(|_| assert!(fill.piece([b'x'; 3000][..].into(), NOW)));
+    let page = fill.commit(NOW).unwrap();
+    assert_eq!((page.pieces().len(), page.length(), calls.count()), (2, 300_000, 1));
+}
+
+#[test]
+fn a_fill_knows_whether_it_is_worth_the_effort() {
+    let site = Site::new(1 << 20, |_| ());
+    let fill = site.fetch("/", "", NOW);
+    assert!(fill.is_likely());
+    assert!(complete(fill, 200, "Cache-Control: private\r\n", b"", NOW).is_none());
+    let fill = site.fetch("/", "", NOW);
+    assert!(!fill.is_likely());
+    assert!(complete(fill, 200, MINUTE, b"", NOW).is_some());
+    assert!(site.fetch("/", "", NOW + 61_000).is_likely());
+    let twice = Site::new(1 << 20, |settings| settings.uses = 2);
+    assert!(!twice.fetch("/", "", NOW).is_likely());
+}
+
+#[test]
+fn a_thread_keeps_what_it_is_asked_for_again() {
+    let site = Site::new(1 << 20, |_| ());
+    let near = Near::<u8>::default();
+    let find = |key: &str, head: &str, now: u64| {
+        let ask = Ask { method: "GET", key: key.as_bytes(), head: head.as_bytes(), settings: &site.settings };
+        match near.find(&site.store, &ask, now) {
+            Look::Near(held) => ("near", Some(held.page.clone())),
+            Look::Far(Found::Fresh(page)) => ("far", Some(page)),
+            Look::Far(other) => (kind(&other), None),
+        }
+    };
+    let page = site.put("/", "", MINUTE, b"one", NOW).unwrap();
+    assert_eq!([find("/", "", NOW).0, find("/", "", NOW).0, find("/", "", NOW).0], ["far", "near", "near"]);
+    assert_eq!(site.store.numbers().hits, 3);
+    // A new page, a purge and the end of its time are seen at once.
+    let pass = site.store.pass(&Ask { method: "GET", key: b"/", head: b"", settings: &site.settings }, NOW);
+    let new = complete(pass, 200, MINUTE, b"two", NOW).unwrap();
+    let (how, found) = find("/", "", NOW);
+    assert!(how == "near" && Arc::ptr_eq(&found.unwrap(), &new) && !Arc::ptr_eq(&page, &new));
+    assert_eq!((find("/", "", NOW + 59_000).0, find("/", "", NOW + 60_000).0), ("near", "renew, usable"));
+    site.store.purge(b"/");
+    assert_eq!(find("/", "", NOW).0, "fetch");
+    // The forms of a page stay side by side.
+    let forms = ["Accept: a\r\n", "Accept: b\r\n"];
+    let pages = forms.map(|form| site.put("/forms", form, &format!("Vary: Accept\r\n{MINUTE}"), form.as_bytes(), NOW).unwrap());
+    assert_eq!(forms.map(|form| find("/forms", form, NOW).0), ["far", "near"], "the first look was for the same page");
+    for _ in 0..3 {
+        for (form, page) in forms.iter().zip(&pages) {
+            let (how, found) = find("/forms", form, NOW);
+            assert!(how == "near" && Arc::ptr_eq(&found.unwrap(), page));
+        }
+    }
+    assert_eq!(find("/forms", "Accept: c\r\n", NOW).0, "fetch");
+    // It lets go of what nobody wants any more, so that the store can have its room back.
+    assert!(!near.tidy(NOW + 60_000));
+    assert!(near.tidy(NOW + 62_000));
+    assert_eq!(find("/forms", forms[0], NOW + 3000).0, "far");
+}

@@ -1,0 +1,710 @@
+//! The configuration, made ready for the workers.
+use crate::{
+    application::{self, Found, Group, Member, Names as Lookup},
+    clock,
+    doors::Door,
+    exchange::{Made, Param, params},
+    files::{Entry, Files, Shelf},
+    http::{Dropped, Names, has_word, write_field},
+    known::{CONDITIONS, Visitor},
+    learned::Learner,
+    limits::Counter,
+    links::Rule,
+    log::{self, Log},
+    memory,
+    numbers::OfSite,
+    runtime::{here, sleep},
+    secure::Ports,
+    smaller::{Encoders, Improver, Smaller},
+};
+use cache::{Near, Store};
+use config::{
+    model::{self, Address, Answer, Area, Change, Config, Expires, Hosts, IN_MEMORY, Otherwise, RuleSet, Settings, Site, Step, Times},
+    tree::At,
+    value::{Piece, Text, Value},
+};
+use firewall::{
+    engine::{self, Firewall, Inspection},
+    program,
+    source::{self, Seen},
+};
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    collections::{BTreeSet, HashMap},
+    fmt::Write,
+    fs::File,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
+
+/// What all workers use. The next configuration takes over what still fits.
+pub struct Live {
+    pub config: Config,
+    /// Where visitors come in, by the numbers that the doors have for as long as the process runs.
+    pub doors: Vec<Option<Door>>,
+    pub ports: Ports,
+    firewalls: Vec<Arc<Judge>>,
+    /// By the number of the block.
+    ready: Vec<Ready>,
+    pub counters: Vec<Arc<Counter>>,
+    pub logs: Vec<Log>,
+    pub lookup: Lookup,
+    /// The names of applications stay known because of these.
+    _found: Vec<Found>,
+    pub stores: Vec<Store>,
+    shelf: Arc<Shelf>,
+    pub improver: Arc<Improver>,
+    learner: Arc<Learner>,
+    /// The name of this machine.
+    pub machine: String,
+    /// What the sites are called in the numbers of the server. Nothing if nobody wants to know those.
+    pub names: Vec<String>,
+    /// The folder for what does not fit into memory.
+    pub temporary: Arc<Path>,
+}
+
+/// A firewall, and where its rules come from.
+struct Judge {
+    set: RuleSet,
+    seen: Seen,
+    firewall: Firewall,
+}
+
+/// What can be worked out once for a block.
+#[derive(Default)]
+pub struct Ready {
+    /// Lines for all answers, and lines for good ones only.
+    pub every: Vec<u8>,
+    pub good: Vec<u8>,
+    /// Those that depend on the request, and whether they are for all answers.
+    pub filled: Vec<(String, Text, bool)>,
+    /// Headers of an application's answer that end here.
+    pub dropped: Dropped,
+    /// Headers of a request that the application does not get, or gets as we write them.
+    pub replaced: Names,
+    pub added: Vec<u8>,
+    pub added_filled: Vec<(String, Text)>,
+    /// The application is asked for the name that the visitor asked for.
+    pub keeps_host: bool,
+    /// Somebody wants to know the header lines of the answer afterwards, or those of the application's.
+    pub wants_answer: bool,
+    pub wants_reply: bool,
+    /// Others are believed about the address of a visitor than in the rest of the site.
+    pub trusts_others: bool,
+    /// The configuration names a path whose name begins with a dot, so it is there to be seen.
+    pub shows_hidden: bool,
+    /// What is dropped from an answer if the visitor has it already.
+    pub dropped_if_known: Dropped,
+    /// The number of the store for the answers of the application, and how they are kept there.
+    pub cache: Option<(usize, Arc<cache::Settings>)>,
+    /// Headers that the application does not get when it is asked for a page that others may get too.
+    pub replaced_for_all: Names,
+    /// One of these says before anybody is asked that the answer will not be kept.
+    pub left_out: Vec<Text>,
+    /// How answers get smaller, and what is dropped from the head of one that does.
+    pub smaller: Option<Smaller>,
+    /// The pages that are kept may be different for each visitor.
+    pub keeps_personal: bool,
+    pub dropped_if_smaller: Dropped,
+    /// The same for an answer in which texts are replaced: nothing that was said about its bytes is true any more.
+    pub dropped_if_changed: Dropped,
+    /// Whether the configuration sees to `Vary` itself, for all answers and for good ones.
+    pub tells_vary: [bool; 2],
+    /// What a script is told, if there is one.
+    pub params: Vec<Param>,
+    /// Which of the names in the numbers belongs to the site whose main block this is.
+    counted: Option<usize>,
+}
+
+const CODINGS: &str = "accept-encoding";
+
+/// With these a visitor can have an application answer for another path, method or address than the one it was asked for. If such an
+/// answer were kept, everybody would get it.
+const MISLEADING: [&str; 9] = [
+    "forwarded",
+    "x-original-url",
+    "x-rewrite-url",
+    "x-http-method-override",
+    "x-http-method",
+    "x-method-override",
+    "x-forwarded-scheme",
+    "x-forwarded-server",
+    "x-host",
+];
+
+/// Whether nobody knows a value before the application has answered.
+fn comes_later(value: &Value) -> bool {
+    matches!(value, Value::Answer(_) | Value::AppHeader(_) | Value::AppStatus | Value::AppSize | Value::Status | Value::Map(_))
+}
+
+/// Whether a value is the same for everybody who asks for the same address. A map is, if it looks at nothing else and says nothing else.
+/// It may name other maps, `depth` of them behind each other.
+fn is_of_address(value: &Value, maps: &[model::Map], depth: usize) -> bool {
+    use Value::*;
+    if let Map(number) = value {
+        let texts = maps.get(*number).into_iter().flat_map(|map| [&map.from, &map.other].into_iter().chain(&map.values));
+        return depth > 0 && texts.flat_map(Text::values).all(|value| is_of_address(value, maps, depth - 1));
+    }
+    let is_of_request = matches!(value, Host | Path | Uri | Query | MarkedQuery | Mark | Method | Scheme | Https | Protocol | Field(_));
+    is_of_request
+        || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root | RealRoot | App | AppPort)
+}
+
+/// How a block wants to have its answers kept.
+fn keeping(cache: &model::Cache, one_coding: bool) -> Option<(usize, Arc<cache::Settings>)> {
+    let stale = cache.stale.iter().map(|why| match why {
+        model::Stale::Failure => cache::Stale::Failure,
+        model::Stale::Timeout => cache::Stale::Timeout,
+        model::Stale::Updating => cache::Stale::Updating,
+        model::Stale::Status(status) => cache::Stale::Status(*status),
+    });
+    let settings = cache::Settings {
+        times: cache.times.clone(),
+        ignore: cache.ignore.clone(),
+        stale: stale.collect(),
+        together: cache.together,
+        uses: cache.uses,
+        obey_visitor: false,
+        one_coding,
+    };
+    Some((cache.store?, Arc::new(settings)))
+}
+
+impl Ready {
+    fn new(area: &Area, site: &Site, config: &Config, firewalls: &[Arc<Judge>], smaller: Option<Smaller>) -> Self {
+        let mut ready = Self { smaller, ..Self::default() };
+        let settings = &area.settings;
+        let of_site = &site.area.settings;
+        ready.trusts_others = (&settings.trust, &settings.trust_header) != (&of_site.trust, &of_site.trust_header);
+        ready.shows_hidden = area.title.contains("/.") || area.title.contains("/\\.");
+        for line in &settings.headers {
+            match &line.change {
+                Change::Add(text) => _ = text.as_fixed().map(|value| ready.dropped.add_same(&line.name, value, line.always)),
+                Change::Set(_) | Change::Remove => ready.dropped.add(&line.name, line.always),
+            }
+            if let Change::Set(text) | Change::Add(text) = &line.change {
+                match text.as_fixed() {
+                    Some(fixed) => {
+                        write_field(line.name.as_bytes(), fixed.as_bytes(), if line.always { &mut ready.every } else { &mut ready.good })
+                    }
+                    None => ready.filled.push((line.name.clone(), text.clone(), line.always)),
+                }
+            }
+        }
+        if settings.expires.is_some() {
+            ["expires", "cache-control"].iter().for_each(|name| ready.dropped.add(name, false));
+        }
+        settings.hidden.iter().for_each(|name| ready.dropped.add(name, true));
+        // What an application says about its own ports would lead visitors past this server.
+        if site.tls.http3 {
+            ready.dropped.add("alt-svc", true);
+        }
+        ready.dropped_if_known = ready.dropped.clone();
+        ["content-length", "content-type", "content-encoding", "accept-ranges"]
+            .iter()
+            .for_each(|name| ready.dropped_if_known.add(name, true));
+        let is_vary = |name: &str| name.eq_ignore_ascii_case("vary");
+        let is_hidden = settings.hidden.iter().any(|name| is_vary(name));
+        let tells = settings.headers.iter().filter(|line| is_vary(&line.name)).filter(|line| match &line.change {
+            Change::Set(text) | Change::Add(text) => {
+                text.as_fixed().is_some_and(|list| ["*", CODINGS].iter().any(|word| has_word(list.as_bytes(), word)))
+            }
+            Change::Remove => true,
+        });
+        let tells: Vec<bool> = tells.map(|line| line.always).collect();
+        ready.tells_vary = [is_hidden || tells.contains(&true), is_hidden || !tells.is_empty()];
+        ready.dropped_if_smaller = ready.dropped.clone();
+        ["content-length", "content-encoding", "accept-ranges", "etag"].iter().for_each(|name| ready.dropped_if_smaller.add(name, true));
+        ready.dropped_if_changed = ready.dropped_if_smaller.clone();
+        ["last-modified", "digest", "repr-digest", "content-md5", "content-digest"]
+            .iter()
+            .for_each(|name| ready.dropped_if_changed.add(name, true));
+        for (name, value) in &settings.app_headers {
+            let host = Piece::Value(Value::Header("host".to_owned()));
+            if name.eq_ignore_ascii_case("host") && value.as_ref().is_some_and(|value| value.0 == [host]) {
+                ready.keeps_host = true;
+                continue;
+            }
+            ready.replaced.add(name);
+            match value.as_ref().map(|value| (value, value.as_fixed())) {
+                None | Some((_, Some(""))) => {}
+                Some((_, Some(fixed))) => write_field(name.as_bytes(), fixed.as_bytes(), &mut ready.added),
+                Some((value, None)) => ready.added_filled.push((name.clone(), value.clone())),
+            }
+        }
+        let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
+        let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
+        ready.wants_answer = later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
+        // A page for everybody is asked for as it is, and gets smaller here. The rules cannot read an answer that is compressed either,
+        // and nothing can be replaced in it.
+        let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
+        if settings.cache.store.is_some() && ready.smaller.is_some() || is_read || !settings.replace.is_empty() {
+            ready.replaced.add(CODINGS);
+        }
+        let is_told = |(name, _): &(String, Text)| name.eq_ignore_ascii_case(CODINGS);
+        let one_coding = ready.replaced.has(CODINGS.as_bytes()) && !ready.added_filled.iter().any(is_told);
+        ready.cache = keeping(&settings.cache, one_coding);
+        ready.keeps_personal = settings.cache.key.iter().flat_map(Text::values).any(|value| !is_of_address(value, &config.maps, 4));
+        let left_out = if ready.cache.is_some() { &settings.cache.leave_out[..] } else { &[] };
+        let later = later.into_iter().chain(left_out.iter().flat_map(Text::values));
+        ready.wants_reply = later.into_iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));
+        ready.left_out = left_out.iter().filter(|text| !text.values().any(comes_later)).cloned().collect();
+        ready.params = area.fcgi().map_or_else(Vec::new, |fcgi| params(fcgi, &mut ready.replaced));
+        ready.replaced_for_all = ready.replaced.clone();
+        CONDITIONS.iter().chain(&MISLEADING).for_each(|name| ready.replaced_for_all.add(name));
+        ready
+    }
+}
+
+/// What this version cannot do yet, and where it is asked for.
+fn missing(config: &Config) -> Vec<(At, &'static str)> {
+    let mut all = Vec::new();
+    for (_, area) in blocks(config) {
+        let settings = &area.settings;
+        let mut say = |is_so: bool, what| all.extend(is_so.then_some((area.at, what)));
+        say(settings.login.is_some(), "login");
+        say(settings.list, "list");
+        say(settings.speed > 0, "speed");
+        say(settings.app_certificate != model::Checked::No, "app-certificate");
+        say(answers(area).any(|answer| matches!(answer, Answer::App(app) if app.tls)), "applications behind https");
+    }
+    all
+}
+
+/// What a block answers, and what it does if a file is not there.
+fn answers(area: &Area) -> impl Iterator<Item = &Answer> {
+    let otherwise = area.settings.tries.as_ref().map(|(_, otherwise)| otherwise);
+    let other = otherwise.and_then(|otherwise| if let Otherwise::Answer(answer) = otherwise { Some(&**answer) } else { None });
+    [Some(&area.answer), other].into_iter().flatten()
+}
+
+/// Where everybody can read the numbers of the server, as nginx has it without a word about it.
+pub fn open_numbers(config: &Config) -> Vec<At> {
+    let is_near = |address: &Address| match address {
+        Address::Ip(ip, _) => ip.to_canonical().is_loopback(),
+        Address::Name(name, _) => name == "localhost",
+        Address::Unix(_) => true,
+    };
+    let far = config.listeners.iter().filter(|listener| !is_near(&listener.address));
+    let reached: Vec<usize> = far.flat_map(|listener| listener.hosts.all()).map(|target| target.site).collect();
+    let is_open = |site: &Site, settings: &Settings| {
+        let asks = settings.internal || settings.login.is_some() || settings.ask.is_some() || settings.signed.is_some();
+        let for_all = settings.access.iter().find(|(_, net)| net.is_none()).map(|&(allow, _)| allow);
+        !asks && !matches!(site.tls.clients, Some((_, true))) && for_all.unwrap_or(settings.like_nginx)
+    };
+    let mut all = Vec::new();
+    for (site, area) in blocks(config) {
+        let shows = answers(area).any(|answer| matches!(answer, Answer::Metrics { .. }));
+        let is_reached = || reached.iter().any(|&number| std::ptr::eq(&config.sites[number], site));
+        if shows && is_open(site, &area.settings) && is_reached() && !all.contains(&area.at) {
+            all.push(area.at);
+        }
+    }
+    all
+}
+
+/// The name of a site in the numbers of the server.
+fn name_of(site: &Site) -> &str {
+    site.names.first().map_or("_", |name| name)
+}
+
+impl Judge {
+    /// Makes a firewall of these rules, or goes on with the one that is there already.
+    fn new(set: &RuleSet, base: &Path, place: &dyn Fn(At) -> String, before: &[Arc<Self>]) -> Result<Arc<Self>, String> {
+        if let Some(same) = before.iter().find(|judge| judge.set == *set && judge.seen.is_same()) {
+            return Ok(same.clone());
+        }
+        let mut text = String::new();
+        if set.built_in {
+            let _ = writeln!(text, "Include {}", source::built_in().display());
+        }
+        for file in &set.files {
+            let path = base.join(file);
+            if let Err(e) = File::open(&path) {
+                let (at, path, cure) = (place(set.at), path.display(), "Write this file, or the path of another one");
+                return Err(format!("{at}: the rules in {path} cannot be read: {e}. {cure}\n"));
+            }
+            let _ = writeln!(text, "Include {}", path.display());
+        }
+        let (program, seen) = Seen::during(|| program::load_text(&text, Path::new("")));
+        let mut program = program.map_err(|errors| errors.iter().fold(String::new(), |all, error| format!("{all}{error}\n")))?;
+        program.settings.local_offset = clock::local_offset;
+        Ok(Arc::new(Self { set: set.clone(), seen, firewall: Firewall::new(program) }))
+    }
+}
+
+/// All blocks of a configuration, with their sites.
+fn blocks(config: &Config) -> Vec<(&Site, &Area)> {
+    // Those that take the place of a block are in no list.
+    fn inner<'c>(steps: &'c [Step], site: &'c Site, all: &mut Vec<(&'c Site, &'c Area)>) {
+        for step in steps {
+            if let Step::If(condition) = step {
+                all.extend(condition.area.iter().map(|area| (site, &**area)));
+                inner(&condition.steps, site, all);
+            }
+        }
+    }
+    let mut all = Vec::new();
+    for site in &config.sites {
+        inner(&site.steps, site, &mut all);
+        for area in site.areas() {
+            all.push((site, area));
+            inner(&area.steps, site, &mut all);
+        }
+    }
+    all
+}
+
+/// What is said about a block in the configuration, and how often that was so before it.
+type Title<'c> = (&'c [String], &'c str, usize);
+
+/// Gives each block a name that it has in the next configuration too, unless it was changed.
+fn titled(config: &Config) -> impl Iterator<Item = (Title<'_>, &Site, &Area)> {
+    let mut seen = HashMap::new();
+    blocks(config).into_iter().map(move |(site, area)| {
+        let count = seen.entry((&site.names[..], &*area.title)).or_insert(0);
+        *count += 1;
+        ((&site.names[..], &*area.title, *count), site, area)
+    })
+}
+
+/// The counter in the configuration before that has counted the same. Those without a name are called after their line, which may have
+/// moved since then.
+fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize> {
+    let wanted = &config.counters[number];
+    if !wanted.name.starts_with("line ") {
+        return before.counters.iter().position(|old| old == wanted);
+    }
+    let fits = |other: &model::Counter| other.name.starts_with("line ") && (&other.key, other.rate) == (&wanted.key, wanted.rate);
+    let place = config.counters[..number].iter().filter(|other| fits(other)).count();
+    before.counters.iter().enumerate().filter(|(_, other)| fits(other)).nth(place).map(|(number, _)| number)
+}
+
+impl Live {
+    /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is.
+    pub fn new(config: Config, base: &Path, place: &dyn Fn(At) -> String, before: Option<&Self>) -> Result<Self, String> {
+        let mut gaps = missing(&config);
+        gaps.dedup();
+        if !gaps.is_empty() {
+            let lines = gaps.iter().fold(String::new(), |mut all, (at, what)| {
+                let advice = "Take the line out to do without it";
+                let _ = writeln!(all, "{}: this version of jetgate cannot do \"{what}\" yet. {advice}", place(*at));
+                all
+            });
+            return Err(lines);
+        }
+        let judges = before.map_or(&[][..], |before| &before.firewalls);
+        let firewalls = config.rules.iter().map(|set| Judge::new(set, base, place, judges)).collect::<Result<Vec<_>, _>>()?;
+        let learner = before.map(|before| before.learner.clone()).unwrap_or_default();
+        let known: HashMap<Title, &Area> =
+            before.iter().flat_map(|before| titled(&before.config)).map(|(title, _, area)| (title, area)).collect();
+        let mut ready: Vec<Ready> = (0..config.areas).map(|_| Ready::default()).collect();
+        for (title, site, area) in titled(&config) {
+            let same = known.get(&title).filter(|old| old.settings.compress == area.settings.compress);
+            let same = before.zip(same).and_then(|(before, old)| before.ready[old.number].smaller.as_ref());
+            let smaller = Smaller::new(&area.settings.compress, &learner, same);
+            ready[area.number] = Ready::new(area, site, &config, &firewalls, smaller);
+        }
+        let mut names = Vec::new();
+        if blocks(&config).iter().flat_map(|(_, area)| answers(area)).any(|answer| matches!(answer, Answer::Metrics { .. })) {
+            names = config.sites.iter().map(|site| name_of(site).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
+            config.sites.iter().for_each(|site| ready[site.area.number].counted = names.iter().position(|name| name == name_of(site)));
+        }
+        let counters = config.counters.iter().enumerate().map(|(number, counter)| {
+            let same = before.and_then(|before| Some(before.counters[same_counter(&config, number, &before.config)?].clone()));
+            same.unwrap_or_else(|| Arc::new(Counter::new(counter.rate)))
+        });
+        let stores = config.caches.iter().map(|store| {
+            let same = before.and_then(|before| Some(&before.stores[before.config.caches.iter().position(|old| old.name == store.name)?]));
+            same.filter(|same| same.suits(store.size)).cloned().unwrap_or_else(|| Store::new(store.size, store.idle))
+        });
+        let (counters, stores) = (counters.collect(), stores.collect());
+        let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
+        let ports = Ports::new(&config, base, place)?;
+        let lookup = before.map(|before| before.lookup.clone()).unwrap_or_default();
+        let found = lookup.add(&config);
+        // The last step, because it cannot be taken back.
+        let mut logs = Vec::new();
+        for log in &config.logs {
+            let path = base.join(&log.path);
+            let log = Log::open(path.clone(), config.formats[log.format].1.clone(), before.map_or(&[], |before| &before.logs));
+            logs.push(log.map_err(|e| log::trouble(&path, &e))?);
+        }
+        let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
+        Ok(Self {
+            config,
+            temporary,
+            doors: Vec::new(),
+            ports,
+            firewalls,
+            ready,
+            counters,
+            logs,
+            lookup,
+            _found: found,
+            stores,
+            shelf: before.map(|before| before.shelf.clone()).unwrap_or_default(),
+            improver: before.map(|before| before.improver.clone()).unwrap_or_default(),
+            learner,
+            machine,
+            names,
+        })
+    }
+
+    /// The folders that visitors get files from, as far as they are known before a request comes.
+    pub fn folders(&self, base: &Path) -> BTreeSet<PathBuf> {
+        let folder = |area: &Area| {
+            let root = area.settings.root.as_ref()?;
+            let Some(Piece::Fixed(start)) = root.root.0.first() else { return None };
+            // What a name begins with is no folder yet.
+            let whole = if root.root.0.len() > 1 || root.is_file { &start[..=start.rfind('/')?] } else { &**start };
+            Some(base.join(whole))
+        };
+        blocks(&self.config).into_iter().filter_map(|(_, area)| folder(area)).collect()
+    }
+
+    /// Whether more may have to wait for a slow visitor than fits into memory.
+    pub fn needs_files(&self) -> bool {
+        blocks(&self.config).into_iter().any(|(_, Area { answer, settings, .. })| match answer {
+            Answer::App(app) => settings.ahead().max(settings.held_request(app.fcgi.is_some(), true)) > IN_MEMORY,
+            _ => false,
+        })
+    }
+
+    /// Gives the stores that go on from before the sizes that they have now.
+    pub fn resize_stores(&self) {
+        for (store, wanted) in self.stores.iter().zip(&self.config.caches) {
+            store.resize(wanted.size, wanted.idle, clock::since_1970());
+        }
+    }
+
+    /// The door with this number, unless it has been closed.
+    pub fn door_at(&self, number: usize) -> Option<&Door> {
+        self.doors.get(number)?.as_ref()
+    }
+
+    /// The door that a visitor has come in through, or the one that has taken its place.
+    pub fn door(&self, visitor: &Visitor) -> Option<&Door> {
+        let instead = || {
+            let is_same = |own: SocketAddr| own == visitor.server;
+            let is_wider = |own: SocketAddr| {
+                own.port() == visitor.server.port() && own.ip().is_unspecified() && own.is_ipv4() == visitor.server.is_ipv4()
+            };
+            let find = |fits: &dyn Fn(SocketAddr) -> bool| self.doors.iter().flatten().find(|door| door.address.is_some_and(fits));
+            find(&is_same).or_else(|| find(&is_wider))
+        };
+        self.door_at(visitor.door).or_else(instead)
+    }
+}
+
+/// What a worker needs for every request.
+pub struct Setup {
+    pub live: Arc<Live>,
+    pub groups: Vec<Rc<Group>>,
+    /// Applications whose address is only known when the request is.
+    others: RefCell<HashMap<String, Rc<Group>>>,
+    files: Rc<Files>,
+    pub encoders: Rc<Encoders>,
+    /// The pages of each store that this worker is asked for again and again.
+    near: Vec<OnceCell<Near<Made>>>,
+    watches: Vec<Rc<RefCell<engine::Worker>>>,
+    #[expect(clippy::vec_box, reason = "each of them moves twice for every request")]
+    pub inspections: RefCell<Vec<Box<Inspection>>>,
+    pub log_lines: log::Lines,
+    /// The second that the date was written for, and the date.
+    date: RefCell<(u64, String)>,
+    /// Somebody looks after what is left over.
+    is_tidied: Cell<bool>,
+    /// Another one has taken its place, and only those who still get an answer from it need it.
+    is_old: Cell<bool>,
+    /// What this worker has counted for each site, by the names in `live`.
+    pub counted: Vec<Rc<RefCell<OfSite>>>,
+}
+
+impl Setup {
+    /// Takes over what still fits from the one before, which nobody new gets from now on.
+    pub fn new(live: Arc<Live>, before: Option<&Self>) -> Self {
+        before.iter().for_each(|before| before.is_old.set(true));
+        let groups = live.config.groups.iter().map(|group| {
+            let same = before.and_then(|before| before.groups.iter().zip(&before.config().groups).find(|(_, old)| old.name == group.name));
+            Rc::new(Group::new(group, &live.lookup, same.map(|(group, _)| &**group)))
+        });
+        let watches = live.firewalls.iter().map(|judge| {
+            let same =
+                before.and_then(|before| before.live.firewalls.iter().position(|old| Arc::ptr_eq(old, judge)).map(|n| &before.watches[n]));
+            same.cloned().unwrap_or_else(|| Rc::new(RefCell::new(judge.firewall.worker())))
+        });
+        let counted = live.names.iter().map(|name| {
+            let same = before.and_then(|before| Some(&before.counted[before.live.names.iter().position(|old| old == name)?]));
+            same.cloned().unwrap_or_default()
+        });
+        Self {
+            counted: counted.collect(),
+            groups: groups.collect(),
+            others: before.map(|before| before.others.clone()).unwrap_or_default(),
+            files: before.map(|before| before.files.clone()).unwrap_or_default(),
+            encoders: before.map(|before| before.encoders.clone()).unwrap_or_default(),
+            near: live.stores.iter().map(|_| OnceCell::new()).collect(),
+            watches: watches.collect(),
+            inspections: RefCell::default(),
+            log_lines: log::Lines::default(),
+            date: RefCell::default(),
+            is_tidied: Cell::new(false),
+            is_old: Cell::new(false),
+            live,
+        }
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.live.config
+    }
+
+    /// The names that are known at a listener.
+    pub fn hosts(&self, listener: usize) -> &Hosts {
+        &self.config().listeners[listener].hosts
+    }
+
+    /// The number of the listener that a visitor has reached.
+    pub fn listener(&self, visitor: &Visitor) -> Option<usize> {
+        self.live.door(visitor).map(|door| door.listener)
+    }
+
+    /// How long somebody may take of whom nothing is known yet.
+    pub fn times(&self, listener: usize) -> &Times {
+        self.times_at(Some(listener))
+    }
+
+    pub fn times_for(&self, visitor: &Visitor) -> &Times {
+        self.times_at(self.listener(visitor))
+    }
+
+    fn times_at(&self, listener: Option<usize>) -> &Times {
+        let target = listener.and_then(|listener| self.hosts(listener).any());
+        &self.config().sites[target.map_or(0, |target| target.site)].area.settings.times
+    }
+
+    pub fn ready(&self, area: &Area) -> &Ready {
+        &self.live.ready[area.number]
+    }
+
+    pub fn firewall(&self, number: usize) -> (&Firewall, &RefCell<engine::Worker>) {
+        (&self.live.firewalls[number].firewall, &self.watches[number])
+    }
+
+    /// What lies at a place in the file system. Nothing stands against links unless there is a rule.
+    pub fn look(&self, path: &[u8], rule: Option<Rule>) -> Rc<Entry> {
+        self.files.look(path, rule, &self.live.shelf)
+    }
+
+    /// A store of pages, and those of them that this worker holds.
+    pub fn store(&self, number: usize) -> (&Store, &Near<Made>) {
+        (&self.live.stores[number], self.near[number].get_or_init(Near::default))
+    }
+
+    /// Where the requests of a site are counted. Nothing if nobody wants to know.
+    pub fn numbers(&self, site: &Site) -> Option<&RefCell<OfSite>> {
+        self.ready(&site.area).counted.map(|number| &*self.counted[number])
+    }
+
+    /// Whether anything is counted.
+    pub fn counts(&self) -> bool {
+        !self.counted.is_empty()
+    }
+
+    /// All applications, with the name of the group of each, and whether the configuration has it.
+    pub fn members(&self) -> Vec<(String, Rc<Member>, bool)> {
+        let of_group = |name: &String, group: &Group, is_known: bool| {
+            let members = group.members().iter().map(|member| (name.clone(), member.clone(), is_known));
+            members.collect::<Vec<_>>()
+        };
+        let known = self.config().groups.iter().zip(&self.groups).flat_map(|(about, group)| of_group(&about.name, group, true));
+        known.chain(self.others.borrow().iter().flat_map(|(name, group)| of_group(name, group, false))).collect()
+    }
+
+    /// Closes the connections to an application that nobody uses.
+    pub fn let_go(&self, name: &str) {
+        let others = self.others.borrow();
+        let members = self.groups.iter().chain(others.values()).flat_map(|group| group.members());
+        members.filter(|member| member.name == name).for_each(|member| member.let_go());
+    }
+
+    /// The group for an address that is written in a request or worked out from it.
+    pub fn other(&self, address: String) -> Option<Rc<Group>> {
+        if let Some(number) = self.config().groups.iter().position(|group| group.name == address) {
+            return Some(self.groups[number].clone());
+        }
+        let mut others = self.others.borrow_mut();
+        if let Some(group) = others.get(&address) {
+            return Some(group.clone());
+        }
+        if others.len() > 1000 {
+            others.clear();
+        }
+        let group = Rc::new(application::single(&address, &self.live.lookup)?);
+        others.insert(address, group.clone());
+        Some(group)
+    }
+
+    /// Sees to it that somebody writes the logs and closes what nobody uses. As long as there is nothing of the kind, nobody has to wake
+    /// up for it.
+    pub fn tidy(self: &Rc<Self>) {
+        if self.is_tidied.replace(true) {
+            return;
+        }
+        memory::wake();
+        let setup = self.clone();
+        here().spawn(async move {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                setup.write_logs();
+                if setup.is_old.get() {
+                    if Rc::strong_count(&setup) > 1 {
+                        continue;
+                    }
+                    return memory::rest();
+                }
+                let mut is_done = setup.files.tidy(here().now()) & setup.encoders.tidy();
+                for near in setup.near.iter().filter_map(OnceCell::get) {
+                    is_done &= near.tidy(here().time());
+                }
+                let others: Vec<_> = setup.others.borrow().values().cloned().collect();
+                for member in setup.groups.iter().chain(&others).flat_map(|group| group.members()) {
+                    is_done &= !member.look_after();
+                }
+                if is_done {
+                    setup.is_tidied.set(false);
+                    return memory::rest();
+                }
+            }
+        });
+    }
+
+    pub fn write_logs(&self) {
+        self.log_lines.flush(&self.live.logs);
+    }
+
+    pub fn write_date(&self, out: &mut Vec<u8>) {
+        let now = here().second();
+        let mut date = self.date.borrow_mut();
+        if now != date.0 {
+            *date = (now, clock::date(now));
+        }
+        write_field(b"date", date.1.as_bytes(), out);
+    }
+
+    /// Writes how long an answer may be kept.
+    pub fn write_expires(&self, expires: Expires, out: &mut Vec<u8>) {
+        let now = here().second();
+        let (until, how) = match expires {
+            Expires::In(seconds) if seconds >= 0 => (clock::date(now + seconds as u64), format!("max-age={seconds}")),
+            Expires::In(seconds) => (clock::date(now.saturating_sub(seconds.unsigned_abs())), "no-cache".to_owned()),
+            Expires::Never => (clock::date(now + 315_360_000), "max-age=315360000".to_owned()),
+            Expires::Always => (clock::date(1), "no-cache".to_owned()),
+        };
+        write_field(b"expires", until.as_bytes(), out);
+        write_field(b"cache-control", how.as_bytes(), out);
+    }
+}

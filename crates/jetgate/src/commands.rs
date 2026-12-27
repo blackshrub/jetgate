@@ -1,0 +1,793 @@
+//! What the command line asks for.
+use crate::{
+    USUAL,
+    control::Server,
+    epoll, fail,
+    handover::Program,
+    keeper, log, net,
+    rights::Rights,
+    setup::{self, Live},
+};
+use config::{
+    model::Address,
+    report::{self, Checked},
+    tree::{At, Fix, Problem, nearest},
+};
+use std::{
+    cell::RefCell,
+    ffi::{CString, OsStr, OsString},
+    fmt::{Display, Write as _},
+    fs::File,
+    io::{self, ErrorKind, Write as _},
+    net::ToSocketAddrs,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    process, thread,
+    time::{Duration, Instant},
+};
+
+use Run::{Later, Now};
+
+enum Run {
+    /// It says whether all is well.
+    Now(fn(&mut Asked) -> bool),
+    /// It is not there yet, and this works today.
+    Later(&'static str),
+}
+
+/// The words behind `jetgate`: what may follow, what `help` says, and what happens.
+/// The first line is for the list of all commands.
+const COMMANDS: &[(&str, &str, &str, Run)] = &[
+    (
+        "check",
+        "[PATH] [--all] [--json]",
+        "Says whether a configuration is right, and what to change if it is not.
+It does all that a start does, except opening ports, and changes nothing. The answer 0 means that jetgate starts with it.
+PATH is a file or a folder, in the language of jetgate, nginx or Angie.
+--all shortens nothing, and --json is for editors and scripts.",
+        Now(check),
+    ),
+    (
+        "explain",
+        "URL [PATH]",
+        "Says which site answers an address, and with what.
+For example: jetgate explain https://example.org/shop/",
+        Now(explain),
+    ),
+    (
+        "words",
+        "[NAME]",
+        "Shows the words of a configuration, each with an example.
+With a name, only those that have to do with it: jetgate words certificate",
+        Now(|asked| tell(&report::words(asked.word().as_deref()))),
+    ),
+    (
+        "values",
+        "[NAME]",
+        "Shows what can stand in braces in a configuration, like {host}.
+With a name, only those that have to do with it: jetgate values client",
+        Now(|asked| tell(&report::values(asked.word().as_deref()))),
+    ),
+    ("help", "[COMMAND]", "Shows this list, or more about one command.", Now(help)),
+    ("version", "", "Says which version this is. More about it and this machine: jetgate -V", Now(|_| tell(&format!("{VERSION}\n")))),
+    (
+        "reload",
+        "[PATH]",
+        "Takes over a changed configuration while visitors stay connected.
+If something is wrong with it, this says what, and the server goes on as before.
+PATH is only needed if several servers run: it is the configuration of the one that is meant.",
+        Now(|asked| order(asked, "reload")),
+    ),
+    (
+        "restart",
+        "[PATH]",
+        "Starts the program again, for example a new version, and has it take over from the running one.
+Nobody notices: whoever comes gets the new server, and those who are here get all that they have asked for from the one before.
+If the new one does not start, this says why, and the server goes on as before. It also does so if the new one falls over within
+10 seconds. Nothing is needed for a changed configuration but \"jetgate reload\".",
+        Now(|asked| order(asked, "restart")),
+    ),
+    (
+        "stop",
+        "[PATH]",
+        "Ends the running server.
+Nobody gets in any more, and whoever is there has 5 seconds for the rest of an answer. It comes back when the server is gone.",
+        Now(|asked| order(asked, "stop")),
+    ),
+    (
+        "quit",
+        "[PATH]",
+        "Ends the running server once its visitors have their answers.
+It takes as long as \"finish-within\" in the configuration allows. Say \"jetgate stop\" to be done sooner.",
+        Now(|asked| order(asked, "quit")),
+    ),
+    (
+        "reopen",
+        "[PATH]",
+        "Opens the logs again after they were moved.
+In a file of logrotate it stands behind postrotate, and \"delaycompress\" is not needed: once this is done, nobody writes to the old file.",
+        Now(|asked| order(asked, "reopen")),
+    ),
+    (
+        "purge",
+        "ADDRESS [PATH]",
+        "Takes a page out of the cache, so that the next visitor gets a new one.
+For example: jetgate purge https://example.org/news/today
+A star at the end stands for all that begin so: jetgate purge 'https://example.org/news/*'
+With \"cache-key\" in the configuration, write the key of the page instead of its address. For the whole cache: jetgate purge '*'",
+        Now(purge),
+    ),
+    (
+        "status",
+        "[PATH]",
+        "Says how the running server is.
+The answer is 0 if it runs, and 3 if it does not.",
+        Now(|asked| order(asked, "status")),
+    ),
+    (
+        "convert",
+        "[PATH]",
+        "Writes a configuration of nginx or Angie in the words of jetgate.",
+        Later("Today, jetgate reads such files as they are. See how it understands them with: jetgate check PATH"),
+    ),
+    (
+        "certificates",
+        "[PATH]",
+        "Shows how long the certificate of each name is good, and who renews it.
+It asks the running server, so this is what visitors get. The answer is 0 if all is well, and 1 if one is missing, has ended or
+ends soon, for whoever watches over the server.",
+        Now(|asked| show(asked, "certificates", "certificates")),
+    ),
+    (
+        "apps",
+        "[PATH] [--json]",
+        "Shows the applications behind the server: which of them are well, and what they work on.
+The answer is 0 if each group has one that can answer, and 1 if not, for whoever watches over the server. --json is for scripts.",
+        Now(|asked| show(asked, "apps", if asked.json { "apps json" } else { "apps" })),
+    ),
+    (
+        "pause",
+        "ADDRESS [PATH] [--wait [TIME]] [--force]",
+        "Sends no new requests to an application, for example before it gets a new version.
+For example: jetgate pause 10.0.0.5:8080 --wait 5m
+The others in its group answer instead, and what it works on already goes on. --wait comes back once nothing is under way there any
+more, or after this time with the answer 1. It stays paused, also when the server starts again, until: jetgate resume ADDRESS
+The last one that can answer is only paused with --force. The port is enough for an ADDRESS if no other application has it.",
+        Now(pause),
+    ),
+    (
+        "resume",
+        "ADDRESS [PATH] [--wait [TIME]]",
+        "Sends requests to an application again that was paused. --wait comes back once it can answer.",
+        Now(resume),
+    ),
+    (
+        "rules",
+        "[FILE]",
+        "Takes over new rules for the firewall, or goes back to those before.",
+        Later("Today, name your own rules in the configuration. See how with: jetgate words rules"),
+    ),
+];
+
+/// What nginx has behind `-s`.
+const SIGNALS: &[&str] = &["reload", "quit", "stop", "reopen"];
+
+const VERSION: &str = concat!("jetgate ", env!("CARGO_PKG_VERSION"));
+
+/// What stands on the command line.
+#[derive(Default)]
+struct Asked {
+    /// The name that the program was started with.
+    name: String,
+    /// Everything that is no option.
+    free: Vec<OsString>,
+    file: Option<PathBuf>,
+    folder: Option<PathBuf>,
+    /// The lines behind `-g`.
+    given: String,
+    signal: Option<String>,
+    is_help: bool,
+    /// `-t` and `-T`, and `-q` for them.
+    is_test: bool,
+    is_dump: bool,
+    is_quiet: bool,
+    all: bool,
+    json: bool,
+    force: bool,
+    /// Whether to wait until something is over, and for how long at most.
+    wait: Option<Option<Duration>>,
+}
+
+/// The options with a name. The command that takes one says so.
+const NAMED: [&str; 6] = ["--all", "--json", "--wait", "--force", "--help", "--version"];
+
+/// Where a configuration is, and what the command line says about it.
+pub struct Place {
+    pub path: PathBuf,
+    /// The folder behind `-p`.
+    folder: Option<PathBuf>,
+    /// Lines that count before those of the files.
+    given: String,
+}
+
+/// A configuration that was read.
+pub struct Found {
+    pub path: PathBuf,
+    /// Where its relative paths start.
+    pub base: PathBuf,
+    pub checked: Checked,
+    /// A folder without a configuration, which is shown as it is.
+    shown: Option<String>,
+}
+
+/// All that a server needs to start.
+pub struct Start {
+    pub place: Place,
+    pub base: PathBuf,
+    pub live: Live,
+    /// The folder that is shown because it has no configuration.
+    pub shown: Option<String>,
+    pub program: Program,
+}
+
+/// Does what the command line asks for. Only a start comes back from here.
+pub fn run() -> Start {
+    let mut asked = Asked::read(std::env::args_os());
+    let given = [(asked.all, "--all"), (asked.json, "--json"), (asked.wait.is_some(), "--wait"), (asked.force, "--force")];
+    let mut given = given.iter().filter(|(is_there, _)| *is_there).map(|(_, option)| *option);
+    let who = |option: &str| {
+        let all = COMMANDS.iter().filter(|(_, takes, ..)| takes.contains(option)).map(|(name, ..)| format!("\"jetgate {name}\""));
+        all.collect::<Vec<_>>().join(" and ")
+    };
+    if let Some((name, takes, _, run)) = asked.command() {
+        if let Some(option) = given.find(|option| !takes.contains(option)) {
+            refuse(format_args!("\"jetgate {name}\" does not take {option}. This belongs to {}.", who(option)));
+        }
+        if let (true, Now(_), Some(more)) = (takes.is_empty(), run, asked.free.first()) {
+            refuse(format_args!("Nothing can follow \"jetgate {name}\", so leave out \"{}\".", more.to_string_lossy()));
+        }
+        match run {
+            Now(run) => process::exit(i32::from(!run(&mut asked))),
+            Later(today) => refuse(format_args!("\"jetgate {name}\" comes with a later version. {today}")),
+        }
+    }
+    if let Some(option) = given.next() {
+        refuse(format_args!("A start does not take {option}. This belongs to {}.", who(option)));
+    }
+    let program = Program::of_this();
+    let place = asked.place();
+    let mut found = place.read();
+    if let Some(live) = found.prepare(false, None) {
+        // Whoever has written "daemon on" waits for a prompt that does not come.
+        let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS);
+        stays.into_iter().for_each(|note| eprintln!("{}: {}", found.checked.sources.place(note.at), note.text));
+        return Start { place, base: found.base, live, shown: found.shown, program };
+    }
+    fail(found.checked.report(&found.path, false).trim_end())
+}
+
+/// Something is wrong with the command itself.
+fn refuse(message: impl Display) -> ! {
+    eprintln!("{message}");
+    process::exit(2)
+}
+
+/// Writes to the standard output. Whoever has closed it has seen enough.
+fn tell(text: &str) -> bool {
+    let _ = io::stdout().write_all(text.as_bytes());
+    true
+}
+
+impl Asked {
+    fn read(args: impl Iterator<Item = OsString>) -> Self {
+        let (mut asked, mut args) = (Self::default(), args.peekable());
+        let name = args.next().unwrap_or_default();
+        asked.name = Path::new(&name).file_name().unwrap_or_default().to_string_lossy().into_owned();
+        while let Some(arg) = args.next() {
+            let text = arg.to_string_lossy().into_owned();
+            match &*text {
+                "--all" => asked.all = true,
+                "--json" => asked.json = true,
+                "--force" => asked.force = true,
+                "--wait" => {
+                    let next = args.peek().and_then(|next| next.to_str()).unwrap_or_default();
+                    if next.parse::<u32>().is_ok() {
+                        refuse(format_args!("A time needs its unit: --wait {next}s. The process of a server stands before --wait"));
+                    }
+                    asked.wait = Some(config::load::time(next).inspect(|_| _ = args.next()));
+                }
+                "--help" => asked.is_help = true,
+                "--version" => process::exit(i32::from(!tell(&format!("{VERSION}\n")))),
+                long if long.starts_with("--") => {
+                    let near = nearest(long, NAMED);
+                    refuse(format_args!(
+                        "jetgate has no option {long}. {}",
+                        near.map_or(ALL.to_owned(), |near| format!("Did you mean: {near}"))
+                    ));
+                }
+                short if short.len() > 1 && short.starts_with('-') => asked.letters(&arg.as_bytes()[1..], &mut args),
+                _ => asked.free.push(arg),
+            }
+        }
+        asked
+    }
+
+    /// The options of nginx. They may stand together, and a text may follow at once: `-tq`, `-cFILE`.
+    fn letters(&mut self, mut rest: &[u8], args: &mut impl Iterator<Item = OsString>) {
+        while let [letter, behind @ ..] = rest {
+            rest = behind;
+            match letter {
+                b'h' | b'?' => self.is_help = true,
+                b't' => self.is_test = true,
+                b'T' => (self.is_test, self.is_dump) = (true, true),
+                b'q' => self.is_quiet = true,
+                b'v' | b'V' => {
+                    eprintln!("{VERSION}{}", if *letter == b'V' { machine() } else { String::new() });
+                    process::exit(0);
+                }
+                b'c' | b'p' | b'g' | b's' => {
+                    let text = if rest.is_empty() { args.next() } else { Some(OsStr::from_bytes(rest).to_owned()) };
+                    match (letter, text) {
+                        (b'c', Some(file)) => self.file = Some(file.into()),
+                        (b'p', Some(folder)) => self.folder = Some(folder.into()),
+                        (b'g', Some(lines)) => self.given += &(lines.to_string_lossy() + "\n"),
+                        (b's', Some(signal)) => self.signal = Some(signal.to_string_lossy().into_owned()),
+                        (b'c', None) => refuse("-c needs a file: jetgate -c /etc/nginx/nginx.conf"),
+                        (b'p', None) => refuse("-p needs the folder where paths start: jetgate -p /etc/nginx -c nginx.conf"),
+                        (b'g', None) => refuse("-g needs lines of a configuration: jetgate -g \"worker_processes 2;\""),
+                        _ => refuse(format_args!("-s needs one of these words: {}", SIGNALS.join(", "))),
+                    }
+                    return;
+                }
+                _ => refuse(format_args!("jetgate has no option -{}. {ALL}", char::from(*letter))),
+            }
+        }
+    }
+
+    /// What has to be done, if it is not a start. Its word is no longer among the free ones then.
+    fn command(&mut self) -> Option<&'static (&'static str, &'static str, &'static str, Run)> {
+        let known = |word: &str| COMMANDS.iter().find(|(name, ..)| *name == word);
+        if self.is_help {
+            self.free.retain(|word| word != "help");
+            return known("help");
+        }
+        if let Some(signal) = &self.signal {
+            if !SIGNALS.contains(&&**signal) {
+                let near = nearest(signal, SIGNALS.iter().copied()).map(|near| format!("Did you mean: jetgate -s {near}"));
+                let all = || format!("It takes one of these words: {}", SIGNALS.join(", "));
+                refuse(format_args!("-s does not know \"{signal}\". {}", near.unwrap_or_else(all)));
+            }
+            return known(signal);
+        }
+        if self.is_test {
+            self.free.retain(|word| word != "check");
+            return known("check");
+        }
+        let word = self.free.first()?.to_string_lossy().into_owned();
+        let is_there = Path::new(&self.free[0]).exists();
+        if let Some(command) = known(&word) {
+            if is_there {
+                eprintln!("There is also a file or folder named {word} here. If you mean that one: jetgate ./{word}");
+            }
+            self.free.remove(0);
+            return Some(command);
+        }
+        if is_there || word.contains(['/', '.']) {
+            return None;
+        }
+        if matches!(&*word, "start" | "run") {
+            refuse(format_args!("jetgate has no command \"{word}\", because it starts without one: jetgate [FILE|FOLDER]"));
+        }
+        match nearest(&word, COMMANDS.iter().map(|(name, ..)| *name)) {
+            Some(near) => refuse(format_args!("jetgate has no command \"{word}\". Did you mean: jetgate {near}")),
+            None => refuse(format_args!("There is no command \"{word}\", and no file or folder with this name. {ALL}")),
+        }
+    }
+
+    /// The only word that may follow.
+    fn word(&mut self) -> Option<String> {
+        let word = self.free.pop().map(|word| word.to_string_lossy().into_owned());
+        if let Some(more) = self.free.first() {
+            refuse(format_args!("One word is enough here, and \"{}\" is one more.", more.to_string_lossy()));
+        }
+        word
+    }
+
+    /// Reads the configuration that is asked for, or the usual one.
+    fn find(&self) -> Found {
+        self.place().read()
+    }
+
+    /// Where the configuration is that is asked for, or the usual one.
+    fn place(&self) -> Place {
+        let mut named = self.file.iter().map(PathBuf::as_path).chain(self.free.iter().map(Path::new));
+        let file = named.next();
+        if let (Some(file), Some(other)) = (file, named.next()) {
+            refuse(format_args!("jetgate reads one configuration, and here are two: {} and {}", file.display(), other.display()));
+        }
+        let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut folder = self.folder.as_deref().map(whole);
+        // Whoever calls us by the name of another server means its files.
+        let usual = match &*self.name {
+            "nginx" => "/etc/nginx/nginx.conf",
+            "angie" => "/etc/angie/angie.conf",
+            _ => USUAL,
+        };
+        let built = Path::new("/usr/local/nginx");
+        if self.name == "nginx" && file.is_none() && !Path::new(usual).exists() && built.join(INNER).exists() {
+            folder = folder.or(Some(built.to_path_buf()));
+        }
+        let path = match (file, &folder) {
+            (Some(file), Some(folder)) => folder.join(file),
+            (Some(file), None) => whole(file),
+            (None, Some(folder)) => Some(folder.join(INNER)).filter(|file| file.exists()).unwrap_or_else(|| folder.clone()),
+            (None, None) => PathBuf::from(usual),
+        };
+        Place { path, folder, given: self.given.clone() }
+    }
+
+    /// The running server that is meant.
+    fn server(&mut self, word: &str) -> Server {
+        // Two names are one too many, whatever runs here.
+        let path = self.place().path.display().to_string();
+        // Its process is as good a name as its configuration, and the only one if two have the same.
+        if let [word] = &self.free[..]
+            && let Some(number) = word.to_str().filter(|word| word.bytes().all(|c| c.is_ascii_digit()))
+            && let Some(server) = Server::of(number)
+        {
+            return server;
+        }
+        let mut servers = Server::all();
+        if servers.is_empty() {
+            eprintln!(
+                "No jetgate runs here. Start it with: jetgate\nIf it runs in a container, say it there: docker exec NAME jetgate {word}"
+            );
+            process::exit(if word == "status" { 3 } else { 1 });
+        }
+        let list = |servers: &[Server]| {
+            let one = |server: &Server| {
+                let path = if server.path.is_empty() { "It belongs to somebody else." } else { &server.path };
+                format!("\n  {:<8} {path}", server.number())
+            };
+            servers.iter().map(one).collect::<String>()
+        };
+        let mut fitting: Vec<usize> = (0..servers.len()).filter(|&at| servers[at].path == path).collect();
+        let is_said = self.file.is_some() || self.folder.is_some() || !self.free.is_empty();
+        if !is_said && servers.len() == 1 {
+            fitting = vec![0];
+        }
+        match &fitting[..] {
+            [at] => servers.swap_remove(*at),
+            [] if is_said => {
+                fail(format_args!("No jetgate runs with {path}. These run here, each with its process first:{}", list(&servers)))
+            }
+            _ => fail(format_args!(
+                "Several servers run here. Write the process of the one that you mean behind \"jetgate {word}\":{}",
+                list(&servers)
+            )),
+        }
+    }
+}
+
+impl Place {
+    /// Reads the configuration as it is now. A folder that has none is shown as it is.
+    pub fn read(&self) -> Found {
+        let path = &self.path;
+        let mut found = Found { path: path.clone(), base: path.clone(), checked: report::check_with(path, &self.given), shown: None };
+        if !path.is_dir() {
+            found.base = path.parent().map_or_else(PathBuf::new, Path::to_path_buf);
+        } else if found.checked.sources.paths().next().is_none() && path != Path::new(USUAL) {
+            // A folder without a configuration is one with files to show.
+            let folder = path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+            found.checked = report::check_text("jetgate", format!("localhost:8080 files \"{folder}\"\n"), &self.given);
+            found.shown = Some(folder);
+        }
+        found.base = self.folder.clone().unwrap_or(found.base);
+        found
+    }
+}
+
+/// Has a running server do something, and says how that went.
+fn order(asked: &mut Asked, word: &str) -> bool {
+    let server = asked.server(word);
+    give(&server, word)
+}
+
+fn purge(asked: &mut Asked) -> bool {
+    if asked.free.is_empty() {
+        refuse("Which page? For example: jetgate purge https://example.org/news/today");
+    }
+    let page = asked.free.remove(0);
+    give(&asked.server("purge"), &format!("purge {}", page.to_string_lossy()))
+}
+
+/// Shows a list. It is the result, also if something is wrong with it.
+fn show(asked: &mut Asked, command: &str, word: &str) -> bool {
+    match asked.server(command).ask(word) {
+        Ok(Err(text)) => {
+            tell(&text);
+            false
+        }
+        Ok(Ok(text)) => tell(&text),
+        Err(e) => fail(format_args!("The server has not answered: {e}")),
+    }
+}
+
+/// The application behind the name of a command.
+fn application(asked: &mut Asked, command: &str) -> String {
+    if asked.free.is_empty() {
+        refuse(format_args!("Which application? See all of them with \"jetgate apps\". For example: jetgate {command} 10.0.0.5:8080"));
+    }
+    asked.free.remove(0).to_string_lossy().into_owned()
+}
+
+fn pause(asked: &mut Asked) -> bool {
+    let address = application(asked, "pause");
+    let server = asked.server("pause");
+    if !give(&server, &format!("{} {address}", if asked.force { "pause-anyway" } else { "pause" })) {
+        return false;
+    }
+    let Some(most) = asked.wait else {
+        return tell(&format!("Wait until nothing is under way there with: jetgate pause {address} --wait\n"));
+    };
+    // Of a server before this one, nobody knows yet what it still does there.
+    let left = |said: &str| match said.split_once(' ')? {
+        ("0", "0") => None,
+        ("0", _) => Some("A server before this one has not said yet whether it still works with it".to_owned()),
+        (busy, _) => Some(format!("Still under way there: {}", report::count(busy.parse().unwrap_or(1), "request"))),
+    };
+    wait(&server, &format!("busy {address}"), most, left) && tell("Nothing is under way there any more.\n")
+}
+
+fn resume(asked: &mut Asked) -> bool {
+    let address = application(asked, "resume");
+    let server = asked.server("resume");
+    if !give(&server, &format!("resume {address}")) {
+        return false;
+    }
+    let left = |said: &str| Some(said.to_owned()).filter(|said| said != "well");
+    asked.wait.is_none_or(|most| wait(&server, &format!("well {address}"), most, left) && tell("It is well.\n"))
+}
+
+/// Asks again and again until nothing is left to wait for. `left` finds that in the answer.
+fn wait(server: &Server, word: &str, most: Option<Duration>, left: impl Fn(&str) -> Option<String>) -> bool {
+    let since = Instant::now();
+    loop {
+        let left = match server.ask(word) {
+            Ok(Ok(said)) => left(said.trim_end()),
+            Ok(Err(text)) => fail(text.trim_end()),
+            Err(e) => fail(format_args!("The server with the process {} has not answered: {e}", server.number())),
+        };
+        let Some(left) = left else { return true };
+        if let Some(most) = most.filter(|most| since.elapsed() >= *most) {
+            eprintln!("The {} seconds are over. {left}.", most.as_secs_f64());
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn give(server: &Server, word: &str) -> bool {
+    match server.ask(word) {
+        Ok(Ok(text)) => tell(&text),
+        Ok(Err(text)) => {
+            eprint!("{text}");
+            false
+        }
+        Err(e) => fail(format_args!("The server with the process {} has not answered: {e}", server.number())),
+    }
+}
+
+/// Where nginx has its configuration if it was built from its sources.
+const INNER: &str = "conf/nginx.conf";
+
+const ALL: &str = "See all with: jetgate help";
+
+impl Found {
+    /// Does what comes before the ports are opened. What goes wrong is a problem like the others. A check creates no files, and `before`
+    /// is what a running server has until now.
+    pub fn prepare(&mut self, is_check: bool, before: Option<&Live>) -> Option<Live> {
+        if !self.checked.is_fine() {
+            return None;
+        }
+        let mut config = self.checked.config.take()?;
+        if let Err(e) = std::env::set_current_dir(&self.base) {
+            let text = format!("the folder {} cannot be entered: {e}", self.base.display());
+            self.checked.problems.push(Problem::new(At::default(), text, Fix::Do("Write the path of another folder.".to_owned())));
+            return None;
+        }
+        let mut wrong = String::new();
+        if is_check {
+            for log in &mut config.logs {
+                let path = self.base.join(std::mem::replace(&mut log.path, "/dev/null".into()));
+                let error = can_write(&path).err();
+                error.iter().for_each(|e| wrong += &(log::trouble(&path, e) + "\n"));
+            }
+            let path = config.pid_file.as_ref().map(|path| self.base.join(path));
+            let error = path.as_deref().and_then(|path| Some((path, can_write(path).err()?)));
+            error.iter().for_each(|(path, e)| wrong += &(keeper::trouble(path, e) + "\n"));
+        }
+        let seen = RefCell::new(Vec::new());
+        let sources = &self.checked.sources;
+        let place = |at| {
+            seen.borrow_mut().push(at);
+            sources.place(at)
+        };
+        let open = if is_check { setup::open_numbers(&config) } else { Vec::new() };
+        let live = Live::new(config, &self.base, &place, before);
+        self.checked.notes.extend(open.into_iter().map(|at| Problem::note(at, OPEN_NUMBERS)));
+        match &live {
+            Ok(live) if is_check => {
+                addresses(live, &self.base, &mut wrong);
+                match Rights::find(&live.config) {
+                    Ok(rights) => {
+                        let closed = keeper::complain(rights.as_ref(), live, &self.base);
+                        self.checked.notes.extend(closed.into_iter().map(|text| Problem::note(At::default(), text)));
+                    }
+                    Err(why) => wrong += &(why + "\n"),
+                }
+            }
+            Ok(_) => {}
+            Err(text) => wrong += text,
+        }
+        self.checked.problems = problems(&wrong, &seen.into_inner(), &|at| sources.place(at));
+        live.ok().filter(|_| self.checked.is_fine())
+    }
+}
+
+/// What somebody should know who shows the numbers of the server to everybody.
+const OPEN_NUMBERS: &str = "everybody can read the numbers of the server here, the names of all sites and applications among them. \
+                            To show them to one address only, write \"allow\" with this address and \"deny all\" behind it";
+
+/// Finds out whether there is a place for each address, without opening it.
+fn addresses(live: &Live, base: &Path, wrong: &mut String) {
+    for listener in &live.config.listeners {
+        let (what, error, cure) = match &listener.address {
+            Address::Ip(..) => continue,
+            Address::Name(name, port) => {
+                let error = (&**name, *port).to_socket_addrs().err();
+                (format!("{name}:{port}"), error, "Write an address of this machine. See them with: ip -brief address")
+            }
+            Address::Unix(path) => {
+                let path = base.join(path);
+                (
+                    format!("unix:{}", path.display()),
+                    can_create(&path).err(),
+                    "Its folder has to be there, and jetgate has to be allowed to write in it",
+                )
+            }
+        };
+        error.iter().for_each(|e| _ = writeln!(wrong, "cannot listen on {what}: {e}. {cure}"));
+    }
+}
+
+/// Takes a text with several problems apart. Each line has its place first, if there is one, and the cure after the cause.
+fn problems(text: &str, seen: &[At], place: &dyn Fn(At) -> String) -> Vec<Problem> {
+    let mut all: Vec<Problem> = Vec::new();
+    for line in text.lines() {
+        let found = seen.iter().find_map(|at| Some((*at, line.strip_prefix(&place(*at))?.strip_prefix(": ")?)));
+        let (at, text) = found.unwrap_or((At::default(), line));
+        let (cause, cure) = text.split_once(". ").unwrap_or((text, "Correct this, or take it out of the configuration."));
+        let problem = Problem::new(at, cause, Fix::Do(cure.to_owned()));
+        if !all.contains(&problem) {
+            all.push(problem);
+        }
+    }
+    all
+}
+
+/// Whether a file can be written, without creating it.
+fn can_write(path: &Path) -> io::Result<()> {
+    match File::options().append(true).open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => can_create(path),
+        other => other.map(|_| ()),
+    }
+}
+
+/// Whether the folder of this file takes new ones.
+fn can_create(path: &Path) -> io::Result<()> {
+    let folder = CString::new(path.parent().unwrap_or(path).as_os_str().as_bytes())?;
+    // SAFETY: the text ends with a zero, and lives until the call is over.
+    match unsafe { libc::faccessat(libc::AT_FDCWD, folder.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+fn check(asked: &mut Asked) -> bool {
+    let mut found = asked.find();
+    let live = found.prepare(true, None);
+    found.checked.config = live.map(|live| live.config);
+    let is_fine = found.checked.is_fine();
+    if asked.json {
+        tell(&(found.checked.json() + "\n"));
+        return is_fine;
+    }
+    if asked.is_dump {
+        found.checked.files().iter().for_each(|(path, text)| _ = tell(&format!("# configuration file {}:\n{text}\n", path.display())));
+    }
+    let mut report = found.checked.report(&found.path, asked.all);
+    if !asked.is_test {
+        return tell(&report) && is_fine;
+    }
+    // Scripts look for these words of nginx, and there.
+    let end = if is_fine { "syntax is ok, test is successful" } else { "test failed" };
+    let _ = writeln!(report, "configuration file {} {end}", found.path.display());
+    if !(is_fine && asked.is_quiet) {
+        eprint!("{report}");
+    }
+    is_fine
+}
+
+fn explain(asked: &mut Asked) -> bool {
+    if asked.free.is_empty() {
+        refuse("Which address? For example: jetgate explain https://example.org/");
+    }
+    let url = asked.free.remove(0);
+    let found = asked.find();
+    if found.checked.config.is_none() {
+        fail(found.checked.report(&found.path, false).trim_end());
+    }
+    match report::explain(&found.checked, &url.to_string_lossy()) {
+        Ok(text) => tell(&text),
+        Err(text) => fail(text),
+    }
+}
+
+fn help(asked: &mut Asked) -> bool {
+    if let Some(word) = asked.word() {
+        let Some((name, takes, about, run)) = COMMANDS.iter().find(|(name, ..)| *name == word) else {
+            let near = nearest(&word, COMMANDS.iter().map(|(name, ..)| *name));
+            let near = near.map_or(ALL.to_owned(), |near| format!("Did you mean: jetgate help {near}"));
+            refuse(format_args!("jetgate has no command \"{word}\". {near}"));
+        };
+        let later = if let Later(today) = run { format!("\nThis comes with a later version. {today}\n") } else { String::new() };
+        return tell(&format!("jetgate {name} {takes}\n\n{about}\n{later}"));
+    }
+    let mut out = format!("{VERSION}, a web server\n\n{START}\n");
+    let mut later = Vec::new();
+    for (name, takes, about, run) in COMMANDS {
+        match run {
+            Now(_) => _ = writeln!(out, "  {:<32}{}", format!("{name} {takes}"), about.lines().next().unwrap_or_default()),
+            Later(_) => later.push(*name),
+        }
+    }
+    let _ = writeln!(out, "\n{OPTIONS}\nThese come with a later version, and say what works today: {}", later.join(", "));
+    tell(&out)
+}
+
+const START: &str = "jetgate [FILE|FOLDER]
+  Starts the server with this configuration. It may be one of nginx or Angie.
+  Without a name it is the one in /etc/jetgate, and a folder without a configuration is shown on http://localhost:8080.
+
+jetgate COMMAND";
+
+const OPTIONS: &str = "The options of nginx work too:
+  -t             The same as check. -q says nothing if all is well, and -T shows every file that was read.
+  -c FILE        The configuration.
+  -p FOLDER      Where -c and the paths in the configuration start.
+  -g \"LINES\"     Lines that count before the first one of the configuration.
+  -s SIGNAL      The same as one of these commands: reload, quit, stop or reopen.
+  -v, -V         The version, and more about it and this machine.
+";
+
+/// What the server is made of, and what it finds here.
+fn machine() -> String {
+    let lock = include_str!("../../../Cargo.lock");
+    let version = |name: &str| {
+        let start = format!("name = \"{name}\"\nversion = \"");
+        lock.split_once(&start).and_then(|(_, rest)| rest.split('"').next()).unwrap_or_default()
+    };
+    let ways = epoll::why().map_or("io_uring, because this kernel has all of it that jetgate needs".to_owned(), |why| {
+        format!("epoll instead of io_uring: {why}")
+    });
+    let about = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let model = about.lines().find_map(|line| line.strip_prefix("model name")?.split_once(": ")).map_or("unknown", |(_, name)| name);
+    format!(
+        "\nTLS: rustls {} with aws-lc-rs {}\nInput and output: {ways}\nProcessor: {model} ({}), {} for jetgate",
+        version("rustls"),
+        version("aws-lc-rs"),
+        std::env::consts::ARCH,
+        report::count(net::cores().len(), "core")
+    )
+}

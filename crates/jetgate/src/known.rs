@@ -1,0 +1,970 @@
+//! What is known about a request, and the texts that are filled in with it.
+use crate::{
+    application::{self, Member},
+    clock,
+    exchange::fault,
+    files::{Entry, What},
+    http::{self, Places, values},
+    links::Rule,
+    part::Text as Bytes,
+    runtime::here,
+    secure::Secure,
+    setup::Setup,
+    signature,
+    told::Told,
+};
+use config::{
+    model::{Answer, Area, Ask, CopyTo, Folder, Links, Map, Purge, Settings, Signed, Site, To},
+    pattern::Pattern,
+    value::{Piece, Text, Value},
+};
+use std::{
+    cell::{Cell, RefCell},
+    hash::{BuildHasher, Hasher, RandomState},
+    io::Write,
+    mem,
+    net::{IpAddr, SocketAddr},
+    rc::Rc,
+    time::Instant,
+};
+use tls::Identity;
+
+/// What is known about a connection.
+#[derive(Clone)]
+pub struct Visitor {
+    /// Where it comes from, and the address that it reached.
+    pub peer: SocketAddr,
+    pub server: SocketAddr,
+    /// What the server in front has said about it, if the door is only for such servers.
+    pub told: Option<Box<Told>>,
+    pub door: usize,
+    pub number: u64,
+    pub requests: Cell<u64>,
+    /// What is known about its encryption.
+    pub secure: Option<Box<Secure>>,
+    /// The main block of the site whose answers have said last that HTTP/3 is there too.
+    pub told_quic: Cell<usize>,
+}
+
+impl Visitor {
+    /// Where it comes from, as far as the connection itself says so.
+    pub fn origin(&self, settings: &Settings) -> SocketAddr {
+        let is_named = || settings.trust.iter().any(|net| net.holds(self.peer.ip()));
+        match &self.told {
+            // Whoever reaches such a door is believed, unless the configuration names those who are.
+            Some(told) if settings.trust_header.is_some() || settings.trust.is_empty() || is_named() => told.from,
+            _ => self.peer,
+        }
+    }
+
+    /// The address that it has asked for, which may be that of the server in front.
+    pub fn reached(&self) -> SocketAddr {
+        self.told.as_ref().map_or(self.server, |told| told.to)
+    }
+}
+
+/// What the last pattern found.
+#[derive(Default)]
+struct Groups {
+    text: Vec<u8>,
+    ends: Vec<usize>,
+}
+
+/// How an application has answered.
+#[derive(Default)]
+pub struct Reply {
+    pub member: Option<Rc<Member>>,
+    pub status: u16,
+    /// In thousandths of a second: to the connection, to the head, and to the end.
+    pub connected: u64,
+    pub head: u64,
+    pub whole: u64,
+    pub size: u64,
+    /// Its header lines, if somebody wants to know them.
+    pub lines: Vec<u8>,
+    /// When it had the request, if answers are counted.
+    pub since: Option<Instant>,
+    /// When it was done, if that was before the visitor had all of it.
+    pub ended: Option<u64>,
+}
+
+pub struct Known<'s> {
+    pub setup: &'s Rc<Setup>,
+    pub visitor: &'s Visitor,
+    pub site: &'s Site,
+    pub area: &'s Area,
+    /// Takes the place of the block once a condition holds.
+    pub instead: Option<&'s Area>,
+    /// The head as it came, with the empty line at its end, and where its lines are.
+    pub head: Bytes,
+    places: Places,
+    /// The marks of the names of its headers.
+    names: u64,
+    method: usize,
+    /// How long the target is, and its path.
+    target: usize,
+    path_length: usize,
+    /// The path if it is not simply that of the target, and the query if a step has changed it.
+    path: Option<Vec<u8>>,
+    query: Option<Vec<u8>>,
+    /// A step has changed the path, so the application gets the new one.
+    pub is_rewritten: bool,
+    /// The same, and nothing else may change it any more.
+    pub is_final: bool,
+    /// The method is GET, whatever the visitor has sent.
+    pub gets: bool,
+    /// How often it was sent to another path.
+    pub turns: u8,
+    /// The path was not chosen by the visitor.
+    pub is_inside: bool,
+    /// The answer is the page for an error, and this is its status.
+    pub is_page: bool,
+    pub page_status: Option<u16>,
+    pub client: SocketAddr,
+    /// What the last pattern has found.
+    groups: RefCell<Groups>,
+    slots: Vec<Vec<u8>>,
+    /// The same for names that only a table knows, which is asked while a text is written.
+    by_maps: RefCell<Vec<(usize, Vec<u8>)>>,
+    pub user: Vec<u8>,
+    id: Cell<u128>,
+    /// When it began, in thousandths of a second.
+    pub began: u64,
+    /// Bytes of its body.
+    pub body: u64,
+    /// The answer: its number, its bytes and those of its head, and its header lines if somebody wants to know them.
+    pub status: u16,
+    pub sent: u64,
+    pub sent_head: u64,
+    pub answer_lines: Vec<u8>,
+    /// Header lines that belong to the answer, whoever gives it.
+    pub extra: Vec<u8>,
+    pub reply: Reply,
+    /// It is a request of the server's own that goes out beside that of a visitor, who has been let in already or is asked about.
+    pub is_beside: bool,
+    /// Who has to say first whether it may pass, and who has said so already.
+    pub question: Option<&'s Ask>,
+    pub agreed: Option<&'s Ask>,
+    /// Cookies that it has for the visitor, whatever the answer is.
+    pub cookies: Vec<u8>,
+    /// It wants a page out of the cache, and may do so.
+    pub purge: Option<&'s Purge>,
+    /// The method of a visitor who wants that page, and whether they come over TLS.
+    pub stands_for: Option<(&'static [u8], bool)>,
+    /// Who gets a copy of it, and whether they have it already.
+    pub copies: &'s [CopyTo],
+    pub is_copied: bool,
+    /// What the store of pages has done for it, in the words that nginx uses, and the number of that store.
+    pub cache: &'static str,
+    pub store: usize,
+    /// The answer goes on for as long as both sides want.
+    pub is_endless: bool,
+    /// What came of the last look at the signature of its link, and what was asked for.
+    signed: Cell<Option<(&'s Signed, &'static [u8])>>,
+    depth: Cell<u8>,
+}
+
+/// With these a visitor asks for a part, or only for something that is new.
+pub const CONDITIONS: [&str; 6] = ["range", "if-range", "if-none-match", "if-modified-since", "if-match", "if-unmodified-since"];
+
+pub fn is_condition(name: &str) -> bool {
+    CONDITIONS.iter().any(|condition| condition.eq_ignore_ascii_case(name))
+}
+
+const CONDITION_MARKS: u64 = {
+    let (mut marks, mut n) = (0, 0);
+    while n < CONDITIONS.len() {
+        marks |= http::mark(CONDITIONS[n].as_bytes());
+        n += 1;
+    }
+    marks
+};
+
+/// The path without `//`, `/./`, `/../` and `%XX`. The inner one is nothing if it was like that. Nothing at all: it leads out of the
+/// site, or has something in it that no path may have.
+pub fn clean(path: &[u8]) -> Option<Option<Vec<u8>>> {
+    let odd = |pair: &[u8]| pair[0] == b'/' && matches!(pair[1], b'/' | b'.');
+    if !path.contains(&b'%') && !path.windows(2).any(odd) {
+        return Some(None);
+    }
+    let mut decoded = Vec::with_capacity(path.len());
+    let mut rest = path;
+    while let [first, after @ ..] = rest {
+        rest = after;
+        decoded.push(if *first == b'%' {
+            let [high, low, after @ ..] = after else { return None };
+            rest = after;
+            let digit = |c: &u8| char::from(*c).to_digit(16);
+            (digit(high)? * 16 + digit(low)?) as u8
+        } else {
+            *first
+        });
+    }
+    if decoded.contains(&0) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(decoded.len());
+    let mut is_folder = false;
+    for part in decoded.split(|&c| c == b'/').skip(1) {
+        is_folder = matches!(part, b"" | b"." | b"..");
+        match part {
+            b"" | b"." => {}
+            b".." => out.truncate(out.iter().rposition(|&c| c == b'/')?),
+            _ => {
+                out.push(b'/');
+                out.extend_from_slice(part);
+            }
+        }
+    }
+    if is_folder || out.is_empty() {
+        out.push(b'/');
+    }
+    Some(Some(out))
+}
+
+/// Writes a path so that it can stand in a request or a header.
+pub fn encode(path: &[u8], out: &mut Vec<u8>) {
+    for &c in path {
+        if c <= b' ' || c >= 0x7f || matches!(c, b'%' | b'?' | b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
+            let digit = |n: u8| b"0123456789ABCDEF"[usize::from(n)];
+            out.extend_from_slice(&[b'%', digit(c >> 4), digit(c & 15)]);
+        } else {
+            out.push(c);
+        }
+    }
+}
+
+fn join<'a>(all: impl Iterator<Item = &'a [u8]>, between: &[u8], out: &mut Vec<u8>) {
+    for (n, one) in all.enumerate() {
+        if n > 0 {
+            out.extend_from_slice(between);
+        }
+        out.extend_from_slice(one);
+    }
+}
+
+fn between(name: &str) -> &'static [u8] {
+    if name == "cookie" { b"; " } else { b", " }
+}
+
+/// The host without its port.
+pub fn bare(name: &[u8]) -> &[u8] {
+    let end = if name.first() == Some(&b'[') {
+        name.iter().position(|&c| c == b']').map(|at| at + 1)
+    } else {
+        name.iter().position(|&c| c == b':')
+    };
+    let name = &name[..end.unwrap_or(name.len())];
+    name.strip_suffix(b".").unwrap_or(name)
+}
+
+/// The port behind a host, if there is one.
+pub fn port(name: &[u8]) -> Option<u16> {
+    let digits = name.rsplit(|&c| c == b':').next().filter(|digits| digits.len() < name.len())?;
+    std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// The same in small letters.
+pub fn host(name: &[u8]) -> Vec<u8> {
+    bare(name).to_ascii_lowercase()
+}
+
+/// What a request that goes out beside another one knows from it.
+pub struct Carried {
+    client: SocketAddr,
+    began: u64,
+    id: u128,
+    slots: Vec<Vec<u8>>,
+    user: Vec<u8>,
+    path: Option<Vec<u8>>,
+    query: Option<Vec<u8>>,
+    is_rewritten: bool,
+    is_final: bool,
+}
+
+impl<'s> Known<'s> {
+    /// What a request beside this one has to know.
+    pub fn carried(&self) -> Carried {
+        Carried {
+            client: self.client,
+            began: self.began,
+            id: self.id(),
+            slots: self.slots.clone(),
+            user: self.user.clone(),
+            path: self.path.clone(),
+            query: self.query.clone(),
+            is_rewritten: self.is_rewritten,
+            is_final: self.is_final,
+        }
+    }
+
+    /// Makes this the request that goes out beside another one.
+    pub fn carry_on(&mut self, from: Carried) {
+        (self.is_beside, self.is_inside) = (true, true);
+        (self.client, self.began, self.slots, self.user) = (from.client, from.began, from.slots, from.user);
+        (self.path, self.query, self.is_rewritten, self.is_final) = (from.path, from.query, from.is_rewritten, from.is_final);
+        self.id.set(from.id);
+    }
+
+    /// Takes over the values that were set for a request beside this one.
+    pub fn learn(&mut self, beside: &mut Self) {
+        mem::swap(&mut self.slots, &mut beside.slots);
+    }
+
+    /// A request of which nothing can be read.
+    pub fn nothing(setup: &'s Rc<Setup>, visitor: &'s Visitor, site: &'s Site) -> Self {
+        let mut head = Bytes::new();
+        head.extend_from_slice(b"  \r\n\r\n");
+        Self {
+            setup,
+            visitor,
+            site,
+            area: &site.area,
+            instead: None,
+            head,
+            places: Places::nothing(4),
+            names: 0,
+            method: 0,
+            target: 0,
+            path_length: 0,
+            path: None,
+            query: None,
+            is_rewritten: false,
+            is_final: false,
+            gets: false,
+            turns: 0,
+            is_inside: false,
+            is_page: false,
+            page_status: None,
+            client: visitor.origin(&site.area.settings),
+            groups: RefCell::default(),
+            by_maps: RefCell::default(),
+            slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![Vec::new(); setup.config().slots.len()] },
+            user: Vec::new(),
+            id: Cell::new(0),
+            began: here().now(),
+            body: 0,
+            status: 0,
+            sent: 0,
+            sent_head: 0,
+            answer_lines: Vec::new(),
+            extra: Vec::new(),
+            reply: Reply::default(),
+            is_beside: false,
+            question: None,
+            agreed: None,
+            cookies: Vec::new(),
+            purge: None,
+            stands_for: None,
+            copies: &[],
+            is_copied: false,
+            cache: "",
+            store: 0,
+            is_endless: false,
+            signed: Cell::new(None),
+            depth: Cell::new(0),
+        }
+    }
+
+    /// Returns whether the path is one. It must not lead out of the site.
+    pub fn read(&mut self, r: &http::Request) -> bool {
+        r.copy(&mut self.head, &mut self.places);
+        self.names = r.names();
+        self.path_length = r.target.iter().position(|&c| c == b'?').unwrap_or(r.target.len());
+        (self.method, self.target) = (r.method.len(), r.target.len());
+        let path = clean(&r.target[..self.path_length]);
+        path.map(|path| self.path = path).is_some()
+    }
+
+    pub fn is_safe(&self) -> bool {
+        matches!(self.method(), b"GET" | b"HEAD" | b"OPTIONS")
+    }
+
+    pub fn is_head(&self) -> bool {
+        self.head[..self.method] == b"HEAD"[..]
+    }
+
+    /// Whether it came over TLS.
+    pub fn is_secure(&self) -> bool {
+        self.stands_for.map_or(self.visitor.secure.is_some(), |(_, is_secure)| is_secure)
+    }
+
+    pub fn method(&self) -> &[u8] {
+        if self.gets && !self.is_head() { b"GET" } else { &self.head[..self.method] }
+    }
+
+    /// The visitor has asked for something that may change what is there.
+    pub fn sends(&self) -> bool {
+        !matches!(&self.head[..self.method], b"" | b"GET" | b"HEAD")
+    }
+
+    /// The visitor wants the whole, whatever has become of it.
+    pub fn is_plain(&self) -> bool {
+        self.names & CONDITION_MARKS == 0 || CONDITIONS.iter().all(|name| self.header(name.as_bytes()).next().is_none())
+    }
+
+    /// All header lines, and the empty one at the end.
+    pub fn lines(&self) -> &[u8] {
+        &self.head[self.places.first()..]
+    }
+
+    /// The path and the query as the visitor has sent them.
+    pub fn target(&self) -> &[u8] {
+        &self.head[self.method + 1..][..self.target]
+    }
+
+    /// What a log says about the request. The query may hold secrets, so it is left out.
+    pub fn asked(&self) -> Vec<u8> {
+        let mut asked = [self.method(), b" "].concat();
+        self.value(&Value::Host, &mut asked);
+        asked.extend(self.target().iter().take_while(|&&c| c != b'?'));
+        asked
+    }
+
+    pub fn path(&self) -> &[u8] {
+        self.path.as_deref().unwrap_or_else(|| &self.target()[..self.path_length])
+    }
+
+    /// What follows the question mark, if there is one.
+    pub fn query(&self) -> Option<&[u8]> {
+        if let Some(query) = &self.query {
+            return Some(query).filter(|query| !query.is_empty()).map(|query| &query[..]);
+        }
+        self.target().get(self.path_length + 1..)
+    }
+
+    /// Goes on with another path. It may have a query, and otherwise the old one stays.
+    pub fn go_to(&mut self, target: &[u8]) {
+        let end = target.iter().position(|&c| c == b'?');
+        self.path = Some(target[..end.unwrap_or(target.len())].to_vec());
+        if let Some(end) = end {
+            self.query = Some(target[end + 1..].to_vec());
+        }
+        (self.is_rewritten, self.is_inside) = (true, true);
+    }
+
+    /// The path of what was found for the one that was asked for.
+    pub fn find_at(&mut self, path: Vec<u8>) {
+        if path != self.path() {
+            self.path = Some(path);
+        }
+    }
+
+    pub fn change_query(&mut self, query: Vec<u8>) {
+        self.query = Some(query);
+    }
+
+    pub fn header<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        // Most of the names that are asked for are not there.
+        let is_there = self.names & http::mark(name) != 0;
+        self.places.lines(&self.head).take_while(move |_| is_there).filter_map(move |line| http::value(line, name))
+    }
+
+    pub fn set(&mut self, slot: usize, value: Vec<u8>) {
+        if let Some(place) = self.slots.get_mut(slot) {
+            *place = value;
+        }
+    }
+
+    /// Whether a pattern fits. If it does, what it has found can be filled in from now on.
+    pub fn fits(&mut self, pattern: &Pattern, value: &[u8]) -> bool {
+        let Some(groups) = Groups::of(pattern, value) else { return false };
+        for (slot, text) in self.named(pattern, &groups) {
+            self.set(slot, text);
+        }
+        self.groups = groups.into();
+        true
+    }
+
+    /// What the groups with a name have found, and where it belongs.
+    fn named(&self, pattern: &Pattern, groups: &Groups) -> Vec<(usize, Vec<u8>)> {
+        let slots = &self.setup.config().slots;
+        let found = pattern
+            .names()
+            .iter()
+            .filter_map(|(number, name)| Some((slots.iter().position(|slot| slot == name)?, groups.get(*number)?.to_vec())));
+        found.collect()
+    }
+
+    pub fn fill(&self, text: &Text, out: &mut Vec<u8>) {
+        for piece in &text.0 {
+            match piece {
+                Piece::Fixed(text) => out.extend_from_slice(text.as_bytes()),
+                Piece::Value(value) => self.value(value, out),
+            }
+        }
+    }
+
+    pub fn filled(&self, text: &Text) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.fill(text, &mut out);
+        out
+    }
+
+    /// Writes a header, or nothing if its value is empty. Nobody can end the line with what they have sent.
+    pub fn header_line(&self, name: &str, value: &Text, out: &mut Vec<u8>) {
+        let start = out.len();
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        let from = out.len();
+        self.fill(value, out);
+        if out.len() == from {
+            return out.truncate(start);
+        }
+        // Nothing in it can end the line. Without a way out of the loop, many are looked at at once.
+        if out[from..].iter().fold(false, |is_there, c| is_there | c.is_ascii_control()) {
+            out[from..].iter_mut().filter(|c| c.is_ascii_control() && **c != b'\t').for_each(|c| *c = b' ');
+        }
+        out.extend_from_slice(b"\r\n");
+    }
+
+    /// Whether a text is neither empty nor a zero.
+    pub fn holds(&self, text: &Text) -> bool {
+        let value = self.filled(text);
+        !value.is_empty() && value != b"0"
+    }
+
+    /// Writes the folder that files are looked for in, without a slash at its end. Whoever has a value in it must not get out of it.
+    fn root(&self, folder: &Folder, out: &mut Vec<u8>) -> Option<()> {
+        self.fill(&folder.root, out);
+        if out.last() == Some(&b'/') {
+            out.pop();
+        }
+        let is_plain = folder.root.as_fixed().is_some() || !out.split(|&c| c == b'/').any(|name| name == b"..");
+        is_plain.then_some(())
+    }
+
+    /// What lies at a place, as far as the links of this block may be followed.
+    pub fn look(&self, area: &Area, path: &[u8]) -> Rc<Entry> {
+        let Settings { links, links_from, root, .. } = &area.settings;
+        if *links == Links::Followed {
+            return self.setup.look(path, None);
+        }
+        let mut from = Vec::new();
+        match (links_from, root) {
+            (Some(text), _) => self.fill(text, &mut from),
+            (None, Some(folder)) => _ = self.root(folder, &mut from),
+            (None, None) => {}
+        }
+        let found = self.setup.look(path, Some(Rule { links: *links, from: &from }));
+        if matches!(found.what, What::Link) {
+            let path = String::from_utf8_lossy(path);
+            let why = match links {
+                Links::OfOneOwner => {
+                    "leads through a link of another user than its file, and \"links same-owner\" keeps those out. Give both \
+                                      to the same user"
+                }
+                _ => "is a link or lies behind one, and \"links off\" keeps those out. Put the file itself there",
+            };
+            fault::say(format!("{path} {why}, or write: links on"), self);
+        }
+        found
+    }
+
+    /// The file that belongs to a path. Nothing if the block has no folder.
+    pub fn file(&self, path: &[u8]) -> Option<Vec<u8>> {
+        let folder = self.area.settings.root.as_ref()?;
+        let mut out = Vec::with_capacity(64 + path.len());
+        self.root(folder, &mut out)?;
+        if folder.is_file {
+            return Some(out);
+        }
+        let rest = path.get(folder.skip..).unwrap_or_default();
+        if !rest.starts_with(b"/") {
+            out.push(b'/');
+        }
+        out.extend_from_slice(rest);
+        Some(out)
+    }
+
+    /// The script that the path names, and what follows it there.
+    pub fn script(&self) -> (Vec<u8>, Vec<u8>) {
+        let fcgi = self.area.fcgi();
+        let mut found = [Vec::new(), Vec::new()];
+        let mut keep = |number: usize, text: &[u8]| {
+            if let Some(place) = number.checked_sub(1).and_then(|number| found.get_mut(number)) {
+                place.extend_from_slice(text);
+            }
+        };
+        let split = fcgi.and_then(|fcgi| fcgi.split.as_ref());
+        if !split.is_some_and(|pattern| pattern.captures(self.path(), &mut keep)) {
+            found = [self.path().to_vec(), Vec::new()];
+        }
+        let [mut script, rest] = found;
+        if let Some(index) = fcgi.and_then(|fcgi| fcgi.index.as_ref()).filter(|_| script.last() == Some(&b'/')) {
+            self.fill(index, &mut script);
+        }
+        (script, rest)
+    }
+
+    /// A file right in the folder of a block, whatever its path is.
+    pub fn inside(&self, area: &Area, path: &[u8]) -> Option<Vec<u8>> {
+        let folder = area.settings.root.as_ref().filter(|folder| !folder.is_file)?;
+        let mut out = Vec::with_capacity(64 + path.len());
+        self.root(folder, &mut out)?;
+        out.extend_from_slice(path);
+        Some(out)
+    }
+
+    fn cookie(&self, name: &str) -> Option<&[u8]> {
+        self.header(b"cookie").flat_map(|line| line.split(|&c| c == b';')).find_map(|pair| {
+            let rest = pair.trim_ascii().strip_prefix(name.as_bytes())?;
+            rest.strip_prefix(b"=")
+        })
+    }
+
+    fn field(&self, name: &str) -> Option<&[u8]> {
+        self.query()?.split(|&c| c == b'&').find_map(|pair| {
+            let (start, rest) = pair.split_at_checked(name.len())?;
+            start.eq_ignore_ascii_case(name.as_bytes()).then_some(())?;
+            if rest.is_empty() { Some(rest) } else { rest.strip_prefix(b"=") }
+        })
+    }
+
+    /// The signature in the link, and until when it is good, if the link says so.
+    fn signature(&self) -> (Vec<u8>, Option<Vec<u8>>) {
+        let Some(rule) = self.area.settings.signed.as_ref().filter(|_| self.depth.get() <= 8) else { return Default::default() };
+        self.depth.set(self.depth.get() + 1);
+        let mut text = self.filled(&rule.signature);
+        self.depth.set(self.depth.get() - 1);
+        let until = text.iter().position(|&c| c == b',').map(|at| text.split_off(at)[1..].to_vec());
+        (text, until)
+    }
+
+    /// `1` if the link is signed as this block wants it, `0` if its time is over, and nothing if it is not. A request that has passed
+    /// keeps its word when it goes on to another path.
+    pub fn signed(&self) -> &'static [u8] {
+        let Some(rule) = &self.area.settings.signed else { return b"" };
+        if let Some((_, says)) = self.signed.get().filter(|(known, _)| *known == rule) {
+            return says;
+        }
+        // A text that is made of the answer finds nothing.
+        self.signed.set(Some((rule, b"")));
+        let (signature, until) = self.signature();
+        let until = until.map(|digits| std::str::from_utf8(&digits).ok().filter(|text| !text.starts_with('+'))?.parse().ok());
+        let is_right = signature::is_right(&signature, &self.filled(&rule.of), rule.is_md5);
+        let says: &[u8] = match until {
+            None if is_right => b"1",
+            Some(Some(until @ 1u64..)) if is_right => {
+                if until < here().second() {
+                    b"0"
+                } else {
+                    b"1"
+                }
+            }
+            _ => b"",
+        };
+        self.signed.set(Some((rule, says)));
+        says
+    }
+
+    fn map(&self, map: &Map, out: &mut Vec<u8>) {
+        // Maps that lead to each other in a circle say nothing.
+        if self.depth.get() > 8 {
+            return;
+        }
+        self.depth.set(self.depth.get() + 1);
+        let value = self.filled(&map.from);
+        let (text, pattern) = map.find(&value);
+        let pattern = pattern.filter(|pattern| !pattern.names().is_empty() || text.has_parts());
+        if let Some((pattern, groups)) = pattern.and_then(|pattern| Some((pattern, Groups::of(pattern, &value)?))) {
+            for (slot, text) in self.named(pattern, &groups) {
+                let mut found = self.by_maps.borrow_mut();
+                found.retain(|(known, _)| *known != slot);
+                found.push((slot, text));
+            }
+            // Those of the block count again once the value is written.
+            let before = self.groups.replace(groups);
+            self.fill(text, out);
+            self.groups.replace(before);
+        } else {
+            self.fill(text, out);
+        }
+        self.depth.set(self.depth.get() - 1);
+    }
+
+    fn id(&self) -> u128 {
+        if self.id.get() == 0 {
+            thread_local!(static KEYS: (RandomState, RandomState, Cell<u64>) = (RandomState::new(), RandomState::new(), Cell::new(0)));
+            self.id.set(KEYS.with(|(first, second, count)| {
+                count.set(count.get() + 1);
+                let half = |key: &RandomState| {
+                    let mut hasher = key.build_hasher();
+                    hasher.write_u64(count.get());
+                    u128::from(hasher.finish())
+                };
+                half(first) << 64 | half(second)
+            }));
+        }
+        self.id.get()
+    }
+
+    /// Something about the encryption, or nothing without one.
+    fn secure(&self, what: impl FnOnce(&Secure) -> &str) -> &[u8] {
+        self.visitor.secure.as_deref().map_or(b"", |secure| what(secure).as_bytes())
+    }
+
+    /// Something about the certificate of the visitor.
+    fn identity(&self, what: impl FnOnce(&Identity) -> &String) -> &[u8] {
+        self.secure(|secure| secure.identity.as_deref().map_or("", |identity| what(identity)))
+    }
+
+    pub fn value(&self, value: &Value, out: &mut Vec<u8>) {
+        let part = match value {
+            Value::Header(name) => return join(self.header(name.as_bytes()), between(name), out),
+            Value::Host => {
+                let name = self.header(b"host").next().map(host).filter(|name| !name.is_empty());
+                return out
+                    .extend_from_slice(&name.unwrap_or_else(|| self.site.names.first().map_or(Vec::new(), |name| host(name.as_bytes()))));
+            }
+            Value::Path => self.path(),
+            Value::Uri => self.target(),
+            Value::Query => self.query().unwrap_or_default(),
+            Value::MarkedQuery => {
+                if let Some(query) = self.query() {
+                    out.push(b'?');
+                    out.extend_from_slice(query);
+                }
+                return;
+            }
+            Value::Mark if self.query().is_some() => b"?",
+            Value::Method => self.stands_for.map_or_else(|| self.method(), |(method, _)| method),
+            Value::Scheme if self.is_secure() => b"https",
+            Value::Scheme => b"http",
+            Value::Https if self.is_secure() => b"on",
+            Value::Tls => self.secure(|secure| secure.version),
+            Value::TlsCipher => self.secure(|secure| secure.cipher),
+            Value::TlsName => self.secure(|secure| secure.name.as_deref().unwrap_or_default()),
+            Value::TlsGroup => self.secure(|secure| secure.group.map_or("", tls::group_name)),
+            Value::TlsQuantum if self.visitor.secure.as_ref().is_some_and(|secure| secure.group.is_some_and(tls::is_quantum_safe)) => {
+                b"yes"
+            }
+            Value::TlsQuantum => b"no",
+            Value::TlsResumed => self.secure(|secure| if secure.is_resumed { "r" } else { "." }),
+            Value::TlsClient => self.secure(|secure| if secure.identity.is_some() { "SUCCESS" } else { "NONE" }),
+            Value::TlsClientName => self.identity(|identity| &identity.subject),
+            Value::TlsClientIssuer => self.identity(|identity| &identity.issuer),
+            Value::TlsClientSerial => self.identity(|identity| &identity.serial),
+            Value::TlsClientPrint => self.identity(|identity| &identity.fingerprint),
+            Value::Protocol => self.protocol(),
+            Value::Request => self.head[..self.places.first()].trim_ascii_end(),
+            Value::Client => return write_ip(self.client.ip(), out),
+            Value::ClientPort => return write(out, self.client.port()),
+            Value::Peer => return write_ip(self.visitor.peer.ip(), out),
+            Value::ForwardedFor => {
+                let before = out.len();
+                join(self.header(b"x-forwarded-for"), b", ", out);
+                if out.len() > before {
+                    out.extend_from_slice(b", ");
+                }
+                return write_ip(self.client.ip(), out);
+            }
+            Value::ServerAddress => return write_ip(self.visitor.server.ip(), out),
+            Value::ServerPort => return write(out, self.visitor.server.port()),
+            Value::FrontAddress => return write_ip(self.visitor.reached().ip(), out),
+            Value::FrontPort => return write(out, self.visitor.reached().port()),
+            Value::ServerName => self.setup.live.machine.as_bytes(),
+            Value::Site => self.site.names.first().map_or(&b""[..], |name| name.as_bytes()),
+            Value::File => return out.extend_from_slice(&self.file(self.path()).unwrap_or_default()),
+            Value::Root | Value::RealRoot => {
+                let mut root = Vec::new();
+                if let Some(folder) = &self.area.settings.root {
+                    let _ = self.root(folder, &mut root);
+                }
+                let entry = (*value == Value::RealRoot).then(|| self.setup.look(&root, None));
+                return out.extend_from_slice(entry.as_ref().map_or(&root, |entry| entry.real(&root)));
+            }
+            Value::Script => return out.extend_from_slice(&self.script().0),
+            Value::ScriptRest => return out.extend_from_slice(&self.script().1),
+            Value::Cookie(name) => self.cookie(name).unwrap_or_default(),
+            Value::Field(name) => self.field(name).unwrap_or_default(),
+            Value::Group(number) => return out.extend_from_slice(self.groups.borrow().get(*number).unwrap_or_default()),
+            Value::Slot(number) => match self.slots.get(*number) {
+                Some(text) if !text.is_empty() => text,
+                _ => {
+                    let found = self.by_maps.borrow();
+                    let text = found.iter().find(|(slot, _)| slot == number).map_or(&b""[..], |(_, text)| text);
+                    return out.extend_from_slice(text);
+                }
+            },
+            Value::Map(number) => {
+                if let Some(map) = self.setup.config().maps.get(*number) {
+                    self.map(map, out);
+                }
+                return;
+            }
+            Value::Answer(name) => return join(values(&self.answer_lines, name.as_bytes()), between(name), out),
+            Value::AppHeader(name) => return join(values(&self.reply.lines, name.as_bytes()), between(name), out),
+            Value::User => &self.user,
+            Value::RequestSize => return write(out, self.size()),
+            Value::Id => {
+                let _ = write!(out, "{:032x}", self.id());
+                return;
+            }
+            Value::Signed => self.signed(),
+            Value::SignedUntil => return out.extend_from_slice(&self.signature().1.unwrap_or_default()),
+            Value::Status => return write(out, self.status),
+            Value::Sent => return write(out, self.sent),
+            Value::SentBody => return write(out, self.sent.saturating_sub(self.sent_head)),
+            Value::Seconds => return seconds(here().now().saturating_sub(self.began), out),
+            Value::Time => return clock::local(false, out),
+            Value::TimeIso => return clock::local(true, out),
+            Value::TimeUnix => return seconds(clock::since_1970(), out),
+            Value::Connection => return write(out, self.visitor.number),
+            Value::ConnectionRequests => return write(out, self.visitor.requests.get()),
+            Value::Cache => self.cache.as_bytes(),
+            Value::App => return out.extend_from_slice(self.app().0.as_bytes()),
+            Value::AppPort => return out.extend_from_slice(self.app().1.as_bytes()),
+            Value::AppAddress => self.reply.name().as_bytes(),
+            Value::AppStatus if self.reply.status > 0 => return write(out, self.reply.status),
+            Value::AppSeconds if self.reply.status > 0 => return seconds(self.reply.whole, out),
+            Value::AppConnect if self.reply.status > 0 => return seconds(self.reply.connected, out),
+            Value::AppHead if self.reply.status > 0 => return seconds(self.reply.head, out),
+            Value::AppSize if self.reply.status > 0 => return write(out, self.reply.size),
+            Value::Version => env!("CARGO_PKG_VERSION").as_bytes(),
+            Value::Process => return write(out, std::process::id()),
+            Value::Http2 if self.protocol() == b"HTTP/2.0" => b"h2",
+            Value::Http3 if self.protocol() == b"HTTP/3.0" => b"h3",
+            // What does not apply to this request is empty.
+            _ => b"",
+        };
+        out.extend_from_slice(part);
+    }
+
+    /// The application of the block as the configuration names it, and its port. The usual port is not part of the name.
+    fn app(&self) -> (String, String) {
+        let Answer::App(app) = &self.area.answer else { return Default::default() };
+        let name = match &app.to {
+            To::Group(number) => self.setup.config().groups[*number].name.clone(),
+            // An address may be made of itself, by a detour.
+            To::Text(_) if self.depth.get() > 8 => return Default::default(),
+            To::Text(text) => {
+                self.depth.set(self.depth.get() + 1);
+                let address = self.filled(text);
+                self.depth.set(self.depth.get() - 1);
+                application::split(&address).map_or_else(String::new, |(host, _)| host)
+            }
+        };
+        if name.starts_with("unix:") {
+            return ("localhost".to_owned(), String::new());
+        }
+        let usual = if app.tls { "443" } else { "80" };
+        match name.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => (if port == usual { host.to_owned() } else { name.clone() }, port.to_owned()),
+            _ => (name, usual.to_owned()),
+        }
+    }
+
+    pub fn protocol(&self) -> &[u8] {
+        &self.head[self.method + self.target + 2..self.places.first() - 2]
+    }
+
+    /// How many bytes have come for it.
+    pub fn size(&self) -> u64 {
+        self.head.len() as u64 + self.body
+    }
+}
+
+impl Reply {
+    /// The application has got more of the request just now, so its time begins again.
+    pub fn restart(&mut self) {
+        self.since.iter_mut().for_each(|since| *since = Instant::now());
+    }
+
+    /// Counts what it has answered, if it has.
+    pub fn count(&self) {
+        if let (Some(member), Some(since), 1..) = (&self.member, self.since, self.status) {
+            member.count_answer(self.status, since.elapsed());
+        }
+    }
+
+    fn name(&self) -> &str {
+        self.member.as_ref().map_or("", |member| &member.name)
+    }
+}
+
+impl Groups {
+    /// What a pattern finds in a value, if it fits.
+    fn of(pattern: &Pattern, value: &[u8]) -> Option<Self> {
+        let mut groups = Self::default();
+        let fits = pattern.captures(value, &mut |number, text| {
+            if number < 10 {
+                groups.ends.resize(number, groups.text.len());
+                groups.text.extend_from_slice(text);
+                groups.ends.push(groups.text.len());
+            }
+        });
+        fits.then_some(groups)
+    }
+
+    fn get(&self, number: usize) -> Option<&[u8]> {
+        let start = if number == 0 { 0 } else { *self.ends.get(number - 1)? };
+        self.text.get(start..*self.ends.get(number)?)
+    }
+}
+
+fn write(out: &mut Vec<u8>, what: impl std::fmt::Display) {
+    let _ = write!(out, "{what}");
+}
+
+fn write_ip(ip: IpAddr, out: &mut Vec<u8>) {
+    let IpAddr::V4(ip) = ip.to_canonical() else { return write(out, ip) };
+    for (n, number) in ip.octets().into_iter().enumerate() {
+        if n > 0 {
+            out.push(b'.');
+        }
+        if number > 99 {
+            out.push(b'0' + number / 100);
+        }
+        if number > 9 {
+            out.push(b'0' + number / 10 % 10);
+        }
+        out.push(b'0' + number % 10);
+    }
+}
+
+fn seconds(thousandths: u64, out: &mut Vec<u8>) {
+    let _ = write!(out, "{}.{:03}", thousandths / 1000, thousandths % 1000);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cleans_paths() {
+        let is = |path: &str| clean(path.as_bytes()).map(|new| new.map(|new| String::from_utf8(new).unwrap()));
+        assert_eq!((is("/"), is("/a/b.html"), is("/a.b/c")), (Some(None), Some(None), Some(None)));
+        for (path, expected) in [
+            ("/a//b", "/a/b"),
+            ("/a/./b/", "/a/b/"),
+            ("/a/b/../c", "/a/c"),
+            ("/a/b/..", "/a/"),
+            ("/%61%2Fb", "/a/b"),
+            ("/a/%2e%2e/b", "/b"),
+            ("/.well-known/x", "/.well-known/x"),
+            ("//", "/"),
+            ("/caf%C3%A9 ", "/café "),
+        ] {
+            assert_eq!(is(path), Some(Some(expected.to_owned())), "{path}");
+        }
+        for path in ["/..", "/a/../../b", "/%2e%2e/etc/passwd", "/a%", "/a%4", "/%zz", "/a%00b"] {
+            assert_eq!(is(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn encodes_paths() {
+        let mut out = Vec::new();
+        encode("/a b/é?#%\r\n~".as_bytes(), &mut out);
+        assert_eq!(out, b"/a%20b/%C3%A9%3F%23%25%0D%0A~");
+    }
+
+    #[test]
+    fn finds_the_name_of_a_host() {
+        assert_eq!(
+            (host(b"Example.COM:8080"), host(b"[::1]:80"), host(b"a.test.")),
+            (b"example.com".into(), b"[::1]".into(), b"a.test".into())
+        );
+    }
+}

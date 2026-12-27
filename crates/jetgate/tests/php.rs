@@ -1,0 +1,535 @@
+//! Checks the way to PHP and to other applications that speak FastCGI.
+mod common;
+
+use common::{origin::*, *};
+use std::{
+    fs,
+    io::{BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// What a script was told, and the body it got.
+#[derive(Clone, Default)]
+struct Told {
+    params: Vec<(String, String)>,
+    body: Vec<u8>,
+    /// The number of its connection.
+    link: usize,
+    keeps: bool,
+}
+
+impl Told {
+    /// All params of this name, of which there may be only one.
+    #[track_caller]
+    fn get(&self, name: &str) -> &str {
+        let mut all = self.params.iter().filter(|(own, _)| own == name);
+        let first = all.next().map_or("-", |(_, value)| value);
+        assert!(all.next().is_none(), "{name} is there twice");
+        first
+    }
+}
+
+/// An application that answers with what a test wants.
+struct Scripts {
+    address: SocketAddr,
+    told: Arc<Mutex<Vec<Told>>>,
+    links: Arc<AtomicUsize>,
+    /// The names of those that have answered.
+    done: Notes,
+}
+
+impl Scripts {
+    /// Every piece is sent by itself. An empty one is a pause.
+    fn start(answer: impl Fn(&Told) -> Vec<Vec<u8>> + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let scripts = Self { address, told: Arc::default(), links: Arc::default(), done: Notes::default() };
+        let (told, links, answer, done) = (scripts.told.clone(), scripts.links.clone(), Arc::new(answer), scripts.done.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let (told, answer, done) = (told.clone(), answer.clone(), done.clone());
+                let link = links.fetch_add(1, Ordering::Relaxed);
+                thread::spawn(move || serve(stream.unwrap(), link, &told, &*answer, &done));
+            }
+        });
+        scripts
+    }
+
+    fn last(&self) -> Told {
+        self.told.lock().unwrap().last().expect("somebody has asked").clone()
+    }
+
+    fn count(&self) -> usize {
+        self.told.lock().unwrap().len()
+    }
+}
+
+fn serve(mut stream: TcpStream, link: usize, all: &Mutex<Vec<Told>>, answer: &dyn Fn(&Told) -> Vec<Vec<u8>>, done: &Notes) {
+    let (mut told, mut params) = (Told { link, ..Told::default() }, Vec::new());
+    let mut head = [0; 8];
+    while stream.read_exact(&mut head).is_ok() && head[0] == 1 {
+        let mut content = vec![0; usize::from(u16::from_be_bytes([head[4], head[5]]))];
+        stream.read_exact(&mut content).unwrap();
+        stream.read_exact(&mut vec![0; usize::from(head[6])]).unwrap();
+        assert_eq!(head[3], 1, "the number of the request");
+        match head[1] {
+            1 => told.keeps = content[2] & 1 == 1,
+            4 if !content.is_empty() => params.extend_from_slice(&content),
+            4 => told.params = read_params(&params),
+            5 if !content.is_empty() => told.body.extend_from_slice(&content),
+            5 => {
+                all.lock().unwrap().push(told.clone());
+                for piece in answer(&told) {
+                    if piece.is_empty() {
+                        thread::sleep(Duration::from_millis(100));
+                    } else if stream.write_all(&piece).is_err() {
+                        return;
+                    }
+                }
+                done.add(told.get("REQUEST_URI"));
+                if !told.keeps {
+                    return;
+                }
+                (told, params) = (Told { link, ..Told::default() }, Vec::new());
+            }
+            other => panic!("a record of the type {other}"),
+        }
+    }
+}
+
+fn read_params(mut rest: &[u8]) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    while !rest.is_empty() {
+        let mut length = || {
+            let long = rest[0] & 0x80 != 0;
+            let (number, more) = rest.split_at(if long { 4 } else { 1 });
+            rest = more;
+            number.iter().enumerate().fold(0, |sum, (n, &byte)| sum << 8 | usize::from(if n == 0 { byte & 0x7f } else { byte }))
+        };
+        let (name, value) = (length(), length());
+        let text = |part: &[u8]| String::from_utf8(part.to_vec()).unwrap();
+        all.push((text(&rest[..name]), text(&rest[name..name + value])));
+        rest = &rest[name + value..];
+    }
+    all
+}
+
+fn record(kind: u8, content: &[u8]) -> Vec<u8> {
+    // Every other length has padding, as PHP does it.
+    let padding = content.len().wrapping_neg() % 8;
+    let length = (content.len() as u16).to_be_bytes();
+    [&[1, kind, 0, 1, length[0], length[1], padding as u8, 0], content, &vec![b'!'; padding]].concat()
+}
+
+fn out(content: impl AsRef<[u8]>) -> Vec<u8> {
+    content.as_ref().chunks(60_000).flat_map(|piece| record(6, piece)).collect()
+}
+
+fn log(text: &str) -> Vec<u8> {
+    record(7, text.as_bytes())
+}
+
+/// The end of an answer. Something else than 0 says why there is none.
+fn end(why: u8) -> Vec<u8> {
+    [&record(6, b"")[..], &record(3, &[0, 0, 0, 0, why, 0, 0, 0])].concat()
+}
+
+fn page(text: &str) -> Vec<Vec<u8>> {
+    vec![[out(format!("Content-Type: text/plain\r\n\r\n{text}")), end(0)].concat()]
+}
+
+/// A site with scripts, and with these lines.
+fn site(scripts: &Scripts, block: &str, lines: &str) -> Server {
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\nphp {}{block}\n{lines}\n}}", scripts.address);
+    let files = ["www/index.php", "www/app.php", "www/blog/index.php", "www/a.txt"].map(|name| (name, "of a file"));
+    Server::with(&config, &files)
+}
+
+#[test]
+fn a_script_is_told_what_it_needs() {
+    let scripts = Scripts::start(|_| page("hello"));
+    let server = site(&scripts, "", "");
+    let folder = fs::canonicalize(server.folder.join("www")).unwrap().display().to_string();
+    let more = "Cookie: a=1\r\nCookie: b=2\r\nAccept: x\r\nAccept: y\r\nProxy: evil\r\nTE: trailers\r\nX_Own: evil\r\nX-Own: good\r\n";
+    let answer = ask(&server, "/app.php/more/of%20it?a=b&c", more).to_lowercase();
+    has(&answer, &["http/1.1 200 ok\r\n", "\r\ncontent-type: text/plain\r\n", "\r\ncontent-length: 5\r\n", "\r\n\r\nhello"]);
+    let told = scripts.last();
+    let port = server.address.port().to_string();
+    for (name, value) in [
+        ("SCRIPT_FILENAME", &*format!("{folder}/app.php")),
+        ("DOCUMENT_ROOT", &folder),
+        ("SCRIPT_NAME", "/app.php"),
+        ("PATH_INFO", "/more/of it"),
+        ("DOCUMENT_URI", "/app.php/more/of it"),
+        ("REQUEST_URI", "/app.php/more/of%20it?a=b&c"),
+        ("QUERY_STRING", "a=b&c"),
+        ("REQUEST_METHOD", "GET"),
+        ("SERVER_NAME", "example.org"),
+        ("SERVER_ADDR", "127.0.0.1"),
+        ("SERVER_PORT", &port),
+        ("SERVER_PROTOCOL", "HTTP/1.1"),
+        ("REMOTE_ADDR", "127.0.0.1"),
+        ("REQUEST_SCHEME", "http"),
+        ("GATEWAY_INTERFACE", "CGI/1.1"),
+        ("REDIRECT_STATUS", "200"),
+        ("HTTP_HOST", "example.org"),
+        ("HTTP_COOKIE", "a=1; b=2"),
+        ("HTTP_ACCEPT", "x, y"),
+        ("HTTP_X_OWN", "good"),
+        // These are not there, or cannot be believed.
+        ("HTTPS", "-"),
+        ("CONTENT_TYPE", "-"),
+        ("REMOTE_USER", "-"),
+        ("HTTP_PROXY", "-"),
+        ("HTTP_TE", "-"),
+        ("HTTP_CONNECTION", "-"),
+    ] {
+        assert_eq!(told.get(name), value, "{name}");
+    }
+    assert!(!told.keeps && told.body.is_empty());
+    // A folder stands for its script, and what is nowhere else goes to the first one.
+    for (target, script) in [("/", "/index.php"), ("/blog/", "/blog/index.php"), ("/no/such/page?x=1", "/index.php")] {
+        assert_eq!(server.get(target).0, 200);
+        let told = scripts.last();
+        assert_eq!((told.get("SCRIPT_NAME"), told.get("REQUEST_URI"), told.get("PATH_INFO")), (script, target, "-"));
+    }
+    // Files and scripts that are not there do not keep the application busy.
+    let count = scripts.count();
+    assert_eq!(server.get("/a.txt"), (200, b"of a file".to_vec()));
+    assert_eq!(server.get("/none.php").0, 404);
+    assert_eq!(server.get("/a.txt/none.php").0, 404);
+    assert_eq!(scripts.count(), count);
+}
+
+#[test]
+fn a_new_version_behind_a_link_holds() {
+    let scripts = Scripts::start(|told| page(told.get("SCRIPT_FILENAME")));
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles current\nphp {}\n}}", scripts.address);
+    let start = |folder: &str| std::os::unix::fs::symlink(folder, folder.replace("one", "current"));
+    let server = Server::with(&config, &[("one/index.php", ""), ("two/index.php", ""), ("current/none", "")]);
+    fs::remove_dir_all(server.folder.join("current")).unwrap();
+    start(&server.folder.join("one").display().to_string()).unwrap();
+    let asked = |folder: &str| {
+        let begun = Instant::now();
+        while !String::from_utf8(server.get("/").1).unwrap().ends_with(&format!("/{folder}/index.php")) {
+            assert!(begun.elapsed() < Duration::from_secs(5), "it is still another one than {folder}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    asked("one");
+    fs::remove_file(server.folder.join("current")).unwrap();
+    std::os::unix::fs::symlink(server.folder.join("two"), server.folder.join("current")).unwrap();
+    asked("two");
+}
+
+#[test]
+fn answers_of_scripts_come_as_they_should() {
+    let large = body(300_000);
+    let sent = large.clone();
+    let scripts = Scripts::start(move |told| match told.get("QUERY_STRING") {
+        "moved" => vec![[out("Location: /there\r\n\r\n"), end(0)].concat()],
+        "gone" => vec![[out("Status: 410 Is gone\nX-Own: a\nX-Own: b\nConnection: x\n\nno more"), end(0)].concat()],
+        "large" => vec![out("Content-Type: x/y\r\n\r\n"), out(&sent), vec![], end(0)],
+        "length" => vec![out(format!("Content-Length: {}\r\n\r\n", sent.len())), out(&sent), end(0)],
+        // The head comes in pieces, and what is meant for the log stands in between.
+        "pieces" => vec![out("Content-"), log("PHP message: a \"note\"\nand"), vec![], out("Type: a/b\r\n\r"), out("\nyes"), end(0)],
+        "slow" => vec![out("X-A: b\r\n\r\nfirst"), vec![], vec![], out("second"), end(0)],
+        "too-much" => vec![[out("Content-Length: 4\r\n\r\ngoodbad"), end(0)].concat()],
+        "nothing" => vec![end(0)],
+        "refused" => vec![end(2)],
+        "broken" => vec![b"HTTP/1.1 200 OK\r\n\r\n".to_vec()],
+        "wrong" => vec![[out("<b>Fatal error</b>\n\n"), end(0)].concat()],
+        "half" => vec![out("Content-Length: 10\r\n\r\nhalf")],
+        "too-little" => vec![[out("Content-Length: 10\r\n\r\nhalf"), end(0)].concat()],
+        _ => vec![],
+    });
+    let server = site(&scripts, "", "");
+    has(&ask(&server, "/?moved", ""), &["HTTP/1.1 302 Found\r\n", "\r\nLocation: /there\r\n", "\r\ncontent-length: 0\r\n"]);
+    let gone = ask(&server, "/?gone", "");
+    has(&gone, &["HTTP/1.1 410 ", "\r\nX-Own: a\r\n", "\r\nX-Own: b\r\n", "\r\ncontent-length: 7\r\n", "\r\n\r\nno more"]);
+    assert!(!gone.contains("status:"), "{gone}");
+    assert_eq!(server.get("/?large"), (200, large.clone()));
+    assert_eq!(server.get("/?length"), (200, large));
+    assert_eq!(server.get("/?pieces"), (200, b"yes".to_vec()));
+    assert!(server.logged("php: GET example.org/: PHP message: a \"note\"\n"));
+    assert!(server.logged("php: GET example.org/: and\n"));
+    assert_eq!(server.get("/?too-much"), (200, b"good".to_vec()));
+    for (target, status) in [("/?nothing", 502), ("/?refused", 503), ("/?broken", 502), ("/?wrong", 502), ("/?", 502)] {
+        assert_eq!(server.get(target).0, status, "{target}");
+    }
+    // The visitor learns that something is missing, one way or the other.
+    assert_eq!(server.get("/?too-little").0, 502);
+    let half = ask(&server, "/?half", "");
+    has(&half, &["HTTP/1.1 200 ", "Content-Length: 10\r\n"]);
+    assert!(half.ends_with("\r\n\r\nhalf"), "{half}");
+    // What is there goes out at once.
+    let mut stream = server.connect();
+    stream.write_all(request("/?slow", "").as_bytes()).unwrap();
+    let (mut begun, mut start) = (String::new(), Instant::now());
+    let mut piece = [0; 1000];
+    while !begun.contains("first") {
+        let length = stream.read(&mut piece).unwrap();
+        begun += std::str::from_utf8(&piece[..length]).unwrap();
+        start = Instant::now();
+    }
+    while !begun.contains("second") {
+        let length = stream.read(&mut piece).unwrap();
+        begun += std::str::from_utf8(&piece[..length]).unwrap();
+    }
+    assert!(start.elapsed() > Duration::from_millis(100), "{begun}");
+}
+
+#[test]
+fn a_script_gets_the_whole_body() {
+    let scripts = Scripts::start(|told| page(&format!("{} {}", told.get("CONTENT_LENGTH"), told.body.len())));
+    let server = site(&scripts, "", "upload 1MB");
+    let send = |more: &str, body: &[u8]| {
+        let mut stream = server.connect();
+        let head = format!("POST /app.php HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\nContent-Type: a/b\r\n{more}\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let body = body.to_vec();
+        let sent = thread::spawn(move || body.chunks(50_000).try_for_each(|piece| writer.write_all(piece)));
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        let _ = sent.join().unwrap();
+        parts(&answer)
+    };
+    for size in [0, 1, 7, 65_535, 65_536, 700_000] {
+        let body = body(size);
+        for (more, sent) in
+            [(format!("Content-Length: {size}\r\n"), body.clone()), ("Transfer-Encoding: chunked\r\n".to_owned(), chunked(&body, 9000))]
+        {
+            assert_eq!(send(&more, &sent), (200, format!("{size} {size}").into_bytes()), "{more}");
+            let told = scripts.last();
+            assert_eq!((told.get("REQUEST_METHOD"), told.get("CONTENT_TYPE")), ("POST", "a/b"));
+            assert!(told.body == body, "{size} bytes, {more}");
+            assert_eq!(told.get("HTTP_TRANSFER_ENCODING"), "-");
+        }
+    }
+    let count = scripts.count();
+    assert_eq!(send("Transfer-Encoding: chunked\r\n", &chunked(&body(1_100_000), 9000)).0, 413);
+    assert_eq!(scripts.count(), count, "nobody hears about a body that is too long");
+}
+
+#[test]
+fn a_script_never_waits_for_a_visitor() {
+    let scripts = Scripts::start(|told| {
+        let all = body(if told.get("REQUEST_METHOD") == "GET" { LARGE } else { 0 });
+        let text = format!("Content-Type: a/b\r\n\r\n{}", if all.is_empty() { told.body.len().to_string() } else { String::new() });
+        vec![[out(text), out(all), end(0)].concat()]
+    });
+    let server = site(&scripts, "", "upload 100MB\nbuffer answers 100MB");
+    // It hears of an upload once all of it is here, also of one that does not fit into memory.
+    let body = body(5_000_000);
+    for (line, sent) in [("Content-Length: 5000000", body.clone()), ("Transfer-Encoding: chunked", chunked(&body, 70_000))] {
+        let count = scripts.count();
+        let mut stream = server.connect();
+        let head = format!("POST /app.php HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\nContent-Type: a/b\r\n{line}\r\n\r\n");
+        stream.write_all(head.as_bytes()).unwrap();
+        let (first, second) = sent.split_at(4_000_000);
+        stream.write_all(first).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(scripts.count(), count, "{line}");
+        stream.write_all(second).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        assert_eq!(parts(&answer), (200, b"5000000".to_vec()), "{line}");
+        let told = scripts.last();
+        assert!(told.body == body && told.get("CONTENT_LENGTH") == "5000000", "{line}");
+    }
+    // It is done before somebody has read anything.
+    let mut stream = server.connect();
+    hold_little(&stream, libc::SO_RCVBUF);
+    stream.write_all(request("/app.php?large", "Connection: close\r\n").as_bytes()).unwrap();
+    scripts.done.wait("/app.php?large");
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    assert!(parts(&answer) == (200, common::body(LARGE)));
+}
+
+#[test]
+fn connections_are_kept_only_if_wanted() {
+    let scripts = Scripts::start(|told| match told.get("QUERY_STRING") {
+        // It has something to do when the visitor has everything.
+        "later" => vec![out("Content-Length: 4\r\n\r\ndone"), vec![], [out("too late"), log("the work is done"), end(0)].concat()],
+        _ => page("hello"),
+    });
+    for (block, is_kept) in [("", false), (" { keep }", true)] {
+        let server = site(&scripts, block, "");
+        let mut stream = BufReader::new(server.connect());
+        let first = scripts.links.load(Ordering::Relaxed);
+        for _ in 0..5 {
+            stream.get_mut().write_all(request("/", "").as_bytes()).unwrap();
+            assert_eq!(next_answer(&mut stream), (200, b"hello".to_vec()));
+            assert_eq!(scripts.last().keeps, is_kept);
+        }
+        assert_eq!(scripts.links.load(Ordering::Relaxed) - first, if is_kept { 1 } else { 5 });
+        stream.get_mut().write_all(request("/?later", "").as_bytes()).unwrap();
+        assert_eq!(next_answer(&mut stream), (200, b"done".to_vec()));
+        assert!(server.logged(": the work is done"));
+        stream.get_mut().write_all(request("/", "").as_bytes()).unwrap();
+        assert_eq!(next_answer(&mut stream), (200, b"hello".to_vec()));
+        if is_kept {
+            assert_eq!(scripts.last().link, first, "it was free again");
+        }
+    }
+}
+
+#[test]
+fn nobody_waits_for_a_process_that_does_nothing() {
+    // As PHP-FPM does it: a process belongs to one connection until that is closed.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let scripts = Scripts { address, told: Arc::default(), links: Arc::default(), done: Notes::default() };
+    for _ in 0..2 {
+        let (listener, told, links) = (listener.try_clone().unwrap(), scripts.told.clone(), scripts.links.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                serve(stream.unwrap(), links.fetch_add(1, Ordering::Relaxed), &told, &|_| page("hello"), &Notes::default());
+            }
+        });
+    }
+    let server = site(&scripts, " { keep }", "");
+    let ask_often = |times: usize| {
+        let mut stream = BufReader::new(server.connect());
+        for _ in 0..times {
+            stream.get_mut().write_all(request("/", "").as_bytes()).unwrap();
+            assert_eq!(next_answer(&mut stream), (200, b"hello".to_vec()));
+        }
+        stream
+    };
+    // Each of these comes to one of the workers, and leaves a connection behind.
+    let _visitors: Vec<_> = (0..8).map(|_| ask_often(1)).collect();
+    let start = Instant::now();
+    thread::scope(|scope| (0..12).for_each(|_| _ = scope.spawn(|| ask_often(50))));
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?} for 600 requests", start.elapsed());
+    let links = scripts.links.load(Ordering::Relaxed);
+    // Alone, a visitor needs no new connection.
+    let last = ask_often(1);
+    drop((ask_often(20), last));
+    assert!(scripts.links.load(Ordering::Relaxed) <= links + 2);
+}
+
+#[test]
+fn pages_of_scripts_are_kept_too() {
+    let scripts = Scripts::start(|told| page(&format!("{} {}", told.get("REQUEST_METHOD"), told.get("HTTP_IF_NONE_MATCH"))));
+    let server = site(&scripts, "", "cache 60s");
+    let head = |more: &str| ask(&server, "/", more);
+    let mut stream = server.connect();
+    stream.write_all(b"HEAD / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\nIf-None-Match: \"x\"\r\n\r\n").unwrap();
+    let mut first = String::new();
+    stream.read_to_string(&mut first).unwrap();
+    // The page is for everybody, so the script makes all of it.
+    has(&first, &["HTTP/1.1 200 OK\r\n", "\r\ncontent-length: 5\r\n"]);
+    assert!(first.ends_with("\r\n\r\n"), "{first}");
+    has(&head(""), &["\r\n\r\nGET -"]);
+    has(&head("Range: bytes=0-2\r\n"), &["HTTP/1.1 206 ", "\r\n\r\nGET"]);
+    assert_eq!(scripts.count(), 1);
+}
+
+#[test]
+fn a_file_of_nginx_with_scripts() {
+    let scripts = Scripts::start(|_| page("hello"));
+    let config = format!(
+        "http {{
+            server {{
+                listen 127.0.0.1:0;
+                server_name example.org;
+                root www;
+                index index.php;
+                location / {{ try_files $uri $uri/ /index.php?$args; }}
+                location ~ [^/]\\.php(/|$) {{
+                    fastcgi_split_path_info ^(.+?\\.php)(/.*)$;
+                    try_files $fastcgi_script_name =404;
+                    fastcgi_param PATH_INFO $fastcgi_path_info;
+                    fastcgi_param SCRIPT_FILENAME /var/www/html$fastcgi_script_name;
+                    fastcgi_param HTTPS on;
+                    fastcgi_param HTTP_X_REQUEST_ID $request_id;
+                    fastcgi_param EMPTY \"\" if_not_empty;
+                    fastcgi_param EMPTY_TOO \"\";
+                    fastcgi_keep_conn on;
+                    fastcgi_hide_header X-Powered-By;
+                    fastcgi_pass {};
+                }}
+            }}
+        }}",
+        scripts.address
+    );
+    let server = Server::with(&config, &[("www/index.php", ""), ("www/app.php", "")]);
+    has(&ask(&server, "/app.php/more?x", "X-Request-Id: evil\r\n"), &["HTTP/1.1 200 OK\r\n", "\r\n\r\nhello"]);
+    let told = scripts.last();
+    assert!(told.keeps);
+    assert_eq!((told.get("SCRIPT_FILENAME"), told.get("DOCUMENT_ROOT")), ("/var/www/html/app.php", "/var/www/html"));
+    assert_eq!((told.get("SCRIPT_NAME"), told.get("PATH_INFO"), told.get("HTTPS")), ("/app.php", "/more", "on"));
+    assert_eq!((told.get("EMPTY"), told.get("EMPTY_TOO")), ("-", ""));
+    let id = told.get("HTTP_X_REQUEST_ID");
+    assert!(id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()), "{id}");
+    assert_eq!(server.get("/shop/7?y").0, 200);
+    let told = scripts.last();
+    assert_eq!((told.get("SCRIPT_NAME"), told.get("QUERY_STRING"), told.get("REQUEST_URI")), ("/index.php", "y", "/shop/7?y"));
+    assert_eq!(server.get("/none.php").0, 404);
+}
+
+#[test]
+fn another_application_answers_if_one_does_not() {
+    let (bad, good) = (Scripts::start(|_| vec![end(2)]), Scripts::start(|_| page("hello")));
+    // Nobody else gets this port while the test runs.
+    let closed: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    for other in [bad.address, closed] {
+        let lines = format!("php {other}, {}", good.address);
+        let server =
+            Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n{lines}\n}}"), &[("www/index.php", "")]);
+        for _ in 0..4 {
+            assert_eq!(server.get("/"), (200, b"hello".to_vec()));
+        }
+    }
+    assert!(bad.count() > 0);
+}
+
+#[test]
+fn the_log_says_why_there_is_no_answer() {
+    let scripts = Scripts::start(|told| match told.get("QUERY_STRING") {
+        "slow" => vec![vec![]; 5],
+        "wrong" => vec![[out("<b>Fatal error</b>\n\n"), end(0)].concat()],
+        "nothing" => vec![end(0)],
+        _ => vec![],
+    });
+    // Nobody else gets this port while the test runs.
+    let closed: SocketAddr = "127.0.0.1:1".parse().unwrap();
+    // Every server for HTTP says something like this when it is asked in FastCGI.
+    let http = TcpListener::bind("127.0.0.1:0").unwrap();
+    let http_address = http.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut stream in http.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let lines = format!(
+        "/closed app {closed}\n/none app unix:/no/such.sock\n/http fastcgi {}\n/fastcgi app {}\ntimeout answer 250ms",
+        http_address, scripts.address
+    );
+    let server = site(&scripts, "", &lines);
+    for (target, status, why) in [
+        ("/closed", 502, format!("{closed}: nobody listens there. Start the application, or correct its address (GET example.org/closed)")),
+        ("/none", 502, "unix:/no/such.sock: there is no such socket. Start the application, or correct the path".to_owned()),
+        ("/fastcgi", 502, format!("{}: it closed the connection without an answer", scripts.address)),
+        ("/http", 502, format!("{}: the answer is not FastCGI. If it speaks HTTP, write \"app\" in front of", http_address)),
+        ("/?slow", 504, "no answer within 250ms. If it needs longer, write: timeout answer 1250ms (GET example.org/)".to_owned()),
+        ("/?wrong", 502, "the script has written something else in front of its headers".to_owned()),
+        ("/?nothing", 502, "the script ended without an answer".to_owned()),
+    ] {
+        assert_eq!(server.get(target).0, status, "{target}");
+        assert!(server.logged(&why), "{why}");
+        // Nobody has to read the same line a thousand times.
+        assert_eq!(server.get(target).0, status, "{target}");
+        assert_eq!(server.log.lock().unwrap().matches(&why).count(), 1, "{why}");
+    }
+}

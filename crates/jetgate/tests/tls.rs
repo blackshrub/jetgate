@@ -1,0 +1,288 @@
+//! Checks what visitors see who come over TLS. A small authority of our own signs the certificates, so clients check them for real.
+mod common;
+
+use common::{authority::*, *};
+use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::aws_lc_rs::kx_group, pki_types::ServerName};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    path::Path,
+    process::Command,
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+type Stream = BufReader<StreamOwned<ClientConnection, TcpStream>>;
+
+fn visit(server: &Server, name: &str, client: &Arc<ClientConfig>) -> Stream {
+    let name = ServerName::try_from(name.to_owned()).unwrap();
+    BufReader::new(StreamOwned::new(ClientConnection::new(client.clone(), name).unwrap(), server.connect()))
+}
+
+fn ask(stream: &mut Stream, target: &str, more: &str) -> (u16, String, Vec<u8>) {
+    write!(stream.get_mut(), "GET {target} HTTP/1.1\r\nHost: site.test\r\n{more}\r\n").unwrap();
+    answer(stream)
+}
+
+fn answer(stream: &mut impl BufRead) -> (u16, String, Vec<u8>) {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(stream.read_line(&mut head).unwrap() > 0, "the connection ended inside a head: {head:?}");
+    }
+    let body = content(&head, stream).unwrap();
+    (head[9..12].parse().unwrap(), head, body)
+}
+
+fn start(lines: &str, other: &str, files: &[(&str, &str)]) -> Server {
+    two_sites(lines, other, files, true)
+}
+
+#[test]
+fn everything_works_over_tls_too() {
+    let application = Application::start();
+    let big = "0123456789abcde\n".repeat(20_000);
+    let lines = format!("files www\n /app/* app http://{}/", application.address);
+    let server = start(&lines, "respond 200", &[("www/index.html", "home"), ("www/big.txt", &big)]);
+    for is_old in [true, false] {
+        let mut stream = visit(&server, "site.test", &client(is_old, false));
+        // All on one connection.
+        assert_eq!(ask(&mut stream, "/", "").2, b"home");
+        assert!(ask(&mut stream, "/big.txt", "").2 == big.as_bytes());
+        let (status, _, part) = ask(&mut stream, "/big.txt", "Range: bytes=100000-299999\r\n");
+        assert!(status == 206 && part == big.as_bytes()[100_000..300_000]);
+        assert!(ask(&mut stream, "/app/bytes/3000000", "").2 == body(3_000_000));
+        assert!(ask(&mut stream, "/app/chunks/200000", "").2 == body(200_000));
+        let sent = body(2_000_000);
+        write!(stream.get_mut(), "POST /app/echo HTTP/1.1\r\nHost: site.test\r\nContent-Length: {}\r\n\r\n", sent.len()).unwrap();
+        stream.get_mut().write_all(&sent).unwrap();
+        assert!(answer(&mut stream).2 == sent);
+        stream.get_mut().write_all(b"POST /app/echo HTTP/1.1\r\nHost: site.test\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        stream.get_mut().write_all(&chunked(&sent, 9_000)).unwrap();
+        assert!(answer(&mut stream).2 == sent);
+        // The application knows how the visitor came.
+        assert!(application.saw("X-Forwarded-Proto: https"));
+        // Two requests in one record.
+        let two = "GET / HTTP/1.1\r\nHost: site.test\r\n\r\n".repeat(2);
+        stream.get_mut().write_all(two.as_bytes()).unwrap();
+        assert_eq!((answer(&mut stream).2, answer(&mut stream).2), (b"home".to_vec(), b"home".to_vec()));
+        // The server says that it ends the connection, so nobody can cut an answer short without being noticed.
+        assert_eq!(ask(&mut stream, "/", "Connection: close\r\n").2, b"home");
+        assert_eq!(stream.read(&mut [0; 9]).unwrap(), 0);
+    }
+}
+
+#[test]
+fn a_tunnel_goes_through_tls() {
+    let application = Application::start();
+    let server = start(&format!("app {}", application.address), "respond 200", &[]);
+    let mut stream = visit(&server, "site.test", &client(false, false));
+    stream.get_mut().write_all(b"GET /upgrade HTTP/1.1\r\nHost: site.test\r\nConnection: Upgrade\r\nUpgrade: own\r\n\r\n").unwrap();
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(stream.read_line(&mut head).unwrap() > 0);
+    }
+    assert!(head.starts_with("HTTP/1.1 101 "), "{head}");
+    let mut said = Vec::new();
+    stream.get_mut().write_all(b"over tls").unwrap();
+    stream.get_mut().conn.send_close_notify();
+    stream.get_mut().flush().unwrap();
+    stream.read_to_end(&mut said).unwrap();
+    assert!(said.windows(8).any(|part| part == b"OVER TLS"), "{:?}", String::from_utf8_lossy(&said));
+}
+
+#[test]
+fn each_site_has_its_own_certificate_and_rules() {
+    let lines = "respond 200 \"{tls} {tls.cipher} {tls.name} {tls.resumed} {tls.client} {scheme}\"";
+    let server = start(lines, "client-certificates root.pem\n respond 200 \"{tls.client} {tls.client.name} {tls.client.issuer}\"", &[]);
+    let plain = client(false, false);
+    let mut stream = visit(&server, "site.test", &plain);
+    let (_, _, said) = ask(&mut stream, "/", "");
+    assert_eq!(String::from_utf8(said).unwrap(), "TLSv1.3 TLS_AES_128_GCM_SHA256 site.test . NONE https");
+    // The visitor goes on where it stopped, without another full handshake.
+    let mut again = visit(&server, "site.test", &plain);
+    assert_eq!(String::from_utf8(ask(&mut again, "/", "").2).unwrap(), "TLSv1.3 TLS_AES_128_GCM_SHA256 site.test r NONE https");
+    let mut old = visit(&server, "site.test", &client(true, false));
+    assert_eq!(String::from_utf8(ask(&mut old, "/", "").2).unwrap(), "TLSv1.2 ECDHE-ECDSA-AES128-GCM-SHA256 site.test . NONE https");
+    // The other site wants to know who comes. Nobody gets in through the door of the first one.
+    let to_other = "GET / HTTP/1.1\r\nHost: other.test\r\n\r\n";
+    stream.get_mut().write_all(to_other.as_bytes()).unwrap();
+    assert_eq!(answer(&mut stream).0, 421);
+    let mut unknown = visit(&server, "other.test", &plain);
+    let sent = unknown.get_mut().write_all(to_other.as_bytes()).and_then(|()| unknown.read_line(&mut String::new()));
+    assert!(sent.is_err(), "{sent:?}");
+    let mut known = visit(&server, "other.test", &client(false, true));
+    known.get_mut().write_all(to_other.as_bytes()).unwrap();
+    let (status, _, said) = answer(&mut known);
+    assert_eq!((status, &*said), (200, &b"SUCCESS CN=visitor CN=Middle"[..]));
+}
+
+#[test]
+fn a_new_certificate_is_used_after_a_change() {
+    let config =
+        |word: &str| format!("site.test {{\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200 {word}\n}}\n");
+    let trusting = client(false, false);
+    let shown = |stream: &Stream| stream.get_ref().conn.peer_certificates().unwrap()[0].as_ref().to_vec();
+    let mut server = Server::with(&config("one"), &certificates());
+    let mut before = visit(&server, "site.test", &trusting);
+    assert_eq!(ask(&mut before, "/", "").2, b"one");
+    // Another certificate for the same name is in the same files now.
+    let (chain, key) = signed_again("site.test");
+    fs::write(server.folder.join("a.pem"), chain).unwrap();
+    assert!(!server.change(&config("two")).0, "the key belongs to the certificate before");
+    assert_eq!(ask(&mut before, "/", "").2, b"one");
+    fs::write(server.folder.join("a.key"), key).unwrap();
+    assert_eq!(server.change(&config("two")), (true, server.say("reload").1));
+    let mut after = visit(&server, "site.test", &client(false, false));
+    assert_eq!((ask(&mut after, "/", "").2, ask(&mut before, "/", "").2), (b"two".to_vec(), b"two".to_vec()));
+    assert_ne!(shown(&before), shown(&after));
+    // Whoever knows the server from before goes on without another whole handshake.
+    let mut again = visit(&server, "site.test", &trusting);
+    assert_eq!(ask(&mut again, "/", "").2, b"two");
+    assert_eq!(again.get_ref().conn.handshake_kind(), Some(rustls::HandshakeKind::Resumed));
+
+    // Each of them gets its answer at the end, and a word that it is over.
+    server.signal(libc::SIGTERM);
+    for mut stream in [before, after, again] {
+        assert_eq!(stream.read(&mut [0; 9]).unwrap(), 0);
+    }
+    assert_eq!(server.ended().0, Some(0));
+}
+
+#[test]
+fn visitors_come_back_quickly_after_a_restart() {
+    let config = |word: &str| {
+        format!(
+            "site.test {{\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200 \"{word} {{tls.resumed}}\"\n}}\n"
+        )
+    };
+    let text = |stream: &mut Stream| String::from_utf8(ask(stream, "/", "").2).unwrap();
+    for is_old in [false, true] {
+        let mut server = Server::with(&config("one"), &certificates());
+        let known = client(is_old, false);
+        let mut before = visit(&server, "site.test", &known);
+        assert_eq!(text(&mut before), "one .");
+        for word in ["two", "three"] {
+            server.write(&config(word));
+            let (is_done, said) = server.restart();
+            assert!(is_done, "{said}");
+            // No other server has the keys, so this one has to have got them.
+            assert_eq!(text(&mut visit(&server, "site.test", &known)), format!("{word} r"));
+        }
+        assert_eq!(text(&mut before), "one .");
+        assert_eq!(before.read(&mut [0; 9]).unwrap(), 0);
+    }
+}
+
+#[test]
+fn an_old_line_of_nginx_does_not_take_the_safe_key_exchange_away() {
+    let authority = authority();
+    let site = "listen 127.0.0.1:0 ssl; ssl_certificate a.pem; ssl_certificate_key a.key; return 200 \"$ssl_curve $ssl_protocol\";";
+    let file =
+        format!("events {{}}\nhttp {{\n server {{\n server_name site.test; ssl_ecdh_curve X25519:prime256v1:secp384r1; {site}\n }}\n}}\n");
+    let own = [("a.pem", &*authority.signed[0].0), ("a.key", &*authority.signed[0].1)];
+    let server = Server::with(&file, &own);
+    // As a browser of today does it: first the safe one, then the curves.
+    let mut stream = visit(&server, "site.test", &client_with(&[kx_group::X25519MLKEM768, kx_group::X25519], false, false));
+    assert_eq!(String::from_utf8(ask(&mut stream, "/", "").2).unwrap(), "X25519MLKEM768 TLSv1.3");
+    let mut stream = visit(&server, "site.test", &client_with(&[kx_group::X25519], false, false));
+    assert_eq!(String::from_utf8(ask(&mut stream, "/", "").2).unwrap(), "X25519 TLSv1.3");
+}
+
+#[test]
+fn a_site_can_demand_the_safe_key_exchange() {
+    let server = start("tls quantum-safe\n respond 200 \"{tls.group} {tls.quantum}\"", "respond 200 \"{tls.group} {tls.quantum}\"", &[]);
+    let today = client_with(&[kx_group::X25519MLKEM768, kx_group::X25519], false, false);
+    let strongest = client_with(&[kx_group::SECP384R1MLKEM1024], false, false);
+    let old = client_with(&[kx_group::X25519], false, false);
+    let ask_other = |name: &str, client: &Arc<ClientConfig>| {
+        let mut stream = visit(&server, name, client);
+        write!(stream.get_mut(), "GET / HTTP/1.1\r\nHost: {name}\r\n\r\n").ok()?;
+        stream.fill_buf().ok()?;
+        Some(String::from_utf8(answer(&mut stream).2).unwrap())
+    };
+    assert_eq!(ask_other("site.test", &today).unwrap(), "X25519MLKEM768 yes");
+    assert_eq!(ask_other("site.test", &strongest).unwrap(), "SecP384r1MLKEM1024 yes");
+    assert_eq!(ask_other("site.test", &old), None);
+    assert_eq!(ask_other("other.test", &old).unwrap(), "X25519 no");
+    assert_eq!(ask_other("other.test", &client(true, false)).unwrap().split(' ').next_back(), Some("no"));
+}
+
+#[test]
+fn whoever_speaks_http_at_a_port_for_https_is_told_where_to_go() {
+    let server = start("respond 200", "respond 200", &[]);
+    let head = String::from_utf8(server.send("GET /a?b HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n")).unwrap();
+    let place = format!("https://site.test:{}/a?b", server.address.port());
+    assert!(head.starts_with("HTTP/1.1 301 ") && head.contains(&format!("\r\nlocation: {place}\r\n")), "{head}");
+}
+
+#[test]
+fn a_handshake_may_come_in_small_pieces_but_not_forever() {
+    let server = start("timeout head 1s\n respond 200 slow", "respond 200", &[]);
+    let mut connection = ClientConnection::new(client(false, false), ServerName::try_from("site.test").unwrap()).unwrap();
+    let mut stream = server.connect();
+    stream.set_nodelay(true).unwrap();
+    connection.writer().write_all(b"GET / HTTP/1.1\r\nHost: site.test\r\n\r\n").unwrap();
+    let mut said = Vec::new();
+    while !said.ends_with(b"slow") {
+        let mut out = Vec::new();
+        while connection.wants_write() {
+            connection.write_tls(&mut out).unwrap();
+        }
+        out.chunks(7).for_each(|piece| stream.write_all(piece).unwrap());
+        assert!(connection.read_tls(&mut stream).unwrap() > 0);
+        connection.process_new_packets().unwrap();
+        let _ = connection.reader().read_to_end(&mut said);
+    }
+    // Whoever says nothing, or only the start of a greeting, has to leave.
+    for start in [&b""[..], b"\x16\x03\x01\x02\x00\x01"] {
+        let (mut stream, since) = (server.connect(), Instant::now());
+        stream.write_all(start).unwrap();
+        let _ = stream.read(&mut [0; 9]);
+        assert!(since.elapsed() < Duration::from_secs(4), "{start:?}");
+    }
+    // What is no greeting at all gets an alert.
+    let mut stream = server.connect();
+    stream.write_all(b"\x17\x03\x03\x00\x05hello").unwrap();
+    let mut alert = Vec::new();
+    let _ = stream.read_to_end(&mut alert);
+    assert_eq!(alert.first(), Some(&0x15), "{alert:?}");
+}
+
+#[test]
+fn many_visitors_come_at_once() {
+    let server = start("files www", "respond 200", &[("www/page", &"page ".repeat(9_000))]);
+    let clients = [client(false, false), client(true, false)];
+    thread::scope(|scope| {
+        for number in 0..24 {
+            let (server, client) = (&server, &clients[number % 2]);
+            scope.spawn(move || {
+                for _ in 0..10 {
+                    let mut stream = visit(server, "site.test", client);
+                    (0..3).for_each(|_| assert!(ask(&mut stream, "/page", "").2 == "page ".repeat(9_000).as_bytes()));
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn mistakes_name_the_line_and_the_file() {
+    let authority = authority();
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("mistakes-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let [a, b, _] = &authority.signed[..] else { unreachable!() };
+    for (name, text) in [("a.pem", &a.0), ("b.key", &b.1)] {
+        fs::write(folder.join(name), text).unwrap();
+    }
+    let place = folder.join("jetgate.conf");
+    for (files, wanted) in [("a.pem a.key", "a.key"), ("a.pem b.key", "b.key"), ("b.key a.pem", "b.key")] {
+        fs::write(&place, format!("site.test {{\n    listen 127.0.0.1:0 tls\n    certificate {files}\n    respond 200\n}}\n")).unwrap();
+        let result = Command::new(env!("CARGO_BIN_EXE_jetgate")).arg(&place).output().unwrap();
+        let said = String::from_utf8(result.stderr).unwrap();
+        println!("{said}");
+        assert!(!result.status.success() && said.contains("jetgate.conf:3") && said.contains(wanted), "{said}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}

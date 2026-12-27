@@ -1,0 +1,733 @@
+//! Looks after the server while the workers serve: it hears signals and commands, takes over what has changed, and ends everything.
+mod apps;
+mod heir;
+
+use crate::{
+    CONNECTIONS,
+    application::health,
+    certificates, clock,
+    commands::{Place, Start},
+    control::{self, Call, Control},
+    doors::{Door, Doors},
+    epoll,
+    exchange::purge,
+    fail,
+    handover::{self, Gift, Line, Older, Program},
+    log::{self, Log},
+    memory, net, numbers,
+    rights::Rights,
+    server::{self, MOST_WORKERS, Shared},
+    setup::Live,
+    spool, systemd,
+};
+use config::{model::Address, report::count};
+use heir::{Heir, PASSED_ON, Stage, TRIAL};
+use std::{
+    env,
+    fmt::Write as _,
+    fs::{self, File},
+    io::{self, Read},
+    mem,
+    os::fd::{AsRawFd, FromRawFd, RawFd},
+    path::{Path, PathBuf},
+    process, ptr,
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// How long the last answers may take if somebody wants the server to end soon.
+const SOON: Duration = Duration::from_secs(5);
+/// How long it sleeps while the server ends, and while something is left from an old configuration.
+const GLANCE: Duration = Duration::from_millis(20);
+const WHILE: Duration = Duration::from_secs(1);
+
+/// The signals that say something to the server, by their names.
+const SIGNALS: [(i32, &str); 7] = [
+    (libc::SIGHUP, "SIGHUP"),
+    (libc::SIGUSR1, "SIGUSR1"),
+    (libc::SIGUSR2, "SIGUSR2"),
+    (libc::SIGQUIT, "SIGQUIT"),
+    (libc::SIGTERM, "SIGTERM"),
+    (libc::SIGINT, "SIGINT"),
+    (libc::SIGCHLD, "SIGCHLD"),
+];
+
+/// The terminal has sent it, or the kernel for another reason. Libc has no name for this.
+const SI_KERNEL: i32 = 0x80;
+
+/// Signals wait here until somebody asks for them.
+struct Signals(File);
+
+/// A signal that has come.
+struct Heard {
+    signal: i32,
+    /// Who has sent it, if that was a process.
+    sender: u32,
+    /// A server before this one has got it too.
+    is_passed_on: bool,
+    /// All processes in front of the same terminal get it without help.
+    is_for_all: bool,
+}
+
+impl Signals {
+    /// It has to come before there are other threads, because those take over what this one has.
+    fn catch() -> io::Result<Self> {
+        // SAFETY: all zeros is a set, and it stays there until the calls are over. The descriptor belongs to nobody else.
+        unsafe {
+            let mut set = mem::zeroed();
+            libc::sigemptyset(&raw mut set);
+            SIGNALS.iter().for_each(|(signal, _)| _ = libc::sigaddset(&raw mut set, *signal));
+            libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, ptr::null_mut());
+            match libc::signalfd(-1, &raw const set, libc::SFD_NONBLOCK | libc::SFD_CLOEXEC) {
+                descriptor @ 0.. => Ok(Self(File::from_raw_fd(descriptor))),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+    }
+
+    fn next(&self) -> Option<Heard> {
+        let mut said = [0; size_of::<libc::signalfd_siginfo>()];
+        (&self.0).read_exact(&mut said).ok()?;
+        // SAFETY: it is made of numbers, for which all bytes are valid.
+        let said: libc::signalfd_siginfo = unsafe { mem::transmute(said) };
+        let is_passed_on = said.ssi_code == libc::SI_QUEUE && said.ssi_ptr == PASSED_ON as u64;
+        Some(Heard { signal: said.ssi_signo as i32, sender: said.ssi_pid, is_passed_on, is_for_all: said.ssi_code == SI_KERNEL })
+    }
+
+    /// Sleeps until one comes.
+    fn wait(&self) {
+        let mut asked = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: the list has one entry.
+        unsafe { libc::poll(&raw mut asked, 1, -1) };
+    }
+}
+
+/// The server on its way to the end.
+struct Ending {
+    /// Those who are still here then get no more. Without it, everybody gets the whole answer.
+    due: Option<Instant>,
+    /// It was asked to be quick, so the next one who asks for that has waited long enough.
+    is_soon: bool,
+    /// Another server has taken over, so nobody is in a hurry.
+    is_leaving: bool,
+    /// Those who wait until it is over.
+    calls: Vec<Call>,
+}
+
+/// The first time of a server that has taken over. The one before it goes on if it ends within this time.
+struct Trial {
+    /// The process of the one before.
+    from: u32,
+    until: Instant,
+}
+
+struct Keeper {
+    place: Place,
+    program: Program,
+    /// Where relative paths start.
+    base: PathBuf,
+    live: Arc<Live>,
+    /// Those from before, for as long as somebody still gets an answer from them.
+    old: Vec<Arc<Live>>,
+    doors: Doors,
+    shared: &'static Shared,
+    rights: Option<Rights>,
+    certificates: Option<certificates::Running>,
+    files: certificates::Files,
+    signals: Signals,
+    control: Option<Control>,
+    /// Where the number of this process stands.
+    pid_file: Option<PathBuf>,
+    ending: Option<Ending>,
+    /// The servers before this one that still have visitors.
+    older: Vec<Older>,
+    trial: Option<Trial>,
+    heir: Option<Heir>,
+    /// Whoever watches over the servers, like systemd, looks at this one.
+    is_main: bool,
+    /// It may end when it likes, because somebody stands where the first server stood, or systemd knows the next one.
+    is_followed: bool,
+    /// Why the last server that has taken over is gone again.
+    fallen: Option<String>,
+    /// How the server after this one has ended.
+    status: Option<i32>,
+    /// When it has started, and when the configuration was read last.
+    since: Instant,
+    read: Instant,
+    /// Something was wrong with the configuration when somebody last wanted to have it taken over.
+    is_refused: bool,
+    /// An old configuration or a closed door may still be in use.
+    has_rest: bool,
+    /// How often systemd wants to hear something, and when it has heard the last.
+    pulse: Option<Duration>,
+    pulsed: Instant,
+}
+
+/// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
+pub fn run(start: Start, line: Option<Line>) -> ! {
+    let Start { place, base, mut live, shown, program } = start;
+    let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
+    let cores = net::cores();
+    let workers = live.config.workers.unwrap_or(cores.len()).clamp(1, MOST_WORKERS);
+    live.ports.notes.iter().for_each(|note| eprintln!("{note}"));
+    // A folder that somebody only wants to see is often one that nobody else may read.
+    let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };
+    complain(rights.as_ref(), &live, &base).iter().for_each(|text| eprintln!("{text}"));
+    net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
+    let mut gift = line.as_ref().map(|line| Gift::receive(line).unwrap_or_else(|why| fail(why)));
+    let mut doors = gift.as_mut().map_or_else(Doors::default, |gift| mem::take(&mut gift.doors));
+    doors.open(&mut live, &base, workers, &mut |text| eprintln!("{text}")).unwrap_or_else(|why| fail(why));
+    let taken = doors.taken();
+    live.lookup.keep_fresh();
+    let mut secret = [0; 32];
+    if let Some(gift) = &gift {
+        secret = gift.secret;
+        tls::use_ticket_seed(gift.seed);
+    } else if tls::rustls::crypto::aws_lc_rs::default_provider().secure_random.fill(&mut secret).is_err() {
+        fail("the system has no random numbers to give, and without them nothing can be kept secret");
+    }
+    // Used until the process ends.
+    let shared: &Shared = match Shared::new(workers, secret, gift.as_ref().map_or(0, |gift| gift.generation)) {
+        Ok(shared) => Box::leak(Box::new(shared)),
+        Err(e) => fail(format_args!("the workers cannot be reached: {e}")),
+    };
+    apps::remember(&place.path, &live.config);
+    let live = Arc::new(live);
+    numbers::note_configuration(true);
+    let certificates = certificates::start(live.clone(), &base, None);
+    let files = certificates::Files::new(&live, &base);
+    let (is_ready, all_ready) = mpsc::channel::<()>();
+    for number in 0..workers {
+        // With a core for each worker, the scheduler could only put two of them on the same one.
+        let core = (cores.len() == workers).then(|| &cores[number..=number]);
+        let (live, rights, is_ready) = (live.clone(), rights.clone(), is_ready.clone());
+        let work = move || {
+            core.into_iter().for_each(net::stay_on);
+            if let Err(e) = server::run(number, live, shared, rights.as_ref(), || drop(is_ready)) {
+                fail(format_args!("a worker cannot go on: {e}"));
+            }
+        };
+        if let Err(e) = thread::Builder::new().name(format!("worker {number}")).spawn(work) {
+            fail(format_args!("the system has no room for {workers} workers: {e}\nSay how many it should be, for example: workers 2"));
+        }
+    }
+    drop(is_ready);
+    // It ends with an error when all of them have what they need.
+    let _ = all_ready.recv();
+    if let (Some(line), Some(gift)) = (&line, &gift) {
+        let taken: String = taken.iter().map(|number| format!(" {number}")).collect();
+        let answer = line.say(&format!("ready{taken}")).and_then(|()| line.hear());
+        if !matches!(answer, Ok(Some(message)) if message.text == "go") {
+            fail("the server that was here before has not let this one take over");
+        }
+        handover::write_errors_to(&gift.errors);
+        doors.grow(workers);
+    }
+    shared.listen(doors.ears(workers));
+    let control = Control::open().map_err(|e| {
+        eprintln!("Commands like \"jetgate reload\" will not find this server: {e}. Signals do: kill -HUP {}", process::id());
+    });
+    let now = Instant::now();
+    let is_main = gift.is_none();
+    // Only the first server has somebody who waits for it. If that is systemd, it can be told to look at another one, but the first process
+    // of a container cannot leave, whoever watches over it.
+    let is_followed = !is_main || (env::var_os("NOTIFY_SOCKET").is_some() && process::id() != 1);
+    let mut older = Vec::new();
+    let mut trial = None;
+    if let (Some(line), Some(gift)) = (line, gift) {
+        older = gift.older;
+        older.push(Older::new(gift.from, gift.generation.wrapping_sub(1), line));
+        trial = Some(Trial { from: gift.from, until: now + TRIAL });
+    }
+    let mut keeper = Keeper {
+        place,
+        program,
+        base,
+        live,
+        old: Vec::new(),
+        doors,
+        shared,
+        rights,
+        certificates,
+        files,
+        signals,
+        control: control.ok(),
+        pid_file: None,
+        ending: None,
+        older,
+        trial,
+        heir: None,
+        is_main,
+        is_followed,
+        fallen: None,
+        status: None,
+        since: now,
+        read: now,
+        is_refused: false,
+        has_rest: false,
+        pulse: if is_main { systemd::pulse() } else { None },
+        pulsed: now,
+    };
+    if let Err(why) = keeper.write_number() {
+        // Whoever has taken over already does not leave because of a file.
+        if is_main {
+            keeper.doors.close();
+            fail(why);
+        }
+        eprintln!("{why}");
+    }
+    keeper.tell_older(&format!("now {}", process::id()));
+    if let Some(folder) = &shown {
+        eprintln!("http://localhost:8080 shows the files in {folder}, to this machine only.");
+        eprintln!("For others, write this line into a file and start jetgate with that file: :8080 files \"{folder}\"");
+    }
+    for door in keeper.live.doors.iter().flatten() {
+        eprintln!("listening on {}", name(&keeper.live, door));
+    }
+    keeper.notify(&format!("READY=1\nSTATUS={}", keeper.about()));
+    net::forget_code();
+    keeper.keep()
+}
+
+/// Stands where the first server stood, until the last one after it has ended.
+pub fn stand_in() -> ! {
+    let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
+    process::exit(answer(heir::stand_in(&signals)))
+}
+
+/// What a process says at its end if it has ended like this one.
+fn answer(status: i32) -> i32 {
+    if libc::WIFSIGNALED(status) { 128 + libc::WTERMSIG(status) } else { libc::WEXITSTATUS(status) }
+}
+
+/// What keeps the workers from files that visitors want, and from making their own.
+pub fn complain(rights: Option<&Rights>, live: &Live, base: &Path) -> Vec<String> {
+    let mut all = rights.map_or(Vec::new(), |rights| rights.complain(&live.folders(base)));
+    if live.needs_files() {
+        let check = || spool::check(&live.temporary);
+        all.extend(rights.map_or_else(check, |rights| rights.with(check).flatten()));
+    }
+    all
+}
+
+/// How a door is called.
+fn name(live: &Live, door: &Door) -> String {
+    match (door.address, &live.config.listeners[door.listener].address) {
+        (Some(address), _) => format!("{address}{}", if door.has_quic { ", with HTTP/3 too" } else { "" }),
+        (None, Address::Unix(path)) => format!("unix:{}", path.display()),
+        (None, _) => String::new(),
+    }
+}
+
+/// A time that somebody can remember.
+fn how_long(time: Duration) -> String {
+    let seconds = time.as_secs();
+    let (days, hours, minutes) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60);
+    let two = |one: u64, name: &str, other: u64, small: &str| {
+        let rest = if other > 0 { format!(" and {}", count(other as usize, small)) } else { String::new() };
+        count(one as usize, name) + &rest
+    };
+    match (days, hours, minutes) {
+        (0, 0, 0) => count(seconds as usize, "second"),
+        (0, 0, _) => count(minutes as usize, "minute"),
+        (0, ..) => two(hours, "hour", minutes, "minute"),
+        _ => two(days, "day", hours, "hour"),
+    }
+}
+
+impl Keeper {
+    fn keep(mut self) -> ! {
+        loop {
+            self.wait();
+            while let Some(heard) = self.signals.next() {
+                self.hear(&heard);
+            }
+            self.hear_heir();
+            // Those from before belong to the next server when it has taken over.
+            if self.ending.as_ref().is_none_or(|ending| !ending.is_leaving) {
+                self.hear_older();
+            }
+            while let Some(call) = self.control.as_ref().and_then(Control::next) {
+                self.obey(call);
+            }
+            if self.has_rest {
+                self.tidy();
+            }
+            self.look_at_trial();
+            if self.files.time().is_some_and(|time| time.is_zero()) {
+                self.files.look(&self.live);
+            }
+            if self.is_done() {
+                self.finish();
+            }
+            if self.pulse.is_some_and(|pulse| self.pulsed.elapsed() >= pulse) && self.shared.tell_all(|_| Box::new(|| {})) {
+                self.pulsed = Instant::now();
+                self.notify("WATCHDOG=1");
+            }
+        }
+    }
+
+    /// Tells systemd something, if it looks at this server and not at the next one.
+    fn notify(&self, state: &str) {
+        if self.is_main {
+            systemd::say(state);
+        }
+    }
+
+    /// Sleeps until somebody wants something, or there is something to look after.
+    fn wait(&self) {
+        let pulse = self.pulse.map(|pulse| pulse.saturating_sub(self.pulsed.elapsed()));
+        let trial = self.trial.as_ref().map(|trial| trial.until.saturating_duration_since(Instant::now()));
+        let glance = match &self.ending {
+            Some(ending) if !ending.is_leaving => Some(GLANCE),
+            Some(_) => Some(WHILE),
+            None => self.has_rest.then_some(WHILE),
+        };
+        let times = [pulse, trial, glance, self.heir_time(), self.files.time()];
+        let time = times.into_iter().flatten().min().map_or(-1, |time| time.as_millis() as i32 + 1);
+        let ask = |descriptor: RawFd| libc::pollfd { fd: descriptor, events: libc::POLLIN, revents: 0 };
+        let mut asked = vec![ask(self.signals.0.as_raw_fd())];
+        asked.extend(self.control.as_ref().map(|control| ask(control.number())));
+        asked.extend(self.heir_line().map(|line| ask(line.number())));
+        if self.ending.as_ref().is_none_or(|ending| !ending.is_leaving) {
+            asked.extend(self.older.iter().map(|older| ask(older.line.number())));
+        }
+        // SAFETY: the list is as long as it is said to be.
+        unsafe { libc::poll(asked.as_mut_ptr(), asked.len() as u64, time) };
+    }
+
+    fn hear(&mut self, heard: &Heard) {
+        let Heard { signal, sender, .. } = *heard;
+        let name = SIGNALS.iter().find(|(number, _)| *number == signal).map_or("a signal", |(_, name)| name);
+        let because = if sender > 0 { format!("process {sender} has sent {name}") } else { format!("{name} has come") };
+        let mut is_heard = false;
+        if let Some(heir) = &mut self.heir
+            && signal != libc::SIGCHLD
+        {
+            if heir.stage == Stage::Starting {
+                heir.has_to_reopen |= signal == libc::SIGUSR1;
+            } else if !heard.is_for_all {
+                heir::pass_on(heir.number as i32, signal);
+                is_heard = matches!(signal, libc::SIGHUP | libc::SIGUSR1 | libc::SIGUSR2);
+            }
+        }
+        match signal {
+            _ if is_heard => {}
+            libc::SIGHUP => _ = self.reload(),
+            libc::SIGUSR1 => _ = self.reopen(),
+            libc::SIGUSR2 => self.restart(None),
+            // Whoever got it before this one has got it only once.
+            _ if heard.is_passed_on && self.ending.as_ref().is_some_and(|ending| !ending.is_leaving) => {}
+            libc::SIGQUIT => self.end(self.live.config.finish, false, &because),
+            libc::SIGTERM | libc::SIGINT => self.end(Some(SOON), true, &because),
+            // As the first process of a container, or the first of several servers, this one gets those that nobody else has. How the next
+            // server has ended is asked for when its line ends.
+            libc::SIGCHLD => {
+                let heir = self.heir.as_ref().map(|heir| heir.number as i32);
+                for child in handover::children().into_iter().filter(|child| Some(*child) != heir) {
+                    // SAFETY: nobody wants to know how it has ended.
+                    unsafe { libc::waitpid(child, ptr::null_mut(), libc::WNOHANG) };
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn obey(&mut self, call: Call) {
+        let word = call.word.clone();
+        let mut call = Some(call);
+        let result = match &*word {
+            control::WHO => Ok(self.place.path.display().to_string()),
+            "reload" => self.reload(),
+            "reopen" => self.reopen(),
+            "status" => Ok(self.status()),
+            "certificates" => {
+                self.files.look(&self.live);
+                certificates::list(&self.live, clock::since_1970() / 1000)
+            }
+            "apps" => self.apps(),
+            "apps json" => Ok(self.apps_json()),
+            "restart" => return self.restart(call),
+            word @ ("stop" | "quit") => {
+                let is_soon = word == "stop";
+                let because = format!("somebody has said \"jetgate {word}\"");
+                self.end(if is_soon { Some(SOON) } else { self.live.config.finish }, is_soon, &because);
+                return self.ending.iter_mut().for_each(|ending| ending.calls.extend(call.take()));
+            }
+            word => match word.split_once(' ') {
+                Some(("purge", page)) => Ok(purge::by_name(&self.live.stores, page.trim())),
+                Some(("pause", address)) => self.pause(address, false),
+                Some(("pause-anyway", address)) => self.pause(address, true),
+                Some(("resume", address)) => self.resume(address),
+                Some(("busy", address)) => self.busy(address),
+                Some(("well", address)) => self.is_well(address),
+                _ => Err(format!("This server is of version {} and does not know \"{word}\".\n", env!("CARGO_PKG_VERSION"))),
+            },
+        };
+        call.into_iter().for_each(|call| call.answer(&result));
+    }
+
+    /// Takes over the configuration as it is now. If something is wrong with it, everything stays as it was.
+    fn reload(&mut self) -> Result<String, String> {
+        if self.ending.is_some() {
+            return Err("The server ends right now, so nothing new is taken over.\n".to_owned());
+        }
+        if self.heir.is_some() {
+            return Err("Another server starts right now, and takes over with the configuration as it is.\n".to_owned());
+        }
+        self.settle();
+        systemd::say_reloading();
+        let result = self.change();
+        self.is_refused = result.is_err();
+        numbers::note_configuration(!self.is_refused);
+        let (Ok(text) | Err(text)) = &result;
+        eprint!("{text}");
+        self.notify(&format!("READY=1\nSTATUS={}", self.about()));
+        // The files were read, and most of what that took is free again.
+        memory::trim();
+        net::forget_code();
+        result
+    }
+
+    fn change(&mut self) -> Result<String, String> {
+        let mut found = self.place.read();
+        let Some(mut live) = found.prepare(false, Some(&self.live)) else {
+            return Err(found.checked.report(&found.path, false));
+        };
+        let mut said = String::new();
+        let workers = self.shared.loads.len();
+        let ears = self
+            .doors
+            .open(&mut live, &found.base, workers, &mut |text| _ = writeln!(said, "{text}"))
+            .map_err(|why| format!("{why}\nThe server goes on as before.\n"))?;
+        // Nothing can go wrong any more.
+        self.doors.sweep();
+        let closed = complain(self.rights.as_ref(), &live, &found.base);
+        live.ports.notes.iter().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
+        live.resize_stores();
+        let live = Arc::new(live);
+        self.certificates = certificates::start(live.clone(), &found.base, self.certificates.take());
+        self.files = certificates::Files::new(&live, &found.base);
+        let is_heard = self.shared.change(&live, ears);
+        let old = mem::replace(&mut self.live, live);
+        (self.base, self.read, self.has_rest) = (found.base, Instant::now(), true);
+        if let Err(why) = self.write_number() {
+            let _ = writeln!(said, "{why}");
+        }
+        let _ = writeln!(said, "{} is in use as it is now: {}.", self.place.path.display(), self.about());
+        self.compare(&old, &mut said);
+        self.forget_paused(&mut said);
+        if self.program.is_other() {
+            let _ = writeln!(said, "{NEWER}");
+        }
+        self.old.push(old);
+        if !is_heard {
+            let _ = writeln!(said, "Some of the workers have not answered for a while. If that stays so, start the server again.");
+        }
+        Ok(said)
+    }
+
+    /// Says what is different, as far as somebody would look for it.
+    fn compare(&self, old: &Live, said: &mut String) {
+        for (number, door) in self.live.doors.iter().enumerate() {
+            match (old.door_at(number), door) {
+                (None, Some(door)) => _ = writeln!(said, "listening on {}", name(&self.live, door)),
+                (Some(door), None) => _ = writeln!(said, "no longer listening on {}", name(old, door)),
+                (Some(before), Some(door)) if before.has_quic != door.has_quic => {
+                    let _ =
+                        writeln!(said, "listening on {}{}", name(&self.live, door), if door.has_quic { "" } else { ", without HTTP/3" });
+                }
+                _ => {}
+            }
+        }
+        for (is_changed, what) in
+            [(old.config.workers != self.live.config.workers, "workers"), (old.config.user != self.live.config.user, "user")]
+        {
+            if is_changed {
+                let _ = writeln!(said, "What stands behind \"{what}\" counts from the next start on: jetgate restart");
+            }
+        }
+    }
+
+    /// Goes on in new files, after somebody has moved the logs away.
+    fn reopen(&self) -> Result<String, String> {
+        self.tell_older("reopen");
+        // What has happened until now belongs into the old ones.
+        self.shared.write_logs();
+        let mut logs: Vec<&Log> = Vec::new();
+        for log in self.old.iter().chain([&self.live]).flat_map(|live| &live.logs) {
+            if logs.iter().all(|known| known.path() != log.path()) {
+                logs.push(log);
+            }
+        }
+        let wrong = logs.iter().filter_map(|log| log.reopen().err().map(|e| log::trouble(log.path(), &e)));
+        let wrong = wrong.fold(String::new(), |all, one| format!("{all}{one}. Until then, it goes on in the old file.\n"));
+        if !wrong.is_empty() {
+            eprint!("{wrong}");
+            return Err(wrong);
+        }
+        Ok(format!("{} opened again.\n", if logs.len() == 1 { "1 log was".to_owned() } else { format!("{} logs were", logs.len()) }))
+    }
+
+    fn about(&self) -> String {
+        let doors = self.live.doors.iter().flatten().count();
+        let addresses = if doors == 1 { "1 address".to_owned() } else { format!("{doors} addresses") };
+        format!("{} on {addresses}", count(self.live.config.sites.len(), "site"))
+    }
+
+    fn status(&self) -> String {
+        let mut out = format!(
+            "jetgate {} runs as process {}, for {} now.\n\n",
+            env!("CARGO_PKG_VERSION"),
+            process::id(),
+            how_long(self.since.elapsed())
+        );
+        let doors: Vec<String> = self.live.doors.iter().flatten().map(|door| name(&self.live, door)).collect();
+        let user = self.rights.as_ref().map_or(String::new(), |rights| format!(", as the user {}", rights.name));
+        let ways = if epoll::why().is_some() { "epoll" } else { "io_uring" };
+        let rows = [
+            ("Configuration", format!("{}, read {} ago", self.place.path.display(), how_long(self.read.elapsed()))),
+            ("Sites", self.live.config.sites.len().to_string()),
+            ("Listening on", doors.join("\n                 ")),
+            ("Workers", format!("{}{user}, with {ways}", self.shared.loads.len())),
+            ("Connections", self.shared.clients().to_string()),
+        ];
+        rows.iter().for_each(|(what, how)| _ = writeln!(out, "  {what:<15}{how}"));
+        let used = self.old.iter().filter(|live| Arc::strong_count(live) > 1).count();
+        if used > 0 {
+            let _ = writeln!(out, "\nSome visitors still get answers that began with {} before this one.", count(used, "configuration"));
+        }
+        if self.is_refused {
+            let path = self.place.path.display();
+            let _ = writeln!(out, "\nThe configuration was changed since then, but not taken over. See why with: jetgate check {path}");
+        }
+        for older in &self.older {
+            let _ = writeln!(out, "\nProcess {}, the server before this one, still has {}.", older.number, count(older.left, "visitor"));
+        }
+        for address in health::paused().into_keys() {
+            let _ = writeln!(out, "\n{address} is paused. Send requests there again with: jetgate resume {address}");
+        }
+        if self.program.is_other() {
+            let _ = writeln!(out, "\n{NEWER}");
+        }
+        if let Some(fallen) = &self.fallen {
+            let _ = writeln!(out, "\n{}", fallen.trim_end());
+        }
+        if let Some(ending) = &self.ending {
+            let time = ending.due.map(|due| format!(", for {} at most", how_long(due.saturating_duration_since(Instant::now()))));
+            let _ = writeln!(out, "\nIt ends as soon as everybody has the whole answer{}.", time.unwrap_or_default());
+        }
+        out
+    }
+
+    /// Writes down the number of this process, where scripts look for it.
+    fn write_number(&mut self) -> Result<(), String> {
+        let wanted = self.live.config.pid_file.as_ref().map(|path| self.base.join(path));
+        if self.pid_file == wanted {
+            return Ok(());
+        }
+        self.remove_number();
+        if let Some(path) = &wanted {
+            fs::write(path, format!("{}\n", process::id())).map_err(|e| trouble(path, &e))?;
+        }
+        self.pid_file = wanted;
+        Ok(())
+    }
+
+    fn remove_number(&mut self) {
+        let Some(path) = self.pid_file.take() else { return };
+        // Another one may have started since then.
+        if fs::read_to_string(&path).is_ok_and(|text| text.trim() == process::id().to_string()) {
+            let _ = fs::remove_file(path);
+        }
+    }
+
+    /// Gives back what only old configurations have needed.
+    fn tidy(&mut self) {
+        let before = self.old.len();
+        self.old.retain(|live| Arc::strong_count(live) > 1);
+        if self.old.len() < before {
+            memory::trim();
+        }
+        self.has_rest = self.doors.tidy() || !self.old.is_empty();
+    }
+
+    /// Whether nothing is left to do.
+    fn is_done(&self) -> bool {
+        let Some(ending) = &self.ending else { return false };
+        let has_time = ending.due.is_none_or(|due| due > Instant::now());
+        let has_visitors = self.shared.clients() > 0;
+        if ending.is_leaving {
+            // The next server could still fall over.
+            return self.has_left() && !(has_visitors && has_time);
+        }
+        !has_time || !has_visitors && self.older.is_empty()
+    }
+
+    /// Lets nobody in any more, and ends the server when everybody has the last answer, or after this time.
+    fn end(&mut self, limit: Option<Duration>, is_soon: bool, because: &str) {
+        // Otherwise the one before would go on.
+        self.settle();
+        let now = Instant::now();
+        let due = limit.map(|limit| now + limit);
+        let before = self.ending.as_mut().and_then(|ending| ending.due);
+        if let Some(ending) = self.ending.as_mut().filter(|ending| !ending.is_leaving) {
+            // Whoever says it twice does not want to wait.
+            let due = if is_soon && ending.is_soon { Some(now) } else { due };
+            ending.due = before.into_iter().chain(due).min();
+            ending.is_soon |= is_soon;
+            return;
+        }
+        self.end_heir();
+        self.ending = Some(Ending { due: before.into_iter().chain(due).min(), is_soon, is_leaving: false, calls: Vec::new() });
+        self.notify("STOPPING=1");
+        eprintln!("ending, because {because}");
+        if self.heir.is_some() {
+            self.doors.leave()
+        } else {
+            self.doors.close()
+        }
+        self.certificates.iter().for_each(certificates::Running::stop);
+        if is_soon {
+            self.tell_older("stop");
+        }
+        self.shared.end();
+        let left = self.shared.clients();
+        if left > 0 {
+            let time = limit.map_or(String::new(), |limit| format!(", for {} at most", how_long(limit)));
+            eprintln!("{} may still get their answers{time}", count(left, "visitor"));
+        }
+    }
+
+    fn finish(&mut self) -> ! {
+        self.shared.write_logs();
+        self.remove_number();
+        for call in self.ending.iter_mut().flat_map(|ending| mem::take(&mut ending.calls)) {
+            call.answer_at_the_end("The server has ended.\n");
+        }
+        if self.heir.is_some() && !self.is_followed {
+            let e = handover::become_stand_in();
+            eprintln!("This process cannot stand in for the server that has taken over: {e}. That one goes on.");
+        }
+        #[cfg(learning)]
+        {
+            unsafe extern "C" {
+                fn __llvm_profile_write_file() -> libc::c_int;
+            }
+            // SAFETY: the compiler adds it to a program that counts how often each part of it is used.
+            unsafe { __llvm_profile_write_file() };
+        }
+        // SAFETY: nobody else has anything left to do, and what the libraries would tidy up goes back to the system by itself.
+        unsafe { libc::_exit(self.status.map_or(0, answer)) }
+    }
+}
+
+/// What to say if the program is not the one that runs.
+const NEWER: &str = "The program was changed since then. Have the new one take over with: jetgate restart";
+
+/// What to say about a file for the number of the process that cannot be written.
+pub fn trouble(path: &std::path::Path, error: &io::Error) -> String {
+    let cure = "Start jetgate as root, or write another path behind \"pid-file\"";
+    format!("the number of the process cannot be written to {}: {error}. {cure}", path.display())
+}

@@ -1,5 +1,6 @@
 //! The transformation functions of the ModSecurity rule language, byte for byte.
 use crate::bytes::ByteSet;
+use std::{array, sync::LazyLock};
 
 const SPACE: ByteSet = ByteSet::of(b" \t\n\x0b\x0c\r");
 const NBSP: u8 = 0xa0;
@@ -595,7 +596,7 @@ fn base64_value(b: u8) -> Option<u32> {
 }
 
 /// Skips every byte that is not a digit, padding too. The extended form also takes the digits of the URL-safe alphabet.
-fn base64_decode(s: &[u8], extended: bool, out: &mut Vec<u8>) {
+pub(crate) fn base64_decode(s: &[u8], extended: bool, out: &mut Vec<u8>) {
     let (mut acc, mut n) = (0u32, 0);
     for &b in s {
         let digit = match b {
@@ -717,7 +718,8 @@ fn sha1(s: &[u8]) -> [u8; 20] {
     out
 }
 
-fn md5(s: &[u8]) -> [u8; 16] {
+pub fn md5(s: &[u8]) -> [u8; 16] {
+    static ADDED: LazyLock<[u32; 64]> = LazyLock::new(|| array::from_fn(|i| (((i + 1) as f64).sin().abs() * 4294967296.0) as u32));
     const SHIFTS: [[u32; 4]; 4] = [[7, 12, 17, 22], [5, 9, 14, 20], [4, 11, 16, 23], [6, 10, 15, 21]];
     let mut h = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
     let mut msg = s.to_vec();
@@ -735,8 +737,7 @@ fn md5(s: &[u8]) -> [u8; 16] {
                 2 => (b ^ c ^ d, (3 * i + 5) % 16),
                 _ => (c ^ (b | !d), 7 * i % 16),
             };
-            let k = (((i + 1) as f64).sin().abs() * 4294967296.0) as u32;
-            let t = a.wrapping_add(f).wrapping_add(k).wrapping_add(word(g));
+            let t = a.wrapping_add(f).wrapping_add(ADDED[i]).wrapping_add(word(g));
             (a, d, c, b) = (d, c, b, b.wrapping_add(t.rotate_left(SHIFTS[i / 16][i % 4])));
         }
         for (h, v) in h.iter_mut().zip([a, b, c, d]) {

@@ -1,0 +1,611 @@
+//! Checks that the server does what its configuration says.
+mod common;
+
+use common::{origin::*, *};
+use std::{
+    fs,
+    io::{Read, Write},
+    net::TcpStream,
+    os::unix::net::UnixStream,
+    thread,
+    time::{Duration, Instant},
+};
+
+fn site(lines: &str) -> Server {
+    Server::answering(lines, None)
+}
+
+#[test]
+fn files_come_as_browsers_want_them() {
+    let files = [
+        ("www/index.html", "<h1>home"),
+        ("www/sub/index.html", "sub"),
+        ("www/a.txt", "0123456789"),
+        ("www/a.txt.gz", "small"),
+        ("www/.env", "secret"),
+        ("www/x.own", "own"),
+        ("www/app/index.html", "one page"),
+        ("outside.txt", "outside"),
+    ];
+    let lines = "files www\nready-made on\ntype text/x-own own\n/app/* { try {path} /app/index.html }\n*.own { expires 1h }";
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &files);
+    has(&ask(&server, "/", ""), &["200 OK", "content-type: text/html", "last-modified: ", "\r\n\r\n<h1>home"]);
+    has(&ask(&server, "/sub?a=1", ""), &["301 ", "location: /sub/?a=1\r\n"]);
+    has(&ask(&server, "/sub/", ""), &["200 OK", "\r\n\r\nsub"]);
+    has(&ask(&server, "/x.own", ""), &["content-type: text/x-own", "cache-control: max-age=3600", "expires: "]);
+    has(&ask(&server, "/app/some/page", ""), &["200 OK", "one page"]);
+    let whole = ask(&server, "/a.txt", "");
+    has(&whole, &["accept-ranges: bytes", "\r\n\r\n0123456789"]);
+    has(&ask(&server, "/a.txt", "Accept-Encoding: br, gzip\r\n"), &["content-encoding: gzip", "vary: accept-encoding", "\r\n\r\nsmall"]);
+    has(&ask(&server, "/a.txt", "Range: bytes=2-4\r\n"), &["206 ", "content-range: bytes 2-4/10", "\r\n\r\n234"]);
+    has(&ask(&server, "/a.txt", "Range: bytes=-3\r\n"), &["206 ", "\r\n\r\n789"]);
+    has(&ask(&server, "/a.txt", "Range: bytes=10-\r\n"), &["416 ", "content-range: bytes */10"]);
+    let tag = whole.lines().find_map(|line| line.strip_prefix("etag: ")).unwrap();
+    let same = ask(&server, "/a.txt", &format!("If-None-Match: {tag}\r\n"));
+    has(&same, &["304 ", "etag: "]);
+    assert!(same.ends_with("\r\n\r\n") && !same.contains("content-length"), "{same}");
+    has(&ask(&server, "/a.txt", &format!("If-Range: {tag}\r\nRange: bytes=0-0\r\n")), &["206 "]);
+    has(&ask(&server, "/a.txt", "If-Range: \"other\"\r\nRange: bytes=0-0\r\n"), &["200 "]);
+    for hidden in ["/.env", "/%2eenv", "/../outside.txt", "/%2e%2e/outside.txt", "/sub/..%2f..%2foutside.txt", "/nothing"] {
+        let answer = ask(&server, hidden, "");
+        assert!(
+            ["400", "403", "404"].contains(&&answer[9..12]) && !answer.contains("secret") && !answer.contains("outside"),
+            "{hidden}: {answer}"
+        );
+    }
+    let post = server.send("POST /a.txt HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    has(&String::from_utf8(post).unwrap(), &["405 ", "allow: GET, HEAD"]);
+    // A file that changes is not kept as it was.
+    fs::write(server.folder.join("www/a.txt"), "new").unwrap();
+    let start = Instant::now();
+    while !ask(&server, "/a.txt", "").ends_with("\r\n\r\nnew") {
+        assert!(start.elapsed() < Duration::from_secs(5), "the old file is still shown");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn errors_have_pages() {
+    let application = Application::start();
+    let files = [("www/404.html", "gone"), ("www/index.html", "home"), ("www/late.html", "late")];
+    let lines = format!(
+        "files www\nerrors 404 /404.html\n/new/* {{ errors 404 as 200 /index.html }}\n/away/* {{ errors 404 https://example.com/ }}
+        /app/* {{ app http://{0}/; errors 404 418 /404.html; errors-from-app on }}\n/plain/* {{ app http://{0}/; errors 404 /404.html }}
+        /down/* {{ app http://127.0.0.1:1; errors 502 @down }}\n@down {{ respond 503 \"back soon\" }}\n/loop {{ errors 404 /loop; respond 404 }}",
+        application.address
+    );
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &files);
+    has(&ask(&server, "/nothing", ""), &["404 Not Found", "\r\n\r\ngone"]);
+    has(&ask(&server, "/new/nothing", ""), &["200 OK", "\r\n\r\nhome"]);
+    has(&ask(&server, "/away/nothing", ""), &["302 ", "location: https://example.com/\r\n"]);
+    has(&ask(&server, "/app/status/418", ""), &["418 ", "\r\n\r\ngone"]);
+    assert!(ask(&server, "/plain/status/404", "").ends_with("\r\n\r\n"), "the application has said it itself");
+    has(&ask(&server, "/down/x", ""), &["503 ", "back soon"]);
+    has(&ask(&server, "/loop", ""), &["404 "]);
+}
+
+#[test]
+fn an_error_without_a_page_says_what_to_do() {
+    let lines = "files www\nerrors 410 /gone.html\n/gone { respond 410 }\n/down { app http://127.0.0.1:1 }\n/old { respond 404 \"\" }
+        /as/404 { respond 404 }\n/as/401 { respond 401 }\n/as/403 { respond 403 }\n/as/405 { respond 405 }\n/as/429 { respond 429 }\n/as/418 { respond 418 }\n/as/451 { respond 451 }";
+    let server = Server::with(
+        &format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nheader X-All yes\n{lines}\n}}"),
+        &[("www/a.txt", "a"), ("www/gone.html", "own page")],
+    );
+    let browser = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n";
+    let page = ask(&server, "/style.css", browser);
+    has(&page, &["404 Not Found\r\n", "content-type: text/html; charset=utf-8", "vary: accept", "X-All: yes", "\r\n\r\n<!doctype html>"]);
+    let home = "<a href=\"/\">Go to the home page</a>";
+    has(&page, &["<title>There is no page at this address</title>", home, ">Error 404<"]);
+    // Nobody is sent to where they are.
+    assert!(!ask(&server, "/", browser).contains("<a "));
+    has(&ask(&server, "/?a=1", browser), &[home]);
+    has(&ask(&server, "/down", browser), &["502 Bad Gateway", "The site did not answer.", "<a href=\"\">Try again</a>"]);
+    // Whoever has sent something hears whether it has arrived, and gets no link that would open the same page without it.
+    let send = |path: &str| {
+        let head = format!("POST {path} HTTP/1.1\r\nHost: example.org\r\n{browser}Content-Length: 0\r\nConnection: close\r\n\r\n");
+        String::from_utf8(server.send(&head)).unwrap()
+    };
+    has(
+        &send("/down"),
+        &["The site did not answer.", "may or may not have arrived. Before you send it again, look for a confirmation", home],
+    );
+    for (status, words) in [
+        (401, "You have to log in first."),
+        (403, "A safety check may have stopped it by mistake."),
+        (404, "What you sent was not accepted, and that is not your fault."),
+        (405, "The site cannot take what you sent."),
+        (429, "What you sent was not accepted. Wait a few minutes"),
+        (418, "Go back and check what you filled in."),
+        (451, "The reason is a legal one."),
+    ] {
+        let path = format!("/as/{status}");
+        let (opened, sent) = (ask(&server, &path, browser), send(&path));
+        has(&sent, &[words, home, &format!(">Error {status}<")]);
+        assert!(!opened.contains("ou sent") && opened.contains("<a "), "{opened}");
+        assert!([&opened, &sent].iter().all(|page| !["{title}", "{what}", "{now}", "{link}", "{number}"].iter().any(|n| page.contains(n))));
+    }
+    // Programs do not read pages.
+    let answer = ask(&server, "/none", "Accept: application/json\r\n");
+    has(&answer, &["content-type: application/problem+json", "\r\n\r\n{\"title\":\"Not Found\",\"status\":404}\n"]);
+    has(&ask(&server, "/none", "Accept: */*\r\n"), &["content-type: text/plain", "\r\n\r\n404 Not Found\n"]);
+    // What the configuration says comes first, also if it says nothing.
+    has(&ask(&server, "/gone", browser), &["410 Gone", "\r\n\r\nown page"]);
+    assert!(ask(&server, "/old", browser).ends_with("\r\n\r\n"));
+    let head = String::from_utf8(server.send("HEAD /none HTTP/1.1\r\nHost: example.org\r\nAccept: text/html\r\nConnection: close\r\n\r\n"))
+        .unwrap();
+    assert!(head.ends_with("\r\n\r\n") && !head.contains("content-length: 0"), "{head}");
+    // Behind this there is a browser whose cookies have become too large.
+    let large = format!("GET / HTTP/1.1\r\nHost: example.org\r\nCookie: {}\r\n\r\n", "a".repeat(200_000));
+    let answer = String::from_utf8(server.send(&large)).unwrap();
+    has(&answer, &["431 ", "Your browser sent more than the site accepts.", "delete the cookies of this site", home]);
+    let long = format!("GET /{} HTTP/1.1\r\nHost: example.org\r\n\r\n", "a".repeat(200_000));
+    has(&String::from_utf8(server.send(&long)).unwrap(), &["414 ", "This address is too long.", home]);
+}
+
+#[test]
+fn steps_change_where_a_request_goes() {
+    let application = Application::start();
+    let lines = format!(
+        "rewrite ^/old/(.*)$ /head/{{1}} stop\nrewrite ^/moved/(?<rest>.*)$ /to/{{rest}} 301
+        if {{method}} is POST {{ respond 405 }}\nif {{query.go}} ~ ^b(.)d$ {{ set {{found}} {{1}} }}\nif {{kind}} is phone {{ redirect 302 /small{{uri}} }}
+        if not {{header.x-key}} is \"\" {{ respond 200 \"key {{header.x-key}}\" }}
+        /head/* {{ app http://{} }}\n/found {{ respond 200 \"found {{found}}\" }}\n/ {{ respond 200 \"home of {{host}}\" }}",
+        application.address
+    );
+    let config = format!(
+        "map {{kind}} from {{header.user-agent}} {{ ~*phone phone; else big }}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"
+    );
+    let server = Server::with(&config, &[]);
+    has(&ask(&server, "/old/a%20b?c=1", ""), &["200 ", "GET /head/a%20b?c=1 HTTP/1.1\r\n"]);
+    has(&ask(&server, "/moved/here", ""), &["301 ", "location: /to/here\r\n"]);
+    has(&ask(&server, "/found?go=bad", ""), &["\r\n\r\nfound a"]);
+    has(&ask(&server, "/found?go=no", ""), &["\r\n\r\nfound "]);
+    has(&ask(&server, "/", "User-Agent: My Phone\r\n"), &["302 ", "location: /small/\r\n"]);
+    has(&ask(&server, "/", "X-Key: 7\r\n"), &["\r\n\r\nkey 7"]);
+    has(&ask(&server, "/", ""), &["\r\n\r\nhome of example.org"]);
+    // An old client that names no host gets the first site.
+    has(&String::from_utf8_lossy(&server.send("GET / HTTP/1.0\r\n\r\n")), &["200 ", "\r\n\r\nhome of example.org"]);
+    let post = server.send("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    assert_eq!(parts(&post).0, 405);
+}
+
+#[test]
+fn limits_hold() {
+    let lines = "/few/* { limit 1/m per client burst 2; respond 200 ok }\n/wait/* { limit 20/s per client burst 5 wait 5; respond 200 ok }
+        /key/* { limit 1/m per {header.x-key} as keys; respond 200 ok }\n/one/* { limit 1 connections per client; app http://ADDRESS/ }
+        /none/* { limit none; respond 200 ok }\nlimit-status 503";
+    let application = Application::start();
+    let server = site(&lines.replace("ADDRESS", &application.address.to_string()));
+    let count = |target: &str, more: &str| (0..6).filter(|_| ask(&server, target, more).starts_with("HTTP/1.1 200")).count();
+    assert_eq!(count("/few/x", ""), 3, "one, and two more at once");
+    let start = Instant::now();
+    assert_eq!(count("/wait/x", ""), 6);
+    assert!(start.elapsed() > Duration::from_millis(200), "they should have waited for each other");
+    // Without a burst, as many as the number says may come at once, and one more.
+    assert_eq!((count("/key/x", "X-Key: a\r\n"), count("/key/x", "X-Key: b\r\n"), count("/key/x", "")), (2, 2, 6));
+    assert_eq!(count("/none/x", ""), 6);
+    let mut long = server.connect();
+    long.write_all(request("/one/slow/400", "Connection: close\r\n").as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    has(&ask(&server, "/one/bytes/1", ""), &["503 "]);
+    let mut answer = String::new();
+    long.read_to_string(&mut answer).unwrap();
+    has(&answer, &["200 ", "slow"]);
+    has(&ask(&server, "/one/bytes/1", ""), &["200 "]);
+}
+
+#[test]
+fn applications_share_the_work() {
+    let [one, two, spare] = [0; 3].map(|_| Application::start());
+    let port = |application: &Application| application.address.port().to_string();
+    // Nobody listens there.
+    let gone = "127.0.0.1:1";
+    let groups = format!(
+        "group two {{ {0}; {1} }}\ngroup most {{ {0} weight 3; {1} }}\ngroup broken {{ {gone}; {1} }}\ngroup saved {{ {gone}; {2} backup }}
+        group same {{ {0}; {1}; pick by {{query.id}} }}\ngroup none {{ {gone} }}",
+        one.address, two.address, spare.address
+    );
+    let names = ["two", "most", "broken", "saved", "same", "none"];
+    let blocks: String = names.iter().map(|name| format!("/{name}/* {{ app http://{name}/ }}\n")).collect();
+    let server = Server::with(&format!("{groups}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{blocks}}}"), &[]);
+    let who = |target: &str| ask(&server, target, "").rsplit("\r\n\r\n").next().unwrap().to_owned();
+    let count = |target: &str, whom: &Application| (0..16).filter(|_| who(target) == port(whom)).count();
+    assert!((4..=12).contains(&count("/two/who", &one)));
+    assert!((10..=14).contains(&count("/most/who", &one)));
+    assert_eq!(count("/broken/who", &two), 16, "nobody should notice that one is gone");
+    assert_eq!(count("/saved/who", &spare), 16);
+    for id in 0..5 {
+        let first = who(&format!("/same/who?id={id}"));
+        assert!((0..5).all(|_| who(&format!("/same/who?id={id}")) == first), "a visitor should stay where it is");
+    }
+    has(&ask(&server, "/none/who", ""), &["502 "]);
+    // What may have been done already is not done again, and what never left is.
+    let post = "POST /broken/echo HTTP/1.1\r\nHost: example.org\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
+    for _ in 0..8 {
+        assert_eq!(parts(&server.send(post)), (200, b"hi".to_vec()));
+    }
+}
+
+#[test]
+fn headers_and_paths_are_translated() {
+    let application = Application::start();
+    let at = application.address;
+    let lines = format!(
+        "header X-Frame-Options DENY\nheader X-Seen \"{{client}} {{status}}\"\nheader -X-Application
+        /v1/* {{ app http://{at}/head/; app-header X-Real-IP {{client}}; app-header -Accept; app-header Host inner.example }}
+        /as-it-is/* {{ app http://{at} }}\n/fixed {{ app http://{at}/head/fixed?a={{query.b}} }}
+        /to/* {{ app http://{at}/; app-redirect http://inner.example/ /outer/; hide X-Hidden }}\n/files/* {{ internal; files files }}
+        /shown/* {{ app http://{at}/; hide -Server -X-Powered-By }}",
+    );
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
+    let server = Server::with(&config, &[("files/a.txt", "a file")]);
+    let answer = ask(&server, "/v1/x%20y?z=1", "Accept: a/b\r\nX-Real-IP: 6.6.6.6\r\nX-Forwarded-For: 6.6.6.6\r\n");
+    has(
+        &answer,
+        &[
+            "GET /head/x%20y?z=1 HTTP/1.1\r\n",
+            "Host: inner.example\r\n",
+            "X-Real-IP: 127.0.0.1\r\n",
+            "X-Forwarded-For: 6.6.6.6, 127.0.0.1\r\n",
+        ],
+    );
+    assert!(!answer.contains("a/b") && !answer.contains("X-Real-IP: 6"), "{answer}");
+    let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+    has(head, &["X-Frame-Options: DENY", "X-Seen: 127.0.0.1 200"]);
+    assert!(!head.contains("X-Application"), "{head}");
+    has(&ask(&server, "/fixed?b=2", ""), &["GET /head/fixed?a=2 HTTP/1.1\r\n"]);
+    assert!(ask(&server, "/as-it-is/x", "").starts_with("HTTP/1.1 200") && application.saw("GET /as-it-is/x HTTP/1.1\r\n"));
+    has(&ask(&server, &format!("/to/says/302?Location:%20http://{at}/next"), ""), &["302 ", "location: /to/next\r\n"]);
+    has(&ask(&server, "/to/says/302?Location:%20http://inner.example/a", ""), &["location: /outer/a\r\n"]);
+    has(&ask(&server, "/to/says/302?Location:%20https://other.example/", ""), &["Location: https://other.example/\r\n"]);
+    assert!(!ask(&server, "/to/says/200?X-Hidden:%201", "").contains("X-Hidden"));
+    // What it says about itself and to the server in front of it is nothing for visitors, until a line says so.
+    for (name, is_shown) in [("Server", true), ("X-Powered-By", true), ("X-Runtime", false), ("X-Accel-Expires", false)] {
+        assert!(!ask(&server, &format!("/to/says/200?{name}:%201"), "").contains(name), "{name}");
+        assert_eq!(ask(&server, &format!("/shown/says/200?{name}:%201"), "").contains(&format!("\r\n{name}: 1\r\n")), is_shown, "{name}");
+    }
+    // The application may name a file that nobody else can ask for.
+    has(&ask(&server, "/files/a.txt", ""), &["404 "]);
+    has(&ask(&server, "/to/says/200?X-Accel-Redirect:%20/files/a.txt", ""), &["200 ", "content-type: text/plain", "\r\n\r\na file"]);
+}
+
+#[test]
+fn an_added_header_stands_beside_that_of_the_application() {
+    // The path says which status, type and header the application answers with.
+    let origin = Origin::new(|head, _, stream| {
+        let mut words = target(head)[1..].split('/');
+        let mut next = || words.next().unwrap_or_default().replace('_', "/");
+        let (status, kind, frames) = (next().parse().unwrap(), next(), next());
+        let lines = format!("Content-Type: {kind}\r\nX-Frame-Options: {frames}\r\nCache-Control: max-age=60\r\n");
+        reply(stream, status, &lines, b"text");
+    });
+    let at = origin.address;
+    let config = format!(
+        "events {{}}
+        http {{
+            charset utf-8;
+            proxy_cache_path cache keys_zone=pages:1m;
+            server {{
+                listen 127.0.0.1:0;
+                add_header X-Frame-Options SAMEORIGIN;
+                add_header Cache-Control max-age=60 always;
+                location / {{ proxy_pass http://{at}; }}
+                location /kept/ {{ proxy_pass http://{at}/; proxy_cache pages; }}
+                location /new/ {{ proxy_pass http://{at}/; expires 1h; }}
+                location = /own {{ add_header Content-Type text/css; return 200 text; }}
+            }}
+        }}"
+    );
+    let server = Server::with(&config, &[]);
+    let values = |target: &str, name: &str| {
+        let answer = ask(&server, target, "");
+        let lines = answer.lines().filter_map(|line| line.split_once(": "));
+        lines.filter(|line| line.0.eq_ignore_ascii_case(name)).map(|line| line.1.to_owned()).collect::<Vec<_>>().join(" and ")
+    };
+    // Out of the cache it is the same as from the application.
+    for start in ["", "/kept", "/kept"] {
+        for (target, name, expected) in [
+            ("/200/text_html/DENY", "x-frame-options", "DENY and SAMEORIGIN"),
+            ("/200/text_html/SAMEORIGIN", "x-frame-options", "SAMEORIGIN"),
+            ("/404/text_html/SAMEORIGIN", "x-frame-options", "SAMEORIGIN"),
+            ("/404/text_html/DENY", "x-frame-options", "DENY"),
+            ("/200/text_html/DENY", "cache-control", "max-age=60"),
+            ("/404/text_html/DENY", "cache-control", "max-age=60"),
+            ("/200/text_html/DENY", "content-type", "text/html; charset=utf-8"),
+            ("/404/application_javascript/DENY", "content-type", "application/javascript; charset=utf-8"),
+            ("/200/text_plain;Charset=latin1/DENY", "content-type", "text/plain;Charset=latin1"),
+            ("/200/application_json/DENY", "content-type", "application/json"),
+        ] {
+            assert_eq!(values(&format!("{start}{target}"), name), expected, "{start}{target}");
+        }
+    }
+    // A time is only for what is there: what the application says about its error counts.
+    assert_eq!(values("/new/200/text_html/DENY", "cache-control"), "max-age=60 and max-age=3600");
+    assert_eq!(values("/new/404/text_html/DENY", "cache-control"), "max-age=60");
+    assert_eq!(values("/own", "content-type"), "text/css");
+}
+
+#[test]
+fn only_those_who_may_get_in() {
+    let lines = "trust 127.0.0.0/8 from X-Forwarded-For\nrespond 200 \"{client}\"\n/in/* { allow 10.0.0.0/8 }\n/out/* { deny 10.1.0.0/16 }
+        /get/* { except GET { deny all } }\n/some/* { except GET { allow 10.0.0.0/8 } }\nlog who.log \"{client} {method} {path} {status}\" if {query.log}";
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &[]);
+    let from = |target: &str, client: &str| ask(&server, target, &format!("X-Forwarded-For: {client}\r\n"));
+    has(&from("/", "6.6.6.6, 10.2.3.4"), &["200 ", "\r\n\r\n10.2.3.4"]);
+    has(&from("/in/x", "10.2.3.4"), &["200 "]);
+    has(&from("/in/x", "11.2.3.4"), &["403 "]);
+    has(&from("/out/x", "10.1.3.4"), &["403 "]);
+    has(&from("/out/x", "10.2.3.4"), &["200 "]);
+    has(&ask(&server, "/get/x", ""), &["200 "]);
+    let post = server.send("POST /get/x HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    assert_eq!(parts(&post).0, 403);
+    has(&from("/some/x", "11.2.3.4"), &["200 "]);
+    for (client, status) in [("10.2.3.4", 200), ("11.2.3.4", 403)] {
+        let line = format!("X-Forwarded-For: {client}\r\n");
+        let raw = format!("POST /some/x HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n{line}\r\n");
+        assert_eq!(parts(&server.send(&raw)).0, status, "{client}");
+    }
+    has(&from("/in/logged?log=1", "11.2.3.4"), &["403 "]);
+    assert_eq!(server.written("who.log", "logged"), "11.2.3.4 GET /in/logged 403\n");
+}
+
+#[test]
+fn nobody_may_take_forever() {
+    let application = Application::start();
+    let lines = format!(
+        "timeout head 300ms\ntimeout idle 400ms\ntimeout body 300ms\napp http://{}\ntimeout answer 300ms\nupload 10B
+        /patient/* {{ app http://{0}/; timeout answer 5s }}",
+        application.address
+    );
+    let server = site(&lines);
+    let until_closed = |raw: &str| {
+        let start = Instant::now();
+        let answer = server.send(raw);
+        (parts_or_none(&answer), start.elapsed())
+    };
+    let (answer, time) = until_closed("GET / HTTP/1.1\r\nHost: exam");
+    assert!(
+        matches!(answer, None | Some(408)) && time > Duration::from_millis(250) && time < Duration::from_secs(3),
+        "{answer:?} {time:?}"
+    );
+    let (answer, time) = until_closed(&request("/bytes/5", ""));
+    assert!(answer == Some(200) && time > Duration::from_millis(350) && time < Duration::from_secs(3), "{answer:?} {time:?}");
+    let (answer, _) = until_closed("POST /echo HTTP/1.1\r\nHost: example.org\r\nContent-Length: 5\r\n\r\nab");
+    assert_eq!(answer, Some(408));
+    has(&ask(&server, "/slow/1000", ""), &["504 "]);
+    has(&ask(&server, "/patient/slow/600", ""), &["200 ", "slow"]);
+    // What is too much is said before it is read, or as soon as it shows.
+    has(&String::from_utf8_lossy(&server.send("POST /echo HTTP/1.1\r\nHost: example.org\r\nContent-Length: 11\r\n\r\n")), &["413 "]);
+    let chunks = "POST /echo HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n12345678\r\n8\r\n12345678\r\n0\r\n\r\n";
+    has(&String::from_utf8_lossy(&server.send(chunks)), &["413 "]);
+}
+
+fn parts_or_none(answer: &[u8]) -> Option<u16> {
+    (!answer.is_empty()).then(|| parts(answer).0)
+}
+
+#[test]
+fn it_listens_wherever_it_should() {
+    let config = "example.org {\nlisten [::1]:0\nlisten unix:SOCKET\nrespond 200 \"one {client}\"\n}
+        *.example.net {\nlisten [::1]:0\nrespond 200 \"two {host}\"\n}\nrules off";
+    let socket = format!("/tmp/jetgate-test-{}.sock", std::process::id());
+    let server = Server::with(&config.replace("SOCKET", &socket), &[]);
+    let mut stream = TcpStream::connect(server.address).unwrap();
+    let hosts =
+        [("example.org", "200 OK"), ("EXAMPLE.org.:80", "one ::1"), ("a.example.net", "two a.example.net"), ("other.example", "421 ")];
+    for (host, expected) in hosts {
+        stream.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).unwrap();
+        let mut some = [0; 1000];
+        let mut answer = String::new();
+        while !answer.contains(expected) || !answer.contains("\r\n\r\n") {
+            let count = stream.read(&mut some).unwrap();
+            assert!(count > 0, "{host}: {answer}");
+            answer.push_str(&String::from_utf8_lossy(&some[..count]));
+        }
+    }
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream.write_all(request("/", "Connection: close\r\n").as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    has(&answer, &["200 ", "one 127.0.0.1"]);
+    drop(server);
+    fs::remove_file(socket).unwrap();
+}
+
+#[test]
+fn it_says_why_it_does_not_start() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port();
+    let cases = [
+        ("example.org {\n    fils /var/www\n}\n".to_owned(), vec!["jetgate.conf:2:5: ", "fils", "files", "jetgate check"]),
+        (format!("example.org {{ listen 127.0.0.1:{port}; respond 200 }}"), vec!["127.0.0.1", "Another program has this port"]),
+    ];
+    for (number, (config, expected)) in cases.into_iter().enumerate() {
+        let file = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("start-{}-{number}/jetgate.conf", std::process::id()));
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, &config).unwrap();
+        let ended = std::process::Command::new(env!("CARGO_BIN_EXE_jetgate")).arg(&file).output().unwrap();
+        assert_eq!(ended.status.code(), Some(1), "{config}");
+        has(&String::from_utf8_lossy(&ended.stderr), &expected);
+        fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+}
+
+#[test]
+fn an_application_is_told_what_nginx_tells_it() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "", head.as_bytes()));
+    let at = origin.address;
+    let config = format!(
+        r#"events {{}}
+        http {{
+            upstream shop {{ server {at}; }}
+            server {{
+                listen 127.0.0.1:0;
+                location /plain/ {{ proxy_pass http://{at}; location /plain/in/ {{ proxy_set_header Host $host;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto $scheme;
+                    proxy_pass http://{at}; }} }}
+                location /group/ {{ proxy_set_header X-A "$proxy_host $proxy_port"; proxy_pass http://shop; }}
+                location /own/ {{ proxy_set_header Host $proxy_host; proxy_set_header X-A https://$proxy_host; proxy_pass http://shop/a/; }}
+                location /name/ {{ proxy_set_header Host $http_host; proxy_pass http://{at}; }}
+                location /for/ {{ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_pass http://{at}; }}
+                location /later/ {{ set $to {at}; proxy_set_header X-A "$proxy_host"; proxy_pass http://$to; }}
+            }}
+        }}"#
+    );
+    let server = Server::with(&config, &[]);
+    let told = |path: &str| {
+        let answer = ask(&server, path, "X-Forwarded-Proto: https\r\n");
+        let lines = answer.split("\r\n\r\n").nth(1).unwrap().lines().skip(1).map(str::to_ascii_lowercase);
+        let mut lines: Vec<String> = lines.filter(|line| !line.starts_with("accept") && !line.is_empty()).collect();
+        lines.sort();
+        lines.join("\n")
+    };
+    let port = at.port();
+    assert_eq!(told("/plain/"), format!("host: {at}\nx-forwarded-proto: https"));
+    assert_eq!(told("/plain/in/"), "host: example.org\nx-forwarded-for: 127.0.0.1\nx-forwarded-host: example.org\nx-forwarded-proto: http");
+    assert_eq!(told("/group/"), "host: shop\nx-a: shop 80\nx-forwarded-proto: https");
+    assert_eq!(told("/own/"), "host: shop\nx-a: https://shop\nx-forwarded-proto: https");
+    assert_eq!(told("/name/"), "host: example.org\nx-forwarded-proto: https");
+    assert_eq!(told("/for/"), format!("host: {at}\nx-forwarded-for: 127.0.0.1\nx-forwarded-proto: https"));
+    assert_eq!(told("/later/"), format!("host: {at}\nx-a: 127.0.0.1:{port}\nx-forwarded-proto: https"));
+}
+
+#[test]
+fn what_nginx_never_sends_stays_here() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "", format!("app {}", target(head)).as_bytes()));
+    // Nobody listens for scripts, so 502 says that one would have been asked.
+    let config = r#"events {}
+        http {
+            server { listen 127.0.0.1:0; server_name gone.test; root FOLDER; index index.php; return 410 "gone"; }
+            server { listen 127.0.0.1:0; server_name app.test; root FOLDER; location / { proxy_pass http://ADDRESS; } }
+            server { listen 127.0.0.1:0; server_name beside.test; location / { root FOLDER; index index.html; proxy_pass http://ADDRESS; } }
+            server { listen 127.0.0.1:0; server_name alias.test; location /a/ { alias FOLDER/; proxy_pass http://ADDRESS; } }
+            server { listen 127.0.0.1:0; server_name php.test; location / { root FOLDER; index index.html; fastcgi_pass 127.0.0.1:1; } }
+            server { listen 127.0.0.1:0; server_name named.test; root FOLDER;
+                location / { try_files $uri @php; } location @php { fastcgi_pass 127.0.0.1:1; } }
+            server { listen 127.0.0.1:0; server_name tilde.test; root FOLDER; index index.html; location ~* ~$ { return 404; } }
+            server { listen 127.0.0.1:0; server_name look.test;
+                location / { root FOLDER; try_files $uri /other; proxy_pass http://ADDRESS; } location = /other { return 200 "other"; } }
+            server { listen 127.0.0.1:0; server_name wp.test; root FOLDER; index index.html;
+                location / { try_files $uri $uri/ /index.php?$args; } location ~ \.php$ { fastcgi_pass 127.0.0.1:1; } }
+        }"#;
+    let files = [("www/index.html", "home"), ("www/index.php", "<?php secret();"), ("www/a~", "old"), ("www/empty/x.txt", "x")];
+    let folder = std::env::temp_dir().join(format!("jetgate-beside-{}", std::process::id()));
+    for (name, text) in files {
+        fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
+        fs::write(folder.join(name), text).unwrap();
+    }
+    let config = config.replace("ADDRESS", &origin.address.to_string()).replace("FOLDER", folder.join("www").to_str().unwrap());
+    let server = Server::with(&config, &[]);
+    // The answers of nginx.
+    for (host, path, status, text) in [
+        ("gone.test", "/", 410, "gone"),
+        ("gone.test", "/index.php", 410, "gone"),
+        ("app.test", "/index.php", 200, "app /index.php"),
+        ("beside.test", "/", 200, "app /"),
+        ("beside.test", "/index.php", 200, "app /index.php"),
+        ("alias.test", "/a/index.php", 200, "app /a/index.php"),
+        ("php.test", "/index.html", 502, "502 Bad Gateway\n"),
+        ("php.test", "/index.php", 502, "502 Bad Gateway\n"),
+        ("named.test", "/index.html", 200, "home"),
+        ("named.test", "/", 502, "502 Bad Gateway\n"),
+        ("tilde.test", "/", 200, "home"),
+        ("tilde.test", "/a~", 404, "404 Not Found\n"),
+        ("look.test", "/", 200, "other"),
+        ("look.test", "/empty", 200, "other"),
+        ("look.test", "/index.html", 200, "app /index.html"),
+        ("wp.test", "/", 200, "home"),
+        ("wp.test", "/empty/", 403, "403 Forbidden\n"),
+        ("wp.test", "/empty/x.txt", 200, "x"),
+        ("wp.test", "/none", 502, "502 Bad Gateway\n"),
+    ] {
+        let answer = server.send(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
+        let (is, body) = parts(&answer);
+        assert_eq!((is, &*String::from_utf8_lossy(&body)), (status, text), "{host}{path}");
+    }
+    let _ = fs::remove_dir_all(folder);
+}
+
+#[test]
+fn an_application_that_is_made_of_itself_does_no_harm() {
+    let site = "listen 127.0.0.1:0\nrules off\nheader X-App \"<{app}>\"\napp {there}";
+    let server = Server::with(&format!("map {{there}} from {{app}} {{ else {{app}}{{app}} }}\nexample.org {{\n{site}\n}}\n"), &[]);
+    let answer = ask(&server, "/", "");
+    assert!(answer.starts_with("HTTP/1.1 50"), "{answer}");
+}
+
+#[test]
+fn what_a_pattern_has_found_can_be_filled_in() {
+    let server = Server::with(
+        r#"events {}
+        http {
+            map $uri $new { ~^/old/(.*)/(.*)$ /new/$2/$1; ~^/(?<first>[a-z]+)/named$ yes; default none; }
+            server {
+                listen 127.0.0.1:0;
+                server_name ~^(www\.)?(?<brand>.+)\.test$;
+                add_header X-Brand "$brand $2" always;
+                add_header X-New "$new $first";
+                location / { return 200 "$1|$brand"; }
+                location ~ ^/a/(.*)\.(png|jpg)$ { return 200 "$2 of $1"; }
+                location ~ ^/b/(?<kind>[^/]+)/ {
+                    location ~ /(\d+)$ { return 200 "$kind $1 $2"; }
+                    if ($arg_a) { return 201 "$kind <$1>"; }
+                    return 200 "$kind";
+                }
+                location ~ ^/c/(.*)$ { set $x $1; rewrite ^/c/(.)(.*)$ /d/$2$1 last; }
+                location ~ ^/d/(.*)$ { return 200 "$x to $1"; }
+                location ~ ^/old/([a-z]+) { return 200 "$new $1"; }
+                location ~ ^/e/(a)?(.*)$ { return 200 "<$1><$2><$3>"; }
+            }
+        }"#,
+        &[],
+    );
+    let say = |host: &str, target: &str| {
+        let answer = server.send(&format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
+        let head = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+        let line = |name: &str| head.split(name).nth(1).unwrap_or("").split("\r\n").next().unwrap().to_owned();
+        (String::from_utf8(parts(&answer).1).unwrap(), line("x-brand: "), line("x-new: "))
+    };
+    let body = |target: &str| say("www.shop.test", target).0;
+    // The name of the site has parts too, and they count until a block finds others.
+    assert_eq!(body("/x"), "www.|shop");
+    assert_eq!(say("shop.test", "/x"), ("|shop".to_owned(), "shop shop".to_owned(), "none ".to_owned()));
+    assert_eq!(say("www.shop.test", "/a/b/c.png"), ("png of b/c".to_owned(), "shop png".to_owned(), "none ".to_owned()));
+    assert_eq!(body("/b/sofa/12"), "sofa 12 ");
+    assert_eq!(body("/b/sofa/"), "sofa");
+    assert_eq!(body("/b/sofa/?a=1"), "sofa <sofa>");
+    assert_eq!(body("/c/xyz"), "xyz to yzx");
+    // A table has its own, and those of the block count again behind it.
+    assert_eq!(body("/old/one/two"), "/new/two/one one");
+    assert_eq!(say("www.shop.test", "/shoes/named").2, "yes shoes");
+    assert_eq!([body("/e/ab"), body("/e/b")], ["<a><b><>", "<><b><>"]);
+}
+
+#[test]
+fn a_block_knows_the_parts_of_its_own_pattern() {
+    let application = Application::start();
+    let lines = format!(
+        "map {{size}} from {{path}} {{\n    ~ /(?<width>[0-9]+)x(?<height>[0-9]+)/ \"{{width}} by {{height}}\"\n    ~ /(.)$ \"one {{1}}\"\n    else none\n}}
+example.org {{
+    listen 127.0.0.1:0
+    rules off
+    header X-Size \"{{size}} {{1}}\"
+    ~ ^/user/([a-z]+)/(?<page>.*)$ {{ respond 200 \"{{1}} {{page}} {{2}} {{size}}\" }}
+    ~ ^/image/(.+)-(.+)$ {{ app http://{}/head/{{2}}/{{1}} }}
+    ~ ^/file/(.+)$ {{ file {{1}}.txt }}
+    ~ ^/go/(.+)$ {{ redirect /to/{{1}}?{{query}} }}
+    respond 200 \"<{{1}}>\"
+}}\n",
+        application.address
+    );
+    let server = Server::with(&lines, &[("a/b.txt", "a file")]);
+    let answer = ask(&server, "/user/ann/a%20b?c=d", "");
+    has(&answer, &["X-Size: none ann\r\n", "\r\n\r\nann a b a b none"]);
+    has(&ask(&server, "/user/ann/20x30/a", ""), &["X-Size: 20 by 30 ann\r\n", "\r\n\r\nann 20x30/a 20x30/a 20 by 30"]);
+    has(&ask(&server, "/image/one%20-two", ""), &["GET /head/two/one%20 HTTP/1.1\r\n"]);
+    has(&ask(&server, "/file/a/b", ""), &["200 ", "\r\n\r\na file"]);
+    has(&ask(&server, "/go/there?a=b", ""), &["301 ", "location: /to/there?a=b\r\n"]);
+    // Nothing was looked for here, so there is nothing to fill in, and the one of the table stays there.
+    has(&ask(&server, "/x", ""), &["X-Size: one x \r\n", "\r\n\r\n<>"]);
+}

@@ -4,11 +4,12 @@ use crate::{
     operator::Operator,
     pattern::Pattern,
     seclang::{self, Action, Directive, Error, Key, Place, Selector},
+    source,
     template::{Names, Template},
     transform::{Transform, UnicodeMap},
     vars::{Var, VarSet},
 };
-use std::{collections::HashMap, fs, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 pub const PHASES: usize = 5;
 
@@ -55,6 +56,9 @@ pub struct Settings {
     pub arguments: usize,
     pub separator: u8,
     pub unicode: Option<UnicodeMap>,
+    pub web_app_id: String,
+    /// The seconds that local time is ahead of UTC at a given second since 1970. The server knows the time zone.
+    pub local_offset: fn(u64) -> i64,
 }
 
 impl Default for Settings {
@@ -74,6 +78,8 @@ impl Default for Settings {
             arguments: 1000,
             separator: b'&',
             unicode: None,
+            web_app_id: String::new(),
+            local_offset: |_| 0,
         }
     }
 }
@@ -401,9 +407,10 @@ impl Reader {
                         [b] => s.separator = *b,
                         _ => return Err("SecArgumentSeparator needs one character".into()),
                     },
+                    "secwebappid" => s.web_app_id = arg(0)?.to_owned(),
                     "secunicodemapfile" => {
                         let path = seclang::resolve(&d.place.file, arg(0)?);
-                        let text = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        let text = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
                         let map = UnicodeMap::parse(&String::from_utf8_lossy(&text), arg(1)?);
                         s.unicode = Some(map.ok_or_else(|| format!("{} has no code page {}", path.display(), d.args[1]))?);
                     }
@@ -422,7 +429,6 @@ impl Reader {
                     | "secuploadkeepfiles"
                     | "secuploadfilemode"
                     | "secserversignature"
-                    | "secwebappid"
                     | "secsensorid"
                     | "sectmpsaveuploadedfiles"
                     | "secdebuglog"
@@ -431,6 +437,7 @@ impl Reader {
                     | "secauditlog"
                     | "secauditlog2"
                     | "secauditlogparts"
+                    | "secauditlogprefix"
                     | "secauditlogrelevantstatus"
                     | "secauditlogtype"
                     | "secauditlogformat"

@@ -1,0 +1,496 @@
+//! Runs the server in front of a small application.
+#![allow(dead_code, reason = "no test needs all of it")]
+pub mod authority;
+pub mod forms;
+pub mod origin;
+pub mod visitors;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{self, Child, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const RULES: &str = r#"
+SecRuleEngine On
+SecRule ARGS "@contains attack" "id:1,phase:2,deny,status:403,log,msg:'An attack'"
+SecRule REQUEST_FILENAME "@streq /old" "id:2,phase:1,redirect:https://example.org/new,status:302,nolog"
+SecRule REQUEST_FILENAME "@streq /drop" "id:3,phase:1,drop,nolog"
+SecRule RESPONSE_STATUS "@streq 500" "id:4,phase:3,deny,status:503,log,msg:'A broken application'"
+"#;
+
+/// The body the application sends for a size. Two bodies differ from their first bytes on, and no part of one is like the next, so that
+/// nothing can change its place.
+pub fn body(size: usize) -> Vec<u8> {
+    (0..size).map(|i| (i * 31 + (i >> 8) * 7 + (i >> 16) * 13 + size) as u8).collect()
+}
+
+/// An application that keeps its connections open. The path says what it answers.
+pub struct Application {
+    pub address: SocketAddr,
+    /// The request heads it got.
+    pub seen: Arc<Mutex<Vec<String>>>,
+}
+
+impl Application {
+    pub fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let application = Self { address: listener.local_addr().unwrap(), seen: Arc::default() };
+        let seen = application.seen.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let seen = seen.clone();
+                thread::spawn(move || serve(stream.unwrap(), &seen));
+            }
+        });
+        application
+    }
+
+    pub fn saw(&self, text: &str) -> bool {
+        self.seen.lock().unwrap().iter().any(|head| head.contains(text))
+    }
+}
+
+/// The body that follows this head.
+pub fn content(head: &str, from: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
+    let small = head.to_ascii_lowercase();
+    let mut body = Vec::new();
+    if let Some(length) = small.lines().find_map(|line| line.strip_prefix("content-length: ")) {
+        body.resize(length.parse().unwrap(), 0);
+        from.read_exact(&mut body)?;
+    } else if small.contains("\r\ntransfer-encoding: chunked\r\n") {
+        loop {
+            let mut line = String::new();
+            from.read_line(&mut line)?;
+            let length = usize::from_str_radix(line.trim_end(), 16).unwrap_or_else(|_| panic!("{line:?} is no length"));
+            let mut chunk = vec![0; length + 2];
+            from.read_exact(&mut chunk)?;
+            assert!(chunk.ends_with(b"\r\n"));
+            body.extend_from_slice(&chunk[..length]);
+            if length == 0 {
+                break;
+            }
+        }
+    }
+    Ok(body)
+}
+
+pub fn chunked(body: &[u8], size: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for chunk in body.chunks(size) {
+        out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        out.extend_from_slice(chunk);
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"0\r\n\r\n");
+    out
+}
+
+pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
+    stream.set_nodelay(true).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    loop {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            if !matches!(reader.read_line(&mut head), Ok(1..)) {
+                return;
+            }
+        }
+        let path = head.split(' ').nth(1).unwrap().split('?').next().unwrap().to_owned();
+        let (kind, number) = path[1..].split_once('/').unwrap_or((&path[1..], ""));
+        let size = number.parse().unwrap_or(0);
+        if kind == "early" {
+            // It does not wait for a body that it will not take.
+            let _ = stream.write_all(b"HTTP/1.1 413 No\r\nContent-Length: 3\r\n\r\nno!");
+            seen.lock().unwrap().push(head);
+            thread::sleep(Duration::from_millis(300));
+            return;
+        }
+        if kind == "upgrade" {
+            let to = head.lines().find(|line| line.to_ascii_lowercase().starts_with("upgrade: ")).unwrap();
+            stream.write_all(format!("HTTP/1.1 101 Go\r\nConnection: Upgrade\r\n{to}\r\n\r\nHI").as_bytes()).unwrap();
+            seen.lock().unwrap().push(head);
+            let mut heard = [0; 1000];
+            while let Ok(count @ 1..) = reader.read(&mut heard) {
+                heard[..count].make_ascii_uppercase();
+                stream.write_all(&heard[..count]).unwrap();
+            }
+            return;
+        }
+        let Ok(sent) = content(&head, &mut reader) else { return };
+        let (status, length, content) = match kind {
+            "status" => (number.to_owned(), Some(0), Vec::new()),
+            "slow" => {
+                seen.lock().unwrap().push(head.clone());
+                thread::sleep(Duration::from_millis(size as u64));
+                ("200".to_owned(), Some(4), b"slow".to_vec())
+            }
+            // It answers with the header line that the query holds.
+            "says" => {
+                let line = head.split(' ').nth(1).unwrap().split_once('?').unwrap().1.replace("%20", " ");
+                (format!("{number} Fine\r\n{line}\r\nX-Skip:"), Some(4), b"said".to_vec())
+            }
+            "who" => {
+                let who = stream.local_addr().unwrap().port().to_string();
+                ("200".to_owned(), Some(who.len()), who.into_bytes())
+            }
+            "head" => ("200".to_owned(), Some(head.len()), head.clone().into_bytes()),
+            "echo" => ("200".to_owned(), Some(sent.len()), sent),
+            "chunks" => ("200".to_owned(), None, chunked(&body(size), 1 + size / 7)),
+            "until-close" => ("200".to_owned(), None, body(size)),
+            "cut" => ("200".to_owned(), Some(size), body(size)[..size / 2].to_vec()),
+            "more" => ("200".to_owned(), Some(size), body(size + 100)),
+            _ => ("200".to_owned(), Some(size), body(size)),
+        };
+        let mut answer = format!("HTTP/1.1 {status} Fine\r\nX-Application: yes\r\n").into_bytes();
+        if let Some(line) = head.split(' ').nth(1).unwrap().split_once("?Content-Type:%20") {
+            answer.extend_from_slice(format!("Content-Type: {}\r\n", line.1).as_bytes());
+        }
+        if let Some(length) = length {
+            answer.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
+        } else if kind == "chunks" {
+            answer.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        answer.extend_from_slice(b"\r\n");
+        if !head.starts_with("HEAD ") {
+            answer.extend_from_slice(&content);
+        }
+        seen.lock().unwrap().push(head);
+        let sent = if kind == "pieces" {
+            // Some end within the head, and some right after it.
+            let (head, content) = answer.split_at(answer.len() - content.len());
+            let mut pieces = head.chunks(20).chain(content.chunks(1 + size / 5));
+            pieces.try_for_each(|piece| {
+                thread::sleep(Duration::from_micros(300));
+                stream.write_all(piece)
+            })
+        } else {
+            stream.write_all(&answer)
+        };
+        // `last` closes without a warning, as applications do when they restart.
+        if sent.is_err() || matches!(kind, "last" | "cut" | "until-close") {
+            return;
+        }
+    }
+}
+
+/// What has come of an answer over HTTP/2 or HTTP/3.
+#[derive(Default, Debug, Clone)]
+pub struct Answer {
+    pub head: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Another answer came before the real one, such as `100`.
+    pub interim: Vec<String>,
+    pub is_over: bool,
+    pub reset: Option<u64>,
+}
+
+impl Answer {
+    pub fn begin<'a>(&mut self, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) {
+        let text = |part: &[u8]| String::from_utf8(part.to_vec()).unwrap();
+        let head: Vec<_> = fields.map(|(name, value)| (text(name), text(value))).collect();
+        if head[0].1.starts_with('1') {
+            self.interim.push(head[0].1.clone());
+        } else {
+            self.head = head;
+        }
+    }
+
+    pub fn field(&self, name: &str) -> &str {
+        self.head.iter().find(|(own, _)| own == name).map_or("", |(_, value)| value)
+    }
+
+    pub fn status(&self) -> &str {
+        self.field(":status")
+    }
+}
+
+/// A running server. It ends with this value.
+pub struct Server {
+    pub address: SocketAddr,
+    /// The folder of its configuration.
+    pub folder: PathBuf,
+    /// The first process. It stays until the last server has ended, unless somebody else watches over them.
+    process: Child,
+    /// The process that serves now, which is another one after a restart.
+    pub number: u32,
+    pub log: Arc<Mutex<String>>,
+    pub guarded: bool,
+    /// The lines that stand above every configuration of a test.
+    start: String,
+    /// It has ended because the test wanted it to.
+    has_ended: bool,
+}
+
+impl Server {
+    /// Starts it in front of an application.
+    pub fn start(application: &Application, rules: Option<&str>) -> Self {
+        Self::answering(&format!("app http://{}", application.address), rules)
+    }
+
+    /// Starts it with these lines for its only site.
+    pub fn answering(lines: &str, rules: Option<&str>) -> Self {
+        let file = rules.map_or("off", |_| "rules.conf");
+        Self::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules {file}\n{lines}\n}}\n"), &[("rules.conf", rules.unwrap_or(""))])
+    }
+
+    /// Starts it with a configuration, which may be one of nginx, and with other files next to it.
+    pub fn with(config: &str, files: &[(&str, &str)]) -> Self {
+        Self::begin(config, files, true)
+    }
+
+    /// The same, but it may have to do without io_uring.
+    pub fn begin(config: &str, files: &[(&str, &str)], has_ring: bool) -> Self {
+        Self::launch(config, files, if has_ring { &[] } else { &[("JETGATE_WITHOUT_IO_URING", "1")] })
+    }
+
+    /// The same with these variables in its environment.
+    pub fn launch(config: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
+        Self::of(Path::new(env!("CARGO_BIN_EXE_jetgate")), config, files, variables)
+    }
+
+    /// The same for a program that the test may change.
+    pub fn of(program: &Path, config: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
+        loop {
+            let server = Self::try_of(program, config, files, variables);
+            // The system has given it a port that somebody else uses for UDP.
+            if !config.contains("127.0.0.1:0") || !server.log.lock().unwrap().contains(" goes without HTTP/3") {
+                return server;
+            }
+        }
+    }
+
+    fn try_of(program: &Path, config: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("{}-{}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        // A site that gets its certificate by itself must not do so for a test.
+        let issuer = if config.contains("certificates ") { "" } else { "; certificates https://127.0.0.1:1/directory" };
+        let workers = if config.contains("http {") { "worker_processes 2;" } else { &format!("workers 2{issuer}") };
+        let start = format!("{workers}\n");
+        for (name, text) in files.iter().chain([&("jetgate.conf", &*format!("{start}{config}"))]) {
+            let file = folder.join(name);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let mut command = Command::new(program);
+        // With a group of its own, all that comes after it can be ended together.
+        command.envs(variables.iter().copied()).arg(&folder).stderr(Stdio::piped()).process_group(0);
+        let mut process = command.spawn().unwrap();
+        let mut stderr = BufReader::new(process.stderr.take().unwrap());
+        let mut said = String::new();
+        let address = loop {
+            let start = said.len();
+            assert!(stderr.read_line(&mut said).unwrap() > 0, "the server ended before it listened:\n{said}");
+            if let Some(address) = said[start..].strip_prefix("listening on ") {
+                break address.split(',').next().unwrap().trim().parse().unwrap_or(SocketAddr::from(([0; 4], 0)));
+            }
+        };
+        let log = Arc::new(Mutex::new(said));
+        let lines = log.clone();
+        thread::spawn(move || stderr.lines().for_each(|l| *lines.lock().unwrap() += &(l.unwrap() + "\n")));
+        let number = process.id();
+        Self { address, folder, process, number, log, guarded: !config.contains("rules off"), start, has_ended: false }
+    }
+
+    /// Writes another configuration, which no server knows yet.
+    pub fn write(&self, config: &str) {
+        fs::write(self.folder.join("jetgate.conf"), format!("{}{config}", self.start)).unwrap();
+    }
+
+    /// Writes another configuration, and has the server take it over. Returns whether it did, and what it said.
+    pub fn change(&self, config: &str) -> (bool, String) {
+        self.write(config);
+        self.say("reload")
+    }
+
+    /// Has another server take the place of this one. Returns whether it did, and what was said.
+    pub fn restart(&mut self) -> (bool, String) {
+        let (is_done, said) = self.say("restart");
+        if let Some((_, rest)) = said.split_once(" has taken over as process ") {
+            self.number = rest.split('.').next().unwrap().parse().unwrap();
+        }
+        (is_done, said)
+    }
+
+    /// Runs a command for this server.
+    pub fn say(&self, word: &str) -> (bool, String) {
+        let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args([word, &self.number.to_string()]).output().unwrap();
+        (run.status.success(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
+    }
+
+    /// The number of the first process, which is the one that somebody who has started it knows.
+    pub fn first(&self) -> u32 {
+        self.process.id()
+    }
+
+    pub fn signal(&self, signal: i32) {
+        assert_eq!(unsafe { libc::kill(self.number as i32, signal) }, 0);
+    }
+
+    /// Waits until it has ended, and returns how, and how long that took.
+    pub fn ended(&mut self) -> (Option<i32>, Duration) {
+        let start = Instant::now();
+        self.has_ended = true;
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return (status.code(), start.elapsed());
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "the server does not end");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// What a file next to the configuration holds, once this is in it.
+    pub fn written(&self, name: &str, text: &str) -> String {
+        let start = Instant::now();
+        loop {
+            let all = fs::read_to_string(self.folder.join(name)).unwrap_or_default();
+            if all.contains(text) || start.elapsed() > Duration::from_secs(5) {
+                return all;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub fn connect(&self) -> TcpStream {
+        let stream = TcpStream::connect(self.address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        stream
+    }
+
+    /// Sends this and returns all that comes back until the server closes.
+    pub fn send(&self, raw: &str) -> Vec<u8> {
+        let mut stream = self.connect();
+        stream.write_all(raw.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        if let Err(e) = stream.read_to_end(&mut answer) {
+            panic!("{e} after {} bytes of the answer to {:?}", answer.len(), raw.lines().next());
+        }
+        answer
+    }
+
+    /// The status and the body of the answer to one request.
+    pub fn get(&self, target: &str) -> (u16, Vec<u8>) {
+        parts(&self.send(&request(target, "Connection: close\r\n")))
+    }
+
+    pub fn logged(&self, text: &str) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if self.log.lock().unwrap().contains(text) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let ended = self.process.try_wait().unwrap();
+        if thread::panicking() {
+            eprintln!("the server ended: {ended:?}, its log:\n{}", self.log.lock().unwrap_or_else(|e| e.into_inner()));
+        }
+        // SAFETY: the call takes no pointers. The group is the one of the first process, which nobody has waited for if it is still there.
+        unsafe { libc::kill(-(self.process.id() as i32), libc::SIGKILL) };
+        let _ = self.process.wait();
+        if !thread::panicking() {
+            let _ = fs::remove_dir_all(&self.folder);
+        }
+        assert!(ended.is_none() || self.has_ended || thread::panicking(), "the server ended by itself: {ended:?}");
+    }
+}
+
+pub fn request(target: &str, more: &str) -> String {
+    format!("GET {target} HTTP/1.1\r\nHost: example.org\r\n{more}\r\n")
+}
+
+/// Reads the answer that comes next, which has a length.
+pub fn next_answer(from: &mut impl BufRead) -> (u16, Vec<u8>) {
+    let (head, body) = next_head(from);
+    (head[9..12].parse().unwrap(), body)
+}
+
+/// The same with the whole head.
+pub fn next_head(from: &mut impl BufRead) -> (String, Vec<u8>) {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        assert!(from.read_line(&mut head).unwrap() > 0, "the connection ended after {head:?}");
+    }
+    let length = head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_owned));
+    let mut body = vec![0; length.expect(&head).parse().unwrap()];
+    from.read_exact(&mut body).unwrap();
+    (head, body)
+}
+
+pub fn parts(answer: &[u8]) -> (u16, Vec<u8>) {
+    let end = answer.windows(4).position(|w| w == b"\r\n\r\n").expect("an answer with a head") + 4;
+    let (head, mut body) = (std::str::from_utf8(&answer[..end]).unwrap(), &answer[end..]);
+    let body = if head.contains("\r\ntransfer-encoding: chunked\r\n") { content(head, &mut body).unwrap() } else { body.to_vec() };
+    (head[9..12].parse().unwrap(), body)
+}
+
+/// The whole answer to one request, as text.
+pub fn ask(server: &Server, target: &str, more: &str) -> String {
+    String::from_utf8_lossy(&server.send(&request(target, &format!("{more}Connection: close\r\n")))).into_owned()
+}
+
+/// Checks that an answer has all of this in it.
+#[track_caller]
+pub fn has(answer: &str, all: &[&str]) {
+    for part in all {
+        assert!(answer.contains(part), "no {part:?} in\n{answer}");
+    }
+}
+
+/// Asks for files and answers of an application in all their forms, over HTTP/2 or HTTP/3.
+pub fn check_forms(small: &str, large: &str, ask: &mut dyn FnMut(&str, &str, &str) -> Answer) {
+    let texts = [("/", small.as_bytes().to_vec()), ("/large.css", large.as_bytes().to_vec())];
+    let lines = "?Content-Type:%20text/x-own";
+    let kinds = ["bytes/5000", "chunks/200000", "until-close/90000", "pieces/200000", "bytes/0"];
+    let answers = kinds.iter().flat_map(|kind| {
+        let size = kind.split_once('/').unwrap().1.parse().unwrap();
+        ["app", "kept"].map(|block| (format!("/{block}/{kind}{lines}"), body(size)))
+    });
+    for (path, text) in texts.iter().map(|(path, text)| ((*path).to_owned(), text.clone())).chain(answers) {
+        for coding in ["zstd", "br", "gzip", "identity", "zstd", "br", "gzip"] {
+            let answer = ask("GET", &path, coding);
+            let wanted = if coding == "identity" || text.is_empty() { "" } else { coding };
+            assert_eq!((answer.status(), answer.field("content-encoding")), ("200", wanted), "{path}");
+            assert!(answer.is_over && answer.reset.is_none() && forms::open(wanted, &answer.body) == text, "{path} as {coding}");
+            assert_eq!(answer.field("transfer-encoding"), "");
+            let length = answer.field("content-length");
+            assert!(length.is_empty() || length == answer.body.len().to_string(), "{path} as {coding}");
+        }
+        let answer = ask("HEAD", &path, "zstd");
+        assert!(answer.is_over && answer.body.is_empty(), "{path}");
+    }
+}
+
+/// Checks that requests over HTTP/2 or HTTP/3 are counted like all others. The site answers with 204, and with its numbers at `/numbers`.
+#[track_caller]
+pub fn check_counts(protocol: &str, get: &mut dyn FnMut(&str) -> Answer) -> String {
+    (0..3).for_each(|_| assert_eq!(get("/").status(), "204"));
+    let start = Instant::now();
+    loop {
+        let answer = get("/numbers");
+        assert_eq!((answer.status(), answer.field("cache-control")), ("200", "no-store"));
+        let page = String::from_utf8(answer.body).unwrap();
+        if page.contains(&format!(",protocol=\"{protocol}\",code=\"204\"}} 3\n")) {
+            return page;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{page}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}

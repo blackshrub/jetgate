@@ -1,261 +1,14 @@
-//! Runs the server in front of a small application and checks what clients, the application and the log get.
+//! Checks what clients, the application and the log get.
+mod common;
+
+use common::{origin::*, *};
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
-    process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    net::{Shutdown, TcpStream},
     thread,
     time::{Duration, Instant},
 };
-
-const RULES: &str = r#"
-SecRuleEngine On
-SecRule ARGS "@contains attack" "id:1,phase:2,deny,status:403,log,msg:'An attack'"
-SecRule REQUEST_FILENAME "@streq /old" "id:2,phase:1,redirect:https://example.org/new,status:302,nolog"
-SecRule REQUEST_FILENAME "@streq /drop" "id:3,phase:1,drop,nolog"
-SecRule RESPONSE_STATUS "@streq 500" "id:4,phase:3,deny,status:503,log,msg:'A broken application'"
-"#;
-
-/// The body the application sends for a size. Two bodies differ from their first bytes on.
-fn body(size: usize) -> Vec<u8> {
-    (0..size).map(|i| (i * 31 + size) as u8).collect()
-}
-
-/// An application that keeps its connections open. The path says what it answers.
-struct Application {
-    address: SocketAddr,
-    /// The request heads it got.
-    seen: Arc<Mutex<Vec<String>>>,
-}
-
-impl Application {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let application = Self { address: listener.local_addr().unwrap(), seen: Arc::default() };
-        let seen = application.seen.clone();
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let seen = seen.clone();
-                thread::spawn(move || serve(stream.unwrap(), &seen));
-            }
-        });
-        application
-    }
-
-    fn saw(&self, text: &str) -> bool {
-        self.seen.lock().unwrap().iter().any(|head| head.contains(text))
-    }
-}
-
-/// The body that follows this head.
-fn content(head: &str, from: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
-    let small = head.to_ascii_lowercase();
-    let mut body = Vec::new();
-    if let Some(length) = small.lines().find_map(|line| line.strip_prefix("content-length: ")) {
-        body.resize(length.parse().unwrap(), 0);
-        from.read_exact(&mut body)?;
-    } else if small.contains("\r\ntransfer-encoding: chunked\r\n") {
-        loop {
-            let mut line = String::new();
-            from.read_line(&mut line)?;
-            let length = usize::from_str_radix(line.trim_end(), 16).unwrap_or_else(|_| panic!("{line:?} is no length"));
-            let mut chunk = vec![0; length + 2];
-            from.read_exact(&mut chunk)?;
-            assert!(chunk.ends_with(b"\r\n"));
-            body.extend_from_slice(&chunk[..length]);
-            if length == 0 {
-                break;
-            }
-        }
-    }
-    Ok(body)
-}
-
-fn chunked(body: &[u8], size: usize) -> Vec<u8> {
-    let mut out = Vec::new();
-    for chunk in body.chunks(size) {
-        out.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
-        out.extend_from_slice(chunk);
-        out.extend_from_slice(b"\r\n");
-    }
-    out.extend_from_slice(b"0\r\n\r\n");
-    out
-}
-
-fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
-    stream.set_nodelay(true).unwrap();
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
-    loop {
-        let mut head = String::new();
-        while !head.ends_with("\r\n\r\n") {
-            if !matches!(reader.read_line(&mut head), Ok(1..)) {
-                return;
-            }
-        }
-        let path = head.split(' ').nth(1).unwrap().split('?').next().unwrap().to_owned();
-        let (kind, number) = path[1..].split_once('/').unwrap_or((&path[1..], ""));
-        let size = number.parse().unwrap_or(0);
-        if kind == "early" {
-            // It does not wait for a body that it will not take.
-            let _ = stream.write_all(b"HTTP/1.1 413 No\r\nContent-Length: 3\r\n\r\nno!");
-            seen.lock().unwrap().push(head);
-            thread::sleep(Duration::from_millis(300));
-            return;
-        }
-        if kind == "upgrade" {
-            stream.write_all(b"HTTP/1.1 101 Go\r\nConnection: Upgrade\r\nUpgrade: shout\r\n\r\nHI").unwrap();
-            seen.lock().unwrap().push(head);
-            let mut heard = [0; 1000];
-            while let Ok(count @ 1..) = reader.read(&mut heard) {
-                heard[..count].make_ascii_uppercase();
-                stream.write_all(&heard[..count]).unwrap();
-            }
-            return;
-        }
-        let Ok(sent) = content(&head, &mut reader) else { return };
-        let (status, length, content) = match kind {
-            "status" => (number.to_owned(), Some(0), Vec::new()),
-            "head" => ("200".to_owned(), Some(head.len()), head.clone().into_bytes()),
-            "echo" => ("200".to_owned(), Some(sent.len()), sent),
-            "chunks" => ("200".to_owned(), None, chunked(&body(size), 1 + size / 7)),
-            "until-close" => ("200".to_owned(), None, body(size)),
-            "cut" => ("200".to_owned(), Some(size), body(size)[..size / 2].to_vec()),
-            "more" => ("200".to_owned(), Some(size), body(size + 100)),
-            _ => ("200".to_owned(), Some(size), body(size)),
-        };
-        let mut answer = format!("HTTP/1.1 {status} Fine\r\nX-Application: yes\r\n").into_bytes();
-        if let Some(length) = length {
-            answer.extend_from_slice(format!("Content-Length: {length}\r\n").as_bytes());
-        } else if kind == "chunks" {
-            answer.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
-        }
-        answer.extend_from_slice(b"\r\n");
-        if !head.starts_with("HEAD ") {
-            answer.extend_from_slice(&content);
-        }
-        seen.lock().unwrap().push(head);
-        let sent = if kind == "pieces" {
-            // Some end within the head, and some right after it.
-            let (head, content) = answer.split_at(answer.len() - content.len());
-            let mut pieces = head.chunks(20).chain(content.chunks(1 + size / 5));
-            pieces.try_for_each(|piece| {
-                thread::sleep(Duration::from_micros(300));
-                stream.write_all(piece)
-            })
-        } else {
-            stream.write_all(&answer)
-        };
-        // `last` closes without a warning, as applications do when they restart.
-        if sent.is_err() || matches!(kind, "last" | "cut" | "until-close") {
-            return;
-        }
-    }
-}
-
-struct Server {
-    address: SocketAddr,
-    process: Child,
-    log: Arc<Mutex<String>>,
-    guarded: bool,
-}
-
-impl Server {
-    fn start(application: &Application, rules: Option<&str>) -> Self {
-        Self::answering(&application.address.to_string(), rules)
-    }
-
-    /// Starts it in front of an address or a folder.
-    fn answering(origin: &str, rules: Option<&str>) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_jetgate"));
-        command.args(["127.0.0.1:0", origin, "2"]);
-        if let Some(rules) = rules {
-            let file = format!("{}/{}.conf", env!("CARGO_TARGET_TMPDIR"), origin.replace(['/', ':'], "-"));
-            fs::write(&file, rules).unwrap();
-            command.arg(file);
-        }
-        let mut process = command.stderr(Stdio::piped()).spawn().unwrap();
-        let mut stderr = BufReader::new(process.stderr.take().unwrap());
-        let mut first = String::new();
-        while !first.starts_with("listening") {
-            first.clear();
-            assert!(stderr.read_line(&mut first).unwrap() > 0, "the server ended before it listened");
-        }
-        let address = first.trim().strip_prefix("listening on ").and_then(|a| a.parse().ok()).expect(&first);
-        let log = Arc::new(Mutex::new(String::new()));
-        let lines = log.clone();
-        thread::spawn(move || stderr.lines().for_each(|l| *lines.lock().unwrap() += &(l.unwrap() + "\n")));
-        Self { address, process, log, guarded: rules.is_some() }
-    }
-
-    fn connect(&self) -> TcpStream {
-        let stream = TcpStream::connect(self.address).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        stream
-    }
-
-    /// Sends this and returns all that comes back until the server closes.
-    fn send(&self, raw: &str) -> Vec<u8> {
-        let mut stream = self.connect();
-        stream.write_all(raw.as_bytes()).unwrap();
-        let mut answer = Vec::new();
-        if let Err(e) = stream.read_to_end(&mut answer) {
-            panic!("{e} after {} bytes of the answer to {:?}", answer.len(), raw.lines().next());
-        }
-        answer
-    }
-
-    /// The status and the body of the answer to one request.
-    fn get(&self, target: &str) -> (u16, Vec<u8>) {
-        parts(&self.send(&request(target, "Connection: close\r\n")))
-    }
-
-    fn logged(&self, text: &str) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
-            if self.log.lock().unwrap().contains(text) {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        false
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let ended = self.process.try_wait().unwrap();
-        if thread::panicking() {
-            eprintln!("the server ended: {ended:?}, its log:\n{}", self.log.lock().unwrap_or_else(|e| e.into_inner()));
-        }
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-        assert!(ended.is_none() || thread::panicking(), "the server ended by itself: {ended:?}");
-    }
-}
-
-fn request(target: &str, more: &str) -> String {
-    format!("GET {target} HTTP/1.1\r\nHost: example.org\r\n{more}\r\n")
-}
-
-/// Reads the answer that comes next, which has a length.
-fn next_answer(from: &mut impl BufRead) -> (u16, Vec<u8>) {
-    let mut head = String::new();
-    while !head.ends_with("\r\n\r\n") {
-        assert!(from.read_line(&mut head).unwrap() > 0, "the connection ended after {head:?}");
-    }
-    let length = head.lines().find_map(|line| line.strip_prefix("Content-Length: ")).expect(&head);
-    let mut body = vec![0; length.parse().unwrap()];
-    from.read_exact(&mut body).unwrap();
-    (head[9..12].parse().unwrap(), body)
-}
-
-fn parts(answer: &[u8]) -> (u16, Vec<u8>) {
-    let end = answer.windows(4).position(|w| w == b"\r\n\r\n").expect("an answer with a head") + 4;
-    let (head, mut body) = (std::str::from_utf8(&answer[..end]).unwrap(), &answer[end..]);
-    let body = if head.contains("\r\ntransfer-encoding: chunked\r\n") { content(head, &mut body).unwrap() } else { body.to_vec() };
-    (head[9..12].parse().unwrap(), body)
-}
 
 #[test]
 fn bodies_arrive_unchanged() {
@@ -310,7 +63,7 @@ fn a_client_may_send_ahead_and_stop_sending() {
         scope.spawn(|| {
             let requests: String = (0..count).map(|n| request(&format!("/bytes/{}", n % 300), "")).collect();
             (&stream).write_all(requests.as_bytes()).unwrap();
-            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
         });
         let mut answers = BufReader::new(&stream);
         (0..count).for_each(|n| assert!(next_answer(&mut answers) == (200, body(n % 300)), "answer {n}"));
@@ -374,13 +127,25 @@ fn heads_follow_the_rules() {
     for status in [204, 304, 404] {
         assert_eq!(server.get(&format!("/status/{status}")), (status, Vec::new()));
     }
+    // This one must not have a length, whatever the application says.
+    let answer = server.send(&request("/status/204", "Connection: close\r\n"));
+    assert!(!String::from_utf8(answer).unwrap().to_lowercase().contains("content-length"));
     let (_, seen) = parts(&server.send(&request("/head", "Connection: close, X-Secret\r\nX-Secret: 1\r\nAccept: a/b\r\n")));
-    assert_eq!(String::from_utf8(seen).unwrap(), "GET /head HTTP/1.1\r\nHost: example.org\r\nAccept: a/b\r\n\r\n");
+    assert_eq!(
+        String::from_utf8(seen).unwrap(),
+        "GET /head HTTP/1.1\r\nHost: example.org\r\nAccept: a/b\r\n\
+        X-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.org\r\n\r\n"
+    );
     let two_lengths = "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n";
     assert_eq!(parts(&server.send(&request("/smuggled", two_lengths))).0, 400);
-    let endless = format!("GET /long HTTP/1.1\r\nX: {}", "x".repeat(8 << 10));
-    assert_eq!(parts(&server.send(&endless[..8 << 10])).0, 431);
+    let (endless, longest) = (format!("GET /long HTTP/1.1\r\nX: {}", "x".repeat(32 << 10)), format!("GET /long{}", "x".repeat(32 << 10)));
+    assert_eq!(parts(&server.send(&endless[..32 << 10])).0, 431);
+    assert_eq!(parts(&server.send(&longest[..32 << 10])).0, 414);
     assert!(!application.saw("/smuggled") && !application.saw("/long"));
+    // Somebody with very many cookies.
+    let cookies = (0..300).map(|i| format!("cookie-{i}={}", "x".repeat(90))).collect::<Vec<_>>().join("; ");
+    let (status, seen) = parts(&server.send(&request("/head", &format!("Connection: close\r\nCookie: {cookies}\r\n"))));
+    assert!(status == 200 && String::from_utf8(seen).unwrap().contains(&format!("Cookie: {cookies}\r\n")));
 }
 
 #[test]
@@ -408,7 +173,7 @@ fn crowd(server: &Server) {
                     } else if !server.guarded || n % 3 > 0 {
                         assert!(server.get(&format!("/bytes/{size}?n={n}")) == (200, body(size)), "{size} bytes");
                     } else {
-                        assert_eq!(server.get(&format!("/bytes/{size}?n=attack")), (403, Vec::new()));
+                        assert_eq!(server.get(&format!("/bytes/{size}?n=attack")), (403, b"403 Forbidden\n".to_vec()));
                     }
                 }
             });
@@ -427,13 +192,13 @@ fn the_firewall_stops_attacks_and_says_why() {
     let application = Application::start();
     let server = Server::start(&application, Some(RULES));
     assert!(server.get("/bytes/1000?q=hello") == (200, body(1000)));
-    assert_eq!(server.get("/bytes/1000?q=an%20attack"), (403, Vec::new()));
+    assert_eq!(server.get("/bytes/1000?q=an%20attack"), (403, b"403 Forbidden\n".to_vec()));
     assert!(server.logged("client 127.0.0.1") && server.logged("An attack"), "{}", server.log.lock().unwrap());
     let redirect = String::from_utf8(server.send(&request("/old", "Connection: close\r\n"))).unwrap();
     assert!(redirect.starts_with("HTTP/1.1 302") && redirect.contains("\r\nlocation: https://example.org/new\r\n"), "{redirect}");
     assert_eq!(server.send(&request("/drop", "")), b"");
     assert!(!application.saw("attack") && !application.saw("/old") && !application.saw("/drop"));
-    assert_eq!(server.get("/status/500"), (503, Vec::new()));
+    assert_eq!(server.get("/status/500"), (503, b"503 Service Unavailable\n".to_vec()));
     assert!(server.logged("A broken application"));
     crowd(&server);
 }
@@ -447,7 +212,7 @@ fn a_folder_answers_like_an_application() {
     let sizes = [9, 16_385, 3_000_000];
     sizes.iter().for_each(|size| fs::write(format!("{folder}/{size}.bin"), body(*size)).unwrap());
     fs::write(format!("{folder}/403.html"), "refused").unwrap();
-    let server = Server::answering(&folder, Some(RULES));
+    let server = Server::answering(&format!("files {folder}\nerrors 403 /403.html"), Some(RULES));
 
     let all: String = sizes.iter().map(|size| request(&format!("/{size}.bin"), "")).collect();
     let mut answer = &server.send(&(all + &request("/none", "Connection: close\r\n")))[..];
@@ -458,7 +223,7 @@ fn a_folder_answers_like_an_application() {
         assert!(head.contains(&format!("\r\ncontent-length: {size}\r\n")) && head.contains(" GMT\r\n"), "{head}");
         answer = &answer[answer.len() - rest.len() + size..];
     }
-    assert_eq!(parts(answer), (404, Vec::new()));
+    assert_eq!(parts(answer), (404, b"404 Not Found\n".to_vec()));
     let end = "Host: example.org\r\nConnection: close\r\n\r\n";
     assert_eq!(parts(&server.send(&format!("HEAD /3000000.bin HTTP/1.1\r\n{end}"))), (200, Vec::new()));
     assert_eq!(server.get("/9.bin?q=an%20attack"), (403, b"refused".to_vec()));
@@ -532,7 +297,7 @@ fn the_firewall_reads_bodies() {
         answers.into_iter().next().unwrap()
     };
     assert_eq!(send(b"q=hello"), (200, b"q=hello".to_vec()));
-    assert_eq!(send(b"q=an+attack"), (403, Vec::new()));
+    assert_eq!(send(b"q=an+attack"), (403, b"403 Forbidden\n".to_vec()));
     assert!(!application.saw("attack"));
 }
 
@@ -601,9 +366,48 @@ fn a_connection_can_change_its_protocol() {
         assert!(head.starts_with("HTTP/1.1 101 ") && head.contains("\r\nupgrade: shout\r\n"), "{head}");
         stream.write_all(b"two").unwrap();
         hear("TWO");
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        stream.shutdown(Shutdown::Write).unwrap();
         assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
         // Whoever does not ask for it gets nothing of the kind.
         assert_eq!(server.get("/upgrade").0, 502);
+    }
+}
+
+#[test]
+fn an_application_is_told_when_a_visitor_leaves_unless_it_has_to_finish() {
+    for has_ring in [true, false] {
+        let (origin, notes) = worker();
+        let config = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nlog access.log\napp {0}\n/finish/* {{ app {0}; app-finishes on }}\n}}",
+            origin.address
+        );
+        let server = Server::begin(&config, &[], has_ring);
+        let leave = |path: &str| {
+            server.connect().write_all(request(path, "").as_bytes()).unwrap();
+            notes.wait(&format!("{path} begins"));
+        };
+        // Whoever only stops sending gets the answer, with a word before it that every client skips.
+        let mut patient = server.connect();
+        patient.write_all(request("/patient", "Connection: close\r\n").as_bytes()).unwrap();
+        patient.shutdown(Shutdown::Write).unwrap();
+        leave("/long");
+        leave("/finish/long");
+        leave("/finish/short");
+        notes.wait("/long was told");
+        notes.wait("/finish/short has finished");
+        notes.wait("/finish/long has finished");
+        has(&server.written("access.log", "/long HTTP"), &["\"GET /long HTTP/1.1\" 499 "]);
+        // Its connection is good for the next one.
+        assert_eq!(server.get("/finish/short"), (200, b"again".to_vec()));
+        let mut answer = Vec::new();
+        patient.read_to_end(&mut answer).unwrap();
+        let rest = answer.strip_prefix(b"HTTP/1.1 100 Continue\r\n\r\n").expect("a word before the answer");
+        assert_eq!((parts(rest).0, parts(rest).1.len()), (200, 20 * 0x8000));
+        // Somebody who leaves in the middle of an answer.
+        let mut hasty = server.connect();
+        hasty.write_all(request("/finish/short?hasty", "").as_bytes()).unwrap();
+        hasty.read_exact(&mut [0; 1000]).unwrap();
+        drop(hasty);
+        notes.wait("/finish/short?hasty has finished");
     }
 }

@@ -1,0 +1,802 @@
+//! Checks what visitors see who speak HTTP/3. They come over a real socket, and once each to a server with io_uring and without.
+mod common;
+
+use common::{authority::*, origin::*, *};
+use protocols::http3::qpack;
+use quinn_proto::{
+    Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ReadError, StreamId, VarInt,
+    WriteError, crypto::rustls::QuicClientConfig,
+};
+use rustls::{
+    ClientConfig, ClientConnection, StreamOwned,
+    crypto::{
+        CryptoProvider,
+        aws_lc_rs::{cipher_suite, default_provider, kx_group},
+    },
+    pki_types::ServerName,
+};
+use std::{
+    collections::HashMap,
+    io::{BufReader, ErrorKind, Write},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+
+const DATA: u64 = 0;
+const HEADERS: u64 = 1;
+
+struct Client {
+    socket: UdpSocket,
+    to: SocketAddr,
+    host: String,
+    endpoint: Endpoint,
+    handle: ConnectionHandle,
+    quic: Connection,
+    answers: HashMap<StreamId, Answer>,
+    /// What has come of each stream and is not a whole frame yet.
+    rest: HashMap<StreamId, Vec<u8>>,
+    /// It takes what has come, so that more can come.
+    reads: bool,
+    left: Option<ConnectionError>,
+}
+
+fn socket() -> UdpSocket {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket.set_nonblocking(false).unwrap();
+    socket
+}
+
+/// The first number of these bytes, and how long it is.
+fn varint(bytes: &[u8]) -> Option<(u64, usize)> {
+    let length = 1 << (bytes.first()? >> 6);
+    let number = bytes.get(..length)?.iter().fold(0, |number, &byte| number << 8 | u64::from(byte));
+    Some((number & (u64::MAX >> (66 - 8 * length)), length))
+}
+
+fn frame(kind: u8, content: &[u8]) -> Vec<u8> {
+    let mut frame = vec![kind];
+    frame.extend_from_slice(&(content.len() as u32 | 0x8000_0000).to_be_bytes());
+    frame.extend_from_slice(content);
+    frame
+}
+
+impl Client {
+    fn new(server: &Server) -> Self {
+        Self::with(server, &client(false, false))
+    }
+
+    /// One that has its connection.
+    fn with(server: &Server, tls: &Arc<ClientConfig>) -> Self {
+        let mut tls = ClientConfig::clone(tls);
+        tls.alpn_protocols = vec![b"h3".to_vec()];
+        let config = quinn_proto::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+        let mut endpoint = Endpoint::new(Arc::new(EndpointConfig::default()), None, true, None);
+        let (handle, quic) = endpoint.connect(Instant::now(), config, server.address, "site.test").unwrap();
+        let (answers, rest) = (HashMap::new(), HashMap::new());
+        let host = "site.test".to_owned();
+        let mut client =
+            Self { socket: socket(), to: server.address, host, endpoint, handle, quic, answers, rest, reads: true, left: None };
+        client.until(|client| !client.quic.is_handshaking());
+        // Its control stream, with settings that say nothing.
+        let control = client.quic.streams().open(Dir::Uni).unwrap();
+        client.quic.send_stream(control).write(&[0, 4, 0]).unwrap();
+        client
+    }
+
+    /// Sends what there is to send, and waits a little for the server.
+    fn step(&mut self) {
+        let mut buffer = Vec::new();
+        while let Some(transmit) = self.quic.poll_transmit(Instant::now(), 1, &mut buffer) {
+            self.socket.send_to(&buffer, transmit.destination).unwrap();
+            buffer.clear();
+        }
+        let due = self.quic.poll_timeout().map_or(Duration::MAX, |at| at.saturating_duration_since(Instant::now()));
+        self.socket.set_read_timeout(Some(due.clamp(Duration::from_micros(100), Duration::from_millis(5)))).unwrap();
+        let mut datagram = vec![0; 2000];
+        match self.socket.recv_from(&mut datagram) {
+            // The port may have been that of a client of another server a moment ago.
+            Ok((_, from)) if from != self.to => {}
+            Ok((length, from)) => {
+                let datagram = datagram[..length].into();
+                match self.endpoint.handle(Instant::now(), from, None, None, datagram, &mut buffer) {
+                    Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
+                    other => assert!(other.is_none()),
+                }
+            }
+            Err(e) => assert!(matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "{e}"),
+        }
+        if self.quic.poll_timeout().is_some_and(|at| at <= Instant::now()) {
+            self.quic.handle_timeout(Instant::now());
+        }
+        while let Some(event) = self.quic.poll_endpoint_events() {
+            if let Some(event) = self.endpoint.handle_event(self.handle, event) {
+                self.quic.handle_event(event);
+            }
+        }
+        while let Some(event) = self.quic.poll() {
+            if let Event::ConnectionLost { reason } = event {
+                self.left = Some(reason);
+            }
+        }
+        while let Some(stream) = self.quic.streams().accept(Dir::Uni) {
+            self.rest.insert(stream, Vec::new());
+        }
+        if self.reads {
+            self.read();
+        }
+    }
+
+    fn read(&mut self) {
+        for (&stream, rest) in &mut self.rest {
+            let (mut is_over, mut reset) = (false, None);
+            {
+                let mut from = self.quic.recv_stream(stream);
+                let Ok(mut chunks) = from.read(true) else { continue };
+                loop {
+                    match chunks.next(usize::MAX) {
+                        Ok(Some(chunk)) => rest.extend_from_slice(&chunk.bytes),
+                        Ok(None) => break is_over = true,
+                        Err(ReadError::Reset(code)) => break reset = Some(code.into_inner()),
+                        Err(ReadError::Blocked) => break,
+                    }
+                }
+            }
+            let Some(answer) = self.answers.get_mut(&stream) else { continue };
+            let mut used = 0;
+            loop {
+                let left = &rest[used..];
+                let Some((kind, first)) = varint(left) else { break };
+                let Some((length, second)) = varint(&left[first..]) else { break };
+                let Some(content) = left[first + second..].get(..length as usize) else { break };
+                match kind {
+                    HEADERS => answer.begin(qpack::decode(content, 100_000).unwrap().iter()),
+                    DATA => answer.body.extend_from_slice(content),
+                    _ => {}
+                }
+                used += first + second + length as usize;
+            }
+            rest.drain(..used);
+            assert!(!is_over || rest.is_empty(), "the answer ends inside a frame");
+            (answer.reset, answer.is_over) = (reset, is_over || reset.is_some());
+        }
+    }
+
+    #[track_caller]
+    fn until(&mut self, is_enough: impl Fn(&Self) -> bool) {
+        let start = Instant::now();
+        while !is_enough(self) {
+            assert!(self.left.is_none(), "the connection ended: {:?}", self.left);
+            assert!(start.elapsed() < Duration::from_secs(10), "nothing comes any more: {:?}", self.answers);
+            self.step();
+        }
+    }
+
+    /// Waits until the server has ended the connection, because nobody is served any more, and for no other reason.
+    #[track_caller]
+    fn end(&mut self) {
+        let start = Instant::now();
+        while self.left.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(10), "the connection stays");
+            self.step();
+        }
+        // H3_NO_ERROR
+        let is_fine = matches!(&self.left, Some(ConnectionError::ApplicationClosed(close)) if close.error_code == VarInt::from_u32(0x100));
+        assert!(is_fine, "{:?}", self.left);
+    }
+
+    fn start(&mut self, fields: &[(&str, &str)], is_whole: bool) -> StreamId {
+        let stream = self.quic.streams().open(Dir::Bi).unwrap();
+        let mut block = Vec::new();
+        qpack::encode(None, fields.iter().map(|(name, value)| (name.as_bytes(), value.as_bytes())), &mut block);
+        self.answers.insert(stream, Answer::default());
+        self.rest.insert(stream, Vec::new());
+        self.write(stream, &frame(HEADERS as u8, &block), is_whole);
+        stream
+    }
+
+    fn ask(&mut self, method: &str, target: &str, more: &[(&str, &str)], is_whole: bool) -> StreamId {
+        let host = self.host.clone();
+        let mut fields = vec![(":method", method), (":scheme", "https"), (":authority", &*host), (":path", target)];
+        fields.extend_from_slice(more);
+        self.start(&fields, is_whole)
+    }
+
+    fn get(&mut self, target: &str) -> StreamId {
+        self.ask("GET", target, &[], true)
+    }
+
+    /// Writes as fast as the server takes it.
+    #[track_caller]
+    fn write(&mut self, stream: StreamId, mut bytes: &[u8], is_last: bool) {
+        let start = Instant::now();
+        while !bytes.is_empty() {
+            match self.quic.send_stream(stream).write(bytes) {
+                Ok(count) => bytes = &bytes[count..],
+                Err(WriteError::Blocked) => self.step(),
+                // The server has heard enough.
+                Err(WriteError::Stopped(_)) => return,
+                Err(e) => panic!("{e}"),
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "the server takes no more");
+        }
+        if is_last {
+            self.quic.send_stream(stream).finish().unwrap();
+        }
+    }
+
+    fn data(&mut self, stream: StreamId, content: &[u8], is_last: bool) {
+        self.write(stream, &frame(DATA as u8, content), is_last);
+    }
+
+    /// The whole answer to a request.
+    #[track_caller]
+    fn answer(&mut self, stream: StreamId) -> &Answer {
+        self.until(|client| client.answers[&stream].is_over);
+        &self.answers[&stream]
+    }
+
+    #[track_caller]
+    fn text(&mut self, target: &str) -> String {
+        let stream = self.get(target);
+        String::from_utf8(self.answer(stream).body.clone()).unwrap()
+    }
+}
+
+impl Drop for Client {
+    /// Says good-bye, as browsers do.
+    fn drop(&mut self) {
+        self.quic.close(Instant::now(), VarInt::from_u32(0x100), Default::default());
+        let mut buffer = Vec::new();
+        if self.quic.poll_transmit(Instant::now(), 1, &mut buffer).is_some() {
+            let _ = self.socket.send_to(&buffer, self.to);
+        }
+    }
+}
+
+#[test]
+fn everything_works_over_http3_too() {
+    let application = Application::start();
+    let big = "0123456789abcde\n".repeat(200_000);
+    let lines = format!("log access.log\n files www\n /app/* app http://{}/", application.address);
+    for has_ring in [true, false] {
+        let server = two_sites(&lines, "respond 200", &[("www/index.html", "home"), ("www/big.txt", &big)], has_ring);
+        let mut client = Client::new(&server);
+        let stream = client.get("/");
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), answer.field("content-type"), &answer.body[..]), ("200", "text/html", &b"home"[..]));
+        let tag = answer.field("etag").to_owned();
+        let stream = client.ask("GET", "/", &[("if-none-match", &tag)], true);
+        assert_eq!(client.answer(stream).status(), "304");
+        let stream = client.get("/big.txt");
+        assert!(client.answer(stream).body == big.as_bytes());
+        let stream = client.ask("GET", "/big.txt", &[("range", "bytes=100000-299999")], true);
+        let answer = client.answer(stream);
+        assert!(answer.status() == "206" && answer.body == big.as_bytes()[100_000..300_000]);
+        let stream = client.ask("HEAD", "/big.txt", &[], true);
+        let answer = client.answer(stream);
+        assert_eq!((answer.field("content-length"), answer.body.len()), ("3200000", 0));
+        for (path, size) in [("bytes", 3_000_000), ("chunks", 200_000)] {
+            let stream = client.get(&format!("/app/{path}/{size}"));
+            let answer = client.answer(stream);
+            assert_eq!((answer.status(), answer.field("x-application"), answer.field("transfer-encoding")), ("200", "yes", ""));
+            assert!(answer.body == body(size), "{path}");
+        }
+        let sent = body(2_000_000);
+        for more in [&[("content-length", "2000000")][..], &[]] {
+            let stream = client.ask("POST", "/app/echo", more, false);
+            client.data(stream, &sent[..700_000], false);
+            client.data(stream, &sent[700_000..], true);
+            assert!(client.answer(stream).body == sent);
+        }
+        // It is told to go on before it sends the body.
+        let stream = client.ask("POST", "/app/echo", &[("content-length", "5"), ("expect", "100-continue")], false);
+        client.until(|client| client.answers[&stream].interim == ["100"]);
+        client.data(stream, b"hello", true);
+        assert_eq!(client.answer(stream).body, b"hello");
+        // An application may answer before it has the whole body.
+        let stream = client.ask("POST", "/app/early", &[], false);
+        client.data(stream, b"only the start", false);
+        assert_eq!(client.answer(stream).status(), "413");
+        // The application knows how the visitor came.
+        assert!(application.saw("X-Forwarded-Proto: https"));
+        has(&server.written("access.log", "/app/early"), &["\"GET /big.txt HTTP/3.0\" 200 3200", "\"POST /app/echo HTTP/3.0\" 200 "]);
+    }
+}
+
+#[test]
+fn many_requests_share_a_connection() {
+    let application = Application::start();
+    for has_ring in [true, false] {
+        let server = two_sites(&format!("app http://{}", application.address), "respond 200", &[], has_ring);
+        let sizes: Vec<usize> = (0..100).map(|i| i * i * 7).collect();
+        let visitors: Vec<_> = (0..20)
+            .map(|_| {
+                let (mut client, sizes) = (Client::new(&server), sizes.clone());
+                thread::spawn(move || {
+                    let asked: Vec<_> =
+                        sizes.iter().map(|size| client.get(&format!("/{}/{size}", ["bytes", "chunks"][size % 2]))).collect();
+                    for (stream, &size) in asked.into_iter().zip(&sizes) {
+                        assert!(client.answer(stream).body == body(size), "{size} bytes");
+                    }
+                })
+            })
+            .collect();
+        visitors.into_iter().for_each(|visitor| visitor.join().unwrap());
+    }
+}
+
+#[test]
+fn an_application_does_not_wait_for_a_visitor_over_http3() {
+    let (origin, notes) = large_answers();
+    let server = two_sites(&format!("app {}\nbuffer answers 100MB", origin.address), "respond 200", &[], true);
+    for path in ["/length", "/chunks"] {
+        let mut client = Client::new(&server);
+        client.reads = false;
+        let large = client.get(path);
+        client.until(|_| notes.has(&format!("{path} is done")));
+        client.reads = true;
+        // In parts, because each has only a while.
+        for part in 1..8 {
+            client.until(|client| client.answers[&large].is_over || client.answers[&large].body.len() > part * LARGE / 8);
+        }
+        assert!(client.answer(large).body == body(LARGE), "{path}");
+    }
+}
+
+#[test]
+fn a_connection_holds_when_the_address_changes() {
+    let big = "0123456789abcde\n".repeat(100_000);
+    for has_ring in [true, false] {
+        // Enough visitors that both workers have some.
+        let server = two_sites("files www\n /who respond 200 \"{client.port}\"", "respond 200", &[("www/big.txt", &big)], has_ring);
+        let mut clients: Vec<_> = (0..8).map(|_| Client::new(&server)).collect();
+        for client in &mut clients {
+            assert_eq!(client.text("/who"), client.socket.local_addr().unwrap().port().to_string());
+            let stream = client.get("/big.txt");
+            client.until(|client| client.answers[&stream].body.len() > 100_000);
+            // From the wireless network at home to the one of the phone.
+            client.socket = socket();
+            assert!(client.answer(stream).body == big.as_bytes());
+            assert_eq!(client.text("/who"), client.socket.local_addr().unwrap().port().to_string());
+        }
+    }
+}
+
+#[test]
+fn the_key_exchange_is_safe_from_quantum_computers() {
+    let said = "respond 200 \"{tls} {tls.group} {tls.quantum} {tls.cipher} {tls.name} {tls.resumed} {scheme} {protocol}\"";
+    let server = two_sites(said, "respond 200", &[], true);
+    let safe = client_with(&[kx_group::X25519MLKEM768], false, false);
+    assert_eq!(Client::with(&server, &safe).text("/"), "TLSv1.3 X25519MLKEM768 yes TLS_AES_128_GCM_SHA256 site.test . https HTTP/3.0");
+    // The visitor goes on where it stopped, without another full handshake.
+    let mut again = Client::with(&server, &safe);
+    assert_eq!(again.text("/"), "TLSv1.3 X25519MLKEM768 yes TLS_AES_128_GCM_SHA256 site.test r https HTTP/3.0");
+    let old = client_with(&[kx_group::X25519], false, false);
+    has(&Client::with(&server, &old).text("/"), &["TLSv1.3 X25519 no "]);
+    // A phone without hardware for AES gets the cipher that it is quick with.
+    let suites = [cipher_suite::TLS13_CHACHA20_POLY1305_SHA256, cipher_suite::TLS13_AES_128_GCM_SHA256];
+    let phone = client_from(CryptoProvider { cipher_suites: suites.to_vec(), ..default_provider() }, false, false);
+    has(&Client::with(&server, &phone).text("/"), &["TLSv1.3 X25519MLKEM768 yes TLS_CHACHA20_POLY1305_SHA256 "]);
+}
+
+#[test]
+fn rules_and_limits_hold() {
+    let application = Application::start();
+    let lines = format!("log access.log\n rules rules.conf\n app http://{}", application.address);
+    let files = [("rules.conf", RULES)];
+    let config = |listen: &str| format!("site.test {{\n listen {listen} tls\n certificate a.pem a.key\n {lines}\n}}\n");
+    for has_ring in [true, false] {
+        let own: Vec<_> = certificates().into_iter().chain(files).collect();
+        let server = Server::begin(&config("127.0.0.1:0"), &own, has_ring);
+        let mut client = Client::new(&server);
+        let mut status = |target: &str| {
+            let stream = client.get(target);
+            let answer = client.answer(stream);
+            (answer.status().to_owned(), answer.field("location").to_owned(), answer.reset)
+        };
+        assert_eq!(status("/?q=attack").0, "403");
+        assert_eq!(status("/old"), ("302".to_owned(), "https://example.org/new".to_owned(), None));
+        // Only this request ends, not the connection.
+        assert_eq!(status("/drop"), (String::new(), String::new(), Some(0x102)));
+        assert_eq!(status("/status/500").0, "503");
+        assert_eq!(status("/bytes/1").0, "200");
+        client.host = "nobody.test".to_owned();
+        let stream = client.get("/");
+        assert_eq!(client.answer(stream).status(), "421");
+        client.host = "site.test".to_owned();
+        let stream = client.ask("GET", "/", &[("x-long", &"x".repeat(40_000)[..])], true);
+        assert_eq!(client.answer(stream).status(), "431");
+        let form = [("content-type", "application/x-www-form-urlencoded")];
+        let stream = client.ask("POST", "/echo", &form, false);
+        client.data(stream, b"q=attack", true);
+        assert_eq!(client.answer(stream).status(), "403");
+        // Somebody who does not want the answer any more, and somebody who leaves.
+        let slow = client.get("/slow/700");
+        let other = client.get("/slow/100");
+        while !application.saw("/slow/700") {
+            client.step();
+        }
+        let _ = client.quic.recv_stream(slow).stop(VarInt::from_u32(0x10c));
+        client.quic.send_stream(slow).reset(VarInt::from_u32(0x10c)).unwrap_or_default();
+        assert_eq!(client.answer(other).body, b"slow");
+        client.get("/slow/600");
+        while !application.saw("/slow/600") {
+            client.step();
+        }
+        drop(client);
+        for path in ["/slow/700", "/slow/600"] {
+            has(&server.written("access.log", path), &[&format!("\"GET {path} HTTP/3.0\" 499 ")]);
+        }
+        application.seen.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn websockets_open_over_http3() {
+    let application = Application::start();
+    for has_ring in [true, false] {
+        let server = two_sites(&format!("app http://{}", application.address), "respond 200", &[], has_ring);
+        let mut client = Client::new(&server);
+        let fields = [
+            (":method", "CONNECT"),
+            (":protocol", "websocket"),
+            (":scheme", "https"),
+            (":authority", "site.test"),
+            (":path", "/upgrade"),
+            ("sec-websocket-version", "13"),
+        ];
+        let stream = client.start(&fields, false);
+        client.until(|client| client.answers[&stream].body == b"HI");
+        assert_eq!(client.answers[&stream].status(), "200");
+        client.data(stream, b" there", false);
+        client.until(|client| client.answers[&stream].body == b"HI THERE");
+        // Another request goes on beside it.
+        let other = client.get("/bytes/20");
+        assert!(client.answer(other).body == body(20));
+        client.data(stream, b", bye", true);
+        assert_eq!(client.answer(stream).body, b"HI THERE, BYE");
+        assert!(application.saw("GET /upgrade HTTP/1.1\r\n") && application.saw("\r\nupgrade: websocket\r\n"));
+    }
+}
+
+/// What a site says about HTTP/3 to a visitor who comes over TCP, once for each request on one connection.
+fn told(server: &Server, name: &str, hosts: &[&str]) -> Vec<Option<String>> {
+    let tls = ClientConnection::new(client(false, false), ServerName::try_from(name.to_owned()).unwrap()).unwrap();
+    let mut stream: BufReader<StreamOwned<_, TcpStream>> = BufReader::new(StreamOwned::new(tls, server.connect()));
+    let mut ask = |host: &&str| {
+        write!(stream.get_mut(), "GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        let (head, _) = next_head(&mut stream);
+        head.lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("alt-svc: ").map(str::to_owned))
+    };
+    hosts.iter().map(&mut ask).collect()
+}
+
+#[test]
+fn browsers_hear_that_there_is_http3() {
+    let server = two_sites("respond 200 a", "respond 200 b", &[], true);
+    // Once for each connection, with the port that the visitor knows.
+    let offer = |port: &str| Some(format!("h3=\":{port}\"; ma=86400"));
+    assert_eq!(told(&server, "site.test", &["site.test:8443", "site.test:8443"]), [offer("8443"), None]);
+    assert_eq!(told(&server, "site.test", &["site.test", "other.test", "other.test"]), [offer("443"), offer("443"), None]);
+    let mut client = Client::new(&server);
+    let stream = client.get("/");
+    assert_eq!(client.answer(stream).field("alt-svc"), "");
+    // A site that wants none is not there for those who come with HTTP/3, also not over the connection of another site.
+    for lines in ["http3 off\n respond 200 b", "tls 1.2\n respond 200 b", "client-certificates root.pem optional\n respond 200 b"] {
+        let server = two_sites("respond 200 a", lines, &[], true);
+        assert_eq!(told(&server, "site.test", &["site.test"]), [offer("443")]);
+        if lines.starts_with("http3") {
+            assert_eq!(told(&server, "other.test", &["other.test"]), [None]);
+        }
+        let mut client = Client::new(&server);
+        client.host = "other.test".to_owned();
+        let stream = client.get("/");
+        assert_eq!(client.answer(stream).status(), "421", "{lines}");
+    }
+    // The administrator knows better.
+    let server = two_sites("header Alt-Svc \"clear\"\n respond 200 a", "respond 200 b", &[], true);
+    assert_eq!(told(&server, "site.test", &["site.test"]), [Some("clear".to_owned())]);
+    // An application knows its own ports, and not those of this server.
+    let origin = Origin::new(|_, _, stream| reply(stream, 200, "Alt-Svc: h3=\":9443\"\r\n", b"a"));
+    let site = |more: &str| format!("{more}\n app {}", origin.address);
+    let server = two_sites(&site(""), &site("http3 off"), &[], true);
+    assert_eq!(told(&server, "site.test", &["site.test", "site.test"]), [offer("443"), None]);
+    assert_eq!(told(&server, "other.test", &["other.test"]), [Some("h3=\":9443\"".to_owned())]);
+    let server = two_sites(&site("hide Alt-Svc"), &site("header -Alt-Svc"), &[], true);
+    assert_eq!(told(&server, "site.test", &["site.test"]), [offer("443")]);
+    assert_eq!(told(&server, "other.test", &["other.test"]), [None]);
+}
+
+#[test]
+fn without_the_port_there_is_no_http3() {
+    let taken: Vec<_> = (0..20).map(|_| socket()).collect();
+    let is_free = |address: &SocketAddr| TcpListener::bind(address).is_ok();
+    let address = taken.iter().map(|socket| socket.local_addr().unwrap()).find(is_free).unwrap();
+    let config = format!("site.test {{\n listen {address} tls\n rules off\n certificate a.pem a.key\n respond 200\n}}\n");
+    let server = Server::with(&config, &certificates());
+    let port = address.port();
+    let said = server.log.lock().unwrap().clone();
+    let line = format!(
+        "{address} goes without HTTP/3, and visitors get HTTP/2 there. Another program has UDP port {port}. See which one with: ss -lunp 'sport = :{port}'\n"
+    );
+    has(&said, &[&line, &format!("listening on {address}\n")]);
+    assert_eq!(told(&server, "site.test", &["site.test"]), [None]);
+}
+
+#[test]
+fn a_connection_outlives_a_change_and_ends_with_its_answers() {
+    let application = Application::start();
+    let app = application.address;
+    let site = |more: &str, word: &str| {
+        format!(
+            "site.test {{\nlisten 127.0.0.1:0 tls\nrules off\ncertificate a.pem a.key\n{more}\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n}}\n"
+        )
+    };
+    for has_ring in [true, false] {
+        let mut server = Server::begin(&site("", "one"), &certificates(), has_ring);
+        // Several, so that each worker has some.
+        let mut clients: Vec<_> = (0..6).map(|_| Client::new(&server)).collect();
+        let slow: Vec<_> = clients.iter_mut().map(|client| client.get("/slow/300")).collect();
+        clients.iter_mut().for_each(|client| assert_eq!(client.text("/"), "one"));
+        assert!(server.change(&site("", "two")).0);
+        for (client, slow) in clients.iter_mut().zip(slow) {
+            assert_eq!(client.text("/"), "two");
+            assert_eq!(client.answer(slow).body, b"slow");
+        }
+        assert_eq!(Client::new(&server).text("/"), "two");
+
+        // Without HTTP/3 everybody leaves, after the answers.
+        let slow: Vec<_> = clients.iter_mut().map(|client| client.get("/slow/200")).collect();
+        clients.iter_mut().for_each(|client| assert_eq!(client.text("/"), "two"));
+        assert!(server.change(&site("http3 off", "three")).0);
+        for (client, slow) in clients.iter_mut().zip(slow) {
+            assert_eq!(client.answer(slow).body, b"slow");
+            client.end();
+        }
+        assert_eq!(told(&server, "site.test", &["site.test"]), [None]);
+
+        // It comes back at the same port.
+        let (is_done, said) = server.change(&site("", "four"));
+        assert!(is_done, "{said}");
+        assert!(told(&server, "site.test", &["site.test"])[0].is_some());
+        let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
+        assert_eq!((client.text("/"), idle.text("/")), ("four".to_owned(), "four".to_owned()));
+
+        // At the end of the server, whoever has asked for something gets it.
+        let slow = client.get("/slow/500");
+        client.step();
+        server.signal(libc::SIGQUIT);
+        idle.end();
+        assert_eq!(client.answer(slow).body, b"slow");
+        client.end();
+        assert_eq!(server.ended().0, Some(0));
+    }
+}
+
+#[test]
+fn uploads_go_on_while_other_servers_take_over() {
+    let application = Application::start();
+    let app = application.address;
+    let site = |word: &str| {
+        format!(
+            "site.test {{\nlisten 127.0.0.1:0 tls\nrules off\ncertificate a.pem a.key\nrespond 200 {word}\n/echo/* {{\napp {app}\n}}\n}}\n"
+        )
+    };
+    for has_ring in [true, false] {
+        let mut server = Server::begin(&site("one"), &certificates(), has_ring);
+        let first = server.number;
+        // Several, so that each worker has some, for each of the three servers.
+        let begin = |server: &Server| -> Vec<_> {
+            let come = |_| {
+                let mut client = Client::new(server);
+                let stream = client.ask("POST", "/echo/all", &[], false);
+                client.write(stream, &frame(DATA as u8, &body(5000)), false);
+                client.step();
+                (client, stream)
+            };
+            (0..6).map(come).collect()
+        };
+        let mut clients = begin(&server);
+        for word in ["two", "three"] {
+            server.write(&site(word));
+            let (is_done, said) = server.restart();
+            assert!(is_done, "{said}");
+            assert_eq!(Client::new(&server).text("/"), word);
+            clients.extend(begin(&server));
+        }
+        // Everything comes in at the last server now, and has to find the one that it is for.
+        for (client, stream) in &mut clients {
+            client.write(*stream, &frame(DATA as u8, &body(90_000)), false);
+        }
+        for (client, stream) in &mut clients {
+            client.write(*stream, &[], true);
+            let answer = client.answer(*stream);
+            assert_eq!((answer.status(), answer.body.len()), ("200", 95_000));
+            assert!(answer.body[..5000] == body(5000) && answer.body[5000..] == body(90_000));
+        }
+        for (client, _) in &mut clients[..12] {
+            client.end();
+        }
+        assert_eq!(clients[17].0.text("/"), "three");
+        drop(clients);
+        assert!(server.say("status").0);
+
+        // The last one falls over at once: whoever comes then gets the one before, which has let everybody go already.
+        let before = server.number;
+        server.write(&site("four"));
+        assert!(server.restart().0);
+        let mut lost = Client::new(&server);
+        assert_eq!(lost.text("/"), "four");
+        server.signal(libc::SIGKILL);
+        server.number = before;
+        assert!(server.logged("The new server has fallen over, and the one before goes on."));
+        assert_eq!(Client::new(&server).text("/"), "three");
+        // Whoever was at the one that is gone hears that at once, and does not wait for a time limit.
+        let start = Instant::now();
+        let stream = lost.get("/");
+        while lost.left.is_none() {
+            lost.step();
+            assert!(start.elapsed() < Duration::from_secs(3), "{:?}", lost.answers[&stream]);
+        }
+        assert!(matches!(lost.left, Some(ConnectionError::Reset)), "{:?}", lost.left);
+        let _ = first;
+    }
+}
+
+#[test]
+fn another_number_of_workers_harms_nobody() {
+    let application = Application::start();
+    let site = |more: &str| {
+        let app = application.address;
+        format!(
+            "site.test {{\nlisten 127.0.0.1:0 tls\n{more}\nrules off\ncertificate a.pem a.key\nrespond 200 fine\n/echo/* {{\napp {app}\n}}\n}}\n"
+        )
+    };
+    let mut server = Server::with(&site(""), &certificates());
+    let site = site(&format!("listen unix:{}", server.folder.join("door.sock").display()));
+    assert!(server.change(&site).0);
+    let open = |port: u16, kind: &str| {
+        // While others open and close sockets, the kernel leaves lines out of this list or has them twice. The tenth word is the socket.
+        let lists: Vec<_> = (0..3).map(|_| std::fs::read_to_string(format!("/proc/net/{kind}")).unwrap()).collect();
+        // Only sockets that wait for others have no port on the other side.
+        let own = lists.iter().flat_map(|all| all.lines()).filter(|line| line.contains(&format!(" 0100007F:{port:04X} 00000000:0000 ")));
+        own.filter_map(|line| line.split_ascii_whitespace().nth(9)).collect::<std::collections::HashSet<_>>().len()
+    };
+    let port = server.address.port();
+    assert_eq!((open(port, "tcp"), open(port, "udp")), (2, 2));
+    let mut waiting: Vec<_> = (0..6)
+        .map(|_| {
+            let mut client = Client::new(&server);
+            let stream = client.ask("POST", "/echo/all", &[], false);
+            client.write(stream, &frame(DATA as u8, b"first "), false);
+            client.step();
+            (client, stream)
+        })
+        .collect();
+    let mut most = 2;
+    for workers in [5, 1, 7] {
+        std::fs::write(server.folder.join("jetgate.conf"), format!("workers {workers}\n{site}")).unwrap();
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        has(&server.say("status").1, &[&format!("Workers        {workers}, ")]);
+        most = most.max(workers);
+        assert_eq!((open(port, "tcp"), open(port, "udp")), (most, most));
+        // With so many, each of the workers has some.
+        let mut clients: Vec<_> = (0..40).map(|_| Client::new(&server)).collect();
+        clients.iter_mut().for_each(|client| assert_eq!(client.text("/"), "fine"));
+        for _ in 0..20 {
+            let mut local = std::os::unix::net::UnixStream::connect(server.folder.join("door.sock")).unwrap();
+            local.write_all(b"GET / HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n").unwrap();
+            let mut said = String::new();
+            std::io::Read::read_to_string(&mut local, &mut said).unwrap();
+            has(&said, &["HTTP/1.1 200", "fine"]);
+        }
+        assert!(told(&server, "site.test", &["site.test"])[0].is_some());
+    }
+    for (client, stream) in &mut waiting {
+        client.write(*stream, &frame(DATA as u8, b"last"), true);
+        assert_eq!(client.answer(*stream).body, b"first last");
+    }
+}
+
+#[test]
+fn pages_from_the_cache_come_over_http3_too() {
+    let application = Application::start();
+    let lines = format!("cache 1m\nheader X-Cache {{cache}}\napp http://{}", application.address);
+    let server = two_sites(&lines, "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    let sizes = [("/bytes/0", 0), ("/bytes/500", 500), ("/bytes/900000", 900_000), ("/chunks/300000", 300_000)];
+    for (path, size) in sizes {
+        for wanted in ["MISS", "HIT"] {
+            let stream = client.get(path);
+            let answer = client.answer(stream);
+            assert_eq!((answer.status(), answer.field("x-cache"), answer.body.len()), ("200", wanted, size), "{path}");
+            assert!(answer.body == body(size) && answer.is_over && answer.reset.is_none());
+        }
+        let stream = client.ask("HEAD", path, &[], true);
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), answer.field("content-length"), answer.body.len()), ("200", &*size.to_string(), 0));
+        if size > 0 {
+            let stream = client.ask("GET", path, &[("range", "bytes=100-299")], true);
+            let answer = client.answer(stream);
+            assert_eq!((answer.status(), answer.field("content-length")), ("206", "200"));
+            assert!(answer.body == body(size)[100..300]);
+        }
+    }
+    // Something else on this machine may ask it too.
+    let count = |path: &str| application.seen.lock().unwrap().iter().filter(|head| head.contains(&format!(" {path} "))).count();
+    sizes.iter().for_each(|(path, _)| assert_eq!(count(path), 1, "{path}"));
+}
+
+#[test]
+fn others_are_asked_and_get_copies_over_http3_too() {
+    let gate = Origin::new(|head, _, stream| {
+        if head.contains("x-key: yes") {
+            return reply(stream, 200, "Remote-User: alice\r\nSet-Cookie: fresh=1\r\n", b"");
+        }
+        reply(stream, 401, "Content-Type: text/html\r\nSet-Cookie: seen=1\r\n", b"<h1>Who are you?</h1>");
+    });
+    let (house, second) = [0; 2].map(|_| Origin::new(|head, _, stream| reply(stream, 200, "", target(head).as_bytes()))).into();
+    let lines = format!("copy {}\nask {}/verify {{ pass Remote-User }}\napp {}", second.address, gate.address, house.address);
+    let server = two_sites(&lines, "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    let sent = String::from_utf8_lossy(&body(200_000)).into_owned();
+    let stream = client.ask("POST", "/a", &[("x-key", "yes"), ("content-type", "text/plain")], false);
+    client.data(stream, sent.as_bytes(), true);
+    let answer = client.answer(stream);
+    assert_eq!((answer.status(), answer.field("set-cookie"), &answer.body[..]), ("200", "fresh=1", &b"/a"[..]));
+    let start = Instant::now();
+    while second.count("/a") < 1 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(2));
+    }
+    for head in house.asked("/a").iter().chain(&second.asked("/a")) {
+        assert!(head.contains("\r\nRemote-User: alice\r\n") && head.ends_with(&sent), "{}", &head[..500]);
+    }
+    let stream = client.get("/b");
+    let answer = client.answer(stream);
+    assert_eq!((answer.status(), answer.field("set-cookie"), &answer.body[..]), ("401", "seen=1", &b"<h1>Who are you?</h1>"[..]));
+    assert_eq!((house.count("/b"), second.count("/b")), (0, 0));
+}
+
+#[test]
+fn answers_get_smaller_over_http3_too() {
+    let application = Application::start();
+    let (small, large) = (forms::page(5000), forms::page(1 << 20));
+    let address = application.address;
+    let lines = format!("/kept/* {{\ncache 1m\napp http://{address}/\n}}\n/app/* {{\napp http://{address}/\n}}\nfiles www");
+    let files = [("www/index.html", &*small), ("www/large.css", &*large)];
+    let server = two_sites(&format!("compress types text/x-own\n{lines}"), "respond 200", &files, true);
+    let mut client = Client::new(&server);
+    check_forms(&small, &large, &mut |method, path, coding| {
+        let stream = client.ask(method, path, &[("accept-encoding", coding)], true);
+        client.answer(stream).clone()
+    });
+}
+
+#[test]
+fn only_what_is_new_gets_compressed_over_http3_too() {
+    let origin = visitors::application();
+    let server = two_sites(&format!("app {}", origin.address), "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    visitors::check_learning(&mut |target, address, wanted| {
+        let stream = client.ask("GET", target, &[("accept-encoding", wanted), ("x-forwarded-for", address)], true);
+        let answer = client.answer(stream);
+        (answer.field("content-encoding").to_owned(), answer.body.clone())
+    });
+}
+
+#[test]
+fn requests_are_counted_over_http3_too() {
+    for has_ring in [true, false] {
+        let server = two_sites("respond 204\n/numbers {\nmetrics\n}", "respond 200", &[], has_ring);
+        let mut client = Client::new(&server);
+        let page = check_counts("HTTP/3", &mut |path| {
+            let stream = client.get(path);
+            client.answer(stream).clone()
+        });
+        has(&page, &["\njetgate_connections 1\n", "\njetgate_tls_handshakes_total{version=\"TLSv1.3\",resumed=\"no\"} 1\n"]);
+    }
+}

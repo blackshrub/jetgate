@@ -1,0 +1,647 @@
+//! Checks answers that get smaller on their way to the visitor.
+mod common;
+
+use common::{forms::*, origin::*, *};
+use std::{
+    io::{BufReader, Read, Write},
+    net::TcpStream,
+    sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// What today's browsers send.
+const ALL: &str = "Accept-Encoding: gzip, deflate, br, zstd\r\n";
+const HTML: &str = "Content-Type: text/html; charset=utf-8\r\n";
+
+/// An answer as a visitor sees it.
+struct Seen {
+    head: String,
+    status: u16,
+    /// How the body came.
+    coding: String,
+    /// How long it was on its way.
+    sent: usize,
+    text: Vec<u8>,
+}
+
+impl Seen {
+    fn of(answer: &[u8]) -> Self {
+        let end = answer.windows(4).position(|w| w == b"\r\n\r\n").expect("an answer with a head") + 4;
+        let head = std::str::from_utf8(&answer[..end]).unwrap().to_owned();
+        let (status, body) = parts(answer);
+        let mut seen = Self { head, status, coding: String::new(), sent: body.len(), text: Vec::new() };
+        seen.coding = seen.field("content-encoding").to_owned();
+        seen.text = if body.is_empty() { body } else { open(&seen.coding, &body) };
+        seen
+    }
+
+    /// The value of a header that comes once at most.
+    #[track_caller]
+    fn field(&self, name: &str) -> &str {
+        let mut values = self.head.lines().filter_map(|line| line.split_once(": ").filter(|(own, _)| own.eq_ignore_ascii_case(name)));
+        let value = values.next().map_or("", |(_, value)| value);
+        assert!(values.next().is_none(), "{name} comes twice in\n{}", self.head);
+        value
+    }
+}
+
+fn get(server: &Server, target: &str, lines: &str) -> Seen {
+    Seen::of(&server.send(&request(target, &format!("{lines}Connection: close\r\n"))))
+}
+
+fn head(server: &Server, target: &str, lines: &str) -> Seen {
+    Seen::of(&server.send(&format!("HEAD {target} HTTP/1.1\r\nHost: example.org\r\n{lines}Connection: close\r\n\r\n")))
+}
+
+/// A server with these lines for its only site, in front of an application.
+fn before(origin: &Origin, lines: &str, has_ring: bool) -> Server {
+    Server::begin(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\napp {}\n}}\n", origin.address), &[], has_ring)
+}
+
+/// Sends a body in parts of this size.
+fn send_parts(stream: &mut TcpStream, lines: &str, body: &[u8], size: usize) {
+    let head = format!("HTTP/1.1 200 Fine\r\n{lines}Transfer-Encoding: chunked\r\n\r\n");
+    let _ = stream.write_all(&[head.as_bytes(), &chunked(body, size)].concat());
+}
+
+/// An application with the same page in all ways in which one can come.
+fn application(text: String) -> Origin {
+    Origin::new(move |head, _, stream| {
+        let lines = format!("{HTML}ETag: \"one\"\r\n");
+        let body = if head.starts_with("HEAD ") { "" } else { &text };
+        match target(head) {
+            "/parts" => send_parts(stream, &lines, body.as_bytes(), 3000),
+            "/close" => {
+                let _ = stream.write_all(format!("HTTP/1.1 200 Fine\r\n{lines}Connection: close\r\n\r\n{body}").as_bytes());
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            "/slow" => {
+                // The length is known, but the page is not here at once.
+                let _ = stream.write_all(format!("HTTP/1.1 200 Fine\r\n{lines}Content-Length: {}\r\n\r\n", body.len()).as_bytes());
+                for part in body.as_bytes().chunks(body.len() / 3 + 1) {
+                    thread::sleep(Duration::from_millis(2));
+                    let _ = stream.write_all(part);
+                }
+            }
+            _ => {
+                let _ = stream.write_all(format!("HTTP/1.1 200 Fine\r\n{lines}Content-Length: {}\r\n\r\n{body}", text.len()).as_bytes());
+            }
+        }
+    })
+}
+
+#[test]
+fn everybody_gets_the_best_form() {
+    for (length, has_ring) in [(1500, true), (15_000, true), (300_000, true), (15_000, false), (300_000, false)] {
+        let text = page(length);
+        let origin = application(text.clone());
+        let server = before(&origin, "", has_ring);
+        for (wanted, coding) in [
+            ("gzip, deflate, br, zstd", "zstd"),
+            ("gzip, deflate, br", "br"),
+            ("gzip, deflate", "gzip"),
+            ("GZIP;q=0.5", "gzip"),
+            ("zstd;q=0, br;q=0.0, *", "gzip"),
+            ("identity", ""),
+            ("deflate", ""),
+        ] {
+            for path in ["/page", "/slow", "/parts", "/close"] {
+                let seen = get(&server, path, &format!("Accept-Encoding: {wanted}\r\n"));
+                let what = format!("{path} with {length} bytes for {wanted:?}, io_uring: {has_ring}\n{}", seen.head);
+                assert_eq!((seen.status, &*seen.coding), (200, coding), "{what}");
+                assert!(seen.text == text.as_bytes(), "{what}");
+                assert_eq!(seen.field("vary"), "accept-encoding", "{what}");
+                assert_eq!(seen.field("content-type"), "text/html; charset=utf-8");
+                assert_eq!(seen.field("etag"), if coding.is_empty() { "\"one\"" } else { "W/\"one~jet\"" }, "{what}");
+                if !coding.is_empty() {
+                    assert!(seen.sent < length * 2 / 3, "{} bytes, {what}", seen.sent);
+                }
+                let is_long = !seen.field("content-length").is_empty();
+                if path == "/page" && length < 16_000 {
+                    assert_eq!(seen.field("content-length"), seen.sent.to_string(), "it was there as a whole, {what}");
+                }
+                assert!(is_long != (seen.field("transfer-encoding") == "chunked"), "{what}");
+            }
+            let seen = head(&server, "/page", &format!("Accept-Encoding: {wanted}\r\n"));
+            assert_eq!((&*seen.coding, seen.text.len(), seen.field("vary")), (coding, 0, "accept-encoding"), "{}", seen.head);
+            assert_eq!(seen.field("content-length"), if coding.is_empty() { length.to_string() } else { String::new() });
+        }
+        assert_eq!(get(&server, "/page", "").coding, "", "nobody has asked for one");
+    }
+}
+
+#[test]
+fn what_stays_as_it_is() {
+    let text = page(5000);
+    let origin = Origin::new({
+        let text = text.clone();
+        move |head, _, stream| {
+            // The query says what comes in the head.
+            let lines = target(head).split_once('?').map_or("", |(_, lines)| lines).replace("%20", " ").replace("%0A", "\r\n");
+            let body = if target(head).starts_with("/short") { &text[..999] } else { &text };
+            let status = if target(head).starts_with("/part") { 206 } else { 200 };
+            reply(stream, status, &format!("{lines}\r\n"), body.as_bytes());
+        }
+    });
+    let server =
+        before(&origin, "/off/* {\ncompress off\n}\n/few/* {\ncompress gzip over 100\n}\n/more/* {\ncompress types model/obj\n}\n", true);
+    let html = "?Content-Type:%20text/html";
+    for (target, coding, vary) in [
+        (format!("/{html}"), "zstd", "accept-encoding"),
+        ("/?Content-Type:%20application/json".to_owned(), "zstd", "accept-encoding"),
+        ("/?Content-Type:%20image/svg+xml".to_owned(), "zstd", "accept-encoding"),
+        ("/?Content-Type:%20image/png".to_owned(), "", ""),
+        ("/?Content-Type:%20model/obj".to_owned(), "", ""),
+        ("/more/?Content-Type:%20model/obj".to_owned(), "zstd", "accept-encoding"),
+        ("/more/?Content-Type:%20text/css".to_owned(), "zstd", "accept-encoding"),
+        // They arrive one by one, and each of them must be there at once.
+        ("/?Content-Type:%20text/event-stream".to_owned(), "", ""),
+        ("/?X-Kind:%20none".to_owned(), "", ""),
+        (format!("/{html}%0ACache-Control:%20no-transform"), "", ""),
+        (format!("/{html}%0AContent-Digest:%20sha-256=:abc=:"), "", ""),
+        (format!("/{html}%0AVary:%20Accept-Encoding,Cookie"), "zstd", "Accept-Encoding,Cookie"),
+        (format!("/{html}%0AVary:%20*"), "zstd", "*"),
+        (format!("/short{html}"), "", ""),
+        (format!("/part{html}"), "", ""),
+        (format!("/off/{html}"), "", ""),
+        (format!("/few/short{html}"), "gzip", "accept-encoding"),
+    ] {
+        let seen = get(&server, &target, ALL);
+        assert_eq!((&*seen.coding, seen.field("vary")), (coding, vary), "{target}\n{}", seen.head);
+        assert!(text.as_bytes().starts_with(&seen.text) && seen.text.len() >= 999, "{target}");
+    }
+    let seen = get(&server, &format!("/{html}%0AVary:%20Cookie"), ALL);
+    has(&seen.head, &["Vary: Cookie\r\n", "vary: accept-encoding\r\n"]);
+    // The application has done it by itself.
+    let seen = get(&server, &format!("/{html}%0AX-Kind:%20a%0AContent-Encoding:%20gzip"), "");
+    has(&seen.head, &["Content-Encoding: gzip\r\n", "Content-Length: 5000\r\n"]);
+    assert!(origin.seen.lock().unwrap().iter().any(|head| head.contains("zstd")), "an application may do it by itself");
+}
+
+#[test]
+fn nothing_gets_longer() {
+    let origin = Origin::new(|head, _, stream| {
+        let body = noise(target(head)[1..].parse().unwrap());
+        reply(stream, 200, "Content-Type: text/plain\r\n", &body);
+    });
+    for lines in ["", "cache 1m"] {
+        let server = before(&origin, lines, true);
+        for length in [1200, 15_000] {
+            for _ in 0..2 {
+                let seen = get(&server, &format!("/{length}"), ALL);
+                assert_eq!((&*seen.coding, seen.field("vary")), ("", "accept-encoding"));
+                assert!(seen.text == noise(length) && seen.field("content-length") == length.to_string());
+            }
+        }
+    }
+}
+
+#[test]
+fn every_part_leaves_at_once() {
+    for (coding, has_ring) in [("zstd", true), ("br", true), ("gzip", true), ("br", false)] {
+        let (go, gone) = mpsc::channel::<()>();
+        let gone = Mutex::new(gone);
+        let origin = Origin::new(move |_, _, stream| {
+            stream.write_all(format!("HTTP/1.1 200 Fine\r\n{HTML}Transfer-Encoding: chunked\r\n\r\n").as_bytes()).unwrap();
+            for number in 0..5 {
+                let part = format!("part {number};");
+                stream.write_all(format!("{:x}\r\n{part}\r\n", part.len()).as_bytes()).unwrap();
+                // The next one only comes when the visitor has read this one.
+                gone.lock().unwrap().recv().unwrap();
+            }
+            stream.write_all(b"0\r\n\r\n").unwrap();
+        });
+        let server = before(&origin, "", has_ring);
+        let mut stream = server.connect();
+        stream.write_all(request("/", &format!("Accept-Encoding: {coding}\r\nConnection: close\r\n")).as_bytes()).unwrap();
+        let (mut all, mut room, mut wanted) = (Vec::new(), [0; 4096], String::new());
+        for number in 0..5 {
+            wanted += &format!("part {number};");
+            loop {
+                let count = stream.read(&mut room).unwrap();
+                assert!(count > 0, "it ended too early");
+                all.extend_from_slice(&room[..count]);
+                // Some chunks are here, but not yet the last one.
+                let body = all.windows(4).position(|w| w == b"\r\n\r\n").map_or(&[][..], |end| &all[end + 4..]);
+                if open(coding, &chunks(body)) == wanted.as_bytes() {
+                    break;
+                }
+            }
+            go.send(()).unwrap();
+        }
+        stream.read_to_end(&mut all).unwrap();
+        let seen = Seen::of(&all);
+        assert_eq!((&*seen.coding, &*seen.text), (coding, wanted.as_bytes()));
+    }
+}
+
+/// What is in the chunks that have come so far.
+fn chunks(mut from: &[u8]) -> Vec<u8> {
+    let mut all = Vec::new();
+    while let Some(end) = from.windows(2).position(|w| w == b"\r\n") {
+        let length = usize::from_str_radix(std::str::from_utf8(&from[..end]).unwrap(), 16).unwrap();
+        let Some(chunk) = from.get(end + 2..end + 2 + length) else { break };
+        all.extend_from_slice(chunk);
+        from = from.get(end + 4 + length..).unwrap_or_default();
+    }
+    all
+}
+
+#[test]
+fn an_application_gets_the_names_back_that_it_has_given() {
+    let origin = Origin::new(|head, _, stream| {
+        let is_known = head.to_ascii_lowercase().contains("if-none-match: \"one\"");
+        if is_known {
+            stream.write_all(b"HTTP/1.1 304 Fine\r\nETag: \"one\"\r\n\r\n").unwrap();
+        } else {
+            reply(stream, 200, &format!("{HTML}ETag: \"one\"\r\n"), page(2000).as_bytes());
+        }
+    });
+    let server = before(&origin, "", true);
+    let seen = get(&server, "/", ALL);
+    let tag = seen.field("etag").to_owned();
+    assert_eq!((&*seen.coding, &*tag), ("zstd", "W/\"one~jet\""));
+    let seen = get(&server, "/", &format!("{ALL}If-None-Match: \"two\", {tag}\r\n"));
+    assert_eq!((seen.status, seen.text.len()), (200, 2000), "the application here only knows a single one");
+    let seen = get(&server, "/", &format!("{ALL}If-None-Match: {tag}\r\n"));
+    assert_eq!((seen.status, seen.field("etag"), seen.sent), (304, &*tag, 0), "the visitor hears the name that it knows");
+    // Whoever has it as it is hears that name.
+    let seen = get(&server, "/", &format!("{ALL}If-None-Match: \"one\"\r\n"));
+    assert_eq!((seen.status, seen.field("etag")), (304, "\"one\""));
+    // An application that watches over changes would refuse a weak name.
+    server.send(&format!("PUT / HTTP/1.1\r\nHost: example.org\r\nIf-Match: {tag}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"));
+    let asked = origin.asked("/");
+    has(&asked[1], &["\r\nif-none-match: \"two\", \"one\"\r\n"]);
+    has(&asked[4], &["PUT / ", "\r\nif-match: \"one\"\r\n"]);
+    assert!(asked.iter().all(|head| !head.contains("~jet")));
+}
+
+#[test]
+fn a_page_is_made_smaller_once_for_all() {
+    for has_ring in [true, false] {
+        let text = page(150_000);
+        let origin = application(text.clone());
+        let server = before(&origin, "cache 1m\nheader X-Cache {cache}", has_ring);
+        for path in ["/page", "/parts", "/slow"] {
+            for (number, (wanted, coding)) in [
+                ("gzip, br, zstd", "zstd"),
+                ("gzip, br, zstd", "zstd"),
+                ("br", "br"),
+                ("br", "br"),
+                ("gzip", "gzip"),
+                ("", ""),
+                ("zstd", "zstd"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let seen = get(&server, path, &format!("Accept-Encoding: {wanted}\r\n"));
+                let what = format!("{path} for {wanted:?}, number {number}\n{}", seen.head);
+                assert_eq!((&*seen.coding, seen.field("x-cache")), (coding, if number == 0 { "MISS" } else { "HIT" }), "{what}");
+                assert!(seen.text == text.as_bytes(), "{what}");
+                assert_eq!(seen.field("vary"), "accept-encoding", "{what}");
+                assert_eq!(seen.field("etag"), if coding.is_empty() { "\"one\"" } else { "W/\"one~jet\"" }, "{what}");
+                if number > 0 {
+                    assert_eq!(seen.field("content-length"), seen.sent.to_string(), "{what}");
+                    assert_eq!(seen.field("accept-ranges"), if coding.is_empty() { "bytes" } else { "" }, "{what}");
+                }
+            }
+            let seen = get(&server, path, &format!("{ALL}If-None-Match: W/\"one~jet\"\r\n"));
+            assert_eq!((seen.status, seen.field("etag"), seen.field("vary")), (304, "W/\"one~jet\"", "accept-encoding"));
+            let seen = get(&server, path, &format!("{ALL}If-None-Match: \"one\"\r\n"));
+            assert_eq!((seen.status, seen.field("etag")), (304, "\"one\""));
+            let seen = get(&server, path, &format!("{ALL}Range: bytes=10-99\r\n"));
+            assert_eq!(
+                (seen.status, &*seen.coding, &*seen.text),
+                (206, "", &text.as_bytes()[10..100]),
+                "a part is one of the text as it is"
+            );
+            // All forms are there now, and whoever can read them all gets the smallest. It may have become even smaller meanwhile.
+            let least = ["zstd", "br", "gzip"].map(|coding| get(&server, path, &format!("Accept-Encoding: {coding}\r\n")).sent);
+            let seen = get(&server, path, &format!("{ALL}Range: bytes=10-99\r\nIf-Range: W/\"one~jet\"\r\n"));
+            assert_eq!((seen.status, seen.text.len()), (200, text.len()), "nobody can put two forms together");
+            assert!(least.iter().all(|&size| seen.sent <= size), "{} {least:?}", seen.sent);
+            let seen = head(&server, path, ALL);
+            assert_eq!((&*seen.coding, seen.sent, seen.field("content-length")), ("zstd", 0, ""));
+            let asked = origin.asked(path);
+            assert_eq!(asked.len(), 1);
+            assert!(!asked[0].to_ascii_lowercase().contains("accept-encoding"), "the store wants it as it is");
+        }
+    }
+}
+
+#[test]
+fn nobody_learns_from_its_length_what_an_answer_says() {
+    let text = page(20_000);
+    let origin = Origin::new({
+        let text = text.clone();
+        move |head, _, stream| {
+            let vary = if target(head).starts_with("/vary") { "Vary: Accept-Language, Cookie\r\n" } else { "" };
+            reply(stream, 200, &format!("{HTML}{vary}"), text.as_bytes());
+        }
+    });
+    // What a map says is for everybody if it only looks at the address.
+    let maps = "map {age} from {host} {\nelse v1\n}\nmap {who} from {cookie.session} {\n1 one\nelse other\n}\nmap {both} from {host} {\n\
+        else {who}\n}\n";
+    for (lines, path, is_personal) in [
+        ("", "/", true),
+        ("cache 1m", "/", false),
+        ("cache 1m", "/vary", true),
+        ("cache 1m\ncache-key {uri}{cookie.session}", "/", true),
+        ("cache 1m\ncache-key {host}{uri}", "/", false),
+        ("cache 1m\ncache-key {age}{uri}", "/", false),
+        ("cache 1m\ncache-key {who}{uri}", "/", true),
+        ("cache 1m\ncache-key {both}{uri}", "/", true),
+    ] {
+        let site = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\napp {}\n}}\n", origin.address);
+        let server = Server::with(&format!("{maps}{site}"), &[]);
+        for coding in ["zstd", "br", "gzip"] {
+            let ask = |number| {
+                let seen = get(&server, &format!("{path}?{number}"), &format!("Accept-Encoding: {coding}\r\nCookie: session=1\r\n"));
+                assert_eq!((seen.status, &*seen.coding), (200, coding), "{}", seen.head);
+                assert!(seen.text == text.as_bytes());
+                seen.sent
+            };
+            let lengths: std::collections::BTreeSet<usize> = (0..20).map(ask).collect();
+            let what = format!("{lines:?} {path} {coding} {lengths:?}");
+            // Twenty of a hundred lengths are hardly ever fewer than ten different ones.
+            assert!(if is_personal { lengths.len() >= 10 } else { lengths.len() == 1 }, "{what}");
+            assert!(lengths.last().unwrap() - lengths.first().unwrap() < 110, "{what}");
+        }
+    }
+}
+
+#[test]
+fn many_wait_for_the_same_form() {
+    for has_ring in [true, false] {
+        let text = page(400_000);
+        let origin = {
+            let text = text.clone();
+            Origin::new(move |_, _, stream| {
+                let head = format!("HTTP/1.1 200 Fine\r\n{HTML}Content-Length: {}\r\n\r\n", text.len());
+                stream.write_all(head.as_bytes()).unwrap();
+                for part in text.as_bytes().chunks(100_000) {
+                    thread::sleep(Duration::from_millis(30));
+                    stream.write_all(part).unwrap();
+                }
+            })
+        };
+        let server = before(&origin, "cache 1m", has_ring);
+        let all = Barrier::new(24);
+        thread::scope(|scope| {
+            for number in 0..24 {
+                let (server, all, text) = (&server, &all, &text);
+                scope.spawn(move || {
+                    all.wait();
+                    let (wanted, coding) = [("zstd, br", "zstd"), ("br", "br"), ("gzip", "gzip"), ("identity", "")][number % 4];
+                    let seen = get(server, "/", &format!("Accept-Encoding: {wanted}\r\n"));
+                    assert_eq!((seen.status, &*seen.coding), (200, coding), "{}", seen.head);
+                    assert!(seen.text == text.as_bytes(), "{coding}");
+                });
+            }
+        });
+        assert_eq!(origin.count("/"), 1);
+    }
+}
+
+#[test]
+fn files_get_smaller_too() {
+    let (small, large) = (page(5000), page(3 << 20));
+    let huge = page(17 << 20);
+    let files = [
+        ("www/index.html", &*small),
+        ("www/large.css", &*large),
+        ("www/huge.json", &*huge),
+        ("www/short.js", "let a"),
+        ("www/photo.jpg", &*small),
+        ("www/made.js", &*small),
+        ("www/made.js.br", "made before"),
+    ];
+    for has_ring in [true, false] {
+        let server = Server::begin("example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n", &files, has_ring);
+        for _ in 0..2 {
+            for (path, coding, text) in [
+                ("/", "zstd", &small),
+                ("/", "br", &small),
+                ("/", "gzip", &small),
+                ("/large.css", "zstd", &large),
+                ("/large.css", "gzip", &large),
+                ("/huge.json", "zstd", &huge),
+            ] {
+                let seen = get(&server, path, &format!("Accept-Encoding: {coding}\r\n"));
+                assert_eq!((&*seen.coding, seen.field("vary"), seen.field("accept-ranges")), (coding, "accept-encoding", ""), "{path}");
+                assert!(seen.text == text.as_bytes() && seen.sent < text.len() * 2 / 3, "{path} {coding}");
+                assert_eq!(seen.field("content-length").is_empty(), path == "/huge.json", "{path}\n{}", seen.head);
+            }
+        }
+        let seen = get(&server, "/", ALL);
+        let tag = seen.field("etag").to_owned();
+        assert!(tag.starts_with("W/\"") && tag.ends_with("~jet\""), "{tag}");
+        let seen = get(&server, "/", &format!("{ALL}If-None-Match: {tag}\r\n"));
+        assert_eq!((seen.status, seen.field("etag"), seen.field("vary")), (304, &*tag, "accept-encoding"));
+        let plain = get(&server, "/", "");
+        assert_eq!((&*plain.coding, plain.field("accept-ranges"), plain.text.len()), ("", "bytes", 5000));
+        let own = plain.field("etag");
+        assert_eq!(tag, format!("W/{}~jet\"", &own[..own.len() - 1]));
+        let seen = get(&server, "/", &format!("{ALL}If-None-Match: {own}\r\n"));
+        assert_eq!((seen.status, seen.field("etag")), (304, own));
+        let seen = get(&server, "/", &format!("{ALL}Range: bytes=5-9\r\nIf-Range: {own}\r\n"));
+        assert_eq!((seen.status, &*seen.coding, &*seen.text), (206, "", &small.as_bytes()[5..10]));
+        let seen = get(&server, "/", &format!("{ALL}Range: bytes=5-9\r\nIf-Range: {tag}\r\n"));
+        assert_eq!((seen.status, seen.coding.is_empty(), seen.text.len()), (200, false, 5000));
+        for path in ["/short.js", "/photo.jpg"] {
+            let seen = get(&server, path, ALL);
+            assert_eq!((&*seen.coding, seen.field("vary")), ("", ""), "{path}");
+        }
+        // One that lies next to it is as good as it gets.
+        let raw = server.send(&request("/made.js", &format!("{ALL}Connection: close\r\n")));
+        let (_, body) = parts(&raw);
+        has(&String::from_utf8_lossy(&raw), &["content-encoding: br\r\n", "content-length: 11\r\n"]);
+        assert_eq!(body, b"made before");
+        let seen = get(&server, "/made.js", "Accept-Encoding: gzip\r\n");
+        assert_eq!((&*seen.coding, seen.text.len()), ("gzip", 5000));
+    }
+}
+
+#[test]
+fn what_is_sent_again_gets_smaller() {
+    // It has to be one that people have written. Made up ones have too little in common with those that Brotli is made for.
+    let text = include_str!("../../../README.md").to_owned();
+    let origin = application(text.clone());
+    let files = [("www/index.html", &*text)];
+    for has_ring in [true, false] {
+        let lines = format!("cache 1m\n/file/* {{ files www }}\napp {}", origin.address);
+        let server = Server::begin(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &files, has_ring);
+        for path in ["/page", "/file/"] {
+            // Whoever comes first gets what is made fastest. For the next ones there is something better, and in the end the best.
+            let mut steps: Vec<(String, usize)> = Vec::new();
+            for number in 1.. {
+                let seen = get(&server, path, ALL);
+                assert!(seen.text == text.as_bytes(), "{path} {number}\n{}", seen.head);
+                let step = (seen.coding, seen.sent);
+                if steps.last().is_none_or(|last| *last != step) {
+                    assert!(steps.len() < 2 || step.1 < steps[steps.len() - 1].1, "{path} {number}: {step:?} after {steps:?}");
+                    steps.push(step);
+                }
+                if number > 2 && steps.len() > 2 {
+                    break;
+                }
+                // Each of the many workers would need more for itself.
+                assert!(number < 200, "{path}: {steps:?}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let codings: Vec<&str> = steps.iter().map(|(coding, _)| &**coding).collect();
+            assert_eq!(codings, ["zstd", "br", "br"], "{path}: {steps:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_that_changes_is_made_again() {
+    let server = Server::with("example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n", &[("www/index.html", &page(5000))]);
+    assert!(get(&server, "/", ALL).text == page(5000).as_bytes());
+    std::fs::write(server.folder.join("www/index.html"), page(6000)).unwrap();
+    let start = Instant::now();
+    loop {
+        let seen = get(&server, "/", ALL);
+        assert!(!seen.coding.is_empty());
+        if seen.text == page(6000).as_bytes() {
+            return;
+        }
+        assert!(seen.text == page(5000).as_bytes() && start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_answer_that_breaks_off_does_not_look_whole() {
+    let origin = Origin::new(|head, _, stream| {
+        let (text, asked) = (page(100_000), head.to_string());
+        let head = match target(head) {
+            "/parts" => format!("HTTP/1.1 200 Fine\r\n{HTML}Transfer-Encoding: chunked\r\n\r\n10000\r\n"),
+            "/short" => format!("HTTP/1.1 200 Fine\r\n{HTML}Content-Length: 5000\r\n\r\n"),
+            _ => format!("HTTP/1.1 200 Fine\r\n{HTML}Content-Length: 100000\r\n\r\n"),
+        };
+        let length = if head.contains(" 5000\r") { 2000 } else { 50_000 };
+        let _ = stream.write_all(&[head.as_bytes(), &text.as_bytes()[..length]].concat());
+        if ["/parts", "/long"].contains(&target(&asked)) {
+            // The start is on its way before anybody knows that the rest does not come.
+            thread::sleep(Duration::from_millis(100));
+        }
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    });
+    for has_ring in [true, false] {
+        let server = before(&origin, "", has_ring);
+        for path in ["/parts", "/long"] {
+            let raw = server.send(&request(path, ALL));
+            assert!(raw.starts_with(b"HTTP/1.1 200 ") && !raw.ends_with(b"0\r\n\r\n"), "{path}");
+        }
+        // Nothing of these has left yet when the end follows at once. On a busy machine it may take a few tries until it does.
+        for path in ["/short", "/at-once"] {
+            assert!((0..20).any(|_| ask(&server, path, ALL).starts_with("HTTP/1.1 502 ")), "{path}");
+        }
+    }
+}
+
+#[test]
+fn everybody_gets_an_answer_when_there_are_many() {
+    let text = page(60_000);
+    let is_open = Arc::new(AtomicBool::new(false));
+    let origin = Origin::new({
+        let (text, is_open) = (text.clone(), is_open.clone());
+        move |head, _, stream| {
+            let (first, rest) = text.as_bytes().split_at(30_000);
+            stream.write_all(format!("HTTP/1.1 200 Fine\r\n{HTML}Content-Length: {}\r\n\r\n", text.len()).as_bytes()).unwrap();
+            let _ = stream.write_all(first);
+            while target(head) == "/wait" && !is_open.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(5));
+            }
+            let _ = stream.write_all(rest);
+        }
+    });
+    let server = before(&origin, "", true);
+    // Each of two workers has 64 encoders. All of them are in use, and then all visitors leave.
+    for is_patient in [true, false] {
+        is_open.store(false, Ordering::Relaxed);
+        let mut streams: Vec<TcpStream> = (0..300).map(|_| server.connect()).collect();
+        for stream in &mut streams {
+            stream.write_all(request("/wait", &format!("{ALL}Connection: close\r\n")).as_bytes()).unwrap();
+        }
+        let mut codings = Vec::new();
+        for stream in &mut streams {
+            let mut first = [0; 200];
+            stream.read_exact(&mut first).unwrap();
+            codings.push(String::from_utf8_lossy(&first).contains("content-encoding: zstd"));
+        }
+        assert!(codings.contains(&true) && codings.contains(&false), "some of them get it as it is");
+        if is_patient {
+            is_open.store(true, Ordering::Relaxed);
+            for stream in &mut streams {
+                let mut rest = Vec::new();
+                stream.read_to_end(&mut rest).unwrap();
+                assert!(rest.len() > 5000);
+            }
+        }
+    }
+    is_open.store(true, Ordering::Relaxed);
+    let start = Instant::now();
+    while get(&server, "/", ALL).coding != "zstd" {
+        assert!(start.elapsed() < Duration::from_secs(10), "the encoders have not come back");
+        thread::sleep(Duration::from_millis(20));
+    }
+    for _ in 0..300 {
+        assert!(get(&server, "/", ALL).text == text.as_bytes());
+    }
+}
+
+#[test]
+fn a_connection_stays_usable() {
+    let text = page(9000);
+    let origin = application(text.clone());
+    for lines in ["", "cache 1m"] {
+        let server = before(&origin, lines, true);
+        let mut stream = BufReader::new(server.connect());
+        for number in 0..20 {
+            let coding = ["zstd", "br", "gzip"][number % 3];
+            let is_head = number % 4 == 3;
+            let method = if is_head { "HEAD" } else { "GET" };
+            let asked = format!("{method} /page HTTP/1.1\r\nHost: example.org\r\nAccept-Encoding: {coding}\r\n\r\n");
+            stream.get_mut().write_all(asked.as_bytes()).unwrap();
+            if is_head {
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    std::io::BufRead::read_line(&mut stream, &mut head).unwrap();
+                }
+                has(&head, &[&format!("content-encoding: {coding}\r\n")]);
+            } else {
+                let (head, body) = next_head(&mut stream);
+                has(&head, &[&format!("content-encoding: {coding}\r\n")]);
+                assert!(open(coding, &body) == text.as_bytes(), "{number}");
+            }
+        }
+    }
+}
+
+#[test]
+fn nginx_files_say_it_in_their_words() {
+    let text = page(5000);
+    let origin = application(text.clone());
+    let address = origin.address;
+    for (lines, coding) in [
+        ("", "zstd"),
+        // Whoever has switched it on gets the newer ones as well.
+        ("gzip on; gzip_types text/css; gzip_vary on;", "zstd"),
+        ("gzip off;", ""),
+    ] {
+        let config =
+            format!("events {{}}\nhttp {{ {lines}\nserver {{ listen 127.0.0.1:0; location / {{ proxy_pass http://{address}; }} }} }}\n");
+        let seen = get(&Server::with(&config, &[]), "/page", ALL);
+        assert_eq!((&*seen.coding, seen.text.len()), (coding, 5000), "{lines}");
+        assert_eq!(seen.field("vary"), if coding.is_empty() { "" } else { "accept-encoding" });
+    }
+}

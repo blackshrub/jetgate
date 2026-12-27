@@ -1,8 +1,9 @@
 //! HTTP/1.1 head parsing and rewriting. Strict by default: anything ambiguous is refused.
-use std::{mem::MaybeUninit, slice};
+use std::{io::Write, mem::MaybeUninit, slice};
 
 const MAX_HEADERS: usize = 100;
 
+#[derive(Debug, PartialEq)]
 pub enum Head<T> {
     Partial,
     Bad,
@@ -92,7 +93,7 @@ fn is_control(c: u8) -> bool {
     c < 0x20 && c != b'\t' || c == 0x7f
 }
 
-fn is_value(v: &[u8]) -> bool {
+pub fn is_value(v: &[u8]) -> bool {
     !v.iter().any(|&c| is_control(c))
 }
 
@@ -106,8 +107,8 @@ fn token(b: &[u8]) -> &[u8] {
             break;
         }
     }
-    // Nearly always this only sees that the name has ended.
-    while b.get(n).is_some_and(|&c| TOKEN[usize::from(c)]) {
+    // Nearly always this only sees the colon.
+    while b.get(n).is_some_and(|&c| c != b':' && TOKEN[usize::from(c)]) {
         n += 1;
     }
     &b[..n]
@@ -119,30 +120,211 @@ fn is<const N: usize>(name: &[u8], small: &[u8; N]) -> bool {
     name.len() == N && name.iter().zip(small).fold(0, |differs, (&c, &s)| differs | (c | 0x20) ^ s) == 0
 }
 
-/// Whether this can be sent as a header without breaking the message.
-pub fn is_field(name: &[u8], value: &[u8]) -> bool {
-    !name.is_empty() && token(name).len() == name.len() && is_value(value)
-}
-
 pub fn write_field(name: &[u8], value: &[u8], out: &mut Vec<u8>) {
     [name, b": ", value, b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
 }
 
-/// Finds the control characters. In a head only those are allowed that end a line, so each is the end of one or a mistake.
-struct Controls<'a> {
+/// Some names of headers.
+#[derive(Debug, Default, Clone)]
+pub struct Names {
+    names: Vec<Vec<u8>>,
+    marks: u64,
+}
+
+impl Names {
+    pub fn add(&mut self, name: &str) {
+        if !self.has(name.as_bytes()) {
+            self.marks |= mark(name.as_bytes());
+            self.names.push(name.to_ascii_lowercase().into());
+        }
+    }
+
+    pub fn has(&self, name: &[u8]) -> bool {
+        self.marks & mark(name) != 0 && self.names.iter().any(|own| own.eq_ignore_ascii_case(name))
+    }
+}
+
+/// What an application says and its visitors do not get.
+#[derive(Debug, Default, Clone)]
+pub struct Dropped {
+    lines: Vec<DroppedLine>,
+    marks: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DroppedLine {
+    name: Vec<u8>,
+    /// Only with this value, because the same line is added here.
+    value: Option<Vec<u8>>,
+    from_errors: bool,
+}
+
+impl Dropped {
+    /// All lines with this name, or only those of answers that are no error.
+    pub fn add(&mut self, name: &str, from_errors: bool) {
+        self.add_line(name, None, from_errors);
+    }
+
+    /// Only the same line, which nobody needs twice.
+    pub fn add_same(&mut self, name: &str, value: &str, from_errors: bool) {
+        self.add_line(name, Some(value.trim_ascii().into()), from_errors);
+    }
+
+    fn add_line(&mut self, name: &str, value: Option<Vec<u8>>, from_errors: bool) {
+        self.marks |= mark(name.as_bytes());
+        self.lines.push(DroppedLine { name: name.into(), value, from_errors });
+    }
+
+    fn all(&self, name: &[u8]) -> impl Iterator<Item = &DroppedLine> {
+        let lines = if self.marks & mark(name) == 0 { &[] } else { &self.lines[..] };
+        lines.iter().filter(move |line| line.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether good answers never have a line with this name of their own.
+    pub fn has(&self, name: &[u8]) -> bool {
+        self.all(name).any(|line| line.value.is_none())
+    }
+
+    pub fn takes(&self, name: &[u8], value: &[u8], is_good: bool) -> bool {
+        self.all(name).any(|line| (is_good || line.from_errors) && line.value.as_ref().is_none_or(|only| only == value))
+    }
+}
+
+/// One bit out of 64 for a name. Two names may have the same one, but those that are looked for hardly ever share it with those that
+/// are often there.
+pub const fn mark(name: &[u8]) -> u64 {
+    let (first, last) = if name.is_empty() { (0, 0) } else { (name[0] | 0x20, name[name.len() - 1]) };
+    // Of the last one only the lowest bits count, which are the same in large and small letters.
+    1 << (((name.len() * 11) ^ first as usize ^ ((last as usize) << 3)) & 63)
+}
+
+/// The marks of these names.
+pub const fn marks(names: &[&[u8]]) -> u64 {
+    let (mut all, mut n) = (0, 0);
+    while n < names.len() {
+        all |= mark(names[n]);
+        n += 1;
+    }
+    all
+}
+
+/// The headers that say something about the message itself, or that end here.
+const OWN: [&[u8]; 10] = [
+    b"host",
+    b"content-length",
+    b"connection",
+    b"keep-alive",
+    b"transfer-encoding",
+    b"te",
+    b"trailer",
+    b"upgrade",
+    // It is answered here.
+    b"expect",
+    b"proxy-connection",
+];
+
+const OWN_MARKS: u64 = marks(&OWN);
+
+/// Where the header lines of a head start, and where the last one ends. No head is longer than such a number can say.
+#[derive(Debug, Clone, Copy)]
+pub struct Places {
+    at: [u16; MAX_HEADERS + 1],
+    count: usize,
+}
+
+impl Places {
+    /// Those of a head without a header, whose empty line lies there.
+    pub fn nothing(at: u16) -> Self {
+        Self { at: [at; MAX_HEADERS + 1], count: 0 }
+    }
+
+    /// Where the first one starts.
+    pub fn first(&self) -> usize {
+        self.at[0].into()
+    }
+
+    /// The lines of this head without their ends.
+    pub fn lines<'a>(&'a self, head: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        self.at[..=self.count].windows(2).filter_map(|pair| head.get(pair[0].into()..usize::from(pair[1]) - 2))
+    }
+}
+
+/// The value of a line if it has this name.
+pub fn value<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let (start, rest) = line.split_at_checked(name.len())?;
+    let value = rest.strip_prefix(b":")?;
+    start.eq_ignore_ascii_case(name).then(|| value.trim_ascii())
+}
+
+/// The values of a header in some lines.
+pub fn values<'a>(lines: &'a [u8], name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+    lines.split(|&c| c == b'\n').filter_map(move |line| value(line, name))
+}
+
+/// The headers of an answer, wherever they are.
+pub trait Headers {
+    /// All values of this one.
+    fn all<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]>;
+
+    /// The first value of this one, whose name has only small letters.
+    fn first<const N: usize>(&self, name: &[u8; N]) -> Option<&[u8]>;
+
+    /// Whether one of the names with these marks may be there.
+    fn may_have(&self, _marks: u64) -> bool {
+        true
+    }
+}
+
+/// The lines of a head as they are.
+impl Headers for [u8] {
+    fn all<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        values(self, name)
+    }
+
+    fn first<const N: usize>(&self, name: &[u8; N]) -> Option<&[u8]> {
+        self.split(|&c| c == b'\n').find_map(|line| value(line, name))
+    }
+}
+
+impl Headers for Response<'_> {
+    #[inline]
+    fn all<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
+        // Most of the names that are asked for are not there.
+        let headers = if self.may_have(mark(name)) { self.headers } else { &[] };
+        headers.iter().filter(|header| header.0.eq_ignore_ascii_case(name)).map(|header| header.1)
+    }
+
+    #[inline]
+    fn first<const N: usize>(&self, name: &[u8; N]) -> Option<&[u8]> {
+        let headers = if self.may_have(mark(name)) { self.headers } else { &[] };
+        headers.iter().find(|header| is(header.0, name)).map(|header| header.1)
+    }
+
+    #[inline]
+    fn may_have(&self, marks: u64) -> bool {
+        self.lines.names & marks != 0
+    }
+}
+
+/// Finds where lines end. Nowhere else may a head have a control character.
+struct Ends<'a> {
     bytes: &'a [u8],
-    /// Where the block starts that was looked at last, and what in it was not returned yet, one bit for each byte.
+    /// Where the block starts that was looked at last, and the control characters in it that are still to come, one bit for each byte.
     block: usize,
     found: u64,
     next: usize,
 }
 
-impl Iterator for Controls<'_> {
-    type Item = usize;
+impl<'a> Ends<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, block: 0, found: 0, next: 0 }
+    }
 
-    fn next(&mut self) -> Option<usize> {
+    /// Where the line ends that starts here.
+    #[inline(always)]
+    fn after(&mut self, start: usize) -> Head<usize> {
         while self.found == 0 {
-            let rest = self.bytes.get(self.next..).filter(|rest| !rest.is_empty())?;
+            let Some(rest) = self.bytes.get(self.next..).filter(|rest| !rest.is_empty()) else { return Head::Partial };
             self.found = if let Some(block) = rest.first_chunk() {
                 controls(block)
             } else {
@@ -152,10 +334,19 @@ impl Iterator for Controls<'_> {
             };
             self.block = self.next;
             self.next += 64;
+            // The first byte may be the second half of the end before.
+            self.found &= !u64::from(start > self.block);
         }
-        let at = self.block + self.found.trailing_zeros() as usize;
-        self.found &= self.found - 1;
-        Some(at)
+        let place = self.found.trailing_zeros();
+        let end = self.block + place as usize;
+        match self.bytes[end..].first_chunk() {
+            Some(b"\r\n") => {
+                self.found &= !(3 << place);
+                Head::Ok(end)
+            }
+            None if self.bytes[end] == b'\r' => Head::Partial,
+            _ => Head::Bad,
+        }
     }
 }
 
@@ -207,24 +398,22 @@ fn tokens(v: &[u8]) -> impl Iterator<Item = &[u8]> {
     v.split(|&c| c == b',').map(|t| t.trim_ascii()).filter(|t| !t.is_empty())
 }
 
-fn hop_by_hop(name: &[u8]) -> bool {
-    match name.len() {
-        2 => is(name, b"te"),
-        // It is answered here.
-        6 => is(name, b"expect"),
-        7 => is(name, b"upgrade") || is(name, b"trailer"),
-        10 => is(name, b"connection") || is(name, b"keep-alive"),
-        16 => is(name, b"proxy-connection"),
-        17 => is(name, b"transfer-encoding"),
-        _ => false,
-    }
+/// Whether a header says something about the connection, so it ends here.
+pub fn hop_by_hop(name: &[u8]) -> bool {
+    mark(name) & OWN_MARKS != 0 && OWN[2..].iter().any(|own| own.eq_ignore_ascii_case(name))
 }
 
-fn number(v: &[u8]) -> Option<u64> {
-    if v.is_empty() || v.len() > 18 || !v.iter().all(u8::is_ascii_digit) {
+pub fn number(v: &[u8]) -> Option<u64> {
+    if v.is_empty() || v.len() > 18 {
         return None;
     }
-    Some(v.iter().fold(0, |n, &c| n * 10 + u64::from(c - b'0')))
+    let mut are_digits = true;
+    let number = v.iter().fold(0u64, |number, c| {
+        let digit = c.wrapping_sub(b'0');
+        are_digits &= digit < 10;
+        number.wrapping_mul(10).wrapping_add(digit.into())
+    });
+    are_digits.then_some(number)
 }
 
 /// The lines of a head, and what the headers say about the message.
@@ -233,13 +422,16 @@ struct Lines<'a> {
     first: &'a [u8],
     /// The header lines as they came, without the empty one at the end.
     raw: &'a [u8],
-    /// Where in `raw` lines lie that end here, and how many such places there are.
-    cuts: [(usize, usize); 4],
-    cut: usize,
+    /// The headers that end here, one bit for each.
+    ends: u128,
+    /// The marks of all names.
+    names: u64,
     /// Not every line has the form in which headers are passed on.
     unusual: bool,
     /// The length of the head.
     used: usize,
+    /// The name that is asked for, as it came.
+    host: &'a [u8],
     length: Option<u64>,
     chunked: bool,
     close: bool,
@@ -256,62 +448,68 @@ struct Lines<'a> {
 impl<'a> Lines<'a> {
     fn read(b: &'a [u8], fields: &mut Fields<'a>) -> Head<Self> {
         let mut lines = Self::default();
-        let mut controls = Controls { bytes: b, block: 0, found: 0, next: 0 };
+        let mut ends = Ends::new(b);
         let mut start = 0;
         loop {
-            let Some(end) = controls.next() else { return Head::Partial };
-            let after = controls.next();
-            match after {
-                _ if b[end] != b'\r' => return Head::Bad,
-                None if end + 1 == b.len() => return Head::Partial,
-                Some(after) if after == end + 1 && b[after] == b'\n' => {}
-                _ => return Head::Bad,
-            }
-            let line = &b[start..end];
+            let end = match ends.after(start) {
+                Head::Ok(end) => end,
+                Head::Partial => return Head::Partial,
+                Head::Bad => return Head::Bad,
+            };
             if start == 0 {
-                (lines.first, lines.used) = (line, end + 2);
+                (lines.first, lines.used) = (&b[..end], end + 2);
             } else if start == end {
                 lines.raw = &b[lines.used..start];
                 lines.used = end + 2;
                 // Both framings at once is how requests are smuggled.
                 return if lines.chunked && lines.length.is_some() { Head::Bad } else { Head::Ok(lines) };
-            } else if lines.header(line, token(&b[start..]), start - lines.used, fields).is_none() {
+            } else if lines.header(&b[start..end], token(&b[start..]), fields).is_none() {
                 return Head::Bad;
             }
             start = end + 2;
         }
     }
 
-    /// Reads a header line, which starts with this name and at this place among the header lines.
+    /// Reads a header line, which starts with this name.
     #[inline(always)]
-    fn header(&mut self, line: &'a [u8], name: &'a [u8], at: usize, fields: &mut Fields<'a>) -> Option<()> {
-        let mut value = line[name.len()..].strip_prefix(b":").filter(|_| !name.is_empty())?;
-        let usual = value.first() == Some(&b' ');
-        while let [b' ' | b'\t', rest @ ..] = value {
-            value = rest;
-        }
-        while let [rest @ .., b' ' | b'\t'] = value {
-            value = rest;
-        }
-        self.unusual |= !usual || name.len() + 2 + value.len() != line.len();
+    fn header(&mut self, line: &'a [u8], name: &'a [u8], fields: &mut Fields<'a>) -> Option<()> {
+        let rest = line[name.len()..].strip_prefix(b":").filter(|_| !name.is_empty())?;
+        // All that comes before a space here is a tab.
+        let is_blank = |c: Option<&u8>| c.is_some_and(|&c| c <= b' ');
+        let value = match rest {
+            [b' ', value @ ..] if !is_blank(value.first()) && !is_blank(value.last()) => value,
+            _ => {
+                self.unusual = true;
+                rest.trim_ascii()
+            }
+        };
+        let mark = mark(name);
+        self.names |= mark;
         fields.push((name, value))?;
+        if mark & OWN_MARKS == 0 { Some(()) } else { self.own(name, value, fields.count - 1) }
+    }
+
+    /// Looks closer at the header with this number, which may be one of ours.
+    fn own(&mut self, name: &'a [u8], value: &'a [u8], number_of_it: usize) -> Option<()> {
         match name.len() {
-            4 if is(name, b"host") => self.hosts += 1,
+            4 if is(name, b"host") => {
+                (self.hosts, self.host) = (self.hosts + 1, value);
+                return Some(());
+            }
             14 if is(name, b"content-length") => {
                 let length = number(value)?;
                 if self.length.is_some_and(|old| old != length) {
                     return None;
                 }
                 self.length = Some(length);
+                return Some(());
             }
-            _ if hop_by_hop(name) => {
-                if let Some(cut) = self.cuts.get_mut(self.cut) {
-                    *cut = (at, at + line.len() + 2);
-                    self.cut += 1;
-                } else {
-                    self.unusual = true;
-                }
-                if is(name, b"connection") {
+            6 if is(name, b"expect") => self.expects |= value.eq_ignore_ascii_case(b"100-continue"),
+            7 if is(name, b"upgrade") => self.upgrade = Some(value),
+            10 if is(name, b"connection") => match value.len() {
+                5 if is(value, b"close") => self.close = true,
+                10 if is(value, b"keep-alive") => self.keep = true,
+                _ => {
                     for t in tokens(value) {
                         if t.eq_ignore_ascii_case(b"close") {
                             self.close = true;
@@ -324,27 +522,36 @@ impl<'a> Lines<'a> {
                         }
                     }
                 }
-                match name.len() {
-                    6 if value.eq_ignore_ascii_case(b"100-continue") => self.expects = true,
-                    7 if is(name, b"upgrade") => self.upgrade = Some(value),
-                    // Nothing else is needed, and what others read differently is how requests are smuggled.
-                    17 if self.chunked || !value.eq_ignore_ascii_case(b"chunked") => return None,
-                    17 => self.chunked = true,
-                    _ => {}
+            },
+            17 if is(name, b"transfer-encoding") => {
+                // Nothing else is needed, and what others read differently is how requests are smuggled.
+                if self.chunked || !value.eq_ignore_ascii_case(b"chunked") {
+                    return None;
                 }
+                self.chunked = true;
             }
-            _ => {}
+            _ if hop_by_hop(name) => {}
+            _ => return Some(()),
         }
+        self.ends |= 1 << number_of_it;
         Some(())
     }
 
-    /// Writes the headers that are for the other side too.
-    fn write(&self, headers: &[Field], out: &mut Vec<u8>) {
+    /// Writes the headers that are for the other side too, without some whose names have these marks.
+    fn write(&self, headers: &[Field], marks: u64, is_out: impl Fn(&[u8], &[u8]) -> bool, out: &mut Vec<u8>) {
         if !self.unusual && !self.nominated {
+            let mut ends = self.ends;
+            if marks & self.names != 0 {
+                ends |= headers.iter().enumerate().fold(0, |ends, (n, (name, value))| ends | u128::from(is_out(name, value)) << n);
+            }
+            let place = |n: usize| headers.get(n).map_or(self.raw.len(), |(name, _)| name.as_ptr() as usize - self.raw.as_ptr() as usize);
             let mut from = 0;
-            for &(start, end) in &self.cuts[..self.cut] {
-                out.extend_from_slice(&self.raw[from..start]);
-                from = end;
+            while ends != 0 {
+                let first = ends.trailing_zeros() as usize;
+                let after = first + (ends >> first).trailing_ones() as usize;
+                out.extend_from_slice(&self.raw[from..place(first)]);
+                from = place(after);
+                ends = ends.checked_shr(after as u32).unwrap_or(0).checked_shl(after as u32).unwrap_or(0);
             }
             return out.extend_from_slice(&self.raw[from..]);
         }
@@ -353,7 +560,7 @@ impl<'a> Lines<'a> {
             connection.any(|h| tokens(h.1).any(|t| t.eq_ignore_ascii_case(name)))
         };
         for (name, value) in headers {
-            if !hop_by_hop(name) && !(self.nominated && is_nominated(name)) {
+            if !hop_by_hop(name) && !is_out(name, value) && !(self.nominated && is_nominated(name)) {
                 write_field(name, value, out);
             }
         }
@@ -376,7 +583,7 @@ pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>>
     if !(http11 || version == b"HTTP/1.0" && !lines.chunked)
         || method.is_empty()
         // The firewall does not look behind a #.
-        || !target.iter().all(|&c| c > 0x20 && c < 0x7f && c != b'#')
+        || !target.iter().fold(true, |are_fine, &c| are_fine & (c > 0x20) & (c < 0x7f) & (c != b'#'))
         || lines.hosts > 1
         || (http11 && lines.hosts == 0)
     {
@@ -387,6 +594,76 @@ pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>>
     let upgrade = lines.upgrade.filter(|_| lines.wants_upgrade && http11);
     let expects = lines.expects && http11;
     Head::Ok(Request { method, target, version, headers, used: lines.used, keep_alive, body, expects, upgrade, lines })
+}
+
+/// Reads a head again that `Request::copy` has written, whatever protocol it came with.
+pub fn request_again<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Option<Request<'a>> {
+    let Head::Ok(lines) = Lines::read(b, fields) else { return None };
+    let mut words = lines.first.split(|&c| c == b' ');
+    let (method, target, version) = (words.next()?, words.next()?, words.next()?);
+    let body = if lines.chunked { Body::Chunked } else { Body::Length(lines.length.unwrap_or(0)) };
+    let (used, headers) = (lines.used, fields.all());
+    Some(Request { method, target, version, headers, used, keep_alive: true, body, expects: false, upgrade: None, lines })
+}
+
+/// A request whose fields came one by one, as in HTTP/2 and HTTP/3, or the status to refuse it with. The protocol has checked them.
+/// WebSocket is asked for as in HTTP/1.1 then, for which this key is used.
+pub fn request_of<'a>(
+    all: impl Iterator<Item = Field<'a>>,
+    version: &'a [u8],
+    body: Body,
+    key: &'a [u8],
+    fields: &'a mut Fields<'a>,
+) -> Result<Request<'a>, u16> {
+    let mut lines = Lines { unusual: true, ..Lines::default() };
+    let (mut method, mut target, mut upgrade) = (&b""[..], &b""[..], None);
+    for (name, value) in all {
+        match name {
+            b":method" => method = value,
+            b":path" => target = value,
+            b":protocol" => upgrade = Some(value),
+            // It is the same as this one.
+            b"host" if lines.hosts > 0 => {}
+            b":authority" | b"host" => {
+                (lines.host, lines.hosts) = (value, 1);
+                lines.names |= mark(b"host");
+                fields.push((b"host", value)).ok_or(431u16)?;
+            }
+            [b':', ..] => {}
+            _ => {
+                lines.names |= mark(name);
+                lines.expects |= name == b"expect" && value.eq_ignore_ascii_case(b"100-continue");
+                fields.push((name, value)).ok_or(431u16)?;
+            }
+        }
+    }
+    if upgrade.is_some() {
+        method = b"GET";
+        lines.names |= mark(b"sec-websocket-key");
+        fields.push((b"sec-websocket-key", key)).ok_or(431u16)?;
+    }
+    // What follows belongs to the WebSocket, not to the request.
+    let body = if upgrade.is_some() { Body::NONE } else { body };
+    let is_fine = target.first() == Some(&b'/') || target == b"*" && method == b"OPTIONS";
+    if !is_fine || !target.iter().all(|&c| c > 0x20 && c < 0x7f && c != b'#') || !method.iter().all(|&c| TOKEN[usize::from(c)]) {
+        return Err(400);
+    }
+    let expects = lines.expects;
+    Ok(Request { method, target, version, headers: fields.all(), used: 0, keep_alive: true, body, expects, upgrade, lines })
+}
+
+/// The number of an answer, out of its head.
+pub fn status_of(head: &[u8]) -> u16 {
+    head.get(9..12).and_then(number).unwrap_or(0) as u16
+}
+
+/// The header lines of a head, with or without the first line.
+pub fn lines(head: &[u8]) -> impl Iterator<Item = Field<'_>> {
+    let lines = head.split(|&c| c == b'\n').filter(|line| !line.starts_with(b"HTTP/"));
+    lines.filter_map(|line| {
+        let (name, value) = line.split_at(line.iter().position(|&c| c == b':')?);
+        Some((name, value[1..].trim_ascii()))
+    })
 }
 
 /// The path and the query of a target. A proxy can be asked with a whole address, whose host has to be the one in `Host`.
@@ -403,15 +680,40 @@ fn path<'a>(method: &[u8], target: &'a [u8], headers: &[Field]) -> Option<&'a [u
 }
 
 impl Request<'_> {
-    pub fn is_safe(&self) -> bool {
-        matches!(self.method, b"GET" | b"HEAD" | b"OPTIONS")
+    /// The name that is asked for, perhaps with a port.
+    pub fn host(&self) -> &[u8] {
+        self.lines.host
     }
 
-    /// Writes the request that goes to the application, up to the lines about its body and the empty one at the end.
-    pub fn write(&self, out: &mut Vec<u8>) {
+    /// The marks of the names of its headers.
+    pub fn names(&self) -> u64 {
+        self.lines.names
+    }
+
+    /// Writes the head as it came, with the empty line at its end, and notes where its lines are.
+    pub fn copy(&self, out: &mut Vec<u8>, places: &mut Places) {
         out.clear();
-        [self.method, b" ", self.target, b" HTTP/1.1\r\n"].iter().for_each(|part| out.extend_from_slice(part));
-        self.lines.write(self.headers, out);
+        [self.method, b" ", self.target, b" ", self.version, b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
+        places.count = self.headers.len();
+        if self.lines.unusual {
+            for ((name, value), at) in self.headers.iter().zip(&mut places.at) {
+                *at = out.len() as u16;
+                write_field(name, value, out);
+            }
+        } else {
+            let from = out.len().wrapping_sub(self.lines.raw.as_ptr() as usize);
+            for ((name, _), at) in self.headers.iter().zip(&mut places.at) {
+                *at = from.wrapping_add(name.as_ptr() as usize) as u16;
+            }
+            out.extend_from_slice(self.lines.raw);
+        }
+        places.at[places.count] = out.len() as u16;
+        out.extend_from_slice(b"\r\n");
+    }
+
+    /// Writes the headers for the application but these.
+    pub fn write(&self, without: &Names, out: &mut Vec<u8>) {
+        self.lines.write(self.headers, without.marks, |name, _| without.has(name), out);
     }
 }
 
@@ -437,17 +739,27 @@ pub fn response<'a>(b: &'a [u8], to_head: bool, fields: &'a mut Fields<'a>) -> H
 }
 
 impl Response<'_> {
+    /// The first value of a header, whose name has only small letters.
+    #[inline]
+    pub fn header<const N: usize>(&self, name: &[u8; N]) -> Option<&[u8]> {
+        self.first(name)
+    }
+
     /// Writes the head that goes to the client, up to the lines about the connection and the empty one at the end.
-    pub fn write(&self, out: &mut Vec<u8>) {
+    pub fn write(&self, without: &Dropped, is_good: bool, out: &mut Vec<u8>) {
         out.clear();
         [b"HTTP/1.1 ", &self.lines.first[9..], b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
-        self.lines.write(self.headers, out);
+        self.lines.write(self.headers, without.marks, |name, value| without.takes(name, value, is_good), out);
     }
 }
 
 pub fn reason(status: u16) -> &'static str {
     match status {
+        101 => "Switching Protocols",
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
         206 => "Partial Content",
         301 => "Moved Permanently",
         302 => "Found",
@@ -460,9 +772,19 @@ pub fn reason(status: u16) -> &'static str {
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
         408 => "Request Timeout",
+        409 => "Conflict",
+        410 => "Gone",
+        411 => "Length Required",
+        412 => "Precondition Failed",
         413 => "Content Too Large",
+        414 => "URI Too Long",
+        415 => "Unsupported Media Type",
         416 => "Range Not Satisfiable",
+        418 => "I'm a teapot",
+        421 => "Misdirected Request",
+        422 => "Unprocessable Content",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
@@ -470,16 +792,22 @@ pub fn reason(status: u16) -> &'static str {
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
+        507 => "Insufficient Storage",
         _ => "",
     }
 }
 
-/// Writes the start of an answer without a body.
-pub fn write_refusal(status: u16, location: Option<&[u8]>, out: &mut Vec<u8>) {
-    out.clear();
-    out.extend_from_slice(format!("HTTP/1.1 {status} {}\r\ncontent-length: 0\r\n", reason(status)).as_bytes());
-    if let Some(to) = location.filter(|to| is_value(to)) {
-        write_field(b"location", to, out);
+/// Whether one of the words between the commas of a list is this one.
+pub fn has_word(list: &[u8], word: &str) -> bool {
+    list.split(|&c| c == b',').any(|item| item.trim_ascii().eq_ignore_ascii_case(word.as_bytes()))
+}
+
+/// Writes the start of an answer whose body has this length.
+pub fn write_start(status: u16, length: usize, out: &mut Vec<u8>) {
+    let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason(status));
+    // Whoever gets one of these knows that there is no body.
+    if !matches!(status, 204 | 304) {
+        let _ = write!(out, "content-length: {length}\r\n");
     }
 }
 
@@ -573,8 +901,9 @@ mod tests {
     fn req(s: &str) -> Option<String> {
         let (mut out, mut fields) = (Vec::new(), Fields::new());
         let Head::Ok(r) = request(s.as_bytes(), &mut fields) else { return None };
-        r.write(&mut out);
-        Some(String::from_utf8(out).unwrap() + "\r\n")
+        r.write(&Names::default(), &mut out);
+        let line = [r.method, r.target].map(|part| String::from_utf8_lossy(part).into_owned()).join(" ");
+        Some(format!("{line} HTTP/1.1\r\n{}\r\n", String::from_utf8(out).unwrap()))
     }
 
     #[test]
@@ -619,8 +948,16 @@ mod tests {
             for at in [0, 1, 15, 16, 62, 63, 64, 99] {
                 let mut bytes = [b'x'; 100];
                 bytes[at] = c;
-                let found: Vec<usize> = Controls { bytes: &bytes, block: 0, found: 0, next: 0 }.collect();
-                assert_eq!(found, if is_control(c) { vec![at] } else { vec![] }, "{c} at {at}");
+                let expected = if !is_control(c) || c == b'\r' && at == 99 { Head::Partial } else { Head::Bad };
+                assert_eq!(Ends::new(&bytes).after(0), expected, "{c} at {at}");
+                if at < 99 {
+                    (bytes[at], bytes[at + 1]) = (b'\r', b'\n');
+                    let mut ends = Ends::new(&bytes);
+                    assert_eq!((ends.after(0), ends.after(at + 2)), (Head::Ok(at), Head::Partial), "at {at}");
+                    // A second one right behind it is another end, and not the rest of this one.
+                    bytes[at + 1] = b'\r';
+                    assert_eq!(Ends::new(&bytes).after(0), Head::Bad);
+                }
             }
         }
     }

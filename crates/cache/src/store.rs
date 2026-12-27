@@ -1,0 +1,429 @@
+use crate::fill::{Fill, Job};
+use crate::room::{Budget, Room};
+use crate::settings::millis;
+use crate::shard::{Changes, Id, Look, Note, Oldest, Shard};
+use crate::stored::Stored;
+use crate::vary::{self, Form};
+use crate::wait::{End, Fetching, Ticket};
+use crate::{Settings, Stale, rules};
+use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
+
+/// The oldest page is looked for in so many parts. In a small store these are all parts.
+const SAMPLES: usize = 8;
+
+/// The memory of answers. A clone is the same store.
+#[derive(Clone)]
+pub struct Store(Arc<Inner>);
+
+pub struct Inner {
+    pub budget: Arc<Budget>,
+    idle: AtomicU64,
+    page_limit: AtomicU64,
+    mixer: RandomState,
+    parts: Box<[Part]>,
+    changes: Box<[Arc<Changes>]>,
+    lanes: Box<[Lane]>,
+    hand: AtomicUsize,
+    serial: AtomicU64,
+}
+
+/// On cache lines of its own, so that threads in different parts do not slow each other down.
+#[repr(align(128))]
+pub struct Part(RwLock<Shard>);
+
+/// Each thread counts in its own lane, for the same reason.
+#[repr(align(128))]
+#[derive(Default)]
+pub struct Lane {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    pub stale: AtomicU64,
+}
+
+const LANES: usize = 64;
+static THREADS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static LANE: usize = THREADS.fetch_add(1, Relaxed) % LANES;
+}
+
+/// A request, as the store has to see it.
+pub struct Ask<'a> {
+    pub method: &'a str,
+    pub key: &'a [u8],
+    /// Its header lines, `name: value\r\n` each.
+    pub head: &'a [u8],
+    pub settings: &'a Arc<Settings>,
+}
+
+/// What to do for a request. The application is always asked with GET, also for a visitor who sent HEAD, so that the
+/// whole page can be kept.
+pub enum Found {
+    /// Send it.
+    Fresh(Arc<Stored>),
+    /// Old, but good enough while somebody else fetches a new one. Send it.
+    Stale(Arc<Stored>),
+    /// Old. Ask the application whether it changed since, with `old.etag()` and `old.last_modified()`.
+    /// If `usable` is set, the visitor may have the old page right now.
+    Renew { old: Arc<Stored>, usable: bool, fill: Fill },
+    /// Not there. Fetch it, and show the answer to the fill.
+    Fetch(Fill),
+    /// Not there, and somebody fetches it. Wait for `Settings::together` at most, then go to the application alone.
+    Wait(Ticket),
+}
+
+/// For the operator, since the start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Numbers {
+    pub hits: u64,
+    /// The application was asked.
+    pub misses: u64,
+    /// Old pages that were sent because no new one was there.
+    pub stale: u64,
+    pub bytes: u64,
+    pub pages: u64,
+}
+
+/// A request that `find` could not answer at once.
+pub struct Errand {
+    pub store: Arc<Inner>,
+    pub settings: Arc<Settings>,
+    pub key: Arc<[u8]>,
+    pub number: u64,
+    pub head: Box<[u8]>,
+}
+
+/// What is known about a page that is fetched now.
+struct Task {
+    form: u64,
+    old: Option<Arc<Stored>>,
+    regular: bool,
+    /// The last answer for it could not be kept.
+    alone: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum How {
+    First,
+    /// Only a page that is fetched now will do.
+    New,
+    /// It has waited, and was counted before.
+    Again,
+    /// It has waited in vain.
+    Alone,
+}
+
+/// So many parts share the work, so that those who want something seldom wait for each other.
+fn parts_for(bytes: u64) -> usize {
+    (bytes >> 20).clamp(1, 256).next_power_of_two() as usize
+}
+
+impl Store {
+    /// Never takes more than `bytes`, all together, and forgets what nobody has asked for within `idle`.
+    pub fn new(bytes: u64, idle: Duration) -> Self {
+        Self::with_page_limit(bytes, idle, bytes / 8)
+    }
+
+    /// Pages that take more than `page` are not kept.
+    pub fn with_page_limit(bytes: u64, idle: Duration, page: u64) -> Self {
+        let parts = parts_for(bytes);
+        let notes = (bytes as usize / parts / 4096).clamp(64, 1 << 16) / 4 * 4;
+        let budget = Budget::new(bytes);
+        let changes: Box<[_]> = (0..parts).map(|_| Arc::<Changes>::default()).collect();
+        let all = changes.iter().map(|changes| Part(RwLock::new(Shard::new(budget.clone(), changes.clone(), notes)))).collect();
+        let lanes = (0..LANES).map(|_| Lane::default()).collect();
+        // The tables of the store itself. Never given back.
+        std::mem::forget(budget.take(((size_of::<Part>() + notes * size_of::<Note>()) * parts + LANES * size_of::<Lane>()) as u64));
+        let (hand, serial) = (AtomicUsize::new(0), AtomicU64::new(0));
+        let (idle, page_limit, mixer) = (AtomicU64::new(millis(idle)), AtomicU64::new(page), RandomState::new());
+        Self(Arc::new(Inner { budget, idle, page_limit, mixer, parts: all, changes, lanes, hand, serial }))
+    }
+
+    /// Whether it works well with so many bytes too. What it finds its pages with was made for those that it had first.
+    pub fn suits(&self, bytes: u64) -> bool {
+        parts_for(bytes) <= self.0.parts.len() * 8
+    }
+
+    /// From now on the store has these limits. If it becomes smaller, the oldest pages go.
+    pub fn resize(&self, bytes: u64, idle: Duration, now: u64) {
+        self.0.budget.change(bytes);
+        self.0.idle.store(millis(idle), Relaxed);
+        self.0.page_limit.store(bytes / 8, Relaxed);
+        drop(self.0.make_room(0, now));
+    }
+
+    pub(crate) fn number(&self, key: &[u8]) -> u64 {
+        self.0.mixer.hash_one(key)
+    }
+
+    /// Another number than before: something has changed in the part that holds this key.
+    pub(crate) fn changes(&self, number: u64) -> u64 {
+        self.0.changes[self.0.place(number)].0.load(Acquire)
+    }
+
+    pub(crate) fn count_hit(&self) {
+        self.0.lane().hits.fetch_add(1, Relaxed);
+    }
+
+    /// The one question for every request.
+    pub fn find(&self, ask: &Ask, now: u64) -> Found {
+        if !matches!(ask.method, "GET" | "HEAD") {
+            return Found::Fetch(Fill::nothing());
+        }
+        let (number, mut form) = (self.0.mixer.hash_one(ask.key), Form::default());
+        let new = ask.settings.obey_visitor && rules::wants_new(ask.head);
+        if !new && let Some(page) = self.0.fresh(number, ask.key, ask.head, &mut form, now) {
+            return Found::Fresh(page);
+        }
+        self.errand(ask, number).decide(form, if new { How::New } else { How::First }, now)
+    }
+
+    /// For a request that must not be answered from the store. The answer is kept all the same.
+    pub fn pass(&self, ask: &Ask, now: u64) -> Fill {
+        if !matches!(ask.method, "GET" | "HEAD") {
+            return Fill::nothing();
+        }
+        let errand = self.errand(ask, self.0.mixer.hash_one(ask.key));
+        let mut shard = self.0.part(errand.number).write();
+        let alone = shard.note(errand.number, now, errand.store.idle()).alone;
+        errand.start(&mut shard, Task { form: 0, old: None, regular: false, alone }, now)
+    }
+
+    fn errand(&self, ask: &Ask, number: u64) -> Errand {
+        Errand { store: self.0.clone(), settings: ask.settings.clone(), key: ask.key.into(), number, head: ask.head.into() }
+    }
+
+    /// Room for something that is made of a page, such as a smaller form. Old pages go if there is not enough.
+    pub fn room(&self, bytes: u64, now: u64) -> Option<Room> {
+        self.0.make_room(bytes, now)
+    }
+
+    /// Forgets a page in all its forms. An answer that is on its way is not kept either: it may be from before.
+    /// Gives the number of forms.
+    pub fn purge(&self, key: &[u8]) -> usize {
+        let number = self.0.mixer.hash_one(key);
+        self.0.part(number).purge(|_| vec![number], |other| other == key)
+    }
+
+    /// The same for all keys that begin like this.
+    pub fn purge_beginning(&self, beginning: &[u8]) -> usize {
+        let fits = |key: &[u8]| key.starts_with(beginning);
+        self.0.parts.iter().map(|part| part.purge(|shard| shard.matching(fits), fits)).sum()
+    }
+
+    pub fn purge_all(&self) -> usize {
+        self.purge_beginning(b"")
+    }
+
+    /// Frees the memory of pages nobody has asked for within `idle`. The server calls it every few seconds.
+    pub fn sweep(&self, now: u64) {
+        let before = now.saturating_sub(self.0.idle());
+        for part in &self.0.parts {
+            let mut more = true;
+            while more {
+                let mut gone = Vec::new();
+                more = part.write().sweep(before, &mut gone);
+            }
+        }
+    }
+
+    pub fn numbers(&self) -> Numbers {
+        let mut sum = Numbers { bytes: self.0.budget.used(), ..Numbers::default() };
+        for lane in &self.0.lanes {
+            sum.hits += lane.hits.load(Relaxed);
+            sum.misses += lane.misses.load(Relaxed);
+            sum.stale += lane.stale.load(Relaxed);
+        }
+        sum.pages = self.0.parts.iter().map(|part| part.read().pages).sum();
+        sum
+    }
+}
+
+impl Part {
+    fn read(&self) -> RwLockReadGuard<'_, Shard> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn write(&self) -> RwLockWriteGuard<'_, Shard> {
+        self.0.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The page that should go first. The lock is free now and then while many pages are put in order.
+    fn oldest(&self, regular: bool, now: u64) -> Option<(u64, Id)> {
+        loop {
+            match self.write().oldest(regular, now) {
+                Oldest::Page(used, id) => return Some((used, id)),
+                Oldest::Nothing => return None,
+                Oldest::NotSorted => {}
+            }
+        }
+    }
+
+    fn purge(&self, find: impl Fn(&Shard) -> Vec<u64>, fits: impl Fn(&[u8]) -> bool) -> usize {
+        let stopped = self.write().stop(|_, fetching| fits(&fetching.key));
+        // The long search holds the lock only for reading.
+        let numbers = find(&self.read());
+        let mut count = 0;
+        for some in numbers.chunks(32) {
+            let mut gone = Vec::new();
+            let mut shard = self.write();
+            some.iter().for_each(|number| shard.forget(*number, &mut gone));
+            drop(shard);
+            count += gone.len();
+        }
+        stopped.iter().for_each(|fetching| fetching.finish(End::GivenUp));
+        count
+    }
+}
+
+impl Inner {
+    /// Other bits than the table inside uses.
+    fn place(&self, number: u64) -> usize {
+        (number >> 40) as usize & (self.parts.len() - 1)
+    }
+
+    pub fn part(&self, number: u64) -> &Part {
+        &self.parts[self.place(number)]
+    }
+
+    pub fn lane(&self) -> &Lane {
+        &self.lanes[LANE.with(|lane| *lane)]
+    }
+
+    pub fn numbered(&self, mut form: Form) -> Form {
+        form.number = if form.names.is_some() { self.mixer.hash_one(&form.text) } else { 0 };
+        form
+    }
+
+    fn form(&self, names: Option<Arc<[u8]>>, head: &[u8]) -> Form {
+        let text = names.as_deref().map(|names| vary::text(names, head)).unwrap_or_default();
+        self.numbered(Form { names, text, number: 0 })
+    }
+
+    /// The usual case. Leaves the form of this request behind for the others.
+    fn fresh(&self, number: u64, key: &[u8], head: &[u8], form: &mut Form, now: u64) -> Option<Arc<Stored>> {
+        let part = self.part(number);
+        for _ in 0..3 {
+            let shard = part.read();
+            let names = match shard.look(number, key, form) {
+                Look::Page(page) if page.stored.is_fresh(now) && !page.is_idle(now, self.idle()) => {
+                    page.touch(now);
+                    let stored = page.stored.clone();
+                    drop(shard);
+                    self.lane().hits.fetch_add(1, Relaxed);
+                    return Some(stored);
+                }
+                Look::Varies(names) => names.clone(),
+                _ => return None,
+            };
+            // Reading the head of the request takes longer than the look, so it is done without the lock.
+            drop(shard);
+            *form = self.form(names, head);
+        }
+        None
+    }
+
+    pub fn idle(&self) -> u64 {
+        self.idle.load(Relaxed)
+    }
+
+    pub fn page_limit(&self) -> u64 {
+        self.page_limit.load(Relaxed)
+    }
+
+    /// Pushes out old pages until there is room. None: what is left is in use, or not enough.
+    pub fn make_room(&self, bytes: u64, now: u64) -> Option<Room> {
+        loop {
+            if let Some(room) = self.budget.take(bytes) {
+                return Some(room);
+            }
+            // Newcomers have a tenth of the store. So a robot that reads every page once cannot push out the regulars.
+            let limit = self.budget.limit();
+            let crowded = self.budget.newcomers.load(Relaxed) > limit / 10;
+            if bytes > limit || !(self.push_out(!crowded, now) || self.push_out(crowded, now)) {
+                return None;
+            }
+        }
+    }
+
+    /// False: there is no page of this kind that could go.
+    fn push_out(&self, regular: bool, now: u64) -> bool {
+        let start = self.hand.fetch_add(1, Relaxed);
+        let parts = (0..self.parts.len()).map(|step| &self.parts[start.wrapping_add(step) & (self.parts.len() - 1)]);
+        let found = parts.filter_map(|part| Some((part.oldest(regular, now)?, part))).take(SAMPLES);
+        let Some(((_, id), part)) = found.min_by_key(|((used, _), _)| *used) else { return false };
+        let gone = part.write().push_out(id);
+        // If another thread was faster, there may be room now.
+        drop(gone);
+        true
+    }
+}
+
+impl Errand {
+    pub fn again(self, alone: bool, now: u64) -> Found {
+        let mut form = Form::default();
+        match self.store.fresh(self.number, &self.key, &self.head, &mut form, now) {
+            Some(page) => Found::Fresh(page),
+            None => self.decide(form, if alone { How::Alone } else { How::Again }, now),
+        }
+    }
+
+    fn decide(self, mut form: Form, how: How, now: u64) -> Found {
+        let store = self.store.clone();
+        let part = store.part(self.number);
+        let mut shard = part.write();
+        if let Look::Varies(names) = shard.look(self.number, &self.key, &form) {
+            form = store.form(names.clone(), &self.head);
+        }
+        let old = match shard.look(self.number, &self.key, &form) {
+            Look::Page(page) if !page.is_idle(now, store.idle()) => {
+                page.touch(now);
+                Some(page.stored.clone())
+            }
+            _ => None,
+        };
+        if let Some(page) = old.as_ref().filter(|page| how != How::New && page.is_fresh(now)) {
+            store.lane().hits.fetch_add(1, Relaxed);
+            return Found::Fresh(page.clone());
+        }
+        let note = shard.note(self.number, now, store.idle());
+        if old.is_none() && matches!(how, How::First | How::New) {
+            note.count = note.count.saturating_add(1);
+        }
+        let (count, noted) = (u32::from(note.count), note.alone);
+        let alone = noted || how == How::Alone;
+        let together = self.settings.together.map(millis);
+        let running = shard.running((self.number, form.number));
+        let running = running.filter(|fetching| now.saturating_sub(fetching.since) < together.unwrap_or(u64::MAX)).cloned();
+        let usable = old.as_ref().filter(|old| how != How::New && old.good_enough(Stale::Updating, &self.settings, now));
+        if let (Some(old), Some(_)) = (usable, &running) {
+            store.lane().stale.fetch_add(1, Relaxed);
+            return Found::Stale(old.clone());
+        }
+        if let Some(fetching) = running.filter(|_| together.is_some() && !alone) {
+            drop(shard);
+            return Found::Wait(Ticket::new(self, fetching));
+        }
+        store.lane().misses.fetch_add(1, Relaxed);
+        let uses = self.settings.uses.min(u16::MAX.into());
+        if old.is_none() && count < uses {
+            return Found::Fetch(Fill::nothing());
+        }
+        let (usable, regular) = (usable.is_some(), count > uses);
+        let fill = self.start(&mut shard, Task { form: form.number, old: old.clone(), regular, alone: noted }, now);
+        match old {
+            Some(old) => Found::Renew { old, usable, fill },
+            None => Found::Fetch(fill),
+        }
+    }
+
+    fn start(self, shard: &mut Shard, task: Task, now: u64) -> Fill {
+        let Task { form, old, regular, alone } = task;
+        let place = (self.number, form, self.store.serial.fetch_add(1, Relaxed));
+        let fetching = Fetching::new(self.key.clone(), now);
+        shard.fetching.insert(place, fetching.clone());
+        Fill::new(Job { errand: self, place, fetching, old, regular, alone, draft: None })
+    }
+}

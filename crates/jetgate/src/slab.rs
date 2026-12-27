@@ -22,6 +22,11 @@ impl<T> Slab<T> {
         Some(item)
     }
 
+    /// The numbers of all that is there.
+    pub fn numbers(&self) -> impl Iterator<Item = u32> {
+        self.items.iter().zip(0..).filter_map(|(item, i)| item.is_some().then_some(i))
+    }
+
     pub fn get_mut(&mut self, i: u32) -> Option<&mut T> {
         self.items.get_mut(i as usize)?.as_mut()
     }

@@ -276,8 +276,15 @@ fn request(r: &mut Random) -> Sent {
 fn send(f: &Firewall, w: &mut Worker, t: &mut Inspection, s: &Sent) -> String {
     let headers: Vec<(&[u8], &[u8])> = s.header.iter().map(|h| (&b"H"[..], h.as_bytes())).collect();
     let address = "192.0.2.1:1234".parse().unwrap();
-    let request =
-        Request { method: b"GET", target: s.target.as_bytes(), protocol: b"HTTP/1.1", headers: &headers, client: address, server: address };
+    let request = Request {
+        method: b"GET",
+        target: s.target.as_bytes(),
+        protocol: b"HTTP/1.1",
+        headers: &headers,
+        client: address,
+        server: address,
+        watch: false,
+    };
     let mut all = String::new();
     for phase in 1..=s.last {
         let verdict = match phase {

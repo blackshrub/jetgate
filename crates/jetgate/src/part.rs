@@ -1,9 +1,10 @@
 //! Bytes on their way, wherever they lie.
 use crate::{buffers::Lent, runtime};
 use std::{
+    collections::VecDeque,
     mem,
     ops::{Deref, DerefMut},
-    sync::Arc,
+    rc::Rc,
 };
 
 /// Memory to write into. It is used again after it is dropped.
@@ -12,6 +13,12 @@ pub struct Text(Vec<u8>);
 impl Text {
     pub fn new() -> Self {
         Self(runtime::spare_text())
+    }
+}
+
+impl Default for Text {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -46,8 +53,7 @@ enum Place {
     Text(Text),
     Lent(Lent),
     Fixed(&'static [u8]),
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the cache"))]
-    Shared(Arc<[u8]>),
+    Shared(Rc<dyn AsRef<[u8]>>),
 }
 
 /// Some bytes, and what keeps them where they are.
@@ -68,9 +74,10 @@ impl Part {
         Self { place: Place::Fixed(bytes), from: 0, to: bytes.len() }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the cache"))]
-    pub fn shared(bytes: Arc<[u8]>, from: usize, to: usize) -> Self {
-        Self { from, to: to.min(bytes.len()), place: Place::Shared(bytes) }
+    /// A part of something that others use too.
+    pub fn shared(bytes: Rc<dyn AsRef<[u8]>>, from: usize, to: usize) -> Self {
+        let to = to.min((*bytes).as_ref().len());
+        Self { from: from.min(to), to, place: Place::Shared(bytes) }
     }
 
     /// Leaves out the first bytes.
@@ -99,6 +106,16 @@ impl Part {
         text.extend_from_slice(bytes);
         text.extend_from_slice(self);
         *self = text.into();
+    }
+
+    /// Whether it lies somewhere else in any case, so that it costs no memory of its own.
+    pub fn is_shared(&self) -> bool {
+        matches!(self.place, Place::Shared(_) | Place::Fixed(_))
+    }
+
+    /// Whether it lies in a buffer that all connections of the worker share.
+    pub fn is_lent(&self) -> bool {
+        matches!(self.place, Place::Lent(_))
     }
 
     /// Whether this much can be put right before the bytes without moving them.
@@ -167,9 +184,57 @@ impl Deref for Part {
             Place::Text(text) => &text[..],
             Place::Lent(lent) => lent.bytes(),
             Place::Fixed(bytes) => bytes,
-            Place::Shared(bytes) => bytes,
+            Place::Shared(bytes) => (**bytes).as_ref(),
         };
         &all[self.from..self.to]
+    }
+}
+
+/// What waits for somebody, in the order in which it came.
+///
+/// The library of the system keeps pieces of this size for whoever needs some next. A long one would get new pages from the kernel each time.
+#[derive(Default)]
+pub struct Pieces(VecDeque<Part>);
+
+impl Pieces {
+    const SIZE: usize = 64 * 1024;
+
+    /// Adds a part at the end. Others can use the buffer that it came in again.
+    pub fn add(&mut self, part: Part) {
+        if part.is_empty() {
+            return;
+        }
+        if part.is_shared() {
+            return self.0.push_back(part);
+        }
+        // Each of many small ones would need more room than there is in it.
+        if let Some(last) = self.0.back_mut()
+            && matches!(last.place, Place::Text(_))
+            && last.len() + part.len() <= Self::SIZE
+        {
+            return last.append(&part);
+        }
+        // After the first one, more follow.
+        let mut text = Vec::with_capacity(if self.is_empty() { part.len() } else { Self::SIZE.max(part.len()) });
+        text.extend_from_slice(&part);
+        self.0.push_back(Text::from(text).into());
+    }
+
+    pub fn next(&mut self) -> Option<Part> {
+        self.0.pop_front()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.iter().map(|part| &**part)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// How many bytes there are.
+    pub fn size(&self) -> usize {
+        self.iter().map(<[u8]>::len).sum()
     }
 }
 
@@ -179,7 +244,7 @@ mod tests {
 
     #[test]
     fn splits_and_joins() {
-        let bytes: Arc<[u8]> = Arc::from(&b"0123456789"[..]);
+        let bytes = Rc::new(b"0123456789");
         for part in [Part::fixed(b"0123456789"), Part::shared(bytes, 0, 10), Text::from(b"0123456789".to_vec()).into()] {
             let (mut first, mut second) = part.split(4);
             assert_eq!((&*first, &*second), (&b"0123"[..], &b"456789"[..]));
@@ -189,5 +254,22 @@ mod tests {
             second.prepend(b"cd");
             assert_eq!((&*first, &*second), (&b"0123ab"[..], &b"cd567"[..]));
         }
+    }
+
+    #[test]
+    fn pieces_come_out_as_they_went_in() {
+        let mut pieces = Pieces::default();
+        let all: Vec<u8> = (0..300_000u32).map(|n| (n / 7) as u8).collect();
+        for (n, part) in all.chunks(9_000).enumerate() {
+            let shared = n % 11 == 5;
+            pieces.add(if shared { Part::shared(Rc::new(part.to_vec()), 0, part.len()) } else { Text::from(part.to_vec()).into() });
+        }
+        assert_eq!(pieces.size(), all.len());
+        assert!(pieces.iter().count() < 12 && pieces.iter().all(|piece| piece.len() <= Pieces::SIZE), "small ones are put together");
+        let mut came = Vec::new();
+        while let Some(part) = pieces.next() {
+            came.extend_from_slice(&part);
+        }
+        assert!(came == all && pieces.is_empty());
     }
 }

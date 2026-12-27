@@ -54,14 +54,19 @@ values! {
     "peer" Peer "The address that the connection comes from.",
     "forwarded-for" ForwardedFor "The header X-Forwarded-For with this visitor added.",
     "user" User "Who has logged in.",
-    "server.address" ServerAddress "The address that the visitor reached.",
-    "port" ServerPort "The port that the visitor reached.",
+    "signed" Signed "1 if the link has the signature that the line signed asks for, 0 if its time is over, otherwise nothing.",
+    "signed.until" SignedUntil "Until when the link is good, as it says itself.",
+    "server.address" ServerAddress "The address of this server that the connection came to.",
+    "port" ServerPort "Its port.",
+    "front.address" FrontAddress "The address that the visitor reached. It is that of the server in front, if that one says so.",
+    "front.port" FrontPort "Its port.",
     "server.name" ServerName "The name of this machine.",
     "site" Site "The first name of the site.",
     "file" File "The file that belongs to the path.",
     "script" Script "The PHP script in the path.",
     "script.rest" ScriptRest "What follows the script in the path.",
     "root" Root "The folder of the site.",
+    "root.real" RealRoot "The same, once all links in it are followed.",
     "status" Status "The number of the answer.",
     "sent" Sent "How many bytes were sent.",
     "sent.body" SentBody "The same without the head.",
@@ -71,7 +76,7 @@ values! {
     "time.unix" TimeUnix "Seconds since 1970, with thousandths.",
     "connection" Connection "The number of the connection.",
     "connection.requests" ConnectionRequests "How many requests came on it.",
-    "app" App "The address of the application as it was written.",
+    "app" App "The application as the block names it: an address, or a group.",
     "app.port" AppPort "Its port.",
     "app.address" AppAddress "The address that the request was sent to.",
     "app.status" AppStatus "The number of the application's answer.",
@@ -83,7 +88,8 @@ values! {
     "tls" Tls "TLSv1.3, or nothing.",
     "tls.cipher" TlsCipher "The cipher.",
     "tls.name" TlsName "The name that the visitor gave in TLS.",
-    "tls.group" TlsGroup "The group of the key exchange.",
+    "tls.group" TlsGroup "The key exchange, such as X25519MLKEM768.",
+    "tls.quantum" TlsQuantum "yes if the key exchange is safe from quantum computers, otherwise no.",
     "tls.resumed" TlsResumed "r for a session that goes on, otherwise a dot.",
     "tls.early" TlsEarly "1 if the request came with the first bytes.",
     "tls.client" TlsClient "Whether the certificate of the visitor was good.",
@@ -96,6 +102,16 @@ values! {
     "version" Version "The version of jetgate.",
     "process" Process "The number of the process.",
 }
+
+/// Those that go on with a name or are a number, each with an example.
+pub const NAMED_VALUES: &[(&str, &str)] = &[
+    ("header.user-agent", "A header of the request."),
+    ("cookie.session", "A cookie. Its name is written exactly as it is."),
+    ("query.page", "A field of the query. Its name is written exactly as it is."),
+    ("answer.content-type", "A header of the answer."),
+    ("app.header.content-type", "A header of the application's answer."),
+    ("1", "What the first group of the pattern has matched, and so on up to {9}."),
+];
 
 /// Finds the value that a name stands for. `known` gives those that the configuration has made itself.
 pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value> {
@@ -185,6 +201,16 @@ impl Text {
         self.0.is_empty()
     }
 
+    /// Whether a slash is written at its end, whatever is filled in before.
+    pub fn ends_with_slash(&self) -> bool {
+        matches!(self.0.last(), Some(Piece::Fixed(text)) if text.ends_with('/'))
+    }
+
+    /// Whether it fills in what the groups of a pattern have found.
+    pub fn has_parts(&self) -> bool {
+        self.values().any(|value| matches!(value, Value::Group(_)))
+    }
+
     pub fn values(&self) -> impl Iterator<Item = &Value> {
         self.0.iter().filter_map(|piece| if let Piece::Value(value) = piece { Some(value) } else { None })
     }
@@ -247,6 +273,13 @@ impl fmt::Debug for Text {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn examples_are_values() {
+        for (name, _) in NAMED_VALUES {
+            assert!(value(name, &|_| None).is_some(), "{name}");
+        }
+    }
 
     #[test]
     fn reads_what_is_to_be_filled_in() {

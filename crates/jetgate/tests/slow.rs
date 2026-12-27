@@ -1,0 +1,422 @@
+//! Checks that an application is free for others while a visitor is slow.
+mod common;
+
+use common::{authority::*, forms::open, origin::*, *};
+use rustls::{ClientConnection, StreamOwned};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+
+/// A visitor who has asked for something, and does not read yet.
+fn visitor(server: &Server, target: &str, more: &str) -> TcpStream {
+    let mut stream = server.connect();
+    hold_little(&stream, libc::SO_RCVBUF);
+    stream.write_all(request(target, &format!("{more}Connection: close\r\n")).as_bytes()).unwrap();
+    stream
+}
+
+fn rest(mut stream: impl Read) -> Vec<u8> {
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    parts(&answer).1
+}
+
+/// Time enough for the server to notice that nobody reads.
+fn wait() {
+    thread::sleep(Duration::from_millis(1500));
+}
+
+#[test]
+fn an_application_does_not_wait_for_a_visitor() {
+    let (origin, notes) = large_answers();
+    for (kind, lines, has_ring) in [("ring", "", true), ("epoll", "", false), ("finish", "app-finishes on", true)] {
+        let server = Server::begin(
+            &format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp {}\nbuffer answers 100MB\n{lines}\n}}", origin.address),
+            &[],
+            has_ring,
+        );
+        for path in ["length", "chunks"] {
+            let target = format!("/{path}/{kind}");
+            let stream = visitor(&server, &target, "");
+            notes.wait(&format!("{target} is done"));
+            assert!(rest(stream) == body(LARGE), "{target}");
+        }
+    }
+}
+
+#[test]
+fn a_page_that_is_too_large_for_the_store_waits_too() {
+    let (origin, notes) = large_answers();
+    let lines = format!("app {}\ncache in pages\ncache 1m\nbuffer answers 100MB", origin.address);
+    let server = Server::with(&format!("cache-store pages 1MB\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &[]);
+    for path in ["/length", "/chunks"] {
+        let stream = visitor(&server, path, "");
+        notes.wait(&format!("{path} is done"));
+        assert!(rest(stream) == body(LARGE), "{path}");
+    }
+}
+
+#[test]
+fn an_encrypted_answer_does_not_hold_it_up_either() {
+    let (origin, notes) = large_answers();
+    let server = two_sites(&format!("app {}\nbuffer answers 100MB\n", origin.address), "", &[], true);
+    for path in ["length", "chunks"] {
+        let stream = server.connect();
+        hold_little(&stream, libc::SO_RCVBUF);
+        let name = "site.test".to_owned().try_into().unwrap();
+        let mut stream = StreamOwned::new(ClientConnection::new(client(false, false), name).unwrap(), stream);
+        write!(stream, "GET /{path} HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n").unwrap();
+        notes.wait(&format!("/{path} is done"));
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        assert!(parts(&answer).1 == body(LARGE), "{path}");
+    }
+}
+
+#[test]
+fn it_waits_if_that_is_wanted() {
+    let (origin, notes) = large_answers();
+    let config = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\napp {0}\n/off/* {{\nbuffer answers off\n}}\n/much/* {{\nbuffer answers 100MB\n}}\n}}",
+        origin.address
+    );
+    let server = Server::with(&config, &[]);
+    let wanted = [
+        // Only one megabyte waits in memory if nothing is said.
+        ("/length", "", false),
+        ("/chunks", "", false),
+        ("/off/length", "", false),
+        ("/off/chunks", "", false),
+        // The application knows more about this answer.
+        ("/much/chunks/1", "X-Lines: X-Accel-Buffering: no\r\n", false),
+        ("/much/length/1", "X-Lines: X-Accel-Buffering: No\r\n", false),
+        ("/much/chunks/2", "X-Lines: Content-Type: text/event-stream; charset=utf-8\r\n", false),
+        ("/much/chunks/3", "X-Lines: X-Accel-Buffering: yes\r\n", true),
+    ];
+    let visitors: Vec<TcpStream> = wanted.iter().map(|(target, more, _)| visitor(&server, target, more)).collect();
+    wanted.iter().filter(|(.., is_done)| *is_done).for_each(|(target, ..)| notes.wait(&format!("{target} is done")));
+    wait();
+    for (target, _, is_done) in wanted {
+        assert_eq!(notes.has(&format!("{target} is done")), is_done, "{target}");
+    }
+    let wanted = body(LARGE);
+    for (number, stream) in visitors.into_iter().enumerate() {
+        assert!(rest(stream) == wanted, "answer {number}");
+    }
+}
+
+#[test]
+fn nothing_gets_lost_on_the_way_through_a_file() {
+    let (origin, _) = large_answers();
+    // The file is full again and again.
+    let server = Server::answering(&format!("app {}\nbuffer answers 3MB", origin.address), None);
+    let wanted = body(LARGE);
+    thread::scope(|scope| {
+        for path in ["/length", "/chunks"] {
+            let (server, wanted) = (&server, &wanted);
+            scope.spawn(move || {
+                let mut stream = visitor(server, path, "");
+                let mut answer = Vec::new();
+                let mut piece = vec![0; 700_000];
+                // Sometimes the visitor is faster than the application, and sometimes slower.
+                for turn in 0.. {
+                    if turn % 7 == 0 {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    match stream.read(&mut piece).unwrap() {
+                        0 => break,
+                        count => answer.extend_from_slice(&piece[..count]),
+                    }
+                }
+                assert!(parts(&answer).1 == *wanted, "{path}");
+            });
+        }
+    });
+}
+
+#[test]
+fn answers_that_get_smaller_wait_too() {
+    let text = "All that this application says has been said before. ".repeat(200_000);
+    let notes = Notes::default();
+    let (all, whole) = (notes.clone(), text.clone());
+    let origin = Origin::new(move |_, _, stream| {
+        hold_little(stream, libc::SO_SNDBUF);
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Accel-Buffering: yes\r\nConnection: close\r\n\r\n");
+        // It says a random number with each line, so that not much is left out.
+        let mut seed = 1u32;
+        for line in whole.as_bytes().chunks(53) {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            if stream.write_all(&[line, format!("{seed:x}\n").as_bytes()].concat()).is_err() {
+                return;
+            }
+        }
+        all.add("done");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    });
+    let server = Server::answering(&format!("app {}\nbuffer answers 100MB", origin.address), None);
+    let stream = visitor(&server, "/", "Accept-Encoding: zstd\r\n");
+    notes.wait("done");
+    let answer = open("zstd", &rest(stream));
+    let lines: Vec<&str> = std::str::from_utf8(&answer).unwrap().lines().collect();
+    assert!(lines.len() == 200_000 && lines.iter().all(|line| line.starts_with("All that this application")), "{}", lines.len());
+}
+
+#[test]
+fn without_a_folder_it_goes_on_as_the_visitor_wants() {
+    let (origin, notes) = large_answers();
+    let config = |folder: &str| {
+        let lines = format!("app {}\nbuffer answers 100MB\nbuffer requests unlimited", origin.address);
+        format!("temporary-files {folder}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}")
+    };
+    let server = Server::with(&config("nowhere"), &[]);
+    for path in ["/length", "/chunks"] {
+        let stream = visitor(&server, path, "");
+        wait();
+        assert!(!notes.has(&format!("{path} is done")), "{path}");
+        assert!(rest(stream) == body(LARGE), "{path}");
+    }
+    // At its start and with each visitor.
+    for part in ["", " (GET example.org/"] {
+        let line = format!(
+            "for a slow visitor: No such file or directory (os error 2). Applications wait instead. Another folder: temporary-files FOLDER{part}"
+        );
+        assert!(server.logged(&line), "somebody has to know");
+    }
+}
+
+#[test]
+fn whoever_leaves_holds_up_nobody() {
+    let (origin, notes) = large_answers();
+    let server = Server::answering(&format!("app {}\nbuffer answers 3MB\n/finish/* {{\napp-finishes on\n}}", origin.address), None);
+    for path in ["length", "chunks"] {
+        for (start, end) in [("/finish", "is done"), ("", "was cut off")] {
+            let target = format!("{start}/{path}");
+            let stream = visitor(&server, &target, "");
+            wait();
+            drop(stream);
+            notes.wait(&format!("{target} {end}"));
+        }
+    }
+}
+
+/// An application that says when a request has begun, and answers with what it got.
+fn listener() -> (std::net::SocketAddr, Notes) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let (address, notes) = (listener.local_addr().unwrap(), Notes::default());
+    let all = notes.clone();
+    thread::spawn(move || {
+        for (n, stream) in listener.incoming().enumerate() {
+            let (mut stream, all) = (stream.unwrap(), all.clone());
+            all.add(&format!("connection {}", n + 1));
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                loop {
+                    let mut head = String::new();
+                    while !head.ends_with("\r\n\r\n") {
+                        if !matches!(reader.read_line(&mut head), Ok(1..)) {
+                            return;
+                        }
+                    }
+                    all.add(&format!("{} has begun", target(&head)));
+                    let Ok(body) = content(&head, &mut reader) else { return };
+                    let is_right = body == common::body(body.len());
+                    let kind = if head.to_lowercase().contains("transfer-encoding: chunked") { "chunked" } else { "with a length" };
+                    reply(&mut stream, 200, "", format!("{} bytes {kind}, {is_right}", body.len()).as_bytes());
+                }
+            });
+        }
+    });
+    (address, notes)
+}
+
+/// Sends the head and half of a body, waits until the test says so, and sends the rest.
+fn upload(server: &Server, target: &str, size: usize, has_length: bool, between: impl FnOnce()) -> String {
+    let body = body(size);
+    let (line, body) = match has_length {
+        true => (format!("Content-Length: {size}"), body),
+        false => ("Transfer-Encoding: chunked".to_owned(), chunked(&body, 50_000)),
+    };
+    let mut stream = server.connect();
+    let head = format!("POST {target} HTTP/1.1\r\nHost: example.org\r\nContent-Type: a/b\r\nConnection: close\r\n{line}\r\n\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    let (first, second) = body.split_at(body.len() / 2);
+    stream.write_all(first).unwrap();
+    between();
+    stream.write_all(second).unwrap();
+    String::from_utf8(rest(stream)).unwrap()
+}
+
+#[test]
+fn an_application_gets_a_request_once_it_is_whole() {
+    let (address, notes) = listener();
+    let lines = "/off/* {\nbuffer requests off\n}\n/some/* {\nbuffer requests 2MB\n}\n/all/* {\nbuffer requests unlimited\n}";
+    for has_ring in [true, false] {
+        let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp {address}\n{lines}\n}}");
+        let server = Server::begin(&config, &[], has_ring);
+        for (path, size, has_length, is_held) in [
+            // Without a word about it: up to 1 MB if the length is known.
+            ("/usual", 900_000, true, true),
+            ("/usual", 3_000_000, true, false),
+            ("/usual", 900_000, false, false),
+            ("/off", 900_000, true, false),
+            ("/off", 900_000, false, false),
+            ("/some", 1_900_000, true, true),
+            ("/some", 1_900_000, false, true),
+            ("/some", 9_000_000, true, false),
+            ("/all", 20_000_000, true, true),
+            ("/all", 20_000_000, false, true),
+        ] {
+            let target = format!("{path}/{size}/{has_length}/{has_ring}");
+            let has_begun = format!("{target} has begun");
+            let answer = upload(&server, &target, size, has_length, || match is_held {
+                true => {
+                    thread::sleep(Duration::from_millis(300));
+                    assert!(!notes.has(&has_begun), "{target}");
+                }
+                false => notes.wait(&has_begun),
+            });
+            let kind = if has_length || is_held { "with a length" } else { "chunked" };
+            assert_eq!(answer, format!("{size} bytes {kind}, true"), "{target}");
+        }
+        // Half of it is more than what is held, so the rest follows as it comes.
+        let answer = upload(&server, &format!("/some/more/{has_ring}"), 9_000_000, false, || {
+            notes.wait(&format!("/some/more/{has_ring} has begun"));
+        });
+        assert_eq!(answer, "9000000 bytes chunked, true");
+    }
+}
+
+/// Sends one body after the other through the same connection, some of them with a request right behind them.
+fn many_uploads(stream: impl Read + Write, sizes: &[usize]) {
+    let mut stream = BufReader::new(stream);
+    for (n, &size) in sizes.iter().enumerate() {
+        let (body, is_chunked, has_more) = (body(size), n % 3 == 1, n % 2 == 1);
+        let line = if is_chunked { "Transfer-Encoding: chunked".to_owned() } else { format!("Content-Length: {size}") };
+        let head = format!("POST /{size} HTTP/1.1\r\nHost: site.test\r\nContent-Type: a/b\r\n{line}\r\n\r\n");
+        let mut all = [head.as_bytes(), &if is_chunked { chunked(&body, 30_011) } else { body }].concat();
+        if has_more {
+            all.extend_from_slice(b"GET /next HTTP/1.1\r\nHost: site.test\r\n\r\n");
+        }
+        // Not all of it is there at once.
+        for part in all.chunks(77_003) {
+            stream.get_mut().write_all(part).unwrap();
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (status, said) = next_answer(&mut stream);
+        let said = String::from_utf8(said).unwrap();
+        assert!(status == 200 && said.starts_with(&format!("{size} bytes ")) && said.ends_with(", true"), "{size}: {status} {said}");
+        if has_more {
+            assert_eq!(next_answer(&mut stream), (200, b"0 bytes with a length, true".to_vec()), "behind {size}");
+        }
+    }
+}
+
+#[test]
+fn bodies_arrive_as_they_were_sent() {
+    // Around the sizes where something changes: the buffers, how it is held, and where.
+    let sizes = [1, 8_191, 8_192, 8_193, 65_535, 65_537, 131_071, 131_072, 131_073, 300_000, 1_048_575, 1_048_576, 1_048_577, 3_000_000];
+    let backwards: Vec<usize> = sizes.iter().rev().copied().collect();
+    for (lines, has_ring) in
+        [("", true), ("buffer requests off", true), ("buffer requests unlimited", true), ("buffer requests unlimited", false)]
+    {
+        let (address, notes) = listener();
+        let encrypted = two_sites(&format!("app {address}\n{lines}"), "", &[], has_ring);
+        let plain = Server::begin(&format!("site.test {{\nlisten 127.0.0.1:0\nrules off\napp {address}\n{lines}\n}}"), &[], has_ring);
+        for sizes in [&sizes[..], &backwards] {
+            many_uploads(plain.connect(), sizes);
+            let name = "site.test".to_owned().try_into().unwrap();
+            many_uploads(StreamOwned::new(ClientConnection::new(client(false, false), name).unwrap(), encrypted.connect()), sizes);
+        }
+        // Two servers with two workers each have at most one for each of them, because one request follows the other.
+        assert!(!notes.has("connection 5"), "the connections of the application are used again: {lines}");
+    }
+}
+
+#[test]
+fn bodies_that_the_rules_have_seen_arrive_too() {
+    let (address, _notes) = listener();
+    let rules = "SecRuleEngine On\nSecRequestBodyAccess On\nSecRequestBodyLimit 200000\nSecRequestBodyLimitAction ProcessPartial\n\
+                 SecRule REQUEST_BODY \"@contains attack\" \"id:1,phase:2,deny,status:403\"";
+    let config = format!("site.test {{\nlisten 127.0.0.1:0\nrules own.conf\napp {address}\n}}");
+    let server = Server::with(&config, &[("own.conf", rules)]);
+    many_uploads(server.connect(), &[100, 9_000, 131_072, 150_000, 199_999, 200_000, 200_001, 900_000, 2_000_000]);
+}
+
+#[test]
+fn an_upload_that_no_file_takes_goes_on_as_it_comes() {
+    let (address, notes) = listener();
+    let lines = format!("app {address}\nbuffer requests unlimited");
+    let server = Server::with(&format!("temporary-files nowhere\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &[]);
+    for has_length in [true, false] {
+        let target = format!("/{has_length}");
+        let answer = upload(&server, &target, 9_000_000, has_length, || notes.wait(&format!("{target} has begun")));
+        assert_eq!(answer, format!("9000000 bytes {}, true", if has_length { "with a length" } else { "chunked" }));
+    }
+    assert!(server.logged("No such file or directory"));
+}
+
+#[test]
+fn an_answer_may_come_before_a_body_from_a_file_has_left() {
+    // It answers as soon as it has the head, and reads no more.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sender, told) = mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            hold_little(&stream, libc::SO_RCVBUF);
+            let mut head = [0; 1000];
+            assert!(stream.read(&mut head).unwrap() > 0);
+            let _ = stream.write_all(b"HTTP/1.1 403 No\r\nContent-Length: 5\r\nConnection: close\r\n\r\nNever");
+            sender.send(()).unwrap();
+            // It stays open for a while, as many do.
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
+    let server = Server::answering(&format!("app {address}\nbuffer requests unlimited\ntimeout app-send 3s"), None);
+    let mut stream = server.connect();
+    let head = format!("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: a/b\r\nConnection: close\r\nContent-Length: {LARGE}\r\n\r\n");
+    stream.write_all(&[head.as_bytes(), &body(LARGE)].concat()).unwrap();
+    told.recv_timeout(Duration::from_secs(10)).unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    assert_eq!(parts(&answer), (403, b"Never".to_vec()));
+}
+
+#[test]
+fn files_have_no_names_and_are_gone_with_their_visitors() {
+    let (origin, notes) = large_answers();
+    let lines = format!("app {}\nbuffer answers 100MB", origin.address);
+    let server =
+        Server::with(&format!("temporary-files files\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &[("files/a.txt", "")]);
+    let folder = fs::canonicalize(server.folder.join("files")).unwrap();
+    // The server gives up its rights. It says at its start that it cannot make files there, and how that can be changed.
+    // SAFETY: the call takes nothing.
+    if unsafe { libc::geteuid() } == 0 {
+        assert!(server.logged(" may not write there. Applications wait instead. Let it with: chown "));
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
+        let (is_fine, said) = server.say("reload");
+        assert!(is_fine && !said.contains("may not write"), "{said}");
+    }
+    // The numbers of the open files that lie in the folder.
+    let open = || {
+        let all = fs::read_dir(format!("/proc/{}/fd", server.number)).unwrap();
+        all.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok()).filter(|path| path.starts_with(&folder)).count()
+    };
+    let stream = visitor(&server, "/chunks", "");
+    notes.wait("/chunks is done");
+    assert_eq!(open(), 1);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "only the file that was there");
+    drop(stream);
+    let start = std::time::Instant::now();
+    while open() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10), "the file is still open");
+        thread::sleep(Duration::from_millis(10));
+    }
+}

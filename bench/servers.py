@@ -20,15 +20,19 @@ def program(name, path):
     return [os.environ.get(name.upper(), "")] if os.environ.get(name.upper()) else [found] if (found := shutil.which(name)) else None
 
 
+#: Without folders of its own, an nginx or Angie takes over those that are built into it, and whoever it runs as becomes their owner. A
+#: server that is at work on this machine with the same folders could not write there any more.
+TEMPORARY = " ".join(f"{kind}_temp_path {kind};" for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
+
+
 def nginx_family(command, s):
-    temporary = " ".join(f"{kind}_temp_path {kind};" for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
     forward = 'proxy_pass http://application; proxy_http_version 1.1; proxy_set_header Connection "";'
     load = f"load_module {s.module};" if s.rules else ""
     guard = f"modsecurity on; modsecurity_rules_file {s.rules};" if s.rules else ""
     (s.folder / "nginx.conf").write_text(
         f"{load} user root; worker_processes {s.workers}; daemon off; pid nginx.pid; error_log error.log crit;\n"
         "worker_rlimit_nofile 65536; events { worker_connections 16384; }\n"
-        f"http {{ {temporary} access_log off; sendfile on; tcp_nopush on; keepalive_requests 1000000000;\n"
+        f"http {{ {TEMPORARY} access_log off; sendfile on; tcp_nopush on; keepalive_requests 1000000000;\n"
         "open_file_cache max=1000 inactive=60s;\n"
         f"upstream application {{ server 127.0.0.1:{s.application}; keepalive 256; keepalive_requests 1000000000; }}\n"
         f"server {{ listen 127.0.0.1:{s.port} reuseport backlog=4096; {guard} location / {{ {forward} }}\n"

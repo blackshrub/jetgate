@@ -6,6 +6,25 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false }
+cache = { path = "../cache" }
+certificates = { path = "../certificates" }
+compress = { path = "../compress" }
+config = { path = "../config" }
+fastcgi = { path = "../fastcgi" }
 firewall = { path = "../firewall" }
 io-uring = "0.7.17"
 libc = "0.2"
+protocols = { path = "../http", package = "http" }
+tls = { path = "../tls" }
+
+[dev-dependencies]
+brotli-decompressor = { version = "5", default-features = false, features = ["std"] }
+miniz_oxide = { version = "0.9", features = ["std"] }
+quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+zstd-safe = { version = "8", default-features = false, features = ["std"] }
+
+[lints.rust]
+# bench/learn.py builds with it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(learning)"] }

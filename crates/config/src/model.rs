@@ -4,13 +4,26 @@ use crate::{
     tree::At,
     value::{Piece, Text, Value},
 };
-use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 #[derive(Default)]
 pub struct Config {
     pub workers: Option<usize>,
     /// Who the server becomes once it has opened its ports.
     pub user: Option<(String, Option<String>)>,
+    /// Where the number of the process is written for scripts.
+    pub pid_file: Option<PathBuf>,
+    /// How long the last answers may take when the server ends.
+    pub finish: Option<Duration>,
+    /// Where files are made for what does not fit into memory.
+    pub temporary: Option<PathBuf>,
     pub listeners: Vec<Listener>,
     pub sites: Vec<Site>,
     pub groups: Vec<Group>,
@@ -21,11 +34,13 @@ pub struct Config {
     pub slots: Vec<String>,
     pub formats: Vec<(String, Text)>,
     pub logs: Vec<LogFile>,
-    /// Every set of rules that is used. The first one is what the server brings with it.
+    /// Every set of rules that a block uses.
     pub rules: Vec<RuleSet>,
     pub caches: Vec<CacheStore>,
     pub issuers: Vec<Issuer>,
     pub dns: Vec<IpAddr>,
+    /// How many blocks there are.
+    pub areas: usize,
 }
 
 /// An address where clients come in.
@@ -48,6 +63,17 @@ pub struct Hosts {
     pub starts: Vec<(String, Target)>,
     pub patterns: Vec<(Pattern, Target)>,
     pub other: Option<Target>,
+    pub first: Option<Target>,
+}
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Self::Ip(ip, port) => write!(f, "{}", SocketAddr::new(*ip, *port)),
+            Self::Name(name, port) => write!(f, "{name}:{port}"),
+            Self::Unix(path) => write!(f, "unix:{}", path.display()),
+        }
+    }
 }
 
 /// The number of a site, and whether this port only sends people to HTTPS.
@@ -58,13 +84,18 @@ pub struct Target {
 }
 
 impl Hosts {
-    /// The site for a name in small letters.
-    /// Some site of this port, if there is one.
+    /// The site that speaks for this port as long as nobody has said a name.
     pub fn any(&self) -> Option<Target> {
-        let listed = self.exact.values().next().or_else(|| self.ends.first().or(self.starts.first()).map(|(_, target)| target));
-        listed.or_else(|| self.patterns.first().map(|(_, target)| target)).or(self.other.as_ref()).copied()
+        self.other.or(self.first)
     }
 
+    /// All that a name can lead to.
+    pub fn all(&self) -> impl Iterator<Item = Target> {
+        let named = self.exact.values().chain(self.ends.iter().chain(&self.starts).map(|(_, target)| target));
+        named.chain(self.patterns.iter().map(|(_, target)| target)).chain(&self.other).chain(&self.first).copied()
+    }
+
+    /// The site for a name in small letters.
     pub fn find(&self, host: &str) -> Option<Target> {
         if let Some(&target) = self.exact.get(host) {
             return Some(target);
@@ -97,21 +128,38 @@ pub struct Site {
     pub area: Arc<Area>,
     /// Blocks that are only called by others.
     pub named: HashMap<String, Arc<Area>>,
+    /// Those of its names of which it fills in what they have found.
+    pub patterns: Vec<Pattern>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Tls {
+    /// Where the certificate was named.
+    pub at: At,
     pub certificate: Certificate,
     pub oldest: Version,
     pub newest: Version,
     pub ciphers: Vec<String>,
+    /// Only visitors whose key exchange holds against a quantum computer get in.
+    pub quantum_safe: bool,
+    /// Visitors may come with HTTP/3.
+    pub http3: bool,
     /// Who has to have signed the certificates of clients, and whether every client needs one.
     pub clients: Option<(PathBuf, bool)>,
 }
 
 impl Default for Tls {
     fn default() -> Self {
-        Self { certificate: Certificate::None, oldest: Version::V12, newest: Version::V13, ciphers: Vec::new(), clients: None }
+        Self {
+            at: At::default(),
+            certificate: Certificate::None,
+            oldest: Version::V12,
+            newest: Version::V13,
+            ciphers: Vec::new(),
+            quantum_safe: false,
+            http3: true,
+            clients: None,
+        }
     }
 }
 
@@ -126,8 +174,8 @@ pub enum Certificate {
     /// None was asked for.
     #[default]
     None,
-    /// Ordered from this issuer, for these names.
-    Automatic { issuer: usize, names: Vec<String> },
+    /// Ordered from this issuer, for these names. Pairs of chain and key that are there already are used until a new one is due.
+    Automatic { issuer: usize, names: Vec<String>, files: Vec<(PathBuf, PathBuf)> },
     /// Pairs of chain and key.
     Files(Vec<(PathBuf, PathBuf)>),
 }
@@ -145,6 +193,8 @@ pub struct Issuer {
 #[derive(Debug, Clone)]
 pub struct Area {
     pub at: At,
+    /// No other block of the configuration has the same.
+    pub number: usize,
     /// Its first words, for people.
     pub title: String,
     pub settings: Settings,
@@ -156,6 +206,8 @@ pub struct Area {
     /// The longest first. The last word says whether it is taken before any pattern.
     pub starts: Vec<(Vec<u8>, usize, bool)>,
     pub patterns: Vec<(Pattern, usize)>,
+    /// It fills in parts that a pattern has found, or a block below does.
+    pub keeps_parts: bool,
 }
 
 /// Who answers.
@@ -166,12 +218,21 @@ pub enum Answer {
     /// The folder is in the settings.
     Files,
     App(App),
-    Fcgi(Fcgi),
     Respond(Respond),
     /// The numbers of the server, for people or for Prometheus.
     Metrics {
         short: bool,
     },
+    Purge(TakeOut),
+}
+
+/// Takes the pages with this key out of a store, or with a star at its end all whose keys begin so.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakeOut {
+    pub store: usize,
+    pub key: Text,
+    /// The number of the answer if there were none.
+    pub missing: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -189,17 +250,19 @@ pub struct App {
     pub tls: bool,
     /// The path the application gets. Without it, it gets the client's.
     pub path: Option<NewPath>,
+    /// It speaks FastCGI instead of HTTP.
+    pub fcgi: Option<Box<Fcgi>>,
 }
 
 /// Where requests are sent.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum To {
     Group(usize),
     /// Known only when the request is.
     Text(Text),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NewPath {
     /// The first bytes of the path are replaced.
     Start {
@@ -209,16 +272,36 @@ pub enum NewPath {
     Whole(Text),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Fcgi {
-    pub to: To,
     /// What stands for a folder.
     pub index: Option<Text>,
     /// Finds the script and what follows it in a path.
     pub split: Option<Pattern>,
     /// Where the application sees the folder, if that is another place.
     pub root: Option<Text>,
+    /// The whole path lies below that place, also what the block leaves out.
+    pub is_whole: bool,
+    /// A script that is not there is not asked for.
+    pub is_checked: bool,
+    /// Its connections stay open for the next request.
+    pub keeps: bool,
     pub params: Vec<(String, Text, bool)>,
+}
+
+impl Answer {
+    /// The application, if it speaks FastCGI.
+    pub fn fcgi(&self) -> Option<&Fcgi> {
+        if let Self::App(app) = self { app.fcgi.as_deref() } else { None }
+    }
+}
+
+impl Area {
+    /// The application of this block that speaks FastCGI.
+    pub fn fcgi(&self) -> Option<&Fcgi> {
+        let other = || if let Some((_, Otherwise::Answer(answer))) = &self.settings.tries { answer.fcgi() } else { None };
+        self.answer.fcgi().or_else(other)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,6 +321,24 @@ pub struct Group {
     /// How many idle connections each worker keeps.
     pub keep: usize,
     pub keep_time: Duration,
+    pub check: Option<Check>,
+}
+
+/// How the server finds out by itself whether the members of a group are well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// What it asks for. Without a path, a connection is enough.
+    pub path: Option<String>,
+    pub every: Duration,
+    /// How long an answer may take.
+    pub within: Duration,
+    /// The answers that are good, each from the first to the last status. None: from 200 to 399.
+    pub statuses: Vec<(u16, u16)>,
+    /// The name that it asks for, if it is not the address.
+    pub host: Option<String>,
+    /// So many checks in a row have to go wrong until a member is left out, and so many have to pass until it is back.
+    pub fails: u32,
+    pub passes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -330,6 +431,53 @@ pub struct Map {
     pub other: Text,
 }
 
+impl Map {
+    /// The value that belongs to this one, and the pattern that has found it.
+    pub fn find(&self, value: &[u8]) -> (&Text, Option<&Pattern>) {
+        if let Some(number) = self.listed(value) {
+            return (&self.values[number], None);
+        }
+        let found = self.patterns.iter().find(|(pattern, _)| pattern.is_match(value));
+        found.map_or((&self.other, None), |(pattern, number)| (&self.values[*number], Some(pattern)))
+    }
+
+    /// The number of the value if this one is listed without a pattern.
+    fn listed(&self, value: &[u8]) -> Option<usize> {
+        if !self.nets.is_empty() {
+            let address = std::str::from_utf8(value).ok()?.parse().ok()?;
+            return self.nets.iter().find(|(net, _)| net.holds(address)).map(|&(_, number)| number);
+        }
+        if !self.shares.is_empty() {
+            let share = u64::from(share(value));
+            return self.shares.iter().find(|&&(end, _)| share < end).map(|&(_, number)| number);
+        }
+        let small = value.to_ascii_lowercase();
+        let end = || self.ends.iter().find(|(end, _)| small.ends_with(end)).map(|&(_, number)| number);
+        let start = || self.starts.iter().find(|(start, _)| small.starts_with(start)).map(|&(_, number)| number);
+        self.exact.get(&small).copied().or_else(end).or_else(start)
+    }
+}
+
+/// Where a value lies among all, evenly spread. It is the one that nginx takes, so everybody stays in the part where they were.
+fn share(value: &[u8]) -> u32 {
+    const MIX: u32 = 0x5bd1_e995;
+    let mut hash = value.len() as u32;
+    let mut words = value.chunks_exact(4);
+    for word in &mut words {
+        let mut k = u32::from_le_bytes([word[0], word[1], word[2], word[3]]).wrapping_mul(MIX);
+        k ^= k >> 24;
+        hash = hash.wrapping_mul(MIX) ^ k.wrapping_mul(MIX);
+    }
+    let rest = words.remainder();
+    if !rest.is_empty() {
+        hash ^= rest.iter().rev().fold(0, |all, &c| all << 8 | u32::from(c));
+        hash = hash.wrapping_mul(MIX);
+    }
+    hash ^= hash >> 13;
+    hash = hash.wrapping_mul(MIX);
+    hash ^ hash >> 15
+}
+
 /// A range of addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Net {
@@ -393,18 +541,24 @@ pub struct Settings {
     pub type_of_others: String,
     /// Bytes in a second, for each answer. Zero: as fast as it goes.
     pub speed: u64,
+    pub replace: Vec<Replace>,
 
     // Files.
     pub root: Option<Folder>,
     pub index: Vec<Text>,
     /// What is looked for, and what is done if nothing is there.
     pub tries: Option<(Vec<Text>, Otherwise)>,
+    /// What is looked for is a folder only if it ends with a slash, and nobody may see a folder without an index.
+    pub like_nginx: bool,
     pub list: bool,
+    /// Whether files may be links, and below which folder that counts. Nothing: below that of the site.
+    pub links: Links,
+    pub links_from: Option<Text>,
 
     // Who may do what.
+    pub signed: Option<Signed>,
     pub access: Access,
     pub login: Option<Login>,
-    /// The path that is asked whether a request may pass.
     pub ask: Option<Ask>,
     /// One of the three above is enough.
     pub any: bool,
@@ -433,6 +587,12 @@ pub struct Settings {
     pub redirects: Vec<(Text, Text)>,
     pub redirects_as_usual: bool,
     pub cache: Cache,
+    pub copies: Vec<CopyTo>,
+    /// It finishes what it has begun, also once the visitor has left.
+    pub app_finishes: bool,
+    /// What `held_request` and `ahead` say, if somebody has written it down.
+    pub hold_requests: Option<u64>,
+    pub hold_answers: Option<u64>,
 
     pub times: Times,
     pub logs: Vec<(usize, Option<Text>)>,
@@ -451,6 +611,38 @@ pub enum Change {
     Set(Text),
     Add(Text),
     Remove,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Links {
+    #[default]
+    Followed,
+    /// Only if the link and what it leads to belong to the same user.
+    OfOneOwner,
+    Refused,
+}
+
+/// Links that this server lets in only with the right signature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Signed {
+    /// The signature in the link, and behind a comma until when it is good.
+    pub signature: Text,
+    /// What has to be signed.
+    pub of: Text,
+    pub is_md5: bool,
+    /// Nobody is kept out: `{signed}` says how it is, and the steps of the configuration decide.
+    pub lets_pass: bool,
+}
+
+/// A text in answers that another one takes the place of. Small and capital letters are the same.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replace {
+    pub from: Text,
+    pub to: Text,
+    /// Only the first one in an answer.
+    pub is_once: bool,
+    /// The types of answers in small letters, or `*`.
+    pub types: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -484,9 +676,12 @@ pub struct Compress {
     pub zstd: Option<u8>,
     /// Shorter answers stay as they are.
     pub least: usize,
+    /// More types than those that are texts anyway, in small letters.
     pub types: Vec<String>,
     /// Files that lie there already, as `style.css.br`.
     pub ready_made: bool,
+    /// Whether the server finds out what answers have in common, so that only what is new gets compressed.
+    pub learn: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -501,18 +696,46 @@ pub enum Expires {
 pub type Access = Vec<(bool, Option<Net>)>;
 
 /// Rules that a request has to pass.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct RuleSet {
     /// Those that the server brings with it.
     pub built_in: bool,
     pub files: Vec<PathBuf>,
+    /// The first line that asks for them.
+    pub at: At,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+impl PartialEq for RuleSet {
+    /// They are the same wherever they are written.
+    fn eq(&self, other: &Self) -> bool {
+        (self.built_in, &self.files) == (other.built_in, &other.files)
+    }
+}
+
+/// Somebody who gets a request beside the one who answers it.
+#[derive(Debug, Clone)]
+pub enum Beside {
+    /// Whoever answers this path of the site.
+    Path(Text),
+    /// An application, in a block that says how it is asked.
+    App(Arc<Area>),
+}
+
+/// Who is asked whether a request may pass.
+#[derive(Debug, Clone)]
 pub struct Ask {
-    pub path: Text,
+    pub who: Beside,
     /// What is kept from the answer.
     pub sets: Vec<(usize, Text)>,
+    /// A no is only a number, as with nginx. Otherwise the visitor gets all of the answer, for example the way to a login.
+    pub is_short: bool,
+}
+
+/// Who gets a copy of each request.
+#[derive(Debug, Clone)]
+pub struct CopyTo {
+    pub who: Beside,
+    pub with_body: bool,
 }
 
 /// How the certificate of an application is checked.
@@ -522,6 +745,32 @@ pub enum Checked {
     No,
     ByKnown,
     ByFile(PathBuf),
+}
+
+/// The head of a request may be this long: its first line and all its headers. It is the same for every version of HTTP, so that a page
+/// does not depend on it.
+pub const REQUEST_HEAD: usize = 32 << 10;
+
+/// What an application says to the server in front of it, and about the software that it runs on. That is nothing for visitors, and
+/// useful for whoever looks for a version with a known hole.
+pub const USUALLY_HIDDEN: [&str; 12] = [
+    "server",
+    "x-accel-buffering",
+    "x-accel-charset",
+    "x-accel-expires",
+    "x-accel-limit-rate",
+    "x-accel-redirect",
+    "x-aspnet-version",
+    "x-aspnetmvc-version",
+    "x-generator",
+    "x-pad",
+    "x-powered-by",
+    // How long it has thought, which can give away what it has found.
+    "x-runtime",
+];
+
+pub fn usually_hidden() -> Vec<String> {
+    USUALLY_HIDDEN.map(str::to_owned).to_vec()
 }
 
 /// What an application is told about a visitor. The connection comes from this server, so it could not know otherwise.
@@ -578,6 +827,18 @@ pub struct Cache {
     pub ignore: Vec<String>,
     /// Kept only once it was asked for so often.
     pub uses: u32,
+    pub purge: Option<Purge>,
+}
+
+/// Who may take a page out by asking for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Purge {
+    /// These addresses with the method PURGE. None is everybody.
+    pub from: Vec<Option<Net>>,
+    /// Every request for which one of these holds.
+    pub when: Vec<Text>,
+    /// The number of the answer if there was no page.
+    pub missing: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -619,7 +880,7 @@ impl Default for Times {
 
 impl Default for Compress {
     fn default() -> Self {
-        Self { gzip: Some(5), brotli: Some(5), zstd: Some(3), least: 1000, types: Vec::new(), ready_made: true }
+        Self { gzip: Some(5), brotli: Some(5), zstd: Some(3), least: 1000, types: Vec::new(), ready_made: true, learn: true }
     }
 }
 
@@ -645,7 +906,16 @@ impl Default for Cache {
             together,
             ignore: Vec::new(),
             uses: 1,
+            purge: None,
         }
+    }
+}
+
+impl Settings {
+    /// The blocks of those who get a request beside the one who answers it.
+    pub fn beside(&self) -> impl Iterator<Item = &Arc<Area>> {
+        let asked = self.ask.iter().map(|ask| &ask.who);
+        asked.chain(self.copies.iter().map(|copy| &copy.who)).filter_map(|who| if let Beside::App(area) = who { Some(area) } else { None })
     }
 }
 
@@ -661,13 +931,22 @@ impl Default for Settings {
             types: Arc::default(),
             type_of_others: "application/octet-stream".to_owned(),
             speed: 0,
+            replace: Vec::new(),
             root: None,
             index: Vec::new(),
             tries: None,
+            like_nginx: false,
             list: false,
+            links: Links::Followed,
+            links_from: None,
+            signed: None,
             access: Vec::new(),
             login: None,
             ask: None,
+            copies: Vec::new(),
+            app_finishes: false,
+            hold_requests: None,
+            hold_answers: None,
             any: false,
             other_methods: None,
             internal: false,
@@ -681,7 +960,7 @@ impl Default for Settings {
             app_headers: usual_app_headers(),
             app_certificate: Checked::No,
             app_name: None,
-            hidden: Vec::new(),
+            hidden: usually_hidden(),
             retry: Retry::default(),
             redirects: Vec::new(),
             redirects_as_usual: true,
@@ -692,12 +971,38 @@ impl Default for Settings {
     }
 }
 
+/// So much of a request or of an answer waits in memory for a slow visitor.
+pub const IN_MEMORY: u64 = 1 << 20;
+
+impl Settings {
+    /// An application gets a request once all of its body is here, up to this size. A script can do nothing before that. Others may
+    /// want to answer while a body comes in that nobody knows the length of.
+    pub fn held_request(&self, is_script: bool, has_length: bool) -> u64 {
+        self.hold_requests.unwrap_or(match (is_script || self.like_nginx, has_length) {
+            (true, _) => u64::MAX,
+            (false, true) => IN_MEMORY,
+            (false, false) => 0,
+        })
+    }
+
+    /// So much of an answer is taken off the application's hands if the visitor is slow.
+    pub fn ahead(&self) -> u64 {
+        self.hold_answers.unwrap_or(if self.like_nginx { 1 << 30 } else { IN_MEMORY })
+    }
+}
+
 impl Site {
     /// The innermost block that answers a path, or the site itself.
     pub fn find(&self, path: &[u8]) -> &Arc<Area> {
+        self.find_by(path, |_| {})
+    }
+
+    /// The same. `each` gets the patterns that have led there, if somebody wants to know what they have found.
+    pub fn find_by<'a>(&'a self, path: &[u8], mut each: impl FnMut(&'a Pattern)) -> &'a Arc<Area> {
         let mut area = &self.area;
-        while let Some(below) = area.find(path) {
+        while let Some((below, pattern)) = area.find(path) {
             area = below;
+            pattern.filter(|pattern| below.keeps_parts || !pattern.names().is_empty()).into_iter().for_each(&mut each);
         }
         area
     }
@@ -710,6 +1015,7 @@ impl Site {
         while at < all.len() {
             let area: &Arc<Area> = all[at];
             all.extend(&area.below);
+            all.extend(area.settings.beside());
             at += 1;
         }
         all
@@ -717,16 +1023,18 @@ impl Site {
 }
 
 impl Area {
-    /// The block below this one that answers a path, if there is one.
-    pub fn find(&self, path: &[u8]) -> Option<&Arc<Self>> {
+    /// The block below this one that answers a path, if there is one, and its pattern if it has one.
+    fn find(&self, path: &[u8]) -> Option<(&Arc<Self>, Option<&Pattern>)> {
         if let Some(&number) = self.exact.get(path) {
-            return Some(&self.below[number]);
+            return Some((&self.below[number], None));
         }
         let start = self.starts.iter().find(|(start, ..)| path.starts_with(start));
         if let Some(&(_, number, true)) = start {
-            return Some(&self.below[number]);
+            return Some((&self.below[number], None));
         }
-        let pattern = self.patterns.iter().find(|(pattern, _)| pattern.is_match(path)).map(|&(_, number)| number);
-        pattern.or(start.map(|&(_, number, _)| number)).map(|number| &self.below[number])
+        if let Some((pattern, number)) = self.patterns.iter().find(|(pattern, _)| pattern.is_match(path)) {
+            return Some((&self.below[*number], Some(pattern)));
+        }
+        start.map(|&(_, number, _)| (&self.below[number], None))
     }
 }

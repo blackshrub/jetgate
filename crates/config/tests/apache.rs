@@ -2,7 +2,7 @@
 use config::{
     apache,
     load::load,
-    report::{Checked, Kind, check},
+    report::{Checked, Kind, check, check_with},
     tree::{Sources, write},
 };
 use std::{env, fs, path::PathBuf};
@@ -460,7 +460,7 @@ fn headers_that_cannot_be_translated_say_what_to_write() {
         )],
     );
     assert_eq!(
-        checked.report(&folder, false).replace(&format!("{}/", folder.display()), ""),
+        checked.report(&folder, false).replace(&format!("{}/", folder.display()), "").replace(&*folder.to_string_lossy(), "FOLDER"),
         "httpd.conf:5:5: \"Header always edit Set-Cookie ^(.*)$ $1;Secure\" changes a part of Set-Cookie, and jetgate only sets or removes a whole header\n  \
          5 |     Header always edit Set-Cookie ^(.*)$ $1;Secure\n    |     ^^^^^^\n  \
          Write the whole value with \"set\", or let the application send Set-Cookie the way you want it.\n\n\
@@ -480,8 +480,20 @@ fn headers_that_cannot_be_translated_say_what_to_write() {
          11 |     AddType application/x-httpd-php .php\n     |     ^^^^^^^\n  \
          Take the line out, and write the way to PHP into the site in our own language: php /run/php/php-fpm.sock\n\n\
          6 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
-         Change the lines above, then look again with: jetgate check\n"
+         Change the lines above, then look again with: jetgate check FOLDER\n"
     );
+}
+
+/// Apache has no "-g", so what stands behind it is in our language, and a mistake there is answered in it.
+#[test]
+fn lines_of_the_command_line_beside_a_file_of_apache_are_ours() {
+    let path = env::temp_dir().join(format!("jetgate-apache-given-{}.conf", std::process::id()));
+    fs::write(&path, site("")).unwrap();
+    let (good, wrong) = (check_with(&path, "workers 2"), check_with(&path, "worker 2"));
+    fs::remove_file(&path).unwrap();
+    assert!(good.is_fine() && write(&good.lines).starts_with("workers 2\n"), "{}", good.report(&path, false));
+    let said = wrong.report(&path, false);
+    assert!(said.starts_with("-g:1:1: ") && said.contains("workers 2") && !said.contains("Does Apache"), "{said}");
 }
 
 /// A site in /var/www with these lines.

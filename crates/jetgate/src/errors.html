@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="color-scheme" content="light dark">
+<title>{title}</title>
+<style>
+:root{--ink:#16181d;--quiet:#5a6170;--paper:#fff}
+@media(prefers-color-scheme:dark){:root{--ink:#eceef2;--quiet:#9ba2af;--paper:#121417}}
+body{box-sizing:border-box;min-height:100vh;min-height:100svh;margin:0;padding:clamp(24px,6vw,5rem) max(clamp(24px,6vw,5rem),50vw - 36rem);display:grid;grid-template-rows:1fr auto;gap:2rem;background:var(--paper);color:var(--ink);font:1.125rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+main{align-self:center;max-width:36rem}
+h1{margin:0 0 1.25rem;font-size:clamp(1.5rem,1.1rem + 4.5vw,3.5rem);font-weight:650;line-height:1.08;letter-spacing:-.025em;text-wrap:balance}
+p{margin:0;max-width:32rem;text-wrap:pretty}
+a{display:inline-block;margin:1.4rem -.6rem 0;padding:.6rem;color:inherit;font-weight:600;text-underline-offset:.25em}
+a:hover{text-decoration-thickness:.13em}
+footer{color:var(--quiet);font-size:1rem}
+</style>
+<main><h1>{what}</h1><p>{now}</p>{link}</main>
+<footer>Error {number}</footer>

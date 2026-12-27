@@ -2,6 +2,10 @@
   <source media="(max-width: 600px)" srcset="docs/banner-phone.svg">
   <img src="docs/banner.svg" width="100%" alt="Everyone else hits the wall. jetgate, the fastest web server with its security on.">
 </picture>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/board-phone.svg">
+  <img src="docs/board.svg" width="100%" alt="Post-quantum encryption, on by default. The complete OWASP rules, always on. HTTP/2, 147 of 147 tests. TLS 1.3, no OpenSSL needed. WebSocket, over HTTP/2 and HTTP/3 too. nginx files, read as they are. HTTP/3, without a switch.">
+</picture>
 
 # jetgate: the fastest web server with its security on
 
@@ -11,12 +15,12 @@ Switch the OWASP rules on, and nine of the ten other web servers we tested lose 
 **jetgate answers 31,763. That is 49 times nginx, 42 times Angie and 12 times the next best,** with the same rules on the same two
 processor cores.
 
+<p>
 <picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="docs/speed-dark-phone.svg">
-  <source media="(max-width: 600px)" srcset="docs/speed-light-phone.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/speed-dark.svg">
-  <img src="docs/speed-light.svg" alt="Requests per second of 15 web servers, as bars on one scale. Without a firewall jetgate reaches 88,197, Angie 56,846 and Caddy 9,942. With the same OWASP rules jetgate reaches 31,763, and none of the other ten more than 2,554. The tables below have every number.">
+  <source media="(max-width: 600px)" srcset="docs/speed-phone.svg">
+  <img src="docs/speed.svg" width="100%" alt="Requests per second of 15 web servers, as bars on one scale. Without a firewall jetgate reaches 88,197, Angie 56,846 and Caddy 9,942. With the same OWASP rules jetgate reaches 31,763, and none of the other ten more than 2,554. The tables below have every number.">
 </picture>
+</p>
 
 jetgate is one program for Linux, written in Rust. It serves your files, stands in front of your application, and reads every
 request with the complete [OWASP Core Rule Set](https://coreruleset.org), the rules that people run in ModSecurity. The check takes
@@ -97,37 +101,180 @@ visitor. As your only firewall it brings four new problems.
 
 Keep the CDN for what it does best, and check on your own server too. At 0.04 ms there is no reason left to leave the door open.
 
+## Recorded today, read tomorrow
+
+Whoever records your encrypted traffic today can keep it and wait. In March 2026 Google
+[estimated](https://research.google/blog/safeguarding-cryptocurrency-by-disclosing-quantum-vulnerabilities-responsibly/) that a
+quantum computer with fewer than 500,000 qubits breaks a 256-bit elliptic curve in a few minutes. Earlier estimates needed about twenty
+times as many. TLS has relied on such curves for years. Nobody has that machine yet. On the day somebody does, everything recorded before
+can be read.
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/quantum-phone.svg">
+  <img src="docs/quantum.svg" width="100%" alt="Two connections, recorded today and opened by a quantum computer tomorrow. The first has one lock, X25519, as before: it is open, and everything can be read. The second has two locks, X25519 and ML-KEM-768: one opens, the other stays shut. That is jetgate.">
+</picture>
+</p>
+
+**jetgate puts a second lock on the connection, and you do not have to know about it.** It agrees on the key in two ways at once: with
+the curve X25519, as before, and with ML-KEM-768, [the standard of NIST](https://csrc.nist.gov/pubs/fips/203/final) against quantum
+computers. Whoever wants to read along has to break both.
+
+- **Your visitors are ready.** 73% of the connections that people make to Cloudflare
+  [are encrypted like this](https://blog.cloudflare.com/project-quantum-leap/) in December 2026. Chrome gets it from jetgate without
+  a line in your configuration, over HTTP/3 as well.
+- **It does not depend on your system.** nginx has it if it was built with OpenSSL 3.5, and
+  [Ubuntu 24.04 comes with 3.0](https://blog.nginx.org/blog/pqc-nginx). jetgate brings its own cryptography, the same on every Linux.
+- **An old line cannot switch it off.** In nginx, `ssl_ecdh_curve X25519:prime256v1:secp384r1`
+  [takes the second lock away](https://blog.nginx.org/blog/pqc-nginx), and nothing tells you. jetgate reads the same file and keeps both.
+- **You can demand it.** `tls quantum-safe` lets nobody in who has only one lock.
+- **You can see it.** `log access.log "{client} {tls.group} {tls.quantum}"` writes it down for every request, and the developer tools
+  of Chrome show it under Security.
+
+The signature in a certificate is still of the old kind, on every public website. It only has to hold while the visitor connects, so
+nothing that is recorded today depends on it. Chrome [plans the new kind for 2027](https://blog.google/security/cultivating-a-robust-and-efficient-quantum-safe-https/),
+and jetgate will have it.
+
 ## Run it
 
-You need Linux 6.1 or newer (we test on 6.12) and Rust 1.88 or newer.
+You need Linux and Rust 1.88 or newer. jetgate uses `io_uring` where the kernel allows it, and `epoll` where it does not, as in a Docker
+container. It chooses by itself.
 
 ```sh
 git clone https://github.com/blackshrub/jetgate && cd jetgate
-git clone --depth 1 -b v4.32.0 https://github.com/coreruleset/coreruleset rules/crs
 cargo build --release
 mkdir -p /tmp/www && echo '<h1>It works</h1>' > /tmp/www/index.html
-target/release/jetgate 127.0.0.1:8080 /tmp/www 2 rules/jetgate.conf
+target/release/jetgate /tmp/www
 ```
 
 Then ask for the page in another terminal, and try an attack:
 
 ```sh
-curl -i http://127.0.0.1:8080/
-curl -i 'http://127.0.0.1:8080/?file=../../etc/passwd'
+curl -i http://localhost:8080/
+curl -i 'http://localhost:8080/?file=../../etc/passwd'
 ```
 
-The second answer is `403 Forbidden`, and the first terminal says why.
+The second answer is `403 Forbidden`, and the first terminal says why. The OWASP rules are a part of the program. There is nothing to
+download and nothing to switch on.
 
-The arguments are the address to listen on, a folder or the address of your application (such as `127.0.0.1:3000`), the number
-of cores to use, and the file with the rules. Without that file nothing is checked.
+**For a server with visitors, let the build learn first.** `python3 bench/learn.py` builds jetgate, has visitors of its own use it for
+half a minute, and builds it again with what they needed most lying side by side. First visits gain most. It takes as long as two builds,
+needs `rustup component add llvm-tools` once, and leaves the program in `target/learned/jetgate`.
 
-**Your own application** may send requests that look like an attack, as with every firewall that uses these rules. Write
-`SecRuleEngine DetectionOnly` into [`rules/jetgate.conf`](rules/jetgate.conf) first. jetgate then writes down what it would refuse
-and lets it pass. Exceptions are written as for ModSecurity, for example with `SecRuleRemoveById` or `SecRuleUpdateTargetById`.
+**A site is a few lines.** Write them into `jetgate.conf` and start `jetgate jetgate.conf`:
 
-**A folder** is read once, at the start, and answered from memory. `index.html` answers for its folder. A browser that accepts it
-gets `NAME.br` or `NAME.gz` in place of `NAME`. `404.html` and `403.html` are the pages for those answers, and `_headers` adds
-headers in the format that Netlify and Cloudflare Pages use.
+```jetgate
+example.com {
+  files /var/www/example
+  /api/* app 127.0.0.1:3000
+  /old/* redirect /new/
+}
+```
+
+That is the whole file. All it takes is that the name points to your server and that ports 80 and 443 are open. With
+`http://example.com` in the first line it works without a certificate.
+
+**Or keep the file you have.** `jetgate /etc/nginx` reads the configuration of nginx as it is, with every file it includes, and does the
+same for Angie. More than 700 directives that nginx lists for its web server have an answer in our tests: jetgate does the same, or does it
+without the line, or stops and names the file, the line, and what to write instead. It never skips a line in silence.
+
+**See first what you gain, on your own pages.** [`bench/compare`](bench/compare) asks your old server and jetgate for the same pages in turns,
+over HTTP/1.1, HTTP/2 and HTTP/3. For each host it says which one was faster, on a first visit and on the pages after it, how many
+bytes each has sent, and where an answer was not the same. So you can move one host after the other, and only those that win.
+
+```sh
+cd bench/compare && cargo build --release
+target/release/compare 192.0.2.10:443 127.0.0.1:8443 pages.txt
+```
+
+**Your own application** may send requests that look like an attack, as with every firewall that uses these rules. So start with
+`rules watch`: jetgate then writes down what it would refuse and lets it pass. Files of nginx without rules of their own begin that way
+by themselves. Exceptions are written as for ModSecurity, for example `SecRuleRemoveById 942100`, in a file that you add with
+`rules on exceptions.conf`.
+
+## What you no longer write
+
+The five lines above get you the certificate from Let's Encrypt and its renewal, HTTP/1.1, HTTP/2 and HTTP/3, the way from `http://` to
+`https://`, post-quantum encryption, compression with Zstandard, Brotli and gzip, the headers that tell your application who is asking,
+and the OWASP rules in front of all of it.
+
+<details>
+<summary><b>The same for nginx takes 43 lines, and four more things beside them</b></summary>
+
+```nginx
+load_module modules/ngx_http_modsecurity_module.so;
+events {}
+http {
+    include mime.types;
+    modsecurity on;
+    modsecurity_rules_file /etc/nginx/modsec/main.conf;
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_types text/css text/javascript application/json application/xml image/svg+xml;
+
+    server {
+        listen 80;
+        listen [::]:80;
+        server_name example.com;
+        location /.well-known/acme-challenge/ { root /var/www/certbot; }
+        location / { return 301 https://$host$request_uri; }
+    }
+
+    server {
+        listen 443 ssl;
+        listen [::]:443 ssl;
+        listen 443 quic reuseport;
+        listen [::]:443 quic reuseport;
+        http2 on;
+        server_name example.com;
+
+        ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
+        ssl_protocols       TLSv1.2 TLSv1.3;
+        ssl_session_cache   shared:tls:10m;
+        ssl_ecdh_curve      X25519MLKEM768:X25519:prime256v1;
+        add_header          Alt-Svc 'h3=":443"; ma=86400' always;
+
+        root /var/www/example;
+        rewrite ^/old/(.*)$ /new/$1 permanent;
+        location /api/ {
+            proxy_pass http://127.0.0.1:3000;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+    }
+}
+```
+
+Beside it you need an nginx that has the ModSecurity module, the OWASP rules with their updates, a program that gets the certificate,
+renews it, and has nginx load it, and modules for Brotli and Zstandard, because nginx comes with gzip only. jetgate reads this file too, and
+tells you which of its lines you can leave out.
+
+</details>
+
+**Renewing by hand is over.** Let's Encrypt certificates last 90 days today, 64 days from February 2027 and
+[45 days a year later](https://letsencrypt.org/2025/12/02/from-90-to-45). jetgate asks the issuer when it is time, gets the new one and uses
+it at once. No restart, and no visitor loses the connection. `jetgate certificates` shows how long each one is good, and
+[a certificate that certbot got](docs/certificates.md) stays in use when you move.
+
+**You see a mistake before your visitors do.** `jetgate check` reads the whole configuration, and says which line is wrong and what to write
+instead:
+
+```text
+jetgate.conf:3:10: there is no line "aap"
+  3 |   /api/* aap 127.0.0.1:3000
+    |          ^^^
+  Write this instead:
+    |   /api/* app 127.0.0.1:3000
+```
+
+What your hands know from nginx works as well: `jetgate -t`, `-T`, `-c`, `-g` and `-s reload`. `jetgate explain https://example.com/api/users` says which
+line answers an address, and `jetgate words` shows everything that you can write, with an example for each.
 
 ## The numbers
 
@@ -252,19 +399,38 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 
 ## Where it stands
 
-**Working today:** HTTP/1.1, folders that are answered from memory, your application behind it over TCP or a local socket, forms and
-uploads, WebSocket, time limits, and the complete rule set with exceptions in the language of ModSecurity. The rules read what a visitor
-sends, whether it comes with a length or in chunks, before your application sees a byte of it.
+**Working today:** HTTP/1.1, HTTP/2 and HTTP/3, without a switch. A site with TLS answers in all three, and browsers hear about
+HTTP/3 by themselves. Over TLS, jetgate passes all 147 checks of [h2spec](https://github.com/summerwind/h2spec), the test program for
+HTTP/2, and WebSocket works over HTTP/2 and HTTP/3 too.
+[Certificates](docs/certificates.md) from Let's Encrypt, or the issuer that you name, come and renew by themselves. Those of certbot and
+Angie go on in jetgate, and a new file of your own is in use within a minute, without a reload. TLS 1.2 and 1.3,
+[post-quantum encryption](#recorded-today-read-tomorrow), sessions that go on without
+another full handshake, and certificates of visitors. Many sites and ports in one configuration,
+its own or that of nginx and Angie. Files with ranges. [Compression](docs/compression.md) with Zstandard, Brotli and gzip without a line
+of configuration: a page is made smaller once for all its visitors, and the length of an answer does not give away what it says.
+[Groups of applications](docs/applications.md) over TCP or local sockets, with weights, health checks and a second try when one is down.
+One command takes an application out while you work on it, and another puts it back. [PHP](docs/php.md) in two lines, with the cache and
+the rules in front of it.
+[Another server in front](docs/behind.md) that says with the PROXY protocol who comes. [A login](docs/access.md) in front of any
+application, with Authelia, authentik, oauth2-proxy or your own, links that run out, and [a copy of every request](docs/copy.md) for the
+version that you want to try next.
+[A cache](docs/cache.md) that asks your application once however many visitors come, shows the last good page when the application
+is down, and lets go of a page the moment you say so. [Errors](docs/errors.md) that tell people what to do and programs what happened,
+also without a line. [Headers](docs/headers.md), without those that give away what your application runs on. Uploads, redirects, rewrites,
+logs in your format. Limits on requests, connections, sizes and time, and access by address. The complete OWASP rules with your exceptions,
+before your application sees a byte. `jetgate check` for the configuration, before you start it.
+[Changes and new versions](docs/running.md) while everybody stays connected, over HTTP/3 too: a mistake changes nothing, and if a new
+version falls over, the one before takes its place back by itself.
+[Numbers for Prometheus](docs/metrics.md) in one line: every site, application, cache and certificate, with the reason when an
+application fails.
 
 **In the works, in this order:**
 
-- TLS with certificates that come by themselves. HTTP/2 and HTTP/3 are on with it, without a switch.
-- A configuration in which a site takes three lines. jetgate will also read the file you have now, from nginx, Angie, Caddy, Apache or
-  HAProxy, so that moving over means pointing it at that file.
-- A cache.
+- TCP connections sent on by the name they ask for.
+- `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
+- OWASP rules that keep themselves up to date on your server.
 
-What jetgate does not understand, it refuses: there is no free pass around the rules. Until TLS is in, let your present server do that part
-and put jetgate behind it. [`PRODUCT.md`](PRODUCT.md) has the whole plan.
+What jetgate does not understand, it refuses: there is no free pass around the rules. [`PRODUCT.md`](PRODUCT.md) has the whole plan.
 
 ## License
 

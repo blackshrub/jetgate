@@ -1,0 +1,80 @@
+//! Brotli (RFC 7932).
+use crate::{Then, room};
+use brotli::enc::{
+    StandardAlloc,
+    encode::{BrotliEncoderOperation, BrotliEncoderParameter, BrotliEncoderStateStruct},
+};
+
+pub struct Brotli {
+    level: u8,
+    state: BrotliEncoderStateStruct<StandardAlloc>,
+}
+
+/// How far back it looks: 256 KB, or as far as a shorter answer goes. More would take more memory for each visitor.
+const WINDOW: u32 = 18;
+/// For the last two levels it is 4 MB. They are for texts that are made smaller once and sent often.
+const LARGEST_WINDOW: u32 = 22;
+/// From level 5 to 8 the library has no search of its own for windows shorter than this. What it takes instead needs ten times as long.
+const LEAST_WINDOW: u32 = 17;
+
+impl Brotli {
+    pub fn new(level: u8) -> Self {
+        // Level 9 saves one byte in three hundred more than 8, and needs up to six times as long.
+        let level = if level == 9 { 8 } else { level.min(11) };
+        Self { level, state: BrotliEncoderStateStruct::new(StandardAlloc::default()) }
+    }
+
+    pub fn begin(&mut self, length: Option<u64>) {
+        self.state = BrotliEncoderStateStruct::new(StandardAlloc::default());
+        let (least, most) = match self.level {
+            ..=4 => (12, WINDOW),
+            5..=9 => (LEAST_WINDOW, WINDOW),
+            10.. => (12, LARGEST_WINDOW),
+        };
+        let window = length.map_or(WINDOW, |length| (length + 16).next_power_of_two().trailing_zeros().clamp(least, most));
+        self.state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, u32::from(self.level));
+        self.state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, window);
+        if let Some(length) = length {
+            self.state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_SIZE_HINT, length.min(1 << 30) as u32);
+        }
+    }
+
+    /// Writes a block about this long that holds nothing of the text.
+    pub fn pad(&mut self, bytes: usize, out: &mut Vec<u8>) {
+        // Its own head takes the rest.
+        self.write(&vec![b'-'; bytes - 3], BrotliEncoderOperation::BROTLI_OPERATION_EMIT_METADATA, out);
+    }
+
+    pub fn add(&mut self, text: &[u8], then: Then, out: &mut Vec<u8>) {
+        let operation = match then {
+            Then::More => BrotliEncoderOperation::BROTLI_OPERATION_PROCESS,
+            Then::Pause => BrotliEncoderOperation::BROTLI_OPERATION_FLUSH,
+            Then::Nothing => BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+        };
+        self.write(text, operation, out);
+    }
+
+    fn write(&mut self, text: &[u8], operation: BrotliEncoderOperation, out: &mut Vec<u8>) {
+        let (mut left, mut read) = (text.len(), 0);
+        loop {
+            let start = out.len();
+            out.resize(start + room(left), 0);
+            let (mut free, mut written) = (out.len() - start, 0);
+            let is_right = self.state.compress_stream(
+                operation,
+                &mut left,
+                text,
+                &mut read,
+                &mut free,
+                &mut out[start..],
+                &mut written,
+                &mut None,
+                &mut |_, _, _, _| (),
+            );
+            out.truncate(start + written);
+            if !is_right || left == 0 && !self.state.has_more_output() {
+                return;
+            }
+        }
+    }
+}

@@ -1,0 +1,252 @@
+//! Certificates that the server gets and renews by itself. One thread orders them, and the workers answer when an issuer checks a name.
+mod files;
+mod list;
+
+pub use files::Files;
+pub use list::{list, numbers};
+
+use crate::{clock, setup::Live};
+use certificates::{Control, Event, Issuer, Settings, Wanted, covers, run};
+use config::model::{self, Certificate};
+use std::{
+    collections::HashMap,
+    env,
+    fs::{self, DirBuilder},
+    io,
+    os::unix::fs::DirBuilderExt,
+    path::{self, Path, PathBuf},
+    process, slice,
+    sync::{Arc, Mutex, PoisonError},
+    thread,
+    time::Duration,
+};
+use tls::rustls::{RootCertStore, pki_types::CertificateDer};
+
+/// Where the server keeps what it has to know after a restart, if nobody says it.
+const STATE: &str = "/var/lib/jetgate";
+
+/// The folder for what the server has to know after a restart.
+pub fn state() -> PathBuf {
+    env::var_os("JETGATE_STATE").filter(|state| !state.is_empty()).map_or_else(|| STATE.into(), PathBuf::from)
+}
+
+/// One certificate that is wanted, and what has become of it.
+struct Order {
+    wanted: Wanted,
+    /// The numbers of the sites that show it.
+    sites: Vec<usize>,
+    /// The one in use.
+    shown: Option<CertificateDer<'static>>,
+    /// The last problem that was said.
+    said: String,
+}
+
+/// What keeps names from having a good certificate, for whoever asks.
+#[derive(Default)]
+pub struct Troubles {
+    /// Why there is no new one for a name, and when the next try is.
+    orders: Mutex<HashMap<String, (String, u64)>>,
+    /// Why the files that somebody else writes cannot be used, by the number of the site.
+    files: Mutex<HashMap<usize, String>>,
+}
+
+impl Troubles {
+    fn of_name(&self, name: &str) -> Option<String> {
+        let orders = self.orders.lock().unwrap_or_else(PoisonError::into_inner);
+        let (why, again) = orders.get(name)?;
+        Some(if *again > 0 { format!("{why} Next try: {}.", clock::date(*again)) } else { why.clone() })
+    }
+
+    fn of_site(&self, site: usize) -> Option<String> {
+        self.files.lock().unwrap_or_else(PoisonError::into_inner).get(&site).cloned()
+    }
+
+    fn note_files(&self, sites: &[usize], why: Option<&str>) {
+        let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+        for &site in sites {
+            match why {
+                Some(why) => _ = files.insert(site, why.to_owned()),
+                None => _ = files.remove(&site),
+            }
+        }
+    }
+}
+
+struct Keeper {
+    live: Arc<Live>,
+    orders: Vec<Order>,
+    /// The order that each name belongs to.
+    places: HashMap<String, usize>,
+}
+
+/// The thread that gets certificates and renews them.
+pub struct Running {
+    control: Arc<Control>,
+    thread: thread::JoinHandle<()>,
+}
+
+impl Running {
+    /// It ends within a second, and nobody has to wait for it.
+    pub fn stop(&self) {
+        self.control.stop();
+    }
+}
+
+/// Uses the certificates that are stored, and starts the thread that gets the others and renews all of them. The one from `before`
+/// has to end first, because they write to the same folder.
+pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Running> {
+    before.iter().for_each(Running::stop);
+    let is_start = before.is_none();
+    let mut keeper = Keeper::new(live, base);
+    if keeper.orders.is_empty() {
+        return None;
+    }
+    let wanted: Vec<_> = keeper.orders.iter().map(|order| order.wanted.clone()).collect();
+    let answers = keeper.live.ports.answers.clone();
+    let state = state();
+    let folder = path::absolute(state.join("certificates")).unwrap_or_else(|_| state.join("certificates"));
+    let roots = roots();
+    let settings =
+        |control| Settings { folder: folder.clone(), roots: roots.clone(), control, clock: Box::new(|| clock::since_1970() / 1000) };
+    // A run that is stopped before it begins only tells what is stored.
+    let stopped = Arc::new(Control::default());
+    stopped.stop();
+    run(&settings(stopped), &wanted, &answers, |event| keeper.take(event, true));
+    for Order { wanted, .. } in keeper.orders.iter().filter(|order| is_start && order.shown.is_none()) {
+        let from = wanted.issuer.directory.split('/').nth(2).unwrap_or_default();
+        eprintln!(
+            "{}: waiting for the certificate from {from}. Until it is here, visitors get the site with http:// only.",
+            wanted.names.join(", ")
+        );
+    }
+    let control = Arc::<Control>::default();
+    let settings = settings(control.clone());
+    let thread = thread::spawn(move || {
+        before.into_iter().for_each(|before| _ = before.thread.join());
+        wait_for(&settings.folder, &settings.control, |why| {
+            eprintln!("{why}");
+            keeper.orders.iter().for_each(|order| keeper.note(&order.wanted.names, why, 0));
+        });
+        run(&settings, &wanted, &answers, |event| keeper.take(event, false));
+    });
+    Some(Running { control, thread })
+}
+
+impl Keeper {
+    /// Each site gets a certificate. Those on several ports that share a name share the certificate too.
+    fn new(live: Arc<Live>, base: &Path) -> Self {
+        let (mut orders, mut places): (Vec<Order>, HashMap<String, usize>) = Default::default();
+        for (number, site) in live.config.sites.iter().enumerate() {
+            let Certificate::Automatic { issuer, names, files } = &site.tls.certificate else { continue };
+            let place = names.iter().find_map(|name| places.get(name)).copied().unwrap_or(orders.len());
+            if place == orders.len() {
+                let issuer = issuer_from(&live.config.issuers[*issuer]);
+                let wanted = Wanted { names: Vec::new(), issuer, profile: None, files: Vec::new() };
+                orders.push(Order { wanted, sites: Vec::new(), shown: None, said: String::new() });
+            }
+            orders[place].sites.push(number);
+            for (chain, key) in files {
+                let pair = (base.join(chain), base.join(key));
+                let known = &mut orders[place].wanted.files;
+                if !known.contains(&pair) {
+                    known.push(pair);
+                }
+            }
+            for name in names {
+                places.entry(name.clone()).or_insert_with(|| {
+                    orders[place].wanted.names.push(name.clone());
+                    place
+                });
+            }
+        }
+        Self { live, orders, places }
+    }
+
+    /// Keeps what has gone wrong for whoever asks.
+    fn note(&self, names: &[String], why: &str, again: u64) {
+        let mut orders = self.live.ports.troubles.orders.lock().unwrap_or_else(PoisonError::into_inner);
+        orders.extend(names.iter().map(|name| (name.clone(), (why.to_owned(), again))));
+    }
+
+    /// Has the workers use what is new. At the start nothing is said, because the thread tells all of it once more.
+    fn take(&mut self, event: Event, is_start: bool) {
+        let (Event::Ready { names, .. } | Event::Failed { names, .. }) = &event;
+        let Some(&place) = names.iter().find_map(|name| self.places.get(name)) else { return };
+        match &event {
+            Event::Ready { names, .. } => {
+                let orders = &self.live.ports.troubles.orders;
+                orders.lock().unwrap_or_else(PoisonError::into_inner).retain(|name, _| !covers(names, name));
+            }
+            Event::Failed { names, why, again } => self.note(names, why, *again),
+        }
+        let order = &mut self.orders[place];
+        match event {
+            Event::Ready { names, chain, key, until } => {
+                let first = chain.first().cloned();
+                if order.shown == first {
+                    return;
+                }
+                let certificate = match tls::Certificate::from_der(chain, &key) {
+                    Ok(certificate) => certificate,
+                    Err(problem) => return eprintln!("{}: the new certificate cannot be used. {problem}", names.join(", ")),
+                };
+                let lacks: Vec<_> = order.wanted.names.iter().filter(|name| !covers(&names, name)).cloned().collect();
+                order.sites.iter().for_each(|&site| self.live.ports.renew(site, slice::from_ref(&certificate), lacks.clone()));
+                (order.shown, order.said) = (first, String::new());
+                if !is_start {
+                    eprintln!("{}: the certificate is here and in use. It is good until {}.", names.join(", "), clock::date(until));
+                }
+            }
+            Event::Failed { names, why, again } if !is_start => {
+                let problem = format!("{}: {why}", names.join(", "));
+                if order.said != problem {
+                    eprintln!("{problem} Next try: {}.", clock::date(again));
+                    order.said = problem;
+                }
+            }
+            Event::Failed { .. } => {}
+        }
+    }
+}
+
+fn issuer_from(issuer: &model::Issuer) -> Issuer {
+    let usual = Issuer::default();
+    // The test server does not know the accounts that others have made.
+    let staging = usual.staging.filter(|_| issuer.url == usual.directory && issuer.account.is_none());
+    Issuer { directory: issuer.url.clone(), staging, email: issuer.email.clone(), binding: issuer.account.clone() }
+}
+
+/// Authorities that this machine trusts besides the public ones, for an issuer of one's own. Many programs read the same variable.
+fn roots() -> Vec<CertificateDer<'static>> {
+    let Some(file) = env::var_os("SSL_CERT_FILE").filter(|file| !file.is_empty()) else { return Vec::new() };
+    let mut roots = tls::authorities(Path::new(&file)).unwrap_or_else(|problem| {
+        eprintln!("SSL_CERT_FILE: {problem}");
+        Vec::new()
+    });
+    roots.retain(|root| RootCertStore::empty().add(root.clone()).is_ok());
+    roots
+}
+
+/// Comes back once the folder can be written, or nobody wants anything any more. Until then, it says once why not.
+fn wait_for(folder: &Path, control: &Control, say: impl Fn(&str)) {
+    let mut is_said = false;
+    while let Err(error) = try_to_write(folder) {
+        if !is_said {
+            let place = folder.display();
+            say(&format!(
+                "No certificate can be ordered, because {place} cannot be written: {error}. Start jetgate as root, or with JETGATE_STATE=FOLDER for a folder of its own."
+            ));
+        }
+        is_said = true;
+        if control.wait(Duration::from_secs(60)) {
+            return;
+        }
+    }
+}
+
+fn try_to_write(folder: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    let file = folder.join(format!("try-{}", process::id()));
+    fs::write(&file, "")?;
+    fs::remove_file(file)
+}

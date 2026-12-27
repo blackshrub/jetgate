@@ -14,6 +14,7 @@ pub mod operator;
 pub mod pattern;
 pub mod program;
 pub mod seclang;
+pub mod source;
 pub mod template;
 pub mod transform;
 pub mod vars;

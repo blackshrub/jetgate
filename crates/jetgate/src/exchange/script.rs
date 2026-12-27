@@ -1,0 +1,329 @@
+//! Applications that speak FastCGI, as PHP does. What they are told, and what they answer in place of a head as HTTP has it.
+use super::{ANSWER_HEAD, Plan, fault::Fault};
+use crate::{
+    http::{self, Field, Names, hop_by_hop, write_field},
+    known::Known,
+    numbers::Reason,
+    part::{Part, Text as Bytes},
+    tags,
+};
+use config::{
+    model::Fcgi,
+    value::{Text, Value},
+};
+use fastcgi::{BODY_END, MAX_RECORD, Params, Reader, stdin};
+use std::io::{self, ErrorKind, Write};
+
+/// The most that is kept of what a script writes for the log.
+const LOG: usize = 64 * 1024;
+
+/// One thing that a script is told about each request.
+pub struct Param {
+    name: Vec<u8>,
+    what: What,
+    /// It is left out if there is nothing to say.
+    only_if_there: bool,
+}
+
+enum What {
+    Text(Text),
+    /// The method, or GET for a page that others may get too.
+    Method,
+    /// The path of the script, the file that belongs to it, and what follows it in the path.
+    Script,
+    File,
+    Rest,
+    Folder,
+}
+
+/// What every script is told, as other servers do it, and what the configuration says. Headers that become a param of their own are left
+/// out of the others.
+pub fn params(fcgi: &Fcgi, replaced: &mut Names) -> Vec<Param> {
+    let is = |value: Value| What::Text(Text::from(value));
+    let fixed = |text: &str| What::Text(Text::fixed(text));
+    let usual = [
+        ("SCRIPT_FILENAME", What::File, true),
+        ("SCRIPT_NAME", What::Script, false),
+        ("PATH_INFO", What::Rest, true),
+        ("DOCUMENT_ROOT", What::Folder, true),
+        ("DOCUMENT_URI", is(Value::Path), false),
+        ("REQUEST_METHOD", What::Method, false),
+        ("REQUEST_URI", is(Value::Uri), false),
+        ("QUERY_STRING", is(Value::Query), false),
+        ("CONTENT_TYPE", is(Value::Header("content-type".to_owned())), true),
+        ("REMOTE_ADDR", is(Value::Client), false),
+        ("REMOTE_PORT", is(Value::ClientPort), false),
+        ("REMOTE_USER", is(Value::User), true),
+        ("SERVER_ADDR", is(Value::FrontAddress), false),
+        ("SERVER_PORT", is(Value::FrontPort), false),
+        ("SERVER_NAME", is(Value::Host), false),
+        ("SERVER_PROTOCOL", is(Value::Protocol), false),
+        ("SERVER_SOFTWARE", fixed(concat!("jetgate/", env!("CARGO_PKG_VERSION"))), false),
+        ("GATEWAY_INTERFACE", fixed("CGI/1.1"), false),
+        ("REQUEST_SCHEME", is(Value::Scheme), false),
+        ("HTTPS", is(Value::Https), true),
+        // PHP as a CGI program refuses to work without it.
+        ("REDIRECT_STATUS", fixed("200"), false),
+    ];
+    let is_own = |name: &str| fcgi.params.iter().any(|(own, ..)| own == name);
+    let usual = usual.into_iter().filter(|(name, ..)| !is_own(name));
+    let mut all: Vec<Param> = usual.map(|(name, what, only_if_there)| Param { name: name.into(), what, only_if_there }).collect();
+    for (n, (name, text, only_if_there)) in fcgi.params.iter().enumerate() {
+        if let Some(header) = name.strip_prefix("HTTP_") {
+            replaced.add(&header.replace('_', "-"));
+        }
+        // The last one of a name holds.
+        if fcgi.params[n + 1..].iter().all(|(later, ..)| later != name) {
+            all.push(Param { name: name.as_bytes().into(), what: What::Text(text.clone()), only_if_there: *only_if_there });
+        }
+    }
+    all
+}
+
+/// The file of a script as the application sees it.
+fn file(known: &Known, fcgi: &Fcgi, script: &[u8], out: &mut Vec<u8>) {
+    let Some(root) = &fcgi.root else { return out.extend_from_slice(&known.file(script).unwrap_or_default()) };
+    folder(known, root, out);
+    if out.is_empty() {
+        return;
+    }
+    let skip = known.area.settings.root.as_ref().filter(|_| !fcgi.is_whole).map_or(0, |folder| folder.skip);
+    let rest = script.get(skip..).unwrap_or_default();
+    if rest.first() != Some(&b'/') {
+        out.push(b'/');
+    }
+    out.extend_from_slice(rest);
+}
+
+/// Writes a folder without a slash at its end, or nothing if a value in it leads out of it.
+fn folder(known: &Known, root: &Text, out: &mut Vec<u8>) {
+    known.fill(root, out);
+    if out.last() == Some(&b'/') {
+        out.pop();
+    }
+    if root.as_fixed().is_none() && out.split(|&c| c == b'/').any(|name| name == b"..") {
+        out.clear();
+    }
+}
+
+/// Writes a request: what the script is told, and the body if all of it is here.
+pub fn request(plan: &Plan<'_>, fcgi: &Fcgi, whole: bool) -> Bytes {
+    let known = &plan.known;
+    let ready = known.setup.ready(known.area);
+    let replaced = if plan.asks_page { &ready.replaced_for_all } else { &ready.replaced };
+    let length = match plan.body {
+        _ if known.gets => None,
+        http::Body::NONE if known.is_safe() => None,
+        _ if whole => Some(plan.held.len() as u64),
+        http::Body::Length(length) => Some(length),
+        _ => None,
+    };
+    let mut out = Bytes::new();
+    let mut params = Params::fastcgi(length, fcgi.keeps, &mut out);
+    let (script, rest) = known.script();
+    let mut value = Bytes::new();
+    for param in &ready.params {
+        value.clear();
+        match &param.what {
+            What::Text(text) => known.fill(text, &mut value),
+            What::Method => value.extend_from_slice(if plan.asks_page { b"GET" } else { known.method() }),
+            What::Script => value.extend_from_slice(&script),
+            What::File => file(known, fcgi, &script, &mut value),
+            What::Rest => value.extend_from_slice(&rest),
+            What::Folder => match &fcgi.root {
+                Some(root) => folder(known, root, &mut value),
+                None => known.value(&Value::Root, &mut value),
+            },
+        }
+        if !value.is_empty() || !param.only_if_there {
+            params.add(&param.name, &value);
+        }
+    }
+    let tags = if plan.asks_page { Vec::new() } else { tags::given(known, replaced) };
+    let is_replaced = |name: &[u8]| replaced.has(name) || tags.iter().any(|(tag, _)| tag.as_bytes().eq_ignore_ascii_case(name));
+    let all: Vec<Field> = http::lines(known.lines()).collect();
+    // Which names may be there more than once.
+    let (_, twice) = all.iter().map(|(name, _)| http::mark(name)).fold((0, 0), |(once, twice), mark| (once | mark, twice | once & mark));
+    let mut has_host = false;
+    for (n, &(name, value)) in all.iter().enumerate() {
+        let is_length = length.is_none() && name.eq_ignore_ascii_case(b"content-length");
+        if is_length || hop_by_hop(name) || is_replaced(name) {
+            continue;
+        }
+        has_host |= name.eq_ignore_ascii_case(b"host");
+        if twice & http::mark(name) == 0 {
+            params.header(name, value);
+            continue;
+        }
+        let mut same = all.iter().enumerate().filter(|(_, (other, _))| other.eq_ignore_ascii_case(name));
+        if same.next().is_some_and(|(first, _)| first == n) {
+            let between: &[u8] = if name.eq_ignore_ascii_case(b"cookie") { b"; " } else { b", " };
+            let whole = same.fold(value.to_vec(), |whole, (_, (_, more))| [&whole, between, more].concat());
+            params.header(name, &whole);
+        }
+    }
+    if !has_host && !replaced.has(b"host") {
+        value.clear();
+        known.value(&Value::Host, &mut value);
+        params.header(b"host", &value);
+    }
+    http::lines(&ready.added).for_each(|(name, value)| _ = params.header(name, value));
+    for (name, text) in &ready.added_filled {
+        value.clear();
+        known.fill(text, &mut value);
+        if !value.is_empty() && !(plan.asks_page && crate::known::is_condition(name)) {
+            params.header(name.as_bytes(), &value);
+        }
+    }
+    tags.iter().for_each(|(name, list)| _ = params.header(name.as_bytes(), list));
+    if let Some(old) = &plan.old {
+        let is_known = [(&b"if-none-match"[..], old.etag()), (b"if-modified-since", old.last_modified())];
+        is_known.iter().filter_map(|(name, value)| Some((name, (*value)?))).for_each(|(name, value)| _ = params.header(name, value));
+    }
+    // What is too long for the protocol is not sent, and the application ends the connection.
+    let _ = params.end();
+    if whole {
+        if length.is_some() {
+            write_body(&plan.held, &mut out);
+        }
+        out.extend_from_slice(&BODY_END);
+    }
+    out
+}
+
+/// Writes a piece of the body in records.
+pub fn write_body(piece: &[u8], out: &mut Vec<u8>) {
+    for piece in piece.chunks(MAX_RECORD) {
+        let Some((head, padding)) = stdin(piece.len()) else { continue };
+        [&head, piece, padding].iter().for_each(|part| out.extend_from_slice(part));
+    }
+}
+
+/// Reads what a script answers.
+pub struct Records {
+    reader: Reader,
+    is_done: bool,
+    /// The application has had no room for the request.
+    is_refused: bool,
+    /// Its connection can carry the next request.
+    keeps: bool,
+    has_head: bool,
+    /// So much of the content is still to come, if that is known.
+    left: Option<u64>,
+    /// What it has written for the log, and whose request it was.
+    log: Vec<u8>,
+    who: Vec<u8>,
+}
+
+impl Records {
+    pub fn new(known: &Known, fcgi: &Fcgi) -> Self {
+        Self {
+            reader: Reader::default(),
+            is_done: false,
+            is_refused: false,
+            keeps: fcgi.keeps,
+            has_head: false,
+            left: None,
+            log: Vec::new(),
+            who: known.asked(),
+        }
+    }
+
+    /// Why there is no answer, although the request has ended.
+    pub fn why_not(&self) -> Fault {
+        match self.is_refused {
+            true => Fault::new(503, "it has no room for another request. Let it run more processes at once", Reason::Closed),
+            false => Fault::new(502, "the script ended without an answer. The log of the application may say why", Reason::Closed),
+        }
+    }
+
+    /// Whether nothing is left on the connection, and it stays open.
+    pub fn is_free(&self) -> bool {
+        self.keeps && self.is_done
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.is_done
+    }
+
+    /// Leaves in a part only what the script has written for the visitor.
+    pub fn unpack(&mut self, part: &mut Part) -> io::Result<()> {
+        if part.bytes_mut().is_none() {
+            *part = Bytes::from(part.to_vec()).into();
+        }
+        let bytes = part.bytes_mut().unwrap_or_default();
+        // The first piece stays where it is, and the others move next to it.
+        let (mut at, mut start, mut end) = (0, None, 0);
+        while !self.is_done {
+            match self.reader.next(bytes, &mut at).map_err(|_| ErrorKind::InvalidData)? {
+                fastcgi::Part::Content(piece) if start.is_none() => (start, end) = (Some(piece.start), piece.end),
+                fastcgi::Part::Content(piece) => {
+                    let length = piece.len();
+                    bytes.copy_within(piece, end);
+                    end += length;
+                }
+                fastcgi::Part::Log(piece) => {
+                    let (piece, room) = (&bytes[piece], LOG.saturating_sub(self.log.len()));
+                    self.log.extend_from_slice(&piece[..piece.len().min(room)]);
+                }
+                fastcgi::Part::End(said) => {
+                    (self.is_done, self.is_refused) = (true, said.refused.is_some());
+                    // More than the answer is there, so nobody knows what the next one would be.
+                    self.keeps &= at == bytes.len();
+                }
+                fastcgi::Part::More => break,
+            }
+        }
+        part.shorten(end);
+        part.skip(start.unwrap_or(end));
+        Ok(())
+    }
+
+    /// Writes the head of the answer as HTTP has it. Returns whether all of it is here.
+    pub fn write_head(&mut self, part: &mut Part, is_head: bool) -> io::Result<bool> {
+        if self.has_head {
+            return Ok(true);
+        }
+        let Some(head) = fastcgi::head(part, ANSWER_HEAD).map_err(|_| ErrorKind::InvalidData)? else { return Ok(false) };
+        let mut text = Bytes::new();
+        let _ = write!(text, "HTTP/1.1 {} ", head.status);
+        text.extend_from_slice(head.reason.unwrap_or(http::reason(head.status).as_bytes()));
+        text.extend_from_slice(b"\r\n");
+        for (name, value) in head.lines() {
+            if name.eq_ignore_ascii_case(b"content-length") {
+                self.left = http::number(value);
+            }
+            write_field(name, value, &mut text);
+        }
+        let (length, has_body) = (head.length, !is_head && !matches!(head.status, 204 | 304));
+        if self.is_done && self.left.is_none() && has_body {
+            // All of it is here, so the visitor learns how long it is.
+            let _ = write!(text, "content-length: {}\r\n", part.len() - length);
+        }
+        text.extend_from_slice(b"\r\n");
+        if !has_body {
+            self.left = Some(0);
+        }
+        part.skip(length);
+        part.prepend(&text);
+        self.has_head = true;
+        Ok(true)
+    }
+
+    /// Leaves in a part only what belongs to the body. Returns whether the body is complete.
+    pub fn cut(&mut self, part: &mut Part) -> io::Result<bool> {
+        let Some(left) = &mut self.left else { return Ok(self.is_done) };
+        part.shorten((*left).min(part.len() as u64) as usize);
+        *left -= part.len() as u64;
+        if self.is_done && *left > 0 { Err(ErrorKind::UnexpectedEof.into()) } else { Ok(*left == 0) }
+    }
+}
+
+impl Drop for Records {
+    fn drop(&mut self) {
+        for line in self.log.split(|&c| c == b'\n').map(fastcgi::log_line).filter(|line| !line.is_empty()) {
+            // A log that cannot be written must not stop the server.
+            let _ = writeln!(io::stderr(), "php: {}: {line}", fastcgi::log_line(&self.who));
+        }
+    }
+}

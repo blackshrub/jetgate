@@ -24,8 +24,18 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com",
         "Passes requests on to an application. Several addresses share the work.",
     ),
-    ("php", Anywhere, "php /run/php/php-fpm.sock\nphp 127.0.0.1:9000", "Runs the PHP scripts of the folder."),
-    ("fastcgi", Anywhere, "fastcgi 127.0.0.1:9000", "Passes requests on over FastCGI."),
+    (
+        "php",
+        Anywhere,
+        "php /run/php/php-fpm.sock\nphp 127.0.0.1:9000, 127.0.0.1:9001\nphp 127.0.0.1:9000 { root /var/www/html; param APP_ENV production }",
+        "Runs the PHP scripts of the folder. In a block stands what is not as usual: root, index, split, param, keep.",
+    ),
+    (
+        "fastcgi",
+        Anywhere,
+        "fastcgi 127.0.0.1:9000\nfastcgi 127.0.0.1:9000 { param SCRIPT_FILENAME /app/run.py; keep }",
+        "Passes requests on over FastCGI.",
+    ),
     (
         "redirect",
         Anywhere,
@@ -33,7 +43,19 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Sends visitors to another address, with 301 or the number before it.",
     ),
     ("respond", Anywhere, "respond 404 \"Nothing here\"\nrespond 204", "Answers with a number, and a text if there is one."),
-    ("metrics", Anywhere, "metrics\nmetrics short", "Answers with the numbers of the server."),
+    (
+        "metrics",
+        Anywhere,
+        "metrics\nmetrics short",
+        "Answers with the numbers of the server for Prometheus, or with the few that nginx has. Only this machine may read them, unless \
+         \"allow\" or a login says who else.",
+    ),
+    (
+        "purge",
+        Anywhere,
+        "purge default {header.x-key}\npurge default {scheme}://{host}/{1} or 404",
+        "Takes the page with this key out of a cache-store, or with * at its end all whose keys begin so.",
+    ),
     // Files.
     ("index", Anywhere, "index index.html\nindex index.html index.htm", "The file that stands for a folder."),
     (
@@ -43,15 +65,22 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Looks for the first of these. The last one is what is done otherwise: a path, a number or an @block.",
     ),
     ("list", Anywhere, "list on", "Shows what is in a folder without an index."),
+    (
+        "links",
+        Anywhere,
+        "links off\nlinks same-owner\nlinks off from /var/www",
+        "Whether files may be links. Counts below the folder of the site, or below the one after from. With same-owner, a link and its file \
+         have to belong to the same user.",
+    ),
     ("type", Anywhere, "type application/wasm wasm", "The type of files with these endings."),
     ("default-type", Anywhere, "default-type text/plain", "The type of all other files."),
-    ("charset", Anywhere, "charset utf-8", "Written behind the type of texts."),
+    ("charset", Anywhere, "charset utf-8", "Written behind the type of texts, if the application does not say it."),
     // What visitors get.
     (
         "header",
         Anywhere,
-        "header X-Frame-Options DENY\nheader +Link \"</style.css>; rel=preload\"\nheader -Server",
-        "Sets a header. With + it is added, with - it is removed.",
+        "header X-Frame-Options DENY\nheader +Link \"</style.css>; rel=preload\"\nheader -Server\nheader Cache-Control no-cache ok",
+        "Sets a header. With + it stands beside those of the application, with - it is removed. With ok at the end, errors do not get it.",
     ),
     (
         "errors",
@@ -62,8 +91,20 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("errors-from-app", Anywhere, "errors-from-app on", "Uses these pages for errors of the application too."),
     ("expires", Anywhere, "expires 30d\nexpires never\nexpires always\nexpires off", "How long browsers keep it."),
     ("compress", Anywhere, "compress gzip brotli zstd over 1KB\ncompress on\ncompress off", "How texts are made smaller."),
+    (
+        "compress-learn",
+        Anywhere,
+        "compress-learn off",
+        "Finds out what the answers of a site have in common, and compresses only what is new in each of them.",
+    ),
     ("ready-made", Anywhere, "ready-made on", "Uses files like style.css.br that lie there already."),
     ("speed", Anywhere, "speed 1MB", "How many bytes an answer gets in a second."),
+    (
+        "replace",
+        Anywhere,
+        "replace \"</head>\" \"<script src=/extra.js></script></head>\" once\nreplace http://localhost:3000 https://example.com in text/html text/css",
+        "Changes a text in answers, in all places or only once. Without in and types: in pages, which are text/html.",
+    ),
     // Who may do what.
     ("allow", Anywhere, "allow 10.0.0.0/8\nallow private\nallow all", "Lets these addresses in, and nobody else."),
     ("deny", Anywhere, "deny 203.0.113.7\ndeny all", "Keeps these addresses out."),
@@ -76,10 +117,16 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "ask",
         Anywhere,
-        "ask /check { set {who} {app.header.x-user} }",
-        "Asks this path whether a request may pass, and keeps something of the answer.",
+        "ask 127.0.0.1:9091/verify { pass Remote-User Remote-Groups }\nask /check { set {who} {app.header.x-user} }\nask off",
+        "Asks an application, or a path of the site, whether a request may pass, and passes on headers of its answer.",
     ),
     ("need", Anywhere, "need any\nneed all", "One of allow, login and ask is enough. Otherwise all of them have to agree."),
+    (
+        "signed",
+        Anywhere,
+        "signed {query.s} until {query.until} of \"{query.until}{path} my-secret\"\nsigned {query.md5},{query.expires} of \"{query.expires}{path} my-secret\" md5\nsigned off",
+        "Lets in only those whose link carries the right signature: the SHA-256 or MD5 of this text, in base64 or hexadecimal digits. The time is in seconds since 1970.",
+    ),
     ("except", Anywhere, "except GET { deny all }", "Rules for all other methods."),
     ("internal", Anywhere, "internal", "Only the server itself may come here."),
     (
@@ -96,15 +143,40 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "rules on\nrules on /etc/jetgate/own.conf\nrules watch\nrules off",
         "The rules that every request has to pass: on, watch, off, or files.",
     ),
-    ("trust", Anywhere, "trust 10.0.0.0/8 from X-Forwarded-For", "Believes these addresses when they say who the visitor is."),
+    (
+        "trust",
+        Anywhere,
+        "trust 10.0.0.0/8 from X-Forwarded-For\ntrust 10.0.0.0/8 from proxy",
+        "Believes these addresses when they say who the visitor is, in a header or with the PROXY protocol.",
+    ),
     // The application.
+    (
+        "copy",
+        Anywhere,
+        "copy 127.0.0.1:4000\ncopy 127.0.0.1:4000 without body\ncopy /second\ncopy off",
+        "Sends a copy of each request to a second application, or to a path of the site. Nobody waits for it or gets its answer.",
+    ),
+    ("app-finishes", Anywhere, "app-finishes on", "Lets the application finish its work when the visitor has left. Otherwise it is told."),
+    (
+        "buffer",
+        Anywhere,
+        "buffer requests 10MB\nbuffer answers 1GB\nbuffer answers off",
+        "Keeps slow visitors away from the application: it gets a request once all of it is here, and need not wait until its answer has \
+         left. What is larger is passed on as it comes.",
+    ),
     (
         "app-header",
         Anywhere,
         "app-header X-Real-IP {client}\napp-header -Accept-Encoding",
         "Sets a header that the application gets. With - it is removed. Host and X-Forwarded-For are always there.",
     ),
-    ("hide", Anywhere, "hide X-Powered-By", "Leaves out a header of the application."),
+    (
+        "hide",
+        Anywhere,
+        "hide X-Cache-Status\nhide -Server",
+        "Leaves out headers of the application. Those that say what it runs on, like Server and X-Powered-By, are left out without a line, \
+         unless a - stands before the name.",
+    ),
     (
         "app-redirect",
         Anywhere,
@@ -132,27 +204,68 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     // The cache.
     ("cache", Anywhere, "cache 10m\ncache 200 301 10m any 1m\ncache off", "Keeps answers this long if they do not say it themselves."),
     ("cache-key", Anywhere, "cache-key {host}{uri}", "What makes two requests the same."),
-    ("cache-skip", Anywhere, "cache-skip {cookie.session}", "Asks the application if one of these is there."),
-    ("cache-leave-out", Anywhere, "cache-leave-out {cookie.session}", "Does not keep the answer if one of these is there."),
+    (
+        "cache-private",
+        Anywhere,
+        "cache-private {cookie.session}",
+        "Visitors with one of these get answers of their own that nobody else sees.",
+    ),
+    ("cache-skip", Anywhere, "cache-skip {query.fresh}", "Asks the application if one of these is there, and keeps its answer for all."),
+    (
+        "cache-leave-out",
+        Anywhere,
+        "cache-leave-out {cookie.session}",
+        "Does not keep the answer if one of these is there. What is kept already is still sent.",
+    ),
     ("cache-stale", Anywhere, "cache-stale failure updating\ncache-stale off", "When an old answer is good enough."),
     ("cache-together", Anywhere, "cache-together 5s", "Lets those who want the same wait for one of them."),
     ("cache-ignore", Anywhere, "cache-ignore Set-Cookie", "Headers of the application that the cache does not listen to."),
     ("cache-uses", Anywhere, "cache-uses 2", "Keeps an answer only once it was asked for so often."),
-    ("log", Anywhere, "log /var/log/jetgate/access.log\nlog off", "Writes a line for every request."),
+    (
+        "cache-purge",
+        Anywhere,
+        "cache-purge\ncache-purge from private 203.0.113.7\ncache-purge off",
+        "Lets these addresses take pages out of the cache with the method PURGE. Without an address, only this machine may.",
+    ),
+    (
+        "log",
+        Anywhere,
+        "log /var/log/jetgate/access.log\nlog access.log \"{client} {request} {status}\"\nlog off",
+        "Writes a line for every request.",
+    ),
     // Steps.
     ("set", Anywhere, "set {name} {header.x-name}", "Gives a name to a value."),
     ("rewrite", Anywhere, "rewrite ^/old/(.*)$ /new/{1}", "Changes the path."),
     ("if", Anywhere, "if {method} is POST { respond 405 }", "Does this only for some requests."),
     ("break", Anywhere, "break", "Leaves out the steps that follow."),
     // A site.
-    ("listen", Site, "listen 8080\nlisten 127.0.0.1:8080\nlisten 8443 tls", "The addresses and ports of this site."),
+    (
+        "listen",
+        Site,
+        "listen 8080\nlisten 127.0.0.1:8080\nlisten 8443 tls\nlisten 10.0.0.5:8443 tls proxy",
+        "The addresses and ports of this site. With proxy, a server in front says who comes.",
+    ),
     (
         "certificate",
         Site,
-        "certificate /etc/ssl/chain.pem /etc/ssl/key.pem",
-        "The certificate and its key. Without this line, jetgate gets one by itself.",
+        "certificate /etc/ssl/chain.pem /etc/ssl/key.pem\ncertificate /etc/letsencrypt/live/example.com/fullchain.pem /etc/letsencrypt/live/example.com/privkey.pem renew",
+        "The certificate and its key. Without this line, jetgate gets one by itself. With renew, it uses this one now and gets the next one. \
+         Without renew, put a new one into the same files, and it is in use within a minute.",
     ),
-    ("tls", Site, "tls 1.2 1.3", "The versions of TLS."),
+    (
+        "tls",
+        Site,
+        "tls 1.2 1.3\ntls quantum-safe",
+        "The versions of TLS. All visitors who can get a key exchange that is safe from quantum computers, and with quantum-safe \
+         nobody gets in without one.",
+    ),
+    (
+        "http3",
+        Site,
+        "http3 off",
+        "HTTP/3 comes with TLS, over UDP at the same port. Browsers are told so, and what the application says about it (Alt-Svc) is left \
+         out. With this line, visitors of the site get HTTP/2 and HTTP/1.1 only.",
+    ),
     ("tls-ciphers", Site, "tls-ciphers TLS_AES_128_GCM_SHA256", "The ciphers, the best first."),
     (
         "client-certificates",
@@ -164,6 +277,9 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     // The server.
     ("workers", Top, "workers 8\nworkers auto", "How many cores to use."),
     ("user", Top, "user www-data", "Who the server becomes once it has opened its ports."),
+    ("pid-file", Top, "pid-file /run/jetgate.pid", "Where scripts find the number of the process."),
+    ("finish-within", Top, "finish-within 1h", "How long the last answers may take when the server ends or starts again."),
+    ("temporary-files", Top, "temporary-files /var/tmp", "The folder for what is too large for memory. The files have no names there."),
     ("include", Top, "include sites/*.conf", "Reads other files here."),
     (
         "certificates",
@@ -172,7 +288,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Who gives the certificates, and whom to write to.",
     ),
     ("dns", Top, "dns 1.1.1.1", "Where names are looked up."),
-    ("group", Top, "group shop { 10.0.0.5:8080 }", "Gives a name to the addresses of an application."),
+    (
+        "group",
+        Top,
+        "group shop { 10.0.0.5:8080 }\ngroup shop { 10.0.0.5:8080 weight 2; 10.0.0.6:8080 backup; pick least-busy; keep 64 60s; check /health every 2s }",
+        "Gives a name to the addresses of an application. In its block, pick says who gets a request, keep how many connections stay open, \
+         and check how to find out who is well.",
+    ),
     ("map", Top, "map {mobile} from {header.user-agent} { ~*phone 1 }", "Gives a value for a value."),
     ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like."),
     ("cache-store", Top, "cache-store pictures 1GB", "Makes a cache of its own."),
@@ -189,11 +311,13 @@ pub fn most(name: &str, first: &str) -> usize {
         "internal" | "break" => 0,
         "header" | "app-header" if first.starts_with('-') => 1,
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
+        "links" => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
-        "files" | "file" | "fastcgi" | "php" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires"
-        | "ready-made" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses" | "workers" => 1,
-        "login" | "app-redirect" | "timeout" | "certificate" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
-        "app-certificate" => 3,
+        "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
+        | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
+        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" => 1,
+        "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
+        "app-certificate" | "certificate" => 3,
         "cache-store" => 4,
         _ => usize::MAX,
     }
@@ -216,12 +340,22 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("proxy_set_header", "app-header"),
     ("header_up", "app-header"),
     ("client_max_body_size", "upload"),
+    ("proxy_buffering", "buffer"),
+    ("proxy_request_buffering", "buffer"),
+    ("request_buffers", "buffer"),
+    ("response_buffers", "buffer"),
+    ("proxy_temp_path", "temporary-files"),
     ("limit_req", "limit"),
     ("limit_conn", "limit"),
     ("auth_basic", "login"),
     ("basic_auth", "login"),
     ("basicauth", "login"),
     ("auth_request", "ask"),
+    ("secure_link", "signed"),
+    ("disable_symlinks", "links"),
+    ("sub_filter", "replace"),
+    ("forward_auth", "ask"),
+    ("mirror", "copy"),
     ("try_files", "try"),
     ("error_page", "errors"),
     ("autoindex", "list"),

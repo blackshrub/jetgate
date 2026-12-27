@@ -15,12 +15,16 @@ disk or the cache.
 ## What it must have
 
 - TLS, HTTP/1.1, HTTP/2 and HTTP/3
+- Encryption that holds against a quantum computer, on by default and for every visitor whose browser can do it
 - Uploads and WebSocket
-- Static files, a cache, and PHP through FastCGI
+- Static files, PHP through FastCGI, and a cache for files and pages that is the fastest of all
+- To stand in front of any other web server, and to keep a service up when parts of it fail: many applications behind one name, health
+  checks, waiting lines, moving a member out without an error, and two machines that share one address
 - A configuration that is short enough to read at a glance. It also reads the files of nginx, Angie, Caddy, Apache and HAProxy
 - Certificates that come and renew themselves, from Let's Encrypt or any other ACME service
 - Security that is complete without another program:
   - a check for attacks that is always on, reads the OWASP Core Rule Set unchanged, and costs so little that nobody turns it off
+  - rules that keep themselves up to date
   - a refusal of requests that two programs could read differently
   - automatic certificates and safe TLS settings without a choice to make
   - limits for each client on requests, connections and sizes, and time limits for slow ones
@@ -33,7 +37,7 @@ disk or the cache.
 
 - Systems other than Linux.
 - Modules loaded at run time, and application code inside the server.
-- Mail and plain TCP proxying.
+- Mail.
 
 ## Words
 
@@ -86,13 +90,19 @@ disk or the cache.
 - 2026-12-26: io_uring where the system allows it, epoll where it does not. Red Hat Enterprise Linux and Docker switch io_uring
   off by default, because attacks on the kernel have often used it. The server has to start there too, and it never asks anyone
   to switch that protection off.
-- 2026-12-26: a folder is answered from memory. Everything that can be asked for is made at the start, so a request costs one
-  look into a table and no path can lead out of the folder. Our own website runs on it. A folder that does not fit into memory,
-  such as uploads or videos, needs another way and comes with the new core.
+- 2026-12-26: small files are answered from memory, and the system sends large ones by itself. A change on the disk shows within a
+  second, without a restart. Our own website runs on it.
+- 2026-12-26: the OWASP rules are a part of the program, so there is nothing to download, and nobody starts without them by accident.
 - 2026-12-26: whoever comes to jetgate comes from another web server, so moving has to be easy. There is one model of sites inside
   and several languages that fill it: our own short one, and those of the servers people come from. A line that is not understood
   is named with its file and number. It is never skipped in silence.
+- 2026-12-26: jetgate takes nothing from the system it runs on: one file with its own cryptography, rules and tables, for any Linux.
+  What a kernel or a container does not allow, it does in another way.
 - 2026-12-26: what is good for everyone is on without a line in the configuration: HTTP/2, HTTP/3, certificates, compression, the
   check for attacks and sensible limits. The configuration says only what is special about a site.
 - 2026-12-26: the words on GitHub and on the website are as strong as the numbers allow. The claim comes first and the proof
   right below it. The slogan is "Everyone else hits the wall."
+- 2026-12-26: post-quantum encryption is on for everyone and costs nothing. The key exchange always has two locks, a curve and
+  ML-KEM, and no line of an old configuration takes the second one away without a word. Whoever wants can refuse visitors without it.
+- 2026-12-26: the first release waits until one jetgate has replaced nginx, Angie, H2O, HAProxy and Envoy on a server in production,
+  and is faster there than each of them and than the best combination of them. Until then the code is public and the packages wait.

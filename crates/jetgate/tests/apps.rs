@@ -1,0 +1,327 @@
+//! Checks how the server finds out which applications are well, and how one of them is taken out for a while.
+mod common;
+
+use common::{
+    Server, has,
+    origin::{Origin, reply, target},
+    request,
+};
+use std::{
+    env, fs,
+    io::{Read, Write},
+    path::PathBuf,
+    process::{self, Command},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// An application with a health that the test decides about. It says its port, and `/slow` takes until the test lets it go on.
+struct Backend {
+    origin: Origin,
+    /// The status of `/health`.
+    health: Arc<AtomicU32>,
+    is_free: Arc<AtomicU32>,
+}
+
+impl Backend {
+    fn new() -> Self {
+        let (health, is_free) = (Arc::new(AtomicU32::new(200)), Arc::new(AtomicU32::new(0)));
+        let (now, free) = (health.clone(), is_free.clone());
+        let origin = Origin::new(move |head, _, stream| {
+            let port = stream.local_addr().unwrap().port().to_string();
+            match target(head) {
+                "/health" => reply(stream, now.load(SeqCst) as u16, "", b"I am as I am"),
+                "/upgrade" => {
+                    let _ = stream.write_all(b"HTTP/1.1 101 Go\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nHI");
+                    while matches!(stream.read(&mut [0; 100]), Ok(1..)) {}
+                }
+                path => {
+                    while path == "/slow" && free.load(SeqCst) == 0 {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    reply(stream, 200, "", port.as_bytes());
+                }
+            }
+        });
+        Self { origin, health, is_free }
+    }
+
+    fn port(&self) -> String {
+        self.origin.address.port().to_string()
+    }
+
+    fn address(&self) -> String {
+        self.origin.address.to_string()
+    }
+}
+
+/// A folder for what the server has to know after a restart, which is gone after the test.
+struct State(PathBuf);
+
+impl State {
+    fn new() -> Self {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let name = format!("apps-state-{}-{}", process::id(), COUNT.fetch_add(1, SeqCst));
+        Self(PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name))
+    }
+
+    fn launch(&self, config: &str, has_ring: bool) -> Server {
+        let mut variables = vec![("JETGATE_STATE", self.0.to_str().unwrap())];
+        variables.extend((!has_ring).then_some(("JETGATE_WITHOUT_IO_URING", "1")));
+        Server::launch(config, &[], &variables)
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn site(lines: &str) -> String {
+    format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp shop\n}}\ngroup shop {{\n{lines}\n}}\n")
+}
+
+/// Runs a command for this server: its answer, and what it says.
+fn run(server: &Server, words: &[&str]) -> (i32, String) {
+    // The process stands before the options.
+    let (words, options) = words.split_at(words.iter().position(|word| word.starts_with("--")).unwrap_or(words.len()));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_jetgate"));
+    let run = command.args(words).arg(server.number.to_string()).args(options).output().unwrap();
+    (run.status.code().unwrap(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
+}
+
+/// The ports of the applications that have answered so many requests, each on a connection of its own.
+fn who(server: &Server, count: usize) -> Vec<String> {
+    let mut all: Vec<String> = (0..count).map(|_| String::from_utf8(server.get("/").1).unwrap()).collect();
+    all.sort();
+    all.dedup();
+    all
+}
+
+#[track_caller]
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < Duration::from_secs(15), "{what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The value of a number that the server says about itself.
+fn number(server: &Server, name: &str) -> f64 {
+    let all = String::from_utf8(server.get("/numbers").1).unwrap();
+    let line = all.lines().find(|line| line.starts_with(name)).unwrap_or_else(|| panic!("no {name} in\n{all}"));
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+#[test]
+fn what_one_worker_finds_out_all_of_them_know() {
+    let good = Backend::new();
+    let closed = "127.0.0.1:1";
+    let lines = format!("{closed} failures 1 pause 60s\n{}", good.address());
+    let config = site(&lines).replace("app shop", "/numbers metrics\napp shop");
+    let server = Server::with(&config, &[]);
+    assert_eq!(who(&server, 40), [good.port()]);
+    let name = format!("jetgate_application_failures_total{{application=\"shop\",member=\"{closed}\",reason=\"unreachable\"}}");
+    assert_eq!(number(&server, &name), 1.0, "both workers have tried it");
+    let (code, said) = run(&server, &["apps"]);
+    has(&said, &[closed, "shop", "left out", "more: nobody listens there", &good.address(), "well"]);
+    assert_eq!(code, 0, "the other one can answer: {said}");
+}
+
+#[test]
+fn checks_say_who_gets_requests() {
+    for has_ring in [true, false] {
+        let (first, second) = (Backend::new(), Backend::new());
+        first.health.store(503, SeqCst);
+        let check = "check /health every 60ms within 5s host shop.test fails 2 passes 3";
+        let state = State::new();
+        let server = state.launch(&site(&format!("{}\n{}\n{check}", first.address(), second.address())), has_ring);
+        assert!(server.logged(&format!("{} in the group shop gets no requests until its checks pass: ", first.address())));
+        assert_eq!(who(&server, 10), [second.port()]);
+        let (code, said) = run(&server, &["apps"]);
+        has(&said, &["left out", "until its checks pass: ", "503"]);
+        assert_eq!(code, 0, "{said}");
+        let asked = &first.origin.asked("/health")[0];
+        has(&asked.to_ascii_lowercase(), &["get /health http/1.1\r\n", "host: shop.test\r\n", "user-agent: jetgate-check\r\n"]);
+
+        first.health.store(204, SeqCst);
+        assert!(server.logged(&format!("{} in the group shop is back after ", first.address())));
+        assert_eq!(who(&server, 10).len(), 2);
+
+        // Nobody is well now. An answer of theirs is still better than none.
+        first.health.store(500, SeqCst);
+        second.health.store(500, SeqCst);
+        until("one of them still counts as well", || run(&server, &["apps"]).0 == 1);
+        has(&run(&server, &["apps"]).1, &["Nobody can answer for shop, so visitors get an error there."]);
+        assert_eq!(server.get("/").0, 200);
+    }
+}
+
+#[test]
+fn a_check_without_a_path_only_opens_a_connection() {
+    let (listener, good) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), Backend::new());
+    let address = listener.local_addr().unwrap();
+    let server = Server::with(&site(&format!("{address} backup\n{}\ncheck every 50ms fails 1 passes 1", good.address())), &[]);
+    until("it does not count as well", || run(&server, &["apps"]).1.matches("  well").count() == 2);
+    drop(listener);
+    assert!(server.logged(&format!("{address} in the group shop gets no requests until its checks pass: nobody listens there")));
+    assert_eq!(who(&server, 4), [good.port()]);
+}
+
+#[test]
+fn one_that_is_paused_finishes_what_it_has_begun() {
+    for has_ring in [true, false] {
+        let (first, second) = (Backend::new(), Backend::new());
+        let state = State::new();
+        let server = state.launch(&site(&format!("{}\n{} backup", first.address(), second.address())), has_ring);
+        let mut slow = server.connect();
+        slow.write_all(request("/slow", "Connection: close\r\n").as_bytes()).unwrap();
+        let mut socket = server.connect();
+        socket.write_all(request("/upgrade", "Connection: Upgrade\r\nUpgrade: websocket\r\n").as_bytes()).unwrap();
+        until("it has not got both", || first.origin.count("/slow") + first.origin.count("/upgrade") == 2);
+        until("they are not counted", || run(&server, &["apps", "--json"]).1.contains("\"requests\":2"));
+
+        // Its port is enough.
+        let (code, said) = run(&server, &["pause", &first.port(), "--wait", "200ms"]);
+        has(&said, &[&format!("{} gets no new requests.", first.address()), "It still works on 2 requests."]);
+        has(&said, &["The 0.2 seconds are over. Still under way there: 2 requests."]);
+        assert_eq!(code, 1, "{said}");
+        assert_eq!(who(&server, 6), [second.port()]);
+        has(&run(&server, &["apps"]).1, &["paused", "Send requests to one that is paused again with: jetgate resume ADDRESS"]);
+        has(&run(&server, &["status"]).1, &[&format!("{} is paused.", first.address())]);
+
+        first.is_free.store(1, SeqCst);
+        let mut answer = String::new();
+        slow.read_to_string(&mut answer).unwrap();
+        has(&answer, &["HTTP/1.1 200", &first.port()]);
+        assert_eq!(run(&server, &["pause", &first.port(), "--wait", "200ms"]).0, 1, "the other one still talks");
+        drop(socket);
+        let (code, said) = run(&server, &["pause", &first.port(), "--wait", "10s"]);
+        assert_eq!(code, 0, "{said}");
+        has(&said, &["Nothing is under way there any more."]);
+
+        let (code, said) = run(&server, &["resume", &first.address(), "--wait"]);
+        has(&said, &[&format!("{} gets requests again.", first.address()), "It is well."]);
+        assert_eq!((code, who(&server, 6)), (0, vec![first.port()]));
+    }
+}
+
+#[test]
+fn the_last_one_is_not_paused_by_mistake() {
+    let (first, second) = (Backend::new(), Backend::new());
+    let state = State::new();
+    let server = state.launch(&site(&format!("{}\n{}\ncheck /health every 60ms", first.address(), second.address())), true);
+    second.health.store(500, SeqCst);
+    until("it still counts as well", || run(&server, &["apps"]).1.contains("left out"));
+    let (code, said) = run(&server, &["pause", &first.address()]);
+    has(&said, &["Nobody else in the group shop can answer now", &format!("jetgate pause {} --force", first.address())]);
+    assert_eq!((code, server.get("/").0), (1, 200));
+
+    // One that is not well comes back when its checks say so.
+    assert_eq!(run(&server, &["pause", &second.address()]).0, 0);
+    let (code, said) = run(&server, &["resume", &second.address(), "--wait", "200ms"]);
+    has(&said, &["as soon as its checks pass. At the moment they do not: ", "The 0.2 seconds are over. ", "is left out, for "]);
+    assert_eq!(code, 1, "{said}");
+    second.health.store(200, SeqCst);
+    assert_eq!(run(&server, &["resume", &second.address(), "--wait", "10s"]).0, 0);
+    assert_eq!(run(&server, &["pause", &first.address(), "--wait"]).0, 0);
+
+    let (code, _) = run(&server, &["pause", &second.address(), "--force"]);
+    let (status, page) = server.get("/");
+    assert_eq!((code, status), (0, 503));
+    assert!(!String::from_utf8_lossy(&page).contains("resume"), "visitors cannot do anything about it");
+    assert!(server.logged("all of them are paused, so nobody answers. To send requests again: jetgate resume "));
+
+    for (words, wanted) in [
+        (&["pause", "10.0.0.9:80"][..], &["No application here has the address 10.0.0.9:80. These are there:", &first.address()][..]),
+        (&["resume", "10.0.0.9:80"], &["No application here has the address 10.0.0.9:80."]),
+    ] {
+        let (code, said) = run(&server, words);
+        has(&said, wanted);
+        assert_eq!(code, 1, "{said}");
+    }
+    let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).arg("pause").output().unwrap();
+    assert_eq!(run.status.code(), Some(2));
+    has(&String::from_utf8_lossy(&run.stderr), &["Which application?"]);
+}
+
+#[test]
+fn a_pause_outlives_the_server() {
+    let (first, second) = (Backend::new(), Backend::new());
+    let state = State::new();
+    let config = site(&format!("{}\n{}", first.address(), second.address()));
+    let mut server = state.launch(&config, true);
+    // This one alone gets the connection that stays.
+    assert_eq!(run(&server, &["pause", &second.address()]).0, 0);
+    let mut socket = server.connect();
+    socket.write_all(request("/upgrade", "Connection: Upgrade\r\nUpgrade: websocket\r\n").as_bytes()).unwrap();
+    until("nobody has got it", || first.origin.count("/upgrade") == 1);
+    assert_eq!(run(&server, &["resume", &second.address()]).0, 0);
+    assert_eq!(run(&server, &["pause", &first.address()]).0, 0);
+
+    let (is_done, said) = server.restart();
+    assert!(is_done, "{said}");
+    assert_eq!(who(&server, 6), [second.port()]);
+    // The server before this one still holds the connection that nobody has closed.
+    let (code, said) = run(&server, &["pause", &first.address(), "--wait", "1s"]);
+    has(&said, &["The 1 seconds are over. Still under way there: 1 request."]);
+    assert_eq!(code, 1, "{said}");
+    drop(socket);
+    let (code, said) = run(&server, &["pause", &first.address(), "--wait", "10s"]);
+    assert_eq!(code, 0, "{said}");
+
+    // Both servers hear it, and the next one knows it too.
+    assert_eq!(run(&server, &["resume", &first.address()]).0, 0);
+    assert_eq!(run(&server, &["pause", &second.address()]).0, 0);
+    let (is_done, said) = server.restart();
+    assert!(is_done, "{said}");
+    assert_eq!(who(&server, 6), [first.port()]);
+
+    // It is forgotten once it is gone from the configuration.
+    let (is_done, said) = server.change(&site(&first.address()));
+    assert!(is_done, "{said}");
+    has(&said, &[&format!("{} was paused. It is no longer in the configuration, so that is forgotten.", second.address())]);
+    let (is_done, said) = server.change(&config);
+    assert!(is_done && !said.contains("paused"), "{said}");
+    assert_eq!(who(&server, 6).len(), 2);
+    assert_eq!(fs::read_dir(state.0.join("paused")).unwrap().count(), 0, "nothing is left to remember");
+}
+
+#[test]
+fn a_new_start_knows_who_was_paused() {
+    let (first, second) = (Backend::new(), Backend::new());
+    let state = State::new();
+    let config = format!("{}{}", "workers 2\n", site(&format!("{}\n{}", first.address(), second.address())));
+    let folder = State::new();
+    fs::create_dir_all(&folder.0).unwrap();
+    let file = folder.0.join("a strange name.conf");
+    fs::write(&file, config).unwrap();
+    let begin = || {
+        let errors = fs::File::create(folder.0.join("log")).unwrap();
+        Command::new(env!("CARGO_BIN_EXE_jetgate")).arg(&file).env("JETGATE_STATE", &state.0).stderr(errors).spawn().unwrap()
+    };
+    let say = |words: &[&str]| {
+        let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args(words).arg(&file).output().unwrap();
+        (run.status.code().unwrap(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
+    };
+    let mut server = begin();
+    until("it does not answer", || say(&["status"]).0 == 0);
+    let (code, said) = say(&["pause", &first.address()]);
+    assert_eq!(code, 0, "{said}");
+    assert_eq!(say(&["stop"]).0, 0);
+    server.wait().unwrap();
+    let mut server = begin();
+    until("it does not answer", || say(&["status"]).0 == 0);
+    let (_, said) = say(&["apps"]);
+    let log = fs::read_to_string(folder.0.join("log")).unwrap();
+    assert_eq!(say(&["stop"]).0, 0);
+    server.wait().unwrap();
+    has(&said, &["paused", "well"]);
+    has(&log, &[&format!("{} is still paused, for ", first.address()), &format!("jetgate resume {}", first.address())]);
+}

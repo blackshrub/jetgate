@@ -1,0 +1,604 @@
+//! Finds out who answers a request.
+use crate::{
+    files::{Entry, What},
+    known::{Known, clean, encode},
+};
+use config::{
+    model::{
+        Access, Answer, App, Area, Ask, Beside, Kind, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut, Test, Then, To,
+    },
+    pattern::Pattern,
+    types,
+    value::{Piece, Text, Value},
+};
+use std::{
+    io::Write,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    ptr,
+    rc::Rc,
+    sync::Arc,
+};
+
+/// So often a request may be sent to another path.
+const TURNS: u8 = 10;
+
+/// What is to be done with a request.
+pub enum Next<'s> {
+    Forward(&'s App),
+    File(Rc<Entry>),
+    /// The application has named a path inside this server that answers.
+    Inside(Vec<u8>),
+    /// An answer that the application has given before.
+    Stored(Arc<cache::Stored>, &'s App),
+    /// An answer with this text, and what kind of text it is if its name does not say so.
+    Say(u16, &'static str, Vec<u8>),
+    /// The visitor has to go to this address.
+    Move(u16, Vec<u8>),
+    /// Somebody else has to say first whether it may pass.
+    Ask(&'s Ask),
+    /// Pages have to leave a cache.
+    Purge(&'s TakeOut),
+    /// The numbers of the server, all of them or the few that nginx has.
+    Numbers(bool),
+    /// An error, for which there may be a page.
+    Refuse(u16),
+    /// The connection ends without a word.
+    Drop,
+}
+
+/// What steps have led to.
+enum Turn<'s> {
+    GoOn,
+    /// The steps that follow are left out.
+    Break,
+    /// The path has changed, so another block may have to answer.
+    Again,
+    Done(Next<'s>),
+}
+
+/// Looks at a request for the first time. Returns nothing if the block that was found has to answer.
+///
+/// `https` is the port to which everybody is sent.
+pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> {
+    let site = known.site;
+    believe(known, &site.area.settings);
+    if !site.patterns.is_empty() {
+        let mut host = Vec::new();
+        known.value(&Value::Host, &mut host);
+        site.patterns.iter().any(|pattern| known.fits(pattern, &host));
+    }
+    let moved = https.map(|port| {
+        let mut to = b"https://".to_vec();
+        known.value(&Value::Host, &mut to);
+        if port != 443 {
+            let _ = write!(to, ":{port}");
+        }
+        to.extend_from_slice(known.target());
+        Next::Move(if known.is_safe() { 301 } else { 308 }, to)
+    });
+    if moved.is_some() && known.method() != b"PURGE" {
+        return moved;
+    }
+    let found = if let Turn::Done(next) = steps(known, &site.steps) { Some(next) } else { find(known) };
+    // Whoever may take pages out needs no TLS for it.
+    if known.purge.is_some() { found } else { moved.or(found) }
+}
+
+/// Believes those in front of this server about the address of the visitor. The nearest one that is not trusted is the visitor.
+fn believe(known: &mut Known, settings: &Settings) {
+    known.client = known.visitor.origin(settings);
+    let Some(name) = settings.trust_header.as_deref().filter(|_| !settings.trust.is_empty()) else { return };
+    let is_trusted = |address: IpAddr| settings.trust.iter().any(|net| net.holds(address));
+    let mut client = known.client;
+    let lines: Vec<&[u8]> = known.header(name.as_bytes()).collect();
+    for item in lines.iter().rev().flat_map(|line| line.rsplit(|&c| c == b',')) {
+        if !is_trusted(client.ip()) {
+            break;
+        }
+        let item = std::str::from_utf8(item.trim_ascii()).unwrap_or_default();
+        let address = item.parse().or_else(|_| item.trim_matches(['[', ']']).parse().map(|ip| SocketAddr::new(ip, 0)));
+        let Ok(address) = address else { break };
+        client = address;
+    }
+    known.client = client;
+}
+
+/// Finds the block for the path.
+fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
+    loop {
+        if known.turns == TURNS {
+            return Some(Next::Refuse(500));
+        }
+        known.turns += 1;
+        known.is_final = false;
+        let site = known.site;
+        let mut patterns: Vec<&Pattern> = Vec::new();
+        known.area = site.find_by(known.path(), |pattern| patterns.push(pattern));
+        if !patterns.is_empty() {
+            let path = known.path().to_vec();
+            patterns.into_iter().for_each(|pattern| _ = known.fits(pattern, &path));
+        }
+        if let Some(instead) = known.instead.filter(|_| known.area.number == site.area.number) {
+            known.area = instead;
+        }
+        match enter(known) {
+            Turn::Again => {}
+            Turn::Done(next) => return Some(next),
+            _ => return allowed(known),
+        }
+    }
+}
+
+/// Does the steps of a block.
+fn enter<'s>(known: &mut Known<'s>) -> Turn<'s> {
+    let area = known.area;
+    if known.setup.ready(area).trusts_others {
+        believe(known, &area.settings);
+    }
+    if area.steps.is_empty() {
+        return Turn::GoOn;
+    }
+    let turn = steps(known, &area.steps);
+    if let Some(instead) = known.instead.take() {
+        known.area = instead;
+    }
+    turn
+}
+
+fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
+    let mut changed = false;
+    for step in all {
+        match step {
+            Step::Set(slot, text) => {
+                let value = known.filled(text);
+                known.set(*slot, value);
+            }
+            Step::Rewrite { pattern, to, then } => {
+                let path = known.path().to_vec();
+                if !known.fits(pattern, &path) {
+                    continue;
+                }
+                let mut to = known.filled(to);
+                let is_address = to.starts_with(b"http://") || to.starts_with(b"https://");
+                let ends = to.last() == Some(&b'?');
+                if ends {
+                    to.pop();
+                }
+                let has_query = to.contains(&b'?');
+                // What was asked for goes along, unless the new address ends with a question mark.
+                if let Some(query) = known.query().filter(|_| !ends) {
+                    to.push(if has_query { b'&' } else { b'?' });
+                    to.extend_from_slice(query);
+                }
+                match then {
+                    Then::Redirect(status) => return Turn::Done(Next::Move(*status, to)),
+                    _ if is_address => return Turn::Done(Next::Move(302, to)),
+                    _ => known.go_to(&to),
+                }
+                match then {
+                    Then::Again => return Turn::Again,
+                    Then::Stop => {
+                        known.is_final = true;
+                        return Turn::Break;
+                    }
+                    _ => changed = true,
+                }
+            }
+            Step::If(condition) => {
+                if !holds(known, &condition.test) {
+                    continue;
+                }
+                if let Some(area) = &condition.area {
+                    known.instead = Some(area);
+                }
+                match steps(known, &condition.steps) {
+                    Turn::GoOn => {}
+                    turn => return turn,
+                }
+            }
+            Step::Respond(respond) => return Turn::Done(say(known, respond)),
+            Step::Break => return Turn::Break,
+        }
+    }
+    if changed { Turn::Again } else { Turn::GoOn }
+}
+
+fn holds(known: &mut Known, test: &Test) -> bool {
+    match test {
+        Test::Holds(text) => known.holds(text),
+        Test::Is(one, other) => known.filled(one) == known.filled(other),
+        Test::Matches(text, pattern) => {
+            let value = known.filled(text);
+            known.fits(pattern, &value)
+        }
+        Test::Exists(text, kind) => {
+            let entry = known.look(known.area, &known.filled(text));
+            match (&entry.what, kind) {
+                (What::File(_), Kind::Anything | Kind::File) | (What::Folder, Kind::Anything | Kind::Folder) => true,
+                (What::File(file), Kind::Program) => file.is_program,
+                (What::Closed, kind) => *kind == Kind::Anything,
+                _ => false,
+            }
+        }
+        Test::Not(test) => !holds(known, test),
+    }
+}
+
+/// Whether the visitor may come in here. Notes who has to be asked about it.
+fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
+    let settings: &'s Settings = &known.area.settings;
+    if settings.internal && !known.is_inside {
+        return Some(Next::Refuse(404));
+    }
+    known.question = None;
+    if known.is_beside {
+        return None;
+    }
+    if settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass) && !known.is_page {
+        match known.signed() {
+            b"1" => {}
+            b"0" => return Some(Next::Refuse(410)),
+            _ => return Some(Next::Refuse(403)),
+        }
+    }
+    let method = known.method();
+    let is_listed = |methods: &Vec<String>| methods.iter().any(|one| one.as_bytes() == method || one == "GET" && method == b"HEAD");
+    let others = settings.other_methods.as_ref().filter(|(methods, _)| !is_listed(methods));
+    if others.is_some_and(|(_, access)| says(access, known.client.ip()) == Some(false)) {
+        return Some(Next::Refuse(403));
+    }
+    let said = says(&settings.access, known.client.ip());
+    // Everybody may see the page for an error, but not with a site like nginx.
+    let ask = settings.ask.as_ref().filter(|ask| ask.is_short || !known.is_page);
+    if said == Some(false) && !(settings.any && ask.is_some()) {
+        return Some(Next::Refuse(403));
+    }
+    if let Some(purge) = &settings.cache.purge {
+        let is_meant = known.method() == b"PURGE" && !purge.from.is_empty();
+        let client = known.client.ip();
+        // A program on this machine that asks for the site by its name comes from the public address.
+        let is_here = known.client == known.visitor.peer && client == known.visitor.server.ip();
+        let may = |ip: IpAddr| purge.from.iter().any(|net| net.is_none_or(|net| net.holds(ip)));
+        if is_meant && !may(client) && !(is_here && may(IpAddr::V4(Ipv4Addr::LOCALHOST))) {
+            let text = format!("{client} may not take pages out of the cache. This line allows it: cache-purge from {client}\n");
+            return Some(Next::Say(403, "text/plain", text.into_bytes()));
+        }
+        if is_meant || purge.when.iter().any(|text| known.holds(text)) {
+            known.purge = Some(purge);
+            return None;
+        }
+    }
+    let is_enough = settings.any && said == Some(true);
+    known.question = ask.filter(|ask| !is_enough && !known.agreed.is_some_and(|agreed| is_same(agreed, ask)));
+    None
+}
+
+/// Whether it is the same question, so that the answer is known. A request that goes from one block to another is asked about once then.
+fn is_same(one: &Ask, other: &Ask) -> bool {
+    /// Whether a text says the same for all of a request, also when its path has changed on the way.
+    fn is_steady(text: &Text) -> bool {
+        text.values().all(|value| {
+            use Value::{
+                Client, Cookie, ForwardedFor, FrontAddress, FrontPort, Header, Host, Id, Method, Peer, Protocol, Scheme, Site, Uri,
+            };
+            let is_of_visitor = matches!(value, Client | Peer | ForwardedFor | FrontAddress | FrontPort);
+            is_of_visitor || matches!(value, Header(_) | Cookie(_) | Host | Uri | Method | Scheme | Protocol | Id | Site)
+        })
+    }
+    if ptr::eq(one, other) {
+        return true;
+    }
+    let is_same_one = match (&one.who, &other.who) {
+        (Beside::Path(one), Beside::Path(other)) => one == other && is_steady(one),
+        (Beside::App(one), Beside::App(other)) => {
+            let (Answer::App(app), Answer::App(other_app)) = (&one.answer, &other.answer) else { return false };
+            let path = if let Some(NewPath::Whole(path)) = &app.path { is_steady(path) } else { false };
+            let to = if let To::Text(to) = &app.to { is_steady(to) } else { true };
+            let (headers, others) = (&one.settings.app_headers, &other.settings.app_headers);
+            let are_steady = headers.iter().filter_map(|(_, text)| text.as_ref()).all(is_steady);
+            path && to && are_steady && app.to == other_app.to && app.path == other_app.path && headers == others
+        }
+        _ => false,
+    };
+    is_same_one && one.sets == other.sets
+}
+
+/// Finds the block for another path, and what it answers.
+pub fn go<'s>(known: &mut Known<'s>) -> Next<'s> {
+    known.is_inside = true;
+    find(known).unwrap_or_else(|| answer(known))
+}
+
+/// Goes on in a block that is called by its name.
+fn named<'s>(known: &mut Known<'s>, name: &str) -> Next<'s> {
+    known.turns += 1;
+    let Some(area) = known.site.named.get(name).filter(|_| known.turns < TURNS) else { return Next::Refuse(500) };
+    (known.area, known.is_inside) = (area, true);
+    match enter(known) {
+        Turn::Again => go(known),
+        Turn::Done(next) => next,
+        _ => allowed(known).unwrap_or_else(|| answer(known)),
+    }
+}
+
+/// What the block answers.
+pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
+    known.copies = &[];
+    if let Some(ask) = known.question.take() {
+        return Next::Ask(ask);
+    }
+    let area: &'s Area = known.area;
+    let is_passed_on =
+        !matches!(area.answer, Answer::Respond(_)) && !known.is_beside && !known.is_copied && !known.is_page && known.purge.is_none();
+    if is_passed_on {
+        known.copies = &area.settings.copies;
+    }
+    let Some((tries, otherwise)) = &area.settings.tries else { return by(known, &area.answer) };
+    for text in tries {
+        let mut path = known.filled(text);
+        let Some(found) = lies_at(known, &path).filter(|found| !matches!(found.what, What::Link)) else { continue };
+        let is_folder = found.is_folder();
+        if area.settings.like_nginx {
+            if is_folder != text.ends_with_slash() {
+                continue;
+            }
+            if is_folder {
+                path.pop();
+            }
+        } else if is_folder {
+            // It counts if there is something to show for it.
+            if let Some(next) = folder(known, path) {
+                return next;
+            }
+            continue;
+        } else if path.last() == Some(&b'/') {
+            continue;
+        }
+        // What follows a script in the path belongs to it.
+        if area.fcgi().is_none() || known.script().0 != path {
+            known.find_at(path);
+        }
+        return if matches!((&area.answer, &found.what), (Answer::Files, What::File(_))) {
+            Next::File(found)
+        } else {
+            by(known, &area.answer)
+        };
+    }
+    match otherwise {
+        Otherwise::Status(status) => Next::Refuse(*status),
+        Otherwise::Path(text) => {
+            let target = known.filled(text);
+            known.go_to(&target);
+            if !target.contains(&b'?') {
+                known.change_query(Vec::new());
+            }
+            go(known)
+        }
+        Otherwise::Named(name) => named(known, name),
+        Otherwise::Answer(answer) => by(known, answer),
+    }
+}
+
+fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
+    match answer {
+        Answer::Files => {
+            let Some(found) = lies_at(known, known.path()) else { return Next::Refuse(404) };
+            match &found.what {
+                What::File(_) => Next::File(found),
+                What::Closed | What::Link => Next::Refuse(403),
+                _ => {
+                    let path = known.path().to_vec();
+                    folder(known, path).unwrap_or(Next::Refuse(if known.area.settings.like_nginx { 403 } else { 404 }))
+                }
+            }
+        }
+        Answer::App(app) => {
+            // Whoever looks for scripts that are not there does not keep the application busy.
+            let is_there = |script: &[u8]| lies_at(known, script).is_some_and(|entry| entry.file().is_some());
+            let is_checked = app.fcgi.as_ref().is_some_and(|fcgi| fcgi.is_checked);
+            if is_checked && !is_there(&known.script().0) { Next::Refuse(404) } else { Next::Forward(app) }
+        }
+        Answer::Respond(respond) => say(known, respond),
+        Answer::Purge(what) => Next::Purge(what),
+        Answer::Metrics { short } => numbers(known, *short),
+        Answer::Nobody => Next::Refuse(404),
+    }
+}
+
+/// The numbers of the server are for its owner. Unless the configuration says who may read them, that is only somebody on this machine.
+fn numbers<'s>(known: &Known<'s>, is_short: bool) -> Next<'s> {
+    if !matches!(known.method(), b"GET" | b"HEAD") {
+        return Next::Refuse(405);
+    }
+    let (settings, client) = (&known.area.settings, known.client.ip());
+    let asks_who = settings.login.is_some() || settings.ask.is_some() || settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass);
+    let is_known = || known.visitor.secure.as_ref().is_some_and(|secure| secure.identity.is_some());
+    let has_certificate = matches!(known.site.tls.clients, Some((_, true))) && is_known();
+    // nginx shows them to everybody, and what is translated from it does the same.
+    let is_said = settings.like_nginx || settings.internal || asks_who || has_certificate || says(&settings.access, client) == Some(true);
+    // Somebody behind another server on this machine is somewhere else.
+    let is_sent_on = [&b"x-forwarded-for"[..], b"forwarded"].iter().any(|name| known.header(name).next().is_some());
+    let is_unknown = is_sent_on && known.client == known.visitor.origin(settings);
+    let is_here = !is_sent_on && (client.to_canonical().is_loopback() || client == known.visitor.server.ip());
+    if is_said || is_here {
+        return Next::Numbers(is_short);
+    }
+    let then = match is_unknown {
+        // Whoever lets in the server in front lets in all that come through it.
+        true => format!("You come through {client}. Say with \"trust\" that it may be believed, and with \"allow\" who may read them.\n"),
+        false => format!("This line lets {client} read them too: allow {client}\n"),
+    };
+    Next::Say(403, "text/plain", format!("Only this machine may read the numbers of the server. {then}").into_bytes())
+}
+
+/// What the first rule says that fits an address, if there is one.
+fn says(access: &Access, client: IpAddr) -> Option<bool> {
+    let rule = access.iter().find(|(_, net)| net.is_none_or(|net| net.holds(client)));
+    rule.map(|&(allow, _)| allow)
+}
+
+/// What lies at a path. Nothing if nobody may know.
+fn lies_at(known: &Known, path: &[u8]) -> Option<Rc<Entry>> {
+    if is_hidden(path, known.setup.ready(known.area).shows_hidden) {
+        return None;
+    }
+    let found = known.look(known.area, &known.file(path)?);
+    (!matches!(found.what, What::Nothing)).then_some(found)
+}
+
+/// Names that begin with a dot are for the people who run the site, but for one.
+fn is_hidden(path: &[u8], shows_hidden: bool) -> bool {
+    let mut names = path.split(|&c| c == b'/').filter(|name| name.first() == Some(&b'.'));
+    let is_known = |name: &[u8]| name != b".." && (shows_hidden || name == b".well-known");
+    !names.all(is_known)
+}
+
+/// A folder is answered with its index. Without a slash at the end of its path, links in it would lead elsewhere.
+fn folder<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Option<Next<'s>> {
+    let settings = &known.area.settings;
+    if path.last() != Some(&b'/') {
+        let mut with_slash = path.clone();
+        with_slash.push(b'/');
+        index(known, &settings.index, &with_slash)?;
+        let mut to = Vec::new();
+        encode(&with_slash, &mut to);
+        if let Some(query) = known.query() {
+            to.push(b'?');
+            to.extend_from_slice(query);
+        }
+        return Some(Next::Move(301, to));
+    }
+    let (new, file) = index(known, &settings.index, &path)?;
+    if known.site.find(&new).number == known.area.number || file.is_none() && known.turns == TURNS {
+        known.find_at(new);
+        return file.map(Next::File);
+    }
+    known.go_to(&new);
+    Some(go(known))
+}
+
+/// The path of the page that stands for a folder, and its file if it is known already.
+fn index(known: &Known, names: &[Text], folder: &[u8]) -> Option<(Vec<u8>, Option<Rc<Entry>>)> {
+    names.iter().find_map(|name| {
+        let name = known.filled(name);
+        if name.first() == Some(&b'/') {
+            return Some((name, None));
+        }
+        let path = [folder, &name].concat();
+        let found = known.look(known.area, &known.file(&path)?);
+        found.file().is_some().then_some((path, Some(found)))
+    })
+}
+
+fn say<'s>(known: &Known<'s>, respond: &'s Respond) -> Next<'s> {
+    // Only who runs the site decides that a text is a page. What a visitor has sent may be in it.
+    let is_page =
+        respond.text.as_ref().is_some_and(|text| matches!(text.0.first(), Some(Piece::Fixed(text)) if text.trim_start().starts_with('<')));
+    let kind = if is_page { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" };
+    let text = respond.text.as_ref().map(|text| known.filled(text));
+    match (respond.status, text) {
+        (444, _) => Next::Drop,
+        (status @ (301 | 302 | 303 | 307 | 308), text) => Next::Move(status, text.unwrap_or_default()),
+        (status, Some(text)) => Next::Say(status, kind, text),
+        (status @ 300.., None) => Next::Refuse(status),
+        (status, None) => Next::Say(status, kind, Vec::new()),
+    }
+}
+
+/// Goes on with a path, or with a block, that an application has named.
+pub fn inside<'s>(known: &mut Known<'s>, to: &[u8]) -> Next<'s> {
+    if to.first() == Some(&b'@') {
+        return named(known, &String::from_utf8_lossy(to));
+    }
+    let end = to.iter().position(|&c| c == b'?').unwrap_or(to.len());
+    // It comes as it would in a link, so it may have signs in it that stand for others.
+    let Some(path) = clean(&to[..end]).filter(|_| to.first() == Some(&b'/')) else { return Next::Refuse(404) };
+    let path = path.unwrap_or_else(|| to[..end].to_vec());
+    known.go_to(&path);
+    known.find_at(path);
+    known.change_query(to.get(end + 1..).unwrap_or_default().to_vec());
+    go(known)
+}
+
+/// Whether there is a page for this error.
+pub fn has_page(settings: &Settings, status: u16) -> bool {
+    settings.errors.iter().any(|page| page.statuses.contains(&status))
+}
+
+/// What is answered instead of a plain error. Nothing if there is no page for it, or if the page itself has failed.
+pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
+    if known.is_page {
+        return None;
+    }
+    (known.is_page, known.status) = (true, status);
+    if known.is_beside {
+        // Only the number counts.
+        return None;
+    }
+    let settings = &known.area.settings;
+    let Some(page) = settings.errors.iter().find(|page| page.statuses.contains(&status)) else {
+        // A folder may have a page of its own for it, as `404.html`.
+        let path = format!("/{status}.html");
+        let file = [known.area, &known.site.area].into_iter().find_map(|area| {
+            let found = known.look(area, &known.inside(area, path.as_bytes())?);
+            found.file().is_some().then_some(found)
+        })?;
+        known.page_status = Some(status);
+        known.find_at(path.into_bytes());
+        return Some(Next::File(file));
+    };
+    let to = known.filled(&page.to);
+    known.page_status = match page.status {
+        None => Some(status),
+        Some(NewStatus::Is(status)) => Some(status),
+        Some(NewStatus::OfThePage) => None,
+    };
+    known.turns = 0;
+    match to.first() {
+        Some(b'@') => Some(named(known, &String::from_utf8_lossy(&to))),
+        Some(b'/') => {
+            known.gets = true;
+            known.go_to(&to);
+            Some(go(known))
+        }
+        _ => {
+            let status = known.page_status.take().filter(|status| matches!(status, 301 | 303 | 307 | 308)).unwrap_or(302);
+            Some(Next::Move(status, to))
+        }
+    }
+}
+
+/// The type of what is sent, from the end of its name.
+fn kind<'s>(settings: &'s Settings, path: &[u8]) -> Option<&'s String> {
+    let name = path.rsplit(|&c| c == b'/').next()?;
+    let end = &name[name.iter().rposition(|&c| c == b'.')? + 1..];
+    let end = std::str::from_utf8(end).ok()?;
+    settings.types.get(end).or_else(|| settings.types.get(&end.to_ascii_lowercase()))
+}
+
+/// The type of a file, by the end of its name.
+pub fn kind_of<'s>(settings: &'s Settings, path: &[u8]) -> &'s str {
+    kind(settings, path).unwrap_or(&settings.type_of_others)
+}
+
+/// Whether the types of such texts say how they are written.
+pub fn has_charset(kind: &[u8]) -> bool {
+    let kind = types::bare(kind).to_ascii_lowercase();
+    matches!(&kind[..], b"application/javascript" | b"application/rss+xml") || kind.starts_with(b"text/") && kind != b"text/event-stream"
+}
+
+/// The same with another type for what has no name that says it.
+pub fn kind_or<'s>(settings: &'s Settings, path: &[u8], other: &'s str) -> &'s str {
+    let kind = kind_of(settings, path);
+    if kind == "application/octet-stream" && !other.is_empty() { other } else { kind }
+}
+
+/// Writes the type of what is sent, with its alphabet if it is a text.
+pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
+    let kind = kind_or(settings, path, other);
+    [b"content-type: ", kind.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
+    if let Some(charset) = settings.charset.as_ref().filter(|_| has_charset(kind.as_bytes()) && !kind.contains("charset=")) {
+        [b"; charset=", charset.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
+    }
+    out.extend_from_slice(b"\r\n");
+}

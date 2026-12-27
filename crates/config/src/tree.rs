@@ -1,6 +1,7 @@
 //! The form of a configuration before anybody knows what it means: lines of words, and blocks of lines. Files of other servers are
 //! turned into the same form, so there is one place where a line gets its meaning.
 use std::{
+    collections::HashMap,
     fmt::{self, Write},
     fs,
     path::{Path, PathBuf},
@@ -157,6 +158,8 @@ impl Sources {
                 if line.len() > 160 {
                     return ("Write this instead of the marked text:".to_owned(), text.clone());
                 }
+                // The space before a word goes with it.
+                let before = if text.is_empty() { before.trim_end() } else { before };
                 ("Write this instead:".to_owned(), format!("{before}{text}{after}").trim().to_owned())
             }
         }
@@ -447,6 +450,16 @@ fn write_lines(lines: &[Line], depth: usize, out: &mut String) {
 
 fn write_word(word: &Word, is_first: bool, out: &mut String) {
     let text = &word.text;
+    // At the start of a line in a table, quotes tell a value from a word of the language. A pattern has them behind its sign.
+    if is_first && word.quoted && (matches!(&**text, "else" | "default") || text.starts_with(['~', '='])) {
+        return write_quoted(text, out);
+    }
+    if is_first && !word.quoted && text.starts_with('~') && text.contains([' ', '\t', '"']) {
+        let sign = if text.starts_with("~*") { "~*" } else { "~" };
+        out.push_str(sign);
+        out.push(' ');
+        return write_quoted(&text[sign.len()..], out);
+    }
     let special = text.is_empty()
         || text.contains([' ', '\t', '\n', '\r', '"'])
         || text.starts_with(['#', '\'', ','])
@@ -456,6 +469,10 @@ fn write_word(word: &Word, is_first: bool, out: &mut String) {
     if !special || is_first && !text.contains(' ') && !text.is_empty() {
         return out.push_str(text);
     }
+    write_quoted(text, out);
+}
+
+fn write_quoted(text: &str, out: &mut String) {
     out.push('"');
     let mut rest = text.chars().peekable();
     while let Some(c) = rest.next() {
@@ -485,8 +502,21 @@ pub fn distance(a: &str, b: &str) -> usize {
 
 /// The word that was probably meant.
 pub fn nearest<'a>(word: &str, all: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
-    let near = all.into_iter().map(|known| (distance(word, known), known)).min()?;
+    // Letters are left out more often than they are mistaken for others. Of two that are equally near, the first is taken.
+    let has_all = |long: &str, short: &str| {
+        let mut letters = long.chars();
+        short.chars().all(|letter| letters.any(|c| c == letter))
+    };
+    let is_odd = |known: &str| !has_all(known, word) && !has_all(word, known);
+    let near = all.into_iter().map(|known| (distance(word, known), known)).min_by_key(|&(far, known)| (far, is_odd(known)))?;
     (near.0 <= 1 + word.len() / 4 && near.0 < near.1.len()).then_some(near.1)
+}
+
+/// Names that lie in no order, in one, so that everybody reads the same advice.
+pub fn sorted<V>(all: &HashMap<String, V>) -> Vec<&str> {
+    let mut all: Vec<&str> = all.keys().map(String::as_str).collect();
+    all.sort_unstable();
+    all
 }
 
 /// Remembers where blocks end, to say later which "}" is missing or too much.

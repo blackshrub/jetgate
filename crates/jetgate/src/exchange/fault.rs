@@ -1,0 +1,172 @@
+//! What goes wrong with an application: the status that the visitor gets, and the line in the log that says why.
+use crate::{application::Group, clock, known::Known, numbers::Reason, rights};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    io::{self, ErrorKind},
+    mem,
+    sync::{LazyLock, Mutex, PoisonError},
+    time::Duration,
+};
+
+/// The same line comes once in this many milliseconds.
+const PAUSE: u64 = 60_000;
+/// So many different lines are known at once.
+const MOST: usize = 1000;
+const CLOSED: &str = "it closed the connection without an answer. The log of the application may say why";
+
+/// Why there is no answer.
+pub struct Fault {
+    pub status: u16,
+    /// Empty if there was one, and only another application may have a better one.
+    why: Cow<'static, str>,
+    /// What it is counted as. Nothing if the application cannot help it.
+    reason: Option<Reason>,
+}
+
+impl Fault {
+    pub fn new(status: u16, why: impl Into<Cow<'static, str>>, reason: Reason) -> Self {
+        Self { status, why: why.into(), reason: Some(reason) }
+    }
+
+    /// The visitor has not sent what belongs to the request.
+    pub fn of_client(status: u16) -> Self {
+        Self { status, why: "".into(), reason: None }
+    }
+
+    /// Nobody could be reached.
+    pub fn away(e: &io::Error, time: Duration) -> Self {
+        let why: Cow<'static, str> = match e.kind() {
+            ErrorKind::TimedOut => {
+                format!("no connection within {}. Does a firewall stand in between, or is the application overloaded?", said(time)).into()
+            }
+            ErrorKind::ConnectionRefused => "nobody listens there. Start the application, or correct its address".into(),
+            ErrorKind::NotFound => "there is no such socket. Start the application, or correct the path".into(),
+            ErrorKind::PermissionDenied => {
+                format!("this server may not write to the socket. Allow it to the user \"{}\", who asks", rights::own_name()).into()
+            }
+            _ => format!("it cannot be reached: {e}").into(),
+        };
+        Self::new(super::status_of(e), why, Reason::Unreachable)
+    }
+
+    /// It was reached, but then nothing came.
+    pub fn silent(e: &io::Error, time: Duration) -> Self {
+        match e.kind() {
+            ErrorKind::TimedOut => {
+                let why = format!("no answer within {}. If it needs longer, write: timeout answer {}", said(time), said(time * 5));
+                Self::new(504, why, Reason::Timeout)
+            }
+            ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => Self::closed(),
+            _ => Self::new(502, format!("the connection broke before there was an answer: {e}"), Reason::Closed),
+        }
+    }
+
+    pub fn closed() -> Self {
+        Self::new(502, CLOSED, Reason::Closed)
+    }
+
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
+    /// What came is not what the configuration says. Applications that speak FastCGI have a name of their own there.
+    pub fn strange(is_script: bool) -> Self {
+        let why = match is_script {
+            true => "the answer is not FastCGI. If it speaks HTTP, write \"app\" in front of its address",
+            false => "the answer is not HTTP. If it speaks FastCGI, as PHP-FPM does, write \"php\" in front of its address",
+        };
+        Self::new(502, why, Reason::Invalid)
+    }
+
+    /// Counts it, and writes down why, with the request that has shown it.
+    pub fn log(&self, known: &Known) {
+        let Some(member) = &known.reply.member else { return };
+        self.reason.into_iter().for_each(|reason| member.count_failure(reason));
+        if self.why.is_empty() {
+            return;
+        }
+        let is_misled = self.why == CLOSED && known.area.fcgi().is_none() && is_like_php(&member.name);
+        let hint = if is_misled { ". PHP-FPM does so if it is asked in HTTP: write \"php\" instead of \"app\"" } else { "" };
+        say(format!("{}: {}{hint}", member.name, self.why), known);
+    }
+}
+
+/// Counts an answer that has broken off, and writes down why. The visitor sees at most that something is missing.
+pub fn cut(known: &Known, e: &io::Error) {
+    let Some(member) = &known.reply.member else { return };
+    member.count_failure(Reason::Cut);
+    let why: Cow<'static, str> = match e.kind() {
+        ErrorKind::TimedOut => "it stopped in the middle of its answer, and nothing more came for a long time".into(),
+        ErrorKind::InvalidData => "the body of its answer is not written as HTTP has it, so nobody knows where it ends".into(),
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset => {
+            "it closed the connection in the middle of its answer. The log of the application may say why".into()
+        }
+        _ => format!("the connection broke in the middle of its answer: {e}").into(),
+    };
+    say(format!("{}: {why}", member.name), known);
+}
+
+/// Writes down that nobody may answer, and how to change that.
+pub fn paused(group: &Group, known: &Known) {
+    let names: Vec<_> = group.members().iter().filter(|member| member.health.is_paused()).map(|member| &*member.name).collect();
+    let all = if names.len() == 1 { "it is" } else { "all of them are" };
+    let first = names.first().unwrap_or(&"");
+    say(format!("{}: {all} paused, so nobody answers. To send requests again: jetgate resume {first}", names.join(", ")), known);
+}
+
+/// Writes a line into the log, with the request that it is about. The same one comes once a minute at most.
+pub fn say(line: String, known: &Known) {
+    /// Until when a line is not written again, and how often it would have been.
+    static SAID: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Mutex::default);
+    let now = clock::now();
+    let more = {
+        let mut all = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= MOST {
+            all.clear();
+        }
+        let (until, more) = all.entry(line.clone()).or_default();
+        if now < *until {
+            *more += 1;
+            return;
+        }
+        *until = now + PAUSE;
+        mem::take(more)
+    };
+    let more = if more > 0 { format!(", and {more} more since the last time") } else { String::new() };
+    eprintln!("{line} ({}{more})", fastcgi::log_line(&known.asked()));
+}
+
+/// Whether an address is one where PHP-FPM usually listens.
+fn is_like_php(name: &str) -> bool {
+    name.ends_with(":9000") || name.starts_with("unix:") && (name.contains("php") || name.contains("fpm"))
+}
+
+/// A time as the configuration has it.
+pub fn said(time: Duration) -> String {
+    match time.as_millis() {
+        ms if ms % 1000 != 0 => format!("{ms}ms"),
+        ms if ms % 60_000 != 0 || ms == 60_000 => format!("{}s", ms / 1000),
+        ms => format!("{}m", ms / 60_000),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn times_are_said_as_they_are_written() {
+        let said = |ms| said(Duration::from_millis(ms));
+        assert_eq!(
+            [said(250), said(1250), said(5000), said(60_000), said(90_000), said(300_000)],
+            ["250ms", "1250ms", "5s", "60s", "90s", "5m"]
+        );
+    }
+
+    #[test]
+    fn php_is_known_by_its_address() {
+        let known = ["127.0.0.1:9000", "app:9000", "unix:/run/php/php8.4-fpm.sock"].map(is_like_php);
+        assert_eq!((known, is_like_php("127.0.0.1:3000"), is_like_php("unix:/run/app.sock")), ([true; 3], false, false));
+    }
+}

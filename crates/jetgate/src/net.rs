@@ -1,14 +1,24 @@
 //! What the server asks the kernel for without a ring.
+use crate::datagram;
 use std::{
-    io::{self, PipeReader, PipeWriter},
-    net::{SocketAddr, TcpListener, TcpStream},
+    fs::Permissions,
+    io::{self, PipeReader, PipeWriter, Read},
+    net::{SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
-        unix::ffi::OsStrExt,
+        unix::{
+            ffi::OsStrExt,
+            fs::{FileTypeExt, PermissionsExt},
+            net::{UnixDatagram, UnixListener, UnixStream},
+        },
     },
     path::Path,
     ptr,
+    sync::OnceLock,
 };
+
+/// So many bytes of datagrams may wait for a worker, and as many for the network.
+const WAITING: i32 = 4 * 1024 * 1024;
 
 fn checked(result: i32) -> io::Result<i32> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(result) }
@@ -25,14 +35,18 @@ pub struct Address {
     length: u32,
 }
 
+impl Default for Address {
+    fn default() -> Self {
+        // SAFETY: the storage is plain numbers, for which zeros are valid.
+        Self { raw: Box::new(unsafe { std::mem::zeroed() }), length: 0 }
+    }
+}
+
 impl Address {
-    fn new<T>(address: &T, length: usize) -> Self {
-        // SAFETY: the storage is plain numbers, for which zeros are valid, and large enough for every kind of address.
-        unsafe {
-            let mut raw = Box::new(std::mem::zeroed::<libc::sockaddr_storage>());
-            ptr::copy_nonoverlapping((&raw const *address).cast::<u8>(), (&raw mut *raw).cast::<u8>(), length);
-            Self { raw, length: length as u32 }
-        }
+    fn write<T>(&mut self, address: &T, length: usize) {
+        // SAFETY: these are plain numbers too, and the storage is large enough for every kind of address.
+        unsafe { ptr::copy_nonoverlapping((&raw const *address).cast::<u8>(), (&raw mut *self.raw).cast::<u8>(), length) };
+        self.length = length as u32;
     }
 
     pub fn unix(path: &Path) -> Option<Self> {
@@ -42,11 +56,38 @@ impl Address {
         let path = path.as_os_str().as_bytes();
         // One byte stays zero.
         address.sun_path.get_mut(..path.len() + 1)?.iter_mut().zip(path).for_each(|(to, &from)| *to = from as libc::c_char);
-        Some(Self::new(&address, std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1))
+        let mut whole = Self::default();
+        whole.write(&address, std::mem::offset_of!(libc::sockaddr_un, sun_path) + path.len() + 1);
+        Some(whole)
     }
 
     fn family(&self) -> i32 {
         i32::from(self.raw.ss_family)
+    }
+
+    /// Puts another address in its place.
+    pub fn set(&mut self, address: SocketAddr) {
+        match address {
+            SocketAddr::V4(v4) => {
+                let raw = libc::sockaddr_in {
+                    sin_family: libc::AF_INET as u16,
+                    sin_port: v4.port().to_be(),
+                    sin_addr: libc::in_addr { s_addr: u32::from(*v4.ip()).to_be() },
+                    sin_zero: [0; 8],
+                };
+                self.write(&raw, size_of_val(&raw));
+            }
+            SocketAddr::V6(v6) => {
+                let raw = libc::sockaddr_in6 {
+                    sin6_family: libc::AF_INET6 as u16,
+                    sin6_port: v6.port().to_be(),
+                    sin6_flowinfo: v6.flowinfo(),
+                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
+                    sin6_scope_id: v6.scope_id(),
+                };
+                self.write(&raw, size_of_val(&raw));
+            }
+        }
     }
 
     pub fn raw(&self) -> (*const libc::sockaddr, u32) {
@@ -61,35 +102,21 @@ impl Address {
 
 impl From<SocketAddr> for Address {
     fn from(address: SocketAddr) -> Self {
-        match address {
-            SocketAddr::V4(v4) => {
-                let raw = libc::sockaddr_in {
-                    sin_family: libc::AF_INET as u16,
-                    sin_port: v4.port().to_be(),
-                    sin_addr: libc::in_addr { s_addr: u32::from(*v4.ip()).to_be() },
-                    sin_zero: [0; 8],
-                };
-                Self::new(&raw, size_of_val(&raw))
-            }
-            SocketAddr::V6(v6) => {
-                let raw = libc::sockaddr_in6 {
-                    sin6_family: libc::AF_INET6 as u16,
-                    sin6_port: v6.port().to_be(),
-                    sin6_flowinfo: v6.flowinfo(),
-                    sin6_addr: libc::in6_addr { s6_addr: v6.ip().octets() },
-                    sin6_scope_id: v6.scope_id(),
-                };
-                Self::new(&raw, size_of_val(&raw))
-            }
-        }
+        let mut new = Self::default();
+        new.set(address);
+        new
     }
+}
+
+fn open(family: i32, kind: i32) -> io::Result<OwnedFd> {
+    let how = kind | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+    // SAFETY: the call takes no pointer, and the descriptor belongs to nobody else.
+    Ok(unsafe { OwnedFd::from_raw_fd(checked(libc::socket(family, how, 0))?) })
 }
 
 /// A new socket for connections to this address. Nothing that is asked of it directly waits.
 pub fn socket(address: &Address) -> io::Result<OwnedFd> {
-    let how = libc::SOCK_STREAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
-    // SAFETY: the call takes no pointer, and the descriptor belongs to nobody else.
-    let socket = unsafe { OwnedFd::from_raw_fd(checked(libc::socket(address.family(), how, 0))?) };
+    let socket = open(address.family(), libc::SOCK_STREAM)?;
     if address.family() != libc::AF_UNIX {
         // Accepted connections inherit this from their listener.
         set(&socket, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1)?;
@@ -107,40 +134,180 @@ pub fn uncork(socket: RawFd) {
     let _ = set(&socket, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);
 }
 
+/// The address of this end of a connection.
+pub fn own(socket: RawFd) -> io::Result<SocketAddr> {
+    // SAFETY: the descriptor stays open for the time of the call, and is not closed by it.
+    std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(socket) }).local_addr()
+}
+
 /// Who is on the other side of a connection.
 pub fn peer(socket: RawFd) -> io::Result<SocketAddr> {
     // SAFETY: the descriptor stays open for the time of the call, and is not closed by it.
     std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(socket) }).peer_addr()
 }
 
-fn listen(address: SocketAddr) -> io::Result<TcpListener> {
+fn bound(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
     let raw = Address::from(address);
     let socket = socket(&raw)?;
     set(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
-    set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
+    set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, is_shared.into())?;
     if address.is_ipv6() {
         // IPv4 has listeners of its own.
         set(&socket, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1)?;
     }
     let (address, length) = raw.raw();
     // SAFETY: the address is as long as it is said to be.
-    unsafe {
-        checked(libc::bind(socket.as_raw_fd(), address, length))?;
-        checked(libc::listen(socket.as_raw_fd(), 4096))?;
+    checked(unsafe { libc::bind(socket.as_raw_fd(), address, length) })?;
+    Ok(socket)
+}
+
+/// From now on, others can connect to it.
+pub fn listen(socket: &impl AsRawFd) -> io::Result<()> {
+    // SAFETY: the call takes no pointer.
+    checked(unsafe { libc::listen(socket.as_raw_fd(), 4096) }).map(|_| ())
+}
+
+/// Takes a connection that waits already, if there is one.
+pub fn accept(socket: &impl AsRawFd) -> Option<RawFd> {
+    // SAFETY: without room for an address, the kernel writes none.
+    checked(unsafe { libc::accept4(socket.as_raw_fd(), ptr::null_mut(), ptr::null_mut(), libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) }).ok()
+}
+
+/// Opens a local socket, for so many workers. Whatever is left of a server that has ended goes away.
+pub fn listeners_at(path: &Path, count: usize) -> io::Result<Vec<OwnedFd>> {
+    let is_left = |e: &io::Error| {
+        e.kind() == io::ErrorKind::AddrInUse
+            && UnixStream::connect(path).is_err()
+            && path.metadata().is_ok_and(|about| about.file_type().is_socket())
+    };
+    let listener = match UnixListener::bind(path) {
+        Err(e) if is_left(&e) => std::fs::remove_file(path).and_then(|()| UnixListener::bind(path))?,
+        listener => listener?,
+    };
+    listener.set_nonblocking(true)?;
+    // Whoever may use it is decided by the folder it lies in.
+    std::fs::set_permissions(path, Permissions::from_mode(0o666))?;
+    let first = OwnedFd::from(listener);
+    let more = (1..count).map(|_| first.try_clone()).collect::<io::Result<Vec<_>>>()?;
+    Ok(std::iter::once(first).chain(more).collect())
+}
+
+/// One socket per worker, between which the kernel spreads the connections once they listen. Port 0 means any free port.
+/// `is_ours` says that this process has the port already.
+pub fn listeners(address: SocketAddr, count: usize, is_ours: bool) -> io::Result<(SocketAddr, Vec<OwnedFd>)> {
+    if !is_ours {
+        // Another server of ours would share the port without a word, and visitors would find one or the other.
+        listen(&bound(address, false)?)?;
     }
-    Ok(socket.into())
+    let first = bound(address, true)?;
+    let address = own(first.as_raw_fd())?;
+    let more = (1..count).map(|_| bound(address, true));
+    Ok((address, std::iter::once(Ok(first)).chain(more).collect::<io::Result<_>>()?))
 }
 
-/// One listener per worker, between which the kernel spreads the connections. Port 0 means any free port.
-pub fn listeners(address: SocketAddr, count: usize) -> io::Result<Vec<TcpListener>> {
-    let first = listen(address)?;
-    let address = first.local_addr()?;
-    let more = (1..count).map(|_| listen(address));
-    std::iter::once(Ok(first)).chain(more).collect()
+/// Opens one more of them at an address that has some, for a worker that has none.
+pub fn one_more_listener(address: SocketAddr) -> io::Result<OwnedFd> {
+    let socket = bound(address, true)?;
+    listen(&socket)?;
+    Ok(socket)
 }
 
-/// Allows as many open connections as the system lets this process ask for.
-pub fn raise_file_limit() {
+/// One socket for datagrams per worker, in the order of the workers.
+pub fn datagrams(address: SocketAddr, count: usize, is_ours: bool) -> io::Result<Vec<OwnedFd>> {
+    if !is_ours {
+        // As with the listeners, nobody else may have the port.
+        drop(datagram_socket(address, false)?);
+    }
+    let sockets = (0..count).map(|_| datagram_socket(address, true)).collect::<io::Result<Vec<_>>>()?;
+    if count > 1 {
+        steer(&sockets[0], count as u32)?;
+    }
+    Ok(sockets)
+}
+
+/// Opens more of them at an address that has some, so that there are this many. Each connection stays where it is: the places of those
+/// from before do not change, and the kernel finds them by the same numbers.
+pub fn more_datagrams(address: SocketAddr, before: usize, count: usize) -> io::Result<Vec<OwnedFd>> {
+    let more = (before..count).map(|_| datagram_socket(address, true)).collect::<io::Result<Vec<_>>>()?;
+    more.first().map_or(Ok(()), |one| steer(one, count as u32))?;
+    Ok(more)
+}
+
+/// Asks for as much room as a worker needs. Only an administrator may go beyond the limit of the system.
+fn widen(socket: &OwnedFd) {
+    for (forced, asked) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
+        let _ = set(socket, libc::SOL_SOCKET, forced, WAITING).or_else(|_| set(socket, libc::SOL_SOCKET, asked, WAITING));
+    }
+}
+
+/// Both ends of a way on which one server passes datagrams on to another one.
+pub fn way() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (one, other) = UnixDatagram::pair()?;
+    one.set_nonblocking(true)?;
+    other.set_nonblocking(true)?;
+    let (one, other) = (OwnedFd::from(one), OwnedFd::from(other));
+    widen(&one);
+    widen(&other);
+    Ok((one, other))
+}
+
+fn datagram_socket(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
+    let raw = Address::from(address);
+    let socket = open(raw.family(), libc::SOCK_DGRAM)?;
+    set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, is_shared.into())?;
+    // Paths that cannot take a datagram should lose it: QUIC finds out by itself how long one may be, and marks all it sends.
+    let is_any = address.ip().is_unspecified();
+    let options: &[(i32, i32, i32)] = if address.is_ipv4() {
+        &[
+            (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_PROBE),
+            (libc::IPPROTO_IP, libc::IP_TOS, datagram::USUAL_MARK as i32),
+            (libc::IPPROTO_IP, libc::IP_RECVTOS, 1),
+            (libc::IPPROTO_IP, libc::IP_PKTINFO, is_any as i32),
+        ]
+    } else {
+        &[
+            (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1),
+            (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_PROBE),
+            (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, datagram::USUAL_MARK as i32),
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1),
+            (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, is_any as i32),
+        ]
+    };
+    options.iter().try_for_each(|&(level, name, value)| set(&socket, level, name, value))?;
+    // Saves work where the kernel can do it.
+    let _ = set(&socket, libc::SOL_UDP, libc::UDP_GRO, 1);
+    widen(&socket);
+    let (address, length) = raw.raw();
+    // SAFETY: the address is as long as it is said to be.
+    checked(unsafe { libc::bind(socket.as_raw_fd(), address, length) })?;
+    Ok(socket)
+}
+
+/// Has the kernel give each datagram to the worker that knows its connection, also when the client has a new address. The
+/// connection ids that we give out begin with the number of the worker, and those of new clients with any number.
+fn steer(socket: &OwnedFd, count: u32) -> io::Result<()> {
+    let load = |at| (libc::BPF_LD | libc::BPF_B | libc::BPF_ABS, 0, 0, at);
+    let program = [
+        load(0),
+        // The first packets of a connection say how long the id is, the others have nothing between it and the first byte.
+        (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K, 0, 2, 0x80),
+        load(6),
+        (libc::BPF_JMP | libc::BPF_JA, 0, 0, 1),
+        load(1),
+        (libc::BPF_ALU | libc::BPF_MOD | libc::BPF_K, 0, 0, count),
+        (libc::BPF_RET | libc::BPF_A, 0, 0, 0),
+    ];
+    let mut program = program.map(|(code, jt, jf, k)| libc::sock_filter { code: code as u16, jt, jf, k });
+    let program = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
+    let (value, length) = ((&raw const program).cast(), size_of_val(&program) as u32);
+    // SAFETY: the kernel copies the program during the call.
+    checked(unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_REUSEPORT_CBPF, value, length) }).map(|_| ())
+}
+
+/// Allows as many open connections as the system lets this process ask for, and makes room for this many of them. Once there
+/// are several threads, all of them have to wait for up to a tenth of a second whenever the kernel makes more room, just when
+/// many visitors come at once.
+pub fn expect_connections(count: usize) {
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: both calls get a valid struct. If they fail, the limit stays as it was.
     unsafe {
@@ -149,24 +316,33 @@ pub fn raise_file_limit() {
             libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limit);
         }
     }
-}
-
-/// The processor cores this process may use.
-pub fn cores() -> Vec<usize> {
-    // SAFETY: the set is plain numbers, for which zeros are valid, and its real size is passed.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::sched_getaffinity(0, size_of_val(&set), &raw mut set);
-        (0..libc::CPU_SETSIZE as usize).filter(|&core| libc::CPU_ISSET(core, &set)).collect()
+    let last = count.min(limit.rlim_cur as usize).saturating_sub(1) as libc::c_int;
+    if let Ok((any, _)) = io::pipe()
+        // SAFETY: the call takes no pointer, and what it opens belongs to nobody else.
+        && let copy @ 0.. = unsafe { libc::fcntl(any.as_raw_fd(), libc::F_DUPFD_CLOEXEC, last) }
+    {
+        // The room stays.
+        drop(unsafe { OwnedFd::from_raw_fd(copy) });
     }
 }
 
-/// Keeps this thread on one core.
-pub fn stay_on(core: usize) {
+/// The processor cores this process may use. It has to be asked before any thread stays on one of them.
+pub fn cores() -> &'static [usize] {
+    static CORES: OnceLock<Vec<usize>> = OnceLock::new();
+    // SAFETY: the set is plain numbers, for which zeros are valid, and its real size is passed.
+    CORES.get_or_init(|| unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::sched_getaffinity(0, size_of_val(&set), &raw mut set);
+        (0..libc::CPU_SETSIZE as usize).filter(|&core| libc::CPU_ISSET(core, &set)).collect()
+    })
+}
+
+/// Keeps this thread on these cores. A thread begins on those of the one that has started it.
+pub fn stay_on(cores: &[usize]) {
     // SAFETY: as above. If it fails, the scheduler goes on choosing.
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_SET(core, &mut set);
+        cores.iter().for_each(|&core| libc::CPU_SET(core, &mut set));
         libc::sched_setaffinity(0, size_of_val(&set), &raw const set);
     }
 }
@@ -198,6 +374,25 @@ pub fn shut(socket: RawFd, both: bool) {
     unsafe { libc::shutdown(socket, if both { libc::SHUT_RDWR } else { libc::SHUT_WR }) };
 }
 
+/// Receives what has come, at most this much. Returns how much that is.
+pub fn receive(from: RawFd, text: &mut Vec<u8>, most: usize) -> io::Result<usize> {
+    text.clear();
+    text.reserve(most);
+    // SAFETY: there is room for this much.
+    let count = moved(unsafe { libc::recv(from, text.as_mut_ptr().cast(), most, libc::MSG_DONTWAIT) })?;
+    // SAFETY: the kernel has written these bytes.
+    unsafe { text.set_len(count) };
+    Ok(count)
+}
+
+/// Whether a connection is over in both directions, or broken.
+pub fn is_broken(socket: RawFd) -> bool {
+    let mut look = libc::pollfd { fd: socket, events: 0, revents: 0 };
+    // SAFETY: the kernel writes only into this one, and does not wait.
+    let found = unsafe { libc::poll(&raw mut look, 1, 0) };
+    found > 0 && look.revents & (libc::POLLERR | libc::POLLHUP) != 0
+}
+
 /// Whether something waits to be received, or the other side has closed.
 pub fn more_has_come(from: RawFd) -> bool {
     let mut byte = 0u8;
@@ -217,16 +412,23 @@ impl Pipe {
         io::pipe().map(|(exit, entry)| Self { entry, exit })
     }
 
-    pub fn fill(&self, from: RawFd, most: usize) -> io::Result<usize> {
-        splice(from, self.entry.as_raw_fd(), most, 0)
+    /// Takes something out of a connection, or out of a file at this place.
+    pub fn fill(&self, from: RawFd, at: Option<i64>, most: usize) -> io::Result<usize> {
+        splice(from, at, self.entry.as_raw_fd(), most, 0)
     }
 
     pub fn drain(&self, to: RawFd, length: usize, more_follows: bool) -> io::Result<usize> {
-        splice(self.exit.as_raw_fd(), to, length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
+        splice(self.exit.as_raw_fd(), None, to, length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
+    }
+
+    /// Takes this much out of it into memory. All of it has to be in there already.
+    pub fn take(&self, length: usize, into: &mut Vec<u8>) -> io::Result<()> {
+        Read::take(&self.exit, length as u64).read_to_end(into).map(|_| ())
     }
 }
 
-fn splice(from: RawFd, to: RawFd, most: usize, flags: u32) -> io::Result<usize> {
-    // SAFETY: no pointer is passed but empty ones.
-    moved(unsafe { libc::splice(from, ptr::null_mut(), to, ptr::null_mut(), most, flags | libc::SPLICE_F_NONBLOCK) })
+fn splice(from: RawFd, mut at: Option<i64>, to: RawFd, most: usize, flags: u32) -> io::Result<usize> {
+    let at = at.as_mut().map_or(ptr::null_mut(), |at| &raw mut *at);
+    // SAFETY: the place lives until the call has returned, and the other pointer is empty.
+    moved(unsafe { libc::splice(from, at, to, ptr::null_mut(), most, flags | libc::SPLICE_F_NONBLOCK) })
 }

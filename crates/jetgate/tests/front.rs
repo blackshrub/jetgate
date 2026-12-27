@@ -1,0 +1,147 @@
+//! Checks what becomes of visitors who come through another server, which says who they are with the PROXY protocol.
+mod common;
+
+use common::{authority::*, *};
+use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
+use std::{
+    io::{BufReader, Read, Write},
+    net::TcpStream,
+    thread,
+    time::{Duration, Instant},
+};
+
+const FIRST: &[u8] = b"PROXY TCP4 192.0.2.7 198.51.100.1 50007 443\r\n";
+/// The same for visitors with IPv6, in the second version, with a field that says for which name they came.
+const SECOND: &[u8] = b"\r\n\r\n\0\r\nQUIT\n\x21\x21\0\x2e\
+    \x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x07\x20\x01\x0d\xb8\0\0\0\0\0\0\0\0\0\0\0\x08\xc3\x57\x01\xbb\x02\0\x07example";
+const SAYS: &str = "respond 200 \"{client} {client.port} {peer} {front.address} {front.port}\"";
+
+fn start(lines: &str) -> Server {
+    Server::with(&format!("example.org {{\nlisten 127.0.0.1:0 proxy\nrules off\n{lines}\n}}"), &[])
+}
+
+/// What somebody gets who begins with this.
+fn come(server: &Server, start: &[u8], more: &str) -> String {
+    let mut stream = server.connect();
+    stream.write_all(&[start, request("/", &format!("Connection: close\r\n{more}")).as_bytes()].concat()).unwrap();
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    String::from_utf8(answer).unwrap()
+}
+
+#[test]
+fn the_server_in_front_says_who_comes() {
+    let server = start(&format!("{SAYS}\nlog who.log \"{{client}}\""));
+    has(&come(&server, FIRST, ""), &["200 ", "\r\n\r\n192.0.2.7 50007 127.0.0.1 198.51.100.1 443"]);
+    has(&come(&server, SECOND, ""), &["200 ", "\r\n\r\n2001:db8::7 50007 127.0.0.1 2001:db8::8 443"]);
+    // It only wants to know whether somebody is there, or it does not know who comes.
+    let itself = [&SECOND[..12], b"\x20\0\0\0"].concat();
+    for start in [&itself[..], b"PROXY UNKNOWN\r\n"] {
+        let answer = come(&server, start, "");
+        has(&answer, &["200 ", "\r\n\r\n127.0.0.1 ", " 127.0.0.1 127.0.0.1 "]);
+    }
+    // What cannot be read is written down with the right address too.
+    let mut stream = server.connect();
+    stream.write_all(&[FIRST, b"GET\r\n\r\n"].concat()).unwrap();
+    assert_eq!(next_head(&mut BufReader::new(stream)).0[9..12], *"400");
+    let addresses = ["127.0.0.1", "127.0.0.1", "192.0.2.7", "192.0.2.7", "2001:db8::7"];
+    let start = Instant::now();
+    loop {
+        // The workers write one after the other.
+        let written = server.written("who.log", "");
+        let mut lines: Vec<&str> = written.lines().collect();
+        lines.sort_unstable();
+        if lines == addresses {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(5), "{lines:?}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn it_may_come_in_pieces() {
+    let server = start(SAYS);
+    let mut stream = server.connect();
+    stream.set_nodelay(true).unwrap();
+    for piece in [&FIRST[..3], &FIRST[3..40], &FIRST[40..]] {
+        stream.write_all(piece).unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let mut stream = BufReader::new(stream);
+    // It holds for all requests of the connection.
+    for _ in 0..3 {
+        stream.get_mut().write_all(request("/", "").as_bytes()).unwrap();
+        assert_eq!(next_answer(&mut stream), (200, b"192.0.2.7 50007 127.0.0.1 198.51.100.1 443".to_vec()));
+    }
+}
+
+#[test]
+fn nobody_gets_in_without_it() {
+    let server = start("respond 200");
+    for start in [&b""[..], b"PROXY TCP4 192.0.2.7 198.51.100.1 50007\r\n", b"\r\n\r\n\0\r\nQUIT\n\x31\x11\0\0"] {
+        assert_eq!(come(&server, start, ""), "");
+    }
+    let line = format!("{}: 127.0.0.1 did not begin with the PROXY protocol, so its connection was closed. Have", server.address);
+    assert!(server.logged(&line), "{}", server.log.lock().unwrap());
+    assert_eq!(server.log.lock().unwrap().matches("did not begin with").count(), 1);
+    has(&come(&server, FIRST, ""), &["200 "]);
+}
+
+#[test]
+fn only_those_who_are_trusted_are_believed() {
+    let says = "respond 200 \"{client}\"";
+    let trusted = start(&format!("trust 127.0.0.0/8 from proxy\n{says}\n/in/* {{ allow 192.0.2.0/24 }}"));
+    has(&come(&trusted, FIRST, ""), &["200 ", "\r\n\r\n192.0.2.7"]);
+    let other = start(&format!("trust 10.0.0.0/8 from proxy\n{says}"));
+    has(&come(&other, FIRST, ""), &["200 ", "\r\n\r\n127.0.0.1"]);
+    // Two servers stand in front. The outer one uses a header, and the inner one names the outer one.
+    let both = start(&format!("trust 192.0.2.7 from X-Forwarded-For\n{says}"));
+    has(&come(&both, FIRST, "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\n"), &["200 ", "\r\n\r\n203.0.113.9"]);
+    has(&come(&both, SECOND, "X-Forwarded-For: 203.0.113.9\r\n"), &["200 ", "\r\n\r\n2001:db8::7"]);
+}
+
+#[test]
+fn it_stands_before_tls_and_before_http2() {
+    let config = format!("site.test {{\nlisten 127.0.0.1:0 tls proxy\ncertificate a.pem a.key\nrules off\n{SAYS}\n}}");
+    let server = Server::with(&config, &certificates());
+    let visit = |start: &[u8], protocol: Option<&[u8]>| {
+        let mut plain = client(false, false).as_ref().clone();
+        plain.alpn_protocols = protocol.into_iter().map(<[u8]>::to_vec).collect();
+        let name = ServerName::try_from("site.test").unwrap();
+        let mut stream: TcpStream = server.connect();
+        stream.write_all(start).unwrap();
+        StreamOwned::new(ClientConnection::new(plain.into(), name).unwrap(), stream)
+    };
+    let mut stream = visit(SECOND, None);
+    stream.write_all(b"GET / HTTP/1.1\r\nHost: site.test\r\n\r\n").unwrap();
+    assert_eq!(next_answer(&mut BufReader::new(stream)).1, b"2001:db8::7 50007 127.0.0.1 2001:db8::8 443");
+    // HTTP/2: its preface, no settings, and a request with fields from the static table.
+    let mut stream = visit(FIRST, Some(b"h2"));
+    let request =
+        [&b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\0\0\x0e\x01\x05\0\0\0\x01\x82\x87\x84\x41\x09site.test"[..]].concat();
+    stream.write_all(&request).unwrap();
+    let (mut all, wanted) = (Vec::new(), b"192.0.2.7 50007 127.0.0.1 198.51.100.1 443");
+    while !all.windows(wanted.len()).any(|part| part == wanted) {
+        let mut part = [0; 4096];
+        let length = stream.read(&mut part).unwrap();
+        assert!(length > 0, "{:?}", String::from_utf8_lossy(&all));
+        all.extend_from_slice(&part[..length]);
+    }
+    // Who speaks HTTP at such a door is sent to the port of the server in front.
+    let mut stream = server.connect();
+    stream.write_all(&[FIRST, b"GET /a HTTP/1.1\r\nHost: site.test\r\n\r\n"].concat()).unwrap();
+    let (head, _) = next_head(&mut BufReader::new(stream));
+    assert!(head.contains(" 301 ") && head.contains("\r\nlocation: https://site.test/a\r\n"), "{head}");
+}
+
+#[test]
+fn files_of_nginx_say_it_their_way() {
+    let site = |lines: &str, says: &str| {
+        let site = format!("listen 127.0.0.1:0 proxy_protocol; server_name example.org; modsecurity off; {lines} return 200 \"{says}\";");
+        Server::with(&format!("events {{}}\nhttp {{\nserver {{ {site} }}\n}}\n"), &[])
+    };
+    let says = "$remote_addr $proxy_protocol_addr $proxy_protocol_port $realip_remote_addr $proxy_protocol_server_addr $proxy_protocol_server_port";
+    let server = site("set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol;", says);
+    has(&come(&server, FIRST, ""), &["200 ", "\r\n\r\n192.0.2.7 192.0.2.7 50007 127.0.0.1 198.51.100.1 443"]);
+}
