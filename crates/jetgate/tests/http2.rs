@@ -785,7 +785,7 @@ fn a_browser_hears_early_what_a_page_needs() {
     assert_eq!(client.answer(stream).interim, [""; 0]);
 }
 
-/// Visitors who wait for a page that somebody else has asked for hear it too, and a page out of the store comes at once.
+/// Visitors who wait for a page that somebody else has asked for hear it too, and a page out of the store says it itself.
 #[test]
 fn hints_come_before_a_page_that_is_made_for_many() {
     let origin = Origin::new(|_, _, stream| {
@@ -794,7 +794,7 @@ fn hints_come_before_a_page_that_is_made_for_many() {
         let _ = stream
             .write_all(format!("HTTP/1.1 200 Fine\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{page}", page.len()).as_bytes());
     });
-    let server = Server::answering(&format!("app {}\ncache 1s\ncache-stale off", origin.address), None);
+    let server = Server::answering(&format!("app {}\ncache 1s\ncache-stale off\nheader X-Cache {{cache}}", origin.address), None);
     let mut client = Client::new(&server);
     let open = |client: &mut Client| client.ask("GET", "/", &OPENS, true);
     for _ in 0..2 {
@@ -807,5 +807,59 @@ fn hints_come_before_a_page_that_is_made_for_many() {
         assert_eq!(client.answer(stream).interim, ["103 </a.css>; rel=preload; as=style"]);
     }
     let stored = open(&mut client);
-    assert_eq!(client.answer(stored).interim, [""; 0]);
+    let answer = client.answer(stored);
+    assert_eq!((answer.field("x-cache"), &*answer.interim.concat()), ("HIT", "103 </a.css>; rel=preload; as=style"));
+}
+
+/// A page that is here already names its files to the first browser that opens it, whoever has asked for the page before.
+#[test]
+fn a_page_that_is_here_says_what_it_needs() {
+    let page = |name: &str| format!("<html><head><link rel=stylesheet href=/{name}.css></head><body>hello").into_bytes();
+    let origin = Origin::new(move |head, _, stream| {
+        let name = target(head).trim_start_matches('/');
+        let (mut body, mut more) = (page(name), "Link: </front.woff2>; rel=preload; as=font; crossorigin\r\n");
+        if name.starts_with("zipped") {
+            let mut encoder = compress::Encoder::new(compress::Coding::Gzip, 6);
+            encoder.begin(None);
+            encoder.add(&body.split_off(0), compress::Then::Nothing, &mut body);
+            more = "Content-Encoding: gzip\r\n";
+        }
+        let head = format!("HTTP/1.1 200 Fine\r\nContent-Type: text/html\r\n{more}Content-Length: {}\r\n\r\n", body.len());
+        let _ = stream.write_all(&[head.as_bytes(), &body].concat());
+    });
+    let lines = format!(
+        "app {}\nheader X-Cache {{cache}}\ncache 1m\n/zipped-now cache off\n/changed replace .css .new.css\n/file.html files www",
+        origin.address
+    );
+    let server = Server::with(
+        &format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"),
+        &[("www/file.html", str::from_utf8(&page("file")).unwrap())],
+    );
+    let mut client = Client::new(&server);
+    let mut ask = |path: &str, more: &[(&str, &str)]| {
+        let stream = client.ask("GET", path, more, true);
+        client.answer(stream).clone()
+    };
+    let told = |name: &str| format!("103 </{name}.css>; rel=preload; as=style");
+    for (path, wanted) in [
+        ("/stored", "103 </stored.css>; rel=preload; as=style, </front.woff2>; rel=preload; as=font; crossorigin"),
+        ("/zipped", &told("zipped")),
+        // What it says is not what the browser gets.
+        ("/changed", ""),
+    ] {
+        assert_eq!((ask(path, &[]).field("x-cache"), &*ask(path, &[]).interim.concat()), ("MISS", ""), "{path}");
+        for _ in 0..2 {
+            let answer = ask(path, &OPENS);
+            assert_eq!((answer.status(), answer.field("x-cache"), &*answer.interim.concat()), ("200", "HIT", wanted), "{path}");
+        }
+    }
+    let answer = ask("/file.html", &OPENS);
+    assert_eq!((answer.status(), &*answer.interim.concat()), ("200", &*told("file")));
+    // A browser that has the page has its files as well, or finds them in it.
+    let again = ask("/file.html", &[&OPENS[..], &[("if-none-match", answer.field("etag"))]].concat());
+    assert_eq!((again.status(), again.interim.len()), ("304", 0));
+    // The application compresses this one, and nobody keeps it. Two answers teach.
+    for wanted in ["", "", &told("zipped-now")] {
+        assert_eq!(&*ask("/zipped-now", &OPENS).interim.concat(), wanted);
+    }
 }

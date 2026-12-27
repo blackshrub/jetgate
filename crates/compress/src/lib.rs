@@ -12,6 +12,7 @@ mod gzip;
 mod huffman;
 mod learn;
 mod search;
+mod unzip;
 mod window;
 mod zstd;
 
@@ -19,6 +20,7 @@ pub use choice::{Codings, wanted};
 pub use common::Common;
 pub use learn::learn;
 use std::{mem, sync::Arc};
+pub use unzip::Unzip;
 
 /// The one that takes the least time comes first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

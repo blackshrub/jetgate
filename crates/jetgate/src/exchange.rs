@@ -93,6 +93,8 @@ pub struct Plan<'s> {
     is_sent: bool,
     /// The browser knows what the page will need, as far as we do.
     is_told: bool,
+    /// What it will hear about a page that is here already.
+    hint: Option<Vec<u8>>,
     /// What the client wants to speak instead of HTTP.
     upgrade: Option<Vec<u8>>,
     /// The number of the rules that watch it, and what they have seen.
@@ -136,6 +138,7 @@ impl<'s> Plan<'s> {
             is_spent: false,
             is_sent: false,
             is_told: false,
+            hint: None,
             upgrade: None,
             inspection: None,
             is_judged: false,
@@ -579,7 +582,13 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             Next::File(entry) => {
                 let mut head = Text::new();
                 match files::choose(&mut plan.known, &entry, &mut head) {
-                    Ok(choice) => return send_file(client, &mut plan.known, head, choice).await,
+                    Ok(choice) => {
+                        if choice.status == 200 {
+                            plan.hint = entry.file().and_then(|file| hints::of_file(&plan.known, file));
+                            hints::tell_whole(client, plan);
+                        }
+                        return send_file(client, &mut plan.known, head, choice).await;
+                    }
                     Err(status) => Next::Refuse(status),
                 }
             }

@@ -198,6 +198,11 @@ impl File {
         &self.shared.forms
     }
 
+    /// Its content, if it is small enough to be here.
+    pub fn held(&self) -> Option<&[u8]> {
+        self.shared.bytes.as_ref().map(|(bytes, _)| &bytes[..])
+    }
+
     pub fn form(&self, which: Which) -> Rc<dyn AsRef<[u8]>> {
         self.forms[which.kind][usize::from(which.is_better)].get_or_init(|| Rc::new(Form(self.shared.clone(), which))).clone()
     }

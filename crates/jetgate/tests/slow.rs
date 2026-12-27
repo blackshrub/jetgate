@@ -195,7 +195,7 @@ fn whoever_leaves_holds_up_nobody() {
     let (origin, notes) = large_answers();
     let server = Server::answering(&format!("app {}\nbuffer answers 3MB\n/finish/* {{\napp-finishes on\n}}", origin.address), None);
     for path in ["length", "chunks"] {
-        for (start, end) in [("/finish", "is done"), ("", "was cut off")] {
+        for (start, end) in [("/finish", "is done"), ("/ten", "was cut off")] {
             let target = format!("{start}/{path}");
             let stream = visitor(&server, &target, "");
             wait();

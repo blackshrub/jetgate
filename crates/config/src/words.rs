@@ -160,7 +160,7 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "early-hints",
         Anywhere,
         "early-hints off",
-        "Whether browsers hear what a page needs while the application still works on it. On without this line.",
+        "Whether browsers hear which files a page needs before they have the page. On without this line.",
     ),
     ("app-finishes", Anywhere, "app-finishes on", "Lets the application finish its work when the visitor has left. Otherwise it is told."),
     (

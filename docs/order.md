@@ -2,8 +2,8 @@
 
 A browser finds everything that a page names at almost the same moment and asks for all of it at once. It also says how soon it wants
 each: the style sheet before the script at the end, and both before a picture further down. Over HTTP/2 and HTTP/3, jetgate sends the
-answers in that order. While your application still works on a page, the browser can already [fetch what the page will
-need](#while-the-application-still-works). There is nothing to configure for either.
+answers in that order, and the browser can [fetch what a page needs](#before-the-page) before it has the page. There is nothing to
+configure for either.
 
 This matters on slow lines. A font of 90 KB in front of a style sheet of 8 KB keeps the page white until both have arrived. With the
 style sheet in front, the text is there after the first 8 KB.
@@ -20,16 +20,20 @@ A client that says none of this, such as `curl` with several downloads, gets all
 The rules come from [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218). Chrome shows what it asked for in the column Priority of the
 network panel.
 
-## While the application still works
+## Before the page
 
-An application may need half a second for a page, and until then a browser does not know which files to ask for. jetgate knows them from
-the last time, and names them at once (103 Early Hints, [RFC 8297](https://www.rfc-editor.org/rfc/rfc8297)). When the page comes, its
-style sheets and fonts are often there already.
+A browser learns from the page which files it needs, so it asks for them late. An application may take half a second for its page. A page
+that is ready still has to arrive, and in our tests Chrome took about 50 ms more before it looked into it. jetgate names the files first
+(103 Early Hints, [RFC 8297](https://www.rfc-editor.org/rfc/rfc8297)), and the browser asks for them at once.
 
-You write no list. jetgate reads the head of each page as it passes by, and learns:
+You write no list. jetgate reads the head of the page, also if your application has compressed it with gzip, and the `Link` lines in
+front of it. It names all style sheets first, because without them a browser shows nothing, and then the fonts and pictures that the page
+itself preloads. Only files of the same host, 20 at most, and no scripts.
 
-- all style sheets, and the fonts, pictures and style sheets that the page itself preloads. Only files of the same host, 20 at most, and
-  no scripts;
+A page out of the [cache](cache.md) or an HTML file is here already, so the first visitor hears what it needs. While your application
+still works, jetgate goes by what it has learned:
+
+- what the page needed the last time;
 - for a page that nobody has opened yet: what the last two pages of its host had in common;
 - what is gone. After a new version of your site, the old names are told once more at most.
 
@@ -39,8 +43,8 @@ A page may name something that is meant for one person. That stays with this per
 - Two answers have to name a file before anybody else hears of it.
 - A file with a word of the page's own address in its name, as in `/invite/k3f9/theme.css`, is told for this page alone.
 
-The hints go to browsers that open a page over HTTP/2 or HTTP/3. Pages out of the [cache](cache.md) and files come at once and need none.
-If your application sends a 103 of its own, its `Link` lines go on to the browser too.
+The hints go to browsers that open a page over HTTP/2 or HTTP/3. There are none where [`replace`](applications.md) changes the text of
+the answers. If your application sends a 103 of its own, its `Link` lines go on to the browser too.
 
 To see them, open a page twice in a browser without cookies, and ask for it as a browser would:
 

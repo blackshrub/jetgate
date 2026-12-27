@@ -1,7 +1,16 @@
-//! What a page needs, told before the application has the page ready: 103 Early Hints, RFC 8297. Nobody has to write it down, because
-//! the pages say it themselves. What the head of a page names is told to whoever opens it after.
+//! What a page needs, told before the page itself: 103 Early Hints, RFC 8297. Nobody has to write it down, because the pages say it.
+//! What the application had in the head of a page is told to whoever opens it after. A page that is here already is read when it is asked
+//! for: a browser needs some time before it looks into a page, but follows a hint at once.
 use super::{Client, Plan};
-use crate::{http, known::Known};
+use crate::{
+    clock,
+    files::File,
+    http::{self, Headers, values},
+    known::Known,
+    route,
+};
+use cache::{Forms, Room, Stored};
+use compress::Unzip;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
@@ -67,7 +76,7 @@ impl Hints {
             Some(named) => named.iter().filter(|one| one.is_sure).map(|one| &*one.name).collect(),
             None => lists.hosts.get(&host)?.common.iter().map(|name| &**name).collect(),
         };
-        (!names.is_empty()).then(|| format!("link: {}\r\n", names.join(", ")))
+        line(names)
     }
 
     /// An address that only one answer has named may be made for one visitor, or for one moment. So two have to name it: those for this
@@ -108,6 +117,12 @@ impl Hints {
     }
 }
 
+/// The style sheets come first, then the fonts. A browser asks in this order, and without the style sheets it shows nothing.
+fn line(mut names: Vec<&str>) -> Option<String> {
+    names.sort_by_key(|name| ["; as=style", "; as=font"].iter().position(|kind| name.contains(kind)).unwrap_or(2));
+    (!names.is_empty()).then(|| format!("link: {}\r\n", names.join(", ")))
+}
+
 /// Whether other pages may need this file as well. One that has a word of the address of its page in its own does not: the word may be
 /// a secret, as in a link that somebody was sent.
 fn is_for_all(name: &str, path: &[u8]) -> bool {
@@ -116,10 +131,30 @@ fn is_for_all(name: &str, path: &[u8]) -> bool {
     address.starts_with('/') && !words(address).any(|word| words(&path).any(|one| one.eq_ignore_ascii_case(word)))
 }
 
+/// Whether somebody may want to open a page. A program does not say so.
+fn may_open(known: &Known) -> bool {
+    let (settings, is_get) = (&known.area.settings, !known.sends() && !known.is_head());
+    // Where jetgate changes the text, a page may need other files than it says.
+    let is_wanted = settings.early_hints && settings.replace.is_empty() && is_get;
+    is_wanted && known.header(b"sec-fetch-dest").next().is_none_or(|what| what == b"document")
+}
+
 /// Whether a browser opens a page, and not a program that may not know what a 103 is.
 fn is_opened(known: &Known) -> bool {
-    let is_get = !known.sends() && !known.is_head();
-    known.area.settings.early_hints && is_get && known.header(b"sec-fetch-dest").next() == Some(b"document")
+    may_open(known) && known.header(b"sec-fetch-dest").next().is_some()
+}
+
+fn is_html(kind: Option<&[u8]>) -> bool {
+    const HTML: &[u8] = b"text/html";
+    kind.and_then(|kind| kind.get(..HTML.len())).is_some_and(|kind| kind.eq_ignore_ascii_case(HTML))
+}
+
+/// The coding of a page that can be read: gzip or none.
+fn is_zipped(coding: Option<&[u8]>) -> Option<bool> {
+    match coding {
+        None => Some(false),
+        Some(coding) => coding.eq_ignore_ascii_case(b"gzip").then_some(true),
+    }
 }
 
 /// Whether everybody would get the same answer, as far as the request and the configuration tell.
@@ -136,7 +171,7 @@ fn host(known: &Known) -> Vec<u8> {
     known.header(b"host").next().unwrap_or_default().to_ascii_lowercase()
 }
 
-/// Tells a browser what the page will need. It asks for that while the application still works.
+/// Tells a browser what the page will need, while the application still works on it.
 pub fn tell(client: &Client<'_>, plan: &mut Plan<'_>) {
     let Client::Many(client) = client else { return };
     if !mem::replace(&mut plan.is_told, true)
@@ -145,6 +180,70 @@ pub fn tell(client: &Client<'_>, plan: &mut Plan<'_>) {
     {
         client.hint(line.as_bytes());
     }
+}
+
+/// The same for a page that is here already.
+pub fn tell_whole(client: &Client<'_>, plan: &mut Plan<'_>) {
+    if let (Client::Many(client), Some(lines), false) = (client, plan.hint.take(), plan.is_told) {
+        plan.is_told = true;
+        client.hint(&lines);
+    }
+}
+
+/// What a page out of the store needs. This names nothing that the visitor does not get anyway.
+pub fn of_page(known: &Known, page: &Stored) -> Option<Vec<u8>> {
+    let value = |name| values(page.head(), name).next();
+    if !is_opened(known) || page.status() != 200 || !is_html(value(b"content-type")) {
+        return None;
+    }
+    let room = |bytes| super::cached::store(known)?.room(bytes, clock::since_1970());
+    of_whole(known, page.forms(), room, |host| {
+        let mut head = Head::new(host, is_zipped(value(b"content-encoding"))?);
+        values(page.head(), b"link").for_each(|value| head.header(value));
+        let _ = page.pieces().iter().any(|piece| head.take(piece));
+        Some(head)
+    })
+}
+
+pub fn of_file(known: &Known, file: &File) -> Option<Vec<u8>> {
+    if !is_opened(known) || !is_html(Some(route::kind_of(&known.area.settings, known.path()).as_bytes())) {
+        return None;
+    }
+    of_whole(
+        known,
+        file.forms(),
+        |bytes| file.room(bytes),
+        |host| {
+            let mut head = Head::new(host, false);
+            head.take(file.held()?);
+            Some(head)
+        },
+    )
+}
+
+/// What stands beside the smaller forms of a page, or what `read` finds in it.
+fn of_whole(
+    known: &Known,
+    forms: &Forms,
+    room: impl FnOnce(u64) -> Option<Room>,
+    read: impl FnOnce(&[u8]) -> Option<Head>,
+) -> Option<Vec<u8>> {
+    // Whether an address is of the same host depends on the host.
+    let host = host(known);
+    let own = |note: &[u8]| note.strip_prefix(&host[..])?.strip_prefix(b"\n").map(<[u8]>::to_vec);
+    let lines = match forms.note().and_then(own) {
+        Some(lines) => lines,
+        None => {
+            let head = read(&host)?;
+            let lines = line(head.named.iter().map(|name| &**name).collect()).unwrap_or_default().into_bytes();
+            let note = [&host, &b"\n"[..], &lines].concat();
+            if let Some(room) = forms.note().is_none().then(|| room(note.len() as u64)).flatten() {
+                forms.keep_note(note.into(), room);
+            }
+            lines
+        }
+    };
+    (!lines.is_empty()).then_some(lines)
 }
 
 /// Hands on what an application says before its answer.
@@ -176,24 +275,24 @@ pub struct Learner {
 
 impl Learner {
     pub fn new(known: &Known, r: &http::Response) -> Option<Box<Self>> {
-        const HTML: &[u8] = b"text/html";
         // With a query it may be another page, or the same one for somebody who comes from an advertisement.
-        if !is_opened(known) || known.is_page || known.target().contains(&b'?') || matches!(r.status, 304 | 500..) {
+        if !may_open(known) || known.is_page || known.target().contains(&b'?') || matches!(r.status, 304 | 500..) {
             return None;
         }
         let (hints, host, path) = (&known.setup.live.hints, host(known), known.asked_path().to_vec());
-        let is_html = r.header(b"content-type").and_then(|kind| kind.get(..HTML.len())).is_some_and(|kind| kind.eq_ignore_ascii_case(HTML));
-        if r.status != 200 || !is_html || r.header(b"content-encoding").is_some() {
+        let coding = is_zipped(r.header(b"content-encoding"));
+        let Some(is_zipped) = coding.filter(|_| r.status == 200 && is_html(r.header(b"content-type"))) else {
             hints.forget(&host, &path);
             return None;
-        }
-        let head = Head { host: host.clone(), ..Head::default() };
+        };
+        let mut head = Head::new(&host, is_zipped);
+        r.all(b"link").for_each(|value| head.header(value));
         Some(Box::new(Self { hints: hints.clone(), host, path, is_open: is_open(known), head }))
     }
 
     /// Returns whether it has seen enough.
     pub fn read(&mut self, part: &[u8], is_last: bool) -> bool {
-        let is_done = self.head.read(part) || is_last;
+        let is_done = self.head.take(part) || is_last;
         if is_done {
             self.hints.learn(&self.host, &self.path, mem::take(&mut self.head.named), self.is_open);
         }
@@ -205,6 +304,8 @@ impl Learner {
 #[derive(Default)]
 struct Head {
     host: Vec<u8>,
+    /// Some applications compress their pages.
+    zip: Option<Box<Unzip>>,
     /// The start of a tag whose end has not come yet.
     rest: Vec<u8>,
     seen: usize,
@@ -215,6 +316,18 @@ struct Head {
 }
 
 impl Head {
+    fn new(host: &[u8], is_zipped: bool) -> Self {
+        Self { host: host.to_vec(), zip: is_zipped.then(Box::default), ..Self::default() }
+    }
+
+    /// Reads these bytes of the answer. Returns whether that was enough.
+    fn take(&mut self, part: &[u8]) -> bool {
+        let Some(mut zip) = self.zip.take() else { return self.read(part) };
+        let wants_more = zip.read(part, |text| self.read(text));
+        self.zip = Some(zip);
+        !wants_more
+    }
+
     fn read(&mut self, part: &[u8]) -> bool {
         self.seen += part.len();
         self.rest.extend_from_slice(part);
@@ -237,17 +350,12 @@ impl Head {
                 (rest, self.until) = (&rest[4..], Some(&b"-->"[..]));
                 continue;
             }
-            let Some(end) = end_of_tag(rest).filter(|_| rest.len() >= 4) else { break };
+            let Some(end) = find(rest, b'>').filter(|_| rest.len() >= 4) else { break };
             let tag = &rest[1..end];
             rest = &rest[end + 1..];
             let name = tag.split(|c| c.is_ascii_whitespace() || *c == b'/').next().unwrap_or_default();
             match &*name.to_ascii_lowercase() {
-                b"link" => {
-                    self.link(&tag[name.len()..]);
-                    if self.named.len() == MOST {
-                        return true;
-                    }
-                }
+                b"link" => self.link(&tag[name.len()..]),
                 b"base" => self.has_base = true,
                 b"script" => self.until = Some(b"</script"),
                 b"style" => self.until = Some(b"</style"),
@@ -261,6 +369,20 @@ impl Head {
         }
         self.rest = rest.to_vec();
         self.seen > FAR || self.rest.len() > TAG
+    }
+
+    /// An application can name files in front of its page as well: `</a.css>; rel=preload; as=style, </b.woff2>; rel=preload; as=font`.
+    fn header(&mut self, mut value: &[u8]) {
+        while let Some(start) = value.iter().position(|&c| c == b'<') {
+            let Some(end) = value[start..].iter().position(|&c| c == b'>') else { return };
+            let (address, rest) = (&value[start + 1..start + end], &value[start + end + 1..]);
+            let (more, rest) = rest.split_at(find(rest, b',').unwrap_or(rest.len()));
+            if !address.contains(&b'"') {
+                let more: Vec<u8> = more.iter().map(|&c| if c == b';' { b' ' } else { c }).collect();
+                self.link(&[b"href=\"", address, b"\" ", &more].concat());
+            }
+            value = rest;
+        }
     }
 
     fn link(&mut self, mut tag: &[u8]) {
@@ -297,7 +419,7 @@ impl Head {
         let name = format!("<{address}>; rel=preload; as={kind}{more}");
         let start = &name[..=name.find('>').unwrap_or_default()];
         // A style sheet is often named twice, for the preload and for the page.
-        if !self.named.iter().any(|known| known.starts_with(start)) {
+        if self.named.len() < MOST && !self.named.iter().any(|known| known.starts_with(start)) {
             self.named.push(name.into());
         }
     }
@@ -320,14 +442,14 @@ impl Head {
     }
 }
 
-/// Where the tag ends that starts here. What stands in quotes does not count.
-fn end_of_tag(text: &[u8]) -> Option<usize> {
+/// Where this sign is. What stands in quotes does not count.
+fn find(text: &[u8], sign: u8) -> Option<usize> {
     let mut quote = None;
     text.iter().position(|&c| {
         match quote {
             Some(end) if c == end => quote = None,
             None if c == b'"' || c == b'\'' => quote = Some(c),
-            None => return c == b'>',
+            None => return c == sign,
             Some(_) => {}
         }
         false
@@ -435,6 +557,23 @@ mod tests {
         assert_eq!(named(&"<link rel=stylesheet href=/X.css>".repeat(9)).len(), 1);
         let many: String = (0..99).map(|i| format!("<link rel=stylesheet href=/{i}.css>")).collect();
         assert_eq!(named(&many).len(), MOST);
+    }
+
+    #[test]
+    fn what_stands_in_front_of_a_page() {
+        let mut head = Head { host: b"example.com".to_vec(), ..Head::default() };
+        head.header(b"<https://example.com/api/>; rel=\"https://api.w.org/\", </a.css>; rel=preload; as=style; nopush,");
+        head.header(b"</b.woff2>; rel=preload; as=\"font\"; crossorigin=\"\"; type=\"font/woff2\",</c.js>;rel=preload;as=script");
+        head.header(b"</d.webp>; rel=\"preload\"; as=image; imagesrcset=\"/d.webp 1x, /e.webp 2x\", </f\"g.css>; rel=preload; as=style, <");
+        head.read(b"<link rel=stylesheet href=/a.css><link rel=stylesheet href=/h.css>");
+        assert_eq!(
+            head.named.iter().map(|name| &**name).collect::<Vec<_>>(),
+            [
+                "</a.css>; rel=preload; as=style",
+                "</b.woff2>; rel=preload; as=font; crossorigin; type=\"font/woff2\"",
+                "</h.css>; rel=preload; as=style",
+            ]
+        );
     }
 
     #[test]
