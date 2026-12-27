@@ -136,12 +136,13 @@ pub fn large_answers() -> (Origin, Notes) {
     let origin = Origin::new(move |head, _, stream| {
         hold_little(stream, libc::SO_SNDBUF);
         let path = target(head).to_owned();
-        let body = body(LARGE);
+        // The kernel may hold most of one, but not of ten.
+        let (body, times) = (body(LARGE), if path.starts_with("/ten") { 10 } else { 1 });
         let more = head.lines().find_map(|line| line.strip_prefix("X-Lines: ")).map(|line| format!("{line}\r\n")).unwrap_or_default();
         let is_chunked = path.contains("chunks");
-        let length = if is_chunked { "Transfer-Encoding: chunked".to_owned() } else { format!("Content-Length: {}", body.len()) };
+        let length = if is_chunked { "Transfer-Encoding: chunked".to_owned() } else { format!("Content-Length: {}", times * body.len()) };
         let _ = write!(stream, "HTTP/1.1 200 OK\r\n{more}{length}\r\n\r\n");
-        let is_whole = body.chunks(100_000).all(|piece| {
+        let is_whole = (0..times).flat_map(|_| body.chunks(100_000)).all(|piece| {
             let piece = if is_chunked { [format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat() } else { piece.to_vec() };
             stream.write_all(&piece).is_ok()
         });

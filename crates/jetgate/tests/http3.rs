@@ -731,6 +731,20 @@ fn pages_from_the_cache_come_over_http3_too() {
 }
 
 #[test]
+fn a_browser_hears_early_what_a_page_needs_over_http3_too() {
+    let page = "<link rel=stylesheet href=/a.css><body>hello";
+    let origin = Origin::new(|_, _, stream| reply(stream, 200, "Content-Type: text/html\r\n", page.as_bytes()));
+    let server = two_sites(&format!("app {}", origin.address), "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    for told in [&[][..], &[], &["103 </a.css>; rel=preload; as=style"]] {
+        let stream = client.ask("GET", "/", &[("sec-fetch-dest", "document")], true);
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), &answer.body[..]), ("200", page.as_bytes()));
+        assert_eq!(answer.interim, *told);
+    }
+}
+
+#[test]
 fn others_are_asked_and_get_copies_over_http3_too() {
     let gate = Origin::new(|head, _, stream| {
         if head.contains("x-key: yes") {

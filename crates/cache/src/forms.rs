@@ -26,6 +26,7 @@ pub struct Forms {
     uses: AtomicU32,
     /// The forms that somebody makes without a hurry, one bit for each.
     asked: AtomicU8,
+    note: OnceLock<Form>,
 }
 
 struct Form {
@@ -47,6 +48,16 @@ impl Which {
 }
 
 impl Forms {
+    /// Something short that the server has found in the text and does not want to look for again.
+    pub fn note(&self) -> Option<&[u8]> {
+        self.note.get().map(|note| &*note.bytes)
+    }
+
+    /// The first one stays.
+    pub fn keep_note(&self, bytes: Box<[u8]>, room: Room) {
+        let _ = self.note.set(Form { bytes, _room: room });
+    }
+
     /// How many there are. Whoever has looked at them sees from this whether there is a new one.
     pub fn count(&self) -> u32 {
         self.count.load(Acquire)

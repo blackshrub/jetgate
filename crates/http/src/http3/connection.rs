@@ -5,10 +5,11 @@ use super::{
     qpack,
     session::Handshake,
 };
-use crate::{Fields, check_request, check_trailers};
+use crate::{Fields, Priority, Row, check_request, check_trailers};
 use bytes::{Buf, Bytes};
 use quinn_proto::{Dir, Event, ReadError, StreamEvent, StreamId, VarInt};
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     hash::{BuildHasherDefault, Hasher},
     net::{IpAddr, SocketAddr},
@@ -174,6 +175,7 @@ pub struct Connection<V> {
     unflushed: Vec<StreamId>,
     /// The buffer of an answer that has left, for the next one. The endpoint drops it when there is nothing to send.
     pub spare: Vec<u8>,
+    row: Row,
     readers: Vec<(StreamId, Reader)>,
     incoming: Incoming,
     control: Option<StreamId>,
@@ -204,6 +206,7 @@ impl<V> Connection<V> {
             window: limits.connection_window.into(),
             unflushed: Vec::new(),
             spare: Vec::new(),
+            row: Row::default(),
             readers: Vec::new(),
             incoming: Incoming::default(),
             control: None,
@@ -272,6 +275,7 @@ impl<V> Connection<V> {
 
     /// Tells the server what came. An error ends the connection.
     pub fn settle(&mut self, now: Instant, limits: &Limits, handler: &mut impl Handler<Visitor = V>) -> Result<(), Code> {
+        let mut writable = Vec::new();
         while let Some(event) = self.quic.poll() {
             match event {
                 Event::Connected => {
@@ -317,13 +321,18 @@ impl<V> Connection<V> {
                 Event::Stream(StreamEvent::Writable { id }) => {
                     self.write(id, &[]);
                     if self.requests.get_mut(&id).is_some_and(|request| std::mem::take(&mut request.writes)) {
-                        handler.writable(self.stream(id));
+                        writable.push(id);
                     }
                 }
                 Event::Stream(StreamEvent::Stopped { id, .. }) => self.cancel(id, limits, handler)?,
                 _ => {}
             }
         }
+        // Whoever hears it first gets the room.
+        if writable.len() > 1 {
+            writable.sort_by_cached_key(|&id| Reverse(self.quic.send_stream(id).priority().unwrap_or_default()));
+        }
+        writable.into_iter().for_each(|id| handler.writable(self.stream(id)));
         Ok(())
     }
 
@@ -340,6 +349,7 @@ impl<V> Connection<V> {
                     // Up to here only we waited, for the rest of the head.
                     request.reads = false;
                 }
+                self.prioritize(id, fields.priority);
                 let (from, stream) = (self.quic.remote_address(), self.stream(id));
                 if self.visitor.as_ref().is_none_or(|(known, _)| *known != from) {
                     let handshake = self.quic.crypto_session().handshake_data().and_then(|data| data.downcast().ok());
@@ -361,6 +371,11 @@ impl<V> Connection<V> {
             Err(Fault::Connection(code)) => return Err(code),
         }
         Ok(())
+    }
+
+    fn prioritize(&mut self, id: StreamId, priority: Option<Priority>) {
+        // quinn starts with the highest number. A new one counts from the next turn of the stream on, so pictures move up at once.
+        let _ = self.quic.send_stream(id).set_priority(-(self.row.place(id.index(), priority) as i32));
     }
 
     /// The client gave up a request. One that does little else only wants to make work.
@@ -413,6 +428,10 @@ impl<V> Connection<V> {
                     if !self.incoming.read(reader, &bytes)? {
                         let _ = self.quic.recv_stream(id).stop(Code::StreamCreation.into());
                         break;
+                    }
+                    for (number, priority) in std::mem::take(&mut self.incoming.changed) {
+                        // The answer may be with quinn already. A request that has not come yet says it by itself.
+                        self.prioritize(StreamId::from(VarInt::from_u64(number).unwrap_or(VarInt::MAX)), Some(priority));
                     }
                 }
                 Piece::Nothing => return Ok(()),

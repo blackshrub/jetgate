@@ -1,4 +1,5 @@
 //! Header fields, and the rules that the requests of HTTP/2 and HTTP/3 have in common.
+use crate::Priority;
 
 /// Header fields in one piece of memory, in the order they came. Whoever fills it limits the size.
 #[derive(Clone, Debug, Default)]
@@ -6,6 +7,8 @@ pub struct Fields {
     /// Names and values, one field after the other.
     pub(crate) text: Vec<u8>,
     pub(crate) sizes: Vec<Size>,
+    /// How soon the client wants the answer, if it says so. `check_request` finds it.
+    pub priority: Option<Priority>,
 }
 
 /// How long a field is. It starts where the one before it ends, so a row of fields can be copied as it is.
@@ -32,6 +35,7 @@ pub(crate) enum Kind {
     Host,
     Length,
     Cookie,
+    Priority,
     /// It is good, and the rest of the request does not matter for it.
     Other,
 }
@@ -51,7 +55,7 @@ impl PartialEq for Fields {
 impl Fields {
     /// With room for a head, which would otherwise be copied each time it grows.
     pub(crate) fn with_capacity(text: usize, fields: usize) -> Self {
-        Self { text: Vec::with_capacity(text), sizes: Vec::with_capacity(fields) }
+        Self { text: Vec::with_capacity(text), sizes: Vec::with_capacity(fields), priority: None }
     }
 
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
@@ -148,6 +152,7 @@ static NAME: [bool; 256] = {
 pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Option<u64>, Invalid> {
     let [mut method, mut scheme, mut authority, mut path, mut protocol, mut host] = [None; 6];
     let (mut length, mut cookies, mut first_cookie, mut regular, mut end) = (None, 0, 0, false, 0);
+    let mut priority: Option<Priority> = None;
     for (i, size) in fields.sizes.iter().enumerate() {
         let start = end;
         end += size.both();
@@ -173,6 +178,10 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
                     Kind::Cookie => {
                         first_cookie = if cookies == 0 { i } else { first_cookie };
                         cookies += 1;
+                        false
+                    }
+                    Kind::Priority => {
+                        priority = Some(priority.unwrap_or_default().read(value));
                         false
                     }
                     _ => false,
@@ -219,6 +228,7 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
     if cookies > 1 {
         fields.join(first_cookie, b"cookie", b"; ");
     }
+    fields.priority = priority;
     Ok(length)
 }
 
@@ -267,6 +277,7 @@ pub(crate) fn check_field(name: &[u8], value: &[u8]) -> Result<Kind, Invalid> {
         b"host" => Ok(Kind::Host),
         b"content-length" => Ok(Kind::Length),
         b"cookie" => Ok(Kind::Cookie),
+        b"priority" => Ok(Kind::Priority),
         _ => Ok(Kind::Other),
     }
 }

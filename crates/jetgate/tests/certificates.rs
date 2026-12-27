@@ -12,7 +12,7 @@ use rustls::{
 };
 use std::{
     env, fs,
-    io::{BufReader, Write},
+    io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -404,4 +404,37 @@ fn a_certificate_comes_without_the_port_for_http() {
     let lab = Lab::new(false, 7_776_000);
     let _server = lab.server();
     assert_eq!(ask(&mut lab.wait(None, 90).0, "a.example.com").0, 200);
+}
+
+/// Those that are sent on have no page for an issuer: it only gets to see the certificate that is made for it.
+#[test]
+#[ignore = "needs Pebble"]
+fn connections_that_are_sent_on_get_their_certificate_over_their_own_port() {
+    let mut lab = Lab::new(false, 7_776_000);
+    let back = TcpListener::bind((HOME, 0)).unwrap();
+    let address = back.local_addr().unwrap();
+    let visits = Arc::new(AtomicU16::new(0));
+    let counted = visits.clone();
+    thread::spawn(move || {
+        for mut stream in back.incoming().flatten() {
+            counted.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.write_all(b"welcome");
+        }
+    });
+    let site = |name: &str, lines: &str| {
+        format!("tls://{name}.example.com {{\n listen {HOME}:{}\n app {address}\n log streams.log\n {lines}\n}}\n", lab.tls)
+    };
+    // The issuer comes from an address that nobody knows before, so no rule holds it up.
+    let sites = site("a", "") + &site("b", "deny all");
+    lab.config = format!("{}\n{sites}", lab.config.lines().next().unwrap());
+    let server = lab.server();
+    let mut all = String::new();
+    BufReader::new(lab.wait(None, 90).0).read_line(&mut all).unwrap();
+    assert_eq!(all, "welcome");
+    let end = Instant::now() + Duration::from_secs(60);
+    while !server.logged("b.example.com: the certificate is here") {
+        assert!(Instant::now() < end, "There is no certificate for the second one.");
+    }
+    let log = server.written("streams.log", " end=closed");
+    assert!(!log.contains("b.example.com") && visits.load(Ordering::Relaxed) == 1, "{log}");
 }

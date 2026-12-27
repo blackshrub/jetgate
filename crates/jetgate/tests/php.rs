@@ -496,7 +496,8 @@ fn another_application_answers_if_one_does_not() {
 #[test]
 fn the_log_says_why_there_is_no_answer() {
     let scripts = Scripts::start(|told| match told.get("QUERY_STRING") {
-        "slow" => vec![vec![]; 5],
+        // Far longer than the limit, also when the machine is so busy that the server is late.
+        "slow" => vec![vec![]; 50],
         "wrong" => vec![[out("<b>Fatal error</b>\n\n"), end(0)].concat()],
         "nothing" => vec![end(0)],
         _ => vec![],

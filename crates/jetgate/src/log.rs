@@ -94,6 +94,20 @@ impl Lines {
         }
     }
 
+    /// Adds a line that somebody else has written, without its end.
+    pub fn add_line(&self, text: &str, number: usize, log: &Log) {
+        let mut lines = self.0.borrow_mut();
+        if lines.len() <= number {
+            lines.resize(number + 1, Vec::new());
+        }
+        let line = &mut lines[number];
+        line.extend_from_slice(text.as_bytes());
+        line.push(b'\n');
+        if line.len() > TOGETHER {
+            write(line, log);
+        }
+    }
+
     /// Writes everything that is there.
     pub fn flush(&self, logs: &[Log]) {
         let mut lines = self.0.borrow_mut();

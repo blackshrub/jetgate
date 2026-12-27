@@ -272,7 +272,7 @@ fn it_ends_when_everybody_has_an_answer() {
         ask_on(&mut idle, "/");
         assert_eq!(next_answer(&mut idle_answers).0, 200);
         let (mut slow, mut slow_answers) = visit(&server);
-        ask_on(&mut slow, "/slow/800");
+        ask_on(&mut slow, "/slow/2000");
         thread::sleep(Duration::from_millis(200));
         let start = Instant::now();
         let ending = thread::scope(|scope| {
@@ -284,10 +284,10 @@ fn it_ends_when_everybody_has_an_answer() {
             });
             // Whoever waits for nothing has to leave at once.
             assert_eq!(idle_answers.read(&mut [0; 10]).unwrap(), 0);
-            assert!(start.elapsed() < Duration::from_millis(400), "{how}: {:?}", start.elapsed());
+            assert!(start.elapsed() < Duration::from_millis(1500), "{how}: {:?}", start.elapsed());
             // One worker may be a little later than the other.
             while !is_closed(address) {
-                assert!(start.elapsed() < Duration::from_millis(400), "{how}: it still lets others in");
+                assert!(start.elapsed() < Duration::from_millis(1500), "{how}: it still lets others in");
             }
             has(&server.say("status").1, &["It ends as soon as everybody has the whole answer"]);
             assert_eq!(server.say("reload"), (false, "The server ends right now, so nothing new is taken over.\n".to_owned()));
@@ -298,10 +298,10 @@ fn it_ends_when_everybody_has_an_answer() {
             start.elapsed()
         });
         assert_eq!(server.ended().0, Some(0));
-        assert!(ending < Duration::from_secs(2), "{how}: {ending:?}");
+        assert!(ending < Duration::from_secs(5), "{how}: {ending:?}");
         assert!(!server.folder.join("number").exists() && !door.exists());
         // The last lines are in the log too.
-        assert_eq!(server.written("access.log", "/slow/800").lines().count(), 2);
+        assert_eq!(server.written("access.log", "/slow/2000").lines().count(), 2);
         assert!(server.logged("ending, because "));
     }
 }

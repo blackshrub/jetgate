@@ -401,7 +401,8 @@ server are in [`bench/servers.py`](bench/servers.py). If one of them can be fast
 
 **Working today:** HTTP/1.1, HTTP/2 and HTTP/3, without a switch. A site with TLS answers in all three, and browsers hear about
 HTTP/3 by themselves. Over TLS, jetgate passes all 147 checks of [h2spec](https://github.com/summerwind/h2spec), the test program for
-HTTP/2, and WebSocket works over HTTP/2 and HTTP/3 too.
+HTTP/2, and WebSocket works over HTTP/2 and HTTP/3 too. What a page needs first [leaves first](docs/order.md), in the order the browser
+asks for, and it can fetch the style sheets and fonts of a page before it has the page itself (103 Early Hints, without a list to write).
 [Certificates](docs/certificates.md) from Let's Encrypt, or the issuer that you name, come and renew by themselves. Those of certbot and
 Angie go on in jetgate, and a new file of your own is in use within a minute, without a reload. TLS 1.2 and 1.3,
 [post-quantum encryption](#recorded-today-read-tomorrow), sessions that go on without

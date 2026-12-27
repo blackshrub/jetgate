@@ -173,8 +173,7 @@ impl Decoder {
     /// Reads a whole block. If its fields take more than `limit`, the rest is read as well, because later blocks build on the
     /// table, but nothing more is kept and the answer is `None`.
     pub fn decode(&mut self, mut block: &[u8], limit: usize) -> Result<Option<Fields>, Invalid> {
-        let mut fields =
-            Fields { text: Vec::with_capacity(self.last.text.len() + 128), sizes: Vec::with_capacity(self.last.sizes.len() + 8) };
+        let mut fields = Fields::with_capacity(self.last.text.len() + 128, self.last.sizes.len() + 8);
         let (mut size, mut at_start) = (0, true);
         // One byte can stand for 4 KB. A client that means well does not get this far.
         let far = 8 * limit.max(MAX_TABLE);

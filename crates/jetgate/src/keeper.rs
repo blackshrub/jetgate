@@ -573,7 +573,12 @@ impl Keeper {
     fn about(&self) -> String {
         let doors = self.live.doors.iter().flatten().count();
         let addresses = if doors == 1 { "1 address".to_owned() } else { format!("{doors} addresses") };
-        format!("{} on {addresses}", count(self.live.config.sites.len(), "site"))
+        format!("{} on {addresses}", count(self.sites(), "site"))
+    }
+
+    /// All that has a block of its own: websites, and those whose connections are sent on.
+    fn sites(&self) -> usize {
+        self.live.config.sites.len() + self.live.config.streams.len()
     }
 
     fn status(&self) -> String {
@@ -588,7 +593,7 @@ impl Keeper {
         let ways = if epoll::why().is_some() { "epoll" } else { "io_uring" };
         let rows = [
             ("Configuration", format!("{}, read {} ago", self.place.path.display(), how_long(self.read.elapsed()))),
-            ("Sites", self.live.config.sites.len().to_string()),
+            ("Sites", self.sites().to_string()),
             ("Listening on", doors.join("\n                 ")),
             ("Workers", format!("{}{user}, with {ways}", self.shared.loads.len())),
             ("Connections", self.shared.clients().to_string()),

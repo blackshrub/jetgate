@@ -7,6 +7,8 @@ pub mod http2;
 pub mod http3;
 pub mod huffman;
 pub mod integer;
+mod priority;
 
 pub use bytes;
 pub use fields::{Fields, Invalid, check_request, check_trailers};
+pub use priority::{Priority, Row};

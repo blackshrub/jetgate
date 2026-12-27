@@ -1,6 +1,6 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Client, Plan, Read, Sender, Shape, codings_for, conclude, forward, is_replaced, prepare_as, send_smaller, tell_forms, write_path,
+    Client, Plan, Read, Sender, Shape, codings_for, conclude, forward, hints, is_replaced, prepare_as, send_smaller, tell_forms, write_path,
 };
 use crate::{
     http::{self, Body, Head, write_field},
@@ -181,6 +181,7 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
     if range.is_empty() {
         return Way::Here(sender.head.take().unwrap_or_else(Text::new), sender.body, Part::EMPTY);
     }
+    plan.hint = hints::of_page(known, page);
     if sender.changes.is_some() {
         return Way::Made(Whole::Page(page.clone(), store(known).cloned()), sender);
     }
@@ -280,6 +281,7 @@ fn reshaped(known: &mut Known, app: &App, status: u16, lines: &[u8], age: u64) -
 
 /// Goes the way that was found. Returns what is to be done instead if that does not work.
 pub async fn go<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, way: Way) -> io::Result<Option<Next<'s>>> {
+    hints::tell_whole(client, plan);
     match way {
         Way::Past => return forward(client, plan, app).await,
         Way::Here(head, body, part) => client.answer(head, body, part, true).await?,
@@ -331,6 +333,7 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
                 return forward(client, plan, app).await;
             }
             Found::Wait(mut ticket) => {
+                hints::tell(client, plan);
                 here().limit(settings.cache.together.unwrap_or_default());
                 let (call, make) = runtime::call();
                 ticket.on_news(make);

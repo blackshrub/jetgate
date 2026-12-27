@@ -378,7 +378,7 @@ impl Shared {
 impl Carrier for Shared {
     fn begin(&self, number: u128, status: u16, head: &[u8], is_last: bool) -> usize {
         self.bell.ring();
-        let is_last = is_last && status != 100;
+        let is_last = is_last && status >= 200;
         self.http.borrow_mut().respond(number.into(), status, http::lines(head), is_last)
     }
 

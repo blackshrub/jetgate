@@ -2,7 +2,7 @@
 
 use super::hpack::{Decoder, Encoder};
 use crate::fields::is_about_connection;
-use crate::{Fields, Invalid, check_request, check_trailers};
+use crate::{Fields, Invalid, Priority, check_request, check_trailers};
 use std::collections::VecDeque;
 use std::mem;
 
@@ -25,6 +25,7 @@ const PING: u8 = 6;
 const GOAWAY: u8 = 7;
 const WINDOW_UPDATE: u8 = 8;
 const CONTINUATION: u8 = 9;
+const PRIORITY_UPDATE: u8 = 16;
 
 const ACK: u8 = 1;
 const END_STREAM: u8 = 1;
@@ -79,6 +80,8 @@ pub trait Handler {
     fn reset(&mut self, stream: u32);
     /// The last `send` did not take everything, and now there is room. Those who have waited longest come first.
     fn writable(&mut self, stream: u32);
+    /// The client has changed its mind about how soon it wants the answer.
+    fn prioritized(&mut self, _stream: u32, _priority: Priority) {}
 }
 
 /// Why a stream or a connection ends, as RFC 9113 numbers it.
@@ -511,7 +514,9 @@ impl Connection {
             return self.fragment(id, end, flags, payload, handler);
         }
         match (kind, id) {
-            (DATA | HEADERS | PRIORITY | RST_STREAM, 0) | (SETTINGS | PING | GOAWAY, 1..) => Err(protocol("a frame on the wrong stream")),
+            (DATA | HEADERS | PRIORITY | RST_STREAM, 0) | (SETTINGS | PING | GOAWAY | PRIORITY_UPDATE, 1..) => {
+                Err(protocol("a frame on the wrong stream"))
+            }
             (DATA, _) => {
                 let length = u32::from_be_bytes([0, start[0], start[1], start[2]]) as usize;
                 self.data(id, flags, length, payload.first().map_or(0, |&padding| usize::from(padding) + 1), handler)
@@ -571,6 +576,18 @@ impl Connection {
                 self.window_update(id, step as i32, handler)
             }
             (PUSH_PROMISE | CONTINUATION, _) => Err(protocol("a frame that a client must not send here")),
+            (PRIORITY_UPDATE, _) => {
+                let (stream, value) = payload.split_first_chunk().ok_or(error(Code::FrameSize, "PRIORITY_UPDATE that is too short"))?;
+                let stream = u32::from_be_bytes(*stream) & MAX_WINDOW;
+                if stream == 0 {
+                    return Err(protocol("PRIORITY_UPDATE for no stream"));
+                }
+                // For a request that has not come yet it does not count.
+                if self.find(stream).is_some() {
+                    handler.prioritized(stream, Priority::default().read(value));
+                }
+                self.tire()
+            }
             _ => self.tire(),
         }
     }
@@ -1089,6 +1106,9 @@ mod tests {
             get,
             frame(0xaa, 0xff, 9, b"unknown"),
             frame(PRIORITY, 0, 7, &[0; 5]),
+            // For a request that is there, and for one that is not.
+            frame(PRIORITY_UPDATE, 0, 0, &[0, 0, 0, 1, b'u', b'=', b'0']),
+            frame(PRIORITY_UPDATE, 0, 0, &[0, 0, 0, 99]),
             put,
             frame(DATA, 0, 1, b"world"),
             frame(PING, 0, 0, b"\0\0\0\x01\0\0\0\x02"),
@@ -1222,6 +1242,9 @@ mod tests {
             (frame(CONTINUATION, END_HEADERS, 1, &[]), Protocol),
             (frame(PRIORITY, 0, 7, &[0; 4]), FrameSize),
             (frame(PRIORITY, 0, 7, &[0, 0, 0, 7, 0]), Protocol),
+            (frame(PRIORITY_UPDATE, 0, 1, &[0, 0, 0, 1]), Protocol),
+            (frame(PRIORITY_UPDATE, 0, 0, &[0, 0, 0, 0, b'i']), Protocol),
+            (frame(PRIORITY_UPDATE, 0, 0, &[0, 0, 1]), FrameSize),
             (frame(RST_STREAM, 0, 1, &[0; 3]), FrameSize),
             (frame(RST_STREAM, 0, 7, &[0; 4]), Protocol),
             (frame(SETTINGS, 0, 1, &[]), Protocol),

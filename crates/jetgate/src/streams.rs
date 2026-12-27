@@ -33,6 +33,8 @@ pub struct Stream {
     /// Rings when there is more of the body, or room for more of the answer.
     pub bell: Bell,
     task: Cell<u32>,
+    /// Its place in the row of the answers that wait for the connection. The smallest is next.
+    pub place: Cell<u32>,
 }
 
 impl Stream {
@@ -61,6 +63,8 @@ pub trait Carrier {
     fn begin(&self, number: u128, status: u16, head: &[u8], is_last: bool) -> usize;
     /// Takes what it can of a body. If that is not all, the bell of the stream rings when it is worth to try again.
     fn send(&self, number: u128, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize;
+    /// It will not come back with the rest.
+    fn leave(&self, _number: u128) {}
     /// Brings what has come of the request's body, if that has not happened by itself.
     fn fetch(&self, number: u128, stream: &Stream);
     /// So much of the request's body is used up.
@@ -180,6 +184,11 @@ impl Client {
         if first.is_empty() { Ok(()) } else { self.send(first, is_last).await }
     }
 
+    /// Says something about the answer before it comes.
+    pub fn hint(&self, lines: &[u8]) {
+        self.carrier.begin(self.number, 103, lines, false);
+    }
+
     fn begin(&self, status: u16, head: &[u8], is_last: bool) -> io::Result<()> {
         self.is_here()?;
         let size = self.carrier.begin(self.number, status, head, is_last) as u64;
@@ -190,6 +199,7 @@ impl Client {
 
     /// Sends more of the answer's body.
     pub async fn send(&self, mut part: Part, is_last: bool) -> io::Result<()> {
+        let unfinished = Unfinished(self);
         loop {
             self.is_here()?;
             let taken = self.carrier.send(self.number, &self.stream, &part, is_last);
@@ -197,6 +207,7 @@ impl Client {
             self.sent.set((all + taken as u64, head));
             if taken == part.len() {
                 self.is_answered.set(is_last);
+                mem::forget(unfinished);
                 return Ok(());
             }
             part.skip(taken);
@@ -259,6 +270,15 @@ impl End for Client {
 
     async fn close(&self) -> io::Result<()> {
         self.send(Part::EMPTY, true).await
+    }
+}
+
+/// A part of an answer that has not left whole. If it is dropped, nobody waits for the rest.
+struct Unfinished<'a>(&'a Client);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        self.0.carrier.leave(self.0.number);
     }
 }
 
