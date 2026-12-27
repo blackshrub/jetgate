@@ -1340,7 +1340,7 @@ impl Loader {
                 "app-proxy" => match first.map(|word| &*word.text) {
                     Some("v1") => stream.app_proxy = Some(ProxyProtocol::V1),
                     Some("v2") => stream.app_proxy = Some(ProxyProtocol::V2),
-                    _ => self.needs(own, first, "v1 or v2").unwrap_or_default(),
+                    _ => self.needs(own, first, "v2 or v1").unwrap_or_default(),
                 },
                 "idle" => match first.and_then(|word| time(&word.text)).filter(|time| !time.is_zero()) {
                     Some(time) => stream.idle = time,
@@ -1367,9 +1367,9 @@ impl Loader {
             self.wrong(line.at(), "nobody knows where the connections of this site go", fix);
         }
         if !has_log && !base.settings.logs.is_empty() {
-            let text = "the log above the sites has a line for every request, and a site with tcp:// or tls:// has no requests";
-            let fix = Fix::Do("Give it a log of its own, such as: log /var/log/jetgate/connections.log".to_owned());
-            self.notes.push(Problem::new(line.at(), text, fix));
+            let text = "the log above the sites has a line for every request, and there are none with tcp:// or tls://. Give this site a log \
+                        of its own if you want one";
+            self.notes.push(Problem::note(line.at(), text));
         }
         match stream.access.is_empty() {
             true => stream.access = base.settings.access.clone(),
@@ -1508,8 +1508,7 @@ impl Loader {
                     (listener.hosts, listener.tls, listener.proxy) = (Hosts::default(), tls, *proxy);
                     let text = format!("this site has port {port}, so nobody who comes with http:// is sent to https:// there");
                     if !self.notes.iter().any(|note| note.text == text) {
-                        let fix = Fix::Do("Give this site another port if they should be.".to_owned());
-                        self.notes.push(Problem::new(host.at, text, fix));
+                        self.notes.push(Problem::note(host.at, text));
                     }
                 }
                 if let Some((text, fix, see)) = self.collision(number, host, tls, *proxy, gets_all, stream) {

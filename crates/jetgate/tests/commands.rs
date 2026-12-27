@@ -142,6 +142,25 @@ fn a_check_finds_what_only_the_start_would() {
 }
 
 #[test]
+fn connections_that_are_sent_on_have_to_wait_for_a_later_version() {
+    for scheme in ["tcp", "tls"] {
+        let text = format!("http://example.org:8080 respond 200\n{scheme}://turn.example.org:8443 {{\n    app 127.0.0.1:5349\n}}\n");
+        let folder = Folder::with(&[("jetgate.conf", &text)]);
+        let what = format!("this version of jetgate cannot do \"{scheme}://\" yet");
+        let wanted = ["jetgate.conf:2", &*what, "Take the site out to do without it"];
+        let (end, out, _) = folder.run(&["check", "."]);
+        assert_eq!(end, 1);
+        has(&out, &wanted);
+        // A start says the same.
+        for args in [&["."][..], &["-tq", "."]] {
+            let (end, out, errors) = folder.run(args);
+            assert_eq!((end, &*out), (1, ""));
+            has(&errors, &wanted);
+        }
+    }
+}
+
+#[test]
 fn files_of_nginx_are_read_as_nginx_does() {
     let folder = Folder::with(&[("nginx.conf", NGINX), ("more/site.conf", MORE), ("logs/other.log", "")]);
     let (end, out, errors) = folder.run(&["-t", "-c", "nginx.conf"]);

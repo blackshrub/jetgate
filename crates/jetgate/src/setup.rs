@@ -271,6 +271,7 @@ fn missing(config: &Config) -> Vec<(At, &'static str)> {
         say(settings.app_certificate != model::Checked::No, "app-certificate");
         say(answers(area).any(|answer| matches!(answer, Answer::App(app) if app.tls)), "applications behind https");
     }
+    all.extend(config.streams.iter().map(|stream| (stream.at, if stream.tls.is_some() { "tls://" } else { "tcp://" })));
     all
 }
 
@@ -390,7 +391,8 @@ impl Live {
         gaps.dedup();
         if !gaps.is_empty() {
             let lines = gaps.iter().fold(String::new(), |mut all, (at, what)| {
-                let advice = "Take the line out to do without it";
+                let advice =
+                    if what.ends_with("://") { "Take the site out to do without it" } else { "Take the line out to do without it" };
                 let _ = writeln!(all, "{}: this version of jetgate cannot do \"{what}\" yet. {advice}", place(*at));
                 all
             });
