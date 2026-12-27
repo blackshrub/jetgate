@@ -1,6 +1,7 @@
-# Certificates in jetgate
+# TLS certificates
 
-Write the name of your site, and it has a certificate:
+jetgate obtains and renews TLS certificates automatically for every host name in the configuration. It also accepts existing certificates,
+for example from certbot or from a certificate authority of your organization.
 
 ```jetgate
 example.com, www.example.com {
@@ -8,23 +9,23 @@ example.com, www.example.com {
 }
 ```
 
-jetgate gets it from Let's Encrypt, renews it for as long as the site is there, and sends visitors from `http://` to `https://`. There is no
-other program, no timer and no reload. The names have to lead to this server, and port 80 or port 443 has to be open to the world. One of
-the two is enough.
+jetgate obtains the certificate from Let's Encrypt, renews it for as long as the site is configured, and redirects clients from `http://` to
+`https://`. No additional program, timer or reload is required. The host names have to resolve to this server, and port 80 or port 443 has
+to be reachable from the internet. One of the two ports is sufficient.
 
-The first time this takes a few seconds, and until then visitors get the site with `http://`.
+The first certificate takes a few seconds. Until then, the site is available with `http://`.
 
-## It does not run out
+## Automatic renewal
 
-- **The new one comes early.** jetgate asks the issuer when it is time, and takes two thirds of the lifetime if it does not say. Whoever is
-  connected notices nothing.
-- **One failure is not the end.** The certificate in use stays, and the next tries come after a minute, 5 minutes, half an hour, 2 hours,
-  6 hours, and then every day. A certificate for 90 days leaves room for more than 30 of them.
-- **One name does not hold up the others.** If `www.example.com` no longer leads here, the certificate for both stays in use. Shortly before
-  it ends, `example.com` gets one of its own.
-- **A restart orders nothing.** Certificates are stored, and so is the time of the next try.
+- **Time of renewal:** jetgate asks the certificate authority for the recommended time. If it does not specify one, the renewal takes place
+  after two thirds of the lifetime. Existing connections are not affected.
+- **Failed renewals:** the current certificate stays in use. Further attempts follow after 1 minute, 5 minutes, 30 minutes, 2 hours and 6
+  hours, and then once a day. For a certificate with a lifetime of 90 days, this leaves more than 30 attempts.
+- **Several names:** if `www.example.com` no longer resolves to this server, the certificate for both names stays in use. Shortly before it
+  expires, `example.com` receives a certificate of its own.
+- **Restart:** certificates and the time of the next attempt are stored, so a restart does not order new certificates.
 
-## How long each one is good
+## Certificate status
 
 ```sh
 jetgate certificates
@@ -44,12 +45,12 @@ shop.example.com: the certificate ends soon. Put a new one into /etc/ssl/shop.pe
 2 of 4 names without a good certificate.
 ```
 
-The command asks the running server, so this is what your visitors get. It ends with 0 if all is well, and with 1 if a certificate is missing,
-has ended or ends soon. That is all a monitoring program needs.
+The command queries the running server and therefore shows the certificates that clients receive. It returns exit code 0 if all certificates
+are valid, and 1 if a certificate is missing, has expired or expires soon. Monitoring systems can evaluate this exit code.
 
-## From certbot, acme.sh or Angie
+## Migrating from certbot, acme.sh or Angie
 
-Add `renew` to the certificate that is there. jetgate uses it now, and gets the next one:
+Add `renew` to the line of the existing certificate. jetgate uses this certificate and obtains its successor:
 
 ```jetgate
 example.com, www.example.com {
@@ -58,15 +59,16 @@ example.com, www.example.com {
 }
 ```
 
-Nothing is ordered on the day of the move, however many sites you have. The other program may stay for as long as you like: if it renews
-first, jetgate uses that certificate. Once you remove it with all its files, jetgate goes on with its own copy.
+The migration itself does not order any certificate, regardless of the number of sites. The previous program can remain installed: if it
+renews a certificate first, jetgate uses that certificate. After the program and its files have been removed, jetgate continues with its own
+copy.
 
-**With the files of nginx or Angie there is nothing to add.** jetgate knows the folders of certbot, acme.sh, dehydrated, lego and the client
-in Angie, and does the same by itself.
+**Configurations of nginx and Angie require no change.** jetgate recognizes the folders of certbot, acme.sh, dehydrated, lego and the ACME
+client of Angie, and applies the same procedure.
 
-## Certificates of your own
+## Existing certificates
 
-A name with a star, and an authority in your company, take a certificate that you bring:
+Wildcard names and internal certificate authorities require a certificate that you provide:
 
 ```jetgate
 example.com, *.example.com {
@@ -75,23 +77,24 @@ example.com, *.example.com {
 }
 ```
 
-The first file has the certificate of the site, followed by those of the authorities between it and the root. The second one has the key. With
-another such line, the site has two certificates, for example RSA for very old visitors.
+The first file contains the certificate of the site, followed by the intermediate certificates. The second file contains the private key. A
+second `certificate` line adds another certificate to the site, for example an RSA certificate for very old clients.
 
-**Replace the files, and visitors get the new certificate within a minute.** In nginx that takes a reload, and the old one runs out if
-nobody thinks of it. jetgate looks before it changes anything: if the key belongs to another certificate, or the new one has ended, or
-lacks a name that the one in use has, visitors keep what they had. The log and `jetgate certificates` say why.
+**When the files are replaced, clients receive the new certificate within one minute.** nginx requires a reload for this. jetgate verifies
+the new files first. If the key does not belong to the certificate, the certificate has expired, or it lacks a name that the current one
+contains, the current certificate stays in use. The log and `jetgate certificates` state the reason.
 
-## For your mail server and others
+## Certificates for other services
 
-Other programs find the certificate of each name at a place that stays the same:
+Other programs, such as a mail server, find the certificate of each name under a fixed path:
 
 ```text
 /var/lib/jetgate/certificates/live/mail.example.com/chain.pem
 /var/lib/jetgate/certificates/live/mail.example.com/key.pem
 ```
 
-Only root may read them. Two units of systemd tell the other program after each renewal. This is `/etc/systemd/system/mail-certificate.path`:
+Only root can read these files. Two systemd units notify the other program after each renewal. The first is
+`/etc/systemd/system/mail-certificate.path`:
 
 ```ini
 [Path]
@@ -102,7 +105,7 @@ PathChanged=/var/lib/jetgate/certificates/live
 WantedBy=multi-user.target
 ```
 
-And this is `/etc/systemd/system/mail-certificate.service`:
+The second is `/etc/systemd/system/mail-certificate.service`:
 
 ```ini
 [Service]
@@ -110,21 +113,22 @@ Type=oneshot
 ExecStart=/usr/bin/systemctl reload postfix
 ```
 
-Start them with `systemctl enable --now mail-certificate.path`.
+Activate them with `systemctl enable --now mail-certificate.path`.
 
-## Another issuer
+## Certificate authorities
 
 ```jetgate
 certificates zerossl me@example.com account KEY-ID KEY
 ```
 
-jetgate knows `letsencrypt`, `zerossl`, `google` and `buypass`, and takes the `https://` address of any other that speaks ACME. The mail
-address is optional. `account` is for issuers that want to know you first. For an authority in your own network, start jetgate with
-`SSL_CERT_FILE=/etc/ssl/own-root.pem`.
+jetgate supports `letsencrypt`, `zerossl`, `google` and `buypass` by name, and any other certificate authority with ACME by its `https://`
+address. The email address is optional. `account` contains the key ID and the key for certificate authorities that require an existing
+account. For a certificate authority in your own network, start jetgate with `SSL_CERT_FILE=/etc/ssl/own-root.pem`.
 
-## Where they are kept
+## Storage
 
-In `/var/lib/jetgate/certificates`, readable for root only. `JETGATE_STATE=/another/folder` names another place than `/var/lib/jetgate`.
+Certificates are stored in `/var/lib/jetgate/certificates`, readable only by root. `JETGATE_STATE=/another/folder` sets a folder other than
+`/var/lib/jetgate`.
 
-**In a container, keep this folder on a volume.** Otherwise each new container orders its certificates anew, and Let's Encrypt gives five a
-week for the same names.
+**In a container, keep this folder on a volume.** Otherwise each new container orders new certificates, and Let's Encrypt issues only five
+certificates a week for the same names.

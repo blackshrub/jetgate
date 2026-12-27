@@ -1,9 +1,11 @@
-# Who may come in
+# Access control
 
-A site is open to everybody until a line says otherwise. What stands in the site holds for all of its paths, and the block of a path can say
-something else.
+Access rules determine which clients can open a site or a path. They evaluate the client address, an external login service, the request
+method or a signature in the link. Without such rules, a site is open to all clients.
 
-## By address
+Rules of a site apply to all of its paths. The block of a path can replace them.
+
+## IP address rules
 
 ```jetgate
 example.com {
@@ -14,14 +16,15 @@ example.com {
 }
 ```
 
-`allow` lets these addresses in and nobody else. `deny` is for the other way round: `deny 203.0.113.7` keeps one address out. `private`
-stands for the networks of a house or an office. Everybody else gets 403.
+`allow` admits the listed addresses and refuses all others. `deny` refuses the listed addresses and admits all others, for example
+`deny 203.0.113.7`. The word `private` stands for private networks. Refused clients receive status 403.
 
-If another server stands in front of jetgate, `trust` has to [name it](behind.md). Until then every visitor has the address of that server.
+If another server stands in front of jetgate, [name it with `trust`](behind.md). Otherwise all clients appear with the address of that
+server.
 
-## With a login that you have already
+## External authentication
 
-`ask` puts a login in front of any application, also one that knows nothing about users:
+`ask` protects an application with an external authentication service. The application itself needs no user management:
 
 ```jetgate
 app.example.com {
@@ -30,14 +33,15 @@ app.example.com {
 }
 ```
 
-jetgate asks the program behind that address about every request. An answer from 200 to 299 is a yes, and the request goes on to the
-application. Any other answer goes to the visitor as it is: the way to the login page, or a page with 401.
+jetgate sends a request to this address before it processes each client request. A response from 200 to 299 grants access, and the request
+is forwarded to the application server. Any other response is returned to the client unchanged, for example a redirect to the login page or
+a page with status 401.
 
-`pass` names the headers of the yes that the application gets. With them it knows who has logged in.
+`pass` lists the headers of the positive response that are forwarded to the application server. They identify the user.
 
 ### Authelia
 
-The example above is all it takes. The login page itself is a site too:
+The example above is the complete configuration for the protected site. The login page is a site of its own:
 
 ```jetgate
 auth.example.com {
@@ -47,7 +51,7 @@ auth.example.com {
 
 ### authentik
 
-It wants one path in each site for itself. `ask off` keeps that path open:
+authentik requires a path of its own in each protected site. `ask off` exempts this path from authentication:
 
 ```jetgate
 app.example.com {
@@ -63,7 +67,7 @@ app.example.com {
 
 ### oauth2-proxy
 
-For logins with Google, GitHub, Microsoft or any other OpenID Connect service:
+oauth2-proxy supports logins with Google, GitHub, Microsoft and other OpenID Connect services:
 
 ```jetgate
 app.example.com {
@@ -79,9 +83,9 @@ app.example.com {
 
 Start oauth2-proxy with `--reverse-proxy --set-xauthrequest --upstream static://202`.
 
-### Your own application
+### Authentication by your own application
 
-`ask` also takes a path of the same site. Then the application that knows your users answers for the others:
+`ask` also accepts a path of the same site. The application that manages the users then decides on access to other paths:
 
 ```jetgate
 example.com {
@@ -94,30 +98,31 @@ example.com {
 }
 ```
 
-The question is a GET without a body, with the headers and cookies of the visitor. What they want stands in `X-Original-Method` and
-`X-Original-URL`, and once more, as other programs like it, in `X-Forwarded-Method` and `X-Forwarded-Uri`. Answer 204 for yes, and 401 or
-403 for no.
+The authentication request is a `GET` request without a body, with the headers and cookies of the client. The original method and address
+are in `X-Original-Method` and `X-Original-URL`, and also in `X-Forwarded-Method` and `X-Forwarded-Uri` for programs that expect these
+names. Respond with 204 to grant access and with 401 or 403 to refuse it.
 
-If you would rather show a page of the site than what the answer says, name it: `errors 401 /login`.
+To show a page of the site instead of the response of the authentication service, use `errors 401 /login`.
 
-## What you do not have to look after
+### Security properties
 
-- **Nobody can pretend to be somebody else.** If a visitor sends a header that stands behind `pass`, it is taken away. That holds for paths
-  with `ask off` too.
-- **No answer means no.** If the login is down, nobody gets in, and the log says why:
+- **Forged headers:** headers that are listed after `pass` are removed from client requests. This also applies to paths with `ask off`.
+- **Unavailable service:** if the authentication service cannot be reached, access is refused, and the log states the reason:
 
   ```text
   127.0.0.1:9091: nobody listens there. Start the application, or correct its address (GET app.example.com/)
   ```
 
-- **The cache does not leak.** With [`cache`](cache.md), a page that is kept is still only for those who get a yes.
-- **Logins stay fresh.** A cookie that comes with the yes reaches the browser, so nobody is logged out in the middle of their work.
-- **The firewall comes first.** Nobody is asked about an attack, or about a visitor over a limit.
-- WebSocket, HTTP/2, HTTP/3 and uploads work as without it.
+- **Cache:** with [`cache`](cache.md), a stored page is delivered only to clients that have been granted access.
+- **Session renewal:** cookies in a positive response are forwarded to the browser, so that sessions are extended while they are in use.
+- **Order of checks:** firewall rules and rate limits are evaluated first. Requests that they refuse are not sent to the authentication
+  service.
+- **Protocols:** WebSocket, HTTP/2, HTTP/3 and uploads are supported.
 
-## An address or a login
+## Combining address rules and authentication
 
-With `need any`, one of them is enough. Here, whoever sits in the office does not log in:
+By default, a client has to meet all conditions. With `need any`, one condition is sufficient. In this example, clients in the office
+network do not have to log in:
 
 ```jetgate
 app.example.com {
@@ -130,10 +135,10 @@ app.example.com {
 }
 ```
 
-## Guessing passwords
+## Brute-force protection
 
-A limit can count only the requests that end with certain numbers. WordPress answers a wrong password with 200 and a right one with 302.
-This stops whoever has been wrong five times:
+A rate limit with `for` counts only requests whose response has one of the listed status codes. WordPress responds to a wrong password with
+200 and to a correct one with 302. This example limits failed logins to five for each client:
 
 ```jetgate
 example.com {
@@ -143,21 +148,25 @@ example.com {
 }
 ```
 
-- After five wrong passwords the next request gets 429, and the application does not see it. Every twelve seconds one more try is free.
-  With `burst 3` at the end, three may be wrong at once. `limit-status` sets another number than 429.
-- Right passwords cost nothing, however many people log in from the same office. `per client` goes by the address, though: while somebody
-  there is over the limit, the others wait too.
-- A thousand guesses at once get no further than five. A form (every method except GET, HEAD and OPTIONS) holds a place until its answer
-  is known. When all places are held, the others wait until one is free or the limit is reached. Hanging up before the
-  answer does not save a try.
-- Requests with GET do not wait. If many at once end with one of the numbers, all of them count, and the visitor waits until the rate has
-  made up for them, for an hour at most. So a limit for a whole site, like `limit 20/m per client for 404`, does not slow down a page.
-- A range works too: `for 400-499`. All workers count together, and a reload keeps the counts. `wait` does not go with `for`, because
-  nobody knows before the answer whether a request counts.
+- **Effect:** after five failed attempts, the next request receives status 429 and is not forwarded to the application server. One further
+  attempt is permitted every twelve seconds. `burst 3` at the end of the line permits three failed attempts at once. `limit-status` sets a
+  status other than 429.
+- **Successful logins** are not counted, regardless of how many users share an address. `per client` refers to the address: while one user
+  of a shared address is over the limit, the others have to wait as well.
+- **Parallel attempts:** a request with a method other than `GET`, `HEAD` or `OPTIONS` reserves one attempt until its response is known.
+  When all attempts are reserved, further requests wait until one is released or the limit is reached. One thousand simultaneous attempts
+  are therefore limited to five. A client that disconnects before the response does not avoid the count.
+- **`GET` requests** do not wait. If many of them end with a listed status code at the same time, all are counted, and the client stays over
+  the limit until the rate has compensated for them, for one hour at most. A limit for a whole site, such as
+  `limit 20/m per client for 404`, therefore does not delay any page.
+- **Ranges** such as `for 400-499` are supported.
+- **Scope:** all workers share the counters, and a reload keeps them.
+- **Restriction:** `wait` cannot be combined with `for`, because the status code is not known before the response.
 
-## Reading for all, writing for some
+## Restrictions by request method
 
-`except` has rules for all methods but the ones it names:
+`except` contains rules for all methods other than the listed ones. In this example, all clients can read, and only the internal network can
+write:
 
 ```jetgate
 example.com {
@@ -166,10 +175,10 @@ example.com {
 }
 ```
 
-## Links that run out
+## Signed links
 
-A link to an invoice or a film should work for an hour, and not for everybody it is passed on to. Your application signs it, and jetgate
-checks that without asking anybody:
+A signed link gives access to a file for a limited time, for example to an invoice or a video. The application creates the signature, and
+jetgate verifies it without a request to the application:
 
 ```jetgate
 example.com {
@@ -179,7 +188,7 @@ example.com {
 }
 ```
 
-The signature is the SHA-256 of the text behind `of`. Every language can make one. In a shell it looks like this:
+The signature is the SHA-256 hash of the text after `of`. In a shell, it is created as follows:
 
 ```sh
 path=/invoices/7.pdf
@@ -188,28 +197,29 @@ s=$(printf %s "$until$path my-secret" | openssl dgst -sha256 -binary | basenc --
 echo "https://example.com$path?until=$until&s=$s"
 ```
 
-- Without the right signature the answer is 403, and 410 once the time is over. [`errors`](errors.md) can show a page of yours for both.
-- What stands in the text cannot be changed by the visitor. With `{path}` in it, nobody gets another file. With `{client}` in it, the link
-  only works from one address.
-- Put a long secret of your own in the place of `my-secret`, and leave it at the end.
-- base64 in both alphabets and hexadecimal digits are right, with or without `=` at the end.
+- **Status codes:** an invalid signature results in status 403, an expired link in status 410. [`errors`](errors.md) can show a page of your
+  own for both.
+- **Protected values:** a client cannot change any value that is part of the signed text. `{path}` restricts the link to one file, and
+  `{client}` restricts it to one address.
+- **Secret:** replace `my-secret` with a long secret of your own, and leave it at the end of the text.
+- **Encoding:** the signature can be written in hexadecimal digits or in either base64 alphabet, with or without `=` at the end.
 
-## Files that are links
+## Symbolic links
 
-A file of a site can be a symbolic link to any other place of the machine. If several people write into that folder, one of them could show
-the files of another one that way. These lines keep that from happening:
+A file of a site can be a symbolic link to any other place on the machine. If several users can write to the folder of a site, one of them
+could publish the files of another user in this way. The `links` line restricts this:
 
-| Line | What it does |
+| Line | Description |
 | --- | --- |
-| `links on` | A link is as good as a file. That is so without a line. |
-| `links same-owner` | Only if a link and its file belong to the same user. |
-| `links off` | No links below the folder of the site. |
-| `links off from /var/www` | No links below this folder, but it may be behind one itself. |
+| `links on` | Symbolic links are followed. This is the default. |
+| `links same-owner` | A link is followed only if the link and its target belong to the same user. |
+| `links off` | Links below the folder of the site are not followed. |
+| `links off from /var/www` | Links below this folder are not followed. The path to the folder itself can contain links. |
 
-Whoever asks for such a file gets 403, and the log says which one it was. `try` goes on with the next one.
+A request for a file that is excluded by this line receives status 403, and the log names the file. `try` continues with its next entry.
 
-## Coming from nginx
+## Migrating from nginx
 
-jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `secure_link` and `disable_symlinks` as they
-are, with the answers that nginx gives. Links that you have signed for nginx go on working. One thing is quicker here: a request that goes
-from one `location` to another is asked about once.
+jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `secure_link` and `disable_symlinks` unchanged
+and responds with the same status codes as nginx. Links that were signed for nginx remain valid. One difference applies: a request that
+passes from one `location` to another is sent to the authentication service only once.

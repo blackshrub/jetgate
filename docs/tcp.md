@@ -177,7 +177,7 @@ changes count for connections that come afterwards. After a restart, the old pro
 | `tcp-request connection reject if !{ src 10.0.0.0/8 }` | `allow 10.0.0.0/8` |
 | `option tcplog` | `log /var/log/jetgate/db.log` |
 
-`balance` and the commands for the servers of a group are [with the applications](applications.md#coming-from-haproxy).
+`balance` and the commands for the servers of a group are [with the applications](applications.md#migrating-from-haproxy).
 
 ## Coming from nginx
 
