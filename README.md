@@ -141,7 +141,7 @@ All functions are part of the one program and need no additional module.
 | [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, own rules and exclusions in the rule language of ModSecurity, detection mode |
 | [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, post-quantum key exchange |
 | [Response cache](docs/cache.md) | One request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
-| [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
+| [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, JSON Web Tokens, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
 | [Applications](docs/applications.md) | HTTP, WebSocket, [PHP-FPM and FastCGI](docs/php.md), [a copy of each request](docs/copy.md) for a test system |
 | [Delivery](docs/compression.md) | HTTP/1.1, HTTP/2 and HTTP/3, Zstandard, Brotli and gzip, [prioritised delivery and 103 Early Hints](docs/order.md) |
 | [TCP and TLS forwarding](docs/tcp.md) | Databases, mail and other protocols, by port or by server name |
@@ -155,7 +155,7 @@ All functions are part of the one program and need no additional module.
 | Web application firewall with the OWASP Core Rule Set | **Yes** | Partial | Paid | Partial | Partial | Partial |
 | Post-quantum key exchange | **Yes** | Partial | Partial | Partial | Partial | Yes |
 | Certificates issued and renewed automatically | **Yes** | Partial | Partial | Yes | Yes | Yes |
-| Validation of JSON Web Tokens | No | Paid | Yes | Partial | Yes | No |
+| Validation of JSON Web Tokens | **Yes** | Paid | Yes | Partial | Yes | No |
 | Single sign-on with OpenID Connect | Partial | Partial | Yes | Partial | Paid | Partial |
 | Active health checks | **Yes** | Paid | Yes | Paid | Yes | Yes |
 | Request queue when all servers are busy | **Yes** | Paid | Yes | Paid | Yes | Partial |
@@ -180,7 +180,7 @@ the details and a source for every entry. Please report errors in the [issue tra
   firewall does not cover.
 - **One parser.** Firewall, cache and proxy work on the same parsed request, and ambiguous requests are rejected. This prevents
   [request smuggling](https://portswigger.net/web-security/request-smuggling) between them.
-- **Memory safety.** jetgate is written in Rust. Eight of its nine components are compiled with unsafe code forbidden, among them those
+- **Memory safety.** jetgate is written in Rust. Nine of its ten components are compiled with unsafe code forbidden, among them those
   that parse requests, inspect them and keep the cache.
 - **Bounded inspection time.** The time grows in proportion to the size of a request. The slowest request of 128 KB found in testing takes
   less than 40 ms.
@@ -202,7 +202,7 @@ Vulnerabilities are reported confidentially, as described in the [security polic
 In development:
 
 - gRPC proxying
-- Validation of JSON Web Tokens, single sign-on with OpenID Connect
+- Single sign-on with OpenID Connect, without an external service
 - Rate limits and cache purging across several servers
 - Import of Apache, Caddy and HAProxy configurations (`jetgate convert`)
 - Automatic updates of the OWASP rules

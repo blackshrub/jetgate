@@ -146,8 +146,9 @@ pub fn large_answers() -> (Origin, Notes) {
     let origin = Origin::new(move |head, _, stream| {
         hold_little(stream, libc::SO_SNDBUF);
         let path = target(head).to_owned();
-        // The kernel may hold most of one, but not of ten.
-        let (body, times) = (body(LARGE), if path.starts_with("/ten") { 10 } else { 1 });
+        // The kernel may hold one, on the way to jetgate and from there, but not two.
+        let times = [("/two", 2), ("/ten", 10)].into_iter().find(|(start, _)| path.starts_with(start)).map_or(1, |(_, times)| times);
+        let body = body(LARGE);
         let more = head.lines().find_map(|line| line.strip_prefix("X-Lines: ")).map(|line| format!("{line}\r\n")).unwrap_or_default();
         let is_chunked = path.contains("chunks");
         let length = if is_chunked { "Transfer-Encoding: chunked".to_owned() } else { format!("Content-Length: {}", times * body.len()) };

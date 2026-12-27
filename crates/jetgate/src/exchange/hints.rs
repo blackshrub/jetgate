@@ -163,7 +163,7 @@ fn is_open(known: &Known) -> bool {
     let for_all = settings.access.iter().find(|(_, net)| net.is_none()).is_none_or(|&(lets_in, _)| lets_in);
     let has = |name| known.header(name).next().is_some();
     let is_known = known.visitor.secure.as_ref().is_some_and(|secure| secure.identity.is_some());
-    let asks = settings.login.is_some() || settings.ask.is_some() || settings.signed.is_some();
+    let asks = settings.login.is_some() || settings.token.is_some() || settings.ask.is_some() || settings.signed.is_some();
     for_all && !asks && !is_known && !has(b"cookie") && !has(b"authorization")
 }
 

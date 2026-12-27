@@ -17,6 +17,7 @@ io-uring = "0.7.17"
 libc = "0.2"
 protocols = { path = "../http", package = "http" }
 tls = { path = "../tls" }
+tokens = { path = "../tokens" }
 
 [dev-dependencies]
 brotli-decompressor = { version = "5", default-features = false, features = ["std"] }

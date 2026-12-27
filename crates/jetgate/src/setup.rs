@@ -294,7 +294,11 @@ pub fn open_numbers(config: &Config) -> Vec<At> {
     let far = config.listeners.iter().filter(|listener| !is_near(&listener.address));
     let reached: Vec<usize> = far.flat_map(|listener| listener.hosts.all()).map(|target| target.site).collect();
     let is_open = |site: &Site, settings: &Settings| {
-        let asks = settings.internal || settings.login.is_some() || settings.ask.is_some() || settings.signed.is_some();
+        let asks = settings.internal
+            || settings.login.is_some()
+            || settings.token.is_some()
+            || settings.ask.is_some()
+            || settings.signed.is_some();
         let for_all = settings.access.iter().find(|(_, net)| net.is_none()).map(|&(allow, _)| allow);
         !asks && !matches!(site.tls.clients, Some((_, true))) && for_all.unwrap_or(settings.like_nginx)
     };

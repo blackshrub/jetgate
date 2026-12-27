@@ -3,7 +3,6 @@
 mod acme;
 mod client;
 mod der;
-mod json;
 mod store;
 mod text;
 
@@ -26,6 +25,7 @@ use std::{
 };
 use store::Tries;
 pub use text::{day, from_base64};
+use tokens::json;
 
 /// Who gives the certificates.
 #[derive(Clone, Debug, PartialEq, Eq)]

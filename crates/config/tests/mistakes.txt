@@ -807,6 +807,89 @@ jetgate.conf:1:9: there is no file /etc/jetgate/sites/shop.conf
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a cache for pages that need a token
+api.example.com {
+    app 127.0.0.1:3000
+    cache 10m
+    token keys.json
+    /own/* cache-key {uri}{token.sub}
+    /all/* token off
+}
+---
+jetgate.conf is fine: 1 site in 1 file.
+
+  api.example.com  https  app 127.0.0.1:3000
+
+Good to know:
+  jetgate.conf:4: the cache keeps no pages behind this line, because its key holds no claim. With one, all visitors have pages of their own: cache-key {host}{uri}{token.sub}
+
+Start it with: jetgate jetgate.conf
+
+=== tokens and their keys
+api.example.com {
+    app 127.0.0.1:3000
+    token https://accounts.example.com/keys.json
+    /a/* token
+    /b/* token key.json
+    /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
+}
+---
+jetgate.conf:3:11: jetgate cannot fetch keys yet: save them into a file
+  3 |     token https://accounts.example.com/keys.json
+    |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     token keys.json
+
+jetgate.conf:4:10: "token" needs a file with keys
+  4 |     /a/* token
+    |          ^^^^^
+  Write this instead:
+    |     token keys.json
+
+jetgate.conf:5:16: there is no file /etc/jetgate/key.json
+  5 |     /b/* token key.json
+    |                ^^^^^^^^
+  Write this instead:
+    |     /b/* token keys.json
+
+jetgate.conf:6:16: the keys in jetgate.conf cannot be used: it is not JSON, or a name stands twice in one place: a key set looks like {"keys": [{"kty": "EC", "crv": "P-256", "x": "...", "y": "..."}]}
+  6 |     /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
+    |                ^^^^^^^^^^^^
+  Save the key set (JWKS) that the issuer of the tokens publishes into this file.
+
+jetgate.conf:6:31: this block says which tokens are good, with issuer, audience, need, from, leeway and without-end
+  6 |     /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
+    |                               ^^^^
+  Write this instead:
+    |     need role admin editor
+
+jetgate.conf:6:43: "leeway" says how far the clocks may be apart
+  6 |     /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
+    |                                           ^^^^^^
+  Write this instead:
+    |     leeway 30s
+
+jetgate.conf:6:56: "from" says where the token stands: cookie or header, and a name
+  6 |     /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
+    |                                                        ^^^^
+  Write this instead:
+    |     from cookie session
+
+jetgate.conf:6:70: "need" names a claim, and the values that are good
+  6 |     /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
+    |                                                                      ^^^^
+  Write this instead:
+    |     need role admin editor
+
+jetgate.conf:6:81: "without-end" stands alone
+  6 |     /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
+    |                                                                                 ^^^^^^^^^^^
+  Write this instead:
+    |     without-end
+
+9 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === nginx with a block that has no end
 server {
     listen 80;
