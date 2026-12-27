@@ -130,6 +130,31 @@ app.example.com {
 }
 ```
 
+## Guessing passwords
+
+A limit can count only the requests that end with certain numbers. WordPress answers a wrong password with 200 and a right one with 302.
+This stops whoever has been wrong five times:
+
+```jetgate
+example.com {
+  app 127.0.0.1:8080
+  /wp-login.php { if {method} is POST { limit 5/m per client for 200 } }
+  /api/login limit 10/m per client for 401 403
+}
+```
+
+- After five wrong passwords the next request gets 429, and the application does not see it. Every twelve seconds one more try is free.
+  With `burst 3` at the end, three may be wrong at once. `limit-status` sets another number than 429.
+- Right passwords cost nothing, however many people log in from the same office. `per client` goes by the address, though: while somebody
+  there is over the limit, the others wait too.
+- A thousand guesses at once get no further than five. A form (every method except GET, HEAD and OPTIONS) holds a place until its answer
+  is known. When all places are held, the others wait until one is free or the limit is reached. Hanging up before the
+  answer does not save a try.
+- Requests with GET do not wait. If many at once end with one of the numbers, all of them count, and the visitor waits until the rate has
+  made up for them, for an hour at most. So a limit for a whole site, like `limit 20/m per client for 404`, does not slow down a page.
+- A range works too: `for 400-499`. All workers count together, and a reload keeps the counts. `wait` does not go with `for`, because
+  nobody knows before the answer whether a request counts.
+
 ## Reading for all, writing for some
 
 `except` has rules for all methods but the ones it names:

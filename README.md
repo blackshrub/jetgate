@@ -139,6 +139,8 @@ company that sells these functions cannot give them away. jetgate has one editio
 | Taking one page out of the cache, or a whole branch ([NGINX Plus](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache_purge)) | [`jetgate purge`](docs/cache.md) |
 | More than 200 numbers about your server, where the free nginx "only offers six metrics" ([F5](https://www.f5.com/products/get-f5/nginx-open-source-vs-nginx-one-differences-in-features)) | [`metrics`](docs/metrics.md) for every site, application, cache and certificate |
 | Taking a server out while people use it ([NGINX Plus](https://nginx.org/en/docs/http/ngx_http_api_module.html)) | [`jetgate pause`](docs/applications.md) |
+| A waiting line for requests when every server is full ([NGINX Plus](https://nginx.org/en/docs/http/ngx_http_upstream_module.html#queue)) | [`queue 50 10s`](docs/applications.md) |
+| An end to guessing passwords ([F5](https://docs.nginx.com/waf/policies/brute-force-attacks/)) | [`limit 5/m per client for 401`](docs/access.md) |
 | Your own text in every page ([HAProxy Enterprise](https://www.haproxy.com/documentation/haproxy-enterprise/enterprise-modules/response-body-injection/)) | [`replace`](docs/applications.md) |
 | More sites, memory and worker processes ([LiteSpeed](https://docs.litespeedtech.com/licenses/products/lsws/)) | No licence and no limit |
 
