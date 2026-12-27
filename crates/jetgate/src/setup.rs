@@ -36,7 +36,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -51,6 +51,8 @@ pub struct Live {
     ready: Vec<Ready>,
     pub counters: Vec<Arc<Counter>>,
     pub logs: Vec<Log>,
+    /// Those of each stream, as places in `logs`.
+    pub stream_logs: Vec<Vec<usize>>,
     pub lookup: Lookup,
     /// The names of applications stay known because of these.
     _found: Vec<Found>,
@@ -271,7 +273,7 @@ fn missing(config: &Config) -> Vec<(At, &'static str)> {
         say(settings.app_certificate != model::Checked::No, "app-certificate");
         say(answers(area).any(|answer| matches!(answer, Answer::App(app) if app.tls)), "applications behind https");
     }
-    all.extend(config.streams.iter().map(|stream| (stream.at, if stream.tls.is_some() { "tls://" } else { "tcp://" })));
+    all.extend(config.streams.iter().filter(|stream| stream.tls.is_some()).map(|stream| (stream.at, "tls://")));
     all
 }
 
@@ -435,6 +437,19 @@ impl Live {
             let log = Log::open(path.clone(), config.formats[log.format].1.clone(), before.map_or(&[], |before| &before.logs));
             logs.push(log.map_err(|e| log::trouble(&path, &e))?);
         }
+        let mut stream_logs = Vec::new();
+        for stream in &config.streams {
+            let mut own = Vec::new();
+            for path in stream.logs.iter().map(|path| base.join(path)) {
+                let known = logs.iter().skip(config.logs.len()).position(|log: &Log| log.path() == path);
+                own.push(known.map_or(logs.len(), |place| config.logs.len() + place));
+                if known.is_none() {
+                    let log = Log::open(path.clone(), Text(Vec::new()), before.map_or(&[], |before| &before.logs));
+                    logs.push(log.map_err(|e| log::trouble(&path, &e))?);
+                }
+            }
+            stream_logs.push(own);
+        }
         let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
         Ok(Self {
             config,
@@ -445,6 +460,7 @@ impl Live {
             ready,
             counters,
             logs,
+            stream_logs,
             lookup,
             _found: found,
             stores,
@@ -585,7 +601,9 @@ impl Setup {
 
     fn times_at(&self, listener: Option<usize>) -> &Times {
         let target = listener.and_then(|listener| self.hosts(listener).any());
-        &self.config().sites[target.map_or(0, |target| target.site)].area.settings.times
+        // There may be no website at all.
+        static USUAL: LazyLock<Times> = LazyLock::new(Times::default);
+        self.config().sites.get(target.map_or(0, |target| target.site)).map_or(&*USUAL, |site| &site.area.settings.times)
     }
 
     pub fn ready(&self, area: &Area) -> &Ready {

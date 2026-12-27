@@ -1,0 +1,435 @@
+//! Connections that go on to an application as they came, whatever is spoken in them. The name in their TLS greeting says to which one.
+use crate::{
+    application::Busy,
+    clock,
+    exchange::fault::Fault,
+    known::Visitor,
+    net,
+    numbers::Reason,
+    part::{Part, Text},
+    route::says,
+    runtime::here,
+    secure::Port,
+    server::{Counted, meet},
+    setup::Setup,
+    socket::{Either, Socket, first_of},
+    told::{self, Told},
+};
+use config::{
+    model::{ProxyProtocol, Stream},
+    value::Piece,
+};
+use std::{
+    cell::Cell,
+    io::{self, ErrorKind},
+    net::IpAddr,
+    os::fd::AsRawFd,
+    pin::pin,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+/// A greeting may be so long, and take so long to come.
+const MOST: usize = 16 * 1024;
+const GREETING: Duration = Duration::from_secs(5);
+/// Once one side is done, the connection ends when the other one is silent for so long.
+const AFTER: Duration = Duration::from_secs(30);
+/// The longest record of TLS, with what its encryption may add.
+const RECORD: usize = (16 + 2) * 1024;
+
+/// What a connection begins with.
+#[derive(Debug, PartialEq, Eq)]
+enum Greeting {
+    /// More has to come first.
+    Partial,
+    /// The name that is asked for, in small letters.
+    Name(String),
+    /// No name is asked for, or this is not TLS.
+    Nameless,
+}
+
+/// Why a greeting cannot be read any further.
+enum Stop {
+    /// The rest has not come yet.
+    Cut,
+    Wrong,
+}
+
+/// Goes through the bytes of a handshake, wherever its records cut it.
+struct Walk<'a> {
+    bytes: &'a [u8],
+    /// So much of the current record is left.
+    left: usize,
+}
+
+impl Walk<'_> {
+    /// Sees to it that the next byte belongs to the handshake.
+    fn open(&mut self) -> Result<(), Stop> {
+        if self.left == 0 {
+            // What is not TLS shows with its first bytes, and nobody waits for more of it.
+            if self.bytes.first().is_some_and(|&kind| kind != 22) || self.bytes.get(1).is_some_and(|&version| version != 3) {
+                return Err(Stop::Wrong);
+            }
+            let [_, _, _, high, low, rest @ ..] = self.bytes else { return Err(Stop::Cut) };
+            self.left = usize::from(*high) << 8 | usize::from(*low);
+            self.bytes = rest;
+            if self.left == 0 || self.left > RECORD {
+                return Err(Stop::Wrong);
+            }
+        }
+        if self.bytes.is_empty() { Err(Stop::Cut) } else { Ok(()) }
+    }
+
+    /// Passes over bytes, and shows them piece by piece.
+    fn pass(&mut self, mut count: usize, mut each: impl FnMut(&[u8])) -> Result<(), Stop> {
+        while count > 0 {
+            self.open()?;
+            let now = count.min(self.left).min(self.bytes.len());
+            each(&self.bytes[..now]);
+            (self.bytes, self.left, count) = (&self.bytes[now..], self.left - now, count - now);
+        }
+        Ok(())
+    }
+
+    fn number(&mut self, size: usize) -> Result<usize, Stop> {
+        let mut number = 0;
+        self.pass(size, |bytes| number = bytes.iter().fold(number, |number, &c| number << 8 | usize::from(c)))?;
+        Ok(number)
+    }
+}
+
+/// Reads the name in a TLS greeting. What comes behind the name does not have to be here.
+fn read(bytes: &[u8]) -> Greeting {
+    match name(&mut Walk { bytes, left: 0 }) {
+        Ok(Some(name)) => Greeting::Name(name),
+        Ok(None) | Err(Stop::Wrong) => Greeting::Nameless,
+        Err(Stop::Cut) => Greeting::Partial,
+    }
+}
+
+fn name(walk: &mut Walk) -> Result<Option<String>, Stop> {
+    if walk.number(1)? != 1 {
+        return Err(Stop::Wrong);
+    }
+    let whole = walk.number(3)?;
+    // The version and 32 random bytes, then the session, the ciphers and the ways to compress, each behind its length.
+    walk.pass(34, |_| ())?;
+    let mut used = 34;
+    for size in [1, 2, 1] {
+        let length = walk.number(size)?;
+        walk.pass(length, |_| ())?;
+        used += size + length;
+    }
+    if used >= whole {
+        return Ok(None);
+    }
+    let mut left = walk.number(2)?;
+    while left >= 4 {
+        let (kind, length) = (walk.number(2)?, walk.number(2)?);
+        left = left.checked_sub(4 + length).ok_or(Stop::Wrong)?;
+        if kind != 0 {
+            walk.pass(length, |_| ())?;
+            continue;
+        }
+        // A list, in which there has only ever been one name.
+        walk.number(2)?;
+        let (kind, size) = (walk.number(1)?, walk.number(2)?);
+        if kind != 0 || size == 0 || size > 255 || size + 5 > length {
+            return Ok(None);
+        }
+        let mut name = Vec::new();
+        walk.pass(size, |bytes| name.extend_from_slice(bytes))?;
+        // It is written into logs, so nothing else may stand in it.
+        let is_name = name.iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'));
+        return Ok(is_name.then(|| String::from_utf8_lossy(&name).to_ascii_lowercase()));
+    }
+    Ok(None)
+}
+
+/// How a connection came to its end: who was done first, or what stood in its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Visitor,
+    Application,
+    /// One side was gone all at once.
+    VisitorLost,
+    ApplicationLost,
+    /// Nothing has moved for too long.
+    Idle,
+    /// No server of the application has taken it.
+    Unreachable,
+    Denied,
+}
+
+impl Ended {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Visitor => "visitor",
+            Self::Application => "application",
+            Self::VisitorLost => "visitor-lost",
+            Self::ApplicationLost => "application-lost",
+            Self::Idle => "idle",
+            Self::Unreachable => "unreachable",
+            Self::Denied => "denied",
+        }
+    }
+}
+
+/// Where somebody has come in, if some of those who come in there are sent on.
+pub struct Way {
+    pub setup: Rc<Setup>,
+    pub listener: usize,
+}
+
+/// Whether our own time was up. The kernel gives its errors a number, also when the other side does not answer any more.
+fn is_late(error: &io::Error) -> bool {
+    error.kind() == ErrorKind::TimedOut && error.raw_os_error().is_none()
+}
+
+/// Finds out for whom a connection is. The websites get what has come of it as it is, and read nothing twice.
+pub async fn sort(socket: Socket, visitor: Visitor, port: Option<Arc<Port>>, way: Way, mut came: Part, counted: Counted) {
+    let Way { setup, listener } = way;
+    let listener = &setup.config().listeners[listener];
+    let mut name = None;
+    if listener.streams.has_names() {
+        here().limit(GREETING);
+        loop {
+            match read(&came) {
+                Greeting::Name(found) => name = Some(found),
+                Greeting::Partial if came.len() < MOST => {
+                    match socket.receive().await {
+                        // Some look whether there is somebody, and leave again.
+                        Ok(part) if part.is_empty() && came.is_empty() => return,
+                        Ok(part) if part.is_empty() => break,
+                        Ok(part) if came.is_empty() => came = part,
+                        Ok(part) => came.append(&part),
+                        // Some wait until the server has spoken. That can only be one that takes everybody.
+                        Err(e) if is_late(&e) && listener.streams.other.is_some() => break,
+                        Err(_) => return,
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            break;
+        }
+    }
+    let number = listener.stream(name.as_deref());
+    // Without a website either, nobody here has this name.
+    let is_for_websites = number.is_none() && listener.hosts.any().is_some();
+    if let Some(number) = number {
+        send_on(socket, visitor, setup, number, name, came, counted).await;
+    } else if is_for_websites {
+        meet(socket, visitor, port, None, came, counted);
+    }
+}
+
+/// Sends a connection on to its application, and writes down how that went.
+async fn send_on(socket: Socket, visitor: Visitor, setup: Rc<Setup>, number: usize, name: Option<String>, came: Part, _counted: Counted) {
+    let stream = &setup.config().streams[number];
+    let told = visitor.told.as_deref().copied().unwrap_or(Told { from: visitor.peer, to: visitor.server });
+    let client = told.from.ip().to_canonical();
+    let since = here().now();
+    let moved = [Cell::new(0), Cell::new(0)];
+    let mut busy = None;
+    let ended = if says(&stream.access, client) == Some(false) {
+        Ended::Denied
+    } else if let Some((link, member)) = connect(&setup, stream, client).await {
+        busy = Some(member);
+        join(&socket, &link, stream, &told, came, &moved).await
+    } else {
+        Ended::Unreachable
+    };
+    let logs = &setup.live.stream_logs[number];
+    if !logs.is_empty() {
+        let mut time = Vec::new();
+        clock::local(false, &mut time);
+        let line = format!(
+            "{client} - - [{}] \"{}\" {} in={} out={} time={:.3} end={}",
+            String::from_utf8_lossy(&time),
+            name.as_deref().unwrap_or("-"),
+            busy.as_ref().map_or("-", |busy| &busy.0.name),
+            moved[0].get(),
+            moved[1].get(),
+            Duration::from_millis(here().now() - since).as_secs_f64(),
+            ended.word(),
+        );
+        logs.iter().for_each(|&log| setup.log_lines.add_line(&line, log, &setup.live.logs[log]));
+        setup.tidy();
+    }
+}
+
+/// Connects to the server of an application whose turn it is, or to the next one if it does not answer.
+async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Socket, Busy)> {
+    let group = &setup.groups[stream.app];
+    let mut key = Vec::new();
+    for piece in group.key().into_iter().flat_map(|text| &text.0) {
+        match piece {
+            Piece::Fixed(text) => key.extend_from_slice(text.as_bytes()),
+            // The address is all that is known of somebody who does not speak HTTP.
+            _ => key.extend_from_slice(client.to_string().as_bytes()),
+        }
+    }
+    let mut tried = 0;
+    for _ in 0..group.members().len() {
+        let (number, member) = group.choose(&key, tried)?;
+        let busy = Busy::new(member.clone());
+        match member.connect(stream.connect).await {
+            Ok(link) => {
+                member.health.has_answered();
+                return Some((link, busy));
+            }
+            Err(e) => {
+                let fault = Fault::away(&e, stream.connect);
+                member.count_failure(Reason::Unreachable);
+                member.has_failed(|| fault.why().to_owned());
+                complain(stream, &member.name, fault.why());
+            }
+        }
+        tried |= 1u64.checked_shl(number as u32).unwrap_or(0);
+    }
+    None
+}
+
+/// Says that a server has not taken a connection. Once a minute is enough.
+fn complain(stream: &Stream, application: &str, why: &str) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let (now, last) = (clock::now() / 60_000 + 1, LAST.load(Relaxed));
+    if now != last && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        eprintln!("{}: {application} has not taken a connection: {why}", stream.names.join(", "));
+    }
+}
+
+/// What the two directions of a connection know of each other.
+struct Both {
+    /// It ends when nothing has moved for so long.
+    silence: Cell<Duration>,
+    ended: Cell<Option<Ended>>,
+}
+
+/// Connects a visitor with the application, until both are done. `moved` counts what goes there and what comes back.
+async fn join(socket: &Socket, link: &Socket, stream: &Stream, told: &Told, came: Part, moved: &[Cell<u64>; 2]) -> Ended {
+    [socket, link].iter().for_each(|side| net::keep_alive(side.as_raw_fd()));
+    here().limit(stream.idle);
+    moved[0].set(came.len() as u64);
+    let mut head = Vec::new();
+    if let Some(version) = stream.app_proxy {
+        told::write(told, if version == ProxyProtocol::V1 { 1 } else { 2 }, &mut head);
+    }
+    // Nothing is on its way yet that could have failed.
+    let _ = match (head.is_empty(), came.is_empty()) {
+        (true, _) => link.send(came, false).await,
+        (false, true) => link.send(Text::from(head).into(), false).await,
+        (false, false) => link.send_both(Text::from(head), came, false).await,
+    };
+    let both = Both { silence: Cell::new(stream.idle), ended: Cell::new(None) };
+    let visitor = (socket, Ended::Visitor, Ended::VisitorLost);
+    let application = (link, Ended::Application, Ended::ApplicationLost);
+    let mut there = pin!(pass_on(visitor, application, &moved[0], &both));
+    let mut back = pin!(pass_on(application, visitor, &moved[1], &both));
+    match first_of(there.as_mut(), back.as_mut()).await {
+        Either::First(true) => back.await,
+        Either::Second(true) => there.await,
+        _ => false,
+    };
+    both.ended.get().unwrap_or(Ended::Idle)
+}
+
+/// Passes on what comes from one side until there is no more of it. Both directions count as life. Returns whether the other one may
+/// go on. Each side comes with what to say if it is done, and if it is lost.
+async fn pass_on(from: (&Socket, Ended, Ended), to: (&Socket, Ended, Ended), moved: &Cell<u64>, both: &Both) -> bool {
+    let ((from, done, lost), (to, _, refused)) = (from, to);
+    let ended = loop {
+        let part = match from.receive().await {
+            Ok(part) if part.is_empty() => break done,
+            Ok(part) => part,
+            Err(e) if is_late(&e) => break Ended::Idle,
+            Err(_) => break lost,
+        };
+        here().limit(both.silence.get());
+        if part.len() >= from.kind.get().size() {
+            from.expect_much();
+        }
+        let length = part.len() as u64;
+        if let Err(e) = to.send(part, false).await {
+            break if is_late(&e) { Ended::Idle } else { refused };
+        }
+        moved.set(moved.get() + length);
+    };
+    if both.ended.get().is_none() {
+        both.ended.set(Some(ended));
+    }
+    if ended == Ended::Idle {
+        return false;
+    }
+    // The other side hears that nothing follows, and may finish what it has to say.
+    both.silence.set(both.silence.get().min(AFTER));
+    here().limit(both.silence.get());
+    match to.finish().await {
+        Ok(()) => to.end(),
+        Err(e) => return !is_late(&e),
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The greeting of a client that asks for this name, in records of this size.
+    fn hello(name: Option<&str>, size: usize) -> Vec<u8> {
+        let field = |kind: u16, value: &[u8]| [&kind.to_be_bytes()[..], &(value.len() as u16).to_be_bytes(), value].concat();
+        let mut fields = field(43, &[2, 3, 4]);
+        if let Some(name) = name {
+            let entry = [&[0][..], &(name.len() as u16).to_be_bytes(), name.as_bytes()].concat();
+            fields.extend(field(0, &[&(entry.len() as u16).to_be_bytes()[..], &entry].concat()));
+        }
+        fields.extend(field(51, &[7; 1200]));
+        let length = (fields.len() as u16).to_be_bytes();
+        let body = [&[3, 3][..], &[9; 32], &[2, 1, 1], &[0, 4, 19, 1, 19, 2], &[1, 0], &length, &fields].concat();
+        let whole = [&[1][..], &(body.len() as u32).to_be_bytes()[1..], &body].concat();
+        whole.chunks(size).flat_map(|part| [&[22, 3, 1][..], &(part.len() as u16).to_be_bytes(), part].concat()).collect()
+    }
+
+    #[test]
+    fn finds_the_name_however_it_comes() {
+        for size in [1, 7, 100, 16 * 1024] {
+            let bytes = hello(Some("DB.Example.com"), size);
+            let name = Greeting::Name("db.example.com".into());
+            assert_eq!(read(&bytes), name);
+            let first = (0..=bytes.len()).find(|&end| read(&bytes[..end]) != Greeting::Partial).unwrap();
+            assert!((first..=bytes.len()).all(|end| read(&bytes[..end]) == name), "{size}");
+            assert!(first < bytes.len(), "nobody has to wait for what comes behind the name");
+        }
+    }
+
+    #[test]
+    fn what_asks_for_no_name_has_none() {
+        assert_eq!(read(&hello(None, 500)), Greeting::Nameless);
+        for bytes in [&b"GET / HTTP/1.1\r\n"[..], b"SSH-2.0-x\r\n", b"\x16\x03\x01\0\0", b"\x16\x03\x01\0\x05\x02\0\0\x01\0", b"\x16\x02"] {
+            assert_eq!(read(bytes), Greeting::Nameless, "{bytes:?}");
+        }
+        for odd in ["a b.example.com", "a\n.example.com", "a\".example.com", ""] {
+            assert_eq!(read(&hello(Some(odd), 500)), Greeting::Nameless, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn broken_greetings_do_no_harm() {
+        for size in [3, 200] {
+            let bytes = hello(Some("db.example.com"), size);
+            for place in 0..bytes.len() {
+                for value in [0, 1, 0x16, 0x7f, 0xff] {
+                    let mut broken = bytes.clone();
+                    broken[place] = value;
+                    read(&broken);
+                    read(&broken[..(place + 40).min(bytes.len())]);
+                }
+            }
+        }
+    }
+}

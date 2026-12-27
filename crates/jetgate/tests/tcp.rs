@@ -1,0 +1,297 @@
+//! Checks connections that go on as they came: by the name in their TLS greeting, or all that come to a port.
+mod common;
+
+use common::{authority::*, *};
+use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
+use std::{
+    io::{self, Read, Write},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    process,
+    sync::{
+        Arc,
+        atomic::{AtomicU16, Ordering::Relaxed},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+/// Everything has to work with io_uring and without it.
+fn both(test: impl Fn(bool)) {
+    [true, false].into_iter().for_each(test);
+}
+
+/// The block of a name whose connections are sent on.
+fn sent_on(name: &str, lines: &str) -> String {
+    format!("tcp://{name} {{\n listen 127.0.0.1:0\n {lines}\n}}\n")
+}
+
+/// A server that sends everybody on who comes to this address.
+fn for_all(lines: &str, has_ring: bool) -> (Server, SocketAddr) {
+    let free = nobody();
+    (Server::begin(&format!("tcp://:{} {{\n {lines}\n}}\n", free.port()), &[], has_ring), free)
+}
+
+/// An address where nobody listens. The system could give one that it has chosen to somebody else a moment later, but not these.
+fn nobody() -> SocketAddr {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    loop {
+        let port = 61_000 + (process::id() as u16 % 40 * 100 + NEXT.fetch_add(1, Relaxed)) % 4_000;
+        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            return SocketAddr::from(([127, 0, 0, 1], port));
+        }
+    }
+}
+
+/// A server behind jetgate that does this with every connection.
+fn behind(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let serve = Arc::new(serve);
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let serve = serve.clone();
+            thread::spawn(move || serve(stream.unwrap()));
+        }
+    });
+    address
+}
+
+/// One that sends back what it gets.
+fn echo() -> SocketAddr {
+    behind(|stream| {
+        let _ = io::copy(&mut &stream, &mut &stream);
+    })
+}
+
+fn visit(address: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect(address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream
+}
+
+/// Sends this, says that nothing follows, and returns all that comes back.
+fn exchange(mut stream: TcpStream, bytes: &[u8]) -> io::Result<Vec<u8>> {
+    stream.write_all(bytes)?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut all = Vec::new();
+    stream.read_to_end(&mut all).map(|_| all)
+}
+
+fn tls(name: &str) -> ClientConnection {
+    ClientConnection::new(client(false, false), ServerName::try_from(name.to_owned()).unwrap()).unwrap()
+}
+
+/// The first bytes of a client that asks for this name.
+fn greeting(name: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    tls(name).write_tls(&mut bytes).unwrap();
+    bytes
+}
+
+/// The page of this name. The client only takes it from a server with the right certificate.
+fn page(server: &Server, name: &str) -> io::Result<String> {
+    let mut stream = StreamOwned::new(tls(name), server.connect());
+    stream.write_all(format!("GET / HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n").as_bytes())?;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).map(|_| answer)
+}
+
+#[test]
+fn a_name_goes_to_its_own_server_and_a_website_stays_beside_it() {
+    both(|has_ring| {
+        let back = two_sites("respond 200 \"from behind\"", "respond 200 \"wrong\"", &[], has_ring);
+        let website = "other.test {\n listen 127.0.0.1:0 tls\n rules off\n certificate b.pem b.key\n respond 200 \"a website\"\n}\n";
+        let config = sent_on("site.test", &format!("app {}", back.address)) + website;
+        // This one has no certificate for site.test, so it must be that of the server behind it.
+        let front = Server::begin(&config, &certificates(), has_ring);
+        for _ in 0..3 {
+            assert!(page(&front, "site.test").unwrap().ends_with("from behind"));
+            assert!(page(&front, "other.test").unwrap().ends_with("a website"));
+        }
+        // Whoever speaks HTTP there is told where to go, as at any port for HTTPS.
+        assert!(front.send("GET / HTTP/1.1\r\nHost: other.test\r\nConnection: close\r\n\r\n").starts_with(b"HTTP/1.1 "));
+    });
+}
+
+#[test]
+fn two_names_share_a_port_and_nobody_else_gets_in() {
+    both(|has_ring| {
+        let one = two_sites("respond 200 \"one\"", "respond 200 \"wrong\"", &[], has_ring);
+        let two = two_sites("respond 200 \"wrong\"", "respond 200 \"two\"", &[], has_ring);
+        let config = sent_on("site.test", &format!("app {}", one.address)) + &sent_on("other.test", &format!("app {}", two.address));
+        let front = Server::begin(&config, &[], has_ring);
+        assert!(page(&front, "site.test").unwrap().ends_with("one"));
+        assert!(page(&front, "other.test").unwrap().ends_with("two"));
+        assert!(page(&front, "third.test").is_err());
+        assert!(exchange(front.connect(), b"GET / HTTP/1.1\r\n\r\n").unwrap_or_default().is_empty());
+    });
+}
+
+#[test]
+fn a_greeting_may_come_in_small_pieces_but_not_forever() {
+    both(|has_ring| {
+        let front = Server::begin(&sent_on("site.test", &format!("app {}", echo())), &[], has_ring);
+        let (bytes, mut stream) = (greeting("site.test"), front.connect());
+        stream.set_nodelay(true).unwrap();
+        for piece in bytes.chunks(bytes.len() / 20) {
+            stream.write_all(piece).unwrap();
+            thread::sleep(Duration::from_millis(3));
+        }
+        assert!(exchange(stream, b"more").unwrap() == [&bytes[..], b"more"].concat(), "it has to arrive as it was sent");
+        let (start, mut silent) = (Instant::now(), front.connect());
+        silent.write_all(&bytes[..20]).unwrap();
+        assert!(!matches!(silent.read(&mut [0]), Ok(1..)));
+        assert!((4..8).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+    });
+}
+
+#[test]
+fn whoever_is_silent_belongs_to_the_one_who_takes_everybody() {
+    both(|has_ring| {
+        let back = behind(|mut stream| stream.write_all(b"220 ready\r\n").unwrap());
+        let others = sent_on("other.test", &format!("app {back}")).replace(":0\n", ":0 default\n");
+        let front = Server::begin(&(sent_on("site.test", &format!("app {}", echo())) + &others), &[], has_ring);
+        let (start, mut all) = (Instant::now(), String::new());
+        front.connect().read_to_string(&mut all).unwrap();
+        assert_eq!(all, "220 ready\r\n");
+        assert!((4..8).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+        // Nobody waits for more of what cannot be a greeting.
+        let (start, mut stream) = (Instant::now(), front.connect());
+        stream.write_all(b"EHLO example.com\r\n").unwrap();
+        assert_eq!(stream.read(&mut [0; 99]).unwrap(), 11);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let bytes = greeting("site.test");
+        assert!(exchange(front.connect(), &bytes).unwrap() == bytes);
+    });
+}
+
+#[test]
+fn a_server_may_speak_first_on_a_port_of_its_own() {
+    both(|has_ring| {
+        let back = behind(|mut stream| stream.write_all(b"220 ready\r\n").unwrap());
+        let (_front, address) = for_all(&format!("app {back}"), has_ring);
+        let (start, mut all) = (Instant::now(), String::new());
+        visit(address).read_to_string(&mut all).unwrap();
+        assert_eq!(all, "220 ready\r\n");
+        assert!(start.elapsed() < Duration::from_secs(2));
+    });
+}
+
+#[test]
+fn much_goes_both_ways_at_once() {
+    both(|has_ring| {
+        let (_front, address) = for_all(&format!("app {}", echo()), has_ring);
+        let sent = Arc::new(body(48 * 1024 * 1024));
+        let (stream, own) = (visit(address), sent.clone());
+        let mut out = stream.try_clone().unwrap();
+        let writer = thread::spawn(move || {
+            out.write_all(&own).unwrap();
+            out.shutdown(Shutdown::Write).unwrap();
+        });
+        let mut came = Vec::new();
+        (&stream).read_to_end(&mut came).unwrap();
+        writer.join().unwrap();
+        assert!(came == *sent, "{} of {} bytes", came.len(), sent.len());
+    });
+}
+
+#[test]
+fn one_side_may_go_on_when_the_other_is_done() {
+    both(|has_ring| {
+        // The visitor is done first.
+        let slow = behind(|mut stream| {
+            let count = io::copy(&mut stream, &mut io::sink()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            write!(stream, "{count} bytes").unwrap();
+        });
+        let (_front, address) = for_all(&format!("app {slow}"), has_ring);
+        assert_eq!(exchange(visit(address), &[7; 100_000]).unwrap(), b"100000 bytes");
+        // The application is.
+        let (say, hear) = mpsc::channel();
+        let quick = behind(move |mut stream| {
+            stream.write_all(b"enough").unwrap();
+            stream.shutdown(Shutdown::Write).unwrap();
+            say.send(io::copy(&mut stream, &mut io::sink()).unwrap()).unwrap();
+        });
+        let (_front, address) = for_all(&format!("app {quick}"), has_ring);
+        let (mut stream, mut all) = (visit(address), String::new());
+        stream.read_to_string(&mut all).unwrap();
+        assert_eq!(all, "enough");
+        stream.write_all(&[7; 100_000]).unwrap();
+        drop(stream);
+        assert_eq!(hear.recv_timeout(Duration::from_secs(10)).unwrap(), 100_000);
+    });
+}
+
+#[test]
+fn another_server_steps_in_for_one_that_is_down() {
+    both(|has_ring| {
+        let (front, address) = for_all(&format!("app {}, {}\n log streams.log", nobody(), echo()), has_ring);
+        for _ in 0..6 {
+            assert_eq!(exchange(visit(address), b"hello").unwrap(), b"hello");
+        }
+        assert!(front.logged("has not taken a connection: nobody listens there. Start the application, or correct its address"));
+        let (front, address) = for_all(&format!("app {}\n log streams.log", nobody()), has_ring);
+        assert!(exchange(visit(address), b"hello").unwrap_or_default().is_empty());
+        has(&front.written("streams.log", "end="), &["127.0.0.1 - - [", "] \"-\" - in=0 out=0 time=0.0", " end=unreachable\n"]);
+    });
+}
+
+#[test]
+fn the_application_hears_who_the_visitor_is() {
+    both(|has_ring| {
+        let (_front, address) = for_all(&format!("app {}\n app-proxy v1", echo()), has_ring);
+        let stream = visit(address);
+        let port = stream.local_addr().unwrap().port();
+        let line = format!("PROXY TCP4 127.0.0.1 127.0.0.1 {port} {}\r\nhello", address.port());
+        assert_eq!(String::from_utf8(exchange(stream, b"hello").unwrap()).unwrap(), line);
+        let (_front, address) = for_all(&format!("app {}\n app-proxy v2", echo()), has_ring);
+        let stream = visit(address);
+        let ports = [stream.local_addr().unwrap().port().to_be_bytes(), address.port().to_be_bytes()].concat();
+        let start = [&b"\r\n\r\n\0\r\nQUIT\n\x21\x11\0\x0c\x7f\0\0\x01\x7f\0\0\x01"[..], &ports].concat();
+        // Also to a server that is waiting for it before the visitor has said anything.
+        let mut first = vec![0; start.len()];
+        (&stream).read_exact(&mut first).unwrap();
+        assert_eq!(first, start);
+        assert_eq!(exchange(stream, b"hello").unwrap(), b"hello");
+        // One who came through another server keeps the address from there.
+        let config = sent_on("site.test", &format!("app {}\n app-proxy v1", echo())).replace(":0\n", ":0 proxy\n");
+        let front = Server::begin(&config, &[], has_ring);
+        let all = [&b"PROXY TCP4 192.0.2.7 198.51.100.1 50007 443\r\n"[..], &greeting("site.test")].concat();
+        assert!(exchange(front.connect(), &all).unwrap() == all);
+    });
+}
+
+#[test]
+fn only_who_is_allowed_gets_in_and_a_line_says_how_it_went() {
+    both(|has_ring| {
+        let back = echo();
+        let config = sent_on("site.test", &format!("app {back}\n log streams.log"))
+            + &sent_on("other.test", &format!("app {back}\n deny 127.0.0.1\n log streams.log"));
+        let front = Server::begin(&config, &[], has_ring);
+        let bytes = greeting("site.test");
+        assert!(exchange(front.connect(), &bytes).unwrap() == bytes);
+        assert!(exchange(front.connect(), &greeting("other.test")).unwrap_or_default().is_empty());
+        let went = format!("] \"site.test\" {back} in={0} out={0} time=0.", bytes.len());
+        has(&front.written("streams.log", "end=denied"), &["127.0.0.1 - - [", &went, " end=visitor\n", "] \"other.test\" - in=0 out=0"]);
+    });
+}
+
+#[test]
+fn a_connection_ends_when_nothing_moves_on_it() {
+    both(|has_ring| {
+        let (front, address) = for_all(&format!("app {}\n idle 1s\n log streams.log", echo()), has_ring);
+        let mut stream = visit(address);
+        // As long as something does, it stays.
+        for _ in 0..4 {
+            thread::sleep(Duration::from_millis(500));
+            stream.write_all(b"x").unwrap();
+            stream.read_exact(&mut [0]).unwrap();
+        }
+        let start = Instant::now();
+        assert!(!matches!(stream.read(&mut [0]), Ok(1..)));
+        assert!((500..5000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+        has(&front.written("streams.log", "end="), &[" in=4 out=4 ", " end=idle\n"]);
+    });
+}

@@ -48,6 +48,7 @@ mod spool;
 mod streams;
 mod systemd;
 mod tags;
+mod tcp;
 mod told;
 
 use handover::Task;

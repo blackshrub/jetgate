@@ -432,7 +432,7 @@ fn numbers<'s>(known: &Known<'s>, is_short: bool) -> Next<'s> {
 }
 
 /// What the first rule says that fits an address, if there is one.
-fn says(access: &Access, client: IpAddr) -> Option<bool> {
+pub fn says(access: &Access, client: IpAddr) -> Option<bool> {
     let rule = access.iter().find(|(_, net)| net.is_none_or(|net| net.holds(client)));
     rule.map(|&(allow, _)| allow)
 }
