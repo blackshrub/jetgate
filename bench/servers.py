@@ -241,7 +241,7 @@ def pingora(command, s):
 
 
 def zentinel(command, s):
-    """Zentinel is built on Pingora. Its firewall is a program beside it that it asks about every request, as its makers show it."""
+    """Zentinel is built on Pingora. Its firewall is a separate program that it asks about every request, as its makers show it."""
     command = ["chroot", "--userspec=65534:65534", *command[1:]]
     agent = asks = ""
     if s.rules:
@@ -291,9 +291,9 @@ FIREWALLS = {
     "OpenResty": ("openresty-crs", "/usr/local/openresty/nginx/sbin/nginx", nginx_family, "ModSecurity 3", "modsecurity", "/modsecurity.so"),
     "OpenLiteSpeed": ("openlitespeed", "/usr/local/lsws/bin/openlitespeed", litespeed, "ModSecurity 3", "modsecurity", ""),
     "Apache": ("httpd-crs", "/usr/local/apache2/bin/httpd", apache, "ModSecurity 2", "modsecurity", ""),
-    "HAProxy": ("haproxy", "/usr/local/sbin/haproxy", haproxy, "Coraza, a program beside it", "coraza", ""),
+    "HAProxy": ("haproxy", "/usr/local/sbin/haproxy", haproxy, "Coraza, a separate program", "coraza", ""),
     "Envoy": ("envoy-contrib", "/usr/local/bin/envoy", envoy, "Coraza", "coraza", ""),
-    "Zentinel": ("zentinel", "/usr/local/bin/zentinel", zentinel, "ZentinelSec, a program beside it", "modsecurity", ""),
+    "Zentinel": ("zentinel", "/usr/local/bin/zentinel", zentinel, "ZentinelSec, a separate program", "modsecurity", ""),
     "Caddy": ("caddy-coraza", "/usr/bin/caddy", caddy, "Coraza", "coraza", ""),
     "Traefik": ("traefik", "/usr/local/bin/traefik", traefik, "Coraza, as WebAssembly", "coraza-old", ""),
 }

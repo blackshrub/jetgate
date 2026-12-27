@@ -382,9 +382,11 @@ fn only_who_is_allowed_gets_in_and_a_line_says_how_it_went() {
         let front = Server::begin(&config, &[], has_ring);
         let bytes = greeting("site.test");
         assert!(exchange(front.connect(), &bytes).unwrap() == bytes);
-        assert!(exchange(front.connect(), &greeting("other.test")).unwrap_or_default().is_empty());
         let went = format!("] \"site.test\" {back} in={0} out={0} time=0.", bytes.len());
-        has(&front.written("streams.log", "end=denied"), &["127.0.0.1 - - [", &went, " end=visitor\n", "] \"other.test\" - in=0 out=0"]);
+        // Each connection writes its own line when it ends, so the second one waits for the first.
+        has(&front.written("streams.log", "end="), &["127.0.0.1 - - [", &went, " end=visitor\n"]);
+        assert!(exchange(front.connect(), &greeting("other.test")).unwrap_or_default().is_empty());
+        has(&front.written("streams.log", "end=denied"), &["] \"other.test\" - in=0 out=0"]);
     });
 }
 

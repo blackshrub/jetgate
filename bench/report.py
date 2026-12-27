@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Puts the results of the benchmarks into the README, both tables and the chart in docs/, and into the website.
+"""Puts the results of the benchmarks into docs/numbers.md, both tables, into the chart of the README, and into the website.
 
 usage: bench/report.py
 It reads bench/results/without-*.txt, which bench/proxy.py printed, and with-*.txt from bench/firewall.py. Other work on the
@@ -18,10 +18,10 @@ OURS = "jetgate"
 #: Tested with 8 connections in the second benchmark, so it is compared with its speed at 8 connections in the first one.
 FEWER = "Traefik"
 #: Why a server has no number with a firewall.
-WITHOUT_ONE = {"H2O": "no firewall found", "lighttpd": "no firewall found", "Varnish": "not tested", "Pingora": "a library"}
-#: Background, text, quiet text, line, the bars of the others and the bar of jetgate. The same as in the banner, so one drawing
-#: fits both the light and the dark pages of GitHub.
-COLOURS = ("#141414", "#ffffff", "#b4b4b4", "#4a4a4a", "#8b8b8b", "#ffc800")
+WITHOUT_ONE = {"H2O": "no free firewall found", "lighttpd": "no free firewall found", "Varnish": "not tested", "Pingora": "a library"}
+#: Background, text, quiet text, line, the bars of the others and the bar of jetgate. The drawing has a background of its own, so it
+#: can be read on the light and on the dark pages of GitHub.
+COLOURS = ("#ffffff", "#17191c", "#545b63", "#a9b1b9", "#a7afb8", "#ffc800")
 
 
 def read(kind):
@@ -76,7 +76,7 @@ def tables(without, guarded, memory, more_memory):
     end = ["99% within", "Processor time", "Memory"]
     return (
         table(["", "Every request different", "Same request", "8 connections", "64 KB answer", *end], first),
-        table(["", "Every request different", "Speed left", "Same request", *end, ":Firewall"], second),
+        table(["", "Every request different", "Remaining throughput", "Same request", *end, ":Firewall"], second),
     )
 
 
@@ -98,7 +98,7 @@ def chart(all_without, all_guarded, wide):
         text(left_edge, top, title, 16, weight=600)
         text(left_edge, top + 19, under, colour=quiet)
         if values is guarded:
-            text(left_edge + panel, top + 19, "speed left", weight=600, anchor="end")
+            text(left_edge + panel, top + 19, "remaining", colour=quiet, anchor="end")
         top += 34
         parts.append(f'<path d="M{left_edge - 0.5} {top}v{pitch * len(names)}" stroke="{line}"/>')
         for row, name in enumerate(names):
@@ -121,11 +121,11 @@ def chart(all_without, all_guarded, wide):
         for row, name in enumerate(names):
             text(label - 10, top + 34 + pitch * (row + 0.5) + 4.5, name, weight=600 if name == OURS else 400, anchor="end")
 
-    text(0, 20, "What is left when the firewall is on", 19, weight=600)
-    about = ["Requests per second on two processor cores, each from", "a new visitor. Both charts use the same scale."]
+    text(0, 20, "Throughput without and with a web application firewall" if wide else "Throughput and firewall", 19, weight=600)
+    about = ["Requests per second on two processor cores, higher is", "better. Every request is different. Both charts use one scale."]
     for row, words in enumerate([" ".join(about)] if wide else about):
         text(0, 42 + 18 * row, words, colour=quiet)
-    first, second = ("Without a firewall", "how web servers are usually compared"), ("With a firewall", "the same OWASP rules in all")
+    first, second = ("Without a firewall", "reverse proxy, responses of 1 KB"), ("With a firewall", "OWASP Core Rule Set enabled")
     top = 82 if wide else 102
     servers(top)
     bars(label, top, *first, without)
@@ -135,7 +135,7 @@ def chart(all_without, all_guarded, wide):
         servers(top)
     bars(label + panel + 24 if wide else label, top, *second, guarded)
     top += height + 26
-    note = ["* Traefik with 8 connections instead of 64 in both,", "because of the memory that its firewall needs."]
+    note = ["* Traefik was tested with 8 connections, because of the", "memory that its firewall needs."]
     for words in [" ".join(note)] if wide else note:
         text(0, top, words, 12, quiet)
         top += 17
@@ -144,14 +144,14 @@ def chart(all_without, all_guarded, wide):
     return (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-{side} -{above} {whole} {height}" width="{whole}" height="{height}" role="img" '
         'font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', \'Noto Sans\', Helvetica, Arial, sans-serif" style="font-variant-numeric: tabular-nums">'
-        f'<title>What is left when the firewall is on: requests per second without and with a firewall</title><path d="M-{side} -{above}h{whole}v{height}h-{whole}z" fill="{page}"/>'
+        f'<title>Requests per second without and with a web application firewall</title><path d="M{0.5 - side} {0.5 - above}h{whole - 1}v{height - 1}h-{whole - 1}z" fill="{page}" stroke="#dfe3e7"/>'
         + "".join(parts)
         + "</svg>\n"
     )
 
 
 def numbers(without, guarded, memory, more_memory):
-    """What the website shows: the same numbers as in the README. A server without a tested firewall has no `with`."""
+    """What the website shows: the same numbers as in docs/numbers.md. A server without a tested firewall has no `with`."""
     servers = []
     for name in sorted(without[DIFFERENT], key=lambda n: -without[DIFFERENT][n][0]):
 
@@ -168,15 +168,14 @@ def numbers(without, guarded, memory, more_memory):
 
 def main():
     (without, memory), (guarded, more_memory) = read("without"), read("with")
-    readme = HERE.parent / "README.md"
-    words = readme.read_text()
+    docs = HERE.parent / "docs"
+    page = docs / "numbers.md"
+    words = page.read_text()
     for name, new in zip(("without", "with"), tables(without, guarded, memory, more_memory), strict=True):
         words, found = re.subn(rf"(<!-- {name} -->\n).*?(<!-- end -->)", lambda m, new=new: f"{m[1]}{new}\n{m[2]}", words, flags=re.S)
         if found != 1:
-            raise SystemExit(f"README.md needs one place marked {name}")
-    readme.write_text(words)
-    docs = HERE.parent / "docs"
-    docs.mkdir(exist_ok=True)
+            raise SystemExit(f"docs/numbers.md needs one place marked {name}")
+    page.write_text(words)
     (docs / "speed.svg").write_text(chart(without, guarded, wide=True))
     (docs / "speed-phone.svg").write_text(chart(without, guarded, wide=False))
     (HERE.parent / "site/src/numbers.json").write_text(numbers(without, guarded, memory, more_memory))
