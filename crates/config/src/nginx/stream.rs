@@ -1,6 +1,6 @@
 //! The `stream` block of nginx: connections that are sent on without looking into them. Its servers become sites with `tcp://` and `tls://`.
-use super::{Level, Listen, Server, TRANSLATED, Translator, access, make, option, word};
-use crate::tree::{Fix, Line, Word, nearest};
+use super::{Level, Listen, Server, TRANSLATED, Translator, access, make, option, share_ports, word};
+use crate::tree::{At, Fix, Line, Problem, Word, nearest};
 
 /// Lines that are read where they hold: in a server, or around all of them.
 const READ: &[&str] = &[
@@ -17,7 +17,9 @@ const READ: &[&str] = &[
     "ssl_certificate_key",
     "ssl_client_certificate",
     "ssl_ecdh_curve",
+    "ssl_preread",
     "ssl_protocols",
+    "ssl_reject_handshake",
     "ssl_trusted_certificate",
     "ssl_verify_client",
 ];
@@ -25,7 +27,7 @@ const READ: &[&str] = &[
 /// Lines that jetgate can do without here, and why.
 const NOT_NEEDED: &[(&[&str], &str)] = &[
     (&["log_format"], "a log of connections has lines of its own form"),
-    (&["ssl_preread", "preread_buffer_size", "preread_timeout"], "it only matters where the name in the greeting of TLS decides"),
+    (&["preread_buffer_size", "preread_timeout"], "the greeting of TLS has a limit for its size and its time here"),
     (&["proxy_next_upstream", "proxy_next_upstream_timeout", "proxy_next_upstream_tries"], "a group tries its other addresses by itself"),
     (&["proxy_requests", "proxy_responses"], "it is about UDP"),
     (&["ssl_handshake_timeout"], "opening TLS has a time limit of its own here"),
@@ -46,7 +48,6 @@ const MISSING: &[(&[&str], &str)] = &[
     (&["proxy_half_close", "proxy_session_drop"], "how a connection ends cannot be chosen"),
     (&["set_real_ip_from"], "nobody can say whom to believe about the visitor"),
     (&["ssl_alpn"], "the protocols that TLS offers cannot be named"),
-    (&["ssl_reject_handshake"], "servers on one port are not told apart by their names"),
     (&["health_check", "match"], "checks are not read from this block. In jetgate's own language, \"check\" stands in the group"),
     (&["mqtt_preread", "rdp_preread"], "a name is only looked for in the greeting of TLS"),
 ];
@@ -70,8 +71,38 @@ const LISTEN: &[&str] = &[
     "so_keepalive",
 ];
 
-/// What to do as long as names are not read from the file.
-const BY_NAME: &str = "In jetgate's own language, write a site for each name, such as tcp://a.example.com:443 { app 10.0.0.5:5349 }.";
+/// How the name in the greeting of TLS chooses an address.
+const BY_NAME: &str = "Write each name with its address, such as map $ssl_preread_server_name $to { a.example.com 10.0.0.5:443; }, and in the server \
+                       \"ssl_preread on;\" and \"proxy_pass $to;\".";
+
+/// The name of the first variable in a text.
+fn variable(text: &str) -> Option<&str> {
+    let rest = text.split_once('$')?.1;
+    let rest = rest.strip_prefix('{').unwrap_or(rest);
+    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_').unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// The variable that a line makes.
+fn made(line: &Line) -> Option<&str> {
+    let word = if line.name() == "set" { line.words.get(1) } else { line.words.last() };
+    word.and_then(|word| variable(&word.text))
+}
+
+/// The same port for IPv4 and IPv6 needs no line with addresses.
+fn join(all: &[Listen]) -> Vec<Listen> {
+    let has = |listen: &Listen, address: &str| all.contains(&Listen { address: Some(address.to_owned()), ..listen.clone() });
+    let mut joined: Vec<Listen> = Vec::new();
+    for listen in all {
+        let is_wide = matches!(listen.address.as_deref(), Some("0.0.0.0" | "[::]"));
+        let address = listen.address.clone().filter(|_| !(is_wide && has(listen, "0.0.0.0") && has(listen, "[::]")));
+        let new = Listen { address, ..listen.clone() };
+        if !joined.contains(&new) {
+            joined.push(new);
+        }
+    }
+    joined
+}
 
 fn has_port(address: &str) -> bool {
     address.starts_with("unix:") || address.rsplit_once(':').is_some_and(|(_, port)| port.parse::<u16>().is_ok())
@@ -85,6 +116,15 @@ struct Around<'a> {
     /// `http` has such lines, and they stand above all sites now. nginx has them for websites only.
     has_rules: bool,
     has_logs: bool,
+}
+
+/// An address, and the connections that go there.
+struct Way {
+    app: Word,
+    names: Vec<Word>,
+    /// Where it stands that those go there too whose name nobody has.
+    rest: Option<At>,
+    remarks: Vec<String>,
 }
 
 impl Translator<'_> {
@@ -107,7 +147,10 @@ impl Translator<'_> {
             match line.name() {
                 "upstream" => self.stream_group(line, &around, out),
                 "map" => {
-                    self.wrong(line.at(), "jetgate does not read yet where \"map\" sends a connection", Fix::Do(BY_NAME.to_owned()));
+                    let mut targets = lines.iter().flat_map(|line| line.block.iter().flatten()).filter(|line| line.name() == "proxy_pass");
+                    if !targets.any(|to| to.words.get(1).and_then(|to| variable(&to.text)) == made(line)) {
+                        self.note(line.at(), "\"map\" is not needed: no \"proxy_pass\" uses it");
+                    }
                 }
                 "resolver" if has_dns => {
                     self.note(line.at(), "\"resolver\" is not needed here: the one in \"http\" holds for everything");
@@ -124,20 +167,21 @@ impl Translator<'_> {
         let mut servers: Vec<Server> = Vec::new();
         for line in around.level.here(&["server"]) {
             let lines = line.block.as_deref().unwrap_or_default();
-            let listens = self.stream_ports(line, lines);
-            let is_same = |listen: &Listen| servers.iter().flat_map(|other| &other.listens).any(|port| port.is_same_port(listen));
-            if let Some(listen) = listens.iter().find(|listen| is_same(listen)) {
-                let text = format!("another server has port {} too, and jetgate does not read yet which name goes where", listen.port);
-                self.wrong(line.at(), text, Fix::Do(BY_NAME.to_owned()));
-                continue;
-            }
-            // They only decide which certificate can be renewed, because this server has the whole port.
-            let names = lines.iter().filter(|line| line.name() == "server_name").flat_map(|line| &line.words[1..]);
-            let names = names.filter(|name| name.text.bytes().any(|byte| byte.is_ascii_alphanumeric())).cloned().collect();
-            servers.push(Server { line, lines, listens, names, needless: None });
+            servers.push(Server { line, lines, listens: self.stream_ports(line, lines), names: Vec::new(), needless: None });
         }
-        for server in &servers {
-            self.stream_site(server, &around, out);
+        share_ports(&mut servers);
+        for number in 0..servers.len() {
+            self.stream_site(number, &servers, &around, out);
+        }
+        // Several servers may use one `map`, and several sites come from one server. Nobody has to read the same thing twice.
+        for all in [&mut self.problems, &mut self.notes] {
+            let mut known: Vec<(At, String)> = Vec::new();
+            all.retain(|problem| {
+                let new = (problem.at, problem.text.clone());
+                let is_new = !known.contains(&new);
+                known.push(new);
+                is_new
+            });
         }
     }
 
@@ -221,21 +265,19 @@ impl Translator<'_> {
             };
             // nginx opens a port for IPv4 alone, and with `[::]` for IPv6 alone. A database must not become open to more than that.
             let is_six = place.text.starts_with("[::]:");
-            if new.address.is_none() && !(is_six && option(line, "ipv6only") == Some("off")) {
-                new.address = Some(if is_six { "[::]" } else { "0.0.0.0" }.to_owned());
+            let mut addresses = vec![new.address.take().unwrap_or_else(|| if is_six { "[::]" } else { "0.0.0.0" }.to_owned())];
+            if is_six && option(line, "ipv6only") == Some("off") {
+                addresses.push("0.0.0.0".to_owned());
             }
-            listens.push(new);
+            listens.extend(addresses.into_iter().map(|address| Listen { address: Some(address), ..new.clone() }));
         }
-        let has = |address: &str, port: u16| listens.iter().any(|listen| listen.address.as_deref() == Some(address) && listen.port == port);
-        let both: Vec<u16> = listens.iter().map(|listen| listen.port).filter(|port| has("0.0.0.0", *port) && has("[::]", *port)).collect();
         let mut ports: Vec<Listen> = Vec::new();
-        for mut listen in listens {
-            if both.contains(&listen.port) && matches!(listen.address.as_deref(), Some("0.0.0.0" | "[::]")) {
-                listen.address = None;
-            }
-            match ports.iter_mut().find(|port| port.is_same_port(&listen)) {
-                Some(port) => (port.tls, port.proxy) = (port.tls || listen.tls, port.proxy || listen.proxy),
-                None => ports.push(listen),
+        for new in listens {
+            match ports.iter_mut().find(|port| port.is_same_port(&new)) {
+                Some(port) => {
+                    (port.tls, port.proxy, port.default) = (port.tls || new.tls, port.proxy || new.proxy, port.default || new.default);
+                }
+                None => ports.push(new),
             }
         }
         if ports.is_empty() && self.problems.len() == before {
@@ -248,7 +290,7 @@ impl Translator<'_> {
     /// Where connections go: to a group, or to an address with a port.
     fn stream_address(&mut self, to: &Word, around: &Around) -> Option<Word> {
         if to.text.contains('$') {
-            let text = format!("jetgate does not read yet which address \"{}\" stands for", to.text);
+            let text = format!("jetgate only sends connections to addresses that stand in the file, and \"{}\" can be any", to.text);
             self.wrong(to.at, text, Fix::Do(BY_NAME.to_owned()));
             return None;
         }
@@ -259,16 +301,137 @@ impl Translator<'_> {
             return Some(to.clone());
         }
         let near = nearest(&to.text, around.groups.iter().map(|(name, _)| &**name));
-        let right = near.map_or_else(|| format!("{}:3306", to.text), str::to_owned);
+        let host = if to.text.is_empty() { "10.0.0.5" } else { &to.text };
+        let right = near.map_or_else(|| format!("{host}:3306"), str::to_owned);
         self.wrong(to.at, format!("\"stream\" has no upstream \"{}\", and an address needs a port", to.text), Fix::Here(right));
         None
     }
 
-    fn stream_site(&mut self, server: &Server, around: &Around, out: &mut Vec<Line>) {
+    /// A website on this port. Those of `http` are open for every address, unless they name one.
+    fn website(&self, listen: &Listen) -> Option<At> {
+        let is_wide = |listen: &Listen| matches!(listen.address.as_deref(), None | Some("0.0.0.0" | "[::]"));
+        let is_beside =
+            |other: &Listen| other.port == listen.port && (other.address == listen.address || is_wide(other) && is_wide(listen));
+        self.websites.iter().find(|(other, _)| is_beside(other)).map(|(_, at)| *at)
+    }
+
+    /// The names that a word stands for. Where everybody gets to one server, it does not matter what cannot be read.
+    fn stream_names(&mut self, from: &Word, decides: bool) -> Vec<Word> {
+        let text = from.text.strip_prefix('\\').unwrap_or(&from.text);
+        let is_pattern = text.starts_with('~');
+        if is_pattern || text.contains('$') || text.strip_prefix("*.").unwrap_or(text).contains('*') {
+            if decides {
+                let what = if is_pattern { "a pattern" } else { "a name like this" };
+                let fix =
+                    "Write every name, or *.example.com for all names below example.com. A map needs a line \"hostnames;\" for the star.";
+                self.wrong(from.at, format!("{what} cannot choose yet where a connection goes"), Fix::Do(fix.to_owned()));
+            }
+            return Vec::new();
+        }
+        match text.strip_prefix('.') {
+            Some(name) => vec![word(from, name), word(from, format!("*.{name}"))],
+            // Names that nobody can have, for a server that takes everything.
+            None if !text.bytes().any(|byte| byte.is_ascii_alphanumeric()) => Vec::new(),
+            None => vec![word(from, text)],
+        }
+    }
+
+    /// Reads which address a `map` has for each name. None if something is wrong with it.
+    fn stream_map(&mut self, to: &Word, server: &Server, level: &Level, around: &Around) -> Option<Vec<Way>> {
+        let name = variable(&to.text)?;
+        let lines: Vec<&Line> = level.all().flat_map(|level| level.here(&["map", "geo", "split_clients", "set"])).collect();
+        let Some(map) = lines.iter().find(|line| made(line) == Some(name)) else {
+            if let Some(near) = nearest(name, lines.iter().filter_map(|line| made(line))) {
+                self.wrong(to.at, format!("nothing in \"stream\" says what \"${name}\" is"), Fix::Here(format!("${near}")));
+                return None;
+            }
+            self.stream_address(to, around)?;
+            return None;
+        };
+        // What else makes a variable is a mistake already.
+        let (Some(from), Some(entries)) = (map.words.get(1).filter(|_| map.name() == "map"), &map.block) else { return None };
+        let source = from.text.trim_matches(['$', '{', '}']);
+        if !matches!(source, "ssl_preread_server_name" | "ssl_server_name") {
+            let text = format!("only the name in the greeting of TLS can choose where a connection goes, and not \"{}\"", from.text);
+            self.wrong(from.at, text, Fix::Do(BY_NAME.to_owned()));
+            return None;
+        }
+        if let Some(listen) = server.listens.iter().find(|listen| listen.tls != (source == "ssl_server_name")) {
+            let (why, right) = match listen.tls {
+                true => ("behind \"listen ... ssl\" nginx has opened TLS already", "$ssl_server_name"),
+                false => ("without \"ssl\" behind \"listen\" nginx does not open TLS", "$ssl_preread_server_name"),
+            };
+            self.wrong(from.at, format!("\"${source}\" is always empty here: {why}"), Fix::Here(right.to_owned()));
+            return None;
+        }
+        let before = self.problems.len();
+        let has_hostnames = entries.iter().any(|line| line.name() == "hostnames");
+        let (mut ways, mut nameless): (Vec<Way>, _) = (Vec::new(), None);
+        for line in entries {
+            let (Some(key), Some(value)) = (line.words.first(), line.words.get(1)) else { continue };
+            // An empty address ends the connection, as it happens here to names that nobody has.
+            if key.text == "default" && value.text.is_empty() {
+                continue;
+            }
+            let text = to.text.replace(&format!("${{{name}}}"), &value.text).replace(&format!("${name}"), &value.text);
+            let Some(app) = self.stream_address(&Word { text, ..value.clone() }, around) else { continue };
+            let number = ways.iter().position(|way| way.app.text == app.text).unwrap_or(ways.len());
+            if number == ways.len() {
+                ways.push(Way { app, names: Vec::new(), rest: None, remarks: Vec::new() });
+            }
+            let way = &mut ways[number];
+            way.remarks.extend(line.remarks.iter().cloned());
+            match &*key.text {
+                "default" => way.rest = Some(key.at),
+                "" => nameless = Some((key.at, number)),
+                text if !has_hostnames && text.starts_with(['*', '.']) => {
+                    let below = text.trim_start_matches(['*', '.']);
+                    let text = format!(
+                        "\"{text}\" leads nowhere: without a line \"hostnames;\" in the map, nginx compares it letter by letter, and nobody asks \
+                         for such a name. Add that line if all names below {below} are meant"
+                    );
+                    self.note(key.at, text);
+                }
+                _ => way.names.extend(self.stream_names(key, true)),
+            }
+        }
+        if let Some((at, _)) = nameless.filter(|(_, number)| ways[*number].rest.is_none()) {
+            let text = "who asks for no name gets to the same place as those whose name nobody has";
+            self.wrong(at, text, Fix::Do("Give \"default\" the same address, or take this line out.".to_owned()));
+        }
+        ways.retain(|way| way.rest.is_some() || !way.names.is_empty());
+        if ways.is_empty() && self.problems.len() == before {
+            let fix = Fix::Add("to the map".to_owned(), "        a.example.com 10.0.0.5:443;".to_owned());
+            self.wrong(map.at(), "this map has no name that somebody can ask for, so nobody gets anywhere", fix);
+        }
+        (self.problems.len() == before).then_some(ways)
+    }
+
+    fn stream_site(&mut self, number: usize, servers: &[Server], around: &Around, out: &mut Vec<Line>) {
+        let server = &servers[number];
         let (line, here) = (server.line, &server.line.words[0]);
         let level = around.level.below(server.lines);
         let before = self.problems.len();
         server.lines.iter().for_each(|line| self.stream_line(line));
+        let has_tls = server.listens.iter().any(|listen| listen.tls);
+        let is_beside = |other: &Server| other.listens.iter().any(|port| server.listens.iter().any(|listen| listen.is_same_port(port)));
+        let other = servers.iter().enumerate().find(|(at, other)| *at != number && is_beside(other)).map(|(_, other)| other.line.at());
+        let website = server.listens.iter().find_map(|listen| Some((listen.port, self.website(listen)?)));
+        let shares = other.is_some() || website.is_some();
+        let (mut names, known) = (Vec::new(), self.problems.len());
+        for name in level.here(&["server_name"]).iter().flat_map(|line| &line.words[1..]) {
+            names.extend(self.stream_names(name, shares));
+        }
+        if self.problems.len() > known {
+            return;
+        }
+        if has_tls && level.is_on("ssl_reject_handshake") {
+            if names.is_empty() {
+                return self.note(line.at(), "\"server\" is not needed: names that no site has are refused anyway");
+            }
+            let fix = "Take this server out. Names that no server has are refused, unless one of them says \"default_server\".";
+            return self.wrong(line.at(), "jetgate cannot refuse single names yet", Fix::Do(fix.to_owned()));
+        }
         let Some(to) = level.here(&["proxy_pass"]).pop().and_then(|line| line.words.get(1)) else {
             if self.problems.len() == before {
                 let fix = Fix::Add("to the server".to_owned(), "    proxy_pass 10.0.0.5:3306;".to_owned());
@@ -276,8 +439,48 @@ impl Translator<'_> {
             }
             return;
         };
-        let Some(app) = self.stream_address(to, around) else { return };
-        let mut common = vec![make(line, "app", vec![app])];
+        let has_map = to.text.contains('$');
+        let is_named = !names.is_empty();
+        let ways = if has_map {
+            self.stream_map(to, server, &level, around)
+        } else {
+            self.stream_address(to, around).map(|app| vec![Way { app, names, rest: Some(line.at()), remarks: Vec::new() }])
+        };
+        let Some(ways) = ways else { return };
+        let see = |at: At, text: String, fix: &str, see: At| Problem { see: Some(see), ..Problem::new(at, text, Fix::Do(fix.to_owned())) };
+        if let Some(other) = other.filter(|_| has_map) {
+            let text = "another server has the same port, and only one of them can choose by a \"map\"".to_owned();
+            let fix = "Write the names of the other server into the map, with its address, and take that server out.";
+            return self.problems.push(see(to.at, text, fix, other));
+        }
+        // nginx cannot have a port in both blocks. Here the websites keep everybody whose name does not stand in "stream".
+        if let Some((port, website)) = website {
+            let was_said = server.listens.iter().any(|listen| listen.default && !listen.by_chance);
+            let wanted = match ways.iter().find_map(|way| way.rest) {
+                Some(at) if has_map => {
+                    Some((at, "Take \"default\" out of the map, and only the names in it are sent on. Or take another port."))
+                }
+                Some(at) if !is_named => {
+                    let fix = "Write \"server_name\" with the names that are sent on, and \"ssl_preread on\" if the port has no \"ssl\". Or take \
+                               another port.";
+                    Some((at, fix))
+                }
+                Some(at) if was_said => {
+                    Some((at, "Take \"default_server\" out, and only the names of this server are sent on. Or take another port."))
+                }
+                _ => None,
+            };
+            if let Some((at, fix)) = wanted {
+                let text = format!("port {port} has websites in \"http\" too, so not everybody who comes there can be sent on");
+                return self.problems.push(see(at, text, fix, website));
+            }
+        }
+        let is_asked = server.listens.iter().any(|listen| listen.default && !listen.tls);
+        if (has_map || shares) && is_asked && !level.is_on("ssl_preread") {
+            let fix = Fix::Add("to the server".to_owned(), "    ssl_preread on;".to_owned());
+            return self.wrong(line.at(), "names choose here where connections go, and nginx only reads them with \"ssl_preread on\"", fix);
+        }
+        let mut common = Vec::new();
         let said = |name: &str| level.one(name).and_then(|line| Some((line, line.words.get(1)?)));
         if let Some((line, word_)) = said("proxy_protocol").filter(|(_, is)| is.text == "on") {
             common.push(make(line, "app-proxy", vec![word(word_, "v1")]));
@@ -306,48 +509,69 @@ impl Translator<'_> {
             self.note(line.at(), text);
         }
         self.stream_logs(&level, line, around.has_logs, &mut common);
-        for tls in [false, true] {
-            let listens: Vec<&Listen> = server.listens.iter().filter(|listen| listen.tls == tls).collect();
+        let written = out.len();
+        for (tls, way) in [false, true].iter().flat_map(|tls| ways.iter().map(move |way| (*tls, way))) {
+            // Where one server has the whole port, names only decide which certificate can be renewed.
+            let names = if tls || has_map || shares { &way.names[..] } else { &[] };
+            let mut listens: Vec<Listen> = server.listens.iter().filter(|listen| listen.tls == tls).cloned().collect();
+            for listen in &mut listens {
+                (listen.default, listen.by_chance) = (listen.default && way.rest.is_some() && self.website(listen).is_none(), false);
+            }
+            listens.retain(|listen| listen.default || !names.is_empty());
+            let listens = join(&listens);
             if listens.is_empty() {
                 continue;
             }
-            let (scheme, names) = if tls { ("tls", &server.names[..]) } else { ("tcp", &[][..]) };
+            let scheme = if tls { "tls" } else { "tcp" };
             let is_open = listens.iter().all(|listen| listen.address.is_none() && !listen.proxy);
             let (mut heads, mut lines) = (Vec::new(), Vec::new());
             // With lines of their own for the ports, one of them in the head is enough.
             for listen in if is_open { &listens[..] } else { &listens[..1] } {
                 heads.extend(names.iter().map(|name| word(name, format!("{scheme}://{}:{}", name.text, listen.port))));
-                heads.push(word(here, format!("{scheme}://:{}", listen.port)));
+                if names.is_empty() || (is_open && listen.default) {
+                    heads.push(Word { at: way.rest.unwrap_or(here.at), ..word(here, format!("{scheme}://:{}", listen.port)) });
+                }
             }
             for listen in listens.iter().filter(|_| !is_open) {
                 let address =
                     listen.address.as_ref().map_or_else(|| listen.port.to_string(), |address| format!("{address}:{}", listen.port));
                 let mut words = vec![word(here, address)];
                 words.extend(listen.proxy.then(|| word(here, "proxy")));
+                words.extend((listen.default && !names.is_empty()).then(|| word(here, "default")));
                 lines.push(make(line, "listen", words));
             }
             let before = self.problems.len();
             if tls {
-                self.stream_tls(server, &level, &mut lines);
+                self.stream_tls(line, names, &level, &mut lines);
             }
             if self.problems.len() > before {
                 continue;
             }
+            lines.push(make(line, "app", vec![way.app.clone()]));
             lines.extend(common.iter().cloned());
             let last = heads.len() - 1;
             heads.iter_mut().take(last).for_each(|head| head.comma = true);
-            out.push(Line { words: heads, block: Some(lines), remarks: line.remarks.clone() });
+            let first = if out.len() == written || !has_map { &line.remarks[..] } else { &[] };
+            out.push(Line { words: heads, block: Some(lines), remarks: [first, &way.remarks[..]].concat() });
         }
-        if let Some(line) = level.here(&["server_name"]).first().filter(|_| !server.listens.iter().any(|listen| listen.tls)) {
-            self.note(line.at(), "\"server_name\" is not needed: this server gets everybody on its port");
+        if other.is_some() && !is_named && !server.listens.iter().any(|listen| listen.default) {
+            self.note(line.at(), "this server has no name, and another one takes what is left: nobody can reach it");
+        }
+        let is_for_all = !has_map && !shares;
+        if let Some(line) = level.here(&["server_name"]).first().filter(|_| has_map || (is_for_all && !has_tls)) {
+            let why = if has_map { "the names in the map decide" } else { "this server gets everybody on its port" };
+            self.note(line.at(), format!("\"server_name\" is not needed: {why}"));
+        }
+        if let Some(line) = level.here(&["ssl_preread"]).first().filter(|_| is_for_all) {
+            self.note(line.at(), "\"ssl_preread\" is not needed: this server gets everybody on its port, whatever name they ask for");
         }
     }
 
-    fn stream_tls(&mut self, server: &Server, level: &Level, out: &mut Vec<Line>) {
+    fn stream_tls(&mut self, server: &Line, names: &[Word], level: &Level, out: &mut Vec<Line>) {
         if level.list(&["ssl_certificate"]).is_empty() || level.list(&["ssl_certificate_key"]).is_empty() {
             let own = "    ssl_certificate /etc/ssl/example.com.pem;\n    ssl_certificate_key /etc/ssl/example.com.key;";
             let fix = Fix::Add("to the server".to_owned(), own.to_owned());
-            return self.wrong(server.line.at(), "this server opens TLS, and it needs a certificate and its key for that", fix);
+            return self.wrong(server.at(), "this server opens TLS, and it needs a certificate and its key for that", fix);
         }
         let asks = level.one("ssl_verify_client").filter(|line| line.words.get(1).is_some_and(|word| word.text != "off"));
         if let Some(line) = asks {
@@ -355,7 +579,7 @@ impl Translator<'_> {
             let fix = "Leave this server to nginx, or take \"ssl\" out behind \"listen\" and let the application ask.";
             return self.wrong(line.at(), text, Fix::Do(fix.to_owned()));
         }
-        self.tls(server, level, out);
+        self.tls(server, names, level, out);
     }
 
     fn stream_logs(&mut self, level: &Level, first: &Line, has_logs: bool, out: &mut Vec<Line>) {
@@ -374,10 +598,13 @@ impl Translator<'_> {
             if file.text.contains('$') {
                 let text = "the name of a log cannot change from one connection to the next";
                 self.wrong(file.at, text, Fix::Here("/var/log/nginx/stream.log".to_owned()));
-            } else if let Some(more) = line.words.iter().skip(2).find(|word| !is_about_disk(word)) {
-                let text = format!("a log of connections has lines of its own form here, so \"{}\" has no meaning", more.text);
-                self.wrong(more.at, text, Fix::Line(format!("access_log {};", file.text)));
+            } else if let Some(only) = line.words.iter().find(|word| word.text.starts_with("if=")) {
+                let text = "jetgate writes down every connection of a site, and cannot leave some of them out yet";
+                self.wrong(only.at, text, Fix::Line(format!("access_log {};", file.text)));
             } else {
+                if let Some(format) = line.words.iter().skip(2).find(|word| !is_about_disk(word)) {
+                    self.note(format.at, format!("the lines in this log look like jetgate's own, and not like \"{}\"", format.text));
+                }
                 out.push(make(line, "log", vec![file.clone()]));
             }
         }
@@ -444,6 +671,84 @@ mod tests {
             }",
         );
         assert_eq!(new, include_str!("../../tests/nginx-stream-tls.conf"));
+    }
+
+    #[test]
+    fn a_map_becomes_one_site_for_each_address() {
+        let (new, _) = good(
+            "stream {
+                map $ssl_preread_server_name $to {
+                    # The shop.
+                    a.example.com one;
+                    b.example.com 10.0.0.2:443;
+                    c.example.com one;
+                    default one;
+                }
+                upstream one { server 10.0.0.1:443; }
+                # Everything with TLS.
+                server { listen 443; ssl_preread on; proxy_pass $to; }
+            }",
+        );
+        let wanted = "# Everything with TLS.
+# The shop.
+tcp://a.example.com:443, tcp://c.example.com:443 {
+    listen 0.0.0.0:443 default
+    app one
+}
+
+tcp://b.example.com:443 {
+    listen 0.0.0.0:443
+    app 10.0.0.2:443
+}
+";
+        assert!(new.ends_with(wanted), "{new}");
+    }
+
+    #[test]
+    fn servers_with_tls_share_a_port_by_their_names() {
+        let text = "stream {
+                ssl_certificate /etc/ssl/example.com.pem;
+                ssl_certificate_key /etc/ssl/example.com.key;
+                server { listen 443 ssl; listen [::]:443 ssl; server_name a.example.com; proxy_pass 10.0.0.5:80; }
+                server { listen 443 ssl default_server; listen [::]:443 ssl default_server; server_name .example.net; proxy_pass 10.0.0.6:80; }
+                server { listen 443 ssl; proxy_pass 10.0.0.7:80; }
+                server { listen 444 ssl default_server; ssl_reject_handshake on; }
+                server { listen 444 ssl; server_name d.example.com; proxy_pass 10.0.0.8:80; }
+            }";
+        let (new, config) = good(text);
+        let own = "    certificate /etc/ssl/example.com.pem /etc/ssl/example.com.key\n    app 10.0.0";
+        assert_eq!(
+            new,
+            format!(
+                "tls://a.example.com:443 {{\n{own}.5:80\n}}\n\n\
+                 tls://example.net:443, tls://*.example.net:443, tls://:443 {{\n{own}.6:80\n}}\n\n\
+                 tls://d.example.com:444 {{\n    listen 0.0.0.0:444\n{own}.8:80\n}}\n"
+            )
+        );
+        assert_eq!(config.streams.len(), 3);
+        let notes = say(text).2;
+        assert!(
+            notes.iter().any(|note| note == "this server has no name, and another one takes what is left: nobody can reach it"),
+            "{notes:?}"
+        );
+        assert!(notes.iter().any(|note| note == "\"server\" is not needed: names that no site has are refused anyway"), "{notes:?}");
+    }
+
+    #[test]
+    fn names_go_on_beside_the_websites_of_a_port() {
+        let (new, config) = good(
+            "http {
+                server { listen 443 ssl; server_name www.example.com; ssl_certificate a.pem; ssl_certificate_key a.key; root /var/www; }
+            }
+            stream {
+                map $ssl_preread_server_name $to { turn.example.com 127.0.0.1:5349; }
+                server { listen 443; listen [::]:443; ssl_preread on; proxy_pass $to; }
+            }",
+        );
+        assert!(new.ends_with("tcp://turn.example.com:443 {\n    app 127.0.0.1:5349\n}\n"), "{new}");
+        let ports: Vec<_> = config.listeners.iter().filter(|listener| listener.streams.exact.contains_key("turn.example.com")).collect();
+        assert_eq!(ports.len(), 2);
+        assert!(ports.iter().all(|port| port.tls && port.streams.other.is_none() && port.hosts.exact.contains_key("www.example.com")));
     }
 
     #[test]

@@ -773,6 +773,8 @@ struct Listen {
     tls: bool,
     proxy: bool,
     default: bool,
+    /// It takes what nobody wants, only because its server comes first.
+    by_chance: bool,
 }
 
 impl Listen {
@@ -791,7 +793,7 @@ impl Listen {
         };
         let address = Some(address.to_owned()).filter(|address| !matches!(&**address, "*" | "0.0.0.0" | "[::]"));
         let default = has("default_server") || has("default");
-        Some(Self { address, port, tls: has("ssl") || all_tls, proxy: has("proxy_protocol"), default })
+        Some(Self { address, port, tls: has("ssl") || all_tls, proxy: has("proxy_protocol"), default, by_chance: false })
     }
 
     fn is_same_port(&self, other: &Self) -> bool {
@@ -821,6 +823,20 @@ impl Server<'_> {
 
     fn has(&self, port: u16) -> bool {
         self.listens.iter().any(|listen| listen.is(port, port == 443))
+    }
+}
+
+/// What one server says about a port holds for all that have it.
+fn share_ports(servers: &mut [Server]) {
+    let all: Vec<Listen> = servers.iter().flat_map(|server| server.listens.clone()).collect();
+    let mut seen: Vec<Listen> = Vec::new();
+    for listen in servers.iter_mut().flat_map(|server| &mut server.listens) {
+        let same = || all.iter().filter(|other| other.is_same_port(listen));
+        let (tls, proxy) = (same().any(|other| other.tls), same().any(|other| other.proxy));
+        // The first one takes what nobody wants, unless another one says that it does.
+        let is_first = !seen.iter().any(|other| other.is_same_port(listen)) && !same().any(|other| other.default);
+        (listen.tls, listen.proxy, listen.default, listen.by_chance) = (tls, proxy, listen.default || is_first, is_first);
+        seen.push(listen.clone());
     }
 }
 
@@ -856,6 +872,8 @@ struct Translator<'a> {
     first_by_chance: Vec<At>,
     /// The names of the server that is read now.
     names: Vec<String>,
+    /// The ports of `http`, each with the server that has it.
+    websites: Vec<(Listen, At)>,
 }
 
 /// Lines about what an application is told.
@@ -2475,7 +2493,7 @@ impl Translator<'_> {
                 }
             }
             if !said {
-                listens.push(Listen { address: None, port: 80, tls: all_tls, proxy: false, default: false });
+                listens.push(Listen { address: None, port: 80, tls: all_tls, proxy: false, default: false, by_chance: false });
             }
             let mut names = Vec::new();
             for word in lines.iter().filter(|line| line.name() == "server_name").flat_map(|line| &line.words[1..]) {
@@ -2503,20 +2521,10 @@ impl Translator<'_> {
             };
             servers.push(Server { line, lines, listens, names, needless });
         }
-        // What one server says about a port holds for all of them.
-        let all: Vec<Listen> = servers.iter().flat_map(|server| server.listens.clone()).collect();
-        let mut seen: Vec<Listen> = Vec::new();
-        for server in &mut servers {
-            let was_said = server.listens.iter().any(|listen| listen.default);
-            for listen in &mut server.listens {
-                let same = || all.iter().filter(|other| other.is_same_port(listen));
-                let (tls, proxy) = (same().any(|other| other.tls), same().any(|other| other.proxy));
-                // The first one takes what nobody wants, unless another one says that it does.
-                let is_first = !seen.iter().any(|other| other.is_same_port(listen)) && !same().any(|other| other.default);
-                (listen.tls, listen.proxy, listen.default) = (tls, proxy, listen.default || is_first);
-                seen.push(listen.clone());
-            }
-            if !was_said && server.listens.iter().any(|listen| listen.default) {
+        share_ports(&mut servers);
+        for server in &servers {
+            let was_said = server.listens.iter().any(|listen| listen.default && !listen.by_chance);
+            if !was_said && server.listens.iter().any(|listen| listen.by_chance) {
                 self.first_by_chance.push(server.line.at());
             }
         }
@@ -2544,6 +2552,7 @@ impl Translator<'_> {
                 self.note(server.line.at(), format!("\"server\" is not needed: {why}"));
                 continue;
             }
+            self.websites.extend(server.listens.iter().map(|listen| (listen.clone(), server.line.at())));
             let usual = self.own.clone();
             for name in names_that_are_set(server.lines) {
                 if self.of_maps.contains(name) {
@@ -2606,7 +2615,7 @@ impl Translator<'_> {
         let last = names.len() - 1;
         names.iter_mut().take(last).for_each(|name| name.comma = true);
         if server.listens.iter().any(|listen| listen.tls) {
-            self.tls(server, &level, &mut lines);
+            self.tls(line, &server.names, &level, &mut lines);
         }
         self.settings(&level, &Reach::Site, &mut lines);
         self.steps(&level, &mut lines);
@@ -2620,11 +2629,11 @@ impl Translator<'_> {
         out.push(Line { words: names, block: Some(lines), remarks: line.remarks.clone() });
     }
 
-    fn tls(&mut self, server: &Server, level: &Level, out: &mut Vec<Line>) {
+    fn tls(&mut self, server: &Line, names: &[Word], level: &Level, out: &mut Vec<Line>) {
         let chains = level.list(&["ssl_certificate"]);
         let keys = level.list(&["ssl_certificate_key"]);
         // jetgate can prove by itself only that it answers for a name, not for all names below another one.
-        let can_get = !server.names.is_empty() && server.names.iter().all(|name| !name.text.contains(['*', '~']) && is_public(&name.text));
+        let can_get = !names.is_empty() && names.iter().all(|name| !name.text.contains(['*', '~']) && is_public(&name.text));
         for (chain, key) in chains.iter().zip(&keys) {
             let (Some(chain), Some(key)) = (chain.words.get(1), key.words.get(1)) else { continue };
             let is_fetched = is_fetched(&chain.text);
@@ -2639,12 +2648,12 @@ impl Translator<'_> {
                 // It is used from the first moment on, and nothing is ordered before it is due. nginx knows some of them only by a variable.
                 if !chain_.text.contains('$') && !key.text.contains('$') {
                     let renew = word(&chain_, "renew");
-                    out.push(make(server.line, "certificate", vec![chain_, key, renew]));
+                    out.push(make(server, "certificate", vec![chain_, key, renew]));
                 }
                 continue;
             }
             if is_fetched {
-                let why = if server.names.is_empty() { "the server has no name" } else { "its name has a star" };
+                let why = if names.is_empty() { "the server has no name" } else { "its name has a star" };
                 self.note(chain.at, format!("this certificate is still renewed by the program that fetched it, because {why}"));
             }
             if chain_.text.contains('$') || chain.text.starts_with("data:") {
@@ -2652,7 +2661,7 @@ impl Translator<'_> {
                 self.wrong(chain.at, "jetgate has to know the file of the certificate when it starts", fix);
                 continue;
             }
-            out.push(make(server.line, "certificate", vec![chain_, key]));
+            out.push(make(server, "certificate", vec![chain_, key]));
         }
         // Such a list replaces the one of OpenSSL, and most lists are older than the key exchange for quantum computers.
         let mut quantum_safe = false;
@@ -2688,13 +2697,13 @@ impl Translator<'_> {
                 Some(file) if matches!(asked, "on" | "optional") => {
                     let mut words = vec![file.clone()];
                     words.extend((asked == "optional").then(|| word(file, "optional")));
-                    out.push(make(server.line, "client-certificates", words));
+                    out.push(make(server, "client-certificates", words));
                 }
                 _ => {
                     let fix = Fix::Do(
                         "Write \"ssl_verify_client optional;\" or \"on\", with \"ssl_client_certificate\" and the file.".to_owned(),
                     );
-                    self.wrong(server.line.at(), format!("jetgate cannot do \"ssl_verify_client {asked}\" like this yet"), fix);
+                    self.wrong(server.at(), format!("jetgate cannot do \"ssl_verify_client {asked}\" like this yet"), fix);
                 }
             }
         }
@@ -3249,8 +3258,7 @@ mod tests {
     #[test]
     fn every_line_of_nginx_has_an_answer() {
         let list = include_str!("../tests/nginx-directives.txt");
-        let mut unknown = Vec::new();
-        for name in list.lines().filter(|line| !line.starts_with('#')).flat_map(|line| line.split_once(": ").unwrap().1.split(' ')) {
+        let has_answer = |name: &str| {
             // Some may only stand in one place.
             let places = [
                 format!("{name} a b;"),
@@ -3258,12 +3266,14 @@ mod tests {
                 format!("server {{ location / {{ {name} a b; }} }}"),
                 format!("upstream u {{ {name} a b; }}"),
                 format!("events {{}} {name} a b; http {{}}"),
+                format!("stream {{ {name} a b; }}"),
             ];
-            let is_known = |text: &String| !say(text).1.iter().any(|problem| problem.contains("nobody knows the line"));
-            if !places.iter().any(is_known) {
-                unknown.push(name);
-            }
-        }
+            places.iter().any(|text| !say(text).1.iter().any(|problem| problem.contains("neither nginx nor Angie has a line")))
+        };
+        // If the message gets other words, this test must not go on without them.
+        assert!(!has_answer("line_that_nobody_has"));
+        let names = list.lines().filter(|line| !line.starts_with('#')).flat_map(|line| line.split_once(": ").unwrap().1.split(' '));
+        let unknown: Vec<&str> = names.filter(|name| !has_answer(name)).collect();
         assert_eq!(unknown, Vec::<&str>::new());
     }
 
