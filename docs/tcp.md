@@ -22,3 +22,8 @@ tls://live.example.com:1936 {
   them, write `tls://:1936`, which takes everybody who comes to this port.
 - From jetgate to your application, nothing is encrypted. Keep both on one machine, or in a network of your own.
 - The firewall reads HTTP, so it does not look into these connections. `allow` and `deny` say who gets in.
+
+## Reload and restart
+
+Open connections stay when you reload or restart jetgate, even if you have removed their site. They keep the application they have. Your
+changes count for connections that come afterwards. After a restart, the old process ends with its last connection.

@@ -457,3 +457,120 @@ fn nobody_gets_in_until_the_certificate_is_there() {
     assert!(!is_fine, "{list}");
     has(&list, &["a.example.com", "b.example.com", "c.example.com", "\n2 of 3 names without a good certificate."]);
 }
+
+/// A visitor who stays for a while.
+trait Stays: Read + Write {}
+
+impl<T: Read + Write> Stays for T {}
+
+/// Says something, and hears the application with this name repeat it.
+#[track_caller]
+fn hears(visitor: &mut Box<dyn Stays>, name: &str, text: &str) {
+    visitor.write_all(text.as_bytes()).unwrap();
+    visitor.flush().unwrap();
+    let mut all = vec![0; name.len() + text.len()];
+    visitor.read_exact(&mut all).unwrap();
+    assert_eq!(String::from_utf8_lossy(&all), format!("{name}{text}"));
+}
+
+/// An application that puts its name before each piece that comes.
+fn repeating(name: &'static str) -> SocketAddr {
+    behind(move |mut stream| {
+        let mut part = [0; 4096];
+        while let Ok(1..) = stream.peek(&mut part) {
+            let length = stream.read(&mut part).unwrap();
+            stream.write_all(&[name.as_bytes(), &part[..length]].concat()).unwrap();
+        }
+    })
+}
+
+/// How many threads a process has, if it is still there.
+fn threads(process: u32) -> Option<usize> {
+    std::fs::read_dir(format!("/proc/{process}/task")).ok().map(Iterator::count)
+}
+
+#[track_caller]
+fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}: this has not come");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn open_connections_outlive_a_reload_and_a_restart() {
+    both(|has_ring| {
+        let (free, address, one, two) = (nobody(), nobody(), repeating("one "), repeating("two "));
+        let config = |app: SocketAddr, more: &str| {
+            let named = opened("site.test", "a.pem a.key", &format!("app {app}\n log streams.log"))
+                + &sent_on("other.test", &format!("app {app}\n log streams.log"));
+            let named = named.replace("127.0.0.1:0", &address.to_string());
+            format!("{named}tcp://:{} {{\n app {app}\n log streams.log\n {more}\n}}\n", free.port())
+        };
+        let mut server = Server::begin(&config(one, ""), &certificates(), has_ring);
+        let first = server.number;
+        let encrypted = |app: &str| {
+            let mut visitor: Box<dyn Stays> = Box::new(StreamOwned::new(tls("site.test"), visit(address)));
+            hears(&mut visitor, app, "hello");
+            visitor
+        };
+        let plain = |app: &str| {
+            let mut visitor: Box<dyn Stays> = Box::new(visit(free));
+            hears(&mut visitor, app, "hello");
+            visitor
+        };
+        // What is in this greeting is for the application, and it hears it as it is.
+        let with_name = |app: &str| {
+            let (bytes, mut stream) = (greeting("other.test"), visit(address));
+            stream.write_all(&bytes).unwrap();
+            let mut all = vec![0; app.len() + bytes.len()];
+            stream.read_exact(&mut all).unwrap();
+            assert!(all == [app.as_bytes(), &bytes].concat());
+            Box::new(stream) as Box<dyn Stays>
+        };
+        let all = |app: &str| [encrypted(app), plain(app), with_name(app)];
+        let talk = |visitors: &mut [Box<dyn Stays>], app: &str| {
+            for text in ["how", "are you"] {
+                visitors.iter_mut().for_each(|visitor| hears(visitor, app, text));
+            }
+        };
+
+        let mut old = all("one ");
+        let (is_done, said) = server.change(&config(two, "idle 2h"));
+        assert!(is_done && said.contains(" is in use as it is now: 3 sites on "), "{said}");
+        talk(&mut old, "one ");
+        let mut new = all("two ");
+        // Nobody has to leave either when the line that let them in is gone.
+        let (is_done, said) = server.change(&opened("third.test", "a.pem a.key", &format!("app {two}")));
+        assert!(is_done, "{said}");
+        [(&mut old, "one "), (&mut new, "two ")].into_iter().for_each(|(visitors, app)| talk(visitors, app));
+
+        server.write(&config(two, ""));
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        let second = server.number;
+        assert_ne!(second, first);
+        [(&mut old, "one "), (&mut new, "two ")].into_iter().for_each(|(visitors, app)| talk(visitors, app));
+        let mut later = all("two ");
+        assert!(server.say("reload").0);
+        has(&server.say("status").1, &[&format!("Process {first}, the server before this one, still has 6 visitors.")]);
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        [(&mut old, "one "), (&mut new, "two "), (&mut later, "two ")].into_iter().for_each(|(visitors, app)| talk(visitors, app));
+
+        // Each server is gone with its last visitor, once the next one is known to be well. The first one leaves somebody small behind for
+        // whoever has started it.
+        assert!(server.say("reload").0);
+        assert!(threads(first) > Some(1) && threads(second) > Some(1));
+        drop(later);
+        wait_until("the server between them has ended", || threads(second).is_none());
+        drop((old, new));
+        wait_until("somebody small stands in", || threads(first) == Some(1));
+        // Every server has written its lines, the first two into a file that a new configuration has taken over from them.
+        wait_until("nine lines", || server.written("streams.log", " end=visitor\n").lines().count() >= 9);
+        let log = server.written("streams.log", "");
+        assert_eq!((log.lines().count(), log.matches(" end=visitor\n").count()), (9, 9), "{log}");
+        all("two ");
+    });
+}
