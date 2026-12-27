@@ -203,6 +203,25 @@ fn shown(server: &Server, name: &str) -> CertificateDer<'static> {
     stream.conn.peer_certificates().unwrap()[0].clone().into_owned()
 }
 
+/// A website and its "www", each in a block of its own, as most configurations of nginx have it.
+#[test]
+fn sites_that_share_a_certificate_of_another_program_all_use_it() {
+    let names = ["example.com", "www.example.com", "api.example.com"];
+    let (chain, key) = signed_for(&names, -86_400, 30 * 86_400);
+    let site =
+        |name: &str| format!("{name} {{\n listen {HOME}:0 tls\n rules off\n certificate a.pem a.key renew\n respond 200 {name}\n}}\n");
+    let config = format!("certificates https://{HOME}:1/dir\n{}", names.map(site).concat());
+    let server = Server::with(&config, &[("a.pem", &chain), ("a.key", &key)]);
+    let brought = CertificateDer::from_pem_slice(chain.as_bytes()).unwrap();
+    for name in names {
+        assert!(shown(&server, name) == brought, "{name}");
+    }
+    let (is_fine, list) = server.say("certificates");
+    assert!(is_fine && list.matches("  by jetgate, about 20").count() == 3, "{list}");
+    let log = server.log.lock().unwrap().clone();
+    assert!(!log.contains("waiting for the certificate") && !log.contains("Next try"), "{log}");
+}
+
 #[test]
 fn a_new_certificate_in_the_files_needs_no_reload() {
     let server = two_sites("respond 200", "respond 200", &[], true);
