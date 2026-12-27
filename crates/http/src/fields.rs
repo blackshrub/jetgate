@@ -9,6 +9,8 @@ pub struct Fields {
     pub(crate) sizes: Vec<Size>,
     /// How soon the client wants the answer, if it says so. `check_request` finds it.
     pub priority: Option<Priority>,
+    /// Some name is not only letters, digits and hyphens. `check_request` finds it.
+    pub has_odd: bool,
 }
 
 /// How long a field is. It starts where the one before it ends, so a row of fields can be copied as it is.
@@ -38,6 +40,8 @@ pub(crate) enum Kind {
     Priority,
     /// It is good, and the rest of the request does not matter for it.
     Other,
+    /// The same, and its name is not only letters, digits and hyphens.
+    Odd,
 }
 
 impl Size {
@@ -55,7 +59,7 @@ impl PartialEq for Fields {
 impl Fields {
     /// With room for a head, which would otherwise be copied each time it grows.
     pub(crate) fn with_capacity(text: usize, fields: usize) -> Self {
-        Self { text: Vec::with_capacity(text), sizes: Vec::with_capacity(fields), priority: None }
+        Self { text: Vec::with_capacity(text), sizes: Vec::with_capacity(fields), priority: None, has_odd: false }
     }
 
     pub fn push(&mut self, name: &[u8], value: &[u8]) {
@@ -152,7 +156,7 @@ static NAME: [bool; 256] = {
 pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Option<u64>, Invalid> {
     let [mut method, mut scheme, mut authority, mut path, mut protocol, mut host] = [None; 6];
     let (mut length, mut cookies, mut first_cookie, mut regular, mut end) = (None, 0, 0, false, 0);
-    let mut priority: Option<Priority> = None;
+    let (mut priority, mut has_odd): (Option<Priority>, _) = (None, false);
     for (i, size) in fields.sizes.iter().enumerate() {
         let start = end;
         end += size.both();
@@ -182,6 +186,10 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
                     }
                     Kind::Priority => {
                         priority = Some(priority.unwrap_or_default().read(value));
+                        false
+                    }
+                    Kind::Odd => {
+                        has_odd = true;
                         false
                     }
                     _ => false,
@@ -228,7 +236,7 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
     if cookies > 1 {
         fields.join(first_cookie, b"cookie", b"; ");
     }
-    fields.priority = priority;
+    (fields.priority, fields.has_odd) = (priority, has_odd);
     Ok(length)
 }
 
@@ -264,7 +272,12 @@ pub(crate) fn check_field(name: &[u8], value: &[u8]) -> Result<Kind, Invalid> {
         };
         return if good { Ok(kind) } else { Err(Invalid(reason)) };
     }
-    if name.is_empty() || !name.iter().all(|&c| NAME[usize::from(c)]) {
+    let (mut is_name, mut is_odd) = (!name.is_empty(), false);
+    for &c in name {
+        is_name &= NAME[usize::from(c)];
+        is_odd |= !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+    }
+    if !is_name {
         return Err(Invalid("wrong field name"));
     }
     if matches!(value, [b' ' | b'\t', ..] | [.., b' ' | b'\t']) {
@@ -278,6 +291,7 @@ pub(crate) fn check_field(name: &[u8], value: &[u8]) -> Result<Kind, Invalid> {
         b"content-length" => Ok(Kind::Length),
         b"cookie" => Ok(Kind::Cookie),
         b"priority" => Ok(Kind::Priority),
+        _ if is_odd => Ok(Kind::Odd),
         _ => Ok(Kind::Other),
     }
 }
@@ -323,6 +337,17 @@ mod tests {
 
     fn check(parts: &[Pairs]) -> Result<Option<u64>, Invalid> {
         check_request(&mut fields(parts), true)
+    }
+
+    #[test]
+    fn says_whether_programs_may_mix_up_names() {
+        for (name, is_odd) in [("x-real-ip", false), ("x2", false), ("x_real_ip", true), ("x.real.ip", true), ("_", true)] {
+            let mut fields = Fields::default();
+            let usual = [(":method", "GET"), (":scheme", "https"), (":path", "/"), (":authority", "x"), (name, "1"), ("accept", "a")];
+            usual.iter().for_each(|(name, value)| fields.push(name.as_bytes(), value.as_bytes()));
+            assert_eq!(check_request(&mut fields, false), Ok(None));
+            assert_eq!(fields.has_odd, is_odd, "{name}");
+        }
     }
 
     #[test]

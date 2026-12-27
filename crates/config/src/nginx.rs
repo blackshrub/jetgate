@@ -561,7 +561,6 @@ const NOT_NEEDED: &[&str] = &[
     "timer_resolution",
     "types_hash_bucket_size",
     "types_hash_max_size",
-    "underscores_in_headers",
     "uninitialized_variable_warn",
     "use",
     "variables_hash_bucket_size",
@@ -1564,6 +1563,7 @@ const TRANSLATED: &[&str] = &[
     "ssl_protocols",
     "try_files",
     "types",
+    "underscores_in_headers",
     "upstream",
 ];
 
@@ -1609,6 +1609,19 @@ impl Translator<'_> {
             // Read elsewhere.
             "server" | "location" | "listen" | "server_name" | "root" | "alias" | "try_files" | "stub_status" | "api" | "prometheus" => {}
             "set" | "if" | "rewrite" | "break" | "return" => {}
+            // Both say which names of headers pass.
+            "underscores_in_headers" | "ignore_invalid_headers" if once("underscores") => {
+                let all_pass = |level: &Level| level.word("ignore_invalid_headers").is_some_and(|word| word.text == "off");
+                let pass = |level: &Level| all_pass(level) || level.is_on("underscores_in_headers");
+                if pass(level) || level.up.is_some_and(pass) {
+                    out.push(make(line, "app-underscore", vec![own(if pass(level) { "on" } else { "off" })]));
+                }
+                if all_pass(level) {
+                    let text = "headers with an underscore in their name pass, those with other signs such as a dot are still left out";
+                    self.note(line.at(), text);
+                }
+            }
+            "underscores_in_headers" | "ignore_invalid_headers" => {}
             "upstream" | "map" | "geo" | "split_clients" | "log_format" | "limit_req_zone" | "limit_conn_zone" | "resolver" | "match"
             | "health_check" | "acme_client" => {}
             // Certificates come by themselves.
@@ -3391,6 +3404,24 @@ mod tests {
         let (new, _) = good(file);
         assert!(new.contains("~ ^/in/") && new.contains("~ c$") && !new.contains("/in/a") && !new.contains("/in/b"), "{new}");
         assert_eq!(say(file).2.iter().filter(|text| text.contains("nginx never looks into this block")).count(), 2);
+    }
+
+    #[test]
+    fn names_of_headers_pass_as_the_file_says() {
+        let site =
+            |line: &str| format!("server {{ {line} listen 8080; server_name a.test; location / {{ proxy_pass http://127.0.0.1:1; }} }}");
+        for lines in
+            ["underscores_in_headers on;", "ignore_invalid_headers off;", "ignore_invalid_headers off; underscores_in_headers off;"]
+        {
+            let new = good(&format!("{lines} {}", site(""))).0;
+            assert_eq!(new.matches("app-underscore on").count(), 1, "{new}");
+            let new = good(&site(lines)).0;
+            assert_eq!(new.matches("app-underscore on").count(), 1, "{new}");
+        }
+        let new = good(&format!("underscores_in_headers on; {}", site("underscores_in_headers off;"))).0;
+        assert!(new.contains("app-underscore on") && new.contains("app-underscore off"), "{new}");
+        let new = good(&format!("underscores_in_headers off; ignore_invalid_headers on; {}", site(""))).0;
+        assert!(!new.contains("app-underscore"), "{new}");
     }
 
     #[test]

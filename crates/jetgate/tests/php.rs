@@ -208,6 +208,19 @@ fn a_script_is_told_what_it_needs() {
 }
 
 #[test]
+fn names_with_an_underscore_reach_a_script_only_if_they_may() {
+    let scripts = Scripts::start(|_| page("hello"));
+    let more = "X_Id: 1\r\nX-Id: 2\r\nApi_Key: k1\r\nX_Real_IP: 10.9.9.9\r\nX.Dot: 3\r\nContent_Length: 4\r\n";
+    for (line, id, key) in [("", "2", "-"), ("app-underscore on", "2, 1", "k1")] {
+        let server = site(&scripts, "", &format!("app-header X-Real-IP {{client}}\n{line}"));
+        assert!(ask(&server, "/app.php", more).ends_with("hello"));
+        let told = scripts.last();
+        let names = ["HTTP_X_ID", "HTTP_API_KEY", "HTTP_X_REAL_IP", "HTTP_X_DOT", "HTTP_CONTENT_LENGTH"];
+        assert_eq!(names.map(|name| told.get(name)), [id, key, "127.0.0.1", "-", "-"], "{line}");
+    }
+}
+
+#[test]
 fn a_new_version_behind_a_link_holds() {
     let scripts = Scripts::start(|told| page(told.get("SCRIPT_FILENAME")));
     let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles current\nphp {}\n}}", scripts.address);

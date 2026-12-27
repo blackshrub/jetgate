@@ -97,9 +97,14 @@ pub fn is_value(v: &[u8]) -> bool {
     !v.iter().any(|&c| is_control(c))
 }
 
-/// The bytes at the start that may be part of a name.
-fn token(b: &[u8]) -> &[u8] {
-    let mut n = 0;
+/// Whether it is a letter, a digit or a hyphen.
+fn is_plain(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'-'
+}
+
+/// The bytes at the start that may be part of a name, and whether some of them are not plain.
+fn token(b: &[u8]) -> (&[u8], bool) {
+    let (mut n, mut is_odd) = (0, false);
     while let Some(part) = b[n..].first_chunk() {
         let plain = letters_digits_hyphens(part).trailing_ones() as usize;
         n += plain;
@@ -108,10 +113,11 @@ fn token(b: &[u8]) -> &[u8] {
         }
     }
     // Nearly always this only sees the colon.
-    while b.get(n).is_some_and(|&c| c != b':' && TOKEN[usize::from(c)]) {
+    while let Some(&c) = b.get(n).filter(|&&c| c != b':' && TOKEN[usize::from(c)]) {
+        is_odd |= !is_plain(c);
         n += 1;
     }
-    &b[..n]
+    (&b[..n], is_odd)
 }
 
 /// Whether a name is this one, which has only small letters and hyphens.
@@ -254,6 +260,22 @@ pub fn value<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let (start, rest) = line.split_at_checked(name.len())?;
     let value = rest.strip_prefix(b":")?;
     start.eq_ignore_ascii_case(name).then(|| value.trim_ascii())
+}
+
+/// The same, where an underscore in the line is as good as a hyphen in the name.
+pub fn value_of_either<'a>(line: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+    let (start, rest) = line.split_at_checked(name.len())?;
+    let value = rest.strip_prefix(b":")?;
+    let is_same = |(c, n): (&u8, &u8)| c.eq_ignore_ascii_case(n) || (*c, *n) == (b'_', b'-');
+    start.iter().zip(name).all(is_same).then(|| value.trim_ascii())
+}
+
+/// A name with hyphens in place of its underscores, if an application may get such a header. `None`: it has no underscore or other
+/// strange characters too, or it is another way to write one of these names or of a header about the message.
+pub fn with_hyphens(name: &[u8], without: &Names) -> Option<Vec<u8>> {
+    let hyphens: Vec<u8> = name.iter().map(|&c| if c == b'_' { b'-' } else { c }).collect();
+    let is_taken = without.has(&hyphens) || OWN.iter().any(|own| own.eq_ignore_ascii_case(&hyphens));
+    (hyphens != name && hyphens.iter().all(|&c| is_plain(c)) && !is_taken).then_some(hyphens)
 }
 
 /// The values of a header in some lines.
@@ -424,6 +446,8 @@ struct Lines<'a> {
     raw: &'a [u8],
     /// The headers that end here, one bit for each.
     ends: u128,
+    /// The headers whose names are not only letters, digits and hyphens, one bit for each.
+    odd: u128,
     /// The marks of all names.
     names: u64,
     /// Not every line has the form in which headers are passed on.
@@ -472,7 +496,7 @@ impl<'a> Lines<'a> {
 
     /// Reads a header line, which starts with this name.
     #[inline(always)]
-    fn header(&mut self, line: &'a [u8], name: &'a [u8], fields: &mut Fields<'a>) -> Option<()> {
+    fn header(&mut self, line: &'a [u8], (name, is_odd): (&'a [u8], bool), fields: &mut Fields<'a>) -> Option<()> {
         let rest = line[name.len()..].strip_prefix(b":").filter(|_| !name.is_empty())?;
         // All that comes before a space here is a tab.
         let is_blank = |c: Option<&u8>| c.is_some_and(|&c| c <= b' ');
@@ -486,6 +510,9 @@ impl<'a> Lines<'a> {
         let mark = mark(name);
         self.names |= mark;
         fields.push((name, value))?;
+        if is_odd {
+            self.odd |= 1 << (fields.count - 1);
+        }
         if mark & OWN_MARKS == 0 { Some(()) } else { self.own(name, value, fields.count - 1) }
     }
 
@@ -537,10 +564,10 @@ impl<'a> Lines<'a> {
         Some(())
     }
 
-    /// Writes the headers that are for the other side too, without some whose names have these marks.
-    fn write(&self, headers: &[Field], marks: u64, is_out: impl Fn(&[u8], &[u8]) -> bool, out: &mut Vec<u8>) {
+    /// Writes the headers that are for the other side too, without the odd ones here and some whose names have these marks.
+    fn write(&self, headers: &[Field], odd: u128, marks: u64, is_out: impl Fn(&[u8], &[u8]) -> bool, out: &mut Vec<u8>) {
         if !self.unusual && !self.nominated {
-            let mut ends = self.ends;
+            let mut ends = self.ends | odd;
             if marks & self.names != 0 {
                 ends |= headers.iter().enumerate().fold(0, |ends, (n, (name, value))| ends | u128::from(is_out(name, value)) << n);
             }
@@ -559,8 +586,8 @@ impl<'a> Lines<'a> {
             let mut connection = headers.iter().filter(|h| is(h.0, b"connection"));
             connection.any(|h| tokens(h.1).any(|t| t.eq_ignore_ascii_case(name)))
         };
-        for (name, value) in headers {
-            if !hop_by_hop(name) && !is_out(name, value) && !(self.nominated && is_nominated(name)) {
+        for (n, (name, value)) in headers.iter().enumerate() {
+            if odd >> n & 1 == 0 && !hop_by_hop(name) && !is_out(name, value) && !(self.nominated && is_nominated(name)) {
                 write_field(name, value, out);
             }
         }
@@ -574,7 +601,7 @@ pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>>
         Head::Partial => return Head::Partial,
         Head::Bad => return Head::Bad,
     };
-    let method = token(lines.first);
+    let method = token(lines.first).0;
     let Some((rest, version)) = lines.first[method.len()..].split_last_chunk::<8>() else { return Head::Bad };
     let [b' ', target @ .., b' '] = rest else { return Head::Bad };
     let http11 = version == b"HTTP/1.1";
@@ -607,9 +634,10 @@ pub fn request_again<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Option<Requ
 }
 
 /// A request whose fields came one by one, as in HTTP/2 and HTTP/3, or the status to refuse it with. The protocol has checked them.
-/// WebSocket is asked for as in HTTP/1.1 then, for which this key is used.
+/// WebSocket is asked for as in HTTP/1.1 then, for which this key is used. `has_odd`: some names are not only letters, digits and hyphens.
 pub fn request_of<'a>(
     all: impl Iterator<Item = Field<'a>>,
+    has_odd: bool,
     version: &'a [u8],
     body: Body,
     key: &'a [u8],
@@ -634,6 +662,9 @@ pub fn request_of<'a>(
                 lines.names |= mark(name);
                 lines.expects |= name == b"expect" && value.eq_ignore_ascii_case(b"100-continue");
                 fields.push((name, value)).ok_or(431u16)?;
+                if has_odd && !name.iter().all(|&c| is_plain(c)) {
+                    lines.odd |= 1 << (fields.count - 1);
+                }
             }
         }
     }
@@ -711,9 +742,16 @@ impl Request<'_> {
         out.extend_from_slice(b"\r\n");
     }
 
-    /// Writes the headers for the application but these.
-    pub fn write(&self, without: &Names, out: &mut Vec<u8>) {
-        self.lines.write(self.headers, without.marks, |name, _| without.has(name), out);
+    /// Writes the headers for the application but these, and but those whose names are not only letters, digits and hyphens: for
+    /// many programs `X_Forwarded_For` is `X-Forwarded-For`, and a visitor could forge an address with it. The configuration can
+    /// let names with an underscore through.
+    pub fn write(&self, without: &Names, underscores: bool, out: &mut Vec<u8>) {
+        let mut odd = self.lines.odd;
+        if odd != 0 && underscores {
+            let stays = |n: &usize| odd >> n & 1 != 0 && with_hyphens(self.headers[*n].0, without).is_none();
+            odd = (0..self.headers.len()).filter(stays).fold(0, |all, n| all | 1 << n);
+        }
+        self.lines.write(self.headers, odd, without.marks, |name, _| without.has(name), out);
     }
 }
 
@@ -749,7 +787,7 @@ impl Response<'_> {
     pub fn write(&self, without: &Dropped, is_good: bool, out: &mut Vec<u8>) {
         out.clear();
         [b"HTTP/1.1 ", &self.lines.first[9..], b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
-        self.lines.write(self.headers, without.marks, |name, value| without.takes(name, value, is_good), out);
+        self.lines.write(self.headers, 0, without.marks, |name, value| without.takes(name, value, is_good), out);
     }
 }
 
@@ -901,9 +939,33 @@ mod tests {
     fn req(s: &str) -> Option<String> {
         let (mut out, mut fields) = (Vec::new(), Fields::new());
         let Head::Ok(r) = request(s.as_bytes(), &mut fields) else { return None };
-        r.write(&Names::default(), &mut out);
+        r.write(&Names::default(), false, &mut out);
         let line = [r.method, r.target].map(|part| String::from_utf8_lossy(part).into_owned()).join(" ");
         Some(format!("{line} HTTP/1.1\r\n{}\r\n", String::from_utf8(out).unwrap()))
+    }
+
+    #[test]
+    fn names_that_programs_mix_up_stay_here() {
+        let written = |more: &str, without: &[&str], underscores: bool| {
+            let head = format!(
+                "GET / HTTP/1.1\r\nHost: x\r\nX_Real_IP: 1\r\nX-Real-IP: 2\r\nB.C: 3\r\n{more}Api_Key: 4\r\nContent_Length: 5\r\nD: 6\r\n\r\n"
+            );
+            let (mut fields, mut out, mut names) = (Fields::new(), Vec::new(), Names::default());
+            without.iter().for_each(|name| names.add(name));
+            let Head::Ok(r) = request(head.as_bytes(), &mut fields) else { panic!("{head}") };
+            // The firewall looks at these.
+            assert!(["X_Real_IP", "B.C", "Api_Key"].iter().all(|name| r.headers.iter().any(|header| header.0 == name.as_bytes())));
+            r.write(&names, underscores, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        // The lines are passed on in one piece, or one by one.
+        for (more, one) in [("", ""), ("A:  1\r\n", "A: 1\r\n")] {
+            assert_eq!(written(more, &[], false), format!("Host: x\r\nX-Real-IP: 2\r\n{one}D: 6\r\n"));
+            let all = format!("Host: x\r\nX_Real_IP: 1\r\nX-Real-IP: 2\r\n{one}Api_Key: 4\r\nD: 6\r\n");
+            assert_eq!(written(more, &[], true), all);
+            // What is said here cannot be said by a visitor in another spelling.
+            assert_eq!(written(more, &["x-real-ip"], true), format!("Host: x\r\n{one}Api_Key: 4\r\nD: 6\r\n"));
+        }
     }
 
     #[test]
@@ -936,7 +998,9 @@ mod tests {
             for length in [0, 1, 7, 15, 16, 17, 31, 32, 40] {
                 let mut bytes = [b'a'; 60];
                 (bytes[length], bytes[length + 1]) = (c, b':');
-                assert_eq!(token(&bytes).len(), if TOKEN[usize::from(c)] { length + 1 } else { length }, "{c} after {length}");
+                let is_in = TOKEN[usize::from(c)];
+                let (name, is_odd) = token(&bytes);
+                assert_eq!((name.len(), is_odd), (length + usize::from(is_in), is_in && !is_plain(c)), "{c} after {length}");
             }
         }
         assert!(is(b"Transfer-ENCODING", b"transfer-encoding") && !is(b"Transfer-Encodinh", b"transfer-encoding") && !is(b"te", b"tea"));

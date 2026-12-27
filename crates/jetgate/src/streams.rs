@@ -124,7 +124,7 @@ async fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) {
             None => Body::Chunked,
         };
         let (key, mut room) = (websocket_key(), http::Fields::new());
-        match http::request_of(request.fields.iter(), request.version, body, &key, &mut room) {
+        match http::request_of(request.fields.iter(), request.fields.has_odd, request.version, body, &key, &mut room) {
             Ok(r) => {
                 client.expects.set(r.expects);
                 exchange::prepare(&setup, &visitor, &r)

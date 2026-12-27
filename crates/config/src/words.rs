@@ -173,6 +173,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
          left. What is larger is passed on as it comes.",
     ),
     (
+        "app-underscore",
+        Anywhere,
+        "app-underscore on",
+        "Applications also get the headers of a request whose names have an underscore, which are left out otherwise.",
+    ),
+    (
         "app-header",
         Anywhere,
         "app-header X-Real-IP {client}\napp-header -Accept-Encoding",
@@ -330,9 +336,9 @@ pub fn most(name: &str, first: &str) -> usize {
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
         "links" => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
-        "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
-        | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
+        "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" | "expires"
+        | "ready-made" | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers"
+        | "http3" | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
         "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
         "app-certificate" | "certificate" => 3,
         "cache-store" => 4,
