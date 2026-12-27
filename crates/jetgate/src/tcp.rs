@@ -250,8 +250,13 @@ async fn send_on(
             }
         }
         let Some((link, member)) = connect(&setup, stream, client).await else { break 'end Ended::Unreachable };
-        busy = Some(member);
-        join(&socket, &link, stream, &told, came, &count).await
+        let member = busy.insert(member);
+        let joined = pin!(async { Ok(join(&socket, &link, stream, &told, came, &count).await) });
+        member.unless_over(joined).await.unwrap_or_else(|_| {
+            // What breaks off must not look complete.
+            net::reset(socket.as_raw_fd());
+            Ended::ApplicationLost
+        })
     };
     counting.iter().for_each(|counting| counting.end(ended));
     let logs = &setup.live.stream_logs[number];

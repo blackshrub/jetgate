@@ -282,7 +282,7 @@ async fn read(mut source: Source, mut fill: Option<Fill>, queue: Rc<Queue>, fini
         if fill.is_none() && !queue.takes_more(&source.rest) {
             // It is not kept, so the visitor says how fast it goes.
             here().unlimited();
-            let _ = queue.emptied.wait(|| queue.takes_more(&source.rest).then_some(())).await;
+            let _ = queue.emptied.wait(|| (queue.takes_more(&source.rest) || source.busy.is_over()).then_some(())).await;
         }
         if queue.is_left.get() {
             // Nobody knows whether an answer without a length will ever end, so there is a limit once nobody listens.

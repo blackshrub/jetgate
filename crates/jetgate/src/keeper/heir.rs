@@ -193,6 +193,10 @@ impl Keeper {
             }
             ("reopen", _) => _ = self.reopen(),
             ("pause" | "resume", _) => self.follow_pause(rest, word == "pause"),
+            ("end", _) => {
+                health::end(rest);
+                self.shared.wake();
+            }
             ("stop", _) => self.end(Some(SOON), true, "the server after it ends too"),
             _ => {}
         }

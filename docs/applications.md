@@ -130,6 +130,7 @@ shop.example.com {
   `/var/lib/jetgate/sticky.key`, so assignments remain valid after a restart.
 - **Visibility:** the cookie is not forwarded to the application server, and scripts in the page cannot read it.
 - **Paused servers:** a paused server continues to serve the clients assigned to it. New clients are assigned to other servers.
+  `jetgate pause --end` also assigns its existing clients to another server.
 - **Failed or removed servers:** the clients of a server that fails or is no longer in the group are assigned to another server and receive
   a new cookie.
 - **Servers at their limit:** if the assigned server has reached its `limit`, its clients wait for as long as `queue` allows and are then
@@ -154,6 +155,8 @@ After the second command, the previous version is no longer in use and can be st
 scripts can rely on them.
 
 - Requests in progress include WebSocket connections and downloads. `--wait 5m` allows them five minutes and then reports how many remain.
+- `jetgate pause 10.0.0.5:8080 --wait 5m --end` closes every request, WebSocket connection and event stream that remains after five minutes
+  and reports how many were closed. Clients that connect again reach another server of the group.
 - If the application server closes a WebSocket connection and the client does not respond, the connection ends after ten seconds.
   `timeout half-closed 5s` changes this time.
 - A server stays paused until `jetgate resume`, including after a restart of jetgate or of the machine.
