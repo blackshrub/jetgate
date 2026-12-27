@@ -1,8 +1,11 @@
 //! Looks after the server while the workers serve: it hears signals and commands, takes over what has changed, and ends everything.
+mod apps;
 mod heir;
 
 use crate::{
-    CONNECTIONS, certificates, clock,
+    CONNECTIONS,
+    application::health,
+    certificates, clock,
     commands::{Place, Start},
     control::{self, Call, Control},
     doors::{Door, Doors},
@@ -189,6 +192,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         Ok(shared) => Box::leak(Box::new(shared)),
         Err(e) => fail(format_args!("the workers cannot be reached: {e}")),
     };
+    apps::remember(&place.path, &live.config);
     let live = Arc::new(live);
     numbers::note_configuration(true);
     let certificates = certificates::start(live.clone(), &base, None);
@@ -233,7 +237,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let mut trial = None;
     if let (Some(line), Some(gift)) = (line, gift) {
         older = gift.older;
-        older.push(Older { number: gift.from, generation: gift.generation.wrapping_sub(1), line, left: 0 });
+        older.push(Older::new(gift.from, gift.generation.wrapping_sub(1), line));
         trial = Some(Trial { from: gift.from, until: now + TRIAL });
     }
     let mut keeper = Keeper {
@@ -442,7 +446,8 @@ impl Keeper {
                 self.files.look(&self.live);
                 certificates::list(&self.live, clock::since_1970() / 1000)
             }
-            word if word.starts_with("purge ") => Ok(purge::by_name(&self.live.stores, word["purge ".len()..].trim())),
+            "apps" => self.apps(),
+            "apps json" => Ok(self.apps_json()),
             "restart" => return self.restart(call),
             word @ ("stop" | "quit") => {
                 let is_soon = word == "stop";
@@ -450,7 +455,15 @@ impl Keeper {
                 self.end(if is_soon { Some(SOON) } else { self.live.config.finish }, is_soon, &because);
                 return self.ending.iter_mut().for_each(|ending| ending.calls.extend(call.take()));
             }
-            word => Err(format!("This server is of version {} and does not know \"{word}\".\n", env!("CARGO_PKG_VERSION"))),
+            word => match word.split_once(' ') {
+                Some(("purge", page)) => Ok(purge::by_name(&self.live.stores, page.trim())),
+                Some(("pause", address)) => self.pause(address, false),
+                Some(("pause-anyway", address)) => self.pause(address, true),
+                Some(("resume", address)) => self.resume(address),
+                Some(("busy", address)) => self.busy(address),
+                Some(("well", address)) => self.is_well(address),
+                _ => Err(format!("This server is of version {} and does not know \"{word}\".\n", env!("CARGO_PKG_VERSION"))),
+            },
         };
         call.into_iter().for_each(|call| call.answer(&result));
     }
@@ -504,6 +517,7 @@ impl Keeper {
         }
         let _ = writeln!(said, "{} is in use as it is now: {}.", self.place.path.display(), self.about());
         self.compare(&old, &mut said);
+        self.forget_paused(&mut said);
         if self.program.is_other() {
             let _ = writeln!(said, "{NEWER}");
         }
@@ -590,6 +604,9 @@ impl Keeper {
         }
         for older in &self.older {
             let _ = writeln!(out, "\nProcess {}, the server before this one, still has {}.", older.number, count(older.left, "visitor"));
+        }
+        for address in health::paused().into_keys() {
+            let _ = writeln!(out, "\n{address} is paused. Send requests there again with: jetgate resume {address}");
         }
         if self.program.is_other() {
             let _ = writeln!(out, "\n{NEWER}");

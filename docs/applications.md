@@ -25,7 +25,74 @@ shop.example.com {
 
 If one of them does not answer, the visitor gets the answer of the next one, and jetgate leaves the first alone for 10 seconds. A request
 that changes something, such as a POST, is never sent twice, because it may have arrived. `backup` is for the one that only works when all
-others are gone.
+others are gone. With `pick`, the group says who gets the next request:
+
+```jetgate
+group shop {
+  10.0.0.5:8080 failures 3 pause 30s
+  10.0.0.6:8080
+  pick least-busy
+}
+
+shop.example.com {
+  app shop
+}
+```
+
+- Without it, they take turns. `pick random` is one of them by chance, and `pick by {client}` always the same one for the same visitor.
+- `failures 3 pause 30s` leaves an application alone for 30 seconds after three requests in a row without an answer.
+
+## Who is well
+
+An application can take connections and still be of no use, for example without its database. Most have an address that says how they are:
+
+```jetgate
+group shop {
+  10.0.0.5:8080
+  10.0.0.6:8080
+  check /health every 2s
+}
+
+shop.example.com {
+  app shop
+}
+```
+
+jetgate asks each of them for `/health` every 2 seconds. After two bad answers in a row nobody is sent there any more, and after two good
+ones it is back. If a request finds out first that nobody is there, this counts at once, and all workers know it.
+
+- A good answer has a status from 200 to 399. You can say it more exactly: `check /health status 200 204`.
+- `within 1s` is how long an answer may take, `fails 3 passes 1` how many it takes to change something, and `host shop.example.com` the
+  name in the question.
+- `check every 5s` without a path only opens a connection. This is for PHP-FPM, which does not speak HTTP.
+- When none of them is well, visitors still get to one. A bad answer may be better than none.
+
+## A new version of your application
+
+Run the new one next to the old one, with both in the group. Then say who gets the requests:
+
+```sh
+jetgate resume 10.0.0.6:8080 --wait 1m   # the new one, as soon as it is well
+jetgate pause 10.0.0.5:8080 --wait 5m    # the old one finishes what it has begun
+```
+
+After the second line, nobody uses the old one any more, and you can stop it. Both end with 0 only if it worked, so a script can rely on
+them.
+
+- WebSocket and downloads count too. `--wait 5m` gives them five minutes, and after that says how many are left.
+- It stays paused until you say `resume`, also when jetgate or the whole machine starts again.
+- The last one that can answer is only paused with `--force`. A typing mistake does not take your site down.
+- If no other application has the same port, the port is enough: `jetgate pause 8080`.
+
+`jetgate apps` shows all of them:
+
+```text
+  Application    Group  State     Requests
+  10.0.0.5:8080  shop   paused           3  for 12 seconds
+  10.0.0.6:8080  shop   well            41
+```
+
+It ends with 1 when a group has nobody who can answer. `jetgate apps --json` is for scripts.
 
 ## When a visitor is slow
 
@@ -115,6 +182,18 @@ example.com {
 | `hide X-Cache-Status` | A header of its answers that [stays inside](headers.md). | |
 | `replace old new once` | Another text in its answers. `off` ends those of the site. | |
 
+In a group:
+
+| In its block | What it does | Without it |
+| --- | --- | --- |
+| `10.0.0.5:8080 weight 2` | It gets twice as many requests as one with `weight 1`. | `weight 1` |
+| `10.0.0.5:8080 backup` | It only gets requests when no other one can answer. | |
+| `10.0.0.5:8080 down` | It gets none. For a while, `jetgate pause` is easier. | |
+| `10.0.0.5:8080 failures 3 pause 30s` | How many failures in a row it takes, and how long it is left alone then. | `failures 1 pause 10s` |
+| `pick least-busy` | Who gets the next request: also `turns`, `random`, and `by` with a value. | `turns` |
+| `keep 64 60s` | So many connections stay open for each worker, for so long. | `keep 64 60s` |
+| `check /health every 2s` | How jetgate finds out [who is well](#who-is-well). | requests find out |
+
 ## Coming from nginx
 
 jetgate reads `proxy_pass`, `upstream`, `proxy_next_upstream`, `proxy_ignore_client_abort`, `proxy_buffering`, `sub_filter` and what belongs
@@ -124,3 +203,18 @@ to them as they are. Two things are better here:
   comes at once, and only collects something when a visitor is slow. The sizes stay those of nginx: whole requests, and up to 1 GB of an
   answer.
 - nginx finds nothing in an answer that is compressed, and you have to take `Accept-Encoding` away yourself.
+
+`health_check` and `match` of NGINX Plus work too. A check looks at the status and not at the text, and `jetgate check` names the lines
+that say more.
+
+## Coming from HAProxy
+
+| HAProxy | jetgate |
+| --- | --- |
+| `server a 10.0.0.5:8080 check inter 2s fall 3 rise 2` | `10.0.0.5:8080`, and for the group `check every 2s fails 3 passes 2` |
+| `option httpchk GET /health` | the path behind `check` |
+| `http-check expect status 200` | `check /health status 200` |
+| `balance leastconn`, `balance source` | `pick least-busy`, `pick by {client}` |
+| `set server shop/a state maint` | `jetgate pause 10.0.0.5:8080` |
+| `set server shop/a state ready` | `jetgate resume 10.0.0.5:8080` |
+| `show stat` | `jetgate apps --json`, and [the numbers](metrics.md) |

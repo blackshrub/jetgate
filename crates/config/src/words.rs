@@ -287,7 +287,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Who gives the certificates, and whom to write to.",
     ),
     ("dns", Top, "dns 1.1.1.1", "Where names are looked up."),
-    ("group", Top, "group shop { 10.0.0.5:8080 }", "Gives a name to the addresses of an application."),
+    (
+        "group",
+        Top,
+        "group shop { 10.0.0.5:8080 }\ngroup shop { 10.0.0.5:8080 weight 2; 10.0.0.6:8080 backup; pick least-busy; keep 64 60s; check /health every 2s }",
+        "Gives a name to the addresses of an application. In its block, pick says who gets a request, keep how many connections stay open, \
+         and check how to find out who is well.",
+    ),
     ("map", Top, "map {mobile} from {header.user-agent} { ~*phone 1 }", "Gives a value for a value."),
     ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like."),
     ("cache-store", Top, "cache-store pictures 1GB", "Makes a cache of its own."),

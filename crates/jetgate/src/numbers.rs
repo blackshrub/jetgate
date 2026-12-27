@@ -206,8 +206,9 @@ pub struct OfMember {
     /// How it is at the moment, which is only written here when somebody asks.
     pub busy: u64,
     pub idle: u64,
-    /// Whether it gets requests. Nothing if the configuration has taken it out.
+    /// Whether it gets requests. Nothing if somebody has taken it out, be it in the configuration or with a command.
     pub is_up: Option<bool>,
+    pub is_paused: bool,
 }
 
 impl OfMember {
@@ -226,8 +227,9 @@ impl OfMember {
         self.failures.iter_mut().zip(other.failures).for_each(|(own, more)| *own += more);
         self.busy += other.busy;
         self.idle += other.idle;
-        // Each worker finds out for itself whether it is well.
+        // All workers know the same, but they are not asked at the same moment.
         self.is_up = self.is_up.into_iter().chain(other.is_up).reduce(|one, two| one && two);
+        self.is_paused |= other.is_paused;
     }
 }
 
@@ -495,7 +497,7 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 33] = [
+const NUMBERS: [Number; 34] = [
     ("jetgate_info", GAUGE, "The version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
     ("jetgate_workers", GAUGE, "Workers that serve visitors.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
@@ -590,9 +592,12 @@ const NUMBERS: [Number; 33] = [
     (
         "jetgate_application_up",
         GAUGE,
-        "0 for a while after an application has failed, otherwise 1. Meanwhile others get its requests, if there are any.",
+        "0 while an application is left out because it has failed, otherwise 1. Meanwhile others get its requests, if there are any.",
         |page, sum| page.members(sum, |own| own.is_up.map(u64::from)),
     ),
+    ("jetgate_application_paused", GAUGE, "1 for an application that gets no requests because of: jetgate pause", |page, sum| {
+        page.members(sum, |own| Some(own.is_paused.into()));
+    }),
     ("jetgate_certificate_expiry_timestamp_seconds", GAUGE, "When a certificate ends, in seconds since 1970.", |page, sum| {
         for (name, (until, _)) in &sum.certificates {
             until.iter().for_each(|until| page.line(&[("name", name)], until));

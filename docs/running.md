@@ -7,6 +7,7 @@ jetgate /etc/jetgate    # starts it
 jetgate reload          # takes over a changed configuration
 jetgate restart         # has a new version take over
 jetgate status          # says how it is
+jetgate apps            # says how the applications behind it are
 jetgate stop            # ends it
 ```
 

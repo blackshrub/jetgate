@@ -650,7 +650,6 @@ const MISSING: &[(&str, &str)] = &[
     ("stream", "only HTTP is passed on, not plain TCP and UDP"),
     ("upstream_conf", "the addresses of a group stand in the configuration"),
     ("uwsgi_pass", "uWSGI is reached over HTTP: start it with --http-socket and use \"app\""),
-    ("match", "an application is only left alone after failures, not asked beforehand"),
     ("status", "the numbers of the server are where a line \"metrics\" stands"),
 ];
 
@@ -685,7 +684,6 @@ const MODULES: &[(&str, &str)] = &[
     ("db_", "databases are not asked"),
     ("f4f", "old formats for videos are not made"),
     ("geoip", "countries of addresses are not known yet"),
-    ("health_check", "an application is only left alone after failures, not asked beforehand"),
     ("hls", "old formats for videos are not made"),
     ("image_filter", "pictures are not changed"),
     ("js_", "programs of modules do not run here"),
@@ -848,6 +846,9 @@ struct Translator<'a> {
     of_maps: HashSet<String>,
     /// Somebody takes pages out of a cache and has to know their keys.
     has_purge: bool,
+    /// The `match` blocks by their names, and for each upstream the `health_check` that asks it, with the lines around that.
+    matches: HashMap<String, &'a Line>,
+    checks: HashMap<String, (&'a Line, &'a [Line])>,
     /// These lines stand in a file of ours, where an application gets the usual headers without a line.
     is_piece: bool,
     first_by_chance: Vec<At>,
@@ -939,6 +940,17 @@ impl<'a> Translator<'a> {
     fn learn(&mut self, lines: &'a [Line]) {
         for line in lines {
             let made = match line.name() {
+                "match" if line.block.is_some() => {
+                    self.matches.extend(line.words.get(1).map(|name| (name.text.clone(), line)));
+                    None
+                }
+                "health_check" => {
+                    let who = lines.iter().find(|line| line.name().ends_with("_pass")).and_then(|line| line.words.get(1));
+                    let name = who.map(|who| who.text.split_once("://").map_or(&*who.text, |(_, rest)| rest));
+                    let name = name.and_then(|name| name.split('/').next());
+                    self.checks.extend(name.map(|name| (name.to_owned(), (line, lines))));
+                    None
+                }
                 "set" | "auth_request_set" => line.words.get(1),
                 "map" | "geo" | "split_clients" if line.block.is_some() => line.words.last(),
                 "upstream" => {
@@ -1243,7 +1255,56 @@ impl<'a> Translator<'a> {
             }
             Self::keep_remarks(line, before, &mut lines);
         }
+        if let Some((check, around)) = self.checks.get(&name.text).copied() {
+            lines.push(self.check(check, around));
+        }
         out.push(Line { block: Some(lines), ..make(line, "group", vec![name.clone()]) });
+    }
+
+    /// `health_check` stands where the group is used, and here it belongs to the group itself.
+    fn check(&mut self, line: &Line, around: &[Line]) -> Line {
+        let first = &line.words[0];
+        let find = |name: &str| option(line, name);
+        let mut words = Vec::new();
+        // In FastCGI, a connection has to be enough.
+        let is_http = around.iter().any(|line| line.name() == "proxy_pass");
+        if is_http {
+            words.push(word(first, find("uri").unwrap_or("/")));
+        }
+        for (own, theirs, usual) in [("every", "interval", "5s"), ("fails", "fails", "1"), ("passes", "passes", "1")] {
+            words.extend([word(first, own), word(first, find(theirs).unwrap_or(usual))]);
+        }
+        let host =
+            around.iter().find(|line| line.name() == "proxy_set_header" && line.words.get(1).is_some_and(|name| name.text == "Host"));
+        if let Some(name) = host.and_then(|line| line.words.get(2)).filter(|name| is_http && !name.text.contains('$')) {
+            words.extend([word(first, "host"), name.clone()]);
+        }
+        for more in &line.words[1..] {
+            match more.text.split_once('=').map_or(&*more.text, |(name, _)| name) {
+                "interval" | "fails" | "passes" | "uri" | "match" | "jitter" | "keepalive_time" => {}
+                "mandatory" | "persistent" => {
+                    self.note(more.at, format!("\"{}\" is not needed: the first check decides at once", more.text));
+                }
+                _ => self.wrong(more.at, format!("jetgate cannot do \"{}\" in a check", more.text), Fix::Here(String::new())),
+            }
+        }
+        let wanted = find("match").and_then(|name| self.matches.get(name).copied());
+        for wanted in wanted.iter().flat_map(|line| line.block.iter().flatten()) {
+            if wanted.name() != "status" || !is_http {
+                self.note(wanted.at(), format!("a check looks at the status only, and not at \"{}\"", wanted.name()));
+                continue;
+            }
+            let given = || wanted.words[1..].iter().filter_map(|word| load::statuses(&word.text));
+            let is_not = wanted.words.get(1).is_some_and(|word| word.text == "!");
+            let is_good = |status: u16| given().any(|(first, last)| (first..=last).contains(&status)) != is_not;
+            words.push(word(first, "status"));
+            let mut status = 100;
+            while let Some(from) = (status..600).find(|&status| is_good(status)) {
+                status = (from..600).find(|&status| !is_good(status)).unwrap_or(600);
+                words.push(word(first, if status == from + 1 { from.to_string() } else { format!("{from}-{}", status - 1) }));
+            }
+        }
+        make(line, "check", words)
     }
 
     /// `map {name} from VALUE {`
@@ -1403,6 +1464,7 @@ const TRANSLATED: &[&str] = &[
     "geo",
     "gzip",
     "gzip_types",
+    "health_check",
     "if",
     "index",
     "internal",
@@ -1474,7 +1536,7 @@ impl Translator<'_> {
             match name {
                 "internal" => out.push(make(line, "internal", Vec::new())),
                 "types" => self.types(line, out),
-                "server" | "events" | "stub_status" | "break" | "prometheus" => {}
+                "server" | "events" | "stub_status" | "break" | "prometheus" | "health_check" => {}
                 _ => self.other(line),
             }
             return;
@@ -1486,8 +1548,8 @@ impl Translator<'_> {
             // Read elsewhere.
             "server" | "location" | "listen" | "server_name" | "root" | "alias" | "try_files" | "stub_status" | "api" | "prometheus" => {}
             "set" | "if" | "rewrite" | "break" | "return" => {}
-            "upstream" | "map" | "geo" | "split_clients" | "log_format" | "limit_req_zone" | "limit_conn_zone" | "resolver"
-            | "acme_client" => {}
+            "upstream" | "map" | "geo" | "split_clients" | "log_format" | "limit_req_zone" | "limit_conn_zone" | "resolver" | "match"
+            | "health_check" | "acme_client" => {}
             // Certificates come by themselves.
             "acme_issuer" | "acme_certificate" => {}
             "ssl_certificate"
@@ -3092,6 +3154,36 @@ mod tests {
         let mut exact: Vec<_> = map.exact.keys().map(|key| String::from_utf8_lossy(key)).collect();
         exact.sort();
         assert_eq!((map.patterns.len(), exact.join(" ")), (2, ".example.org =e default ~x".to_owned()));
+    }
+
+    #[test]
+    fn checks_move_to_the_group() {
+        let checks = |lines: &str, location: &str| {
+            let (new, config) = good(&format!(
+                "{lines}
+                upstream shop {{ zone shop 64k; server 10.0.0.5:8080; }}
+                server {{ listen 80; server_name shop.test; location / {{ {location} }} }}"
+            ));
+            let line = new.lines().find(|line| line.trim_start().starts_with("check")).map(|line| line.trim().to_owned());
+            assert_eq!(line.is_some(), config.groups[0].check.is_some(), "{new}");
+            line.unwrap_or_default()
+        };
+        assert_eq!(checks("", "proxy_pass http://shop;"), "");
+        assert_eq!(checks("", "proxy_pass http://shop; health_check;"), "check / every 5s fails 1 passes 1");
+        let more = "proxy_pass http://shop; proxy_set_header Host shop.test; health_check uri=/up interval=10 fails=3 passes=2 jitter=1s;";
+        assert_eq!(checks("", more), "check /up every 10 fails 3 passes 2 host shop.test");
+        let good = "proxy_pass http://shop; proxy_set_header Host $host; health_check match=good;";
+        assert_eq!(checks("match good { status 200; }", good), "check / every 5s fails 1 passes 1 status 200");
+        assert_eq!(checks("match good { status 200-399 404; }", good), "check / every 5s fails 1 passes 1 status 200-399 404");
+        assert_eq!(checks("match good { status ! 500-599; }", good), "check / every 5s fails 1 passes 1 status 100-499");
+        // Nobody can ask for a path in FastCGI.
+        assert_eq!(checks("", "fastcgi_pass shop; health_check uri=/up;"), "check every 5s fails 1 passes 1");
+        let (new, problems, notes) = say("match good { status 200; body ~ fine; }
+            upstream shop { server 10.0.0.5:8080; }
+            server { listen 80; location / { proxy_pass http://shop; health_check match=good port=8081 mandatory; } }");
+        assert_eq!(problems, ["jetgate cannot do \"port=8081\" in a check"], "{new}");
+        assert!(notes.iter().any(|note| note.contains("looks at the status only, and not at \"body\"")), "{notes:?}");
+        assert!(notes.iter().any(|note| note.contains("\"mandatory\" is not needed")), "{notes:?}");
     }
 
     #[test]

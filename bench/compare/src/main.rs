@@ -6,7 +6,8 @@
 //! OLD and NEW are addresses with a port. PAGES is a file with one page in each line, such as https://example.org/about. Every host is
 //! asked over HTTP/1.1, HTTP/2 and HTTP/3: first with a new connection for its first page, as on a first visit, then for one page after
 //! the other on connections that stay open. Both servers are asked right after each other, and take turns in who goes first, so whatever
-//! else the machine does meets both.
+//! else the machine does meets both. Where they do not answer with the same status, or one of them says that this visitor has asked too
+//! often, neither time counts.
 mod visitor;
 
 use rustls::{ClientConfig, RootCertStore, client::Resumption, crypto::aws_lc_rs, pki_types::pem::PemObject};
@@ -29,6 +30,8 @@ use visitor::{Answer, Visitor};
 
 /// A new pair of connections after so many pages, so that nobody runs into a limit for a single visitor.
 const PAGES_PER_CONNECTION: usize = 20;
+/// The status for a visitor who has asked too often.
+const TOO_MANY: u16 = 429;
 /// Lines of an answer that say nothing about the page, or something else each time.
 const NOT_COMPARED: [&str; 11] = [
     "age",
@@ -57,8 +60,15 @@ struct Plan {
     tls: Arc<ClientConfig>,
 }
 
-/// What the servers took for the same page, in milliseconds.
-type Pair = [f64; 2];
+/// What a server took for a page, and how large it was on its way.
+#[derive(Clone, Copy, Default)]
+struct Took {
+    ms: f64,
+    sent: usize,
+}
+
+/// What both servers took for the same page.
+type Pair = [Took; 2];
 
 /// What came out for one host over one protocol.
 #[derive(Default)]
@@ -68,9 +78,17 @@ struct Outcome {
     /// What was not the same, for each page.
     differences: BTreeMap<String, Vec<String>>,
     same: usize,
-    /// Bytes of all bodies as they were sent, so made smaller or not.
-    sent: [usize; 2],
+    /// Pairs that do not count, because the answers were not of the same kind.
+    unequal: usize,
     errors: Vec<String>,
+}
+
+impl Outcome {
+    /// The bytes of all pages as a server sent them, so made smaller or not. Of each page, what it took on average.
+    fn sent(&self, server: usize) -> f64 {
+        let average = |pairs: &Vec<Pair>| pairs.iter().map(|pair| pair[server].sent as f64).sum::<f64>() / pairs.len() as f64;
+        self.next.values().map(average).sum()
+    }
 }
 
 fn stop(why: &str) -> ! {
@@ -172,10 +190,11 @@ impl Plan {
     fn compare(&self, host: &str, pages: &[String], protocol: u8) -> Outcome {
         let mut result = Outcome::default();
         let mut timed = Vec::new();
-        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        let took = |time: Duration, answer: &Answer| Took { ms: time.as_secs_f64() * 1000.0, sent: answer.body.len() };
+        let is_fair = |statuses: [u16; 2]| statuses[0] == statuses[1] && statuses[0] != TOO_MANY;
         // Once without a clock: what is the same, and everything that is only done once is done.
-        let from = self.address();
         for page in pages {
+            let from = self.address();
             let ask = |server| self.visit(server, protocol, host, from).and_then(|mut visitor| visitor.get(page));
             match (ask(0), ask(0), ask(1), ask(1)) {
                 (Ok(old), Ok(again), Ok(_), Ok(new)) => {
@@ -185,7 +204,6 @@ impl Plan {
                     }
                     if old.body.len().max(new.body.len()) <= self.largest {
                         timed.push(page);
-                        [&old, &new].iter().zip(&mut result.sent).for_each(|(answer, sent)| *sent += answer.body.len());
                     }
                 }
                 (Err(e), ..) | (_, Err(e), ..) => result.errors.push(format!("{page}: the old server: {e}")),
@@ -196,21 +214,23 @@ impl Plan {
             return result;
         }
         for round in 0..self.rounds {
-            let mut pair = [0.0; 2];
+            let (mut pair, mut statuses) = (Pair::default(), [0; 2]);
             let from = self.address();
             let mut went_well = true;
             for server in [round % 2, 1 - round % 2] {
                 let since = Instant::now();
                 match self.visit(server, protocol, host, from).and_then(|mut visitor| visitor.get(timed[0])) {
-                    Ok(_) => pair[server] = ms(since.elapsed()),
+                    Ok(answer) => (pair[server], statuses[server]) = (took(since.elapsed(), &answer), answer.status),
                     Err(e) => {
                         result.errors.push(format!("a first visit to the {} server: {e}", ["old", "new"][server]));
                         went_well = false;
                     }
                 }
             }
-            if went_well {
-                result.first.push(pair);
+            match went_well {
+                true if is_fair(statuses) => result.first.push(pair),
+                true => result.unequal += 1,
+                false => {}
             }
         }
         let mut asked = 0;
@@ -234,18 +254,19 @@ impl Plan {
                         }
                     }
                 };
-                let mut pair = [0.0; 2];
+                let (mut pair, mut statuses) = (Pair::default(), [0; 2]);
                 let mut fault = None;
                 for server in [round % 2, 1 - round % 2] {
                     match both[server].get(page) {
-                        Ok(answer) => pair[server] = ms(answer.whole),
+                        Ok(answer) => (pair[server], statuses[server]) = (took(answer.whole, &answer), answer.status),
                         Err(e) => {
                             fault = Some(format!("{page}, the {} server on a connection that stays open: {e}", ["old", "new"][server]))
                         }
                     }
                 }
                 match fault {
-                    None => result.next.entry(page.clone()).or_default().push(pair),
+                    None if is_fair(statuses) => result.next.entry(page.clone()).or_default().push(pair),
+                    None => result.unequal += 1,
                     // Every server may end a connection that stays open. The next page gets a new one.
                     Some(fault) => {
                         result.errors.push(fault);
@@ -260,14 +281,14 @@ impl Plan {
 
 /// The value that this share of them stays below.
 fn at(pairs: &[Pair], server: usize, share: f64) -> f64 {
-    let mut values: Vec<f64> = pairs.iter().map(|pair| pair[server]).collect();
+    let mut values: Vec<f64> = pairs.iter().map(|pair| pair[server].ms).collect();
     values.sort_by(f64::total_cmp);
     values.get(((values.len() as f64 * share) as usize).min(values.len().saturating_sub(1))).copied().unwrap_or(f64::NAN)
 }
 
 /// Whether the new one is faster, by how many of the pairs it wins. A coin would be this far off once in 700 tries.
 fn verdict(pairs: &[Pair]) -> &'static str {
-    let (wins, all) = (pairs.iter().filter(|pair| pair[1] < pair[0]).count() as f64, pairs.len() as f64);
+    let (wins, all) = (pairs.iter().filter(|pair| pair[1].ms < pair[0].ms).count() as f64, pairs.len() as f64);
     match (wins - all / 2.0) / (all / 4.0).sqrt() {
         z if z >= 3.0 => "faster",
         z if z <= -3.0 => "SLOWER",
@@ -339,9 +360,9 @@ fn main() {
                         let next: Vec<Pair> = result.next.values().flatten().copied().collect();
                         let show = |old: f64, new: f64| format!("{old:8.2} {new:8.2} {:>3.0}%", 100.0 * new / old);
                         let both = |pairs: &[Pair], share| show(at(pairs, 0, share), at(pairs, 1, share));
-                        let [old, new] = result.sent.map(|bytes| bytes as f64 / 1024.0);
+                        let [old, new] = [0, 1].map(|server| result.sent(server) / 1024.0);
                         let mut lines = format!(
-                            "{host:32} {protocol:>4} {:>5} {} {} {} {}  {} same, {} not, {} faults; {} / {}\n",
+                            "{host:32} {protocol:>4} {:>5} {} {} {} {}  {} same, {} not, {} faults, {} left out; {} / {}\n",
                             pages.len(),
                             both(&result.first, 0.5),
                             both(&next, 0.5),
@@ -350,6 +371,7 @@ fn main() {
                             result.same,
                             result.differences.len(),
                             result.errors.len(),
+                            result.unequal,
                             verdict(&result.first),
                             verdict(&next),
                         );
@@ -358,14 +380,11 @@ fn main() {
                             found.iter().for_each(|what| _ = writeln!(tables[1], "{host}\t{protocol}\t{page}\t{what}"));
                         }
                         result.errors.iter().for_each(|what| _ = writeln!(tables[1], "{host}\t{protocol}\t-\tFAULT {what}"));
-                        result
-                            .first
-                            .iter()
-                            .for_each(|[old, new]| _ = writeln!(tables[0], "{host}\t{protocol}\tfirst\t{}\t{old:.3}\t{new:.3}", pages[0]));
-                        for (page, pairs) in &result.next {
-                            pairs
-                                .iter()
-                                .for_each(|[old, new]| _ = writeln!(tables[0], "{host}\t{protocol}\tnext\t{page}\t{old:.3}\t{new:.3}"));
+                        let first = result.first.iter().map(|pair| ("first", &pages[0], pair));
+                        let next = result.next.iter().flat_map(|(page, pairs)| pairs.iter().map(move |pair| ("next", page, pair)));
+                        for (kind, page, [old, new]) in first.chain(next) {
+                            let (ms, sent) = (format_args!("{:.3}\t{:.3}", old.ms, new.ms), format_args!("{}\t{}", old.sent, new.sent));
+                            let _ = writeln!(tables[0], "{host}\t{protocol}\t{kind}\t{page}\t{ms}\t{sent}");
                         }
                         if raw.is_none() {
                             result.errors.iter().take(3).for_each(|what| _ = writeln!(lines, "    fault: {what}"));

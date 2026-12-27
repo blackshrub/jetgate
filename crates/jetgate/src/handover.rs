@@ -12,6 +12,7 @@
 //! Until the new one is well, the old one can go on at once. After that, it only finishes what it has begun, and hears `reopen` and `stop`.
 use crate::{doors::Doors, server::Shared};
 use std::{
+    collections::BTreeMap,
     env,
     ffi::{OsStr, OsString},
     fs::{self, File},
@@ -225,6 +226,14 @@ pub struct Older {
     pub line: Line,
     /// How many visitors it has said to have.
     pub left: usize,
+    /// How many requests are still under way there for the applications that are paused.
+    pub busy: BTreeMap<String, u32>,
+}
+
+impl Older {
+    pub fn new(number: u32, generation: u8, line: Line) -> Self {
+        Self { number, generation, line, left: 0, busy: BTreeMap::new() }
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -282,7 +291,7 @@ impl Gift {
             }
             let known = if let Some((number, generation)) = text.strip_prefix("older ").and_then(|rest| rest.split_once(' ')) {
                 let line = message.sockets.pop().map(Line::given);
-                let read = |line| Some(Older { number: number.parse().ok()?, generation: generation.parse().ok()?, line, left: 0 });
+                let read = |line| Some(Older::new(number.parse().ok()?, generation.parse().ok()?, line));
                 line.and_then(read).map(|one| older.push(one))
             } else {
                 doors.accept(message)

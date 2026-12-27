@@ -25,6 +25,11 @@ use tls::rustls::{RootCertStore, pki_types::CertificateDer};
 /// Where the server keeps what it has to know after a restart, if nobody says it.
 const STATE: &str = "/var/lib/jetgate";
 
+/// The folder for what the server has to know after a restart.
+pub fn state() -> PathBuf {
+    env::var_os("JETGATE_STATE").filter(|state| !state.is_empty()).map_or_else(|| STATE.into(), PathBuf::from)
+}
+
 /// One certificate that is wanted, and what has become of it.
 struct Order {
     wanted: Wanted,
@@ -98,7 +103,7 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
     }
     let wanted: Vec<_> = keeper.orders.iter().map(|order| order.wanted.clone()).collect();
     let answers = keeper.live.ports.answers.clone();
-    let state = env::var_os("JETGATE_STATE").filter(|state| !state.is_empty()).map_or_else(|| STATE.into(), PathBuf::from);
+    let state = state();
     let folder = path::absolute(state.join("certificates")).unwrap_or_else(|_| state.join("certificates"));
     let roots = roots();
     let settings =

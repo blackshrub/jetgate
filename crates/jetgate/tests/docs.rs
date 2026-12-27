@@ -95,6 +95,13 @@ impl Folder {
         problems
     }
 
+    /// Loads one line in the block of a group.
+    fn check_line_of_group(&self, place: &str, line: &str) {
+        let config = format!("group shop {{\n10.0.0.9:80\n{line}\n}}\nhttp://example.org {{\nrules off\napp shop\n}}\n");
+        let problems = self.problems("jetgate", &config);
+        assert!(problems.is_empty(), "{place}: {line}: {problems:?}");
+    }
+
     /// Loads one line, at the top of a configuration or in a site.
     fn check_line(&self, place: &str, line: &str) {
         // Without the OWASP rules, it is much quicker.
@@ -148,20 +155,23 @@ fn every_line_in_a_table_works() {
     let mut all = Vec::new();
     let pages = pages();
     for (page, text) in &pages {
-        let mut is_table_of_lines = false;
+        let mut title = None;
         for (number, line) in text.lines().enumerate() {
             let Some(row) = line.strip_prefix("| ") else {
-                is_table_of_lines = false;
+                title = None;
                 continue;
             };
             let first = row.split(" | ").next().unwrap();
-            is_table_of_lines |= first == "Line";
-            for code in codes(first).into_iter().filter(|_| is_table_of_lines) {
-                all.push((format!("{page}:{}", number + 1), code));
+            let title = *title.get_or_insert(first);
+            for code in codes(first).into_iter().filter(|_| matches!(title, "Line" | "In its block")) {
+                all.push((format!("{page}:{}", number + 1), code, title == "Line"));
             }
         }
     }
-    side_by_side(&all, |(place, line)| folder.check_line(place, line));
+    side_by_side(&all, |(place, line, is_of_site)| match is_of_site {
+        true => folder.check_line(place, line),
+        false => folder.check_line_of_group(place, line),
+    });
     assert!(all.len() > 30, "{} lines", all.len());
 }
 

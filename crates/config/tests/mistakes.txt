@@ -611,6 +611,162 @@ jetgate.conf:2:7: there is a group "shop" already, so nobody knows which one is 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a check with a word that is not one
+group shop {
+    10.0.0.5:8080
+    check /health evry 2s
+}
+example.com app shop
+---
+jetgate.conf:3:19: "evry" does not belong to a check
+  3 |     check /health evry 2s
+    |                   ^^^^
+  Write this instead:
+    |     check /health every 2s
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a check with a path that is none
+group shop {
+    10.0.0.5:8080
+    check health every 2s
+}
+example.com app shop
+---
+jetgate.conf:3:11: "health" does not belong to a check
+  3 |     check health every 2s
+    |           ^^^^^^
+  Behind "check" there may be a path, and then in any order: every 2s, within 2s, status 200 204, host example.com, fails 2, passes 2.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a check with a time that is none
+group shop {
+    10.0.0.5:8080
+    check /health every often
+}
+example.com app shop
+---
+jetgate.conf:3:19: "every" needs a time behind it, such as 2s
+  3 |     check /health every often
+    |                   ^^^^^
+  For example: check /health every 2s within 1s status 200
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a check with a status and no path
+group shop {
+    10.0.0.5:8080
+    check status 200
+}
+example.com app shop
+---
+jetgate.conf:3:5: without a path, a check only opens a connection. There is no name in that, and no status
+  3 |     check status 200
+    |     ^^^^^
+  Write this instead:
+    |     check /health status 200
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a check in HTTP for an application that speaks FastCGI
+group php {
+    127.0.0.1:9000
+    check /health
+}
+example.com {
+    files /var/www
+    php php
+}
+---
+jetgate.conf:7:5: this group is checked with "/health", which is a question in HTTP, and here it is asked in FastCGI
+  7 |     php php
+    |     ^^^
+  Write "check" without a path in the group. A connection is enough then.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== nginx: a check that looks into the body
+match fine {
+    status 200;
+    body ~ "all is well";
+}
+upstream shop {
+    server 10.0.0.5:8080;
+}
+server {
+    listen 80;
+    location / {
+        proxy_pass http://shop;
+        health_check match=fine port=8081;
+    }
+}
+---
+nginx.conf:12:33: jetgate cannot do "port=8081" in a check
+  12 |         health_check match=fine port=8081;
+     |                                 ^^^^^^^^^
+  Write this instead:
+     |         health_check match=fine;
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check nginx.conf
+
+Good to know:
+  nginx.conf:3: a check looks at the status only, and not at "body"
+
+=== a block behind the answer of a site
+example.com files /var/www {
+    deny all
+}
+---
+jetgate.conf:1:13: "files" has no block of its own, so nobody would read what stands in it
+  1 | example.com files /var/www {
+    |             ^^^^^
+  Write this instead:
+    | example.com {
+    |     files /var/www
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a block behind the answer for a path
+example.com {
+    files /var/www
+    /api/* app 127.0.0.1:3000 {
+        header X-Api yes
+    }
+}
+---
+jetgate.conf:3:12: "app" has no block of its own, so nobody would read what stands in it
+  3 |     /api/* app 127.0.0.1:3000 {
+    |            ^^^
+  Write this instead:
+    |     /api/* {
+    |         app 127.0.0.1:3000
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a block behind a line that has none
+example.com {
+    app 127.0.0.1:3000 {
+        allow 10.0.0.0/8
+    }
+}
+---
+jetgate.conf:2:5: "app" has no block of its own, so nobody would read what stands in it
+  2 |     app 127.0.0.1:3000 {
+    |     ^^^
+  Write only this here, and the lines of its block below it: app 127.0.0.1:3000
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a list without a comma
 example.com {
     app 10.0.0.5:8080 10.0.0.6:8080

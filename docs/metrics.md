@@ -101,7 +101,8 @@ groups:
 | `jetgate_application_answer_seconds` | histogram | `application`, `member` | Time from the moment an application has the request to the head of its answer. |
 | `jetgate_application_busy` | gauge | `application`, `member` | Requests that an application is working on. |
 | `jetgate_application_idle_connections` | gauge | `application`, `member` | Open connections to an application that wait for a request. |
-| `jetgate_application_up` | gauge | `application`, `member` | 0 for a while after an application has failed, otherwise 1. Meanwhile others get its requests, if there are any. |
+| `jetgate_application_up` | gauge | `application`, `member` | 0 while an application is left out because it has failed, otherwise 1. Meanwhile others get its requests, if there are any. |
+| `jetgate_application_paused` | gauge | `application`, `member` | 1 for an application that gets no requests because of: jetgate pause |
 | `jetgate_certificate_expiry_timestamp_seconds` | gauge | `name` | When a certificate ends, in seconds since 1970. |
 | `jetgate_certificate_trouble` | gauge | `name` | 1 if something is wrong with a certificate. See what with: jetgate certificates |
 | `process_cpu_seconds_total` | counter | | Time on a processor. |

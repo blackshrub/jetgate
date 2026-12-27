@@ -1,5 +1,6 @@
 //! Takes new connections, and gives each to the worker that has the fewest.
 use crate::{
+    application::check,
     clock,
     doors::{Door, Ear, Ways},
     http1, http2, http3,
@@ -105,6 +106,7 @@ pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Opti
         if number == 0 {
             here().spawn(tidy_stores());
         }
+        look_after_applications();
         ready();
         Ok(())
     })
@@ -120,6 +122,13 @@ fn listen(ears: Vec<Ear>) {
         if let Some(socket) = datagrams {
             with_worker_mut(|worker| worker.take_datagrams(socket, ways, door, place));
         }
+    }
+}
+
+/// Asks applications whether they are well, for the configuration that holds now.
+fn look_after_applications() {
+    if let Some((setup, number, workers)) = with_worker(|worker| (worker.setup.clone(), worker.number, worker.shared.loads.len())) {
+        check::start(&setup, number, workers);
     }
 }
 
@@ -146,8 +155,16 @@ pub fn let_go(name: &str) {
     let Some(shared) = with_worker(|worker| worker.shared) else { return };
     for load in &shared.loads {
         let name = name.to_owned();
-        load.mail.put(move || _ = with_worker(|worker| worker.setup.let_go(&name)));
+        load.mail.put(move || let_go_here(&name));
     }
+}
+
+/// The same in this worker only, also where somebody still gets an answer from the configuration before.
+pub fn let_go_here(name: &str) {
+    with_worker(|worker| {
+        worker.setup.let_go(name);
+        worker.old.iter().filter_map(Weak::upgrade).for_each(|old| old.let_go(name));
+    });
 }
 
 /// The configuration that holds from now on.
@@ -296,6 +313,7 @@ fn change(live: Arc<Live>) {
         worker.old.push(Rc::downgrade(&old));
         worker.renew_endpoints();
     });
+    look_after_applications();
     if is_less {
         here().wake_all();
     }

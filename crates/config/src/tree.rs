@@ -158,6 +158,8 @@ impl Sources {
                 if line.len() > 160 {
                     return ("Write this instead of the marked text:".to_owned(), text.clone());
                 }
+                // The space before a word goes with it.
+                let before = if text.is_empty() { before.trim_end() } else { before };
                 ("Write this instead:".to_owned(), format!("{before}{text}{after}").trim().to_owned())
             }
         }

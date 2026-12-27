@@ -352,6 +352,23 @@ impl Loader {
         true
     }
 
+    /// Whether a line has a block that nobody would ever read. `title` is the line of the site or block it stands in.
+    fn has_lost_block(&mut self, line: &Line, title: &Line) -> bool {
+        let known = examples(line.name());
+        if line.block.is_none() || known.is_empty() || known.contains(" { ") {
+            return false;
+        }
+        let (at, own) = (line.at(), as_written(&line.words, false));
+        let head: Vec<Word> = title.words.iter().take_while(|word| word.at != at).cloned().collect();
+        let is_short = !head.is_empty() && (title.at().file, title.at().line) == (at.file, at.line);
+        let fix = match is_short {
+            true => Fix::Line(format!("{}\n    {own}", as_written(&head, true))),
+            false => Fix::Do(format!("Write only this here, and the lines of its block below it: {own}")),
+        };
+        self.wrong(at, format!("\"{}\" has no block of its own, so nobody would read what stands in it", line.name()), fix);
+        true
+    }
+
     /// Looks for the line that was probably meant, with as much as possible of what is there, and says which word is to
     /// change. Every one is read before it is offered, so it is right.
     fn right(&self, line: &Line, wrong: Option<&Word>, what: &str) -> (Option<At>, Fix) {
@@ -585,7 +602,7 @@ impl Loader {
     }
 
     fn top(&mut self, line: &Line, base: &mut Base) {
-        if self.has_too_many(line) {
+        if self.has_too_many(line) || self.has_lost_block(line, &Line::default()) {
             return;
         }
         let words = &line.words[1..];
@@ -744,8 +761,7 @@ impl Loader {
     }
 
     fn group(&mut self, line: &Line, name: &Word) {
-        let mut group =
-            Group { name: name.text.clone(), members: Vec::new(), pick: Pick::Turns, keep: KEEP, keep_time: Duration::from_secs(60) };
+        let mut group = Group { name: name.text.clone(), keep: KEEP, keep_time: Duration::from_secs(60), ..Group::default() };
         for line in line.block.iter().flatten() {
             match (line.name(), line.words.get(1)) {
                 ("pick", Some(word)) => {
@@ -769,6 +785,7 @@ impl Loader {
                         return self.wrong(line.at(), text, Fix::Line("keep 64 60s".to_owned()));
                     }
                 },
+                ("check", _) => group.check = self.check(line),
                 _ => group.members.extend(self.member(&line.words, None)),
             }
         }
@@ -781,6 +798,62 @@ impl Loader {
             return self.wrong(name.at, text, Fix::Here(format!("{}-2", name.text)));
         }
         self.config.groups.push(group);
+    }
+
+    /// Reads how the server finds out whether the members of a group are well.
+    fn check(&mut self, line: &Line) -> Option<Check> {
+        let usual = Duration::from_secs(2);
+        let mut check = Check { path: None, every: usual, within: Duration::ZERO, statuses: Vec::new(), host: None, fails: 2, passes: 2 };
+        let mut words = line.words[1..].iter().peekable();
+        check.path = words.next_if(|word| word.text.starts_with('/')).map(|word| word.text.clone());
+        while let Some(word) = words.next() {
+            let time = |next: Option<&Word>| time(&next?.text).filter(|time| !time.is_zero());
+            let number = |next: Option<&Word>| next?.text.parse().ok().filter(|&number| number > 0);
+            let what = match &*word.text {
+                "every" | "within" => "a time behind it, such as 2s",
+                "fails" | "passes" => "a number behind it, such as 2",
+                "host" => "a name behind it, such as example.com",
+                "status" => "a number behind it, such as 200 or 200-299",
+                other => {
+                    let near = nearest(other, ["every", "within", "status", "host", "fails", "passes"]);
+                    let all = "Behind \"check\" there may be a path, and then in any order: every 2s, within 2s, status 200 204, \
+                               host example.com, fails 2, passes 2.";
+                    self.wrong(word.at, format!("\"{other}\" does not belong to a check"), near_or(near, Fix::Do(all.to_owned())));
+                    return None;
+                }
+            };
+            let found = match &*word.text {
+                "every" => time(words.next()).map(|time| check.every = time),
+                "within" => time(words.next()).map(|time| check.within = time),
+                "fails" => number(words.next()).map(|number| check.fails = number),
+                "passes" => number(words.next()).map(|number| check.passes = number),
+                "host" => words.next().map(|name| check.host = Some(name.text.clone())),
+                _ => {
+                    let before = check.statuses.len();
+                    while let Some(good) = words.peek().and_then(|word| statuses(&word.text)) {
+                        check.statuses.push(good);
+                        words.next();
+                    }
+                    (check.statuses.len() > before).then_some(())
+                }
+            };
+            if found.is_none() {
+                let example = "For example: check /health every 2s within 1s status 200";
+                self.wrong(word.at, format!("\"{}\" needs {what}", word.text), Fix::Do(example.to_owned()));
+                return None;
+            }
+        }
+        if check.within.is_zero() {
+            check.within = check.every;
+        }
+        if check.path.is_none() && (check.host.is_some() || !check.statuses.is_empty()) {
+            let text = "without a path, a check only opens a connection. There is no name in that, and no status";
+            let mut right = line.words.clone();
+            right.insert(1, Word { text: "/health".to_owned(), ..Word::default() });
+            self.wrong(line.at(), text, Fix::Line(as_written(&right, false)));
+            return None;
+        }
+        Some(check)
     }
 
     /// Reads where requests go. Returns it, whether TLS is spoken there, and the path after the address.
@@ -825,7 +898,7 @@ impl Loader {
             }
             members.push(self.member(&words, port)?);
         }
-        let group = Group { name: host.text, members, pick: Pick::Turns, keep: KEEP, keep_time: Duration::from_secs(60) };
+        let group = Group { name: host.text, members, keep: KEEP, keep_time: Duration::from_secs(60), ..Group::default() };
         let same = self.config.groups.iter().position(|known| known.name == group.name && known.members == group.members);
         let number = same.unwrap_or(self.config.groups.len());
         if same.is_none() {
@@ -1239,7 +1312,7 @@ impl Loader {
                 blocks.extend(heads.into_iter().map(|head| (head, line.clone(), inner.clone())));
                 continue;
             }
-            if self.has_too_many(line) {
+            if self.has_too_many(line) || self.has_lost_block(line, title) {
                 continue;
             }
             let problems = self.problems.len();
@@ -2301,6 +2374,14 @@ impl Loader {
                     return self.needs(line, None, "an address or a socket");
                 }
                 let (to, _, _) = self.target(line, words)?;
+                if let To::Group(number) = to
+                    && let Some(path) = self.config.groups[number].check.as_ref().and_then(|check| check.path.clone())
+                {
+                    let text =
+                        format!("this group is checked with \"{path}\", which is a question in HTTP, and here it is asked in FastCGI");
+                    let cure = "Write \"check\" without a path in the group. A connection is enough then.";
+                    self.wrong(line.at(), text, Fix::Do(cure.to_owned()));
+                }
                 let is_php = line.name() == "php";
                 let mut fcgi = Fcgi::default();
                 if is_php {
@@ -2396,6 +2477,9 @@ impl Loader {
                 let mut steps = Vec::new();
                 let mut others = Vec::new();
                 for line in lines {
+                    if self.has_too_many(line) || self.has_lost_block(line, title) {
+                        continue;
+                    }
                     if matches!(line.name(), "redirect" | "respond") {
                         steps.extend(self.respond(line).map(Step::Respond));
                     } else if let Some(step) = self.step(line, own, title, draft) {
@@ -2536,6 +2620,12 @@ const ALL: Net = Net { address: IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), bit
 
 fn status(text: &str) -> Option<u16> {
     text.parse().ok().filter(|status| text.len() == 3 && (100..600).contains(status))
+}
+
+/// `200`, or all from one to another: `200-299`.
+pub(crate) fn statuses(text: &str) -> Option<(u16, u16)> {
+    let (first, last) = text.split_once('-').unwrap_or((text, text));
+    Some((status(first)?, status(last)?)).filter(|(first, last)| first <= last)
 }
 
 /// Whether this can be the name of a header.
@@ -2809,6 +2899,31 @@ mod tests {
         let config = good("localhost { files /var/www; app :3000; /api/* app :4000 }");
         let api = config.sites[0].find(b"/api/x");
         assert!(matches!(api.answer, Answer::App(_)) && api.settings.tries.is_none(), "files do not come before another application");
+    }
+
+    #[test]
+    fn a_group_finds_out_who_is_well() {
+        let check = |line: &str| {
+            let config = good(&format!("group shop {{\n10.0.0.5:8080\n{line}\n}}\nexample.com app shop"));
+            config.groups[0].check.clone()
+        };
+        let seconds = Duration::from_secs;
+        assert_eq!(check(""), None);
+        let usual = Check { path: None, every: seconds(2), within: seconds(2), statuses: vec![], host: None, fails: 2, passes: 2 };
+        assert_eq!(check("check"), Some(usual.clone()));
+        assert_eq!(check("check /health"), Some(Check { path: Some("/health".into()), ..usual.clone() }));
+        let slower = Check { path: Some("/health".into()), every: seconds(10), within: seconds(10), ..usual.clone() };
+        assert_eq!(check("check /health every 10s"), Some(slower.clone()));
+        let all = Check { within: seconds(1), statuses: vec![(200, 200), (301, 399)], fails: 3, passes: 1, ..slower };
+        assert_eq!(
+            check("check /health status 200 301-399 host shop.test passes 1 within 1s fails 3 every 10s"),
+            Some(Check { host: Some("shop.test".into()), ..all })
+        );
+        // A script in FastCGI cannot be asked for a path, and a connection is enough.
+        let text = |line: &str| format!("group php {{\n127.0.0.1:9000\n{line}\n}}\nexample.com {{\nfiles /var/www\nphp php\n}}");
+        assert_eq!(good(&text("check every 5s")).groups[0].check, Some(Check { every: seconds(5), within: seconds(5), ..usual }));
+        let refused = read(&text("check /health")).err().unwrap();
+        assert!(refused.contains("a question in HTTP"), "{refused}");
     }
 
     #[test]

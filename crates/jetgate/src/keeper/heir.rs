@@ -1,13 +1,15 @@
 //! What the keeper does when another server takes the place of this one, and what it does as that other one.
 use super::{Ending, Keeper, SOON, Trial};
 use crate::{
+    application::health,
     certificates,
     control::{Call, Control},
-    handover::{self, Gift, LANGUAGE, Line, Said},
+    handover::{self, Gift, LANGUAGE, Line, Older, Said},
     systemd,
 };
 use config::report::count;
 use std::{
+    collections::BTreeMap,
     io, ptr,
     time::{Duration, Instant},
 };
@@ -33,7 +35,7 @@ pub(super) enum Stage {
 
 /// The server that takes the place of this one.
 pub(super) struct Heir {
-    line: Line,
+    pub line: Line,
     pub number: u32,
     pub stage: Stage,
     version: String,
@@ -48,6 +50,8 @@ pub(super) struct Heir {
     pub has_to_reopen: bool,
     /// How many visitors it knows to be left here.
     told: usize,
+    /// How many requests it knows to be under way here for each application that is paused.
+    pub told_busy: BTreeMap<String, u32>,
 }
 
 /// Has a process hear a signal that this one has got.
@@ -113,6 +117,7 @@ impl Keeper {
                     news: String::new(),
                     has_to_reopen: false,
                     told: 0,
+                    told_busy: BTreeMap::new(),
                 });
             }
             Err(e) => {
@@ -155,6 +160,7 @@ impl Keeper {
                 heir.told = left;
             }
         }
+        self.tell_busy();
     }
 
     fn follow(&mut self, text: &str) {
@@ -178,9 +184,11 @@ impl Keeper {
             // It hears commands from now on, or another one has taken over from it.
             ("now", _) => {
                 heir.number = rest.parse().unwrap_or(heir.number);
+                heir.told_busy.clear();
                 heir.calls.drain(..).for_each(|call| call.answer(&Ok(heir.news.clone())));
             }
             ("reopen", _) => _ = self.reopen(),
+            ("pause" | "resume", _) => self.follow_pause(rest, word == "pause"),
             ("stop", _) => self.end(Some(SOON), true, "the server after it ends too"),
             _ => {}
         }
@@ -201,6 +209,8 @@ impl Keeper {
         if heir.has_to_reopen {
             let _ = heir.line.say("reopen");
         }
+        // It has read about these when it started, and since then there may have been others.
+        let _ = heir.line.say(&format!("paused\n{}", health::list()));
         let mut text = heir.said.take().map_or(String::new(), Said::read);
         text += &format!("jetgate {} has taken over as process {}.\n", heir.version, heir.number);
         eprint!("{text}");
@@ -273,7 +283,7 @@ impl Keeper {
     pub(super) fn settle(&mut self) {
         let Some(Trial { from, .. }) = self.trial.take() else { return };
         self.doors.sweep();
-        if let Some(older) = self.older.iter().find(|older| older.number == from)
+        if let Some(older) = self.older.iter_mut().find(|older| older.number == from)
             && older.line.say("well").is_ok()
         {
             // Whoever watches over the servers hears this one only after that.
@@ -281,6 +291,7 @@ impl Keeper {
                 if message.text == "main" {
                     break;
                 }
+                note(older, &message.text);
             }
         }
         self.is_main = true;
@@ -302,9 +313,7 @@ impl Keeper {
         for older in &mut self.older {
             loop {
                 match older.line.hear_now() {
-                    Ok(Some(message)) => {
-                        older.left = message.text.strip_prefix("left ").and_then(|left| left.parse().ok()).unwrap_or(older.left);
-                    }
+                    Ok(Some(message)) => note(older, &message.text),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     _ => {
                         gone.push((older.number, older.generation));
@@ -325,6 +334,19 @@ impl Keeper {
 
     pub(super) fn tell_older(&self, what: &str) {
         self.older.iter().for_each(|older| _ = older.line.say_now(what));
+    }
+}
+
+/// What a server before this one says. An address may have spaces in it, if it is a path.
+fn note(older: &mut Older, text: &str) {
+    if let Some(list) = text.strip_prefix("paused\n") {
+        return health::take_list(list);
+    }
+    let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
+    match (word, rest.rsplit_once(' ')) {
+        ("left", _) => older.left = rest.parse().unwrap_or(older.left),
+        ("busy", Some((address, busy))) => _ = busy.parse().map(|busy| older.busy.insert(address.to_owned(), busy)),
+        _ => {}
     }
 }
 

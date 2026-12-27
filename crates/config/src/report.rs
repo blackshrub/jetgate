@@ -149,6 +149,20 @@ pub fn count(number: usize, one: &str) -> String {
     if number == 1 { format!("1 {one}") } else { format!("{number} {one}s") }
 }
 
+/// A text as JSON has it.
+pub fn quoted(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => out.extend(['\\', c]),
+            c if c < ' ' => _ = write!(out, "\\u{:04x}", u32::from(c)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 impl Checked {
     fn new() -> Self {
         Self { sources: Sources::default(), kind: Kind::Own, lines: Vec::new(), problems: Vec::new(), notes: Vec::new(), config: None }
@@ -301,28 +315,16 @@ impl Checked {
 
     /// For editors and scripts.
     pub fn json(&self) -> String {
-        let text = |text: &str| {
-            let mut out = String::from("\"");
-            for c in text.chars() {
-                match c {
-                    '"' | '\\' => out.extend(['\\', c]),
-                    c if c < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
-                    c => out.push(c),
-                }
-            }
-            out.push('"');
-            out
-        };
         let one = |problem: &Problem| {
             let at = problem.at;
-            let file = text(&self.sources.path(at.file).display().to_string());
+            let file = quoted(&self.sources.path(at.file).display().to_string());
             let (todo, right) = self.sources.advice(problem);
             let (line, column, length) = (at.line, at.column + 1, at.length);
             format!(
                 "{{\"file\":{file},\"line\":{line},\"column\":{column},\"length\":{length},\"text\":{},\"todo\":{},\"right\":{}}}",
-                text(&problem.text),
-                text(&todo),
-                text(&right)
+                quoted(&problem.text),
+                quoted(&todo),
+                quoted(&right)
             )
         };
         let list = |all: &[Problem]| all.iter().map(one).collect::<Vec<_>>().join(",");

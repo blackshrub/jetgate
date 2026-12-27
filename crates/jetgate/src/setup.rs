@@ -140,9 +140,14 @@ fn comes_later(value: &Value) -> bool {
     matches!(value, Value::Answer(_) | Value::AppHeader(_) | Value::AppStatus | Value::AppSize | Value::Status | Value::Map(_))
 }
 
-/// Whether a value is the same for everybody who asks for the same address.
-fn is_of_address(value: &Value) -> bool {
+/// Whether a value is the same for everybody who asks for the same address. A map is, if it looks at nothing else and says nothing else.
+/// It may name other maps, `depth` of them behind each other.
+fn is_of_address(value: &Value, maps: &[model::Map], depth: usize) -> bool {
     use Value::*;
+    if let Map(number) = value {
+        let texts = maps.get(*number).into_iter().flat_map(|map| [&map.from, &map.other].into_iter().chain(&map.values));
+        return depth > 0 && texts.flat_map(Text::values).all(|value| is_of_address(value, maps, depth - 1));
+    }
     let is_of_request = matches!(value, Host | Path | Uri | Query | MarkedQuery | Mark | Method | Scheme | Https | Protocol | Field(_));
     is_of_request
         || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root | RealRoot | App | AppPort)
@@ -237,7 +242,7 @@ impl Ready {
         let is_told = |(name, _): &(String, Text)| name.eq_ignore_ascii_case(CODINGS);
         let one_coding = ready.replaced.has(CODINGS.as_bytes()) && !ready.added_filled.iter().any(is_told);
         ready.cache = keeping(&settings.cache, one_coding);
-        ready.keeps_personal = settings.cache.key.iter().flat_map(Text::values).any(|value| !is_of_address(value));
+        ready.keeps_personal = settings.cache.key.iter().flat_map(Text::values).any(|value| !is_of_address(value, &config.maps, 4));
         let left_out = if ready.cache.is_some() { &settings.cache.leave_out[..] } else { &[] };
         let later = later.into_iter().chain(left_out.iter().flat_map(Text::values));
         ready.wants_reply = later.into_iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));

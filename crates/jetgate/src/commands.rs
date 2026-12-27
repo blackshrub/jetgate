@@ -22,7 +22,8 @@ use std::{
     net::ToSocketAddrs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process,
+    process, thread,
+    time::{Duration, Instant},
 };
 
 use Run::{Later, Now};
@@ -135,13 +136,30 @@ The answer is 0 if it runs, and 3 if it does not.",
         "Shows how long the certificate of each name is good, and who renews it.
 It asks the running server, so this is what visitors get. The answer is 0 if all is well, and 1 if one is missing, has ended or
 ends soon, for whoever watches over the server.",
-        Now(certificates),
+        Now(|asked| show(asked, "certificates", "certificates")),
     ),
     (
-        "members",
-        "[GROUP]",
-        "Shows the members of a group, and takes one out for a while.",
-        Later("Today, take it out of the group in the configuration, and start jetgate again."),
+        "apps",
+        "[PATH] [--json]",
+        "Shows the applications behind the server: which of them are well, and what they work on.
+The answer is 0 if each group has one that can answer, and 1 if not, for whoever watches over the server. --json is for scripts.",
+        Now(|asked| show(asked, "apps", if asked.json { "apps json" } else { "apps" })),
+    ),
+    (
+        "pause",
+        "ADDRESS [PATH] [--wait [TIME]] [--force]",
+        "Sends no new requests to an application, for example before it gets a new version.
+For example: jetgate pause 10.0.0.5:8080 --wait 5m
+The others in its group answer instead, and what it works on already goes on. --wait comes back once nothing is under way there any
+more, or after this time with the answer 1. It stays paused, also when the server starts again, until: jetgate resume ADDRESS
+The last one that can answer is only paused with --force. The port is enough for an ADDRESS if no other application has it.",
+        Now(pause),
+    ),
+    (
+        "resume",
+        "ADDRESS [PATH] [--wait [TIME]]",
+        "Sends requests to an application again that was paused. --wait comes back once it can answer.",
+        Now(resume),
     ),
     (
         "rules",
@@ -175,7 +193,13 @@ struct Asked {
     is_quiet: bool,
     all: bool,
     json: bool,
+    force: bool,
+    /// Whether to wait until something is over, and for how long at most.
+    wait: Option<Option<Duration>>,
 }
+
+/// The options with a name. The command that takes one says so.
+const NAMED: [&str; 6] = ["--all", "--json", "--wait", "--force", "--help", "--version"];
 
 /// Where a configuration is, and what the command line says about it.
 pub struct Place {
@@ -209,11 +233,15 @@ pub struct Start {
 /// Does what the command line asks for. Only a start comes back from here.
 pub fn run() -> Start {
     let mut asked = Asked::read(std::env::args_os());
+    let given = [(asked.all, "--all"), (asked.json, "--json"), (asked.wait.is_some(), "--wait"), (asked.force, "--force")];
+    let mut given = given.iter().filter(|(is_there, _)| *is_there).map(|(_, option)| *option);
+    let who = |option: &str| {
+        let all = COMMANDS.iter().filter(|(_, takes, ..)| takes.contains(option)).map(|(name, ..)| format!("\"jetgate {name}\""));
+        all.collect::<Vec<_>>().join(" and ")
+    };
     if let Some((name, takes, _, run)) = asked.command() {
-        for (is_there, option) in [(asked.all, "--all"), (asked.json, "--json")] {
-            if is_there && !takes.contains(option) {
-                refuse(format_args!("Only \"jetgate check\" takes {option}, not \"jetgate {name}\"."));
-            }
+        if let Some(option) = given.find(|option| !takes.contains(option)) {
+            refuse(format_args!("\"jetgate {name}\" does not take {option}. This belongs to {}.", who(option)));
         }
         if let (true, Now(_), Some(more)) = (takes.is_empty(), run, asked.free.first()) {
             refuse(format_args!("Nothing can follow \"jetgate {name}\", so leave out \"{}\".", more.to_string_lossy()));
@@ -223,8 +251,8 @@ pub fn run() -> Start {
             Later(today) => refuse(format_args!("\"jetgate {name}\" comes with a later version. {today}")),
         }
     }
-    if asked.all || asked.json {
-        refuse("--all and --json belong to a check: jetgate check --all");
+    if let Some(option) = given.next() {
+        refuse(format_args!("A start does not take {option}. This belongs to {}.", who(option)));
     }
     let program = Program::of_this();
     let place = asked.place();
@@ -251,8 +279,8 @@ fn tell(text: &str) -> bool {
 }
 
 impl Asked {
-    fn read(mut args: impl Iterator<Item = OsString>) -> Self {
-        let mut asked = Self::default();
+    fn read(args: impl Iterator<Item = OsString>) -> Self {
+        let (mut asked, mut args) = (Self::default(), args.peekable());
         let name = args.next().unwrap_or_default();
         asked.name = Path::new(&name).file_name().unwrap_or_default().to_string_lossy().into_owned();
         while let Some(arg) = args.next() {
@@ -260,10 +288,18 @@ impl Asked {
             match &*text {
                 "--all" => asked.all = true,
                 "--json" => asked.json = true,
+                "--force" => asked.force = true,
+                "--wait" => {
+                    let next = args.peek().and_then(|next| next.to_str()).unwrap_or_default();
+                    if next.parse::<u32>().is_ok() {
+                        refuse(format_args!("A time needs its unit: --wait {next}s. The process of a server stands before --wait"));
+                    }
+                    asked.wait = Some(config::load::time(next).inspect(|_| _ = args.next()));
+                }
                 "--help" => asked.is_help = true,
                 "--version" => process::exit(i32::from(!tell(&format!("{VERSION}\n")))),
                 long if long.starts_with("--") => {
-                    let near = nearest(long, ["--all", "--json", "--help", "--version"]);
+                    let near = nearest(long, NAMED);
                     refuse(format_args!(
                         "jetgate has no option {long}. {}",
                         near.map_or(ALL.to_owned(), |near| format!("Did you mean: {near}"))
@@ -465,15 +501,69 @@ fn purge(asked: &mut Asked) -> bool {
     give(&asked.server("purge"), &format!("purge {}", page.to_string_lossy()))
 }
 
-/// The list is the result, also if something is wrong with it.
-fn certificates(asked: &mut Asked) -> bool {
-    match asked.server("certificates").ask("certificates") {
+/// Shows a list. It is the result, also if something is wrong with it.
+fn show(asked: &mut Asked, command: &str, word: &str) -> bool {
+    match asked.server(command).ask(word) {
         Ok(Err(text)) => {
             tell(&text);
             false
         }
         Ok(Ok(text)) => tell(&text),
         Err(e) => fail(format_args!("The server has not answered: {e}")),
+    }
+}
+
+/// The application behind the name of a command.
+fn application(asked: &mut Asked, command: &str) -> String {
+    if asked.free.is_empty() {
+        refuse(format_args!("Which application? See all of them with \"jetgate apps\". For example: jetgate {command} 10.0.0.5:8080"));
+    }
+    asked.free.remove(0).to_string_lossy().into_owned()
+}
+
+fn pause(asked: &mut Asked) -> bool {
+    let address = application(asked, "pause");
+    let server = asked.server("pause");
+    if !give(&server, &format!("{} {address}", if asked.force { "pause-anyway" } else { "pause" })) {
+        return false;
+    }
+    let Some(most) = asked.wait else {
+        return tell(&format!("Wait until nothing is under way there with: jetgate pause {address} --wait\n"));
+    };
+    // Of a server before this one, nobody knows yet what it still does there.
+    let left = |said: &str| match said.split_once(' ')? {
+        ("0", "0") => None,
+        ("0", _) => Some("A server before this one has not said yet whether it still works with it".to_owned()),
+        (busy, _) => Some(format!("Still under way there: {}", report::count(busy.parse().unwrap_or(1), "request"))),
+    };
+    wait(&server, &format!("busy {address}"), most, left) && tell("Nothing is under way there any more.\n")
+}
+
+fn resume(asked: &mut Asked) -> bool {
+    let address = application(asked, "resume");
+    let server = asked.server("resume");
+    if !give(&server, &format!("resume {address}")) {
+        return false;
+    }
+    let left = |said: &str| Some(said.to_owned()).filter(|said| said != "well");
+    asked.wait.is_none_or(|most| wait(&server, &format!("well {address}"), most, left) && tell("It is well.\n"))
+}
+
+/// Asks again and again until nothing is left to wait for. `left` finds that in the answer.
+fn wait(server: &Server, word: &str, most: Option<Duration>, left: impl Fn(&str) -> Option<String>) -> bool {
+    let since = Instant::now();
+    loop {
+        let left = match server.ask(word) {
+            Ok(Ok(said)) => left(said.trim_end()),
+            Ok(Err(text)) => fail(text.trim_end()),
+            Err(e) => fail(format_args!("The server with the process {} has not answered: {e}", server.number())),
+        };
+        let Some(left) = left else { return true };
+        if let Some(most) = most.filter(|most| since.elapsed() >= *most) {
+            eprintln!("The {} seconds are over. {left}.", most.as_secs_f64());
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
     }
 }
 

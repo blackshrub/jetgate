@@ -1,4 +1,7 @@
 //! The applications behind the server, and the connections to them.
+pub mod check;
+pub mod health;
+
 use crate::{
     clock,
     net::Address,
@@ -8,6 +11,7 @@ use crate::{
     socket::Socket,
 };
 use config::model::{self, Config, Pick};
+use health::Health;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
@@ -111,12 +115,12 @@ pub struct Member {
     /// After so many failures in a row it is left alone for a while. Zero: never.
     failures: u32,
     pause: Duration,
-    failed: Cell<u32>,
-    until: Cell<u64>,
+    /// What all workers know about it.
+    pub health: Arc<Health>,
     credit: Cell<i64>,
     turn: Cell<usize>,
-    /// Requests that it is working on.
-    busy: Cell<u32>,
+    /// Requests of this worker that it is working on. Others may read it.
+    busy: Arc<AtomicU32>,
     /// Connections that wait for a request, and since when.
     idle: RefCell<Vec<(Socket, u64)>>,
     keep: usize,
@@ -140,7 +144,8 @@ impl Drop for Wait {
     }
 }
 
-fn written(address: &model::Address) -> String {
+/// An address as the configuration has it.
+pub fn written(address: &model::Address) -> String {
     match address {
         model::Address::Ip(ip, port) => SocketAddr::new(*ip, *port).to_string(),
         model::Address::Name(name, port) => format!("{name}:{port}"),
@@ -155,19 +160,21 @@ impl Member {
             model::Address::Unix(path) => Address::unix(path).map_or_else(|| Place::Named(Found::default()), Place::Fixed),
             model::Address::Name(name, port) => Place::Named(names.get(name, *port)),
         };
+        let name = written(&member.address);
+        let health = Health::of(&group.name, &name);
+        health.expect_checks(group.check.is_some());
         Self {
-            name: written(&member.address),
+            name,
             place,
             weight: member.weight,
             is_backup: member.backup,
             is_down: member.down,
             failures: member.failures,
             pause: member.pause,
-            failed: Cell::new(0),
-            until: Cell::new(0),
+            busy: health.count(),
+            health,
             credit: Cell::new(0),
             turn: Cell::new(0),
-            busy: Cell::new(0),
             idle: RefCell::default(),
             keep: group.keep,
             keep_time: group.keep_time.as_millis() as u64,
@@ -180,9 +187,15 @@ impl Member {
     /// What this worker has counted, and how it is at the moment.
     pub fn numbers(&self) -> OfMember {
         let mut numbers = self.numbers.borrow().clone();
-        (numbers.busy, numbers.idle) = (self.busy.get().into(), self.idle.borrow().len() as u64);
-        numbers.is_up = (!self.is_down).then(|| self.until.get() <= clock::now());
+        (numbers.busy, numbers.idle) = (self.busy.load(Relaxed).into(), self.idle.borrow().len() as u64);
+        numbers.is_up = self.is_wanted().then(|| self.health.is_open(clock::now()));
+        numbers.is_paused = self.health.is_paused();
         numbers
+    }
+
+    /// Whether requests may go there at all.
+    fn is_wanted(&self) -> bool {
+        !self.is_down && !self.health.is_paused()
     }
 
     /// Counts an answer, and how long it took until its head was here.
@@ -252,7 +265,8 @@ impl Member {
     /// Keeps a connection for the next request.
     pub fn keep(self: &Rc<Self>, socket: Socket) {
         let is_wanted = self.waiting.get().is_some_and(|waiting| waiting.load(Relaxed) > 0);
-        if is_wanted || self.idle.borrow().len() >= self.keep {
+        // One that is paused may be about to end, and would wait for them.
+        if is_wanted || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
             return;
         }
         // Shows at once if the application closes it.
@@ -284,16 +298,8 @@ impl Member {
         waits
     }
 
-    pub fn has_failed(&self) {
-        self.failed.set(self.failed.get() + 1);
-        if self.failures > 0 && self.failed.get() >= self.failures {
-            self.failed.set(0);
-            self.until.set(clock::now() + self.pause.as_millis() as u64);
-        }
-    }
-
-    pub fn has_answered(&self) {
-        self.failed.set(0);
+    pub fn has_failed(&self, why: impl FnOnce() -> String) {
+        self.health.has_failed(self.failures, self.pause, why);
     }
 }
 
@@ -302,14 +308,15 @@ pub struct Busy(pub Rc<Member>);
 
 impl Busy {
     pub fn new(member: Rc<Member>) -> Self {
-        member.busy.set(member.busy.get() + 1);
+        // Nobody else writes it.
+        member.busy.store(member.busy.load(Relaxed) + 1, Relaxed);
         Self(member)
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.0.busy.set(self.0.busy.get().saturating_sub(1));
+        self.0.busy.store(self.0.busy.load(Relaxed).saturating_sub(1), Relaxed);
     }
 }
 
@@ -337,7 +344,12 @@ impl Group {
 
     /// Whether there is somebody who has not been asked yet.
     pub fn has_more(&self, tried: u64) -> bool {
-        self.members.iter().enumerate().any(|(n, member)| !member.is_down && (n >= 64 || tried >> n & 1 == 0))
+        self.members.iter().enumerate().any(|(n, member)| member.is_wanted() && (n >= 64 || tried >> n & 1 == 0))
+    }
+
+    /// Whether nobody gets a request because somebody has said so.
+    pub fn is_paused(&self) -> bool {
+        !self.members.iter().any(|member| member.is_wanted()) && self.members.iter().any(|member| !member.is_down)
     }
 
     /// What decides who gets a request, if that is a value.
@@ -349,22 +361,29 @@ impl Group {
     pub fn choose(&self, key: &[u8], tried: u64) -> Option<(usize, &Rc<Member>)> {
         let is_new = |n: usize| n >= 64 || tried >> n & 1 == 0;
         if let [only] = &self.members[..] {
-            return is_new(0).then_some((0, only)).filter(|_| !only.is_down);
+            let chosen = (is_new(0) && only.is_wanted()).then_some((0, only))?;
+            only.health.try_anyway();
+            return Some(chosen);
         }
-        let now = clock::now();
-        let all = || self.members.iter().enumerate().filter(|(n, member)| is_new(*n) && !member.is_down);
-        let well = |is_backup: bool| all().filter(move |(_, member)| member.is_backup == is_backup && member.until.get() <= now);
-        for is_backup in [false, true] {
-            if well(is_backup).next().is_some() {
-                return self.pick(well(is_backup).collect(), key);
+        let all = || self.members.iter().enumerate().filter(|(n, member)| is_new(*n) && member.is_wanted());
+        loop {
+            let now = clock::now();
+            let well = |is_backup: bool| all().filter(move |(_, member)| member.is_backup == is_backup && member.health.is_open(now));
+            let Some(is_backup) = [false, true].into_iter().find(|&is_backup| well(is_backup).next().is_some()) else { break };
+            let chosen = self.pick(well(is_backup).collect(), key)?;
+            // If it was left out until now, one request finds out whether it is back. The others go elsewhere.
+            if chosen.1.health.takes(now, chosen.1.pause) {
+                return Some(chosen);
             }
         }
         // All of them have failed lately. One of them may be back.
-        self.pick(all().collect(), key)
+        let chosen = self.pick(all().collect(), key)?;
+        chosen.1.health.try_anyway();
+        Some(chosen)
     }
 
     fn pick<'a>(&self, all: Vec<(usize, &'a Rc<Member>)>, key: &[u8]) -> Option<(usize, &'a Rc<Member>)> {
-        let share = |member: &Member| f64::from(member.busy.get() + 1) / f64::from(member.weight.max(1));
+        let share = |member: &Member| f64::from(member.busy.load(Relaxed) + 1) / f64::from(member.weight.max(1));
         let hash = |what: &dyn Fn(&mut DefaultHasher)| {
             let mut hasher = DefaultHasher::new();
             what(&mut hasher);
@@ -417,7 +436,8 @@ pub fn split(address: &[u8]) -> Option<(String, &[u8])> {
 }
 
 /// A group with one address.
-pub fn single(address: &str, names: &Names) -> Option<Group> {
+pub fn single(text: &str, names: &Names) -> Option<Group> {
+    let address = text;
     let address = if let Some(path) = address.strip_prefix("unix:") {
         model::Address::Unix(path.into())
     } else if let Ok(address) = address.parse::<SocketAddr>() {
@@ -427,6 +447,7 @@ pub fn single(address: &str, names: &Names) -> Option<Group> {
         name.parse().map_or_else(|_| model::Address::Name(name.to_owned(), port), |ip| model::Address::Ip(ip, port))
     };
     let member = model::Member { address, weight: 1, backup: false, down: false, failures: 0, pause: Duration::ZERO };
-    let group = model::Group { members: vec![member], keep: 64, keep_time: Duration::from_secs(60), ..Default::default() };
+    let name = text.to_owned();
+    let group = model::Group { name, members: vec![member], keep: 64, keep_time: Duration::from_secs(60), ..Default::default() };
     Some(Group::new(&group, names, None))
 }

@@ -1280,9 +1280,15 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     let mut again = None;
     loop {
         let is_again = again.is_some();
-        let chosen = again.take().or_else(|| group.choose(&key, tried).map(|(number, member)| (number, member.clone())));
-        let Some((number, member)) = chosen else { return Ok(Some(plan.failed(app, status))) };
-        let busy = Busy::new(member);
+        // From here on it counts as busy, so that nobody ends it.
+        let chosen = again.take().or_else(|| group.choose(&key, tried).map(|(number, member)| (number, Busy::new(member.clone()))));
+        let Some((number, busy)) = chosen else {
+            if tries == 0 && group.is_paused() {
+                fault::paused(&group, &plan.known);
+                status = 503;
+            }
+            return Ok(Some(plan.failed(app, status)));
+        };
         let member = &busy.0;
         let since = plan.known.setup.counts().then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
@@ -1308,7 +1314,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                 plan.known.reply.count();
                 match asked {
                     Asked::Answer(answer, part) => {
-                        member.has_answered();
+                        member.health.has_answered();
                         plan.known.reply.head = here().now() - started;
                         let result = deliver(client, plan, app, busy, link, answer, part).await;
                         let ended = plan.known.reply.ended.take().unwrap_or_else(|| here().now());
@@ -1318,7 +1324,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     Asked::Again(asks_page) => {
                         (plan.fill, plan.old, plan.asks_page) = (None, None, asks_page);
                         request = Part::from(complete(plan, app, whole));
-                        again = Some((number, member.clone()));
+                        again = Some((number, busy));
                         continue;
                     }
                     Asked::Stop(next, is_whole) => {
@@ -1330,7 +1336,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                         request = link.take_back().await;
                         // It may have closed the connection before it saw the request.
                         if !is_fresh && is_repeatable && fault.status == 502 {
-                            again = Some((number, member.clone()));
+                            again = Some((number, busy));
                             continue;
                         }
                         fault
@@ -1340,7 +1346,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         };
         status = fault.status;
         fault.log(&plan.known);
-        member.has_failed();
+        member.has_failed(|| if fault.why().is_empty() { format!("it answered with {status}") } else { fault.why().to_owned() });
         (tried, tries) = (now_tried, tries + 1);
         let is_wanted = if status == 504 { retry.on_timeout } else { retry.on_failure || retry.statuses.contains(&status) };
         let has_time = retry.time.is_zero() || here().now() - started < retry.time.as_millis() as u64;

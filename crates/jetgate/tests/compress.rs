@@ -345,15 +345,21 @@ fn nobody_learns_from_its_length_what_an_answer_says() {
             reply(stream, 200, &format!("{HTML}{vary}"), text.as_bytes());
         }
     });
-    let personal = "cache 1m\ncache-key {uri}{cookie.session}";
+    // What a map says is for everybody if it only looks at the address.
+    let maps = "map {age} from {host} {\nelse v1\n}\nmap {who} from {cookie.session} {\n1 one\nelse other\n}\nmap {both} from {host} {\n\
+        else {who}\n}\n";
     for (lines, path, is_personal) in [
         ("", "/", true),
         ("cache 1m", "/", false),
         ("cache 1m", "/vary", true),
-        (personal, "/", true),
+        ("cache 1m\ncache-key {uri}{cookie.session}", "/", true),
         ("cache 1m\ncache-key {host}{uri}", "/", false),
+        ("cache 1m\ncache-key {age}{uri}", "/", false),
+        ("cache 1m\ncache-key {who}{uri}", "/", true),
+        ("cache 1m\ncache-key {both}{uri}", "/", true),
     ] {
-        let server = before(&origin, lines, true);
+        let site = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\napp {}\n}}\n", origin.address);
+        let server = Server::with(&format!("{maps}{site}"), &[]);
         for coding in ["zstd", "br", "gzip"] {
             let ask = |number| {
                 let seen = get(&server, &format!("{path}?{number}"), &format!("Accept-Encoding: {coding}\r\nCookie: session=1\r\n"));

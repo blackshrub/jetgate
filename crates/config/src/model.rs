@@ -321,6 +321,24 @@ pub struct Group {
     /// How many idle connections each worker keeps.
     pub keep: usize,
     pub keep_time: Duration,
+    pub check: Option<Check>,
+}
+
+/// How the server finds out by itself whether the members of a group are well.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Check {
+    /// What it asks for. Without a path, a connection is enough.
+    pub path: Option<String>,
+    pub every: Duration,
+    /// How long an answer may take.
+    pub within: Duration,
+    /// The answers that are good, each from the first to the last status. None: from 200 to 399.
+    pub statuses: Vec<(u16, u16)>,
+    /// The name that it asks for, if it is not the address.
+    pub host: Option<String>,
+    /// So many checks in a row have to go wrong until a member is left out, and so many have to pass until it is back.
+    pub fails: u32,
+    pub passes: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

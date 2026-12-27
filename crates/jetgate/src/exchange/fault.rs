@@ -1,5 +1,5 @@
 //! What goes wrong with an application: the status that the visitor gets, and the line in the log that says why.
-use crate::{clock, known::Known, numbers::Reason, rights};
+use crate::{application::Group, clock, known::Known, numbers::Reason, rights};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -66,6 +66,10 @@ impl Fault {
         Self::new(502, CLOSED, Reason::Closed)
     }
 
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
     /// What came is not what the configuration says. Applications that speak FastCGI have a name of their own there.
     pub fn strange(is_script: bool) -> Self {
         let why = match is_script {
@@ -103,6 +107,14 @@ pub fn cut(known: &Known, e: &io::Error) {
     say(format!("{}: {why}", member.name), known);
 }
 
+/// Writes down that nobody may answer, and how to change that.
+pub fn paused(group: &Group, known: &Known) {
+    let names: Vec<_> = group.members().iter().filter(|member| member.health.is_paused()).map(|member| &*member.name).collect();
+    let all = if names.len() == 1 { "it is" } else { "all of them are" };
+    let first = names.first().unwrap_or(&"");
+    say(format!("{}: {all} paused, so nobody answers. To send requests again: jetgate resume {first}", names.join(", ")), known);
+}
+
 /// Writes a line into the log, with the request that it is about. The same one comes once a minute at most.
 pub fn say(line: String, known: &Known) {
     /// Until when a line is not written again, and how often it would have been.
@@ -131,7 +143,7 @@ fn is_like_php(name: &str) -> bool {
 }
 
 /// A time as the configuration has it.
-fn said(time: Duration) -> String {
+pub fn said(time: Duration) -> String {
     match time.as_millis() {
         ms if ms % 1000 != 0 => format!("{ms}ms"),
         ms if ms % 60_000 != 0 || ms == 60_000 => format!("{}s", ms / 1000),
