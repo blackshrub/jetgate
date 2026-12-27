@@ -165,7 +165,7 @@ struct Keeper {
 
 /// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
 pub fn run(start: Start, line: Option<Line>) -> ! {
-    let Start { place, base, mut live, shown, program } = start;
+    let Start { place, base, mut live, shown, program, caller, .. } = start;
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
     let cores = net::cores();
     let workers = live.config.workers.unwrap_or(cores.len()).clamp(1, MOST_WORKERS);
@@ -285,6 +285,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         eprintln!("listening on {}", name(&keeper.live, door));
     }
     keeper.notify(&format!("READY=1\nSTATUS={}", keeper.about()));
+    // Whoever has waited for less than this has nothing to miss.
+    let _ = caller.map(|caller| caller.say("ready"));
     net::forget_code();
     keeper.keep()
 }

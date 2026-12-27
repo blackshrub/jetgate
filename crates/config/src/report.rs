@@ -29,6 +29,8 @@ pub struct Checked {
     pub problems: Vec<Problem>,
     pub notes: Vec<Problem>,
     pub config: Option<Config>,
+    /// The files are for nginx and tell it to stay in the foreground.
+    pub is_in_front: bool,
 }
 
 /// Where lines come from that stand on the command line.
@@ -102,6 +104,7 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
         new.kind = Kind::Nginx;
         match nginx::read(&mut new.sources, &start) {
             Ok(lines) => {
+                new.is_in_front = nginx::stays_in_front(&lines);
                 let said = nginx::translate(&lines);
                 (new.lines, new.problems, new.notes) = (said.lines, said.problems, said.notes);
             }
@@ -165,7 +168,15 @@ pub fn quoted(text: &str) -> String {
 
 impl Checked {
     fn new() -> Self {
-        Self { sources: Sources::default(), kind: Kind::Own, lines: Vec::new(), problems: Vec::new(), notes: Vec::new(), config: None }
+        Self {
+            sources: Sources::default(),
+            kind: Kind::Own,
+            lines: Vec::new(),
+            problems: Vec::new(),
+            notes: Vec::new(),
+            config: None,
+            is_in_front: false,
+        }
     }
 
     fn begin_with(&mut self, given: &str, base: &Path) {
@@ -178,6 +189,7 @@ impl Checked {
             Kind::Nginx => nginx::parse(&self.sources, number).and_then(|lines| {
                 let mut all = Vec::new();
                 nginx::include(&mut self.sources, lines, base, 0, &mut all)?;
+                self.is_in_front |= nginx::stays_in_front(&all);
                 let said = nginx::translate_main(&all);
                 self.problems.extend(said.problems);
                 self.notes.splice(0..0, said.notes);
