@@ -13,7 +13,7 @@ libc = "0.2"
 miniz_oxide = { version = "0.9", features = ["std"] }
 protocols = { path = "../../crates/http", package = "http" }
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "brotli", "std", "tls12", "zlib"] }
 zstd-safe = { version = "8", default-features = false, features = ["std"] }
 
 [profile.release]

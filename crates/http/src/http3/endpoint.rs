@@ -2,13 +2,14 @@
 use super::{
     Code, Fault, Limits,
     connection::{Body, Connection, Handler, Item, Stream},
+    pace::{Pace, datagrams},
     session::{Tls, VERSION},
 };
 use aws_lc_rs::{hkdf, hmac, rand};
 use bytes::{Bytes, BytesMut};
 use quinn_proto::{
     ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, EcnCodepoint, EndpointConfig, Incoming, InvalidCid, ServerConfig,
-    TransportConfig, VarInt, congestion::CubicConfig, crypto::rustls::NoInitialCipherSuite,
+    TransportConfig, VarInt, crypto::rustls::NoInitialCipherSuite,
 };
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -21,9 +22,6 @@ use std::{
 const ID: usize = 12;
 /// Answers to clients without a connection that may wait to be sent. More are dropped, as the network would do.
 const REPLIES: usize = 256;
-/// How many bytes a client gets before its first acknowledgement. RFC 9002 advises a third of it, and then a page of 12 KB waits for a second
-/// round trip. Only 12,000 leave at once. The others spread over the round trip, so that a slow line is not flooded.
-const FIRST_WINDOW: u64 = 32 * 1200;
 
 /// Where a connection is at home. All its ids say so, and so its datagrams get there from every address and through every process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -317,7 +315,7 @@ impl<V> Endpoint<V> {
         while let Some(number) = self.queued.pop_front() {
             let Some(Some(connection)) = self.connections.get_mut(number) else { continue };
             connection.flush();
-            if let Some(transmit) = connection.quic.poll_transmit(now, most.max(1), buffer) {
+            if let Some(transmit) = connection.quic.poll_transmit(now, datagrams(&connection.quic, most), buffer) {
                 // The others come first now, so that a large answer does not hold them up.
                 self.queued.push_back(number);
                 return Some(transmit.into());
@@ -430,8 +428,6 @@ impl Limits {
 
 fn server_config(tls: &rustls::ServerConfig, limits: &Limits, secret: &[u8]) -> Result<Arc<ServerConfig>, NoInitialCipherSuite> {
     let mut transport = TransportConfig::default();
-    let mut speed = CubicConfig::default();
-    speed.initial_window(FIRST_WINDOW);
     let idle = u32::try_from(limits.idle.as_millis()).unwrap_or(u32::MAX);
     transport
         .max_concurrent_bidi_streams(limits.streams.into())
@@ -440,7 +436,7 @@ fn server_config(tls: &rustls::ServerConfig, limits: &Limits, secret: &[u8]) -> 
         .stream_receive_window(limits.stream_window.into())
         .receive_window(limits.connection_window.into())
         .send_window(limits.send_window.into())
-        .congestion_controller_factory(Arc::new(speed))
+        .congestion_controller_factory(Arc::new(Pace::default()))
         .max_idle_timeout(Some(VarInt::from_u32(idle).into()))
         .datagram_receive_buffer_size(None);
     let mut tls = tls.clone();

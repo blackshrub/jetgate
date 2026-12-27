@@ -174,16 +174,20 @@ impl Pair {
             assert_eq!(transmit.to, client_address());
             answers.extend(buffer.chunks(transmit.segment.unwrap_or(buffer.len())).map(BytesMut::from));
         }
-        buffer.clear();
         let answered = !answers.is_empty();
         for datagram in self.network(answers) {
-            match self.client.handle(self.now, server_address(), None, None, datagram, &mut buffer) {
-                Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
-                other => assert!(other.is_none()),
-            }
+            self.deliver(datagram);
         }
         self.listen();
         answered
+    }
+
+    /// Brings the client a datagram of the server.
+    fn deliver(&mut self, datagram: BytesMut) {
+        match self.client.handle(self.now, server_address(), None, None, datagram, &mut Vec::new()) {
+            Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
+            other => assert!(other.is_none()),
+        }
     }
 
     fn listen(&mut self) {
@@ -434,25 +438,53 @@ fn answer_larger_than_the_window() {
     large_answer(Limits::default(), 0);
 }
 
-#[test]
-fn a_first_page_needs_one_round_trip() {
-    let mut pair = Pair::new(Limits::default(), 0);
+/// How much of an answer leaves at once, while the client says nothing.
+fn at_once(pair: &mut Pair, size: usize) -> usize {
     pair.ask(GET, true);
     let stream = pair.request().0;
     pair.server.respond(stream, 200, NONE, false);
-    assert_eq!(pair.server.send(stream, &[7; 30_000], true), 30_000);
-    // The client says nothing meanwhile.
+    let taken = pair.server.send(stream, &vec![7; size], true);
+    assert!(taken == size || size > 100_000, "{taken} of {size}");
     let (mut buffer, mut sent) = (Vec::new(), 0);
-    for _ in 0..5 {
-        pair.now += Duration::from_millis(1);
-        if pair.server.deadline().is_some_and(|at| at <= pair.now) {
-            pair.server.tick(pair.now, &mut pair.app);
-        }
-        while pair.server.transmit(pair.now, 10, &mut buffer).is_some() {
-            sent += buffer.len();
-        }
+    while pair.server.transmit(pair.now, 10, &mut buffer).is_some() {
+        sent += buffer.len();
     }
-    assert!(sent > 30_000, "{sent} bytes came before the first acknowledgement");
+    // These are lost, and come again.
+    pair.now += Duration::from_secs(1);
+    pair.run();
+    sent
+}
+
+#[test]
+fn a_page_leaves_at_once() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let sent = at_once(&mut pair, 36_000);
+    assert!(sent > 36_000, "only {sent}");
+    // Never more than a first window, whatever there is.
+    let mut pair = Pair::new(Limits::default(), 0);
+    let sent = at_once(&mut pair, 300_000);
+    assert!((37_000..=38_400).contains(&sent), "{sent}");
+}
+
+#[test]
+fn the_window_grows_with_pages_that_do_not_fill_it() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    for size in [30_000, 60_000] {
+        pair.ask(GET, true);
+        let stream = pair.request().0;
+        pair.server.respond(stream, 200, NONE, false);
+        assert_eq!(pair.server.send(stream, &vec![7; size], true), size);
+        let (mut buffer, mut answers, mut sent) = (Vec::new(), Vec::new(), 0);
+        while let Some(transmit) = pair.server.transmit(pair.now, 10, &mut buffer) {
+            sent += buffer.len();
+            answers.extend(buffer.chunks(transmit.segment.unwrap_or(buffer.len())).map(BytesMut::from));
+        }
+        assert!(sent > size, "{sent} of {size}");
+        for datagram in answers {
+            pair.deliver(datagram);
+        }
+        pair.run();
+    }
 }
 
 #[test]

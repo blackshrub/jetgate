@@ -1,6 +1,6 @@
 //! Asks two servers in turns for the same pages, and says where their answers differ and which of them is faster.
 //!
-//! usage: compare OLD NEW PAGES [--rounds N] [--protocols 123] [--from ADDRESS] [--at-once N] [--largest KB] [--roots FILE] [--raw FOLDER]
+//! usage: compare OLD NEW PAGES [--rounds N] [--protocols 123] [--from ADDRESS] [--at-once N] [--largest KB] [--roots FILE] [--exchange new|usual] [--raw FOLDER]
 //!                [--old-http3 ADDRESS]
 //!
 //! OLD and NEW are addresses with a port. PAGES is a file with one page in each line, such as https://example.org/about. Every host is
@@ -94,7 +94,7 @@ impl Outcome {
 fn stop(why: &str) -> ! {
     eprintln!(
         "{why}\n\nusage: compare OLD NEW PAGES [--rounds N] [--protocols 123] [--from ADDRESS] [--at-once N] [--largest KB] [--roots FILE] \
-         [--raw FOLDER] [--old-http3 ADDRESS]"
+         [--exchange new|usual] [--raw FOLDER] [--old-http3 ADDRESS]"
     );
     exit(2)
 }
@@ -313,9 +313,15 @@ fn main() {
     let file = options.get("roots").map_or("/etc/ssl/certs/ca-certificates.crt", |file| &**file);
     let found = rustls::pki_types::CertificateDer::pem_file_iter(file).unwrap_or_else(|e| stop(&format!("{file} cannot be read: {e}")));
     roots.add_parsable_certificates(found.flatten());
-    // The key exchange of today's browsers, and always the whole of it.
+    // The key exchange of today's browsers, and always the whole of it. With `--exchange usual` that of browsers from before quantum
+    // computers were a worry: a server that knows only that one is then measured against the same work, not against more of it.
     let mut provider = aws_lc_rs::default_provider();
     provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1];
+    match options.get("exchange").map(|text| &**text) {
+        None | Some("new") => {}
+        Some("usual") => drop(provider.kx_groups.remove(0)),
+        Some(other) => stop(&format!("--exchange is new or usual, not {other}")),
+    }
     let tls = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().unwrap();
     let mut tls = tls.with_root_certificates(roots).with_no_client_auth();
     tls.resumption = Resumption::disabled();

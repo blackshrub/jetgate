@@ -157,6 +157,10 @@ curl -i 'http://localhost:8080/?file=../../etc/passwd'
 The second answer is `403 Forbidden`, and the first terminal says why. The OWASP rules are a part of the program. There is nothing to
 download and nothing to switch on.
 
+**For a server with visitors, let the build learn first.** `python3 bench/learn.py` builds jetgate, has visitors of its own use it for
+half a minute, and builds it again with what they needed most lying side by side. First visits gain most. It takes as long as two builds,
+needs `rustup component add llvm-tools` once, and leaves the program in `target/learned/jetgate`.
+
 **A site is a few lines.** Write them into `jetgate.conf` and start `jetgate jetgate.conf`:
 
 ```jetgate

@@ -710,6 +710,14 @@ impl Keeper {
             let e = handover::become_stand_in();
             eprintln!("This process cannot stand in for the server that has taken over: {e}. That one goes on.");
         }
+        #[cfg(learning)]
+        {
+            unsafe extern "C" {
+                fn __llvm_profile_write_file() -> libc::c_int;
+            }
+            // SAFETY: the compiler adds it to a program that counts how often each part of it is used.
+            unsafe { __llvm_profile_write_file() };
+        }
         // SAFETY: nobody else has anything left to do, and what the libraries would tidy up goes back to the system by itself.
         unsafe { libc::_exit(self.status.map_or(0, answer)) }
     }

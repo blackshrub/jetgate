@@ -24,3 +24,7 @@ miniz_oxide = { version = "0.9", features = ["std"] }
 quinn-proto = { version = "0.11.19", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 zstd-safe = { version = "8", default-features = false, features = ["std"] }
+
+[lints.rust]
+# bench/learn.py builds with it.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(learning)"] }

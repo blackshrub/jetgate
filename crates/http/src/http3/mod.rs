@@ -2,6 +2,7 @@
 mod connection;
 mod endpoint;
 mod frame;
+mod pace;
 pub mod qpack;
 mod session;
 mod table;
