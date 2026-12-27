@@ -330,24 +330,34 @@ pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
     }
     let Some((tries, otherwise)) = &area.settings.tries else { return by(known, &area.answer) };
     for text in tries {
-        let path = known.filled(text);
+        let mut path = known.filled(text);
         let Some(found) = lies_at(known, &path) else { continue };
-        if found.is_folder() {
+        let is_folder = found.is_folder();
+        if area.settings.like_nginx {
+            if is_folder != text.ends_with_slash() {
+                continue;
+            }
+            if is_folder {
+                path.pop();
+            }
+        } else if is_folder {
             // It counts if there is something to show for it.
             if let Some(next) = folder(known, path) {
                 return next;
             }
-        } else if path.last() != Some(&b'/') {
-            // What follows a script in the path belongs to it.
-            if area.fcgi().is_none() || known.script().0 != path {
-                known.find_at(path);
-            }
-            return if matches!((&area.answer, &found.what), (Answer::Files, What::File(_))) {
-                Next::File(found)
-            } else {
-                by(known, &area.answer)
-            };
+            continue;
+        } else if path.last() == Some(&b'/') {
+            continue;
         }
+        // What follows a script in the path belongs to it.
+        if area.fcgi().is_none() || known.script().0 != path {
+            known.find_at(path);
+        }
+        return if matches!((&area.answer, &found.what), (Answer::Files, What::File(_))) {
+            Next::File(found)
+        } else {
+            by(known, &area.answer)
+        };
     }
     match otherwise {
         Otherwise::Status(status) => Next::Refuse(*status),
@@ -373,7 +383,7 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
                 What::Closed => Next::Refuse(403),
                 _ => {
                     let path = known.path().to_vec();
-                    folder(known, path).unwrap_or(Next::Refuse(404))
+                    folder(known, path).unwrap_or(Next::Refuse(if known.area.settings.like_nginx { 403 } else { 404 }))
                 }
             }
         }

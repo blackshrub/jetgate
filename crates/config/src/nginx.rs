@@ -2154,6 +2154,12 @@ impl Translator<'_> {
 /// Lines that say who answers.
 const ANSWERS: &[&str] = &["return", "proxy_pass", "fastcgi_pass", "stub_status", "api", "prometheus"];
 
+/// Whether this line or one in its block fills in where the files are.
+fn is_about_folder(line: &Line) -> bool {
+    let is_said = |word: &Word| ["document_root", "realpath_root", "request_filename"].iter().any(|name| word.text.contains(name));
+    line.words.iter().any(is_said) || line.block.iter().flatten().any(is_about_folder)
+}
+
 /// Whether a line about taking pages out names a zone and a key. Then it is an answer, and not something about other answers.
 fn is_key(line: &Line) -> bool {
     let words = &line.words[1..];
@@ -2555,14 +2561,12 @@ impl Translator<'_> {
                     continue;
                 }
             };
-            // `location ~\.php$` is written without a space now and then.
-            let (sign, text) =
-                match path.text.strip_prefix("~*").map(|rest| ("~*", rest)).or_else(|| path.text.strip_prefix('~').map(|rest| ("~", rest)))
-                {
-                    Some((sign, rest)) => (sign, rest.to_owned()),
-                    None if path.text.starts_with('=') => ("=", path.text[1..].to_owned()),
-                    None => (sign, path.text.clone()),
-                };
+            // `location ~\.php$` is written without a space now and then. After a sign of its own, `~$` is a pattern for names that end so.
+            let joined = ["~*", "~", "="].into_iter().filter(|_| sign.is_empty());
+            let (sign, text) = joined
+                .filter_map(|sign| Some((sign, path.text.strip_prefix(sign)?.to_owned())))
+                .next()
+                .unwrap_or_else(|| (sign, path.text.clone()));
             let path = Word { text, ..path.clone() };
             let is_path = path.text.starts_with('/') && !path.text.contains(['*', '{']);
             let (words, reach) = match sign {
@@ -2605,7 +2609,12 @@ impl Translator<'_> {
         let is_site = *reach == Reach::Site;
         let purges = FAMILIES.iter().find_map(|family| here_is(&format!("{family}cache_purge"))).filter(|line| is_key(line));
         let answers = here_is("return").or(purges).or_else(|| ANSWERS.iter().find_map(|name| here_is(name)));
-        if let Some(line) = folder.or_else(|| level.one("root").filter(|_| is_site || has_app && answers.is_none())) {
+        // Whoever answers here does it for everything. nginx never sends a file from the folder beside it, and such a folder often has
+        // the source of an application. It counts only for what is looked for, and where its name is filled in.
+        let tries = here_is("try_files").filter(|_| answers.is_none_or(|line| line.name() != "return"));
+        let needs_folder = answers.is_none_or(|line| line.name() == "fastcgi_pass") || tries.is_some() || is_about_folder(line);
+        let folder = folder.or_else(|| level.one("root").filter(|_| is_site || has_app && answers.is_none()));
+        if let Some(line) = folder.filter(|_| needs_folder) {
             let Some(to) = line.words.get(1) else { return };
             let mut to = self.fill(to);
             let before = to.text.trim_end_matches('/').to_owned();
@@ -2625,7 +2634,7 @@ impl Translator<'_> {
             }
             out.push(make(line, name, vec![to]));
         }
-        if let Some(line) = here_is("try_files") {
+        if let Some(line) = tries {
             let mut words = self.fills(&line.words[1..]);
             if let Some(last) = words.last_mut() {
                 last.text = last.text.trim_start_matches('=').replace("?{query}", "{?query}");
@@ -2755,7 +2764,11 @@ impl Translator<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{load::load, model::Config, tree::write};
+    use crate::{
+        load::load,
+        model::{Answer, Config},
+        tree::write,
+    };
 
     /// What the file says in our language, and the problems and notes about it.
     fn say(text: &str) -> (String, Vec<String>, Vec<String>) {
@@ -2891,6 +2904,54 @@ mod tests {
         {
             assert!(new.contains(line), "{line}\n{new}");
         }
+    }
+
+    #[test]
+    fn a_folder_beside_an_answer_is_never_sent() {
+        let (new, config) = good(
+            r#"
+            server { listen 80; server_name old.test; root /data/old; index index.php; return 410 "gone"; }
+            server {
+                listen 80;
+                server_name a.test;
+                root /var/www;
+                location /moved/ { root /data/moved; try_files $uri =404; return 301 /new/; }
+                location /shop/ { root /data/shop; proxy_pass http://127.0.0.1:3000; }
+                location /alias/ { alias /data/shop/; proxy_pass http://127.0.0.1:3000; }
+                location /look/ { root /data/look; try_files $uri @shop; proxy_pass http://127.0.0.1:3000; }
+                location /told/ { root /data/told; proxy_set_header X-Root $document_root; proxy_pass http://127.0.0.1:3000; }
+                location /php/ { root /data/php; fastcgi_pass 127.0.0.1:9000; }
+                location /outer/ { root /data/outer; proxy_pass http://127.0.0.1:3000; location /outer/img/ { expires 1d; } }
+                location @shop { proxy_pass http://127.0.0.1:3000; }
+            }"#,
+        );
+        for folder in ["/data/old", "/data/moved", "/data/shop"] {
+            assert!(!new.contains(folder), "{folder}\n{new}");
+        }
+        assert!(new.contains("files /data/outer/outer/img"), "{new}");
+        let find = |path: &str| config.sites[1].find(path.as_bytes());
+        for path in ["/shop/a", "/alias/a", "/look/a", "/told/a", "/php/a.php", "/outer/a"] {
+            assert!(matches!(find(path).answer, Answer::App(_)), "{path}\n{new}");
+        }
+        assert!(find("/look/a").settings.tries.is_some() && find("/told/a").settings.tries.is_none());
+        assert!(matches!(config.sites[0].find(b"/index.php").answer, Answer::Respond(_)));
+        assert!(matches!(find("/moved/a").answer, Answer::Respond(_)) && find("/moved/a").settings.tries.is_none());
+        assert!(matches!(find("/outer/img/a").answer, Answer::Files) && matches!(find("/other").answer, Answer::Files));
+    }
+
+    #[test]
+    fn a_sign_is_only_taken_away_once() {
+        let heads = |heads: &str| {
+            let blocks: String = heads.lines().map(|head| format!("location {head} {{ return 404; }}")).collect();
+            let new = good(&format!("server {{ server_name a.test; root /w; {blocks} }}")).0;
+            new.lines()
+                .filter(|line| line.starts_with("    ") && line.ends_with('{'))
+                .map(|line| line.trim().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(heads("~* ~$\n~* \\.bak$\n~*\\.old$"), ["~* ~$ {", "~* \\.bak$ {", "~* \\.old$ {"]);
+        assert_eq!(heads("~ ~$\n~ \\.a$\n~\\.b$"), ["~ ~$ {", "~ \\.a$ {", "~ \\.b$ {"]);
+        assert_eq!(heads("= /a\n=/b\n/~c"), ["/a {", "/b {", "/~c* {"]);
     }
 
     #[test]

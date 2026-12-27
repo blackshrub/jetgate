@@ -357,6 +357,62 @@ fn an_application_is_told_what_nginx_tells_it() {
 }
 
 #[test]
+fn what_nginx_never_sends_stays_here() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "", format!("app {}", target(head)).as_bytes()));
+    // Nobody listens for scripts, so 502 says that one would have been asked.
+    let config = r#"events {}
+        http {
+            server { listen 127.0.0.1:0; server_name gone.test; root FOLDER; index index.php; return 410 "gone"; }
+            server { listen 127.0.0.1:0; server_name app.test; root FOLDER; location / { proxy_pass http://ADDRESS; } }
+            server { listen 127.0.0.1:0; server_name beside.test; location / { root FOLDER; index index.html; proxy_pass http://ADDRESS; } }
+            server { listen 127.0.0.1:0; server_name alias.test; location /a/ { alias FOLDER/; proxy_pass http://ADDRESS; } }
+            server { listen 127.0.0.1:0; server_name php.test; location / { root FOLDER; index index.html; fastcgi_pass 127.0.0.1:1; } }
+            server { listen 127.0.0.1:0; server_name named.test; root FOLDER;
+                location / { try_files $uri @php; } location @php { fastcgi_pass 127.0.0.1:1; } }
+            server { listen 127.0.0.1:0; server_name tilde.test; root FOLDER; index index.html; location ~* ~$ { return 404; } }
+            server { listen 127.0.0.1:0; server_name look.test;
+                location / { root FOLDER; try_files $uri /other; proxy_pass http://ADDRESS; } location = /other { return 200 "other"; } }
+            server { listen 127.0.0.1:0; server_name wp.test; root FOLDER; index index.html;
+                location / { try_files $uri $uri/ /index.php?$args; } location ~ \.php$ { fastcgi_pass 127.0.0.1:1; } }
+        }"#;
+    let files = [("www/index.html", "home"), ("www/index.php", "<?php secret();"), ("www/a~", "old"), ("www/empty/x.txt", "x")];
+    let folder = std::env::temp_dir().join(format!("jetgate-beside-{}", std::process::id()));
+    for (name, text) in files {
+        fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
+        fs::write(folder.join(name), text).unwrap();
+    }
+    let config = config.replace("ADDRESS", &origin.address.to_string()).replace("FOLDER", folder.join("www").to_str().unwrap());
+    let server = Server::with(&config, &[]);
+    // The answers of nginx.
+    for (host, path, status, text) in [
+        ("gone.test", "/", 410, "gone"),
+        ("gone.test", "/index.php", 410, "gone"),
+        ("app.test", "/index.php", 200, "app /index.php"),
+        ("beside.test", "/", 200, "app /"),
+        ("beside.test", "/index.php", 200, "app /index.php"),
+        ("alias.test", "/a/index.php", 200, "app /a/index.php"),
+        ("php.test", "/index.html", 502, ""),
+        ("php.test", "/index.php", 502, ""),
+        ("named.test", "/index.html", 200, "home"),
+        ("named.test", "/", 502, ""),
+        ("tilde.test", "/", 200, "home"),
+        ("tilde.test", "/a~", 404, ""),
+        ("look.test", "/", 200, "other"),
+        ("look.test", "/empty", 200, "other"),
+        ("look.test", "/index.html", 200, "app /index.html"),
+        ("wp.test", "/", 200, "home"),
+        ("wp.test", "/empty/", 403, ""),
+        ("wp.test", "/empty/x.txt", 200, "x"),
+        ("wp.test", "/none", 502, ""),
+    ] {
+        let answer = server.send(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
+        let (is, body) = parts(&answer);
+        assert_eq!((is, &*String::from_utf8_lossy(&body)), (status, text), "{host}{path}");
+    }
+    let _ = fs::remove_dir_all(folder);
+}
+
+#[test]
 fn an_application_that_is_made_of_itself_does_no_harm() {
     let site = "listen 127.0.0.1:0\nrules off\nheader X-App \"<{app}>\"\napp {there}";
     let server = Server::with(&format!("map {{there}} from {{app}} {{ else {{app}}{{app}} }}\nexample.org {{\n{site}\n}}\n"), &[]);

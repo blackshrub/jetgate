@@ -199,6 +199,11 @@ impl Text {
         self.0.is_empty()
     }
 
+    /// Whether a slash is written at its end, whatever is filled in before.
+    pub fn ends_with_slash(&self) -> bool {
+        matches!(self.0.last(), Some(Piece::Fixed(text)) if text.ends_with('/'))
+    }
+
     /// Whether it fills in what the groups of a pattern have found.
     pub fn has_parts(&self) -> bool {
         self.values().any(|value| matches!(value, Value::Group(_)))

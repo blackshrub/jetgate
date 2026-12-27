@@ -384,7 +384,7 @@ fn describe(config: &Config, area: &Area) -> String {
         Answer::Files => format!("files {}", folder.unwrap_or_default()),
         Answer::App(App { to, fcgi: Some(_), .. }) => format!("php {}", target(config, to)),
         Answer::App(App { to, .. }) => match (folder, &area.settings.tries) {
-            (Some(folder), Some(_)) => format!("files {folder}, then app {}", target(config, to)),
+            (Some(folder), Some(_)) if !area.settings.like_nginx => format!("files {folder}, then app {}", target(config, to)),
             _ => format!("app {}", target(config, to)),
         },
         Answer::Respond(respond) => match &respond.text {

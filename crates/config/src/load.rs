@@ -1226,7 +1226,8 @@ impl Loader {
                 "try" => said_try = true,
                 _ => {}
             }
-            if line.name() == "php" && !matches!(head, Some(Head::Pattern(_))) {
+            // For nginx, PHP gets everything where it is named, also what lies there as a file.
+            if line.name() == "php" && !self.alone && !matches!(head, Some(Head::Pattern(_))) {
                 php = Some(line);
                 continue;
             }
@@ -1248,7 +1249,8 @@ impl Loader {
                 }
                 // Files come first, and the application gets what is not there. Scripts are never sent as files.
                 answer = match (answer.take(), found) {
-                    (Some(Answer::Files), other) | (Some(other), Answer::Files) if other.fcgi().is_some() => Some(other),
+                    // For nginx, whoever answers does it for everything that is not looked for.
+                    (Some(Answer::Files), other) | (Some(other), Answer::Files) if other.fcgi().is_some() || self.alone => Some(other),
                     (Some(Answer::Files), other) | (Some(other), Answer::Files) => {
                         let tries = vec![Text::from(Value::Path), Text(vec![piece(Value::Path), fixed("/")])];
                         own.settings.tries = Some((tries, Otherwise::Answer(Box::new(other))));
@@ -1280,6 +1282,7 @@ impl Loader {
         let title = title.words.iter().take_while(|word| word.text != "{").map(|word| &*word.text).collect::<Vec<_>>().join(" ");
         let mut settings = own.settings.clone();
         settings.rules = settings.rules.map(|number| number_of(&mut self.config.rules, self.sets[number].clone()));
+        settings.like_nginx = self.alone;
         if self.alone && own.answer.fcgi().is_some() {
             // nginx has lines of their own for these.
             settings.app_headers.clear();
