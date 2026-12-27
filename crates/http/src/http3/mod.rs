@@ -7,7 +7,7 @@ mod session;
 mod table;
 
 pub use connection::{Arrival, Body, Handler, Map, Stream};
-pub use endpoint::{Endpoint, Transmit, worker};
+pub use endpoint::{Endpoint, Home, Transmit, home};
 pub use session::Handshake;
 
 use std::time::Duration;

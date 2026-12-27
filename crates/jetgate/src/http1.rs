@@ -158,7 +158,7 @@ impl Client {
                 (self.expects, self.http11, self.chunked) = (r.expects, r.version == b"HTTP/1.1", None);
                 let (plan, used) = (exchange::prepare(setup, visitor, &r), r.used);
                 self.times = Times::new(&plan.settings().times);
-                self.keep_alive = r.keep_alive && self.times.idle > 0 && !server::is_over(visitor);
+                self.keep_alive = r.keep_alive && self.times.idle > 0 && !server::is_last(visitor);
                 self.held.skip(used);
                 return Some(plan);
             }
@@ -330,7 +330,7 @@ impl Client {
         // What nobody wanted of the request's body is read afterwards if it is short, and ends the connection if it is not.
         let is_short = !self.expects && matches!(self.coming, Coming::Left(left) if left <= DRAINED);
         self.lingers |= !self.coming.is_over() && !is_short;
-        self.keep_alive &= !self.lingers && !server::is_ending();
+        self.keep_alive &= !self.lingers && !server::is_leaving();
         if !self.keep_alive {
             head.extend_from_slice(b"connection: close\r\n");
         } else if !self.http11 {

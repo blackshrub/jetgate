@@ -1,17 +1,18 @@
 use crate::certificate::{Certificate, Problem};
 use crate::connection::Connection;
+use crate::tickets::ticketer;
 use rustls::compress::CompressionCache;
-use rustls::crypto::aws_lc_rs::{ALL_CIPHER_SUITES, Ticketer, default_provider, kx_group};
+use rustls::crypto::aws_lc_rs::{ALL_CIPHER_SUITES, default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, NoServerSessionStorage, ProducesTickets, ResolvesServerCert, ServerConfig, WebPkiClientVerifier};
+use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert, ServerConfig, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::version::{TLS12, TLS13};
 use rustls::{CipherSuite, NamedGroup, ProtocolVersion, RootCertStore, SupportedCipherSuite};
 use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 const CHALLENGE: &str = "acme-tls/1";
 
@@ -217,7 +218,8 @@ fn build(rules: &Rules, resolver: Arc<dyn ResolvesServerCert>, compressed: &Arc<
     let mut config = builder.with_client_cert_verifier(verifier).with_cert_resolver(resolver);
     config.alpn_protocols = rules.protocols.iter().map(|protocol| protocol.clone().into_bytes()).collect();
     config.session_storage = Arc::new(NoServerSessionStorage {});
-    config.ticketer = ticketer(&rules.clients).map_err(internal)?;
+    let tickets = ticketer(&rules.clients).ok_or(rustls::Error::FailedToGetRandomBytes).map_err(internal)?;
+    config.ticketer = Arc::new(tickets);
     config.send_tls13_tickets = 1;
     config.cert_compression_cache = compressed.clone();
     // Only a permission for `Connection::into_kernel`. Nothing changes for the visitor.
@@ -252,21 +254,6 @@ fn ciphers(names: &[String]) -> Result<Vec<SupportedCipherSuite>, Problem> {
     // Both kinds of AES are safe, and this one needs four rounds less for each block.
     kept.sort_by_key(|suite| !name(suite).contains("AES_128"));
     Ok(kept)
-}
-
-/// The keys for tickets. All workers and all sites share them, so a visitor can resume anywhere, and rustls replaces
-/// them every six hours. Sites that ask for a certificate have their own keys for each list of authorities: a ticket
-/// from before the question was asked must not answer it.
-fn ticketer(clients: &Clients) -> Result<Arc<dyn ProducesTickets>, rustls::Error> {
-    type Keys = Vec<(Clients, Arc<dyn ProducesTickets>)>;
-    static KEYS: Mutex<Keys> = Mutex::new(Vec::new());
-    let mut keys = KEYS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, known)) = keys.iter().find(|(of, _)| of == clients) {
-        return Ok(known.clone());
-    }
-    let new = Ticketer::new()?;
-    keys.push((clients.clone(), new.clone()));
-    Ok(new)
 }
 
 /// The certificates of one site. TCP and HTTP/3 have the same ones, so a new one is in use everywhere at once.

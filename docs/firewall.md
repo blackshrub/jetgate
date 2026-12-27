@@ -65,7 +65,7 @@ whole value. ModSecurity 3 also matches them at every line.
 The OWASP rules are a part of the program, and every site has them without a line. A line with `rules` changes that for all sites, for
 one, or for a path:
 
-```
+```jetgate
 rules on exceptions.conf   # the OWASP rules, and after them the file
 rules watch                # writes down what would be refused, and lets it pass
 rules own.conf             # only the file
@@ -74,7 +74,7 @@ rules off
 
 The files are written as for ModSecurity. This one leaves out a rule for one field of a form, and another one everywhere:
 
-```
+```modsecurity
 SecRuleUpdateTargetById 942100 "!ARGS:comment"
 SecRuleRemoveById 920350
 ```

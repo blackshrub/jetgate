@@ -1,13 +1,16 @@
 //! The addresses that visitors come in through. Each has a number that it keeps, also when the configuration changes.
-use crate::{net, setup::Live};
+use crate::{
+    handover::{Line, MANY, Message},
+    net,
+    setup::Live,
+};
 use config::model::Address;
 use std::{
     collections::HashSet,
     fs,
     io::{self, ErrorKind},
-    iter,
     net::{SocketAddr, ToSocketAddrs},
-    os::fd::OwnedFd,
+    os::fd::{AsRawFd, OwnedFd},
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -16,6 +19,9 @@ use std::{
 
 /// The last number would mean something else to the runtime.
 pub const MOST: usize = (1 << (24 - crate::server::WORKERS)) - 1;
+
+/// So many workers can take datagrams, because a connection id has one byte for the number of the worker.
+const MOST_QUIC: usize = 256;
 
 /// A door, as one configuration sees it.
 #[derive(Clone)]
@@ -28,11 +34,17 @@ pub struct Door {
     pub has_quic: bool,
 }
 
+/// Where the datagrams go that belong to servers from before, each with its generation.
+pub type Ways = Vec<(u8, Arc<OwnedFd>)>;
+
 /// What a worker gets of a door that has been opened. It holds on to it for as long as somebody comes in there.
 pub struct Ear {
     pub door: usize,
+    /// Which of the sockets of this door these are. The kernel finds the one for a datagram by it.
+    pub place: usize,
     pub connections: Option<Arc<OwnedFd>>,
     pub datagrams: Option<Arc<OwnedFd>>,
+    pub ways: Ways,
 }
 
 /// What a configuration asks for, and how often it has asked for the same before.
@@ -51,11 +63,21 @@ struct Known {
     /// Without HTTP/3, they are left from before, while somebody still uses one of them.
     datagrams: Vec<Arc<OwnedFd>>,
     has_quic: bool,
+    /// The number that it had at the server before this one.
+    given: Option<usize>,
+    /// To the servers from before, each with its generation, and one for each of the sockets.
+    ways: Vec<(u8, Vec<Arc<OwnedFd>>)>,
+    /// The ends for this server of those that the next one has got.
+    own: Vec<Arc<OwnedFd>>,
 }
 
 /// All doors that were ever open, by their numbers.
 #[derive(Default)]
-pub struct Doors(Vec<Known>);
+pub struct Doors {
+    all: Vec<Known>,
+    /// Sockets in folders that nobody needs any more.
+    left: Vec<Wanted>,
+}
 
 /// What has to be opened for a new configuration.
 struct New {
@@ -83,8 +105,8 @@ impl Doors {
 
     fn prepare(&self, all: &mut Vec<New>, live: &Live, base: &Path, workers: usize, say: &mut dyn FnMut(String)) -> Result<(), String> {
         for (listener, wanted) in wanted(live, base)? {
-            let number = self.0.iter().position(|known| known.wanted == wanted);
-            let before = number.map(|number| &self.0[number]).filter(|known| !known.connections.is_empty() && wanted.is_there());
+            let number = self.all.iter().position(|known| known.wanted == wanted);
+            let before = number.map(|number| &self.all[number]).filter(|known| !known.connections.is_empty() && wanted.is_there());
             let (address, connections) = match (before, &wanted) {
                 (Some(known), _) => (known.address, Vec::new()),
                 (None, Wanted::Address(address, _)) => {
@@ -106,12 +128,12 @@ impl Doors {
         for new in &mut *all {
             let is_wanted = live.ports.at(new.listener).is_some_and(|port| port.has_quic()) && !live.config.listeners[new.listener].proxy;
             if let Some(address) = new.address.filter(|_| is_wanted) {
-                let left = new.number.map_or(&[][..], |number| &self.0[number].datagrams);
+                let left = new.number.map_or(&[][..], |number| &self.all[number].datagrams);
                 new.datagrams = if left.is_empty() { self.open_quic(address, workers, say) } else { left.to_vec() };
                 new.has_quic = !new.datagrams.is_empty();
             }
         }
-        let count = self.0.len() + all.iter().filter(|new| new.number.is_none()).count();
+        let count = self.all.len() + all.iter().filter(|new| new.number.is_none()).count();
         if count > MOST {
             return Err(format!("there are {count} addresses to listen on, and {MOST} are possible. Write fewer of them"));
         }
@@ -125,25 +147,18 @@ impl Doors {
     /// From now on, what is new belongs to the others.
     fn take(&mut self, live: &mut Live, all: Vec<New>, workers: usize) -> Vec<Vec<Ear>> {
         let mut ears: Vec<Vec<Ear>> = (0..workers).map(|_| Vec::new()).collect();
-        let mut doors: Vec<Option<Door>> = vec![None; self.0.len()];
+        let mut doors: Vec<Option<Door>> = vec![None; self.all.len()];
         for new in all {
             let New { listener, wanted, number, address, connections, datagrams, has_quic } = new;
             let number = number.unwrap_or_else(|| {
-                self.0.push(Known { wanted, address, connections: Vec::new(), datagrams: Vec::new(), has_quic });
+                self.all.push(Known::new(wanted, address));
                 doors.push(None);
-                self.0.len() - 1
+                self.all.len() - 1
             });
             doors[number] = Some(Door { address, listener, has_quic });
-            let known = &mut self.0[number];
+            let known = &mut self.all[number];
             // Those that are still in use go to their workers once more, which go on with them.
-            let more = datagrams.iter().cloned().map(Some).chain(iter::repeat(None));
-            for (ears, (connections, datagrams)) in
-                ears.iter_mut().zip(connections.iter().cloned().map(Some).chain(iter::repeat(None)).zip(more))
-            {
-                if connections.is_some() || datagrams.is_some() {
-                    ears.push(Ear { door: number, connections, datagrams });
-                }
-            }
+            known.spread(number, &connections, &datagrams, &mut ears);
             known.address = address;
             if !connections.is_empty() {
                 known.connections = connections;
@@ -152,10 +167,10 @@ impl Doors {
                 known.datagrams = datagrams;
             }
         }
-        for (known, door) in self.0.iter_mut().zip(&doors) {
+        for (known, door) in self.all.iter_mut().zip(&doors) {
             if door.is_none() && !known.connections.is_empty() {
                 known.connections.clear();
-                known.wanted.remove();
+                self.left.push(known.wanted.clone());
             }
             known.has_quic = door.as_ref().is_some_and(|door| door.has_quic);
         }
@@ -163,20 +178,138 @@ impl Doors {
         ears
     }
 
+    /// Opens more of what the server before this one had, if this one has more workers. Where that does not work, there are enough of them
+    /// to let everybody in, and new connections are spread among all workers anyway.
+    pub fn grow(&mut self, workers: usize) {
+        for known in self.all.iter_mut().filter(|known| known.given.is_some() && !known.connections.is_empty()) {
+            let before = known.connections.len();
+            for place in before..workers {
+                // All workers share a local socket.
+                let more = known
+                    .address
+                    .map_or_else(|| Ok(known.connections[place % before].clone()), |address| net::one_more_listener(address).map(Arc::new));
+                known.connections.extend(more.ok());
+            }
+            if let Some(address) = known.address.filter(|_| known.has_quic) {
+                let more = net::more_datagrams(address, known.datagrams.len(), workers.min(MOST_QUIC));
+                known.datagrams.extend(more.into_iter().flatten().map(Arc::new));
+            }
+        }
+    }
+
+    /// All that is open, for workers that have nothing yet. If there are fewer of them than when it was opened, some get more of it.
+    pub fn ears(&self, workers: usize) -> Vec<Vec<Ear>> {
+        let mut ears: Vec<Vec<Ear>> = (0..workers).map(|_| Vec::new()).collect();
+        for (number, known) in self.all.iter().enumerate() {
+            known.spread(number, &known.connections, if known.has_quic { &known.datagrams } else { &[] }, &mut ears);
+        }
+        ears
+    }
+
+    /// Removes what is left in folders of sockets that are closed.
+    pub fn sweep(&mut self) {
+        self.left.drain(..).for_each(|wanted| wanted.remove());
+    }
+
+    /// Gives all that is open to the next server, and ways on which it passes back what belongs to this one.
+    pub fn give(&mut self, line: &Line, generation: u8) -> io::Result<()> {
+        let give = |what: &str, sockets: &[Arc<OwnedFd>]| {
+            sockets.chunks(MANY).try_for_each(|some| line.give(what, &some.iter().map(|socket| socket.as_raw_fd()).collect::<Vec<_>>()))
+        };
+        for (number, known) in self.all.iter_mut().enumerate().filter(|(_, known)| !known.connections.is_empty()) {
+            match (&known.wanted, known.address) {
+                (Wanted::Address(wanted, before), Some(address)) => line.say(&format!("address {number} {before} {wanted} {address}"))?,
+                (Wanted::Address(..), None) => continue,
+                (Wanted::Socket(path), _) => line.say(&format!("socket {number} {}", path.display()))?,
+            }
+            give("connections", &known.connections)?;
+            if !known.has_quic {
+                continue;
+            }
+            give("datagrams", &known.datagrams)?;
+            let ways = known.datagrams.iter().map(|_| net::way()).collect::<io::Result<Vec<_>>>()?;
+            let (own, theirs): (Vec<_>, Vec<_>) = ways.into_iter().map(|(own, theirs)| (Arc::new(own), Arc::new(theirs))).unzip();
+            known.own = own;
+            give(&format!("ways {generation}"), &theirs)?;
+            known.ways.iter().try_for_each(|(generation, ways)| give(&format!("ways {generation}"), ways))?;
+        }
+        Ok(())
+    }
+
+    /// Takes over what the server before this one gives. None if it is nothing that belongs to a door.
+    pub fn accept(&mut self, message: Message) -> Option<()> {
+        let (what, rest) = message.text.split_once(' ').unwrap_or((&message.text, ""));
+        let mut sockets = message.sockets.into_iter().map(Arc::new);
+        let new = |number: &str, wanted, address| Some(Known { given: Some(number.parse().ok()?), ..Known::new(wanted, address) });
+        match what {
+            "address" => {
+                let mut parts = rest.split(' ');
+                let (number, before) = (parts.next()?, parts.next()?.parse().ok()?);
+                let (wanted, address) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+                self.all.push(new(number, Wanted::Address(wanted, before), Some(address))?);
+            }
+            "socket" => {
+                let (number, path) = rest.split_once(' ')?;
+                self.all.push(new(number, Wanted::Socket(path.into()), None)?);
+            }
+            "connections" => self.all.last_mut()?.connections.extend(sockets),
+            "datagrams" => self.all.last_mut()?.datagrams.extend(sockets),
+            "ways" => {
+                let (generation, ways) = (rest.parse().ok()?, &mut self.all.last_mut()?.ways);
+                match ways.iter_mut().find(|(of, _)| *of == generation) {
+                    Some((_, known)) => known.extend(&mut sockets),
+                    None => ways.push((generation, sockets.collect())),
+                }
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
+    /// The numbers that those doors had at the server before this one whose datagrams go through this one now. It goes on with the others
+    /// by itself, so this one lets go of them.
+    pub fn taken(&mut self) -> Vec<usize> {
+        for known in self.all.iter_mut().filter(|known| !known.has_quic) {
+            known.datagrams.clear();
+            known.ways.clear();
+        }
+        self.all.iter().filter(|known| known.has_quic).filter_map(|known| known.given).collect()
+    }
+
+    /// For each worker, where the datagrams for its connections come in from now on: the door, the place, and the way. `taken` are the
+    /// doors that the next server looks after.
+    pub fn ways(&self, taken: &[usize], workers: usize) -> Vec<Vec<(usize, usize, Arc<OwnedFd>)>> {
+        let mut ways: Vec<Vec<_>> = (0..workers).map(|_| Vec::new()).collect();
+        for (number, known) in self.all.iter().enumerate().filter(|(number, _)| taken.contains(number)) {
+            known.own.iter().enumerate().for_each(|(place, way)| ways[place % workers].push((number, place, way.clone())));
+        }
+        ways
+    }
+
+    /// Nothing comes any more for this server from before.
+    pub fn forget(&mut self, generation: u8) {
+        self.all.iter_mut().for_each(|known| known.ways.retain(|(of, _)| *of != generation));
+    }
+
+    /// Lets go of what the next server has.
+    pub fn leave(&mut self) {
+        self.all.iter_mut().for_each(|known| known.connections.clear());
+    }
+
     /// Closes what nobody uses any more. Returns whether somebody still has an answer to send where no others may come in.
     pub fn tidy(&mut self) -> bool {
-        for known in self.0.iter_mut().filter(|known| !known.has_quic) {
+        for known in self.all.iter_mut().filter(|known| !known.has_quic) {
             // All at once: the kernel finds them by their places, which would change.
             if known.datagrams.iter().all(|socket| Arc::strong_count(socket) == 1) {
                 known.datagrams.clear();
             }
         }
-        self.0.iter().any(|known| !known.has_quic && !known.datagrams.is_empty())
+        self.all.iter().any(|known| !known.has_quic && !known.datagrams.is_empty())
     }
 
     /// Whether we have the port already, at another address that has this one in it or is in it.
     fn has_neighbour(&self, address: SocketAddr) -> bool {
-        self.0.iter().filter(|known| !known.connections.is_empty()).filter_map(|known| known.address).any(|own| {
+        self.all.iter().filter(|known| !known.connections.is_empty()).filter_map(|known| known.address).any(|own| {
             let (one, other) = (own.ip(), address.ip());
             own.port() == address.port()
                 && own.is_ipv4() == address.is_ipv4()
@@ -186,8 +319,7 @@ impl Doors {
 
     /// Opens the same address for datagrams, where HTTP/3 comes in. Without it, visitors use HTTP/2.
     fn open_quic(&self, address: SocketAddr, workers: usize, say: &mut dyn FnMut(String)) -> Vec<Arc<OwnedFd>> {
-        // A connection id has one byte for the number of the worker.
-        match patiently(|| net::datagrams(address, workers.min(256), self.has_neighbour(address))) {
+        match patiently(|| net::datagrams(address, workers.min(MOST_QUIC), self.has_neighbour(address))) {
             Ok(found) => found.into_iter().map(Arc::new).collect(),
             Err(e) => {
                 let port = address.port();
@@ -204,9 +336,25 @@ impl Doors {
 
     /// Closes all of them. Whoever comes now finds nobody.
     pub fn close(&mut self) {
-        for known in self.0.iter_mut().filter(|known| !known.connections.is_empty()) {
+        for known in self.all.iter_mut().filter(|known| !known.connections.is_empty()) {
             known.connections.clear();
             known.wanted.remove();
+        }
+    }
+}
+
+impl Known {
+    fn new(wanted: Wanted, address: Option<SocketAddr>) -> Self {
+        let (connections, datagrams, ways, own) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        Self { wanted, address, connections, datagrams, has_quic: false, given: None, ways, own }
+    }
+
+    /// Gives each worker its part of these sockets.
+    fn spread(&self, door: usize, connections: &[Arc<OwnedFd>], datagrams: &[Arc<OwnedFd>], ears: &mut [Vec<Ear>]) {
+        for place in 0..connections.len().max(datagrams.len()) {
+            let ways = self.ways.iter().filter_map(|(generation, all)| Some((*generation, all.get(place)?.clone()))).collect();
+            let (connections, datagrams) = (connections.get(place).cloned(), datagrams.get(place).cloned());
+            ears[place % ears.len()].push(Ear { door, place, connections, datagrams, ways });
         }
     }
 }

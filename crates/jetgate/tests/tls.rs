@@ -151,6 +151,31 @@ fn a_new_certificate_is_used_after_a_change() {
 }
 
 #[test]
+fn visitors_come_back_quickly_after_a_restart() {
+    let config = |word: &str| {
+        format!(
+            "site.test {{\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200 \"{word} {{tls.resumed}}\"\n}}\n"
+        )
+    };
+    let text = |stream: &mut Stream| String::from_utf8(ask(stream, "/", "").2).unwrap();
+    for is_old in [false, true] {
+        let mut server = Server::with(&config("one"), &certificates());
+        let known = client(is_old, false);
+        let mut before = visit(&server, "site.test", &known);
+        assert_eq!(text(&mut before), "one .");
+        for word in ["two", "three"] {
+            server.write(&config(word));
+            let (is_done, said) = server.restart();
+            assert!(is_done, "{said}");
+            // No other server has the keys, so this one has to have got them.
+            assert_eq!(text(&mut visit(&server, "site.test", &known)), format!("{word} r"));
+        }
+        assert_eq!(text(&mut before), "one .");
+        assert_eq!(before.read(&mut [0; 9]).unwrap(), 0);
+    }
+}
+
+#[test]
 fn an_old_line_of_nginx_does_not_take_the_safe_key_exchange_away() {
     let authority = authority();
     let site = "listen 127.0.0.1:0 ssl; ssl_certificate a.pem; ssl_certificate_key a.key; return 200 \"$ssl_curve $ssl_protocol\";";

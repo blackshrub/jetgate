@@ -9,6 +9,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
     sync::{
@@ -217,7 +218,10 @@ pub struct Server {
     pub address: SocketAddr,
     /// The folder of its configuration.
     pub folder: PathBuf,
+    /// The first process. It stays until the last server has ended, unless somebody else watches over them.
     process: Child,
+    /// The process that serves now, which is another one after a restart.
+    pub number: u32,
     pub log: Arc<Mutex<String>>,
     pub guarded: bool,
     /// The lines that stand above every configuration of a test.
@@ -250,6 +254,21 @@ impl Server {
 
     /// The same with these variables in its environment.
     pub fn launch(config: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
+        Self::of(Path::new(env!("CARGO_BIN_EXE_jetgate")), config, files, variables)
+    }
+
+    /// The same for a program that the test may change.
+    pub fn of(program: &Path, config: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
+        loop {
+            let server = Self::try_of(program, config, files, variables);
+            // The system has given it a port that somebody else uses for UDP.
+            if !config.contains("127.0.0.1:0") || !server.log.lock().unwrap().contains(" goes without HTTP/3") {
+                return server;
+            }
+        }
+    }
+
+    fn try_of(program: &Path, config: &str, files: &[(&str, &str)], variables: &[(&str, &str)]) -> Self {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let name = format!("{}-{}", process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -262,8 +281,10 @@ impl Server {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, text).unwrap();
         }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_jetgate"));
-        let mut process = command.envs(variables.iter().copied()).arg(&folder).stderr(Stdio::piped()).spawn().unwrap();
+        let mut command = Command::new(program);
+        // With a group of its own, all that comes after it can be ended together.
+        command.envs(variables.iter().copied()).arg(&folder).stderr(Stdio::piped()).process_group(0);
+        let mut process = command.spawn().unwrap();
         let mut stderr = BufReader::new(process.stderr.take().unwrap());
         let mut said = String::new();
         let address = loop {
@@ -276,27 +297,43 @@ impl Server {
         let log = Arc::new(Mutex::new(said));
         let lines = log.clone();
         thread::spawn(move || stderr.lines().for_each(|l| *lines.lock().unwrap() += &(l.unwrap() + "\n")));
-        Self { address, folder, process, log, guarded: !config.contains("rules off"), start, has_ended: false }
+        let number = process.id();
+        Self { address, folder, process, number, log, guarded: !config.contains("rules off"), start, has_ended: false }
+    }
+
+    /// Writes another configuration, which no server knows yet.
+    pub fn write(&self, config: &str) {
+        fs::write(self.folder.join("jetgate.conf"), format!("{}{config}", self.start)).unwrap();
     }
 
     /// Writes another configuration, and has the server take it over. Returns whether it did, and what it said.
     pub fn change(&self, config: &str) -> (bool, String) {
-        fs::write(self.folder.join("jetgate.conf"), format!("{}{config}", self.start)).unwrap();
+        self.write(config);
         self.say("reload")
+    }
+
+    /// Has another server take the place of this one. Returns whether it did, and what was said.
+    pub fn restart(&mut self) -> (bool, String) {
+        let (is_done, said) = self.say("restart");
+        if let Some((_, rest)) = said.split_once(" has taken over as process ") {
+            self.number = rest.split('.').next().unwrap().parse().unwrap();
+        }
+        (is_done, said)
     }
 
     /// Runs a command for this server.
     pub fn say(&self, word: &str) -> (bool, String) {
-        let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args([word, &self.process.id().to_string()]).output().unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args([word, &self.number.to_string()]).output().unwrap();
         (run.status.success(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
     }
 
-    pub fn number(&self) -> u32 {
+    /// The number of the first process, which is the one that somebody who has started it knows.
+    pub fn first(&self) -> u32 {
         self.process.id()
     }
 
     pub fn signal(&self, signal: i32) {
-        assert_eq!(unsafe { libc::kill(self.process.id() as i32, signal) }, 0);
+        assert_eq!(unsafe { libc::kill(self.number as i32, signal) }, 0);
     }
 
     /// Waits until it has ended, and returns how, and how long that took.
@@ -364,7 +401,8 @@ impl Drop for Server {
         if thread::panicking() {
             eprintln!("the server ended: {ended:?}, its log:\n{}", self.log.lock().unwrap_or_else(|e| e.into_inner()));
         }
-        let _ = self.process.kill();
+        // SAFETY: the call takes no pointers. The group is the one of the first process, which nobody has waited for if it is still there.
+        unsafe { libc::kill(-(self.process.id() as i32), libc::SIGKILL) };
         let _ = self.process.wait();
         if !thread::panicking() {
             let _ = fs::remove_dir_all(&self.folder);

@@ -544,6 +544,130 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
 }
 
 #[test]
+fn uploads_go_on_while_other_servers_take_over() {
+    let application = Application::start();
+    let app = application.address;
+    let site = |word: &str| {
+        format!(
+            "site.test {{\nlisten 127.0.0.1:0 tls\nrules off\ncertificate a.pem a.key\nrespond 200 {word}\n/echo/* {{\napp {app}\n}}\n}}\n"
+        )
+    };
+    for has_ring in [true, false] {
+        let mut server = Server::begin(&site("one"), &certificates(), has_ring);
+        let first = server.number;
+        // Several, so that each worker has some, for each of the three servers.
+        let begin = |server: &Server| -> Vec<_> {
+            let come = |_| {
+                let mut client = Client::new(server);
+                let stream = client.ask("POST", "/echo/all", &[], false);
+                client.write(stream, &frame(DATA as u8, &body(5000)), false);
+                client.step();
+                (client, stream)
+            };
+            (0..6).map(come).collect()
+        };
+        let mut clients = begin(&server);
+        for word in ["two", "three"] {
+            server.write(&site(word));
+            let (is_done, said) = server.restart();
+            assert!(is_done, "{said}");
+            assert_eq!(Client::new(&server).text("/"), word);
+            clients.extend(begin(&server));
+        }
+        // Everything comes in at the last server now, and has to find the one that it is for.
+        for (client, stream) in &mut clients {
+            client.write(*stream, &frame(DATA as u8, &body(90_000)), false);
+        }
+        for (client, stream) in &mut clients {
+            client.write(*stream, &[], true);
+            let answer = client.answer(*stream);
+            assert_eq!((answer.status(), answer.body.len()), ("200", 95_000));
+            assert!(answer.body[..5000] == body(5000) && answer.body[5000..] == body(90_000));
+        }
+        for (client, _) in &mut clients[..12] {
+            client.end();
+        }
+        assert_eq!(clients[17].0.text("/"), "three");
+        drop(clients);
+        assert!(server.say("status").0);
+
+        // The last one falls over at once: whoever comes then gets the one before, which has let everybody go already.
+        let before = server.number;
+        server.write(&site("four"));
+        assert!(server.restart().0);
+        let mut lost = Client::new(&server);
+        assert_eq!(lost.text("/"), "four");
+        server.signal(libc::SIGKILL);
+        server.number = before;
+        assert!(server.logged("The new server has fallen over, and the one before goes on."));
+        assert_eq!(Client::new(&server).text("/"), "three");
+        // Whoever was at the one that is gone hears that at once, and does not wait for a time limit.
+        let start = Instant::now();
+        let stream = lost.get("/");
+        while lost.left.is_none() {
+            lost.step();
+            assert!(start.elapsed() < Duration::from_secs(3), "{:?}", lost.answers[&stream]);
+        }
+        assert!(matches!(lost.left, Some(ConnectionError::Reset)), "{:?}", lost.left);
+        let _ = first;
+    }
+}
+
+#[test]
+fn another_number_of_workers_harms_nobody() {
+    let application = Application::start();
+    let site = |more: &str| {
+        let app = application.address;
+        format!(
+            "site.test {{\nlisten 127.0.0.1:0 tls\n{more}\nrules off\ncertificate a.pem a.key\nrespond 200 fine\n/echo/* {{\napp {app}\n}}\n}}\n"
+        )
+    };
+    let mut server = Server::with(&site(""), &certificates());
+    let site = site(&format!("listen unix:{}", server.folder.join("door.sock").display()));
+    assert!(server.change(&site).0);
+    let open = |port: u16, kind: &str| {
+        let all = std::fs::read_to_string(format!("/proc/net/{kind}")).unwrap();
+        // Only sockets that wait for others have no port on the other side.
+        all.lines().filter(|line| line.contains(&format!(" 0100007F:{port:04X} 00000000:0000 "))).count()
+    };
+    let port = server.address.port();
+    assert_eq!((open(port, "tcp"), open(port, "udp")), (2, 2));
+    let mut waiting: Vec<_> = (0..6)
+        .map(|_| {
+            let mut client = Client::new(&server);
+            let stream = client.ask("POST", "/echo/all", &[], false);
+            client.write(stream, &frame(DATA as u8, b"first "), false);
+            client.step();
+            (client, stream)
+        })
+        .collect();
+    let mut most = 2;
+    for workers in [5, 1, 7] {
+        std::fs::write(server.folder.join("jetgate.conf"), format!("workers {workers}\n{site}")).unwrap();
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        has(&server.say("status").1, &[&format!("Workers        {workers}, ")]);
+        most = most.max(workers);
+        assert_eq!((open(port, "tcp"), open(port, "udp")), (most, most));
+        // With so many, each of the workers has some.
+        let mut clients: Vec<_> = (0..40).map(|_| Client::new(&server)).collect();
+        clients.iter_mut().for_each(|client| assert_eq!(client.text("/"), "fine"));
+        for _ in 0..20 {
+            let mut local = std::os::unix::net::UnixStream::connect(server.folder.join("door.sock")).unwrap();
+            local.write_all(b"GET / HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n").unwrap();
+            let mut said = String::new();
+            std::io::Read::read_to_string(&mut local, &mut said).unwrap();
+            has(&said, &["HTTP/1.1 200", "fine"]);
+        }
+        assert!(told(&server, "site.test", &["site.test"])[0].is_some());
+    }
+    for (client, stream) in &mut waiting {
+        client.write(*stream, &frame(DATA as u8, b"last"), true);
+        assert_eq!(client.answer(*stream).body, b"first last");
+    }
+}
+
+#[test]
 fn pages_from_the_cache_come_over_http3_too() {
     let application = Application::start();
     let lines = format!("cache 1m\nheader X-Cache {{cache}}\napp http://{}", application.address);

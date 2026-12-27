@@ -262,7 +262,7 @@ fn it_ends_when_everybody_has_an_answer() {
         let mut server = Server::begin(&format!("pid-file number\n{config}"), &[], has_ring);
         assert!(server.address == address && door.exists());
         let number = fs::read_to_string(server.folder.join("number")).unwrap();
-        assert_eq!(number.trim(), server.number().to_string());
+        assert_eq!(number.trim(), server.number.to_string());
         let (mut idle, mut idle_answers) = visit(&server);
         ask_on(&mut idle, "/");
         assert_eq!(next_answer(&mut idle_answers).0, 200);
@@ -326,37 +326,19 @@ fn nobody_has_to_wait_for_the_end_for_long() {
 
 #[test]
 fn systemd_hears_how_it_is() {
-    let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("notify-{}", std::process::id()));
-    fs::create_dir_all(&folder).unwrap();
-    let place = folder.join("notify.sock");
-    let _ = fs::remove_file(&place);
-    let ear = UnixDatagram::bind(&place).unwrap();
-    ear.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let next = || {
-        let mut text = [0; 500];
-        let count = ear.recv(&mut text).unwrap();
-        String::from_utf8_lossy(&text[..count]).into_owned()
-    };
+    let notes = Notes::new();
+    let place = notes.place();
     let application = Application::start();
-    let variables = [("NOTIFY_SOCKET", place.to_str().unwrap()), ("WATCHDOG_USEC", "400000")];
+    let variables = [("NOTIFY_SOCKET", &*place), ("WATCHDOG_USEC", "400000")];
     let mut server = Server::launch(&site("one", &application), &[], &variables);
-    assert_eq!(next(), "READY=1\nSTATUS=1 site on 1 address");
-    assert_eq!(next(), "WATCHDOG=1");
+    assert_eq!(notes.next(), "READY=1\nSTATUS=1 site on 1 address");
+    assert_eq!(notes.next(), "WATCHDOG=1");
     assert!(server.change(&site("two", &application)).0);
-    let mut heard = next();
-    while heard == "WATCHDOG=1" {
-        heard = next();
-    }
-    has(&heard, &["RELOADING=1\nMONOTONIC_USEC="]);
-    has(&next(), &["READY=1"]);
+    has(&notes.word(), &["RELOADING=1\nMONOTONIC_USEC="]);
+    has(&notes.word(), &["READY=1"]);
     server.signal(libc::SIGTERM);
-    let mut heard = next();
-    while heard == "WATCHDOG=1" {
-        heard = next();
-    }
-    assert_eq!(heard, "STOPPING=1");
+    assert_eq!(notes.word(), "STOPPING=1");
     assert_eq!(server.ended().0, Some(0));
-    fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]
@@ -395,11 +377,11 @@ fn a_server_is_found_by_its_configuration_too() {
     let folder = two.folder.to_str().unwrap();
     let (end, said) = run(&["status", folder]);
     assert_eq!(end, 0);
-    has(&said, &[&format!("runs as process {}", two.number()), "Listening on   127.0.0.1:", "Workers        2", "Connections    0"]);
+    has(&said, &[&format!("runs as process {}", two.number), "Listening on   127.0.0.1:", "Workers        2", "Connections    0"]);
     assert_eq!(run(&["-s", "reload", "-c", folder]).0, 0);
     let (end, said) = run(&["reload"]);
     assert_eq!(end, 1);
-    has(&said, &["Several servers run here", &one.number().to_string(), one.folder.to_str().unwrap()]);
+    has(&said, &["Several servers run here", &one.number.to_string(), one.folder.to_str().unwrap()]);
     let (end, said) = run(&["stop", "/not/there"]);
     assert_eq!(end, 1);
     has(&said, &["No jetgate runs with /not/there", folder]);
@@ -410,11 +392,11 @@ fn many_changes_leave_nothing_behind() {
     let application = Application::start();
     let server = Server::with(&site("one", &application), &[]);
     let memory = || {
-        let status = fs::read_to_string(format!("/proc/{}/status", server.number())).unwrap();
+        let status = fs::read_to_string(format!("/proc/{}/status", server.number)).unwrap();
         let line = status.lines().find_map(|line| line.strip_prefix("RssAnon:")).unwrap();
         line.trim().trim_end_matches(" kB").parse::<usize>().unwrap()
     };
-    let files = || fs::read_dir(format!("/proc/{}/fd", server.number())).unwrap().count();
+    let files = || fs::read_dir(format!("/proc/{}/fd", server.number)).unwrap().count();
     let change = |times: usize| {
         for number in 0..times {
             assert!(server.change(&site(["one", "two"][number % 2], &application)).0);
@@ -427,4 +409,344 @@ fn many_changes_leave_nothing_behind() {
     let (before, open) = change(20);
     let (after, open_now) = change(100);
     assert!(after < before + 1000 && open_now <= open + 2, "{before} kB and {open} files, then {after} kB and {open_now}");
+}
+
+/// How many threads a process has. None if it is gone.
+fn threads(number: u32) -> Option<usize> {
+    fs::read_dir(format!("/proc/{number}/task")).ok().map(Iterator::count)
+}
+
+/// Waits for something that takes a moment.
+#[track_caller]
+fn wait_until(what: &str, is_so: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}: this has not come");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn nobody_notices_that_another_server_takes_over() {
+    let application = Application::start();
+    for has_ring in [true, false] {
+        let mut server = Server::begin(&site("one", &application), &[], has_ring);
+        let (address, first) = (server.address, server.first());
+        let (mut waiting, mut answers) = visit(&server);
+        ask_on(&mut waiting, "/");
+        assert_eq!(next_answer(&mut answers), (200, b"one".to_vec()));
+        let (mut upload, mut upload_answers) = visit(&server);
+        upload.write_all(b"POST /slow/1 HTTP/1.1\r\nHost: example.org\r\nContent-Length: 10\r\n\r\nhalf ").unwrap();
+        let (mut tunnel, mut heard) = visit(&server);
+        tunnel.write_all(request("/upgrade", "Connection: Upgrade\r\nUpgrade: shout\r\n").as_bytes()).unwrap();
+        let mut greeting = String::new();
+        while !greeting.ends_with("\r\n\r\n") {
+            heard.read_line(&mut greeting).unwrap();
+        }
+        heard.read_exact(&mut [0; 2]).unwrap();
+
+        let (is_over, answered) = (AtomicBool::new(false), AtomicUsize::new(0));
+        thread::scope(|scope| {
+            for number in 0..4 {
+                let (is_over, answered) = (&is_over, &answered);
+                scope.spawn(move || {
+                    let come = || {
+                        let stream = TcpStream::connect(address).unwrap();
+                        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                        (stream.try_clone().unwrap(), BufReader::new(stream))
+                    };
+                    let (mut stream, mut answers) = come();
+                    while !is_over.load(Relaxed) {
+                        ask_on(&mut stream, "/");
+                        let (head, body) = next_head(&mut answers);
+                        assert!(head.contains(" 200 ") && matches!(&*body, b"one" | b"two"), "{head} {body:?}");
+                        answered.fetch_add(1, Relaxed);
+                        // Half of them come anew each time, and the others when they are told to.
+                        if number % 2 == 0 || head.to_ascii_lowercase().contains("\r\nconnection: close\r\n") {
+                            (stream, answers) = come();
+                        }
+                    }
+                });
+            }
+            let _end = End(&is_over);
+            thread::sleep(Duration::from_millis(50));
+            server.write(&site("two", &application));
+            let (is_done, said) = server.restart();
+            assert!(is_done, "{said}");
+            has(&said, &["jetgate ", " has taken over as process ", "visitors may still get their answers from the one before"]);
+            thread::sleep(Duration::from_millis(50));
+        });
+        assert!(answered.load(Relaxed) > 500, "{answered:?}");
+        assert_ne!(server.number, first);
+        assert_eq!(server.get("/"), (200, b"two".to_vec()));
+
+        // Those from before get what they have asked for, and hear that they should come anew.
+        ask_on(&mut waiting, "/");
+        let (head, body) = next_head(&mut answers);
+        assert_eq!(body, b"one");
+        has(&head.to_ascii_lowercase(), &["\r\nconnection: close\r\n"]);
+        assert_eq!(answers.read(&mut [0; 9]).unwrap(), 0);
+        upload.write_all(b"done!").unwrap();
+        let (head, body) = next_head(&mut upload_answers);
+        has(&head, &["X-Site: one"]);
+        assert_eq!(body, b"slow");
+        // Once all is well, only the last of them holds the one before.
+        assert!(server.say("reload").0);
+        wait_until("one visitor is left", || {
+            server.say("status").1.contains(&format!("Process {first}, the server before this one, still has 1 visitor."))
+        });
+        tunnel.write_all(b"go on").unwrap();
+        let mut echo = [0; 5];
+        heard.read_exact(&mut echo).unwrap();
+        assert_eq!(&echo, b"GO ON");
+        assert!(threads(first).unwrap() > 1);
+        drop((tunnel, heard));
+        // Whoever has started the first one can still talk to it.
+        wait_until("somebody small stands in", || threads(first) == Some(1));
+        assert!(!server.say("status").1.contains("the server before this one"));
+        server.write(&site("three", &application));
+        assert_eq!(unsafe { libc::kill(first as i32, libc::SIGHUP) }, 0);
+        wait_until("the change", || server.get("/").1 == b"three");
+        assert_eq!(unsafe { libc::kill(first as i32, libc::SIGTERM) }, 0);
+        assert_eq!(server.ended().0, Some(0));
+        assert!(is_closed(address) && threads(server.number).is_none());
+    }
+}
+
+#[test]
+fn many_servers_can_follow_each_other() {
+    let application = Application::start();
+    let config = |word: &str, server: Option<&Server>| {
+        let door = server.map_or(String::new(), |server| format!("listen unix:{}\n", server.folder.join("door.sock").display()));
+        site(word, &application).replace("rules off", &format!("{door}rules off"))
+    };
+    let mut server = Server::with(&config("one", None), &[]);
+    assert!(server.change(&config("one", Some(&server))).0);
+    let door = server.folder.join("door.sock");
+    let files = |number: u32| fs::read_dir(format!("/proc/{number}/fd")).unwrap().count();
+    // One of them stays in the first server all the time.
+    let (mut upload, mut upload_answers) = visit(&server);
+    upload.write_all(b"POST /slow/1 HTTP/1.1\r\nHost: example.org\r\nContent-Length: 10\r\n\r\nhalf ").unwrap();
+    let mut open = Vec::new();
+    for word in ["two", "three", "four", "five"] {
+        let before = server.number;
+        server.write(&config(word, Some(&server)));
+        // It can be said by a signal as well.
+        if word == "three" {
+            server.signal(libc::SIGUSR2);
+            let place = server.folder.to_str().unwrap().to_owned();
+            let run = || std::process::Command::new(env!("CARGO_BIN_EXE_jetgate")).args(["status", &place]).output().unwrap().stdout;
+            wait_until("a new server", || {
+                let said = String::from_utf8(run()).unwrap();
+                said.contains("runs as process ")
+                    && !said.contains(&format!("runs as process {before} "))
+                    && !said.contains(&format!("runs as process {before},"))
+            });
+            let said = String::from_utf8(run()).unwrap();
+            let rest = said.split_once("runs as process ").unwrap().1;
+            server.number = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap();
+        } else {
+            let (is_done, said) = server.restart();
+            assert!(is_done, "{said}");
+        }
+        assert_eq!(server.get("/"), (200, word.as_bytes().to_vec()));
+        let mut local = std::os::unix::net::UnixStream::connect(&door).unwrap();
+        local.write_all(request("/", "").as_bytes()).unwrap();
+        assert_eq!(next_answer(&mut BufReader::new(local)), (200, word.as_bytes().to_vec()));
+        assert!(server.say("reload").0);
+        if before != server.first() {
+            wait_until("the one between them has ended", || threads(before).is_none());
+        }
+        open.push(files(server.number));
+    }
+    assert!(open.windows(2).all(|two| two[1] <= two[0]), "{open:?}");
+    upload.write_all(b"done!").unwrap();
+    has(&next_head(&mut upload_answers).0, &["X-Site: one"]);
+    let first = server.first();
+    wait_until("somebody small stands in", || threads(first) == Some(1));
+    // The one that stands in ends like the last server.
+    server.signal(libc::SIGKILL);
+    assert_eq!(server.ended().0, Some(128 + libc::SIGKILL));
+}
+
+/// A program of its own for a server, in a folder that is gone afterwards.
+struct Copy(std::path::PathBuf);
+
+impl Copy {
+    fn new() -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("program-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
+        let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir_all(&folder).unwrap();
+        let copy = Self(folder.join("jetgate"));
+        copy.put(&fs::read(env!("CARGO_BIN_EXE_jetgate")).unwrap());
+        copy
+    }
+
+    /// Puts another program into its place, as the package managers do it.
+    fn put(&self, program: &[u8]) {
+        let new = self.0.with_extension("new");
+        fs::write(&new, program).unwrap();
+        fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        fs::rename(new, &self.0).unwrap();
+    }
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(self.0.parent().unwrap());
+    }
+}
+
+#[test]
+fn a_new_version_that_does_not_work_harms_nobody() {
+    let application = Application::start();
+    let program = Copy::new();
+    let numbers = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("numbers-{}", std::process::id()));
+    let site = |word: &str, application: &Application| format!("pid-file {}\n{}", numbers.display(), site(word, application));
+    let mut server = Server::of(&program.0, &site("one", &application), &[], &[]);
+    let first = server.number;
+    let works = |server: &Server, word: &str| {
+        assert_eq!(server.get("/"), (200, word.as_bytes().to_vec()));
+        assert!(server.say("status").0);
+        assert_eq!(fs::read_to_string(&numbers).unwrap().trim(), server.number.to_string());
+    };
+    // With a mistake in the configuration, it does not even begin.
+    server.write("example.org {\nlisten 127.0.0.1:0\nrespnd 200 two\n}\n");
+    let (is_done, said) = server.restart();
+    assert!(!is_done, "{said}");
+    has(&said, &["respond 200 two", "The new server has not started, and the one before goes on."]);
+    works(&server, "one");
+    server.write(&site("two", &application));
+
+    // One says something and ends, one is killed, one does nothing, and one is no program.
+    for (script, wanted) in [
+        ("#!/bin/sh\necho 'no such library' >&2\nexit 7\n", "no such library"),
+        ("#!/bin/sh\nexit 7\n", "The new server has ended with the answer 7, without a word."),
+        ("#!/bin/sh\nkill -9 $$\n", "The new server has ended by signal 9, without a word."),
+        ("this is no program", "cannot be started"),
+    ] {
+        program.put(script.as_bytes());
+        has(&server.say("status").1, &["The program was changed since then", "jetgate restart"]);
+        let (is_done, said) = server.restart();
+        assert!(!is_done, "{said}");
+        has(&said, &[wanted]);
+        works(&server, "one");
+    }
+    program.put(&fs::read(env!("CARGO_BIN_EXE_jetgate")).unwrap());
+    let (is_done, said) = server.restart();
+    assert!(is_done, "{said}");
+    assert_ne!(server.number, first);
+    works(&server, "two");
+    assert!(!server.say("status").1.contains("The program was changed"));
+
+    // It falls over right after it has taken over. The one before is still there, with its own configuration.
+    server.signal(libc::SIGKILL);
+    server.number = first;
+    assert!(server.logged("The new server has fallen over, and the one before goes on. It has ended by signal 9, after "));
+    works(&server, "one");
+    has(&server.say("status").1, &["The new server has fallen over"]);
+    // It can be tried again, and nothing speaks of the trouble any more.
+    let (is_done, said) = server.restart();
+    assert!(is_done, "{said}");
+    works(&server, "two");
+    assert!(!server.say("status").1.contains("fallen over"));
+    assert!(server.say("stop").0);
+    assert_eq!(server.ended().0, Some(0));
+    assert!(!numbers.exists());
+}
+
+/// Where a server tells systemd how it is.
+struct Notes {
+    folder: std::path::PathBuf,
+    ear: UnixDatagram,
+}
+
+impl Notes {
+    fn new() -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("notify-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
+        let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+        fs::create_dir_all(&folder).unwrap();
+        let ear = UnixDatagram::bind(folder.join("notify.sock")).unwrap();
+        ear.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        Self { folder, ear }
+    }
+
+    fn place(&self) -> String {
+        self.folder.join("notify.sock").display().to_string()
+    }
+
+    fn next(&self) -> String {
+        let mut text = [0; 500];
+        let count = self.ear.recv(&mut text).unwrap();
+        String::from_utf8_lossy(&text[..count]).into_owned()
+    }
+
+    /// The next one that is more than a sign of life.
+    fn word(&self) -> String {
+        loop {
+            let next = self.next();
+            if next != "WATCHDOG=1" {
+                return next;
+            }
+        }
+    }
+}
+
+impl Drop for Notes {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+#[test]
+fn systemd_hears_who_has_taken_over() {
+    let notes = Notes::new();
+    let application = Application::start();
+    let place = notes.place();
+    let variables = [("NOTIFY_SOCKET", &*place), ("WATCHDOG_USEC", "400000")];
+    let mut server = Server::launch(&site("one", &application), &[], &variables);
+    let first = server.first();
+    has(&notes.word(), &["READY=1"]);
+    let (is_done, said) = server.restart();
+    assert!(is_done, "{said}");
+    // Until all is well, it still looks at the first one, which lives.
+    assert_eq!((notes.next(), notes.next()), ("WATCHDOG=1".to_owned(), "WATCHDOG=1".to_owned()));
+    assert!(server.say("reload").0);
+    assert_eq!(notes.word(), format!("MAINPID={}", server.number));
+    has(&notes.word(), &["READY=1\nSTATUS=1 site"]);
+    has(&notes.word(), &["RELOADING=1"]);
+    has(&notes.word(), &["READY=1"]);
+    assert_eq!(notes.next(), "WATCHDOG=1");
+    // Nobody has to stand in for it, because systemd knows the next one.
+    assert_eq!(server.ended().0, Some(0));
+    assert!(threads(first).is_none());
+    assert_eq!(server.get("/"), (200, b"one".to_vec()));
+    assert!(server.say("stop").0);
+    assert_eq!(notes.word(), "STOPPING=1");
+}
+
+#[test]
+fn the_end_waits_for_the_servers_before_too() {
+    let application = Application::start();
+    for (word, slow, is_whole) in [("quit", 1500, true), ("stop", 60_000, false)] {
+        let mut server = Server::with(&("finish-within 8s\n".to_owned() + &site("one", &application)), &[]);
+        let (mut waiting, mut answers) = visit(&server);
+        ask_on(&mut waiting, &format!("/slow/{slow}"));
+        thread::sleep(Duration::from_millis(100));
+        assert!(server.restart().0);
+        let start = Instant::now();
+        let (is_done, said) = server.say(word);
+        assert!(is_done, "{said}");
+        // It comes back when all of them are gone.
+        let (status, time) = server.ended();
+        assert!(status == Some(0) && time < Duration::from_millis(300), "{status:?} after {time:?}");
+        if is_whole {
+            assert_eq!(next_answer(&mut answers), (200, b"slow".to_vec()));
+        } else {
+            assert_eq!(answers.read(&mut [0; 9]).unwrap_or(0), 0);
+            assert!(start.elapsed() < Duration::from_secs(7), "{:?}", start.elapsed());
+        }
+    }
 }

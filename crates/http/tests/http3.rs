@@ -2,7 +2,7 @@
 use bytes::{Bytes, BytesMut};
 use http::{
     Fields,
-    http3::{Arrival, Body, Endpoint, Handler, Limits, Stream, worker},
+    http3::{Arrival, Body, Endpoint, Handler, Home, Limits, Stream, home},
 };
 use quinn_proto::{
     ClientConfig, Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, ReadError, StreamId,
@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const HOME: Home = Home { worker: 7, generation: 3 };
 const GET: &[u8] = b"\x01\x10\0\0\xd1\xd7\x50\x09localhost\xc1";
 /// With `content-length: 9`.
 const POST: &[u8] = b"\x01\x13\0\0\xd4\xd7\x50\x09localhost\xc1\x54\x019";
@@ -102,7 +103,7 @@ impl Pair {
         let mut client = quinn_proto::Endpoint::new(Arc::new(EndpointConfig::new(Arc::new(key))), None, true, None);
         let now = Instant::now();
         let (handle, quic) = client.connect(now, trust.clone(), server_address(), "localhost").unwrap();
-        let server = Endpoint::new(tls.clone(), limits, 7, [1; 32]).unwrap();
+        let server = Endpoint::new(tls.clone(), limits, HOME, [1; 32]).unwrap();
         Self { server, app: App::default(), client, handle, quic, lost: None, got: HashMap::new(), resets: HashMap::new(), now, faults }
     }
 
@@ -696,13 +697,13 @@ fn shutdown() {
 }
 
 #[test]
-fn ids_carry_the_worker() {
+fn ids_say_where_a_connection_is_at_home() {
     let mut pair = Pair::new(Limits::default(), 0);
     pair.ask(GET, true);
     let mut buffer = Vec::new();
     assert!(pair.quic.poll_transmit(pair.now, 1, &mut buffer).is_some());
-    assert_eq!(worker(&buffer), Some(7));
+    assert_eq!(home(&buffer), Some(HOME));
     buffer[5] ^= 1;
-    assert_eq!(worker(&buffer), None);
-    assert_eq!((worker(b""), worker(b"\xc0\0\0\0\x01\x0a123"), worker(b"\x40abc")), (None, None, None));
+    assert_eq!(home(&buffer), None);
+    assert_eq!((home(b""), home(b"\xc0\0\0\0\x01\x0c123"), home(b"\x40abc")), (None, None, None));
 }

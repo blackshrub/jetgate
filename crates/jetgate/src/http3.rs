@@ -3,6 +3,7 @@
 use crate::{
     buffers::Kind,
     datagram::{self, Message},
+    doors::Ways,
     http,
     known::Visitor,
     runtime::{Ask, Asked, Bell, Keep, here, received, sleep},
@@ -14,7 +15,7 @@ use io_uring::types::Timespec;
 use protocols::{
     Fields,
     bytes::BytesMut,
-    http3::{Arrival, Body, Endpoint, Handler, Limits, Map, Stream},
+    http3::{Arrival, Body, Endpoint, Handler, Home, Limits, Map, Stream, home},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -46,6 +47,13 @@ pub struct Shared {
     state: Cell<State>,
     /// The task that takes the datagrams.
     receiver: Cell<u32>,
+    /// Another server has taken over. If it takes the datagrams too, those for this one come on a way of their own.
+    is_left: Cell<bool>,
+    way: RefCell<Option<Arc<OwnedFd>>>,
+    /// They come in somewhere else from now on, and the task has not seen it yet.
+    is_moving: Cell<bool>,
+    /// To the servers before this one, whose clients still send to this door.
+    ways: RefCell<Ways>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -64,10 +72,11 @@ fn limits(times: &Times) -> Limits {
 /// Serves everybody who comes in through this socket, until its door is closed.
 pub fn start(
     socket: Arc<OwnedFd>,
+    ways: Ways,
     door: usize,
     tls: Arc<ServerConfig>,
     times: &Times,
-    worker: usize,
+    home: Home,
     secret: [u8; 32],
 ) -> Option<Rc<Shared>> {
     if let Err(e) = here().make_buffers(Kind::Wide) {
@@ -75,13 +84,17 @@ pub fn start(
         return None;
     }
     // It only fails without the cipher that the first packets need, and ours always has that one.
-    let http = Endpoint::new(tls, limits(times), worker as u8, secret).ok()?;
+    let http = Endpoint::new(tls, limits(times), home, secret).ok()?;
     let shared = Rc::new(Shared {
         http: RefCell::new(http),
         streams: RefCell::default(),
         bell: Bell::default(),
         state: Cell::new(State::Open),
         receiver: Cell::default(),
+        is_left: Cell::default(),
+        way: RefCell::default(),
+        is_moving: Cell::default(),
+        ways: RefCell::new(ways),
     });
     shared.receiver.set(here().spawn(receive(shared.clone(), socket.clone(), News::new(door))));
     here().spawn(send(shared.clone(), socket, News::new(door)));
@@ -129,17 +142,23 @@ impl Handler for News {
 /// Takes in datagrams until all clients have left.
 async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
     while !shared.is_over() {
-        let asked = here().ask(Ask::Datagrams(socket.as_raw_fd(), datagram::shape()), Keep::Nothing);
+        let way = shared.way.borrow().clone();
+        if shared.is_moving.replace(false) {
+            // Whoever has come in until now is known, so the others can be sent away.
+            shared.bell.ring();
+        }
+        let from = way.as_ref().unwrap_or(&socket);
+        let asked = here().ask(Ask::Datagrams(from.as_raw_fd(), datagram::shape()), Keep::Nothing);
         let error = loop {
             let (result, flags) = poll_fn(|_| {
-                if shared.is_over() {
+                if shared.is_over() || shared.is_moving.get() {
                     asked.stop();
                 }
                 asked.next().map_or(Poll::Pending, Poll::Ready)
             })
             .await;
             let buffer = received(result, flags);
-            if let Some(batch) = datagram::read(&buffer) {
+            if let Some(batch) = datagram::read(if way.is_some() { datagram::inner(&buffer) } else { &buffer }) {
                 shared.take(&batch, &mut news);
             }
             if asked.is_over() {
@@ -197,7 +216,8 @@ impl Sender {
         }
         self.is_last_turn = false;
         let now = Instant::now();
-        let is_closed = server::is_closed_for_quic(self.news.door);
+        let is_left = self.shared.is_left.get() && !self.shared.is_moving.get();
+        let is_closed = is_left || server::is_closed_for_quic(self.news.door);
         if is_closed && self.shared.state.get() == State::Open {
             self.shared.state.set(State::Leaving);
             self.shared.http.borrow_mut().shutdown(now);
@@ -212,7 +232,9 @@ impl Sender {
         }
         self.collect();
         self.dispatch(now);
-        if is_closed && self.under_way.is_empty() && self.shared.http.borrow().is_idle() {
+        // Clients of the servers before this one may still need it.
+        let is_done = self.under_way.is_empty() && self.shared.http.borrow().is_idle() && self.shared.ways.borrow().is_empty();
+        if is_closed && is_done {
             self.shared.state.set(State::Over);
             // Nobody calls it any more. Visitors who are known to it would count as if they were here.
             self.shared.http.borrow_mut().clear();
@@ -282,6 +304,39 @@ impl Shared {
         }
     }
 
+    /// Another server has taken over. If it takes the datagrams too, those for this one come on this way.
+    pub fn leave(&self, way: Option<Arc<OwnedFd>>) {
+        self.is_left.set(true);
+        self.is_moving.set(way.is_some());
+        *self.way.borrow_mut() = way;
+        here().wake(self.receiver.get());
+        self.bell.ring();
+    }
+
+    /// The other server is gone, so all datagrams are for this one again.
+    pub fn come_back(&self) {
+        self.is_left.set(false);
+        self.is_moving.set(self.way.take().is_some());
+        here().wake(self.receiver.get());
+    }
+
+    /// The server with this generation has ended.
+    pub fn forget(&self, generation: u8) {
+        self.ways.borrow_mut().retain(|(of, _)| *of != generation);
+        self.bell.ring();
+    }
+
+    /// Whether this datagram was for a server before this one, and is on its way there.
+    fn pass_on(&self, batch: &datagram::Batch, one: &[u8]) -> bool {
+        let ways = self.ways.borrow();
+        let home = if ways.is_empty() { None } else { home(one) };
+        let way = home.and_then(|home| ways.iter().find(|(generation, _)| *generation == home.generation));
+        let Some((_, way)) = way else { return false };
+        // Whatever goes wrong with it, the client sends it again.
+        let _ = datagram::pass_on(&**way, batch, one);
+        true
+    }
+
     /// Has it see whether its door is still open.
     pub fn ring(&self) {
         self.bell.ring();
@@ -298,6 +353,9 @@ impl Shared {
         let mut http = self.http.borrow_mut();
         while !rest.is_empty() {
             let one = rest.split_to(batch.segment.min(rest.len()));
+            if self.pass_on(batch, &one) {
+                continue;
+            }
             http.receive(now, batch.from, batch.to, batch.mark, one, news);
         }
         drop(http);

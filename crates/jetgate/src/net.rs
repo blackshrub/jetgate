@@ -9,7 +9,7 @@ use std::{
         unix::{
             ffi::OsStrExt,
             fs::{FileTypeExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
+            net::{UnixDatagram, UnixListener, UnixStream},
         },
     },
     path::Path,
@@ -204,6 +204,13 @@ pub fn listeners(address: SocketAddr, count: usize, is_ours: bool) -> io::Result
     Ok((address, std::iter::once(Ok(first)).chain(more).collect::<io::Result<_>>()?))
 }
 
+/// Opens one more of them at an address that has some, for a worker that has none.
+pub fn one_more_listener(address: SocketAddr) -> io::Result<OwnedFd> {
+    let socket = bound(address, true)?;
+    listen(&socket)?;
+    Ok(socket)
+}
+
 /// One socket for datagrams per worker, in the order of the workers.
 pub fn datagrams(address: SocketAddr, count: usize, is_ours: bool) -> io::Result<Vec<OwnedFd>> {
     if !is_ours {
@@ -215,6 +222,32 @@ pub fn datagrams(address: SocketAddr, count: usize, is_ours: bool) -> io::Result
         steer(&sockets[0], count as u32)?;
     }
     Ok(sockets)
+}
+
+/// Opens more of them at an address that has some, so that there are this many. Each connection stays where it is: the places of those
+/// from before do not change, and the kernel finds them by the same numbers.
+pub fn more_datagrams(address: SocketAddr, before: usize, count: usize) -> io::Result<Vec<OwnedFd>> {
+    let more = (before..count).map(|_| datagram_socket(address, true)).collect::<io::Result<Vec<_>>>()?;
+    more.first().map_or(Ok(()), |one| steer(one, count as u32))?;
+    Ok(more)
+}
+
+/// Asks for as much room as a worker needs. Only an administrator may go beyond the limit of the system.
+fn widen(socket: &OwnedFd) {
+    for (forced, asked) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
+        let _ = set(socket, libc::SOL_SOCKET, forced, WAITING).or_else(|_| set(socket, libc::SOL_SOCKET, asked, WAITING));
+    }
+}
+
+/// Both ends of a way on which one server passes datagrams on to another one.
+pub fn way() -> io::Result<(OwnedFd, OwnedFd)> {
+    let (one, other) = UnixDatagram::pair()?;
+    one.set_nonblocking(true)?;
+    other.set_nonblocking(true)?;
+    let (one, other) = (OwnedFd::from(one), OwnedFd::from(other));
+    widen(&one);
+    widen(&other);
+    Ok((one, other))
 }
 
 fn datagram_socket(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
@@ -242,10 +275,7 @@ fn datagram_socket(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> 
     options.iter().try_for_each(|&(level, name, value)| set(&socket, level, name, value))?;
     // Saves work where the kernel can do it.
     let _ = set(&socket, libc::SOL_UDP, libc::UDP_GRO, 1);
-    for (forced, asked) in [(libc::SO_RCVBUFFORCE, libc::SO_RCVBUF), (libc::SO_SNDBUFFORCE, libc::SO_SNDBUF)] {
-        // Only an administrator may go beyond the limit of the system.
-        let _ = set(&socket, libc::SOL_SOCKET, forced, WAITING).or_else(|_| set(&socket, libc::SOL_SOCKET, asked, WAITING));
-    }
+    widen(&socket);
     let (address, length) = raw.raw();
     // SAFETY: the address is as long as it is said to be.
     checked(unsafe { libc::bind(socket.as_raw_fd(), address, length) })?;

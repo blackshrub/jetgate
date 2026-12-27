@@ -222,7 +222,6 @@ fn a_wrong_command_gets_one_line_that_helps() {
         (&["-x"], "jetgate has no option -x"),
         (&["-c"], "-c needs a file"),
         (&["-s", "relod"], "Did you mean: jetgate -s reload"),
-        (&["restart"], "Today, "),
         (&["reload", "good.conf", "other.conf"], "good.conf and other.conf"),
         (&["convert", "good.conf"], "jetgate check PATH"),
         (&["words", "--json"], "Only \"jetgate check\" takes --json"),

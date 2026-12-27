@@ -15,6 +15,7 @@ mod doors;
 mod epoll;
 mod exchange;
 mod files;
+mod handover;
 mod http;
 mod http1;
 mod http2;
@@ -43,6 +44,7 @@ mod streams;
 mod systemd;
 mod tags;
 
+use handover::Task;
 use std::{fmt::Display, process};
 
 /// Where a configuration is if nobody says it.
@@ -57,5 +59,9 @@ fn fail(message: impl Display) -> ! {
 
 fn main() {
     memory::begin();
-    keeper::run(commands::run())
+    match handover::task() {
+        Some(Task::StandIn) => keeper::stand_in(),
+        Some(Task::TakeOver(line)) => keeper::run(commands::run(), Some(line)),
+        None => keeper::run(commands::run(), None),
+    }
 }

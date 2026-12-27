@@ -3,7 +3,7 @@
 use bytes::BytesMut;
 use http::{
     Fields,
-    http3::{Arrival, Body, Endpoint, Handler, Limits, Stream},
+    http3::{Arrival, Body, Endpoint, Handler, Home, Limits, Stream},
 };
 use quinn_proto::{ClientConfig, Connection, ConnectionHandle, DatagramEvent, Dir, EndpointConfig, Event, StreamEvent, StreamId, VarInt};
 use std::{
@@ -271,7 +271,7 @@ fn main() {
     let trust = ClientConfig::new(Arc::new(quinn_proto::crypto::rustls::QuicClientConfig::try_from(trust).unwrap()));
     println!("{:24}{:>12}{:>12}{:>12}{:>12}", "", "ns each", "packets in", "packets out", "MB/s");
     for load in LOADS.into_iter().filter(|load| chosen.contains(&load.0[..1])) {
-        let server = Endpoint::new(tls.clone(), Limits::default(), 7, [1; 32]).unwrap();
+        let server = Endpoint::new(tls.clone(), Limits::default(), Home { worker: 7, generation: 0 }, [1; 32]).unwrap();
         let slots = [Slot(Mutex::new(None), Condvar::new()), Slot(Mutex::new(None), Condvar::new())];
         thread::scope(|scope| {
             thread::Builder::new().name("server".to_owned()).spawn_scoped(scope, || serve(server, load.4, &slots[0], &slots[1])).unwrap();

@@ -17,39 +17,56 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Number of the worker, a check of the rest, 8 random bytes.
-const ID: usize = 10;
+/// Its home, a check of the rest in two bytes, and 8 random bytes.
+const ID: usize = 12;
 /// Answers to clients without a connection that may wait to be sent. More are dropped, as the network would do.
 const REPLIES: usize = 256;
 
-/// Which worker a datagram belongs to: our connection ids carry its number. None for a new connection. The id that a client
-/// makes up for its first datagrams looks like one of ours once in 256 times. They all go to the same worker then, which is fine.
-pub fn worker(datagram: &[u8]) -> Option<u8> {
+/// Where a connection is at home. All its ids say so, and so its datagrams get there from every address and through every process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Home {
+    /// The first byte of the id, by which the kernel can choose a worker.
+    pub worker: u8,
+    /// A server that takes over from another one has the next number.
+    pub generation: u8,
+}
+
+/// Where a datagram belongs. None for a new connection: the id that a client makes up for its first datagrams is mostly shorter than
+/// ours or longer, and looks like one of them by chance less than once in ten million times.
+pub fn home(datagram: &[u8]) -> Option<Home> {
     let id = match datagram.first()? {
         0x80.. if *datagram.get(5)? as usize == ID => datagram.get(6..6 + ID)?,
         0x80.. => return None,
         _ => datagram.get(1..1 + ID)?,
     };
-    (id[1] == check(id)).then_some(id[0])
+    let id = id.first_chunk()?;
+    (id[2..4] == check(id)).then_some(Home { worker: id[0], generation: id[1] })
 }
 
-fn check(id: &[u8]) -> u8 {
-    id[2..].iter().fold(id[0] ^ 0x6a, |sum, byte| sum.rotate_left(3) ^ byte)
+fn check(id: &[u8; ID]) -> [u8; 2] {
+    let [worker, generation, _, _, random @ ..] = *id;
+    let home = u64::from(u16::from_le_bytes([worker, generation])).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    let mixed = (u64::from_le_bytes(random) ^ home).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    ((mixed >> 48) as u16).to_le_bytes()
 }
 
-struct Ids(u8);
+struct Ids(Home);
 
 impl ConnectionIdGenerator for Ids {
     fn generate_cid(&mut self) -> ConnectionId {
-        let mut id = [self.0; ID];
+        let mut id = [0; ID];
         // It fails only if the system has no random numbers, and then no handshake works either.
-        let _ = rand::fill(&mut id[2..]);
-        id[1] = check(&id);
+        let _ = rand::fill(&mut id[4..]);
+        (id[0], id[1]) = (self.0.worker, self.0.generation);
+        let check = check(&id);
+        id[2..4].copy_from_slice(&check);
         ConnectionId::new(&id)
     }
 
+    /// Those of a server that has ended since then are fine too: only so does their client hear that the connection is gone.
     fn validate(&self, id: &ConnectionId) -> Result<(), InvalidCid> {
-        if id.len() == ID && id[0] == self.0 && id[1] == check(id) { Ok(()) } else { Err(InvalidCid) }
+        let id: Option<&[u8; ID]> = id.first_chunk().filter(|_| id.len() == ID);
+        if id.is_some_and(|id| id[0] == self.0.worker && id[2..4] == check(id)) { Ok(()) } else { Err(InvalidCid) }
     }
 
     fn cid_len(&self) -> usize {
@@ -102,11 +119,11 @@ pub struct Endpoint<V> {
 impl<V> Endpoint<V> {
     /// `secret` is the same for all workers, and best also after a restart: clients then hear at once that their connection is gone.
     /// The socket may not let the network split datagrams.
-    pub fn new(tls: Arc<rustls::ServerConfig>, limits: Limits, worker: u8, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
+    pub fn new(tls: Arc<rustls::ServerConfig>, limits: Limits, home: Home, secret: [u8; 32]) -> Result<Self, NoInitialCipherSuite> {
         let limits = limits.widened();
         let reset = hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, &secret), b"stateless reset");
         let mut config = EndpointConfig::new(Arc::new(hmac::Key::new(hmac::HMAC_SHA256, reset.as_ref())));
-        config.supported_versions(vec![VERSION]).cid_generator(move || Box::new(Ids(worker)));
+        config.supported_versions(vec![VERSION]).cid_generator(move || Box::new(Ids(home)));
         let server = server_config(&tls, &limits, &secret)?;
         Ok(Self {
             quic: quinn_proto::Endpoint::new(Arc::new(config), Some(server), true, None),

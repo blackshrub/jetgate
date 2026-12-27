@@ -1,5 +1,5 @@
 //! What the command line asks for.
-use crate::{USUAL, control::Server, epoll, fail, keeper, log, net, rights::Rights, setup::Live};
+use crate::{USUAL, control::Server, epoll, fail, handover::Program, keeper, log, net, rights::Rights, setup::Live};
 use config::{
     model::Address,
     report::{self, Checked},
@@ -69,7 +69,15 @@ If something is wrong with it, this says what, and the server goes on as before.
 PATH is only needed if several servers run: it is the configuration of the one that is meant.",
         Now(|asked| order(asked, "reload")),
     ),
-    ("restart", "", "Ends the running server and starts it again.", Later(AGAIN)),
+    (
+        "restart",
+        "[PATH]",
+        "Starts the program again, for example a new version, and has it take over from the running one.
+Nobody notices: whoever comes gets the new server, and those who are here get all that they have asked for from the one before.
+If the new one does not start, this says why, and the server goes on as before. It also does so if the new one falls over within
+10 seconds. Nothing is needed for a changed configuration but \"jetgate reload\".",
+        Now(|asked| order(asked, "restart")),
+    ),
     (
         "stop",
         "[PATH]",
@@ -124,8 +132,6 @@ The answer is 0 if it runs, and 3 if it does not.",
     ),
 ];
 
-const AGAIN: &str =
-    "Today, look at the configuration with \"jetgate check\", end the server with \"pkill -x jetgate\", and start it again.";
 /// What nginx has behind `-s`.
 const SIGNALS: &[&str] = &["reload", "quit", "stop", "reopen"];
 
@@ -178,6 +184,7 @@ pub struct Start {
     pub live: Live,
     /// The folder that is shown because it has no configuration.
     pub shown: Option<String>,
+    pub program: Program,
 }
 
 /// Does what the command line asks for. Only a start comes back from here.
@@ -200,13 +207,14 @@ pub fn run() -> Start {
     if asked.all || asked.json {
         refuse("--all and --json belong to a check: jetgate check --all");
     }
+    let program = Program::of_this();
     let place = asked.place();
     let mut found = place.read();
     if let Some(live) = found.prepare(false, None) {
         // Whoever has written "daemon on" waits for a prompt that does not come.
         let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS);
         stays.into_iter().for_each(|note| eprintln!("{}: {}", found.checked.sources.place(note.at), note.text));
-        return Start { place, base: found.base, live, shown: found.shown };
+        return Start { place, base: found.base, live, shown: found.shown, program };
     }
     fail(found.checked.report(&found.path, false).trim_end())
 }

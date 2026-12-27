@@ -589,11 +589,20 @@ pub enum Expires {
 pub type Access = Vec<(bool, Option<Net>)>;
 
 /// Rules that a request has to pass.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Eq)]
 pub struct RuleSet {
     /// Those that the server brings with it.
     pub built_in: bool,
     pub files: Vec<PathBuf>,
+    /// The first line that asks for them.
+    pub at: At,
+}
+
+impl PartialEq for RuleSet {
+    /// They are the same wherever they are written.
+    fn eq(&self, other: &Self) -> bool {
+        (self.built_in, &self.files) == (other.built_in, &other.files)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

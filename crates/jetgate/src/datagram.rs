@@ -1,9 +1,9 @@
 //! Datagrams as the kernel hands them over and takes them: with an address, and with notes beside the bytes.
 use crate::net::Address;
 use std::{
-    mem,
+    io, mem,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    os::fd::RawFd,
+    os::fd::{AsRawFd, RawFd},
     ptr,
 };
 
@@ -65,13 +65,34 @@ pub struct Batch<'a> {
     /// All datagrams are as long as this, only the last one may be shorter.
     pub segment: usize,
     pub bytes: &'a [u8],
+    /// All that the kernel has written before the bytes.
+    head: &'a [u8],
+}
+
+/// Hands one of these datagrams to the server that it belongs to, the way it came. Without room for it, it is lost, as a network loses
+/// what is too much.
+pub fn pass_on(to: &impl AsRawFd, batch: &Batch, one: &[u8]) -> io::Result<()> {
+    let part = |bytes: &[u8]| libc::iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+    let mut parts = [part(batch.head), part(one)];
+    // SAFETY: all parts live until the call is over, and the kernel only reads them.
+    let sent = unsafe {
+        let mut message: libc::msghdr = mem::zeroed();
+        (message.msg_iov, message.msg_iovlen) = (parts.as_mut_ptr(), parts.len());
+        libc::sendmsg(to.as_raw_fd(), &raw const message, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+    };
+    if sent < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+}
+
+/// What another server has passed on lies in a datagram of its own.
+pub fn inner(buffer: &[u8]) -> &[u8] {
+    buffer.get(START..).unwrap_or_default()
 }
 
 /// Reads what the kernel has written into a buffer.
 pub fn read(buffer: &[u8]) -> Option<Batch<'_>> {
     let (head, bytes) = buffer.split_at_checked(START)?;
     let number = |at: usize| u32::from_ne_bytes(head[at..at + 4].try_into().unwrap_or_default()) as usize;
-    let mut batch = Batch { from: address(&head[LENGTHS..LENGTHS + NAME])?, to: None, mark: None, segment: bytes.len(), bytes };
+    let mut batch = Batch { from: address(&head[LENGTHS..LENGTHS + NAME])?, to: None, mark: None, segment: bytes.len(), bytes, head };
     let mut notes = &head[LENGTHS + NAME..][..number(4).min(NOTES)];
     while let Some(start) = notes.first_chunk::<NOTE>() {
         let length = usize::from_ne_bytes(*start.first_chunk()?);

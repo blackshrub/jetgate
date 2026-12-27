@@ -159,7 +159,7 @@ download and nothing to switch on.
 
 **A site is a few lines.** Write them into `jetgate.conf` and start `jetgate jetgate.conf`:
 
-```
+```jetgate
 example.com {
   files /var/www/example
   /api/* app 127.0.0.1:3000
@@ -251,7 +251,7 @@ it at once. No restart, and no visitor loses the connection.
 **You see a mistake before your visitors do.** `jetgate check` reads the whole configuration, and says which line is wrong and what to write
 instead:
 
-```
+```text
 jetgate.conf:3:10: there is no line "aap"
   3 |   /api/* aap 127.0.0.1:3000
     |          ^^^
@@ -259,7 +259,7 @@ jetgate.conf:3:10: there is no line "aap"
     |   /api/* app 127.0.0.1:3000
 ```
 
-What your hands know from nginx works as well: `jetgate -t`, `-T`, `-c` and `-g`. `jetgate explain https://example.com/api/users` says which
+What your hands know from nginx works as well: `jetgate -t`, `-T`, `-c`, `-g` and `-s reload`. `jetgate explain https://example.com/api/users` says which
 line answers an address, and `jetgate words` shows everything that you can write, with an example for each.
 
 ## The numbers
@@ -397,12 +397,13 @@ Groups of applications over TCP or local sockets, with weights and a second try 
 [A cache](docs/cache.md) that asks your application once however many visitors come, and shows the last good page when the application
 is down. Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
 and access by address. The complete OWASP rules with your exceptions, before your application sees a byte. `jetgate check` for the
-configuration, before you start it.
+configuration, before you start it. [Changes and new versions](docs/running.md) while everybody stays connected, over HTTP/3 too: a
+mistake changes nothing, and if a new version falls over, the one before takes its place back by itself.
 
 **In the works, in this order:**
 
-- PHP through FastCGI, and load balancing with health checks.
-- `jetgate reload` and `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
+- PHP through FastCGI, load balancing with health checks, and TCP connections sent on by the name they ask for.
+- `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.
 
 What jetgate does not understand, it refuses: there is no free pass around the rules. [`PRODUCT.md`](PRODUCT.md) has the whole plan.

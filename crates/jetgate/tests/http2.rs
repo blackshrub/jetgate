@@ -413,6 +413,38 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
 }
 
 #[test]
+fn a_connection_ends_politely_when_another_server_takes_over() {
+    let application = Application::start();
+    let app = application.address;
+    let site = |word: &str| format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n}}\n");
+    for has_ring in [true, false] {
+        let mut server = Server::begin(&site("one"), &[], has_ring);
+        let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
+        let first = idle.get("/");
+        assert_eq!(idle.answer(first).body, b"one");
+        let slow = client.get("/slow/2500");
+        while !application.saw("GET /slow/2500 ") {
+            thread::sleep(Duration::from_millis(1));
+        }
+        application.seen.lock().unwrap().clear();
+        server.write(&site("two"));
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        client.until(|client| client.left.is_some());
+        assert!(!client.answers[&slow].is_over);
+        assert_eq!(client.answer(slow).body, b"slow");
+        while client.read() {}
+        assert_eq!(client.left, Some(0));
+        // Whoever waits for nothing has to leave as well.
+        while idle.read() {}
+        assert_eq!(idle.left, Some(0));
+        let mut new = Client::new(&server);
+        let first = new.get("/");
+        assert_eq!(new.answer(first).body, b"two");
+    }
+}
+
+#[test]
 fn pages_from_the_cache_come_over_http2_too() {
     let application = Application::start();
     let lines = format!("cache 1m\nheader X-Cache {{cache}}\napp http://{}", application.address);

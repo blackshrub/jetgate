@@ -15,9 +15,11 @@ mod certificate;
 mod connection;
 mod identity;
 mod sites;
+mod tickets;
 
 pub use certificate::{Certificate, Problem, authorities};
 pub use connection::{Connection, Error, Received, cipher_name};
 pub use identity::Identity;
 pub use rustls;
 pub use sites::{Clients, Rules, Site, Sites, Tls, Version, group_name, is_quantum_safe};
+pub use tickets::{Seed, ticket_seed, use_ticket_seed};

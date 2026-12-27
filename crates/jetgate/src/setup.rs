@@ -18,6 +18,7 @@ use crate::{
 use cache::{Near, Store};
 use config::{
     model::{self, Area, Change, Config, Expires, Hosts, RuleSet, Site, Step, Times},
+    tree::At,
     value::{Piece, Text, Value},
 };
 use firewall::{
@@ -29,6 +30,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::{BTreeSet, HashMap},
     fmt::Write,
+    fs::File,
     net::SocketAddr,
     path::{Path, PathBuf},
     rc::Rc,
@@ -226,7 +228,7 @@ impl Ready {
 }
 
 /// What this version cannot do yet, and where it is asked for.
-fn missing(config: &Config) -> Vec<(config::tree::At, &'static str)> {
+fn missing(config: &Config) -> Vec<(At, &'static str)> {
     use config::model::{Answer, Checked, Otherwise};
     let mut all = Vec::new();
     for listener in &config.listeners {
@@ -256,7 +258,7 @@ fn missing(config: &Config) -> Vec<(config::tree::At, &'static str)> {
 
 impl Judge {
     /// Makes a firewall of these rules, or goes on with the one that is there already.
-    fn new(set: &RuleSet, base: &Path, before: &[Arc<Self>]) -> Result<Arc<Self>, String> {
+    fn new(set: &RuleSet, base: &Path, place: &dyn Fn(At) -> String, before: &[Arc<Self>]) -> Result<Arc<Self>, String> {
         if let Some(same) = before.iter().find(|judge| judge.set == *set && judge.seen.is_same()) {
             return Ok(same.clone());
         }
@@ -265,7 +267,12 @@ impl Judge {
             let _ = writeln!(text, "Include {}", source::built_in().display());
         }
         for file in &set.files {
-            let _ = writeln!(text, "Include {}", base.join(file).display());
+            let path = base.join(file);
+            if let Err(e) = File::open(&path) {
+                let (at, path, cure) = (place(set.at), path.display(), "Write this file, or the path of another one");
+                return Err(format!("{at}: the rules in {path} cannot be read: {e}. {cure}\n"));
+            }
+            let _ = writeln!(text, "Include {}", path.display());
         }
         let (program, seen) = Seen::during(|| program::load_text(&text, Path::new("")));
         let mut program = program.map_err(|errors| errors.iter().fold(String::new(), |all, error| format!("{all}{error}\n")))?;
@@ -323,7 +330,7 @@ fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize
 
 impl Live {
     /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is.
-    pub fn new(config: Config, base: &Path, place: &dyn Fn(config::tree::At) -> String, before: Option<&Self>) -> Result<Self, String> {
+    pub fn new(config: Config, base: &Path, place: &dyn Fn(At) -> String, before: Option<&Self>) -> Result<Self, String> {
         let mut gaps = missing(&config);
         gaps.dedup();
         if !gaps.is_empty() {
@@ -335,7 +342,7 @@ impl Live {
             return Err(lines);
         }
         let judges = before.map_or(&[][..], |before| &before.firewalls);
-        let firewalls = config.rules.iter().map(|set| Judge::new(set, base, judges)).collect::<Result<Vec<_>, _>>()?;
+        let firewalls = config.rules.iter().map(|set| Judge::new(set, base, place, judges)).collect::<Result<Vec<_>, _>>()?;
         let learner = before.map(|before| before.learner.clone()).unwrap_or_default();
         let known: HashMap<Title, &Area> =
             before.iter().flat_map(|before| titled(&before.config)).map(|(title, _, area)| (title, area)).collect();

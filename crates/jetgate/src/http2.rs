@@ -79,7 +79,7 @@ impl Shared {
     fn look(&self, socket: &Socket, visitor: &Visitor, idle: Duration) -> Poll<io::Result<Part>> {
         self.bell.listen();
         let is_idle = self.streams.borrow().is_empty();
-        let has_to_leave = !self.is_leaving.get() && server::is_over(visitor);
+        let has_to_leave = !self.is_leaving.get() && server::is_last(visitor);
         if has_to_leave {
             self.is_leaving.set(true);
             self.http.borrow_mut().shutdown();

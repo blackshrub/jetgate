@@ -1,6 +1,6 @@
 //! Takes new connections, and gives each to the worker that has the fewest.
 use crate::{
-    doors::{Door, Ear},
+    doors::{Door, Ear, Ways},
     http1, http2, http3,
     known::Visitor,
     mail::Mailbox,
@@ -12,7 +12,7 @@ use crate::{
     setup::{Live, Setup},
     socket::Socket,
 };
-use protocols::http3::Arrival;
+use protocols::http3::{Arrival, Home};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -38,6 +38,8 @@ pub const MOST_WORKERS: usize = 1 << WORKERS;
 
 /// Nobody is let in any more, and whoever is here gets the last answer.
 static IS_ENDING: AtomicBool = AtomicBool::new(false);
+/// The same, because another server has taken over. Nobody is in a hurry then.
+static IS_LEAVING: AtomicBool = AtomicBool::new(false);
 
 /// What all workers use, whatever the configuration says.
 pub struct Shared {
@@ -45,6 +47,8 @@ pub struct Shared {
     pub loads: Vec<Load>,
     /// With this, the workers know what comes from HTTP/3 clients that one of them has let in.
     pub secret: [u8; 32],
+    /// How many servers have had this place before.
+    pub generation: u8,
 }
 
 /// What others see of a worker.
@@ -56,9 +60,9 @@ pub struct Load {
 }
 
 impl Shared {
-    pub fn new(workers: usize, secret: [u8; 32]) -> io::Result<Self> {
+    pub fn new(workers: usize, secret: [u8; 32], generation: u8) -> io::Result<Self> {
         let load = |_| Ok(Load { clients: AtomicUsize::new(0), ring: AtomicI32::new(-1), mail: Mailbox::new()? });
-        Ok(Self { loads: (0..workers).map(load).collect::<io::Result<_>>()?, secret })
+        Ok(Self { loads: (0..workers).map(load).collect::<io::Result<_>>()?, secret, generation })
     }
 
     /// How many visitors there are.
@@ -73,8 +77,8 @@ struct Worker {
     setup: Rc<Setup>,
     /// Those from before, for as long as somebody still gets an answer from them.
     old: Vec<Weak<Setup>>,
-    /// Those that take the datagrams of a door.
-    endpoints: HashMap<usize, Rc<http3::Shared>>,
+    /// Those that take the datagrams of a door, each by the door and the place of its socket there.
+    endpoints: HashMap<(usize, usize), Rc<http3::Shared>>,
     /// How many visitors have come so far.
     visitors: Cell<u64>,
 }
@@ -83,21 +87,13 @@ thread_local! {
     static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
 }
 
-/// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs.
-pub fn run(
-    number: usize,
-    live: Arc<Live>,
-    ears: Vec<Ear>,
-    shared: &'static Shared,
-    rights: Option<&Rights>,
-    ready: impl FnOnce(),
-) -> io::Result<()> {
+/// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs, and lets nobody in until it is told.
+pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Option<&Rights>, ready: impl FnOnce()) -> io::Result<()> {
     let setup = Rc::new(Setup::new(live, None));
     WORKER.set(Some(Worker { number, shared, setup, old: Vec::new(), endpoints: HashMap::new(), visitors: Cell::new(0) }));
     runtime::run(told, || {
         // From here on, it can reach no more than what visitors may see.
         rights.map(Rights::take).transpose()?;
-        listen(ears);
         let load = &shared.loads[number];
         load.ring.store(here().ring(), Relaxed);
         here().spawn(load.mail.read());
@@ -111,12 +107,12 @@ pub fn run(
 
 /// Lets visitors in who come from now on.
 fn listen(ears: Vec<Ear>) {
-    for Ear { door, connections, datagrams } in ears {
+    for Ear { door, place, connections, datagrams, ways } in ears {
         if let Some(socket) = connections {
             here().spawn(accept(socket, door));
         }
         if let Some(socket) = datagrams {
-            with_worker_mut(|worker| worker.take_datagrams(socket, door));
+            with_worker_mut(|worker| worker.take_datagrams(socket, ways, door, place));
         }
     }
 }
@@ -148,14 +144,24 @@ pub fn is_ending() -> bool {
     IS_ENDING.load(Relaxed)
 }
 
-/// Whether a visitor should leave, because nobody is served any more where it came in.
+/// Whether everybody should go somewhere else for the next answer.
+pub fn is_leaving() -> bool {
+    IS_LEAVING.load(Relaxed) || is_ending()
+}
+
+/// Whether a visitor has to leave at once if it waits for nothing, because nobody is served any more where it came in.
 pub fn is_over(visitor: &Visitor) -> bool {
     is_ending() || with_worker(|worker| worker.setup.live.door(visitor).is_none()) == Some(true)
 }
 
+/// Whether this answer should be the last one on a connection.
+pub fn is_last(visitor: &Visitor) -> bool {
+    is_leaving() || is_over(visitor)
+}
+
 /// Whether nobody may come in here any more, be it with connections or with datagrams.
 fn is_closed(door: usize) -> bool {
-    is_ending() || with_worker(|worker| worker.setup.live.door_at(door).is_none()) == Some(true)
+    is_leaving() || with_worker(|worker| worker.setup.live.door_at(door).is_none()) == Some(true)
 }
 
 pub fn is_closed_for_quic(door: usize) -> bool {
@@ -181,16 +187,52 @@ impl Shared {
     /// Goes on with another configuration. Visitors who are here notice nothing, unless their door is gone.
     pub fn change(&self, live: &Arc<Live>, ears: Vec<Vec<Ear>>) -> bool {
         // Before somebody comes in at a new door, everybody knows it.
-        let mut ears = ears.into_iter();
         let is_known = self.tell_all(|_| {
             let live = live.clone();
             Box::new(move || change(live))
         });
-        is_known
-            && self.tell_all(|_| {
-                let ears = ears.next().unwrap_or_default();
-                Box::new(move || listen(ears))
+        is_known && self.listen(ears)
+    }
+
+    /// Lets visitors in at these doors, each worker at its own.
+    pub fn listen(&self, ears: Vec<Vec<Ear>>) -> bool {
+        let mut ears = ears.into_iter();
+        self.tell_all(|_| {
+            let ears = ears.next().unwrap_or_default();
+            Box::new(move || listen(ears))
+        })
+    }
+
+    /// Lets nobody in any more, because another server does. Those who are here get all that they have asked for. The datagrams for
+    /// their connections come in on these ways from now on, each with its door and its place.
+    pub fn leave(&self, ways: Vec<Vec<(usize, usize, Arc<OwnedFd>)>>) {
+        IS_LEAVING.store(true, Relaxed);
+        let mut ways = ways.into_iter();
+        self.tell_all(|_| {
+            let ways = ways.next().unwrap_or_default();
+            Box::new(move || leave(ways))
+        });
+    }
+
+    /// Goes on as before, because the other server is gone.
+    pub fn come_back(&self, ears: Vec<Vec<Ear>>) {
+        IS_LEAVING.store(false, Relaxed);
+        self.tell_all(|_| {
+            Box::new(|| {
+                with_worker_mut(|worker| {
+                    worker.endpoints.values().for_each(|endpoint| endpoint.come_back());
+                    worker.renew_endpoints();
+                });
             })
+        });
+        self.listen(ears);
+    }
+
+    /// Nobody is left who gets datagrams from this server before.
+    pub fn forget(&self, generation: u8) {
+        self.tell_all(|_| {
+            Box::new(move || _ = with_worker(|worker| worker.endpoints.values().for_each(|endpoint| endpoint.forget(generation))))
+        });
     }
 
     /// Lets nobody in any more. Whoever waits for nothing has to leave, and the others get their answers.
@@ -224,6 +266,16 @@ fn change(live: Arc<Live>) {
     }
 }
 
+fn leave(ways: Vec<(usize, usize, Arc<OwnedFd>)>) {
+    with_worker(|worker| {
+        for (&(door, place), endpoint) in &worker.endpoints {
+            let way = ways.iter().find(|way| (way.0, way.1) == (door, place));
+            endpoint.leave(way.map(|(_, _, way)| way.clone()));
+        }
+    });
+    here().wake_all();
+}
+
 /// Lets visitors in until the door is closed.
 async fn accept(socket: Arc<OwnedFd>, door: usize) {
     while !is_closed(door) {
@@ -248,8 +300,10 @@ async fn accept(socket: Arc<OwnedFd>, door: usize) {
             sleep(Duration::from_millis(10)).await;
         }
     }
-    // Whoever has knocked before that still gets in.
-    while let Some(descriptor) = net::accept(&*socket) {
+    // Whoever has knocked before that still gets in, if no other server is there for that.
+    while !IS_LEAVING.load(Relaxed)
+        && let Some(descriptor) = net::accept(&*socket)
+    {
         with_worker(|worker| worker.place(descriptor, door));
     }
 }
@@ -305,24 +359,25 @@ impl Worker {
     }
 
     /// Has the datagrams of a door looked after.
-    fn take_datagrams(&mut self, socket: Arc<OwnedFd>, door: usize) {
+    fn take_datagrams(&mut self, socket: Arc<OwnedFd>, ways: Ways, door: usize, place: usize) {
         let live = &self.setup.live;
         let Some(listener) = live.door_at(door).map(|door| door.listener) else { return };
         // Whoever has the door already goes on.
-        if self.endpoints.get(&door).is_some_and(|endpoint| !endpoint.is_over()) {
+        if self.endpoints.get(&(door, place)).is_some_and(|endpoint| !endpoint.is_over()) {
             return;
         }
+        let home = Home { worker: place as u8, generation: self.shared.generation };
         if let Some(port) = live.ports.at(listener)
-            && let Some(endpoint) = http3::start(socket, door, port.tls.quic(), self.setup.times(listener), self.number, self.shared.secret)
+            && let Some(endpoint) = http3::start(socket, ways, door, port.tls.quic(), self.setup.times(listener), home, self.shared.secret)
         {
-            self.endpoints.insert(door, endpoint);
+            self.endpoints.insert((door, place), endpoint);
         }
     }
 
     /// Those who come from now on get the certificates and the times of the new configuration.
     fn renew_endpoints(&mut self) {
         self.endpoints.retain(|_, endpoint| !endpoint.is_over());
-        for (&door, endpoint) in &self.endpoints {
+        for (&(door, _), endpoint) in &self.endpoints {
             let listener = self.setup.live.door_at(door).filter(|door| door.has_quic).map(|door| door.listener);
             match listener.and_then(|listener| Some((self.setup.live.ports.at(listener)?, listener))) {
                 Some((port, listener)) => endpoint.renew(port.tls.quic(), self.setup.times(listener)),

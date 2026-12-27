@@ -2,7 +2,7 @@
 
 One line, and your application answers once for all who want the same. Over HTTP/1.1, HTTP/2 and HTTP/3, with nothing else to install:
 
-```
+```jetgate
 example.com {
   files /var/www/example
   /api/* {

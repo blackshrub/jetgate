@@ -2,7 +2,7 @@
 use bytes::{Buf, Bytes, BytesMut};
 use http::{
     Fields,
-    http3::{Arrival, Body, Endpoint, Handler, Limits, Stream},
+    http3::{Arrival, Body, Endpoint, Handler, Home, Limits, Stream},
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::{
@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let tls = tls.with_no_client_auth().with_single_cert(certificates, PrivateKeyDer::from_pem_file(key)?)?;
     let mut secret = [0; 32];
     aws_lc_rs::rand::fill(&mut secret)?;
-    let mut endpoint = Endpoint::new(Arc::new(tls), Limits::default(), 0, secret)?;
+    let mut endpoint = Endpoint::new(Arc::new(tls), Limits::default(), Home { worker: 0, generation: 0 }, secret)?;
     // A server on a real network also has to set "do not fragment" here.
     let socket = UdpSocket::bind(address)?;
     println!("listening on {}", socket.local_addr()?);

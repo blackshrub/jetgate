@@ -126,6 +126,13 @@ pub fn address(text: &str, port: Option<u16>) -> Option<Address> {
     is_name.then_some(Address::Name(host.to_owned(), port?))
 }
 
+/// What to say about a local socket whose path starts nowhere.
+fn lost(text: &str) -> Option<(String, Fix)> {
+    let path = text.strip_prefix("unix:").or_else(|| text.strip_prefix("unix//"))?.trim_start_matches("./").trim_start_matches("run/");
+    let path = if path.is_empty() { "app.sock" } else { path };
+    Some((format!("the path in \"{text}\" has to begin with /"), Fix::Here(format!("unix:/run/{path}"))))
+}
+
 /// Whether anybody could get a certificate for this name or address.
 pub(crate) fn is_public(name: &str) -> bool {
     if let Ok(address) = name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
@@ -265,7 +272,7 @@ impl Loader {
             "combined".to_owned(),
             loader.known_text("{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""),
         )];
-        loader.sets.push(RuleSet { built_in: true, files: Vec::new() });
+        loader.sets.push(RuleSet { built_in: true, files: Vec::new(), at: At::default() });
         let mut base = Base::default();
         base.settings.types = Arc::new(crate::types::known());
         base.settings.index = vec![Text::fixed("index.html")];
@@ -667,6 +674,10 @@ impl Loader {
     fn member(&mut self, words: &[Word], port: Option<u16>) -> Option<Member> {
         let (first, rest) = words.split_first()?;
         let Some(address) = address(&first.text, port) else {
+            if let Some((text, fix)) = lost(&first.text) {
+                self.wrong(first.at, text, fix);
+                return None;
+            }
             let bare = first.text.trim_end_matches(':');
             let right = if address(bare, Some(1)).is_some() { format!("{bare}:3000") } else { "127.0.0.1:3000".to_owned() };
             let what =
@@ -958,7 +969,10 @@ impl Loader {
             let addresses = match (is_port, address(&word.text, Some(if tls { 443 } else { 80 }))) {
                 (Ok(port), _) => vec![Address::Ip(IpAddr::from([0; 4]), port), Address::Ip(IpAddr::from([0u16; 8]), port)],
                 (_, Some(address @ (Address::Ip(..) | Address::Unix(_)))) => vec![address],
-                _ => return self.needs(line, Some(word), "a port or an address").unwrap_or_default(),
+                _ => match lost(&word.text) {
+                    Some((text, fix)) => return self.wrong(word.at, text, fix),
+                    None => return self.needs(line, Some(word), "a port or an address").unwrap_or_default(),
+                },
             };
             draft.listens.extend(addresses.into_iter().map(|address| (address, tls, proxy, default)));
         }
@@ -1536,7 +1550,7 @@ impl Loader {
                 let is_file = |word: &&Word| word.quoted || !matches!(&*word.text, "on" | "watch");
                 let files: Vec<_> = words.iter().filter(is_file).map(|word| PathBuf::from(&word.text)).collect();
                 let built_in = files.is_empty() || words.iter().any(|word| word.text == "on");
-                let set = RuleSet { built_in, files };
+                let set = RuleSet { built_in, files, at: line.at() };
                 settings.rules = Some(number_of(&mut self.sets, set));
             }
             "trust" => {
