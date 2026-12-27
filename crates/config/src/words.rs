@@ -206,8 +206,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "timeout",
         Anywhere,
-        "timeout answer 60s\ntimeout connect 5s\ntimeout idle 75s",
-        "How long something may take: head, body, idle, send, connect, app-send or answer.",
+        "timeout answer 60s\ntimeout connect 5s\ntimeout idle 75s\ntimeout half-closed 5s",
+        "How long something may take: head, body, idle, send, connect, app-send, answer or half-closed.",
     ),
     // The cache.
     ("cache", Anywhere, "cache 10m\ncache 200 301 10m any 1m\ncache off", "Keeps answers this long if they do not say it themselves."),

@@ -2220,8 +2220,9 @@ impl Loader {
                     Some("connect") => &mut times.connect,
                     Some("app-send") => &mut times.app_send,
                     Some("answer") => &mut times.answer,
+                    Some("half-closed") => &mut times.half_closed,
                     _ => {
-                        self.needs::<()>(line, first, "one of head, body, idle, send, connect, app-send and answer");
+                        self.needs::<()>(line, first, "one of head, body, idle, send, connect, app-send, answer and half-closed");
                         return true;
                     }
                 };
@@ -3314,7 +3315,7 @@ mod tests {
                 header X-Site yes
                 app 127.0.0.1:3000
                 /admin/* { allow 10.0.0.0/8 }
-                /admin/export/* { timeout answer 10m }
+                /admin/export/* { timeout answer 10m; timeout half-closed 5s }
                 /login limit 5/m per client
                 *.png, *.jpg expires 30d
                 /api/* app 127.0.0.1:4000
@@ -3325,6 +3326,8 @@ mod tests {
         assert_eq!(export.settings.access.len(), 2, "the shorter path protects the longer one");
         assert_eq!(export.settings.times.answer, Duration::from_secs(600));
         assert_eq!(find("/admin/").settings.times.answer, Settings::default().times.answer);
+        assert_eq!(export.settings.times.half_closed, Duration::from_secs(5));
+        assert_eq!(find("/admin/").settings.times.half_closed, Duration::from_secs(10));
         assert!(find("/").settings.access.is_empty());
         for path in ["/", "/admin/x", "/admin/export/x", "/login", "/a.png", "/api/x"] {
             let area = find(path);

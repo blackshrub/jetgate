@@ -461,6 +461,44 @@ fn websockets_open_over_http3() {
     }
 }
 
+#[test]
+fn a_tunnel_over_http3_ends_soon_when_only_one_side_is_done() {
+    for has_ring in [true, false] {
+        let (origin, notes) = common::origin::switcher();
+        let lines = common::origin::half_closed(&origin);
+        let server = two_sites(&lines, "respond 200", &[], has_ring);
+        let mut client = Client::new(&server);
+        let open = |client: &mut Client, path| {
+            let fields = [
+                (":method", "CONNECT"),
+                (":protocol", "websocket"),
+                (":scheme", "https"),
+                (":authority", "site.test"),
+                (":path", path),
+                ("sec-websocket-version", "13"),
+            ];
+            client.start(&fields, false)
+        };
+        // Once the application is done, nothing more can come in this stream, and nobody has to wait.
+        let stream = open(&mut client, "/ends");
+        assert_eq!(client.answer(stream).body, b"HI");
+        notes.wait("/ends");
+        // The visitor is done, and the application does not react.
+        let start = std::time::Instant::now();
+        let stream = open(&mut client, "/stays");
+        client.until(|client| client.answers[&stream].body == b"HI");
+        client.data(stream, b"", true);
+        assert!(client.answer(stream).reset.is_some());
+        let time = start.elapsed().as_millis();
+        assert!((500..5000).contains(&time), "{time} ms");
+        // As long as the other side speaks, it may finish.
+        let stream = open(&mut client, "/counts");
+        client.data(stream, b"", true);
+        let answer = client.answer(stream);
+        assert_eq!((&answer.body[..], answer.reset), (&b"HI0123456789"[..], None));
+    }
+}
+
 /// What a site says about HTTP/3 to a visitor who comes over TCP, once for each request on one connection.
 fn told(server: &Server, name: &str, hosts: &[&str]) -> Vec<Option<String>> {
     let tls = ClientConnection::new(client(false, false), ServerName::try_from(name.to_owned()).unwrap()).unwrap();

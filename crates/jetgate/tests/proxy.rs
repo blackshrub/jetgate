@@ -374,6 +374,48 @@ fn a_connection_can_change_its_protocol() {
 }
 
 #[test]
+fn a_tunnel_ends_soon_when_only_one_side_is_done() {
+    for has_ring in [true, false] {
+        let (origin, notes) = common::origin::switcher();
+        let lines = common::origin::half_closed(&origin).replace("1h", "600ms");
+        let server = Server::begin(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &[], has_ring);
+        let open = |path: &str| {
+            let mut stream = server.connect();
+            stream.write_all(request(path, "Connection: Upgrade\r\nUpgrade: websocket\r\n").as_bytes()).unwrap();
+            let mut heard = Vec::new();
+            while !heard.ends_with(b"\r\n\r\nHI") {
+                let mut more = [0];
+                assert_eq!(stream.read(&mut more).unwrap(), 1, "{:?}", String::from_utf8_lossy(&heard));
+                heard.push(more[0]);
+            }
+            stream
+        };
+        let soon = |start: Instant| {
+            let time = start.elapsed();
+            assert!(time > Duration::from_millis(500) && time < Duration::from_secs(5), "{time:?}");
+        };
+        // The application is done, and its visitor does not react, like a phone that sleeps.
+        let start = Instant::now();
+        let mut stream = open("/ends");
+        assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
+        notes.wait("/ends");
+        soon(start);
+        // The visitor is done, and the application does not react.
+        let start = Instant::now();
+        let mut stream = open("/stays");
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
+        soon(start);
+        // As long as the other side speaks, it may finish.
+        let mut stream = open("/counts");
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut rest = String::new();
+        stream.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "0123456789");
+    }
+}
+
+#[test]
 fn an_application_is_told_when_a_visitor_leaves_unless_it_has_to_finish() {
     for has_ring in [true, false] {
         let (origin, notes) = worker();

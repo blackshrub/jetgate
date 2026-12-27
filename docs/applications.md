@@ -154,6 +154,8 @@ After the second command, the previous version is no longer in use and can be st
 scripts can rely on them.
 
 - Requests in progress include WebSocket connections and downloads. `--wait 5m` allows them five minutes and then reports how many remain.
+- If the application server closes a WebSocket connection and the client does not respond, the connection ends after ten seconds.
+  `timeout half-closed 5s` changes this time.
 - A server stays paused until `jetgate resume`, including after a restart of jetgate or of the machine.
 - The last available server of a group is paused only with `--force`, so a typing error does not interrupt the service.
 - If no other application server uses the same port, the port is sufficient: `jetgate pause 8080`.
@@ -251,6 +253,7 @@ For a site or a path:
 | `app 127.0.0.1:3000` | The application server: an address, a group or a Unix socket such as `unix:/run/app.sock`. | |
 | `timeout connect 5s` | Maximum time to establish a connection. | `5s` |
 | `timeout answer 5m` | Maximum time without data from the application server before the client receives [an error](errors.md). | `60s` |
+| `timeout half-closed 5s` | Maximum time without data once the client or the application server has closed its side of a WebSocket connection. The connection then ends. | `10s` |
 | `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. | `failure timeout` |
 | `buffer requests 100MB` | Requests up to this size are received completely before they are forwarded. Also `unlimited` and `off`. | `1MB` if the length is known, no limit for PHP |
 | `buffer answers 1GB` | Amount of a response that is buffered for a slow client. Also `unlimited` and `off`. | `1MB` |

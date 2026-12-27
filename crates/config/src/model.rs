@@ -960,6 +960,8 @@ pub struct Times {
     pub connect: Duration,
     pub app_send: Duration,
     pub answer: Duration,
+    /// A connection that speaks something else than HTTP, once one of its two sides is done.
+    pub half_closed: Duration,
 }
 
 impl Default for Times {
@@ -973,6 +975,7 @@ impl Default for Times {
             connect: seconds(5),
             app_send: seconds(60),
             answer: seconds(60),
+            half_closed: seconds(10),
         }
     }
 }

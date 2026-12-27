@@ -181,3 +181,33 @@ pub fn check_stays(origins: &[Origin; 2], end: &str, ask: &dyn Fn(&Fields<'_>) -
     assert_eq!(seen.matches("cookie: a=1; b=2\r\n").count(), 20, "{seen}");
     assert!(!seen.contains("shop-server"), "{seen}");
 }
+
+/// An application that speaks something else than HTTP. After `/ends` it is done and only listens, after `/stays` it is silent also when
+/// its visitor is done, and after `/counts` it still has ten things to say then. It notes when it hears that a visitor is done.
+pub fn switcher() -> (Origin, Notes) {
+    let notes = Notes::default();
+    let own = notes.clone();
+    let origin = Origin::new(move |head, _, stream| {
+        let path = target(head);
+        let _ = stream.write_all(b"HTTP/1.1 101 Go\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nHI");
+        if path == "/ends" {
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        while matches!(stream.read(&mut [0; 100]), Ok(1..)) {}
+        own.add(path);
+        match path {
+            "/stays" => thread::sleep(Duration::from_secs(6)),
+            "/counts" => (0..10).for_each(|number| {
+                thread::sleep(Duration::from_millis(100));
+                let _ = stream.write_all(number.to_string().as_bytes());
+            }),
+            _ => {}
+        }
+    });
+    (origin, notes)
+}
+
+/// The lines of a site for `switcher`, where a tunnel with only one side left soon ends. After `/ends` it would take an hour.
+pub fn half_closed(origin: &Origin) -> String {
+    format!("app http://{0}\ntimeout half-closed 600ms\n/ends {{ app http://{0}; timeout half-closed 1h }}", origin.address)
+}
