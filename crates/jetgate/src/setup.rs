@@ -3,7 +3,7 @@ use crate::{
     application::{self, Found, Group, Names as Lookup},
     clock,
     doors::Door,
-    exchange::Made,
+    exchange::{Made, Param, params},
     files::{Entry, Files, Shelf},
     http::{Names, has_word, write_field},
     known::{CONDITIONS, Visitor},
@@ -105,6 +105,8 @@ pub struct Ready {
     pub dropped_if_smaller: Names,
     /// Whether the configuration sees to `Vary` itself, for all answers and for good ones.
     pub tells_vary: [bool; 2],
+    /// What a script is told, if there is one.
+    pub params: Vec<Param>,
 }
 
 const CODINGS: &str = "accept-encoding";
@@ -132,7 +134,7 @@ fn comes_later(value: &Value) -> bool {
 fn is_of_address(value: &Value) -> bool {
     use Value::*;
     let is_of_request = matches!(value, Host | Path | Uri | Query | MarkedQuery | Mark | Method | Scheme | Https | Protocol | Field(_));
-    is_of_request || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root)
+    is_of_request || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root | RealRoot)
 }
 
 /// How a block wants to have its answers kept.
@@ -221,6 +223,7 @@ impl Ready {
         let later = later.into_iter().chain(left_out.iter().flat_map(Text::values));
         ready.wants_reply = later.into_iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));
         ready.left_out = left_out.iter().filter(|text| !text.values().any(comes_later)).cloned().collect();
+        ready.params = area.fcgi().map_or_else(Vec::new, |fcgi| params(fcgi, &mut ready.replaced));
         ready.replaced_for_all = ready.replaced.clone();
         CONDITIONS.iter().chain(&MISLEADING).for_each(|name| ready.replaced_for_all.add(name));
         ready
@@ -244,7 +247,6 @@ fn missing(config: &Config) -> Vec<(At, &'static str)> {
             .as_ref()
             .and_then(|(_, otherwise)| if let Otherwise::Answer(answer) = otherwise { Some(&**answer) } else { None });
         for answer in [Some(&area.answer), other].into_iter().flatten() {
-            say(matches!(answer, Answer::Fcgi(_)), "php and fastcgi");
             say(matches!(answer, Answer::Metrics { .. }), "metrics");
             say(matches!(answer, Answer::App(app) if app.tls), "applications behind https");
         }
@@ -523,6 +525,13 @@ impl Setup {
     }
 
     /// The group for an address that is written in a request or worked out from it.
+    /// Closes the connections to an application that nobody uses.
+    pub fn let_go(&self, name: &str) {
+        let others = self.others.borrow();
+        let members = self.groups.iter().chain(others.values()).flat_map(|group| group.members());
+        members.filter(|member| member.name == name).for_each(|member| member.let_go());
+    }
+
     pub fn other(&self, address: String) -> Option<Rc<Group>> {
         if let Some(number) = self.config().groups.iter().position(|group| group.name == address) {
             return Some(self.groups[number].clone());

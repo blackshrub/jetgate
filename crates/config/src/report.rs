@@ -1,7 +1,7 @@
 //! Reads whatever configuration somebody has, and tells them how it is.
 use crate::{
     load,
-    model::{Answer, App, Area, Config, Fcgi, Site, To},
+    model::{Answer, App, Area, Config, Site, To},
     nginx,
     tree::{self, Fix, Line, Problem, Sources},
     value::{NAMED_VALUES, VALUES},
@@ -382,11 +382,11 @@ fn describe(config: &Config, area: &Area) -> String {
     match &area.answer {
         Answer::Nobody => "answers 404".to_owned(),
         Answer::Files => format!("files {}", folder.unwrap_or_default()),
+        Answer::App(App { to, fcgi: Some(_), .. }) => format!("php {}", target(config, to)),
         Answer::App(App { to, .. }) => match (folder, &area.settings.tries) {
             (Some(folder), Some(_)) => format!("files {folder}, then app {}", target(config, to)),
             _ => format!("app {}", target(config, to)),
         },
-        Answer::Fcgi(Fcgi { to, .. }) => format!("php {}", target(config, to)),
         Answer::Respond(respond) => match &respond.text {
             Some(to) if (300..400).contains(&respond.status) => format!("sends to {to}"),
             _ => format!("answers {}", respond.status),

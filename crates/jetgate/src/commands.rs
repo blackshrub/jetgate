@@ -375,6 +375,13 @@ impl Asked {
     fn server(&mut self, word: &str) -> Server {
         // Two names are one too many, whatever runs here.
         let path = self.place().path.display().to_string();
+        // Its process is as good a name as its configuration, and the only one if two have the same.
+        if let [word] = &self.free[..]
+            && let Some(number) = word.to_str().filter(|word| word.bytes().all(|c| c.is_ascii_digit()))
+            && let Some(server) = Server::of(number)
+        {
+            return server;
+        }
         let mut servers = Server::all();
         if servers.is_empty() {
             eprintln!(
@@ -389,12 +396,6 @@ impl Asked {
             };
             servers.iter().map(one).collect::<String>()
         };
-        // Its process is as good a name as its configuration, and the only one if two have the same.
-        if let [word] = &self.free[..]
-            && let Some(at) = servers.iter().position(|server| word == server.number())
-        {
-            return servers.swap_remove(at);
-        }
         let mut fitting: Vec<usize> = (0..servers.len()).filter(|&at| servers[at].path == path).collect();
         let is_said = self.file.is_some() || self.folder.is_some() || !self.free.is_empty();
         if !is_said && servers.len() == 1 {

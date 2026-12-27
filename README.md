@@ -393,7 +393,8 @@ Certificates from Let's Encrypt, or the issuer that you name, come and renew by 
 another full handshake, and certificates of visitors. Many sites and ports in one configuration,
 its own or that of nginx and Angie. Files with ranges. [Compression](docs/compression.md) with Zstandard, Brotli and gzip without a line
 of configuration: a page is made smaller once for all its visitors, and the length of an answer does not give away what it says.
-Groups of applications over TCP or local sockets, with weights and a second try when one is down.
+Groups of applications over TCP or local sockets, with weights and a second try when one is down. [PHP](docs/php.md) in two lines, with
+the cache and the rules in front of it. [Another server in front](docs/behind.md) that says with the PROXY protocol who comes.
 [A cache](docs/cache.md) that asks your application once however many visitors come, and shows the last good page when the application
 is down. Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
 and access by address. The complete OWASP rules with your exceptions, before your application sees a byte. `jetgate check` for the
@@ -402,7 +403,7 @@ mistake changes nothing, and if a new version falls over, the one before takes i
 
 **In the works, in this order:**
 
-- PHP through FastCGI, load balancing with health checks, and TCP connections sent on by the name they ask for.
+- Load balancing with health checks, and TCP connections sent on by the name they ask for.
 - `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.
 

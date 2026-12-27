@@ -2,8 +2,8 @@
 use config::model::Config;
 use std::{
     collections::BTreeSet,
-    ffi::CString,
-    io,
+    ffi::{CStr, CString},
+    io, mem,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr, thread,
@@ -32,6 +32,20 @@ fn user(name: &str) -> Option<(u32, u32)> {
     // SAFETY: the name ends with a zero. The answer stays there until the next question, and no other thread asks one.
     let found = unsafe { libc::getpwnam(text.as_ptr()).as_ref() };
     found.map(|found| (found.pw_uid, found.pw_gid)).or_else(|| name.parse().ok().map(|number| (number, number)))
+}
+
+/// The name of the user that this process is.
+pub fn own_name() -> String {
+    // SAFETY: this call only reads.
+    let number = unsafe { libc::geteuid() };
+    let (mut entry, mut text, mut found) = (mem::MaybeUninit::<libc::passwd>::uninit(), [0; 4096], ptr::null_mut());
+    // SAFETY: everything that is written to is ours and as long as it says.
+    let result = unsafe { libc::getpwuid_r(number, entry.as_mut_ptr(), text.as_mut_ptr(), text.len(), &raw mut found) };
+    if result != 0 || found.is_null() {
+        return number.to_string();
+    }
+    // SAFETY: the name lies in `text`, and ends with a zero.
+    unsafe { CStr::from_ptr((*found).pw_name) }.to_string_lossy().into_owned()
 }
 
 fn group(name: &str) -> Option<u32> {

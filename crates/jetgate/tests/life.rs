@@ -181,9 +181,9 @@ fn nobody_notices_many_changes() {
             let config = if number % 3 == 0 { config.replace("listen ", &format!("listen {extra}\nlisten ")) } else { config };
             let (is_done, said) = server.change(&config);
             assert!(is_done, "{said}");
+            more(&answered, 5);
         }
     });
-    assert!(answered.load(Relaxed) > 500, "{answered:?}");
     // Every request is in the log once.
     let wanted = answered.load(Relaxed);
     let start = Instant::now();
@@ -426,6 +426,15 @@ fn wait_until(what: &str, is_so: impl Fn() -> bool) {
     }
 }
 
+/// Waits until so many more have their answers, however busy the machine is.
+fn more(answered: &AtomicUsize, count: usize) {
+    let (wanted, start) = (answered.load(Relaxed) + count, Instant::now());
+    while answered.load(Relaxed) < wanted {
+        assert!(start.elapsed() < Duration::from_secs(20), "{answered:?} of {wanted}");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn nobody_notices_that_another_server_takes_over() {
     let application = Application::start();
@@ -469,14 +478,13 @@ fn nobody_notices_that_another_server_takes_over() {
                 });
             }
             let _end = End(&is_over);
-            thread::sleep(Duration::from_millis(50));
+            more(&answered, 100);
             server.write(&site("two", &application));
             let (is_done, said) = server.restart();
             assert!(is_done, "{said}");
             has(&said, &["jetgate ", " has taken over as process ", "visitors may still get their answers from the one before"]);
-            thread::sleep(Duration::from_millis(50));
+            more(&answered, 100);
         });
-        assert!(answered.load(Relaxed) > 500, "{answered:?}");
         assert_ne!(server.number, first);
         assert_eq!(server.get("/"), (200, b"two".to_vec()));
 

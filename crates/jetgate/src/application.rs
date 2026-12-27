@@ -1,15 +1,24 @@
 //! The applications behind the server, and the connections to them.
-use crate::{clock, net::Address, runtime::here, socket::Socket};
+use crate::{
+    clock,
+    net::Address,
+    runtime::{here, sleep},
+    server,
+    socket::Socket,
+};
 use config::model::{self, Config, Pick};
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
     future::poll_fn,
     hash::{DefaultHasher, Hash, Hasher},
     io,
     net::{SocketAddr, ToSocketAddrs},
     rc::Rc,
-    sync::{Arc, PoisonError, RwLock},
+    sync::{
+        Arc, LazyLock, Mutex, PoisonError, RwLock,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
     task::Poll,
     time::Duration,
 };
@@ -22,6 +31,12 @@ pub type Found = Arc<RwLock<Vec<SocketAddr>>>;
 pub struct Names(Arc<RwLock<HashMap<(String, u16), Found>>>);
 
 const LOOKED_UP_AGAIN: Duration = Duration::from_secs(10);
+
+/// PHP-FPM and its like keep a process busy with each connection, also with one that nobody uses. A request that has waited this long may
+/// be waiting for such a process.
+const LET_GO: Duration = Duration::from_millis(5);
+/// How many requests wait for each of these applications, in all workers together.
+static WAITING: LazyLock<Mutex<HashMap<String, Arc<AtomicU32>>>> = LazyLock::new(Mutex::default);
 
 impl Names {
     /// Looks up the names of this configuration that nobody has looked up yet. They stay known for as long as somebody has the result.
@@ -107,6 +122,20 @@ pub struct Member {
     keep_time: u64,
     /// The task that removes those which the application has closed.
     sweeper: Cell<Option<u32>>,
+    /// Known once a request had to wait for a process.
+    waiting: OnceCell<Arc<AtomicU32>>,
+}
+
+/// A request on a new connection, which may have to wait for a process.
+pub struct Wait {
+    waiting: Arc<AtomicU32>,
+    _still: Rc<()>,
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        self.waiting.fetch_sub(1, Relaxed);
+    }
 }
 
 fn written(address: &model::Address) -> String {
@@ -141,7 +170,33 @@ impl Member {
             keep: group.keep,
             keep_time: group.keep_time.as_millis() as u64,
             sweeper: Cell::new(None),
+            waiting: OnceCell::new(),
         }
+    }
+
+    /// Sees to it that a request gets a process, until what this returns is dropped: connections that nobody uses give way.
+    pub fn wait(&self) -> Wait {
+        let find = || {
+            let mut all = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+            all.retain(|_, waiting| Arc::strong_count(waiting) > 1);
+            all.entry(self.name.clone()).or_default().clone()
+        };
+        let waiting = self.waiting.get_or_init(find).clone();
+        waiting.fetch_add(1, Relaxed);
+        let still = Rc::new(());
+        let (name, is_waiting) = (self.name.clone(), Rc::downgrade(&still));
+        here().spawn(async move {
+            sleep(LET_GO).await;
+            if is_waiting.strong_count() > 0 {
+                server::let_go(&name);
+            }
+        });
+        Wait { waiting, _still: still }
+    }
+
+    /// Closes the connections that nobody uses.
+    pub fn let_go(&self) {
+        self.idle.take();
     }
 
     /// Whether the configuration says the same about both.
@@ -176,7 +231,8 @@ impl Member {
 
     /// Keeps a connection for the next request.
     pub fn keep(self: &Rc<Self>, socket: Socket) {
-        if self.idle.borrow().len() >= self.keep {
+        let is_wanted = self.waiting.get().is_some_and(|waiting| waiting.load(Relaxed) > 0);
+        if is_wanted || self.idle.borrow().len() >= self.keep {
             return;
         }
         // Shows at once if the application closes it.

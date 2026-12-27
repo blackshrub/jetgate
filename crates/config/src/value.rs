@@ -64,6 +64,7 @@ values! {
     "script" Script "The PHP script in the path.",
     "script.rest" ScriptRest "What follows the script in the path.",
     "root" Root "The folder of the site.",
+    "root.real" RealRoot "The same, once all links in it are followed.",
     "status" Status "The number of the answer.",
     "sent" Sent "How many bytes were sent.",
     "sent.body" SentBody "The same without the head.",

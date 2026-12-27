@@ -24,8 +24,18 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com",
         "Passes requests on to an application. Several addresses share the work.",
     ),
-    ("php", Anywhere, "php /run/php/php-fpm.sock\nphp 127.0.0.1:9000", "Runs the PHP scripts of the folder."),
-    ("fastcgi", Anywhere, "fastcgi 127.0.0.1:9000", "Passes requests on over FastCGI."),
+    (
+        "php",
+        Anywhere,
+        "php /run/php/php-fpm.sock\nphp 127.0.0.1:9000, 127.0.0.1:9001\nphp 127.0.0.1:9000 { root /var/www/html; param APP_ENV production }",
+        "Runs the PHP scripts of the folder. In a block stands what is not as usual: root, index, split, param, keep.",
+    ),
+    (
+        "fastcgi",
+        Anywhere,
+        "fastcgi 127.0.0.1:9000\nfastcgi 127.0.0.1:9000 { param SCRIPT_FILENAME /app/run.py; keep }",
+        "Passes requests on over FastCGI.",
+    ),
     (
         "redirect",
         Anywhere,
@@ -236,9 +246,9 @@ pub fn most(name: &str, first: &str) -> usize {
         "header" | "app-header" if first.starts_with('-') => 1,
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
-        "files" | "file" | "fastcgi" | "php" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires"
-        | "ready-made" | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses"
-        | "workers" | "http3" | "pid-file" | "finish-within" => 1,
+        "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
+        | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses" | "workers"
+        | "http3" | "pid-file" | "finish-within" => 1,
         "login" | "app-redirect" | "timeout" | "certificate" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
         "app-certificate" => 3,
         "cache-store" => 4,

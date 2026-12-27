@@ -21,7 +21,7 @@ use std::{
     os::{
         fd::{AsRawFd, RawFd},
         unix::{
-            ffi::OsStrExt,
+            ffi::{OsStrExt, OsStringExt},
             fs::{FileExt, MetadataExt, OpenOptionsExt},
         },
     },
@@ -54,6 +54,8 @@ pub struct Entry {
     pub what: What,
     /// Smaller forms that lie next to the file, the smallest first.
     lying: Vec<(Coding, Rc<File>)>,
+    /// Its path without links, once somebody has asked for it.
+    real: OnceCell<Vec<u8>>,
     looked: Cell<u64>,
 }
 
@@ -285,7 +287,7 @@ impl Files {
             }
             lying.sort_by_key(|(_, file)| file.length);
         }
-        let entry = Rc::new(Entry { what, lying, looked: Cell::new(now) });
+        let entry = Rc::new(Entry { what, lying, real: OnceCell::new(), looked: Cell::new(now) });
         let mut places = self.0.borrow_mut();
         if places.len() >= MANY {
             places.retain(|_, entry| now < entry.looked.get() + FRESH);
@@ -312,6 +314,12 @@ impl Entry {
 
     pub fn is_folder(&self) -> bool {
         matches!(self.what, What::Folder)
+    }
+
+    /// Where this place really is, once all links in its path are followed.
+    pub fn real(&self, path: &[u8]) -> &Vec<u8> {
+        let find = || fs::canonicalize(OsStr::from_bytes(path)).map_or_else(|_| path.to_vec(), |path| path.into_os_string().into_vec());
+        self.real.get_or_init(find)
     }
 }
 

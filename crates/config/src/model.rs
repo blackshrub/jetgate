@@ -212,7 +212,6 @@ pub enum Answer {
     /// The folder is in the settings.
     Files,
     App(App),
-    Fcgi(Fcgi),
     Respond(Respond),
     /// The numbers of the server, for people or for Prometheus.
     Metrics {
@@ -235,6 +234,8 @@ pub struct App {
     pub tls: bool,
     /// The path the application gets. Without it, it gets the client's.
     pub path: Option<NewPath>,
+    /// It speaks FastCGI instead of HTTP.
+    pub fcgi: Option<Box<Fcgi>>,
 }
 
 /// Where requests are sent.
@@ -255,16 +256,36 @@ pub enum NewPath {
     Whole(Text),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Fcgi {
-    pub to: To,
     /// What stands for a folder.
     pub index: Option<Text>,
     /// Finds the script and what follows it in a path.
     pub split: Option<Pattern>,
     /// Where the application sees the folder, if that is another place.
     pub root: Option<Text>,
+    /// The whole path lies below that place, also what the block leaves out.
+    pub is_whole: bool,
+    /// A script that is not there is not asked for.
+    pub is_checked: bool,
+    /// Its connections stay open for the next request.
+    pub keeps: bool,
     pub params: Vec<(String, Text, bool)>,
+}
+
+impl Answer {
+    /// The application, if it speaks FastCGI.
+    pub fn fcgi(&self) -> Option<&Fcgi> {
+        if let Self::App(app) = self { app.fcgi.as_deref() } else { None }
+    }
+}
+
+impl Area {
+    /// The application of this block that speaks FastCGI.
+    pub fn fcgi(&self) -> Option<&Fcgi> {
+        let other = || if let Some((_, Otherwise::Answer(answer))) = &self.settings.tries { answer.fcgi() } else { None };
+        self.answer.fcgi().or_else(other)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

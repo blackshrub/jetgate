@@ -352,7 +352,8 @@ fn tokens(v: &[u8]) -> impl Iterator<Item = &[u8]> {
     v.split(|&c| c == b',').map(|t| t.trim_ascii()).filter(|t| !t.is_empty())
 }
 
-fn hop_by_hop(name: &[u8]) -> bool {
+/// Whether a header says something about the connection, so it ends here.
+pub fn hop_by_hop(name: &[u8]) -> bool {
     mark(name) & OWN_MARKS != 0 && OWN[2..].iter().any(|own| own.eq_ignore_ascii_case(name))
 }
 

@@ -338,7 +338,7 @@ const VARIABLES: &[(&str, &str)] = &[
     ("proxy_protocol_server_port", "front.port"),
     ("query_string", "query"),
     ("realip_remote_addr", "peer"),
-    ("realpath_root", "root"),
+    ("realpath_root", "root.real"),
     ("remote_addr", "client"),
     ("remote_port", "client.port"),
     ("remote_user", "user"),
@@ -587,7 +587,6 @@ const NOT_NEEDED_THERE: &[&str] = &[
     "headers_hash_bucket_size",
     "headers_hash_max_size",
     "http_version",
-    "keep_conn",
     "limit_rate",
     "max_temp_file_size",
     "pass_header",
@@ -1679,7 +1678,8 @@ impl Translator<'_> {
                         "cache_min_uses" => out.push(make(line, "cache-uses", vec![first.clone()])),
                         "cache_methods" if line.words[1..].iter().all(|word| matches!(&*word.text, "GET" | "HEAD")) => {}
                         "ignore_headers" => out.push(make(line, "cache-ignore", line.words[1..].to_vec())),
-                        "cache_path" => {}
+                        // See `php`.
+                        "cache_path" | "keep_conn" => {}
                         // The question to `auth_request` never has the body with it.
                         "pass_request_body" if first.text == "on" || matches!(reach, Reach::Exact(_)) => {}
                         "pass_request_headers" if first.text == "on" => {}
@@ -2603,6 +2603,11 @@ impl Translator<'_> {
         let mut lines = Vec::new();
         if let (Some(root), Some((_, value, _))) = (other_root, script) {
             lines.push(make(line, "root", vec![word(value, root)]));
+        } else if let Some((_, value, _)) = script.filter(|(_, value, _)| value.text.starts_with("$realpath_root") && is_php) {
+            lines.push(make(line, "root", vec![word(value, "{root.real}")]));
+        }
+        if level.is_on("fastcgi_keep_conn") {
+            lines.push(make(line, "keep", Vec::new()));
         }
         if let Some(index) = level.word("fastcgi_index").filter(|index| index.text != "index.php" || !is_php) {
             lines.push(make(line, "index", vec![index.clone()]));

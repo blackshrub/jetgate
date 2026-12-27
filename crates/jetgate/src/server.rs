@@ -137,6 +137,15 @@ fn with_worker_mut(what: impl FnOnce(&mut Worker)) {
     WORKER.with_borrow_mut(|worker| worker.as_mut().map(what));
 }
 
+/// Closes the connections to an application that nobody uses, in all workers.
+pub fn let_go(name: &str) {
+    let Some(shared) = with_worker(|worker| worker.shared) else { return };
+    for load in &shared.loads {
+        let name = name.to_owned();
+        load.mail.put(move || _ = with_worker(|worker| worker.setup.let_go(&name)));
+    }
+}
+
 /// The configuration that holds from now on.
 pub fn current() -> Option<Rc<Setup>> {
     with_worker(|worker| worker.setup.clone())

@@ -1185,7 +1185,7 @@ impl Loader {
         }
         let mut answer = None;
         let (mut blocks, mut php) = (Vec::new(), None);
-        let (mut said_access, mut has_files, mut asked) = (false, None, None);
+        let (mut said_access, mut said_try, mut has_files, mut asked) = (false, false, None, None);
         for line in lines {
             if let Some((heads, inner)) = self.heads(line) {
                 blocks.extend(heads.into_iter().map(|head| (head, line.clone(), inner.clone())));
@@ -1201,6 +1201,7 @@ impl Loader {
                     own.settings.access.clear();
                 }
                 "files" | "file" => has_files = Some(line),
+                "try" => said_try = true,
                 _ => {}
             }
             if line.name() == "php" && !matches!(head, Some(Head::Pattern(_))) {
@@ -1225,7 +1226,7 @@ impl Loader {
                 }
                 // Files come first, and the application gets what is not there. Scripts are never sent as files.
                 answer = match (answer.take(), found) {
-                    (Some(Answer::Files), other @ Answer::Fcgi(_)) | (Some(other @ Answer::Fcgi(_)), Answer::Files) => Some(other),
+                    (Some(Answer::Files), other) | (Some(other), Answer::Files) if other.fcgi().is_some() => Some(other),
                     (Some(Answer::Files), other) | (Some(other), Answer::Files) => {
                         let tries = vec![Text::from(Value::Path), Text(vec![piece(Value::Path), fixed("/")])];
                         own.settings.tries = Some((tries, Otherwise::Answer(Box::new(other))));
@@ -1248,9 +1249,8 @@ impl Loader {
             answer = Some(Answer::Files);
         }
         if let Some(answer) = answer {
-            if own.settings.tries.as_ref().is_some_and(|(_, otherwise)| matches!(otherwise, Otherwise::Answer(_)))
-                && !matches!(answer, Answer::Files)
-            {
+            if !matches!(answer, Answer::Files) && !said_try {
+                // What the site tries are its files, and here somebody else answers.
                 own.settings.tries = None;
             }
             own.answer = answer;
@@ -1258,6 +1258,10 @@ impl Loader {
         let title = title.words.iter().take_while(|word| word.text != "{").map(|word| &*word.text).collect::<Vec<_>>().join(" ");
         let mut settings = own.settings.clone();
         settings.rules = settings.rules.map(|number| number_of(&mut self.config.rules, self.sets[number].clone()));
+        if self.alone && own.answer.fcgi().is_some() {
+            // nginx has lines of their own for these.
+            settings.app_headers.clear();
+        }
         self.config.areas += 1;
         let mut area = Area {
             at: lines.first().map(Line::at).unwrap_or_default(),
@@ -2010,15 +2014,16 @@ impl Loader {
                         None => Some(NewPath::Start { skip: 1, by }),
                     },
                 };
-                Some(Answer::App(App { to, tls, path: new }))
+                Some(Answer::App(App { to, tls, path: new, fcgi: None }))
             }
             "php" | "fastcgi" => {
                 if words.is_empty() {
                     return self.needs(line, None, "an address or a socket");
                 }
                 let (to, _, _) = self.target(line, words)?;
-                let mut fcgi = Fcgi { to, index: None, split: None, root: None, params: Vec::new() };
-                if line.name() == "php" {
+                let is_php = line.name() == "php";
+                let mut fcgi = Fcgi::default();
+                if is_php {
                     fcgi.index = Some(Text::fixed("index.php"));
                     fcgi.split = Pattern::new("^(.+?\\.php)(/.*)$", false).ok();
                 }
@@ -2027,6 +2032,7 @@ impl Loader {
                         ("index", Some(word), _) => fcgi.index = Some(self.text(word)),
                         ("split", Some(word), _) => fcgi.split = self.pattern(word, false),
                         ("root", Some(word), _) => fcgi.root = Some(self.text(word)),
+                        ("keep", None, _) => fcgi.keeps = true,
                         ("param", Some(name), Some(value)) => {
                             let only_if_there = line.words.get(3).is_some_and(|word| word.text == "if-not-empty");
                             fcgi.params.push((name.text.clone(), self.text(value), only_if_there));
@@ -2034,11 +2040,18 @@ impl Loader {
                         _ => self.wrong(
                             line.at(),
                             "this cannot stand in the block of php",
-                            Fix::Do("Only these can: root /var/www/html, index index.php, split PATTERN, param NAME VALUE.".to_owned()),
+                            Fix::Do(
+                                "Only these can: root /var/www/html, index index.php, split PATTERN, param NAME VALUE, keep.".to_owned(),
+                            ),
                         ),
                     }
                 }
-                Some(Answer::Fcgi(fcgi))
+                fcgi.is_whole = self.alone;
+                if is_php && !self.alone && fcgi.root.is_none() {
+                    // It sees the same folder as this server. A new version behind a link holds at once, also for what PHP keeps.
+                    (fcgi.root, fcgi.is_checked) = (Some(Text::from(Value::RealRoot)), true);
+                }
+                Some(Answer::App(App { to, tls: false, path: None, fcgi: Some(Box::new(fcgi)) }))
             }
             "redirect" | "respond" => self.respond(line).map(Answer::Respond),
             "metrics" => match first.map(|word| &*word.text) {
@@ -2491,9 +2504,26 @@ mod tests {
         let config = good("localhost { files /var/www; php /run/php.sock }");
         let find = |path: &str| config.sites[0].find(path.as_bytes()).clone();
         assert!(matches!(find("/").answer, Answer::Files));
-        assert!(matches!(find("/index.php").answer, Answer::Fcgi(_)));
-        assert!(matches!(find("/blog/x.php/y").answer, Answer::Fcgi(_)));
+        assert!(find("/index.php").answer.fcgi().is_some_and(|fcgi| fcgi.is_checked && !fcgi.keeps));
+        assert!(find("/blog/x.php/y").answer.fcgi().is_some());
         assert!(matches!(find("/").settings.tries, Some((_, Otherwise::Path(_)))));
+    }
+
+    #[test]
+    fn files_are_only_tried_where_they_are() {
+        let config = good(
+            "localhost {
+                files /var/www
+                try {path} /index.html
+                /api/* app 127.0.0.1:3000
+                /own/* { try {path} @last; app 127.0.0.1:3000 }
+                /deep/* index a.html
+                @last respond 404
+            }",
+        );
+        let tries = |path: &str| config.sites[0].find(path.as_bytes()).settings.tries.clone();
+        assert!(tries("/").is_some() && tries("/deep/x").is_some() && tries("/own/x").is_some());
+        assert!(tries("/api/x").is_none(), "the application would never be asked");
     }
 
     #[test]
@@ -2506,7 +2536,7 @@ mod tests {
         ] {
             let config = good(text);
             let area = config.sites[0].find(b"/a/x.php");
-            assert!(matches!(area.answer, Answer::Fcgi(_)) && area.settings.root.is_some(), "{text}");
+            assert!(area.answer.fcgi().is_some() && area.settings.root.is_some(), "{text}");
         }
     }
 

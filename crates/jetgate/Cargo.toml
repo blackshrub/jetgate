@@ -10,6 +10,7 @@ cache = { path = "../cache" }
 certificates = { path = "../certificates" }
 compress = { path = "../compress" }
 config = { path = "../config" }
+fastcgi = { path = "../fastcgi" }
 firewall = { path = "../firewall" }
 io-uring = "0.7.17"
 libc = "0.2"

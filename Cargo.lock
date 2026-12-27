@@ -459,6 +459,7 @@ dependencies = [
  "certificates",
  "compress",
  "config",
+ "fastcgi",
  "firewall",
  "http",
  "io-uring",

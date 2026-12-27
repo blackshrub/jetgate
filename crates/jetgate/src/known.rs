@@ -318,6 +318,14 @@ impl<'s> Known<'s> {
         &self.head[self.method + 1..][..self.target]
     }
 
+    /// What a log says about the request. The query may hold secrets, so it is left out.
+    pub fn asked(&self) -> Vec<u8> {
+        let mut asked = [self.method(), b" "].concat();
+        self.value(&Value::Host, &mut asked);
+        asked.extend(self.target().iter().take_while(|&&c| c != b'?'));
+        asked
+    }
+
     pub fn path(&self) -> &[u8] {
         self.path.as_deref().unwrap_or_else(|| &self.target()[..self.path_length])
     }
@@ -450,6 +458,26 @@ impl<'s> Known<'s> {
         Some(out)
     }
 
+    /// The script that the path names, and what follows it there.
+    pub fn script(&self) -> (Vec<u8>, Vec<u8>) {
+        let fcgi = self.area.fcgi();
+        let mut found = [Vec::new(), Vec::new()];
+        let mut keep = |number: usize, text: &[u8]| {
+            if let Some(place) = number.checked_sub(1).and_then(|number| found.get_mut(number)) {
+                place.extend_from_slice(text);
+            }
+        };
+        let split = fcgi.and_then(|fcgi| fcgi.split.as_ref());
+        if !split.is_some_and(|pattern| pattern.captures(self.path(), &mut keep)) {
+            found = [self.path().to_vec(), Vec::new()];
+        }
+        let [mut script, rest] = found;
+        if let Some(index) = fcgi.and_then(|fcgi| fcgi.index.as_ref()).filter(|_| script.last() == Some(&b'/')) {
+            self.fill(index, &mut script);
+        }
+        (script, rest)
+    }
+
     /// A file right in the folder of a block, whatever its path is.
     pub fn inside(&self, area: &Area, path: &[u8]) -> Option<Vec<u8>> {
         let folder = area.settings.root.as_ref().filter(|folder| !folder.is_file)?;
@@ -568,13 +596,16 @@ impl<'s> Known<'s> {
             Value::ServerName => self.setup.live.machine.as_bytes(),
             Value::Site => self.site.names.first().map_or(&b""[..], |name| name.as_bytes()),
             Value::File => return out.extend_from_slice(&self.file(self.path()).unwrap_or_default()),
-            Value::Root => {
+            Value::Root | Value::RealRoot => {
                 let mut root = Vec::new();
                 if let Some(folder) = &self.area.settings.root {
                     let _ = self.root(folder, &mut root);
                 }
-                return out.extend_from_slice(&root);
+                let entry = (*value == Value::RealRoot).then(|| self.setup.look(&root));
+                return out.extend_from_slice(entry.as_ref().map_or(&root, |entry| entry.real(&root)));
             }
+            Value::Script => return out.extend_from_slice(&self.script().0),
+            Value::ScriptRest => return out.extend_from_slice(&self.script().1),
             Value::Cookie(name) => self.cookie(name).unwrap_or_default(),
             Value::Field(name) => self.field(name).unwrap_or_default(),
             Value::Group(number) => self.groups.get(*number).unwrap_or_default(),

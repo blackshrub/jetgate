@@ -97,22 +97,25 @@ pub struct Server {
 impl Server {
     /// All servers that can be reached from here.
     pub fn all() -> Vec<Self> {
-        let known = fs::read_to_string("/proc/net/unix").unwrap_or_default();
-        let mut names: Vec<&str> = known.lines().filter_map(|line| line.rsplit(' ').next()?.strip_prefix('@')).collect();
+        // While others open and close sockets, the kernel may leave a line out. It hardly does so twice in a row for the same one.
+        let known: Vec<String> = (0..3).map(|_| fs::read_to_string("/proc/net/unix").unwrap_or_default()).collect();
+        let lines = known.iter().flat_map(|known| known.lines());
+        let mut names: Vec<&str> = lines.filter_map(|line| line.rsplit(' ').next()?.strip_prefix('@')).collect();
         let ending = ending();
         names.retain(|name| name.starts_with(NAME) && name.ends_with(&ending));
         // A connection to it is in the list too.
         names.sort_unstable();
         names.dedup();
-        let servers = names.into_iter().filter_map(|name| {
-            let number = name[NAME.len()..].strip_suffix(&*ending)?.to_owned();
-            let mut new = Self { name: name.to_owned(), number, is_own: false, path: String::new() };
-            let (stream, is_own) = new.reach().ok()?;
-            let path = converse(stream, WHO).ok()?.unwrap_or_default();
-            (new.is_own, new.path) = (is_own, path.trim().to_owned());
-            Some(new)
-        });
-        servers.collect()
+        names.into_iter().filter_map(|name| Self::of(name[NAME.len()..].strip_suffix(&*ending)?)).collect()
+    }
+
+    /// The one with this process, if it runs.
+    pub fn of(number: &str) -> Option<Self> {
+        let mut new = Self { name: format!("{NAME}{number}{}", ending()), number: number.to_owned(), is_own: false, path: String::new() };
+        let (stream, is_own) = new.reach().ok()?;
+        let path = converse(stream, WHO).ok()?.unwrap_or_default();
+        (new.is_own, new.path) = (is_own, path.trim().to_owned());
+        Some(new)
     }
 
     pub fn number(&self) -> &str {
