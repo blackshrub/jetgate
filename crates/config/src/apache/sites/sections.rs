@@ -2,7 +2,12 @@
 //!
 //! Apache adds up all sections that fit. jetgate picks one block. So every block with a path holds the result for its
 //! addresses, and the blocks for file names stand in each of them: no file gets past a rule because another block won.
-use super::{Line, Sites, Word, is_in, last, make, marks::Asker, paths::block, word};
+use super::{
+    Line, Sites, Word, is_in, last, make,
+    marks::{Asker, When, goes_by, is_set},
+    paths::block,
+    word,
+};
 use std::{
     cell::Cell,
     net::{Ipv4Addr, Ipv6Addr},
@@ -14,49 +19,85 @@ const SETTINGS: &str = " header requestheader expiresactive expiresdefault expir
     directoryindex errordocument addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \
     unsetenv passenv ";
 
-/// Who gets in: nobody of `not`, and if there is a list, only those of `only`.
+/// What a rule asks about a visitor. The flag turns it around.
+#[derive(Clone, PartialEq)]
+enum Ask {
+    /// Whether one of our values is there.
+    Value(String, bool),
+    /// Whether the address is one of these.
+    Address(Vec<String>, bool),
+}
+
+/// Who gets in: nobody of `not`, if there is a list only those of `only`, and nobody for whom all of one list in `out` is so.
 #[derive(Clone, Default, PartialEq)]
 struct Who {
     not: Vec<String>,
     only: Option<Vec<String>>,
+    out: Vec<Vec<Ask>>,
 }
 
 impl Who {
     fn nobody() -> Self {
-        Self { not: Vec::new(), only: Some(Vec::new()) }
+        Self { only: Some(Vec::new()), ..Self::default() }
     }
 
     fn is_nobody(&self) -> bool {
         self.only.as_ref().is_some_and(Vec::is_empty)
     }
 
-    /// Those that one of the two lets in. Nothing if one list cannot say it.
-    fn or(self, other: Self) -> Option<Self> {
-        let everybody = Self::default();
-        match (self, other) {
-            (one, other) | (other, one) if one == everybody || other.is_nobody() => Some(one),
-            (Self { not, only: Some(mut all) }, Self { not: none, only: Some(more) }) if not.is_empty() && none.is_empty() => {
-                all.extend(more);
-                Some(Self { not, only: Some(all) })
+    /// Everything that keeps somebody out, each time a list of what has to be so together.
+    fn reasons(self) -> Vec<Vec<Ask>> {
+        let mut out = self.out;
+        out.extend((!self.not.is_empty()).then(|| vec![Ask::Address(self.not, false)]));
+        out.extend(self.only.map(|only| vec![Ask::Address(only, true)]));
+        out
+    }
+
+    /// The way back. A list that only asks for an address is a line `deny` or `allow`.
+    fn of(reasons: Vec<Vec<Ask>>) -> Self {
+        let mut who = Self::default();
+        for reason in reasons {
+            match &reason[..] {
+                [Ask::Address(nets, false)] => who.not.extend(nets.iter().cloned()),
+                [Ask::Address(nets, true)] if who.only.as_ref().is_none_or(|only| only == nets) => who.only = Some(nets.clone()),
+                _ if who.out.contains(&reason) => {}
+                _ => who.out.push(reason),
             }
-            _ => None,
         }
+        who
+    }
+
+    /// Those that one of the two lets in: a reason of each has to keep somebody out.
+    fn or(self, other: Self) -> Self {
+        if self.is_nobody() || other.is_nobody() {
+            return if self.is_nobody() { other } else { self };
+        }
+        let others = other.reasons();
+        Self::of(self.reasons().iter().flat_map(|one| others.iter().map(|other| together(one, other))).collect())
     }
 
     /// Those that both let in.
-    fn and(mut self, other: Self) -> Option<Self> {
+    fn and(self, other: Self) -> Self {
         if self.is_nobody() || other.is_nobody() {
-            return Some(Self::nobody());
+            return Self::nobody();
         }
-        self.not.extend(other.not);
-        self.only = match (self.only, other.only) {
-            (one, None) | (None, one) => one,
-            (one, other) if one == other => one,
-            _ => return None,
-        };
-        Some(self)
+        Self::of([self.reasons(), other.reasons()].concat())
     }
 
+    /// Those that this keeps out.
+    fn turned(self) -> Self {
+        if self.is_nobody() {
+            return Self::default();
+        }
+        let turn = |ask| match ask {
+            Ask::Value(value, is_not) => vec![Ask::Value(value, !is_not)],
+            Ask::Address(nets, is_not) => vec![Ask::Address(nets, !is_not)],
+        };
+        let one = |reason: Vec<Ask>| Self::of(reason.into_iter().map(turn).collect());
+        self.reasons().into_iter().map(one).fold(Self::nobody(), Self::or)
+    }
+
+    /// The addresses. What is in `out` needs an `if`.
     fn lines(&self, from: &Line) -> Vec<Line> {
         let line = |name: &str, nets: &[String]| make(from, name, nets.iter().map(|net| word(&from.words[0], net)).collect());
         let all = ["all".to_owned()];
@@ -69,6 +110,21 @@ impl Who {
             }
         }
     }
+}
+
+/// Two lists as one. Whoever is in neither of two lists of addresses is not in both as one.
+fn together(one: &[Ask], other: &[Ask]) -> Vec<Ask> {
+    let mut out = one.to_vec();
+    for ask in other {
+        if let Ask::Address(more, true) = ask
+            && let Some(Ask::Address(all, _)) = out.iter_mut().find(|one| matches!(one, Ask::Address(_, true)))
+        {
+            all.extend(more.iter().cloned());
+        } else if !out.contains(ask) {
+            out.push(ask.clone());
+        }
+    }
+    out
 }
 
 /// `10.1` and `10.1.0.0/255.255.0.0` are both `10.1.0.0/16`.
@@ -124,12 +180,15 @@ struct State<'a> {
     old: Option<Who>,
     list: bool,
     override_by: Option<(&'a Line, bool)>,
+    /// The last section with a rule about visitors.
+    rule: Option<&'a Line>,
     lines: Vec<Line>,
 }
 
 impl<'a> State<'a> {
     fn add(&mut self, section: &Section<'a>) {
         section.is_used.set(true);
+        self.rule = section.new.as_ref().or(section.old.as_ref()).map(|_| section.line).or(self.rule);
         self.new = section.new.clone().or(self.new.take());
         self.old = section.old.clone().or(self.old.take());
         self.list = section.list.unwrap_or(self.list);
@@ -138,8 +197,7 @@ impl<'a> State<'a> {
         self.lines.extend(section.lines.iter().cloned());
     }
 
-    /// Nothing if the two ways to say it cannot be written as one.
-    fn who(&self) -> Option<Who> {
+    fn who(&self) -> Who {
         self.new.clone().unwrap_or_default().and(self.old.clone().unwrap_or_default())
     }
 }
@@ -228,27 +286,23 @@ fn name_pattern(from: &str) -> Option<String> {
 }
 
 impl<'a> Sites<'a> {
-    /// One line `Require`, or a group of them.
-    fn require(&mut self, line: &'a Line, in_all: bool) -> Option<Who> {
+    /// One line `Require`, or a group of them. In `RequireNone` it is turned around: whoever fits is kept out.
+    fn require(&mut self, line: &'a Line, in_all: bool, is_turned: bool, asker: Asker<'a, '_>) -> Option<Who> {
         let shown = self.shown(line);
         let refuse = |this: &mut Self, why: &str, fix: &str| {
             this.once(line.at(), format!("\"{shown}\" {why}"), Some(fix));
             None
         };
         if let Some(lines) = &line.block {
-            let is_all = line.name() == "requireall";
+            let (is_all, is_none) = (line.name() == "requireall", line.name() == "requirenone");
             let mut who = if is_all { Who::default() } else { Who::nobody() };
             for line in lines {
-                let one = self.require(line, is_all)?;
-                let Some(both) = (if is_all { who.and(one) } else { who.or(one) }) else {
-                    let fix = "Write the addresses that may come in as one line \"Require ip\"";
-                    return refuse(self, "joins rules that do not fit into one list of addresses", fix);
-                };
-                who = both;
+                let one = self.require(line, is_all, is_turned != is_none, asker)?;
+                who = if is_all { who.and(one) } else { who.or(one) };
             }
             return match who {
-                who if line.name() != "requirenone" => Some(who),
-                Who { not, only: Some(only) } if in_all && not.is_empty() => Some(Who { not: only, only: None }),
+                who if !is_none => Some(who),
+                who if in_all && who != Who::default() => Some(who.turned()),
                 _ => refuse(self, "keeps everybody out or nobody", "Put it into <RequireAll> next to \"Require all granted\""),
             };
         }
@@ -262,12 +316,25 @@ impl<'a> Sites<'a> {
             ("require", "local") => {
                 let text = "\"Require local\" lets in 127.0.0.0/8 and ::1 here, but not the server under its public address".to_owned();
                 self.once(line.at(), text, None);
-                Who { not: Vec::new(), only: Some(vec!["127.0.0.0/8".to_owned(), "::1".to_owned()]) }
+                Who { only: Some(vec!["127.0.0.0/8".to_owned(), "::1".to_owned()]), ..Who::default() }
             }
             ("require", "ip") => match rest.iter().map(|text| net(text)).collect::<Option<Vec<_>>>() {
-                Some(nets) if !nets.is_empty() => Who { not: Vec::new(), only: Some(nets) },
+                Some(nets) if !nets.is_empty() => Who { only: Some(nets), ..Who::default() },
                 _ => return refuse(self, "has an address that cannot be read", "Write addresses such as 192.0.2.7 or 10.0.0.0/8"),
             },
+            ("require", "env") => {
+                let names = &line.words[line.words.len() - rest.len()..];
+                if names.is_empty() || names.iter().any(|name| name.text.starts_with('!')) {
+                    let fix = "Write it like: Require env good_bot, or in <RequireAll>: Require not env bad_bot";
+                    return refuse(self, "does not name a variable", fix);
+                }
+                let mut who = Who::nobody();
+                for name in names {
+                    let condition = word(name, format!("env={}", name.text));
+                    who = who.or(self.those_with(line, &condition, is_turned != is_not, asker)?);
+                }
+                who
+            }
             ("require", "host" | "forward-dns") => {
                 return refuse(
                     self,
@@ -289,13 +356,42 @@ impl<'a> Sites<'a> {
         };
         match (is_not, who) {
             (false, who) => Some(who),
-            (true, Who { only: Some(nets), .. }) if in_all && !nets.is_empty() => Some(Who { not: nets, only: None }),
+            (true, who) if in_all && who != Who::default() && !who.is_nobody() => Some(who.turned()),
             _ => refuse(
                 self,
                 "does nothing in Apache unless it stands in <RequireAll>",
                 "Put it into <RequireAll> next to \"Require all granted\"",
             ),
         }
+    }
+
+    /// Those that fit `env=X` or `env=!X`. With `keeps_out` the line is there to keep them out, so it has to be able to.
+    fn those_with(&mut self, line: &Line, condition: &Word, keeps_out: bool, asker: Asker<'a, '_>) -> Option<Who> {
+        let (is_not, name) = goes_by(condition)?;
+        let shown = self.shown(line);
+        match self.when(condition, asker)? {
+            When::By(value, is_not) => return Some(Who { out: vec![vec![Ask::Value(value, !is_not)]], ..Who::default() }),
+            When::Unknown => {
+                let text = format!("\"{shown}\" goes by a variable that a module of Apache fills in, and jetgate has no value for it");
+                self.once(line.at(), text, Some("Write who may come in with \"Require ip\""));
+                return None;
+            }
+            When::Always | When::Never => {}
+        }
+        // Nothing sets it in time.
+        let mut near = self.main.iter().filter(|line| line.name() != "virtualhost").chain(asker.site);
+        let why = if near.any(|line| is_set(std::slice::from_ref(line), &name)) {
+            "Apache fills in SetEnv only after it has decided who gets in".to_owned()
+        } else {
+            format!("no line sets {}", condition.text[4..].trim_start_matches('!'))
+        };
+        if keeps_out != is_not {
+            let fix = format!("Write the line that sets it, such as: SetEnvIf User-Agent BadBot {name}");
+            self.once(line.at(), format!("\"{shown}\" should keep somebody out, but {why}, so it keeps out nobody"), Some(&fix));
+            return None;
+        }
+        self.once(line.at(), format!("{why}, so nobody gets in by \"{shown}\""), None);
+        Some(if is_not { Who::default() } else { Who::nobody() })
     }
 
     /// `Order`, `Allow from` and `Deny from` of Apache 2.2.
@@ -309,29 +405,16 @@ impl<'a> Sites<'a> {
             let list = if line.name() == "allow" { &mut allow } else { &mut deny };
             for from in line.words.iter().skip(2) {
                 let one = if from.text.eq_ignore_ascii_case("all") { Some(Who::default()) } else { None };
-                let one = one.or_else(|| Some(Who { not: Vec::new(), only: Some(vec![net(&from.text)?]) }));
-                let Some(both) = one.and_then(|one| list.clone().or(one)) else {
+                let Some(one) = one.or_else(|| Some(Who { only: Some(vec![net(&from.text)?]), ..Who::default() })) else {
                     let text = format!("\"{}\" goes by {}, and jetgate only goes by addresses", self.shown(line), from.text);
                     self.once(line.at(), text, Some("Write the addresses, such as Require ip 192.0.2.7"));
                     return None;
                 };
-                *list = both;
+                *list = std::mem::take(list).or(one);
             }
         }
-        let everybody = Who::default();
-        match (allow_wins, allow, deny) {
-            (true, allow, deny) if allow == everybody || deny.is_nobody() => Some(everybody),
-            (true, allow, deny) if deny == everybody => Some(allow),
-            (true, allow, deny) if allow.is_nobody() => Some(Who { not: deny.only.unwrap_or_default(), only: None }),
-            (true, ..) => {
-                let text =
-                    "\"Order deny,allow\" lets some addresses in although \"Deny from\" names them, and everybody else too".to_owned();
-                self.once(lines[0].at(), text, Some("Write who may come in with \"Require ip\", or who may not with \"Require not ip\""));
-                None
-            }
-            (false, _, deny) if deny == everybody => Some(Who::nobody()),
-            (false, allow, deny) => Some(Who { not: deny.only.unwrap_or_default(), only: allow.only }),
-        }
+        let others = deny.turned();
+        Some(if allow_wins { allow.or(others) } else { allow.and(others) })
     }
 
     /// Whether folders without a start page show their files.
@@ -426,20 +509,15 @@ impl<'a> Sites<'a> {
             };
             let mut section = Section::new(line, place, rank);
             let inner = line.block.as_deref().unwrap_or_default();
+            let around: Vec<_> = around.iter().copied().chain([line]).collect();
+            let asker = Asker { what: "who gets in", site, around: &around, is_early: true };
             let mut new = None;
             let mut old = Vec::new();
             for line in inner {
                 match line.name() {
                     "require" | "requireall" | "requireany" | "requirenone" => {
-                        let Some(one) = self.require(line, false) else { continue };
-                        match new.take().unwrap_or_else(Who::nobody).or(one) {
-                            Some(both) => new = Some(both),
-                            None => {
-                                let text =
-                                    format!("\"{}\" and the lines \"Require\" next to it do not fit into one list", self.shown(line));
-                                self.once(line.at(), text, Some("Put all of them into one <RequireAll>"));
-                            }
-                        }
+                        let Some(one) = self.require(line, false, false, asker) else { continue };
+                        new = Some(new.take().unwrap_or_else(Who::nobody).or(one));
                     }
                     "order" | "allow" | "deny" => old.push(line),
                     "options" => section.list = self.options(line).or(section.list),
@@ -459,8 +537,7 @@ impl<'a> Sites<'a> {
             if !old.is_empty() {
                 section.old = self.order(&old);
             }
-            let around: Vec<_> = around.iter().copied().chain([line]).collect();
-            self.answers(inner, Asker { what: "about a header", site, around: &around }, &mut section.lines);
+            self.answers(inner, Asker { what: "about a header", is_early: false, ..asker }, &mut section.lines);
             self.pages(inner, &mut section.lines);
             self.kept(inner, &mut section.lines);
             self.smaller(inner, &[self.main, lines], &mut section.lines);
@@ -567,7 +644,7 @@ impl<'a> Sites<'a> {
             inner.add(section);
             all[number + 1..].iter().filter(|one| holds(one) && one.rank >= section.rank).for_each(|one| inner.add(one));
             let is_closed = [&section.new, &section.old].into_iter().flatten().any(Who::is_nobody);
-            if is_closed && inner.who().is_none_or(|who| !who.is_nobody()) {
+            if is_closed && !inner.who().is_nobody() {
                 let text = format!("a later section opens again what <{}> closes. These files stay closed here", self.shown(section.line));
                 self.once(section.line.at(), text, None);
                 inner.new = Some(Who::nobody());
@@ -611,17 +688,24 @@ impl<'a> Sites<'a> {
     /// The lines that a block needs, because the block around it says something else.
     fn difference(&mut self, state: &State<'a>, outer: &State<'a>, has_rule: bool, from: &Line) -> Vec<Line> {
         let mut out = Vec::new();
-        match state.who() {
-            Some(who) if has_rule || Some(&who) != outer.who().as_ref() => out.extend(who.lines(from)),
-            Some(_) => {}
-            None => {
-                let text = "\"Require\" and \"Order\" with \"Allow from\" let different addresses in, and Apache asks both".to_owned();
-                self.once(
-                    from.at(),
-                    text,
-                    Some("Take the lines \"Order\", \"Allow from\" and \"Deny from\" out and write all of it with \"Require\""),
-                );
-            }
+        let (who, around) = (state.who(), outer.who());
+        if has_rule || (&who.not, &who.only) != (&around.not, &around.only) {
+            out.extend(who.lines(from));
+        }
+        for reason in who.out.iter().filter(|reason| !around.out.contains(reason)) {
+            out.push(self.refusal(reason, from));
+        }
+        // An `if` of the block around this one counts here too, so whom it keeps out has to stay out.
+        let (is_nobody, reasons) = (who.is_nobody(), who.reasons());
+        let stays = |one: &Vec<Ask>| reasons.iter().any(|reason| reason.iter().all(|ask| one.contains(ask)));
+        if !is_nobody && !around.out.iter().all(stays) {
+            let line = state.rule.unwrap_or(from);
+            let text = format!(
+                "<{}> lets in whom the rules around it keep out by a variable, and a block inside cannot do that",
+                self.shown(line)
+            );
+            let fix = "Take the rule out of this section, and let the variable go by the address, such as: SetEnvIf Request_URI ^/public/ !bad_bot";
+            self.once(line.at(), text, Some(fix));
         }
         if state.list != outer.list {
             out.push(make(from, "list", vec![word(&from.words[0], if state.list { "on" } else { "off" })]));
@@ -629,6 +713,24 @@ impl<'a> Sites<'a> {
         let known: Vec<_> = outer.lines.iter().map(|line| text(std::slice::from_ref(line))).collect();
         out.extend(state.lines.iter().filter(|line| !known.contains(&text(std::slice::from_ref(line)))).cloned());
         out
+    }
+
+    /// `if` around `if`: all of it has to be so.
+    fn refusal(&mut self, reason: &[Ask], from: &Line) -> Line {
+        let place = &from.words[0];
+        let mut line = make(from, "respond", vec![word(place, "403")]);
+        for ask in reason.iter().rev() {
+            let (value, is_not) = match ask {
+                Ask::Value(value, is_not) => (value.clone(), *is_not),
+                Ask::Address(nets, is_not) => {
+                    let one = |net: &String| Line { words: vec![word(place, net), word(place, "1")], ..Line::default() };
+                    (self.map("listed", 1, "{client} by address", nets.iter().map(one).collect(), ""), *is_not)
+                }
+            };
+            let words = ["if"].into_iter().chain(is_not.then_some("not")).chain([&*value]);
+            line = block(words.map(|text| word(place, text)).collect(), vec![line]);
+        }
+        line
     }
 
     /// Rules in `.htaccess` files would be missing.

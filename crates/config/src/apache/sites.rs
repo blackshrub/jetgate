@@ -481,7 +481,7 @@ impl<'a> Sites<'a> {
     /// The lines that mean the same above the sites and in one of them.
     fn settings(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
         self.logs(lines, out);
-        self.answers(lines, Asker { what: "about a header", site: lines, around: &[] }, out);
+        self.answers(lines, Asker { what: "about a header", site: lines, around: &[], is_early: false }, out);
         self.pages(lines, out);
         let around = [self.main];
         self.smaller(lines, if std::ptr::eq(lines, self.main) { &[] } else { &around }, out);

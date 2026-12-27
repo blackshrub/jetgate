@@ -593,8 +593,65 @@ fn a_folder_is_only_for_some_addresses() {
 }
 
 #[test]
+fn a_rule_that_goes_by_a_variable_is_an_if() {
+    let lines = "BrowserMatch BadBot bad\nSetEnvIf X-Key ^open$ good\n\
+                 <Location /club>\nRequire ip 10.0.0.0/8\nRequire env good\n</Location>\n\
+                 <Location /shop>\n<RequireAll>\nRequire ip 10.0.0.0/8\nRequire not env bad\n</RequireAll>\n</Location>\n\
+                 <Location /old>\nOrder deny,allow\nDeny from 10.0.0.0/8\nAllow from 10.0.0.5\n</Location>";
+    let (text, notes) = said("apache-rules-env", &site(lines));
+    assert!(notes.is_empty(), "{notes:?}");
+    let two = |first: &str, second: &str| {
+        format!("        if {first} {{\n            if {second} {{\n                respond 403\n            }}\n        }}\n")
+    };
+    for (path, inside) in [
+        ("/club", two("not {listed}", "not {good}")),
+        ("/shop", "        allow 10.0.0.0/8\n\n        if {bad} {\n            respond 403\n        }\n".to_owned()),
+        ("/old", two("not {listed-2}", "{listed}")),
+    ] {
+        for path in [path.to_owned(), format!("{path}/*")] {
+            let block = format!("    {path} {{\n{inside}    }}\n");
+            assert!(text.contains(&block), "{block}\n{text}");
+        }
+    }
+    for (name, net) in [("listed", "10.0.0.0/8"), ("listed-2", "10.0.0.5")] {
+        let map = format!("map {{{name}}} from {{client}} by address {{\n    {net} 1\n}}\n");
+        assert!(text.contains(&map), "{map}\n{text}");
+    }
+}
+
+#[test]
 fn rules_that_would_leave_a_folder_open_are_refused() {
     let cases = [
+        (
+            "SetEnv bad 1\n<Location /x>\n<RequireAll>\nRequire all granted\nRequire not env bad\n</RequireAll>\n</Location>",
+            ":9:1: \"Require not env bad\" should keep somebody out, but Apache fills in SetEnv only after it has decided who gets in, so it keeps out nobody\n  \
+             9 | Require not env bad\n    | ^^^^^^^\n  \
+             Write the line that sets it, such as: SetEnvIf User-Agent BadBot bad\n",
+        ),
+        (
+            "<Location /x>\n<RequireAll>\nRequire all granted\n<RequireNone>\nRequire env bad\n</RequireNone>\n</RequireAll>\n</Location>",
+            ":9:1: \"Require env bad\" should keep somebody out, but no line sets bad, so it keeps out nobody\n  \
+             9 | Require env bad\n    | ^^^^^^^\n  \
+             Write the line that sets it, such as: SetEnvIf User-Agent BadBot bad\n",
+        ),
+        (
+            "<Location /x>\nRequire env GEOIP_CITY\n</Location>",
+            ":6:1: \"Require env GEOIP_CITY\" goes by a variable that a module of Apache fills in, and jetgate has no value for it\n  \
+             6 | Require env GEOIP_CITY\n    | ^^^^^^^\n  \
+             Write who may come in with \"Require ip\"\n",
+        ),
+        (
+            "<Location /x>\nRequire env !bad\n</Location>",
+            ":6:1: \"Require env !bad\" does not name a variable\n  \
+             6 | Require env !bad\n    | ^^^^^^^\n  \
+             Write it like: Require env good_bot, or in <RequireAll>: Require not env bad_bot\n",
+        ),
+        (
+            "BrowserMatch Bad bad\n<Directory /var/www>\n<RequireAll>\nRequire all granted\nRequire not env bad\n</RequireAll>\n</Directory>\n<Directory /var/www/open>\nRequire all granted\n</Directory>",
+            ":12:2: <Directory /var/www/open> lets in whom the rules around it keep out by a variable, and a block inside cannot do that\n  \
+             12 | <Directory /var/www/open>\n     |  ^^^^^^^^^\n  \
+             Take the rule out of this section, and let the variable go by the address, such as: SetEnvIf Request_URI ^/public/ !bad_bot\n",
+        ),
         (
             "<Directory /var/www/team>\nRequire valid-user\n</Directory>",
             ":6:1: \"Require valid-user\" needs a login, which comes with a later step. Without it the folder would be open\n  \
@@ -1094,7 +1151,7 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
              <Location /cart>\n\
              <RequireAll>\n\
              Require all granted\n\
-             Require not env bad\n\
+             Require not env gone\n\
              </RequireAll>\n\
              </Location>\n\
              <Location /raw>\n\
@@ -1176,10 +1233,10 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          | ^^^^\n  \
          Write the addresses, such as Require ip 192.0.2.7\n\
          \n\
-         httpd.conf:35:1: \"Require not env bad\" is a rule for visitors that this version cannot translate\n  \
-         35 | Require not env bad\n     \
+         httpd.conf:35:1: \"Require not env gone\" should keep somebody out, but no line sets gone, so it keeps out nobody\n  \
+         35 | Require not env gone\n     \
          | ^^^^^^^\n  \
-         Write who may come in with \"Require ip\"\n\
+         Write the line that sets it, such as: SetEnvIf User-Agent BadBot gone\n\
          \n\
          httpd.conf:42:1: \"AddOutputFilterByType DEFLATE model/obj\" and \"SetEnv no-gzip\" stand in different sections, and this version cannot tell which of them counts\n  \
          42 | AddOutputFilterByType DEFLATE model/obj\n     \

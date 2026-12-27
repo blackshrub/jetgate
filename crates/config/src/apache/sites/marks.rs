@@ -49,6 +49,8 @@ pub(super) struct Asker<'a, 'b> {
     pub site: &'a [Line],
     /// What stands in these holds for sure where the line does.
     pub around: &'b [&'a Line],
+    /// Whether it asks before Apache has come to `SetEnv`.
+    pub is_early: bool,
 }
 
 /// When a line with a condition counts.
@@ -234,7 +236,7 @@ impl<'a> Sites<'a> {
     pub(super) fn condition(&mut self, condition: &'a Word, site: &'a [Line]) -> Option<Option<String>> {
         let shown = &condition.text;
         let known = goes_by(condition);
-        let who = Asker { what: "what gets into a log", site, around: &[] };
+        let who = Asker { what: "what gets into a log", site, around: &[], is_early: false };
         let value = match &known {
             Some((_, name)) => self.is_there(name, who)?,
             None => None,
@@ -269,7 +271,7 @@ impl<'a> Sites<'a> {
     /// Whether a request has a variable: "1", nothing, or the value that says one of both. The inner answer is missing if only a
     /// module of Apache knows it, the outer one if there is a mistake, which has been said then.
     fn is_there(&mut self, name: &str, who: Asker<'a, '_>) -> Option<Option<String>> {
-        if name == "https" {
+        if name == "https" && !who.is_early {
             return Some(Some("{https}".to_owned()));
         }
         let marks = self.marks_of(name, who)?;
@@ -353,7 +355,7 @@ impl<'a> Sites<'a> {
         let (mut out, mut number): (Vec<Mark>, usize) = (Vec::new(), 0);
         let is_same = |one: &Line, other: &Line| one.words.iter().map(|word| &word.text).eq(other.words.iter().map(|word| &word.text));
         let mut twin = None;
-        for has_pattern in [true, false] {
+        for has_pattern in [true, false].into_iter().take(if who.is_early { 1 } else { 2 }) {
             // `UnsetEnv` in a site takes away what `SetEnv` says above it.
             let is_undone = !has_pattern && places.len() > 1 && site.iter().any(|line| line.name() == "unsetenv" && sets(line).is_some());
             let mut lines: Vec<(Option<&'a Line>, &'a Line)> = Vec::new();
@@ -487,13 +489,16 @@ impl<'a> Sites<'a> {
     }
 
     /// The value of the map that says this. It stands above the sites once, for all that go by it.
-    fn map(&mut self, name: &str, number: usize, from: &str, mut cases: Vec<Line>, other: &str) -> String {
+    pub(super) fn map(&mut self, name: &str, number: usize, from: &str, mut cases: Vec<Line>, other: &str) -> String {
         let place = cases[0].words[0].clone();
         if !other.is_empty() {
             cases.push(Line { words: vec![word(&place, "else"), word(&place, other)], ..Line::default() });
         }
         let text = write(&cases);
-        let is_same = |map: &&Line| map.words[3].text == from && map.block.as_deref().is_some_and(|block| write(block) == text);
+        let is_same = |map: &&Line| {
+            map.words[3..].iter().map(|word| &*word.text).eq(from.split(' '))
+                && map.block.as_deref().is_some_and(|block| write(block) == text)
+        };
         if let Some(map) = self.maps.iter().find(is_same) {
             return map.words[1].text.clone();
         }
@@ -502,7 +507,7 @@ impl<'a> Sites<'a> {
         let is_free = |name: &String| !self.maps.iter().any(|map| map.words[1].text == *name);
         let numbered = |number| if number == 1 { format!("{{{name}}}") } else { format!("{{{name}-{number}}}") };
         let name = (number..).map(numbered).find(is_free).unwrap_or_default();
-        let words = ["map", &name, "from", from].into_iter().map(|text| word(&place, text)).collect();
+        let words = ["map", &name, "from"].into_iter().chain(from.split(' ')).map(|text| word(&place, text)).collect();
         self.maps.push(Line { words, block: Some(cases), ..Line::default() });
         name
     }

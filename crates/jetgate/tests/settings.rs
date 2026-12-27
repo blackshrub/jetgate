@@ -310,6 +310,70 @@ fn a_header_of_apache_names_the_site_that_asked() {
 }
 
 #[test]
+fn a_variable_of_apache_decides_who_gets_in() {
+    let folder = format!("{}/apache-doors", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(format!("{folder}/club")).unwrap();
+    ["a.txt", "club/a.txt", "club/a.pdf"].iter().for_each(|name| fs::write(format!("{folder}/{name}"), "text").unwrap());
+    let (bad, key) = ("User-Agent: BadBot/1.0\r\n", "X-Key: open\r\n");
+    let not = |name: &str| format!("<RequireAll>\nRequire all granted\nRequire not env {name}\n</RequireAll>");
+    let both = |net: &str| format!("<RequireAll>\nRequire ip {net}\nRequire not env bad\n</RequireAll>");
+    let one = |net: &str| format!("Require ip {net}\nRequire env good");
+    let (club, mut wrong) = (format!("Directory {folder}/club"), Vec::new());
+    for (section, rule, requests) in [
+        ("Location /", not("bad"), &[("/a.txt", bad, "403"), ("/a.txt", "", "200"), ("/club/a.pdf", bad, "403")][..]),
+        ("Location /", not("inside"), &[("/club/a.txt", "", "403"), ("/a.txt", "", "200")]),
+        (
+            &*club,
+            not("bad other"),
+            &[("/club/a.txt", bad, "403"), ("/club/a.pdf", bad, "403"), ("/club/a.txt", "", "200"), ("/a.txt", bad, "200")],
+        ),
+        (&*club, "Require env good".to_owned(), &[("/club/a.txt", "", "403"), ("/club/a.txt", key, "200"), ("/a.txt", "", "200")]),
+        (
+            "Location /also",
+            "Require env good".to_owned(),
+            &[("/also/a.txt", "", "403"), ("/also/a.txt", key, "200"), ("/club/a.txt", "", "200")],
+        ),
+        (
+            "FilesMatch \"\\.pdf$\"",
+            "Require env good".to_owned(),
+            &[("/club/a.pdf", "", "403"), ("/club/a.pdf", key, "200"), ("/a.txt", "", "200")],
+        ),
+        ("Location /club", one("192.0.2.7"), &[("/club/a.txt", "", "403"), ("/club/a.txt", key, "200")]),
+        ("Location /club", one("127.0.0.1"), &[("/club/a.txt", "", "200")]),
+        ("Location /club", both("127.0.0.1"), &[("/club/a.txt", bad, "403"), ("/club/a.txt", "", "200")]),
+        ("Location /club", both("192.0.2.7"), &[("/club/a.txt", "", "403")]),
+        ("Location /club", "Order deny,allow\nDeny from 127.0.0.0/8\nAllow from 127.0.0.1".to_owned(), &[("/club/a.txt", "", "200")]),
+        ("Location /club", "Order deny,allow\nDeny from 127.0.0.0/8\nAllow from 127.0.0.9".to_owned(), &[("/club/a.txt", "", "403")]),
+        // Apache comes to `SetEnv` too late.
+        ("Location /club", "Require env late".to_owned(), &[("/club/a.txt", "", "403"), ("/a.txt", "", "200")]),
+    ] {
+        let sets = [
+            ("bad", "BrowserMatch BadBot bad\n"),
+            ("other", "SetEnvIf X-Other . other\n"),
+            ("good", "SetEnvIf X-Key ^open$ good\n"),
+            ("inside", "SetEnvIf Request_URI ^/club/ inside\n"),
+            ("late", "SetEnv late 1\n"),
+        ];
+        let sets: String = sets.iter().filter(|(name, _)| rule.contains(name)).map(|(_, line)| *line).collect();
+        let server = Server::with(
+            &format!(
+                "Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}\nAlias /also {folder}/club\n{sets}\
+                 <FilesMatch \"\\.pdf$\">\nHeader set X-Kind pdf\n</FilesMatch>\n<{section}>\n{rule}\n</{}>\n",
+                section.split(' ').next().unwrap()
+            ),
+            &[],
+        );
+        for (target, header, status) in requests {
+            let answer = ask(&server, target, header);
+            if answer.split(' ').nth(1) != Some(*status) {
+                wrong.push(format!("{section} {rule}: {target} {header} is not {status}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
 fn an_added_header_stands_beside_that_of_the_application() {
     // The path says which status, type and header the application answers with.
     let origin = Origin::new(|head, _, stream| {
