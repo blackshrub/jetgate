@@ -151,6 +151,8 @@ pub struct Sites<'a> {
     formats: Vec<Line>,
     /// The maps that say what a variable is.
     maps: Vec<Line>,
+    /// Whether one of them goes by the address that was asked for.
+    asks: bool,
 }
 
 /// The lines with this name.
@@ -202,6 +204,7 @@ impl<'a> Sites<'a> {
             for_old: Vec::new(),
             formats: Vec::new(),
             maps: Vec::new(),
+            asks: false,
         }
     }
 
@@ -414,6 +417,7 @@ impl<'a> Sites<'a> {
         self.settings(self.main, &mut top);
         let mut shared = Vec::new();
         self.sections(self.main, None, &mut shared);
+        let every_site_asks = std::mem::take(&mut self.asks);
         let mut sites = Vec::new();
         for host in &hosts {
             let mut lines = Vec::new();
@@ -425,6 +429,7 @@ impl<'a> Sites<'a> {
             if host.tls {
                 self.certificate(host, &mut lines);
             }
+            let start = lines.len();
             self.settings(host.lines, &mut lines);
             // Nobody gets to the files of a site that sends everybody away.
             if let Some(blocks) = self.ways(host.lines, &mut lines) {
@@ -439,6 +444,11 @@ impl<'a> Sites<'a> {
                 let all: Vec<_> = shared.iter().chain(&own).collect();
                 self.merge(&all, folder, blocks, host.line, &mut lines);
                 self.unused(&own);
+            }
+            if std::mem::take(&mut self.asks) || every_site_asks {
+                // `{path}` becomes the file that was found, or the page of an error, before the answer goes out.
+                let about = &host.line.words[0];
+                lines.insert(start, make(host.line, "set", vec![word(about, marks::ASKED), word(about, "{path}")]));
             }
             if host.first && !host.names.is_empty() {
                 self.said.first_by_chance.push(host.line.at());

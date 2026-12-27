@@ -21,6 +21,9 @@ const FOR_OLD: &[&str] = &[
     "gzip-only-text/html",
 ];
 
+/// Where a site keeps the address that was asked for.
+pub(super) const ASKED: &str = "{asked}";
+
 /// jetgate has values of its own for these. Whoever sets them means an application.
 const OWN: &[&str] = &["https", "request_scheme", "http_host", "server_name", "remote_addr", "ssl_protocol", "ssl_cipher"];
 
@@ -296,7 +299,8 @@ impl<'a> Sites<'a> {
     fn tests(&mut self, mark: &Mark<'a>, site: &'a [Line]) -> Option<Vec<Test>> {
         let mut out = Vec::new();
         if let Some(pattern) = &mark.within {
-            out.push(("{path}".to_owned(), "~", pattern.clone()));
+            self.asks = true;
+            out.push((ASKED.to_owned(), "~", pattern.clone()));
         }
         if let Some((seen, pattern)) = test(mark.line) {
             let sign = if mark.line.name().ends_with("nocase") { "~*" } else { "~" };
@@ -310,8 +314,9 @@ impl<'a> Sites<'a> {
         let name = seen.to_ascii_lowercase();
         let shown = self.shown(mark.line);
         let is_name = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        self.asks |= name == "request_uri";
         let ours = match &*name {
-            "request_uri" => "{path}",
+            "request_uri" => ASKED,
             "request_method" => "{method}",
             "request_protocol" => "{protocol}",
             "remote_addr" => "{client}",
@@ -357,7 +362,7 @@ impl<'a> Sites<'a> {
             return map.words[1].text.clone();
         }
         let name: String = name.chars().map(|sign| if sign.is_ascii_alphanumeric() { sign } else { '-' }).collect();
-        let name = if value(&name, &|_| None).is_some() { format!("env-{name}") } else { name };
+        let name = if name == "asked" || value(&name, &|_| None).is_some() { format!("env-{name}") } else { name };
         let is_free = |name: &String| !self.maps.iter().any(|map| map.words[1].text == *name);
         let numbered = |number| if number == 1 { format!("{{{name}}}") } else { format!("{{{name}-{number}}}") };
         let name = (number..).map(numbered).find(is_free).unwrap_or_default();

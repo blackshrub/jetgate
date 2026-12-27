@@ -827,7 +827,7 @@ fn a_log_goes_by_what_other_lines_say_about_a_request() {
     );
     assert_eq!(
         lines,
-        "map {dontlog} from {path} {\n    \
+        "map {dontlog} from {asked} {\n    \
          ~ ^/health$ 1\n\
          }\n\
          \n\
@@ -867,12 +867,12 @@ fn a_log_goes_by_what_other_lines_say_about_a_request() {
          else {dontlog}\n\
          }\n\
          \n\
-         map {dontlog-5} from {path} {\n    \
+         map {dontlog-5} from {asked} {\n    \
          ~ ^/img/ {dontlog-4}\n    \
          else {dontlog}\n\
          }\n\
          \n\
-         map {dontlog-6} from {path} {\n    \
+         map {dontlog-6} from {asked} {\n    \
          ~ ^/ping/ 1\n    \
          ~ ^/server-status(/|$) 1\n    \
          else {dontlog-5}\n\
@@ -899,6 +899,7 @@ fn a_log_goes_by_what_other_lines_say_about_a_request() {
          log /var/log/httpd/access.log common if {not-dontlog}\n\
          \n\
          http://example.com, http://* {\n    \
+         set {asked} {path}\n    \
          log off\n    \
          log /var/log/httpd/direct.log if {not-forwarded}\n    \
          log /var/log/httpd/proxy.log custom_1 if {forwarded}\n    \
@@ -909,23 +910,27 @@ fn a_log_goes_by_what_other_lines_say_about_a_request() {
          }\n\
          \n\
          http://example.org {\n    \
+         set {asked} {path}\n    \
          log off\n    \
          files /var/www\n\
          }\n\
          \n\
          http://example.net {\n    \
+         set {asked} {path}\n    \
          log off\n    \
          log /var/log/httpd/access.log common if {not-dontlog-6}\n    \
          files /var/www\n\
          }\n\
          \n\
          http://example.info {\n    \
+         set {asked} {path}\n    \
          log off\n    \
          log /var/log/httpd/info.log if {not-quiet}\n    \
          files /var/www\n\
          }\n\
          \n\
          http://example.biz {\n    \
+         set {asked} {path}\n    \
          log off\n    \
          log /var/log/httpd/access.log common if {not-dontlog}\n    \
          log /var/log/httpd/shop.log\n    \

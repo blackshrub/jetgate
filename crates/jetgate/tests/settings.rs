@@ -170,6 +170,19 @@ fn steps_change_where_a_request_goes() {
     assert_eq!(parts(&post).0, 405);
 }
 
+/// `{path}` is the file that was found by the time the answer goes out. What Apache's lines say about addresses relies on this.
+#[test]
+fn a_site_can_keep_the_address_that_was_asked_for() {
+    let files = [("www/index.html", "start"), ("www/404.html", "gone")];
+    let lines = "set {asked} {path}\nfiles www\nerrors 404 /404.html\nheader X-Asked {asked}\nheader X-Is {is}\nlog start.log if {is}";
+    let config = format!("map {{is}} from {{asked}} {{ ~ ^/$ start }}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
+    let server = Server::with(&config, &files);
+    has(&ask(&server, "/lost", ""), &["404 ", "X-Asked: /lost\r\n", "\r\n\r\ngone"]);
+    has(&ask(&server, "/?a=1", ""), &["200 ", "X-Asked: /\r\n", "X-Is: start\r\n", "\r\n\r\nstart"]);
+    let log = server.written("start.log", "a=1");
+    assert!(log.contains("\"GET /?a=1 HTTP/1.1\" 200") && !log.contains("lost"), "{log}");
+}
+
 #[test]
 fn limits_hold() {
     let lines = "/few/* { limit 1/m per client burst 2; respond 200 ok }\n/wait/* { limit 20/s per client burst 5 wait 5; respond 200 ok }
