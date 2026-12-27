@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 mod stream;
@@ -895,6 +895,13 @@ in a service of systemd, write Type=notify";
 /// Whether these lines tell nginx to stay in the foreground.
 pub fn stays_in_front(lines: &[Line]) -> bool {
     lines.iter().any(|line| line.name() == "daemon" && line.words.get(1).is_some_and(|word| word.text == "off"))
+}
+
+/// The first file that these lines name for the messages of the server.
+pub fn messages_to(lines: &[Line]) -> Option<PathBuf> {
+    let named = lines.iter().filter(|line| line.name() == "error_log").filter_map(|line| line.words.get(1));
+    let is_file = |text: &&str| *text != "stderr" && !["syslog:", "memory:"].iter().any(|other| text.starts_with(other));
+    named.map(|word| &*word.text).find(is_file).map(PathBuf::from)
 }
 
 /// What "api" gives in Angie, and what is there in its place.

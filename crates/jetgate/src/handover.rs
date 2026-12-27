@@ -402,9 +402,15 @@ impl Said {
 }
 
 /// From now on, this process writes its messages where the server before it did.
-pub fn write_errors_to(place: &OwnedFd) {
+pub fn write_errors_to(place: &impl AsRawFd) {
     // SAFETY: the call takes no pointer.
     unsafe { libc::dup2(place.as_raw_fd(), libc::STDERR_FILENO) };
+}
+
+/// Whether the messages of this process go into this file.
+pub fn writes_errors_to(path: &Path) -> bool {
+    let place = |path: &Path| path.metadata().ok().map(|about| (about.dev(), about.ino()));
+    place(Path::new("/proc/self/fd/2")).is_some_and(|now| place(path) == Some(now))
 }
 
 /// Becomes a process that needs hardly any memory, and stays until the servers after it have ended. Whoever has started this one, be it a

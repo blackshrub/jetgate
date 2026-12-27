@@ -234,6 +234,8 @@ pub struct Start {
     pub program: Program,
     /// It was called as nginx is, and goes to the background as nginx does.
     pub is_daemon: bool,
+    /// Where it writes its messages in the background.
+    pub messages: Option<PathBuf>,
     /// Who waits in the foreground until the server is ready.
     pub caller: Option<Line>,
 }
@@ -273,7 +275,8 @@ pub fn run() -> Start {
         // Whoever has written "daemon on" waits for a prompt that does not come.
         let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS && !is_daemon && !is_watched);
         stays.into_iter().for_each(|note| eprintln!("{}: {}", found.checked.sources.place(note.at), note.text));
-        return Start { place, base: found.base, live, shown: found.shown, program, is_daemon, caller: None };
+        let messages = found.checked.messages.filter(|_| is_daemon).map(|path| found.base.join(path));
+        return Start { place, base: found.base, live, shown: found.shown, program, is_daemon, messages, caller: None };
     }
     fail(found.checked.report(&found.path, false).trim_end())
 }

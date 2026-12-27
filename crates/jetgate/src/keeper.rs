@@ -138,6 +138,8 @@ struct Keeper {
     control: Option<Control>,
     /// Where the number of this process stands.
     pid_file: Option<PathBuf>,
+    /// Where the messages of a server in the background go.
+    messages: Option<PathBuf>,
     ending: Option<Ending>,
     /// The servers before this one that still have visitors.
     older: Vec<Older>,
@@ -165,7 +167,7 @@ struct Keeper {
 
 /// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
 pub fn run(start: Start, line: Option<Line>) -> ! {
-    let Start { place, base, mut live, shown, program, caller, .. } = start;
+    let Start { place, base, mut live, shown, program, messages, caller, .. } = start;
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
     let cores = net::cores();
     let workers = live.config.workers.unwrap_or(cores.len()).clamp(1, MOST_WORKERS);
@@ -223,6 +225,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         handover::write_errors_to(&gift.errors);
         doors.grow(workers);
     }
+    // After a server that writes them into this file, or as one that begins to.
+    let messages = messages.filter(|path| caller.is_some() || handover::writes_errors_to(path));
     shared.listen(doors.ears(workers));
     let control = Control::open().map_err(|e| {
         eprintln!("Commands like \"jetgate reload\" will not find this server: {e}. Signals do: kill -HUP {}", process::id());
@@ -253,6 +257,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         signals,
         control: control.ok(),
         pid_file: None,
+        messages,
         ending: None,
         older,
         trial,
@@ -285,8 +290,14 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         eprintln!("listening on {}", name(&keeper.live, door));
     }
     keeper.notify(&format!("READY=1\nSTATUS={}", keeper.about()));
-    // Whoever has waited for less than this has nothing to miss.
-    let _ = caller.map(|caller| caller.say("ready"));
+    if let Some(caller) = caller {
+        // A script that reads what the call writes would wait for the end of a server that keeps this place.
+        if let Err(why) = keeper.write_messages() {
+            eprintln!("{why}. They go on here");
+        }
+        // Whoever has waited for less than this has nothing to miss.
+        let _ = caller.say("ready");
+    }
     net::forget_code();
     keeper.keep()
 }
@@ -513,6 +524,12 @@ impl Keeper {
         self.files = certificates::Files::new(&live, &found.base);
         let is_heard = self.shared.change(&live, ears);
         let old = mem::replace(&mut self.live, live);
+        if let (Some(_), Some(path)) = (&self.messages, found.checked.messages.take()) {
+            self.messages = Some(found.base.join(path));
+            if let Err(why) = self.write_messages() {
+                let _ = writeln!(said, "{why}. The messages go on where they were");
+            }
+        }
         (self.base, self.read, self.has_rest) = (found.base, Instant::now(), true);
         if let Err(why) = self.write_number() {
             let _ = writeln!(said, "{why}");
@@ -552,6 +569,12 @@ impl Keeper {
         }
     }
 
+    /// The messages go on in the file with this name, as it is now.
+    fn write_messages(&self) -> Result<(), String> {
+        let Some(path) = &self.messages else { return Ok(()) };
+        log::open(path).map(|file| handover::write_errors_to(&file)).map_err(|e| log::trouble(path, &e))
+    }
+
     /// Goes on in new files, after somebody has moved the logs away.
     fn reopen(&self) -> Result<String, String> {
         self.tell_older("reopen");
@@ -564,12 +587,15 @@ impl Keeper {
             }
         }
         let wrong = logs.iter().filter_map(|log| log.reopen().err().map(|e| log::trouble(log.path(), &e)));
-        let wrong = wrong.fold(String::new(), |all, one| format!("{all}{one}. Until then, it goes on in the old file.\n"));
+        let wrong = wrong
+            .chain(self.write_messages().err())
+            .fold(String::new(), |all, one| format!("{all}{one}. Until then, it goes on in the old file.\n"));
         if !wrong.is_empty() {
             eprint!("{wrong}");
             return Err(wrong);
         }
-        Ok(format!("{} opened again.\n", if logs.len() == 1 { "1 log was".to_owned() } else { format!("{} logs were", logs.len()) }))
+        let many = logs.len() + usize::from(self.messages.is_some());
+        Ok(format!("{} opened again.\n", if many == 1 { "1 log was".to_owned() } else { format!("{many} logs were") }))
     }
 
     fn about(&self) -> String {

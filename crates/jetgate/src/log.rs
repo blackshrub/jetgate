@@ -50,7 +50,7 @@ impl Log {
     }
 }
 
-fn open(path: &Path) -> io::Result<File> {
+pub fn open(path: &Path) -> io::Result<File> {
     File::options().append(true).create(true).open(path)
 }
 

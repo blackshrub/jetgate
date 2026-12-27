@@ -276,6 +276,35 @@ fn called_as_nginx_it_goes_to_the_background() {
 }
 
 #[test]
+fn in_the_background_its_messages_go_where_nginx_writes_them() {
+    let nginx = format!("error_log logs/error.log notice;\npid server.pid;\n{NGINX}");
+    let folder = Folder::with(&[("nginx.conf", &nginx), ("more/site.conf", MORE), ("logs/access.log", "")]);
+    let [program, number, log] = ["nginx", "server.pid", "logs/error.log"].map(|name| folder.0.join(name));
+    symlink(env!("CARGO_BIN_EXE_jetgate"), &program).unwrap();
+    // A script such as `said=$(nginx 2>&1)` gets its answer although the server goes on.
+    let mut command = Command::new(&program);
+    let said = command.args(["-c", "nginx.conf"]).current_dir(&folder.0).env_remove("NOTIFY_SOCKET").output().unwrap();
+    assert!(said.status.success(), "{said:?}");
+    has(&String::from_utf8(said.stderr).unwrap(), &["listening on "]);
+    let process = || fs::read_to_string(&number).unwrap().trim().parse().unwrap();
+    let mut servers = vec![Background(process())];
+    let run = |args: &[&str]| {
+        let (end, out, errors) = folder.run(args);
+        assert_eq!(end, 0, "{args:?}: {out}{errors}");
+        out
+    };
+    run(&["reload", "nginx.conf"]);
+    has(&fs::read_to_string(&log).unwrap(), &["is in use as it is now"]);
+    // It goes on in a new file once the old one was moved away, also as the next server.
+    run(&["restart", "nginx.conf"]);
+    servers.push(Background(process()));
+    fs::rename(&log, folder.0.join("logs/error.1")).unwrap();
+    has(&run(&["reopen", "nginx.conf"]), &["2 logs were opened again"]);
+    run(&["reload", "nginx.conf"]);
+    has(&fs::read_to_string(&log).unwrap(), &["is in use as it is now"]);
+}
+
+#[test]
 fn a_wrong_command_gets_one_line_that_helps() {
     let folder = Folder::with(&[("chek/jetgate.conf", "nonsense\n"), ("check/a.txt", ""), ("good.conf", GOOD)]);
     for (args, wanted) in [

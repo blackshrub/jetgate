@@ -91,7 +91,9 @@ nothing to set.
 
 In an image that starts nginx, put jetgate at `/usr/sbin/nginx`. Called nginx, angie or openresty, it goes to the background as soon as it
 is ready, as the start scripts in such an image expect. It stays in the foreground with `daemon off;` in the configuration or after `-g`,
-as the first process of a container, and in a service of systemd with `Type=notify`.
+as the first process of a container, and in a service of systemd with `Type=notify`. In the background, it writes its messages to the
+first file that `error_log` names, as nginx does, and `jetgate reopen` opens this file again too. Without this line, they go to the standard
+error of the command that has started the server.
 
 ## Logs
 

@@ -31,6 +31,8 @@ pub struct Checked {
     pub config: Option<Config>,
     /// The files are for nginx and tell it to stay in the foreground.
     pub is_in_front: bool,
+    /// Where they have nginx write its messages from the background.
+    pub messages: Option<PathBuf>,
 }
 
 /// Where lines come from that stand on the command line.
@@ -104,7 +106,7 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
         new.kind = Kind::Nginx;
         match nginx::read(&mut new.sources, &start) {
             Ok(lines) => {
-                new.is_in_front = nginx::stays_in_front(&lines);
+                (new.is_in_front, new.messages) = (nginx::stays_in_front(&lines), nginx::messages_to(&lines));
                 let said = nginx::translate(&lines);
                 (new.lines, new.problems, new.notes) = (said.lines, said.problems, said.notes);
             }
@@ -176,6 +178,7 @@ impl Checked {
             notes: Vec::new(),
             config: None,
             is_in_front: false,
+            messages: None,
         }
     }
 
@@ -190,6 +193,7 @@ impl Checked {
                 let mut all = Vec::new();
                 nginx::include(&mut self.sources, lines, base, 0, &mut all)?;
                 self.is_in_front |= nginx::stays_in_front(&all);
+                self.messages = nginx::messages_to(&all).or(self.messages.take());
                 let said = nginx::translate_main(&all);
                 self.problems.extend(said.problems);
                 self.notes.splice(0..0, said.notes);
