@@ -290,6 +290,11 @@ impl Shared {
     /// Lets nobody in any more. Whoever waits for nothing has to leave, and the others get their answers.
     pub fn end(&self) {
         IS_ENDING.store(true, Relaxed);
+        self.wake();
+    }
+
+    /// Has everybody look again at what they wait for.
+    pub fn wake(&self) {
         self.tell_all(|_| Box::new(|| here().wake_all()));
     }
 

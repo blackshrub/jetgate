@@ -460,6 +460,7 @@ impl Keeper {
                 Some(("pause", address)) => self.pause(address, false),
                 Some(("pause-anyway", address)) => self.pause(address, true),
                 Some(("resume", address)) => self.resume(address),
+                Some(("end", address)) => self.end_there(address),
                 Some(("busy", address)) => self.busy(address),
                 Some(("well", address)) => self.is_well(address),
                 _ => Err(format!("This server is of version {} and does not know \"{word}\".\n", env!("CARGO_PKG_VERSION"))),

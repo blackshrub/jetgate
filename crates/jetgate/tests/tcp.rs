@@ -287,7 +287,9 @@ impl Drop for Leaves {
 #[test]
 fn a_check_finds_out_who_is_away_before_a_visitor_does() {
     both(|has_ring| {
-        let (first, second, free) = (Leaves::begin(nobody(), "first "), Leaves::begin(nobody(), "second "), nobody());
+        // At an address of its own, or another test gets the port while it is away.
+        let alone = SocketAddr::from(([127, 0, 0, 4], nobody().port()));
+        let (first, second, free) = (Leaves::begin(alone, "first "), Leaves::begin(nobody(), "second "), nobody());
         let away = first.address;
         let group = format!("group rooms {{\n {away}\n {}\n check every 1s\n}}\n", second.address);
         let front = Server::begin(&format!("{group}tcp://:{} {{\n app rooms\n}}\n", free.port()), &[], has_ring);

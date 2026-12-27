@@ -11,7 +11,7 @@ use crate::{
     numbers::{OfMember, Reason},
     runtime::{here, sleep},
     server,
-    socket::Socket,
+    socket::{Either, Socket, first_of},
 };
 use config::model::{self, Config, Pick};
 use health::Health;
@@ -21,8 +21,9 @@ use std::{
     collections::HashMap,
     future::poll_fn,
     hash::{DefaultHasher, Hash, Hasher},
-    io,
+    io::{self, ErrorKind},
     net::{SocketAddr, ToSocketAddrs},
+    pin::{Pin, pin},
     rc::Rc,
     sync::{
         Arc, LazyLock, Mutex, PoisonError, RwLock,
@@ -350,6 +351,21 @@ impl Busy {
         // Nobody else writes it.
         member.busy.store(member.busy.load(Relaxed) + 1, Relaxed);
         Some(Self(member.clone()))
+    }
+
+    /// Whether whatever is under way there has to end.
+    pub fn is_over(&self) -> bool {
+        self.0.health.is_ended()
+    }
+
+    /// Does this until it is done, or fails as soon as it has to end. Then the worker has all its tasks look again.
+    pub async fn unless_over<T>(&self, work: Pin<&mut impl Future<Output = io::Result<T>>>) -> io::Result<T> {
+        let over = poll_fn(|_| if self.is_over() { Poll::Ready(()) } else { Poll::Pending });
+        // Work that always has something to do would never let the other one look.
+        match first_of(pin!(over), work).await {
+            Either::First(()) => Err(ErrorKind::ConnectionAborted.into()),
+            Either::Second(done) => done,
+        }
     }
 }
 

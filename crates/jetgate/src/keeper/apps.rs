@@ -98,6 +98,10 @@ pub(super) fn remember(path: &Path, config: &Config) {
     let text = fs::read_to_string(file(path)).unwrap_or_default();
     let paused = text.lines().filter_map(|line| line.rsplit_once(' '));
     for (address, since) in paused.filter(|(address, _)| known.contains(*address)) {
+        if since == health::ENDED {
+            health::end(address);
+            continue;
+        }
         let since = since.parse().unwrap_or_else(|_| seconds());
         health::pause(address, since);
         eprintln!("{address} is still paused, for {} now. Send requests there again with: jetgate resume {address}", ago(since));
@@ -234,6 +238,24 @@ impl Keeper {
             let _ = write!(said, " It still works on {}.", count(busy as usize, "request"));
         }
         said.push('\n');
+        if let Err(why) = save(&self.place.path) {
+            said += &why;
+        }
+        Ok(said)
+    }
+
+    /// Ends what is still under way for one that is paused, also in the servers before this one. Nobody stays with it any more.
+    pub(super) fn end_there(&mut self, text: &str) -> Result<String, String> {
+        let address = self.meant(text)?;
+        if !health::paused().contains_key(&address) {
+            return Err(format!("{address} is not paused any more, so nothing has ended there. See how it is with: jetgate apps\n"));
+        }
+        let left = count((health::busy(&address) + self.held(&address)) as usize, "request");
+        health::end(&address);
+        self.shared.wake();
+        self.tell_older(&format!("end {address}"));
+        eprintln!("{address} does not go on with what it had ({left}), because somebody has said \"jetgate pause --end\"");
+        let mut said = format!("Ended there: {left}.\n");
         if let Err(why) = save(&self.place.path) {
             said += &why;
         }

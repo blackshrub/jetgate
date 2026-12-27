@@ -97,10 +97,10 @@ impl Group {
         sticky.values.iter().position(|own| own.as_bytes() == value)
     }
 
-    /// Whether it still answers its own visitors. One that is paused does, until they are done.
+    /// Whether it still answers its own visitors. One that is paused does, until they are done or somebody ends that.
     pub(super) fn answers_its_own(&self, own: usize, tried: u64) -> bool {
         let member = &self.members[own];
-        !member.is_down && (own >= 64 || tried >> own & 1 == 0) && member.health.is_open(clock::now())
+        !member.is_down && !member.health.is_ended() && (own >= 64 || tried >> own & 1 == 0) && member.health.is_open(clock::now())
     }
 
     /// Its own one, if that has room.

@@ -2,7 +2,7 @@
 //! finds out holds for the others at once.
 use crate::clock;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     mem,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak,
@@ -17,6 +17,9 @@ use std::{
 /// Left out until its checks pass.
 const OUT: u64 = u64::MAX;
 
+/// In a list of those that are paused: it does not go on with anybody.
+pub const ENDED: &str = "ended";
+
 #[derive(Default)]
 pub struct Health {
     /// Requests that have failed one after the other.
@@ -26,6 +29,8 @@ pub struct Health {
     /// Somebody has been sent to find out, so an answer means that it is back.
     is_tried: AtomicBool,
     is_paused: AtomicBool,
+    /// Whatever is under way there has to end.
+    is_ended: AtomicBool,
     /// Checks say when it is back, and not the requests.
     is_checked: AtomicBool,
     /// It has been checked before.
@@ -54,12 +59,31 @@ struct All {
     known: HashMap<(String, String), Weak<Health>>,
     /// The addresses that get no requests because somebody has said so, and since when.
     paused: BTreeMap<String, u64>,
+    /// Those of them that do not even go on with what they had.
+    ended: BTreeSet<String>,
 }
 
 static ALL: LazyLock<Mutex<All>> = LazyLock::new(Mutex::default);
 
 fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
     what.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl All {
+    /// Whether an address is paused, and whether everything there has to end.
+    fn how(&self, address: &str) -> (bool, bool) {
+        (self.paused.contains_key(address), self.ended.contains(address))
+    }
+
+    /// Lets every group that has this address know how it is now.
+    fn tell(&self, address: &str) {
+        let (is_paused, is_ended) = self.how(address);
+        let same = self.known.iter().filter(|((_, name), _)| name == address).filter_map(|(_, known)| known.upgrade());
+        same.for_each(|health| {
+            health.is_paused.store(is_paused, Relaxed);
+            health.is_ended.store(is_ended, Relaxed);
+        });
+    }
 }
 
 impl Health {
@@ -70,7 +94,8 @@ impl Health {
         if let Some(known) = all.known.get(&key).and_then(Weak::upgrade) {
             return known;
         }
-        let new = Arc::new(Self { is_paused: all.paused.contains_key(address).into(), ..Self::default() });
+        let (is_paused, is_ended) = all.how(address);
+        let new = Arc::new(Self { is_paused: is_paused.into(), is_ended: is_ended.into(), ..Self::default() });
         if all.known.len() == all.known.capacity() {
             all.known.retain(|_, known| known.strong_count() > 0);
         }
@@ -121,6 +146,11 @@ impl Health {
 
     pub fn is_paused(&self) -> bool {
         self.is_paused.load(Relaxed)
+    }
+
+    /// Whether whatever is under way there has to end, and nobody stays with it.
+    pub fn is_ended(&self) -> bool {
+        self.is_ended.load(Relaxed)
     }
 
     /// Whether requests go there, or may try it.
@@ -225,20 +255,23 @@ impl Health {
 pub fn pause(address: &str, since: u64) {
     let mut all = lock(&ALL);
     all.paused.entry(address.to_owned()).or_insert(since);
-    set_paused(&all, address, true);
+    all.tell(address);
+}
+
+/// Lets one that is paused not even go on with what it had, until it gets requests again.
+pub fn end(address: &str) {
+    let mut all = lock(&ALL);
+    all.ended.insert(address.to_owned());
+    all.tell(address);
 }
 
 /// Sends requests to it again. Returns whether it was paused.
 pub fn resume(address: &str) -> bool {
     let mut all = lock(&ALL);
     let was_paused = all.paused.remove(address).is_some();
-    set_paused(&all, address, false);
+    all.ended.remove(address);
+    all.tell(address);
     was_paused
-}
-
-fn set_paused(all: &All, address: &str, is_paused: bool) {
-    let same = all.known.iter().filter(|((_, name), _)| name == address).filter_map(|(_, known)| known.upgrade());
-    same.for_each(|health| health.is_paused.store(is_paused, Relaxed));
 }
 
 /// The addresses that get no requests because somebody has said so, and since when.
@@ -246,19 +279,21 @@ pub fn paused() -> BTreeMap<String, u64> {
     lock(&ALL).paused.clone()
 }
 
-/// The same as a text: in each line an address, and since when.
+/// The same as a text: in each line an address, and since when. One where everything has ended has a second line that says so.
 pub fn list() -> String {
-    paused().iter().map(|(address, since)| format!("{address} {since}\n")).collect()
+    let all = lock(&ALL);
+    let paused = all.paused.iter().map(|(address, since)| format!("{address} {since}\n"));
+    paused.chain(all.ended.iter().map(|address| format!("{address} {ENDED}\n"))).collect()
 }
 
 /// Pauses those in such a list, and nobody else.
 pub fn take_list(text: &str) {
-    let new =
-        text.lines().filter_map(|line| line.rsplit_once(' ')).filter_map(|(address, since)| Some((address.into(), since.parse().ok()?)));
+    let lines = || text.lines().filter_map(|line| line.rsplit_once(' '));
     let mut all = lock(&ALL);
-    let old = mem::replace(&mut all.paused, new.collect());
-    old.keys().filter(|address| !all.paused.contains_key(*address)).for_each(|address| set_paused(&all, address, false));
-    all.paused.keys().for_each(|address| set_paused(&all, address, true));
+    let new = lines().filter_map(|(address, since)| Some((address.to_owned(), since.parse().ok()?))).collect();
+    let old = mem::replace(&mut all.paused, new);
+    all.ended = lines().filter(|(_, word)| *word == ENDED).map(|(address, _)| address.to_owned()).collect();
+    old.keys().chain(all.paused.keys()).for_each(|address| all.tell(address));
 }
 
 /// How many requests are under way for an address, in all groups that have it.
@@ -357,8 +392,11 @@ mod tests {
         let second = Health::of("health-b", address);
         assert!(first.is_paused() && second.is_paused() && !other.is_paused());
         assert!(Arc::ptr_eq(&first, &Health::of("health-a", address)));
+        end(address);
+        assert!(first.is_ended() && second.is_ended() && Health::of("health-c", address).is_ended() && !other.is_ended());
+        assert!(list().contains("192.0.2.1:7001 5\n") && list().contains("192.0.2.1:7001 ended\n"), "the next server hears of both");
         assert!(resume(address) && !resume(address));
-        assert!(!first.is_paused() && !second.is_paused());
+        assert!(!first.is_paused() && !second.is_paused() && !first.is_ended() && !list().contains(address));
     }
 
     #[test]

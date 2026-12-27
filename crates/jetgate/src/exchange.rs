@@ -8,6 +8,7 @@ use crate::{
     http1,
     known::{Known, Reply, Visitor, bare, encode, is_condition, port},
     limits::{self, Counter},
+    net,
     numbers::{self, Counting, Reason},
     part::{Part, Pieces, Text},
     reuse::Reused,
@@ -30,6 +31,7 @@ use std::{
     mem,
     net::SocketAddr,
     ops::Range,
+    os::fd::AsRawFd,
     pin::pin,
     rc::Rc,
     sync::Arc,
@@ -1414,9 +1416,10 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
             Some(link) => Ok(link),
             None => member.connect(times.connect).await,
         };
-        let has_left = link.is_ok();
+        let has_left = link.is_ok() && !busy.is_over();
         let now_tried = tried | 1u64.checked_shl(number as u32).unwrap_or(0);
         let fault = match link {
+            _ if busy.is_over() => Fault::ended(),
             Err(e) => Fault::away(&e, times.connect),
             Ok(link) => {
                 plan.known.reply.connected = here().now() - started;
@@ -1425,7 +1428,14 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                 link.start_to_send(request, false);
                 let has_others = is_repeatable && tries + 1 < most && group.has_more(now_tried);
                 let wait = app.fcgi.as_ref().filter(|fcgi| fcgi.keeps && is_fresh).map(|_| member.wait());
-                let asked = ask(client, plan, app, &link, whole, has_others).await?;
+                let asked = match busy.unless_over(pin!(ask(client, plan, app, &link, whole, has_others))).await {
+                    Err(_) if busy.is_over() => {
+                        // Nothing of the request may still be on its way when somebody else gets it.
+                        net::shut(link.as_raw_fd(), true);
+                        Asked::Nothing(Fault::ended())
+                    }
+                    asked => asked?,
+                };
                 drop(wait);
                 plan.known.reply.count();
                 match asked {
@@ -1451,7 +1461,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     Asked::Nothing(fault) => {
                         request = link.take_back().await;
                         // It may have closed the connection before it saw the request.
-                        if !is_fresh && is_repeatable && fault.status == 502 {
+                        if !is_fresh && is_repeatable && fault.status == 502 && !busy.is_over() {
                             again = Some((number, busy));
                             continue;
                         }
@@ -1462,7 +1472,9 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         };
         status = fault.status;
         fault.log(&plan.known);
-        member.has_failed(|| if fault.why().is_empty() { format!("it answered with {status}") } else { fault.why().to_owned() });
+        if !busy.is_over() {
+            member.has_failed(|| if fault.why().is_empty() { format!("it answered with {status}") } else { fault.why().to_owned() });
+        }
         (tried, tries) = (now_tried, tries + 1);
         let is_wanted = if status == 504 { retry.on_timeout } else { retry.on_failure || retry.statuses.contains(&status) };
         let has_time = retry.time.is_zero() || here().now() - started < retry.time.as_millis() as u64;
@@ -1611,7 +1623,7 @@ impl Source {
     /// The next part of the body, and whether it is the last one.
     async fn next(&mut self) -> io::Result<(Part, bool)> {
         here().limit(self.time);
-        let mut part = self.link.receive().await?;
+        let mut part = self.busy.unless_over(pin!(self.link.receive())).await?;
         let is_last = self.take(&mut part, false)?;
         Ok((part, is_last))
     }
@@ -1704,7 +1716,7 @@ async fn deliver<'s>(
     if upgrades {
         let head = sender.head.take().unwrap_or_else(Text::new);
         let times = (time.max(SILENCE), plan.settings().times.half_closed);
-        Reused::new(tunnel(client, head, part, &link, times)).await?;
+        busy.unless_over(pin!(Reused::new(tunnel(client, head, part, &link, times)))).await?;
         return Ok(None);
     }
     let rest = match (records, body) {
@@ -1788,7 +1800,8 @@ async fn deliver<'s>(
         && one.takes_a_pipe()
     {
         let (head, before) = (sender.head.take().unwrap_or_else(Text::new), *left);
-        let sent = one.pump(head, part, &source.link, left, time, (ahead > 0).then_some(&mut patience)).await;
+        let sent = one.pump(head, part, &source.link, left, time, (ahead > 0).then_some(&mut patience));
+        let sent = source.busy.unless_over(pin!(sent)).await;
         plan.known.reply.size += before - *left;
         let rest = sent.inspect_err(|e| {
             if socket::is_of_source(e) {
@@ -1834,6 +1847,7 @@ async fn deliver<'s>(
                         }
                     }
                 }
+                Feed::App(ref source) => source.busy.unless_over(sending).await,
                 _ => sending.await,
             }
         };
