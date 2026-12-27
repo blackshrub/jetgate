@@ -404,8 +404,9 @@ Angie go on in jetgate, and a new file of your own is in use within a minute, wi
 another full handshake, and certificates of visitors. Many sites and ports in one configuration,
 its own or that of nginx and Angie. Files with ranges. [Compression](docs/compression.md) with Zstandard, Brotli and gzip without a line
 of configuration: a page is made smaller once for all its visitors, and the length of an answer does not give away what it says.
-[Groups of applications](docs/applications.md) over TCP or local sockets, with weights and a second try when one is down, and another text
-in their answers where you need one. [PHP](docs/php.md) in two lines, with the cache and the rules in front of it.
+[Groups of applications](docs/applications.md) over TCP or local sockets, with weights, health checks and a second try when one is down.
+One command takes an application out while you work on it, and another puts it back. [PHP](docs/php.md) in two lines, with the cache and
+the rules in front of it.
 [Another server in front](docs/behind.md) that says with the PROXY protocol who comes. [A login](docs/access.md) in front of any
 application, with Authelia, authentik, oauth2-proxy or your own, links that run out, and [a copy of every request](docs/copy.md) for the
 version that you want to try next.
@@ -421,7 +422,7 @@ application fails.
 
 **In the works, in this order:**
 
-- Load balancing with health checks, and TCP connections sent on by the name they ask for.
+- TCP connections sent on by the name they ask for.
 - `jetgate convert`. After nginx and Angie, jetgate will also read the files of Apache, Caddy and HAProxy.
 - OWASP rules that keep themselves up to date on your server.
 

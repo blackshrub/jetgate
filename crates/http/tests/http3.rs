@@ -435,6 +435,27 @@ fn answer_larger_than_the_window() {
 }
 
 #[test]
+fn a_first_page_needs_one_round_trip() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    pair.ask(GET, true);
+    let stream = pair.request().0;
+    pair.server.respond(stream, 200, NONE, false);
+    assert_eq!(pair.server.send(stream, &[7; 30_000], true), 30_000);
+    // The client says nothing meanwhile.
+    let (mut buffer, mut sent) = (Vec::new(), 0);
+    for _ in 0..5 {
+        pair.now += Duration::from_millis(1);
+        if pair.server.deadline().is_some_and(|at| at <= pair.now) {
+            pair.server.tick(pair.now, &mut pair.app);
+        }
+        while pair.server.transmit(pair.now, 10, &mut buffer).is_some() {
+            sent += buffer.len();
+        }
+    }
+    assert!(sent > 30_000, "{sent} bytes came before the first acknowledgement");
+}
+
+#[test]
 fn bad_network() {
     large_body(0);
     for seed in 1..=8 {
