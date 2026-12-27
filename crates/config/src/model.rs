@@ -494,7 +494,8 @@ pub struct If {
 pub enum Test {
     /// Neither empty nor `0`.
     Holds(Text),
-    Is(Text, Text),
+    /// Is one of these.
+    Is(Text, Vec<Text>),
     Matches(Text, Pattern),
     Exists(Text, Kind),
     Not(Box<Test>),

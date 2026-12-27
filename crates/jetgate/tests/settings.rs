@@ -148,8 +148,9 @@ fn steps_change_where_a_request_goes() {
     let application = Application::start();
     let lines = format!(
         "rewrite ^/old/(.*)$ /head/{{1}} stop\nrewrite ^/moved/(?<rest>.*)$ /to/{{rest}} 301
-        if {{method}} is POST {{ respond 405 }}\nif {{query.go}} ~ ^b(.)d$ {{ set {{found}} {{1}} }}\nif {{kind}} is phone {{ redirect 302 /small{{uri}} }}
+        if {{method}} is POST PATCH {{ respond 405 }}\nif {{query.go}} ~ ^b(.)d$ {{ set {{found}} {{1}} }}\nif {{kind}} is phone {{ redirect 302 /small{{uri}} }}
         if not {{header.x-key}} is \"\" {{ respond 200 \"key {{header.x-key}}\" }}
+        /read {{ if {{method}} is not GET HEAD {{ respond 403 }}\nrespond 204 }}
         /head/* {{ app http://{} }}\n/found {{ respond 200 \"found {{found}}\" }}\n/ {{ respond 200 \"home of {{host}}\" }}",
         application.address
     );
@@ -166,8 +167,18 @@ fn steps_change_where_a_request_goes() {
     has(&ask(&server, "/", ""), &["\r\n\r\nhome of example.org"]);
     // An old client that names no host gets the first site.
     has(&String::from_utf8_lossy(&server.send("GET / HTTP/1.0\r\n\r\n")), &["200 ", "\r\n\r\nhome of example.org"]);
-    let post = server.send("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    assert_eq!(parts(&post).0, 405);
+    for (method, path, status) in [
+        ("POST", "/", 405),
+        ("PATCH", "/", 405),
+        ("PUT", "/", 200),
+        ("GET", "/read", 204),
+        ("HEAD", "/read", 204),
+        ("PUT", "/read", 403),
+        ("DELETE", "/read", 403),
+    ] {
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(parts(&server.send(&request)).0, status, "{method} {path}");
+    }
 }
 
 #[test]

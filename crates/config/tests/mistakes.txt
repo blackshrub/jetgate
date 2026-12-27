@@ -1512,3 +1512,24 @@ jetgate.conf:19:9: the group "chat" knows its visitors by a cookie, and no reque
 4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== conditions with words that nobody would read
+example.com {
+    files /var/www
+    if {path} ~ ^/old ^/older { respond 410 }
+    if not file {file} {path}/index.html { respond 404 }
+    if {method} is not GET HEAD { respond 403 }
+}
+---
+jetgate.conf:3:23: nothing may follow "^/old" here
+  3 |     if {path} ~ ^/old ^/older { respond 410 }
+    |                       ^^^^^^^
+  Write several patterns as one, with | between them, and put quotes around a pattern with spaces.
+
+jetgate.conf:4:24: nothing may follow "{file}" here
+  4 |     if not file {file} {path}/index.html { respond 404 }
+    |                        ^^^^^^^^^^^^^^^^^
+  Ask for each file in a condition of its own, and put quotes around a name with spaces.
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

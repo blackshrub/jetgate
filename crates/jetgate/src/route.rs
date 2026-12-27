@@ -206,7 +206,10 @@ fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
 fn holds(known: &mut Known, test: &Test) -> bool {
     match test {
         Test::Holds(text) => known.holds(text),
-        Test::Is(one, other) => known.filled(one) == known.filled(other),
+        Test::Is(one, others) => {
+            let one = known.filled(one);
+            others.iter().any(|other| one == known.filled(other))
+        }
         Test::Matches(text, pattern) => {
             let value = known.filled(text);
             known.fits(pattern, &value)

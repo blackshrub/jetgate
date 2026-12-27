@@ -177,7 +177,7 @@ fn without_a_folder_it_goes_on_as_the_visitor_wants() {
     let server = Server::with(&config("nowhere"), &[]);
     for path in ["/length", "/chunks"] {
         let stream = visitor(&server, path, "");
-        wait();
+        notes.wait_until_stuck(path);
         assert!(!notes.has(&format!("{path} is done")), "{path}");
         assert!(rest(stream) == body(LARGE), "{path}");
     }

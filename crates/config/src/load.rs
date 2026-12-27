@@ -2968,7 +2968,7 @@ impl Loader {
         }
     }
 
-    /// `{method} is POST`, `{path} ~ ^/a`, `file {file} exists`, `{cookie.x}`, each with `not` in it or before it.
+    /// `{method} is GET HEAD`, `{path} ~ ^/a`, `file {file} exists`, `{cookie.x}`, each with `not` in it or before it.
     fn test(&mut self, line: &Line, words: &[Word]) -> Option<Test> {
         let what = "a condition";
         let Some((first, rest)) = words.split_first() else { return self.needs(line, None, what) };
@@ -2982,8 +2982,10 @@ impl Loader {
             "program" => Some(Kind::Program),
             _ => None,
         };
-        if let (Some(kind), Some(path)) = (kind, rest.first()) {
-            return Some(Test::Exists(self.text(path), kind));
+        if let (Some(kind), Some((path, more))) = (kind, rest.split_first()) {
+            let more = more.iter().find(|word| word.text != "exists");
+            let advice = "Ask for each file in a condition of its own, and put quotes around a name with spaces.";
+            return self.is_last(path, more, advice).then(|| Test::Exists(self.text(path), kind));
         }
         let value = self.text(first);
         let sign = rest.first().map_or("", |word| &word.text);
@@ -2994,12 +2996,25 @@ impl Loader {
         let (is_not, sign) = sign.strip_prefix('!').filter(|sign| !sign.is_empty()).map_or((false, sign), |sign| (true, sign));
         let test = match (sign, rest.get(1)) {
             ("", _) => Test::Holds(value),
-            ("is" | "=", Some(other)) => Test::Is(value, self.text(other)),
-            ("~", Some(pattern)) => Test::Matches(value, self.pattern(pattern, false)?),
-            ("~*", Some(pattern)) => Test::Matches(value, self.pattern(pattern, true)?),
+            ("is" | "=", Some(_)) => Test::Is(value, rest[1..].iter().map(|other| self.text(other)).collect()),
+            ("~" | "~*", Some(pattern)) => {
+                let advice = "Write several patterns as one, with | between them, and put quotes around a pattern with spaces.";
+                if !self.is_last(pattern, rest.get(2), advice) {
+                    return None;
+                }
+                Test::Matches(value, self.pattern(pattern, sign == "~*")?)
+            }
             _ => return self.needs(line, words.get(1), what),
         };
         Some(if is_not { Test::Not(Box::new(test)) } else { test })
+    }
+
+    /// Whether nothing comes after this word of a condition.
+    fn is_last(&mut self, word: &Word, more: Option<&Word>, advice: &str) -> bool {
+        if let Some(more) = more {
+            self.wrong(more.at, format!("nothing may follow \"{}\" here", word.text), Fix::Do(advice.to_owned()));
+        }
+        more.is_none()
     }
 
     fn map(&mut self, line: &Line) {

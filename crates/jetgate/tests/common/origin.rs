@@ -88,6 +88,16 @@ impl Notes {
             thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// Waits until an application has begun to send this, and gets rid of no more of it.
+    pub fn wait_until_stuck(&self, path: &str) {
+        let count = || self.0.lock().unwrap().iter().filter(|line| line.strip_prefix("a part of ") == Some(path)).count();
+        let mut known = 0;
+        while known == 0 || count() != known {
+            known = count();
+            thread::sleep(Duration::from_millis(700));
+        }
+    }
 }
 
 /// An application that works on its answer for a while, and says how somebody has left it alone meanwhile. The second time it answers at
@@ -129,7 +139,7 @@ pub fn hold_little(stream: &TcpStream, option: i32) {
     assert_eq!(result, 0);
 }
 
-/// An application that sends large answers, and says when it is done.
+/// An application that sends large answers, and notes each part that it got rid of, and when it is done.
 pub fn large_answers() -> (Origin, Notes) {
     let notes = Notes::default();
     let all = notes.clone();
@@ -144,6 +154,7 @@ pub fn large_answers() -> (Origin, Notes) {
         let _ = write!(stream, "HTTP/1.1 200 OK\r\n{more}{length}\r\n\r\n");
         let is_whole = (0..times).flat_map(|_| body.chunks(100_000)).all(|piece| {
             let piece = if is_chunked { [format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat() } else { piece.to_vec() };
+            all.add(&format!("a part of {path}"));
             stream.write_all(&piece).is_ok()
         });
         let is_whole = is_whole && (!is_chunked || stream.write_all(b"0\r\n\r\n").is_ok());

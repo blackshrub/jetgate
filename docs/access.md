@@ -175,6 +175,31 @@ example.com {
 }
 ```
 
+## Conditions
+
+`if` applies its lines to the requests that meet a condition. This example is a filter in front of the Docker socket. A program that
+collects logs can read the list of containers and their logs, and every other request is refused:
+
+```jetgate
+http://10.0.0.1:2375 {
+  if {method} is not GET HEAD { respond 403 }
+
+  ~ "^(/v[0-9.]+)?/containers/json$" app unix:/var/run/docker.sock
+  ~ "^(/v[0-9.]+)?/containers/[a-f0-9]{12,64}/(json|logs)$" app unix:/var/run/docker.sock
+  respond 403
+}
+```
+
+| Condition | It is met if |
+| --- | --- |
+| `{method} is GET HEAD` | the value equals one of the listed values |
+| `{path} ~ ^/shop/` | the value matches the regular expression; `~*` does not distinguish between upper and lower case |
+| `file {file} exists` | this file exists; `folder` and `program` look for a folder and for an executable file, `exists {file}` for any of them |
+| `{cookie.session}` | the value is neither empty nor `0` |
+
+`not` reverses a condition, for example `{method} is not POST` or `not file {file} exists`. Paths are compared after their escapes and
+parts such as `..` have been resolved, so `/containers/json/../create` does not pass this filter.
+
 ## Signed links
 
 A signed link gives access to a file for a limited time, for example to an invoice or a video. The application creates the signature, and
