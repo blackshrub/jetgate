@@ -54,6 +54,11 @@ impl Config {
             None => self.streams.get(number - self.sites.len())?.tls.as_ref(),
         }
     }
+
+    /// The TLS of all who have some, with their numbers.
+    pub fn all_tls(&self) -> impl Iterator<Item = (usize, &Tls)> {
+        (0..self.sites.len() + self.streams.len()).filter_map(|number| Some((number, self.tls(number)?)))
+    }
 }
 
 /// An address where clients come in.

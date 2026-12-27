@@ -284,7 +284,13 @@ impl Server {
         }
         let mut command = Command::new(program);
         // With a group of its own, all that comes after it can be ended together.
-        command.envs(variables.iter().copied()).arg(&folder).stderr(Stdio::piped()).process_group(0);
+        // What it keeps does not go to where a jetgate that serves this machine has its own.
+        command
+            .env("JETGATE_STATE", folder.join("state"))
+            .envs(variables.iter().copied())
+            .arg(&folder)
+            .stderr(Stdio::piped())
+            .process_group(0);
         let mut process = command.spawn().unwrap();
         let mut stderr = BufReader::new(process.stderr.take().unwrap());
         let mut said = String::new();

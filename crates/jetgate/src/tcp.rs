@@ -39,6 +39,9 @@ const MOST: usize = 16 * 1024;
 const GREETING: Duration = Duration::from_secs(5);
 /// The rest of the handshake may take so long, if it is jetgate that answers.
 const HANDSHAKE: Duration = Duration::from_secs(10);
+
+/// The protocol of those who look for the proof that a name belongs to this server.
+const PROOF: &[u8] = b"acme-tls/1";
 /// Once one side is done, the connection ends when the other one is silent for so long.
 const AFTER: Duration = Duration::from_secs(30);
 /// The longest record of TLS, with what its encryption may add.
@@ -217,6 +220,14 @@ async fn send_on(
     let told = visitor.told.as_deref().copied().unwrap_or(Told { from: visitor.peer, to: visitor.server });
     let client = told.from.ip().to_canonical();
     let since = here().now();
+    // Whoever gives out certificates comes from any address, looks at the one for the proof, and leaves, often within the handshake.
+    if stream.tls.is_some() && came.windows(PROOF.len()).any(|part| part == PROOF) {
+        here().limit(HANDSHAKE);
+        if let Some(port) = setup.live.ports.at(listener) {
+            encrypt(&mut socket, &mut visitor, port, came).await;
+        }
+        return;
+    }
     let counting = Sending::begin(&setup, stream);
     let moved = [Cell::new(0), Cell::new(0)];
     let count = |way: usize, more: u64| {
@@ -233,6 +244,10 @@ async fn send_on(
             let Some(port) = setup.live.ports.at(listener) else { break 'end Ended::Handshake };
             let Some(first) = encrypt(&mut socket, &mut visitor, port, came).await else { break 'end Ended::Handshake };
             came = first;
+            // Its greeting can come in pieces that hide what it wants.
+            if socket.with_tls(|connection| connection.alpn() == Some(PROOF)) == Some(true) {
+                return;
+            }
         }
         let Some((link, member)) = connect(&setup, stream, client).await else { break 'end Ended::Unreachable };
         busy = Some(member);

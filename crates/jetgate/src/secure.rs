@@ -113,16 +113,25 @@ impl Ports {
                 }
             }
         }
-        for site in &config.sites {
-            let model::Certificate::Automatic { names, files, .. } = &site.tls.certificate else { continue };
+        for (number, tls) in config.all_tls() {
+            let model::Certificate::Automatic { names, files, .. } = &tls.certificate else { continue };
+            let sent_on = number.checked_sub(config.sites.len()).map(|number| &config.streams[number]);
+            if let Some(stream) = sent_on.filter(|_| !config.listeners.iter().any(is_for_proof)) {
+                let why = "the certificate cannot come, because the proof for it is looked for at port 80 or 443, and nobody listens there";
+                let fix = format!("Write a line \"http://{} respond 404\" beside this site, and jetgate opens port 80", names[0]);
+                reader.notes.push(format!("{}: {why}. {fix}.", place(stream.at)));
+            }
             let files: Vec<_> = files.iter().map(|(chain, key)| (base.join(chain), base.join(key))).collect();
             if files.is_empty() {
                 continue;
             }
             if let Err(why) = certificates::check(&files, names, clock::since_1970() / 1000) {
-                let then =
-                    "jetgate orders a new one when it starts. Until that is here, visitors of these names get the site with http:// only.";
-                reader.notes.push(format!("{}: {why} {then}", place(site.tls.at)));
+                let visitors = match config.sites.get(number) {
+                    Some(_) => "visitors of these names get the site with http:// only",
+                    None => "nobody gets in with these names",
+                };
+                let then = format!("jetgate orders a new one when it starts. Until that is here, {visitors}.");
+                reader.notes.push(format!("{}: {why} {then}", place(tls.at)));
             }
         }
         let is_waiting = |tls: &model::Tls| matches!(tls.certificate, model::Certificate::Automatic { .. });
@@ -164,6 +173,15 @@ impl Ports {
     /// Whether somebody who was let in may also ask for this site. Its rules could be stricter, or could have become so.
     pub fn fits(&self, secure: &Secure, site: usize) -> bool {
         self.rules.get(&site).is_some_and(|rules| Arc::ptr_eq(rules, &secure.rules) || **rules == *secure.rules)
+    }
+}
+
+/// Whether those who give out certificates find the proof here that a name belongs to this server.
+fn is_for_proof(listener: &Listener) -> bool {
+    match listener.address {
+        model::Address::Ip(_, 80) => !listener.tls && listener.hosts.any().is_some(),
+        model::Address::Ip(_, 443) => listener.tls,
+        _ => false,
     }
 }
 

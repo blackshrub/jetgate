@@ -421,3 +421,39 @@ fn a_new_certificate_in_the_files_needs_no_reload() {
     front.say("certificates");
     assert!(shown() != first);
 }
+
+#[test]
+fn nobody_gets_in_until_the_certificate_is_there() {
+    let good = signed_between("a.example.com", -1, 60);
+    let ended = signed_between("c.example.com", -90, -1);
+    let site = |name: &str, back: &str, lines: &str| {
+        format!(
+            "tls://{name}.example.com {{\n listen 127.0.0.1:0\n app {}\n log streams.log\n {lines}\n}}\n",
+            named(back.to_owned().leak())
+        )
+    };
+    let issuer = nobody();
+    let config = format!("certificates https://{issuer}/dir\n")
+        + &site("a", "one ", "certificate a.pem a.key renew")
+        + &site("b", "two ", "")
+        + &site("c", "three ", "certificate c.pem c.key renew");
+    let files = [("a.pem", &*good.0), ("a.key", &*good.1), ("c.pem", &*ended.0), ("c.key", &*ended.1)];
+    let front = Server::with(&config, &files);
+    // What another program got is used at once.
+    assert_eq!(talk(front.address, "a.example.com", false, b"hello").unwrap(), b"one hello");
+    for name in ["b.example.com", "c.example.com"] {
+        assert!(talk(front.address, name, false, b"hello").is_err());
+        let log = front.written("streams.log", &format!("\"{name}\""));
+        has(&log, &[&format!("\"{name}\" - in=0 out=0 time=0."), " end=handshake\n"]);
+        assert!(front.logged(&format!("{name}: waiting for the certificate from {issuer}. Until it is here, nobody gets in.\n")));
+    }
+    assert!(front.logged("jetgate orders a new one when it starts. Until that is here, nobody gets in with these names."));
+    // Without port 80 or 443 it would wait forever, and whoever starts it hears what to write.
+    assert!(
+        front.logged("the certificate cannot come, because the proof for it is looked for at port 80 or 443, and nobody listens there")
+    );
+    assert!(front.logged("Write a line \"http://b.example.com respond 404\" beside this site, and jetgate opens port 80."));
+    let (is_fine, list) = front.say("certificates");
+    assert!(!is_fine, "{list}");
+    has(&list, &["a.example.com", "b.example.com", "c.example.com", "\n2 of 3 names without a good certificate."]);
+}

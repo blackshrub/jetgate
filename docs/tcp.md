@@ -13,8 +13,10 @@ tls://live.example.com:1936 {
 }
 ```
 
-- The certificate comes from files. jetgate cannot get or renew one for `tls://` yet. Put a new one into the same files, and it is in use
-  within a minute.
+- If you name no certificate, jetgate gets one and renews it, as it does for websites. The proof that the name is yours goes over port 80,
+  or over 443 if the site is there. A website opens port 80. If you have none, write the line `http://live.example.com respond 404` beside
+  the site. Nobody gets in until the certificate is there.
+- With `certificate CHAIN KEY` you use one of your own. Put a new one into the same files, and it is in use within a minute.
 - Several names can share a port, also with websites that have HTTPS there. Each name gets its own certificate and its own application.
 - Whoever asks for another name, or for none, is turned away before a certificate is shown. Some programs that send video give no name. For
   them, write `tls://:1936`, which takes everybody who comes to this port.

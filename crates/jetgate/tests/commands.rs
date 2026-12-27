@@ -142,23 +142,10 @@ fn a_check_finds_what_only_the_start_would() {
 }
 
 #[test]
-fn connections_whose_tls_ends_here_need_a_certificate_from_files() {
-    let text = "http://example.org:8080 respond 200\ntls://turn.example.org:8443 {\n    app 127.0.0.1:5349\n}\n";
-    let folder = Folder::with(&[("jetgate.conf", text)]);
-    let wanted = [
-        "jetgate.conf:2",
-        "this version of jetgate cannot get or renew a certificate for tls:// yet",
-        "Name the files of one that you have with \"certificate CHAIN KEY\", without \"renew\"",
-    ];
-    let (end, out, _) = folder.run(&["check", "."]);
-    assert_eq!(end, 1);
-    has(&out, &wanted);
-    // A start says the same.
-    for args in [&["."][..], &["-tq", "."]] {
-        let (end, out, errors) = folder.run(args);
-        assert_eq!((end, &*out), (1, ""));
-        has(&errors, &wanted);
-    }
+fn connections_whose_tls_ends_here_need_no_certificate_from_files() {
+    let text = "tls://turn.example.org:8443 {\n    app 127.0.0.1:5349\n}\nhttp://turn.example.org respond 404\n";
+    let (end, out, _) = Folder::with(&[("jetgate.conf", text)]).run(&["check", "."]);
+    assert_eq!(end, 0, "{out}");
 }
 
 #[test]
