@@ -258,6 +258,8 @@ fn it_explains_itself() {
     let folder = Folder::with(&[("jetgate.conf", GOOD)]);
     for (args, wanted) in [
         (&["help"][..], &["check [PATH] [--all] [--json]", "-c FILE", "reload"][..]),
+        // A command that is longer than its column has the explanation below it.
+        (&["help"], &["[--force]\n                                  Sends no new requests"]),
         (&["check", "-h"], &["jetgate check [PATH]", "--json"]),
         (&["version"], &["jetgate 0."]),
         (&["words", "certificate"], &["certificate"]),

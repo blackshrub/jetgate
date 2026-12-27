@@ -749,7 +749,12 @@ fn help(asked: &mut Asked) -> bool {
     let mut later = Vec::new();
     for (name, takes, about, run) in COMMANDS {
         match run {
-            Now(_) => _ = writeln!(out, "  {:<32}{}", format!("{name} {takes}"), about.lines().next().unwrap_or_default()),
+            Now(_) => {
+                let (command, about) = (format!("{name} {takes}"), about.lines().next().unwrap_or_default());
+                // What is too long for its column has the explanation on the next line.
+                let space = if command.len() < 31 { " ".repeat(32 - command.len()) } else { format!("\n{:34}", "") };
+                _ = writeln!(out, "  {command}{space}{about}");
+            }
             Later(_) => later.push(*name),
         }
     }

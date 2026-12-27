@@ -1,7 +1,7 @@
 # jetgate
 
-A web server with nothing held back: full security, load balancer, cache and certificates in one free program, made to be the fastest one
-there is.
+A web server, reverse proxy and load balancer with an integrated web application firewall, cache and certificate management, in one free
+program, made to be the fastest one there is.
 
 ## Who it is for
 
@@ -104,12 +104,14 @@ disk or the cache.
 - 2026-12-26: what is good for everyone is on without a line in the configuration: HTTP/2, HTTP/3, certificates, compression, the
   check for attacks and sensible limits. The configuration says only what is special about a site.
 - 2026-12-26: the words on GitHub and on the website are as strong as the numbers allow. The claim comes first and the proof
-  right below it. The slogan is "Everyone else hits the wall."
+  right below it.
 - 2026-12-26: post-quantum encryption is on for everyone and costs nothing. The key exchange always has two locks, a curve and
   ML-KEM, and no line of an old configuration takes the second one away without a word. Whoever wants can refuse visitors without it.
 - 2026-12-26: the first release waits until one jetgate has replaced nginx, Angie, H2O, HAProxy and Envoy on a server in production,
   and is faster there than each of them and than the best combination of them. Until then the code is public and the packages wait.
 - 2026-12-27: there is one edition, and everything is in it. What others keep for a paid edition is built here for everybody, each piece
   so that it is better in its foundation than the one that is sold. The README and the website open with what the others cannot change:
-  what they live from, how they are built, and what all their users rely on. The speed is the proof. The headline is "Nothing held back."
-  It takes the place of the slogan of 2026-12-26.
+  what they live from, how they are built, and what all their users rely on. The speed is the proof.
+- 2026-12-27: website, README and documentation are written formally, in the terms that the industry uses, for somebody who has to
+  decide. Headings say what a section contains, charts are ordinary ones with unit, conditions and source, and what is missing is
+  named. There is no slogan.
