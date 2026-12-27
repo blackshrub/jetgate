@@ -1,5 +1,5 @@
 //! What answers and requests carry along: headers, how long browsers keep a file, types, sizes and times.
-use super::marks::{Asker, When, inside};
+use super::marks::{Asker, When, goes_by, inside};
 use super::{Line, Sites, Word, all, is_in, last, values};
 use crate::{
     nginx::{make, word},
@@ -108,31 +108,6 @@ fn value(name: &str, tls: Option<bool>) -> Option<&'static str> {
         ("SSL_CIPHER", _) => "{tls.cipher}",
         _ => return None,
     })
-}
-
-/// The value of a header with our values in it, or the first code that jetgate has no value for.
-fn text(from: &str, tls: Option<bool>) -> Result<String, String> {
-    if let Some(expression) = from.strip_prefix("expr=") {
-        let name = expression.strip_prefix("%{").and_then(|rest| rest.strip_suffix('}'));
-        return name.and_then(|name| value(name, tls)).map(str::to_owned).ok_or_else(|| from.to_owned());
-    }
-    let (mut out, mut rest) = (String::new(), from);
-    while let Some((before, code)) = rest.split_once('%') {
-        let (name, after) = code.strip_prefix('{').and_then(|inner| inner.split_once('}')).unwrap_or(("", code));
-        let sign = after.chars().next().map_or("", |sign| &after[..sign.len_utf8()]);
-        let after = &after[sign.len()..];
-        let ours = match (sign, name) {
-            ("%", "") => Some("%".to_owned()),
-            ("i", "Host" | "host") => Some("{host}".to_owned()),
-            ("i", name) if !name.is_empty() => Some(format!("{{header.{}}}", name.to_ascii_lowercase())),
-            ("s" | "e", name) => value(name, tls).map(str::to_owned),
-            _ => None,
-        };
-        out += &plain(before);
-        out += &ours.ok_or_else(|| rest[before.len()..rest.len() - after.len()].to_owned())?;
-        rest = after;
-    }
-    Ok(out + &plain(rest))
 }
 
 /// Whether a condition holds for every request of a site, or for none.
@@ -270,6 +245,59 @@ impl<'a> Sites<'a> {
         true
     }
 
+    /// The value of a header with our values in it. No answer if there is a mistake, which has been said then.
+    fn with_values(
+        &mut self,
+        (line, header): (&Line, &str),
+        from: &Word,
+        condition: Option<&Word>,
+        tls: Option<bool>,
+        who: Asker<'a, '_>,
+    ) -> Option<String> {
+        let missing = |this: &mut Self, code: &str| {
+            this.wrong(
+                line.at(),
+                format!("jetgate has no value for {code}, so {header} would be wrong"),
+                "Write a fixed text, or take the line out. Our own language has {host}, {client}, {tls}, {time} and {header.x-y}.",
+            );
+            None
+        };
+        if let Some(expression) = from.text.strip_prefix("expr=") {
+            let name = expression.strip_prefix("%{").and_then(|rest| rest.strip_suffix('}'));
+            return name.and_then(|name| value(name, tls)).map(str::to_owned).or_else(|| missing(self, &from.text));
+        }
+        let (mut out, mut rest) = (String::new(), &*from.text);
+        while let Some((before, code)) = rest.split_once('%') {
+            let (name, after) = code.strip_prefix('{').and_then(|inner| inner.split_once('}')).unwrap_or(("", code));
+            let sign = after.chars().next().map_or("", |sign| &after[..sign.len_utf8()]);
+            let after = &after[sign.len()..];
+            let ours = match (sign, name) {
+                ("%", "") => Some("%".to_owned()),
+                ("i", "Host" | "host") => Some("{host}".to_owned()),
+                ("i", name) if !name.is_empty() => Some(format!("{{header.{}}}", name.to_ascii_lowercase())),
+                ("s" | "e", name) => match value(name, tls) {
+                    None if sign == "e" => {
+                        let ours = self.variable(from, name, who)?;
+                        let is_there = condition.and_then(goes_by).is_some_and(|(is_not, one)| !is_not && one.eq_ignore_ascii_case(name));
+                        if !is_there && ours.as_deref().is_some_and(|ours| ours.starts_with('{')) {
+                            let text =
+                                format!("where no line sets {name}, Apache writes (null) into {header}, and jetgate writes nothing there");
+                            self.note(line.at(), text);
+                        }
+                        ours
+                    }
+                    ours => ours.map(str::to_owned),
+                },
+                _ => None,
+            };
+            let Some(ours) = ours else { return missing(self, &rest[before.len()..rest.len() - after.len()]) };
+            out += &plain(before);
+            out += &ours;
+            rest = after;
+        }
+        Some(out + &plain(rest))
+    }
+
     /// `Header` and `RequestHeader`.
     fn header(
         &mut self,
@@ -355,16 +383,12 @@ impl<'a> Sites<'a> {
                 }
             }
         }
-        let text = match words.get(2).filter(|_| action != "unset").map(|from| text(&from.text, tls)).transpose() {
-            Ok(text) => text,
-            Err(code) => {
-                self.wrong(
-                    line.at(),
-                    format!("jetgate has no value for {code}, so {name} would be wrong"),
-                    "Write a fixed text, or take the line out. Our own language has {host}, {client}, {tls}, {time} and {header.x-y}.",
-                );
-                return;
-            }
+        let text = match words.get(2).filter(|_| action != "unset") {
+            Some(from) => match self.with_values((line, name), from, words.get(needed), tls, who) {
+                Some(text) => Some(text),
+                None => return,
+            },
+            None => None,
         };
         let key = name.to_ascii_lowercase();
         let by_itself = match (&*key, text.as_deref()) {

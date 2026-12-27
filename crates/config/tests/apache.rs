@@ -886,7 +886,9 @@ fn a_log_goes_by_what_other_lines_say_about_a_request() {
          ~ ^127\\. local\n\
          }\n\
          \n\
-         map {quiet} from {env-path} {\n    \
+         map {env-path-2} from {header.path} {\n    \
+         \"\" {env-path}\n    else {header.path}\n}\n\n\
+         map {quiet} from {env-path-2} {\n    \
          ~ ^local$ 1\n\
          }\n\
          \n\
@@ -1101,6 +1103,7 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
              <Location /raw/data>\n\
              AddOutputFilterByType DEFLATE model/obj\n\
              </Location>\n\
+             Header set X-Id \"%{UNIQUE_ID}e\"\n\
              </VirtualHost>\n\
              ",
         )],
@@ -1158,11 +1161,6 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          | ^^^^^^^^\n  \
          Write one line for each header, with its whole name.\n\
          \n\
-         httpd.conf:18:1: \"SetEnvIf way ^/out out\" goes by a part of what another line found, and this version cannot do that yet\n  \
-         18 | SetEnvIf way ^/out out\n     \
-         | ^^^^^^^^\n  \
-         Let this line look at the header or the address itself.\n\
-         \n\
          httpd.conf:20:41: \"env=SSL_CLIENT_VERIFY\" picks the requests for this log, and this version cannot do that yet, so all of them would be in it\n  \
          20 | CustomLog /var/log/httpd/d.log combined env=SSL_CLIENT_VERIFY\n     \
          |                                         ^^^^^^^^^^^^^^^^^^^^^\n  \
@@ -1187,6 +1185,11 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          42 | AddOutputFilterByType DEFLATE model/obj\n     \
          | ^^^^^^^^^^^^^^^^^^^^^\n  \
          Write one of them outside of all sections, or take it out.\n\
+         \n\
+         httpd.conf:44:1: jetgate has no value for %{UNIQUE_ID}e, so X-Id would be wrong\n  \
+         44 | Header set X-Id \"%{UNIQUE_ID}e\"\n     \
+         | ^^^^^^\n  \
+         Write a fixed text, or take the line out. Our own language has {host}, {client}, {tls}, {time} and {header.x-y}.\n\
          \n\
          16 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
          Change the lines above, then look again with: jetgate check FOLDER\n\
@@ -1302,6 +1305,88 @@ http://example.com, http://* {
             "jetgate sends X-Kind as a line of its own, and Apache adds it to the one that is there. It means the same",
             "env=NOBODY never holds in this site, so X-Never is left out",
             "jetgate compresses for every browser that asks for it, so this Vary has no use here",
+        ]
+    );
+}
+
+#[test]
+fn a_header_has_what_a_line_found_in_the_request() {
+    let lines = r##"SetEnvIf Origin "^https://(a|b)\.example\.com$" ORIGIN=$0
+Header set Access-Control-Allow-Origin "%{ORIGIN}e" env=ORIGIN
+SetEnvIf User-Agent "Version/([0-9]+)\.([0-9]+)" version=$1-$2
+SetEnvIf version ^1 OLD
+RequestHeader set X-Version "v%{version}e"
+Header set X-Old "version %{VERSION}e" env=OLD
+SetEnv PLACE "a {b} $1"
+Header set X-Place %{PLACE}e
+<FilesMatch "\.(woff2?|ttf)$">
+SetEnvIf Origin "^https://(a|b)\.example\.com$" ORIGIN=$0
+SetEnvIf Origin "^https://(a|b)\.example\.com$" NAME=$1
+Header set Access-Control-Allow-Origin "%{ORIGIN}e" env=ORIGIN
+Header set X-Font "%{NAME}e" env=NAME
+</FilesMatch>"##;
+    let (lines, notes) = said("marks-values", &site(lines));
+    assert_eq!(
+        lines,
+        r##"map {origin} from {header.origin} {
+    ~ ^https://(a|b)\.example\.com$ 1
+}
+
+map {origin-2} from {header.origin} {
+    ~ ^https://(a|b)\.example\.com$ {0}
+}
+
+map {access-control-allow-origin-if-origin} from {origin} {
+    "" {app.header.access-control-allow-origin}
+    else {origin-2}
+}
+
+map {env-version} from {header.user-agent} {
+    ~ Version/([0-9]+)\.([0-9]+) {1}-{2}
+}
+
+map {env-version-2} from {header.version} {
+    "" {env-version}
+    else {header.version}
+}
+
+map {old} from {env-version-2} {
+    ~ ^1 1
+}
+
+map {x-old-if-old} from {old} {
+    "" {app.header.x-old}
+    else "version {env-version}"
+}
+
+map {name} from {header.origin} {
+    ~ ^https://(a|b)\.example\.com$ {1}
+}
+
+map {x-font-if-origin} from {origin} {
+    "" {app.header.x-font}
+    else {name}
+}
+
+http://example.com, http://* {
+    app-header X-Version v{env-version}
+    header Access-Control-Allow-Origin {access-control-allow-origin-if-origin} ok
+    header X-Old {x-old-if-old} ok
+    header X-Place "a \{b} $1" ok
+    files /var/www
+
+    ~ /[^/]*\.(woff2?|ttf)$ {
+        header Access-Control-Allow-Origin {access-control-allow-origin-if-origin} ok
+        header X-Font {x-font-if-origin} ok
+    }
+}
+"##
+    );
+    assert_eq!(
+        notes,
+        [
+            "where no line sets version, Apache writes (null) into X-Version, and jetgate writes nothing there",
+            "where no line sets VERSION, Apache writes (null) into X-Old, and jetgate writes nothing there",
         ]
     );
 }

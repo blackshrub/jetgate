@@ -275,7 +275,13 @@ impl Server {
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         // A site that gets its certificate by itself must not do so for a test.
         let issuer = if config.contains("certificates ") { "" } else { "; certificates https://127.0.0.1:1/directory" };
-        let workers = if config.contains("http {") { "worker_processes 2;" } else { &format!("workers 2{issuer}") };
+        let workers = if config.contains("http {") {
+            "worker_processes 2;"
+        } else if config.starts_with("Listen ") {
+            "# Lines of Apache"
+        } else {
+            &format!("workers 2{issuer}")
+        };
         let start = format!("{workers}\n");
         for (name, text) in files.iter().chain([&("jetgate.conf", &*format!("{start}{config}"))]) {
             let file = folder.join(name);

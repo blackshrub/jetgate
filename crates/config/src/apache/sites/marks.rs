@@ -1,7 +1,7 @@
 //! Variables that lines set for some requests and that others go by: `SetEnvIf`, `BrowserMatch`, `SetEnv`.
 //!
 //! Apache fills them in for each request. Here a map says what one is, and only if a log or a header goes by it.
-use super::{Line, Sites, Word, is_in, last, word};
+use super::{Line, Sites, Word, is_in, last, paths::groups, word};
 use crate::{
     tree::write,
     value::{plain, value},
@@ -170,6 +170,27 @@ fn addresses(section: &Line) -> Option<Word> {
     Some(word(about, pattern))
 }
 
+/// Whether a pattern certainly does not fit an empty text, because its first sign has to be there.
+fn needs_text(pattern: &str) -> bool {
+    let mut signs = pattern.trim_start_matches('^').chars();
+    let (first, second) = (signs.clone().next(), signs.clone().nth(1));
+    let is_sure = first.is_some_and(|sign| sign.is_ascii_alphanumeric() || sign == '/') && !second.is_some_and(|sign| "*?{".contains(sign));
+    if !is_sure || pattern.contains('[') && pattern.contains('|') {
+        return false;
+    }
+    let mut depth = 0;
+    while let Some(sign) = signs.next() {
+        match sign {
+            '\\' => _ = signs.next(),
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '|' if depth == 0 => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 fn case(sign: &str, pattern: &Word, becomes: &str) -> Line {
     Line { words: vec![word(pattern, sign), word(pattern, &*pattern.text), word(pattern, becomes)], ..Line::default() }
 }
@@ -289,6 +310,20 @@ impl<'a> Sites<'a> {
         })
     }
 
+    /// What a variable is for a request: a text, or the map that says it. The inner answer is missing if no line here sets it, the outer
+    /// one if there is a mistake, which has been said then.
+    pub(super) fn variable(&mut self, about: &Word, name: &str, who: Asker<'a, '_>) -> Option<Option<String>> {
+        let name = name.to_ascii_lowercase();
+        if self.is_set_below(about, &name, who) {
+            return None;
+        }
+        let marks = self.marks_of(&name, who)?;
+        if marks.is_empty() {
+            return Some(None);
+        }
+        self.after(&name, who, &marks, true, 1).map(Some)
+    }
+
     /// A value that is `yes` when this holds and `no` when not.
     pub(super) fn either(&mut self, name: &str, about: &Word, value: &str, is_not: bool, yes: &str, no: &str) -> String {
         let name = format!("{name}-if-{}{}", if is_not { "not-" } else { "" }, value.trim_matches(['{', '}']));
@@ -337,7 +372,10 @@ impl<'a> Sites<'a> {
                 }
                 let within = section.filter(|section| !around.iter().any(|one| std::ptr::eq(*one, *section))).map(addresses);
                 // The same line in another section says nothing new, whether that one holds as well or not.
-                let has_twin = || around.iter().filter_map(|section| section.block.as_deref()).flatten().any(|one| is_same(one, line));
+                let has_twin = || {
+                    let mut near = around.iter().filter_map(|section| section.block.as_deref()).chain(places.iter().copied()).flatten();
+                    near.any(|one| is_same(one, line))
+                };
                 if !takes_away && matches!(within, Some(None)) && has_twin() {
                     twin = Some((line, named));
                     continue;
@@ -360,6 +398,7 @@ impl<'a> Sites<'a> {
     fn after(&mut self, name: &str, who: Asker<'a, '_>, marks: &[Mark<'a>], is_value: bool, depth: usize) -> Option<String> {
         let Some((last, before)) = marks.split_last() else { return Some(String::new()) };
         let becomes = |mark: &Mark| match mark.value {
+            Some(value) if is_value && test(mark.line).is_some() => groups(value),
             Some(value) if is_value => plain(value),
             Some(_) => "1".to_owned(),
             None => String::new(),
@@ -379,7 +418,10 @@ impl<'a> Sites<'a> {
             if other != from {
                 break;
             }
-            cases.push(case(sign, pattern, &becomes(mark)));
+            // The first one that fits counts, so the same pattern once more never does.
+            if !cases.iter().any(|one: &Line| one.words[0].text == **sign && one.words[1].text == pattern.text) {
+                cases.push(case(sign, pattern, &becomes(mark)));
+            }
             rest = before;
         }
         let other = self.after(name, who, rest, is_value, depth + 1)?;
@@ -424,18 +466,21 @@ impl<'a> Sites<'a> {
                 return None;
             }
             _ => {
-                // The value of a line before, or a header.
+                let header = format!("{{header.{name}}}");
                 let mut marks = self.marks_of(&name, who)?;
                 marks.retain(|one| one.number < mark.number);
-                if marks.is_empty() {
-                    return Some(format!("{{header.{name}}}"));
+                let is_header = |one: &Mark| {
+                    test(one.line).is_some_and(|(seen, pattern)| seen.eq_ignore_ascii_case(&name) && needs_text(&pattern.text))
+                };
+                // None of these lines sets it without the header.
+                if marks.iter().all(is_header) {
+                    return Some(header);
                 }
-                if marks.iter().any(|one| one.value.is_some_and(|value| value.contains('$'))) {
-                    let text = format!("\"{shown}\" goes by a part of what another line found, and this version cannot do that yet");
-                    self.once(mark.line.at(), text, Some("Let this line look at the header or the address itself."));
-                    return None;
-                }
-                return self.after(&name, who, &marks, true, 1);
+                // Apache takes a header of this name first, and without one what the lines before have made of the variable.
+                let place = &mark.line.words[0];
+                let before = self.after(&name, who, &marks, true, 1)?;
+                let case = Line { words: vec![word(place, ""), word(place, before)], ..Line::default() };
+                return Some(self.map(&name, 1, &header, vec![case], &header));
             }
         };
         Some(ours.to_owned())

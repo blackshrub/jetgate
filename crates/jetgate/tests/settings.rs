@@ -283,6 +283,32 @@ fn headers_and_paths_are_translated() {
     has(&ask(&server, "/to/says/200?X-Accel-Redirect:%20/files/a.txt", ""), &["200 ", "content-type: text/plain", "\r\n\r\na file"]);
 }
 
+/// Who shares fonts writes these two lines, into the site or into a section for the files.
+#[test]
+fn a_header_of_apache_names_the_site_that_asked() {
+    let folder = format!("{}/apache-fonts", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&folder).unwrap();
+    ["a.woff2", "a.txt"].iter().for_each(|name| fs::write(format!("{folder}/{name}"), "text").unwrap());
+    let form = r#"SetEnvIf Origin "^https://(a|b)\.example\.com$" ORIGIN=$0
+        SetEnvIf Origin "^https://(shop)\.example\.net$" ORIGIN=$0
+        Header set Access-Control-Allow-Origin "%{ORIGIN}e" env=ORIGIN"#;
+    let fonts = format!("<FilesMatch \"\\.(woff2?|ttf)$\">\n{form}\n</FilesMatch>");
+    for (lines, is_for_all) in [(form, true), (&*fonts, false)] {
+        let server = Server::with(&format!("Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}\n{lines}\n"), &[]);
+        for (target, origin, is_there) in [
+            ("/a.woff2", "https://a.example.com", true),
+            ("/a.txt", "https://b.example.com", is_for_all),
+            ("/a.woff2", "https://shop.example.net", true),
+            ("/a.woff2", "https://c.example.com", false),
+        ] {
+            let answer = ask(&server, target, &format!("Origin: {origin}\r\n"));
+            has(&answer, &["200 "]);
+            let named: Vec<_> = answer.lines().filter_map(|line| line.strip_prefix("Access-Control-Allow-Origin: ")).collect();
+            assert_eq!(named, if is_there { vec![origin] } else { vec![] }, "{target}");
+        }
+    }
+}
+
 #[test]
 fn an_added_header_stands_beside_that_of_the_application() {
     // The path says which status, type and header the application answers with.

@@ -48,7 +48,7 @@ fn quoted(path: &str) -> String {
 }
 
 /// `$1` in an address is `{1}` here.
-fn groups(text: &str) -> String {
+pub(super) fn groups(text: &str) -> String {
     let mut all = String::new();
     let mut rest = text.chars().peekable();
     while let Some(sign) = rest.next() {
