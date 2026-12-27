@@ -395,6 +395,8 @@ its own or that of nginx and Angie. Files with ranges. [Compression](docs/compre
 of configuration: a page is made smaller once for all its visitors, and the length of an answer does not give away what it says.
 Groups of applications over TCP or local sockets, with weights and a second try when one is down. [PHP](docs/php.md) in two lines, with
 the cache and the rules in front of it. [Another server in front](docs/behind.md) that says with the PROXY protocol who comes.
+[A login](docs/access.md) in front of any application, with Authelia, authentik, oauth2-proxy or your own, and
+[a copy of every request](docs/copy.md) for the version that you want to try next.
 [A cache](docs/cache.md) that asks your application once however many visitors come, and shows the last good page when the application
 is down. Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
 and access by address. The complete OWASP rules with your exceptions, before your application sees a byte. `jetgate check` for the

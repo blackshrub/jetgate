@@ -36,12 +36,10 @@ impl Origin {
                                 return;
                             }
                         }
-                        if content(&head, &mut reader).is_err() {
-                            return;
-                        }
+                        let Ok(body) = content(&head, &mut reader) else { return };
                         let count = {
                             let mut all = all.lock().unwrap();
-                            all.push(head.clone());
+                            all.push(format!("{head}{}", String::from_utf8_lossy(&body)));
                             all.iter().filter(|other| target(other) == target(&head)).count() - 1
                         };
                         reply(&head, count, &mut stream);
@@ -52,7 +50,7 @@ impl Origin {
         origin
     }
 
-    /// The heads it got for a target.
+    /// The requests it got for a target.
     pub fn asked(&self, what: &str) -> Vec<String> {
         self.seen.lock().unwrap().iter().filter(|head| target(head) == what).cloned().collect()
     }

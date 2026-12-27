@@ -239,14 +239,14 @@ pub struct App {
 }
 
 /// Where requests are sent.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum To {
     Group(usize),
     /// Known only when the request is.
     Text(Text),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NewPath {
     /// The first bytes of the path are replaced.
     Start {
@@ -510,7 +510,6 @@ pub struct Settings {
     // Who may do what.
     pub access: Access,
     pub login: Option<Login>,
-    /// The path that is asked whether a request may pass.
     pub ask: Option<Ask>,
     /// One of the three above is enough.
     pub any: bool,
@@ -539,6 +538,7 @@ pub struct Settings {
     pub redirects: Vec<(Text, Text)>,
     pub redirects_as_usual: bool,
     pub cache: Cache,
+    pub copies: Vec<CopyTo>,
 
     pub times: Times,
     pub logs: Vec<(usize, Option<Text>)>,
@@ -626,11 +626,30 @@ impl PartialEq for RuleSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Somebody who gets a request beside the one who answers it.
+#[derive(Debug, Clone)]
+pub enum Beside {
+    /// Whoever answers this path of the site.
+    Path(Text),
+    /// An application, in a block that says how it is asked.
+    App(Arc<Area>),
+}
+
+/// Who is asked whether a request may pass.
+#[derive(Debug, Clone)]
 pub struct Ask {
-    pub path: Text,
+    pub who: Beside,
     /// What is kept from the answer.
     pub sets: Vec<(usize, Text)>,
+    /// A no is only a number, as with nginx. Otherwise the visitor gets all of the answer, for example the way to a login.
+    pub is_short: bool,
+}
+
+/// Who gets a copy of each request.
+#[derive(Debug, Clone)]
+pub struct CopyTo {
+    pub who: Beside,
+    pub with_body: bool,
 }
 
 /// How the certificate of an application is checked.
@@ -767,6 +786,14 @@ impl Default for Cache {
     }
 }
 
+impl Settings {
+    /// The blocks of those who get a request beside the one who answers it.
+    pub fn beside(&self) -> impl Iterator<Item = &Arc<Area>> {
+        let asked = self.ask.iter().map(|ask| &ask.who);
+        asked.chain(self.copies.iter().map(|copy| &copy.who)).filter_map(|who| if let Beside::App(area) = who { Some(area) } else { None })
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -786,6 +813,7 @@ impl Default for Settings {
             access: Vec::new(),
             login: None,
             ask: None,
+            copies: Vec::new(),
             any: false,
             other_methods: None,
             internal: false,
@@ -828,6 +856,7 @@ impl Site {
         while at < all.len() {
             let area: &Arc<Area> = all[at];
             all.extend(&area.below);
+            all.extend(area.settings.beside());
             at += 1;
         }
         all

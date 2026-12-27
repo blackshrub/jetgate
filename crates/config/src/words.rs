@@ -92,8 +92,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "ask",
         Anywhere,
-        "ask /check { set {who} {app.header.x-user} }",
-        "Asks this path whether a request may pass, and keeps something of the answer.",
+        "ask 127.0.0.1:9091/verify { pass Remote-User Remote-Groups }\nask /check { set {who} {app.header.x-user} }\nask off",
+        "Asks an application, or a path of the site, whether a request may pass, and passes on headers of its answer.",
     ),
     ("need", Anywhere, "need any\nneed all", "One of allow, login and ask is enough. Otherwise all of them have to agree."),
     ("except", Anywhere, "except GET { deny all }", "Rules for all other methods."),
@@ -119,6 +119,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Believes these addresses when they say who the visitor is, in a header or with the PROXY protocol.",
     ),
     // The application.
+    (
+        "copy",
+        Anywhere,
+        "copy 127.0.0.1:4000\ncopy 127.0.0.1:4000 without body\ncopy /second\ncopy off",
+        "Sends a copy of each request to a second application, or to a path of the site. Nobody waits for it or gets its answer.",
+    ),
     (
         "app-header",
         Anywhere,
@@ -247,8 +253,8 @@ pub fn most(name: &str, first: &str) -> usize {
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
-        | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "ask" | "cache-together" | "cache-uses" | "workers"
-        | "http3" | "pid-file" | "finish-within" => 1,
+        | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
+        | "pid-file" | "finish-within" => 1,
         "login" | "app-redirect" | "timeout" | "certificate" | "client-certificates" | "user" | "log-format" | "match" | "tls" => 2,
         "app-certificate" => 3,
         "cache-store" => 4,
@@ -279,6 +285,8 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("basic_auth", "login"),
     ("basicauth", "login"),
     ("auth_request", "ask"),
+    ("forward_auth", "ask"),
+    ("mirror", "copy"),
     ("try_files", "try"),
     ("error_page", "errors"),
     ("autoindex", "list"),

@@ -301,15 +301,15 @@ server {
     listen 80;
     server_name example.com;
     root /var/www;
-    mirror /copy;
-    location /old { mirror /copy; }
+    random_index on;
+    location /old { random_index on; }
 }
 ---
-nginx.conf:5:5: jetgate cannot do "mirror" yet: requests are not copied to a second application
-  5 |     mirror /copy;
-    |     ^^^^^^
+nginx.conf:5:5: jetgate cannot do "random_index" yet: a folder has a fixed index
+  5 |     random_index on;
+    |     ^^^^^^^^^^^^
   If you can do without it, write this instead. nginx can still read it:
-    |     mirror /copy; # jetgate: skip
+    |     random_index on; # jetgate: skip
   1 more like this: nginx.conf:6
 
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
@@ -320,7 +320,7 @@ server {
     listen 80;
     server_name example.com;
     root /var/www;
-    mirror /copy; # jetgate: skip
+    random_index on; # jetgate: skip
     sendfile on;
     tcp_nopush on;
 }

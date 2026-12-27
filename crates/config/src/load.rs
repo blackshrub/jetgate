@@ -150,6 +150,17 @@ struct Base {
     settings: Settings,
     answer: Answer,
     steps: Vec<Step>,
+    /// Who is asked, and what is kept from the answer.
+    ask: Option<(Second, Vec<(usize, Text)>)>,
+    /// Who gets a copy, and whether the body goes along.
+    copies: Vec<(Second, bool)>,
+}
+
+/// Somebody who gets a request too. How it is asked is only known once the whole block is read.
+#[derive(Clone)]
+enum Second {
+    Path(Text),
+    App(App),
 }
 
 /// Which paths a block answers.
@@ -281,7 +292,7 @@ impl Loader {
         for line in &others {
             loader.top(line, &mut base);
         }
-        loader.finish_access(&mut base.settings);
+        close(&mut base.settings.access);
         if loader.config.issuers.is_empty() {
             let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
             loader.config.issuers.push(Issuer { url, email: None, account: None });
@@ -623,7 +634,7 @@ impl Loader {
                 let fix = Fix::Line(format!("example.com {{\n    {own}\n    files /var/www\n}}"));
                 self.wrong(line.at(), format!("\"{name}\" says something about one site, so it belongs into its block"), fix);
             }
-            _ if self.setting(line, &mut base.settings) => {}
+            _ if self.second(line, base, None) || self.setting(line, &mut base.settings) => {}
             _ => {
                 if let Some(answer) = self.answer(line, &mut base.settings, None) {
                     let fix = Fix::Line(format!("example.com {{\n    {}\n}}", as_written(&line.words, false)));
@@ -946,7 +957,7 @@ impl Loader {
         }
         let names: Vec<String> = line.words.iter().map(|word| word.text.clone()).collect();
         self.called.clear();
-        let mut area = self.area(&own, base, line, None, &mut draft);
+        let (mut area, _) = self.area(&own, base, line, None, &mut draft);
         for (at, name) in std::mem::take(&mut self.called) {
             if !draft.named.contains_key(&name) {
                 let near = nearest(&name, sorted(&draft.named));
@@ -1178,7 +1189,8 @@ impl Loader {
     }
 
     /// Reads the lines of a site or of a block.
-    fn area(&mut self, lines: &[Line], from: &Base, title: &Line, head: Option<&Head>, draft: &mut Draft) -> Area {
+    /// Reads a block. Also returns what others have from it.
+    fn area(&mut self, lines: &[Line], from: &Base, title: &Line, head: Option<&Head>, draft: &mut Draft) -> (Area, Base) {
         let mut own = from.clone();
         if self.alone && head.is_some() {
             own.steps.clear();
@@ -1208,7 +1220,7 @@ impl Loader {
                 php = Some(line);
                 continue;
             }
-            if self.setting(line, &mut own.settings) || self.problems.len() > problems {
+            if self.second(line, &mut own, head) || self.setting(line, &mut own.settings) || self.problems.len() > problems {
                 continue;
             }
             if let Some(step) = self.step(line, &own, title, draft) {
@@ -1239,7 +1251,7 @@ impl Loader {
             }
         }
         if said_access {
-            self.finish_access(&mut own.settings);
+            close(&mut own.settings.access);
         }
         if has_files.is_some() && !matches!(answer, Some(Answer::Files)) && answer.is_none() {
             answer = Some(Answer::Files);
@@ -1262,6 +1274,15 @@ impl Loader {
             // nginx has lines of their own for these.
             settings.app_headers.clear();
         }
+        let copies = own.copies.iter().map(|(who, with_body)| CopyTo { who: self.beside(who, &settings, &title), with_body: *with_body });
+        settings.copies = copies.collect();
+        if let Some((who, sets)) = &own.ask {
+            let mut asked = settings.clone();
+            // Whoever is asked does not get what only its answer says.
+            let is_of_answer = |text: &Text| sets.iter().any(|(slot, _)| *text == Value::Slot(*slot).into());
+            asked.app_headers.iter_mut().for_each(|(_, text)| _ = text.take_if(|text| is_of_answer(text)));
+            settings.ask = Some(Ask { who: self.beside(who, &asked, &title), sets: sets.clone(), is_short: self.alone });
+        }
         self.config.areas += 1;
         let mut area = Area {
             at: lines.first().map(Line::at).unwrap_or_default(),
@@ -1281,7 +1302,7 @@ impl Loader {
             own.steps.clear();
         }
         self.blocks(blocks, &own, head, &mut area, draft);
-        area
+        (area, own)
     }
 
     /// Reads the blocks of a level. A block has what those around it have, and that of shorter paths.
@@ -1308,10 +1329,10 @@ impl Loader {
             let from =
                 head.path().filter(|_| !self.alone).and_then(|path| starts.iter().rev().find(|(start, _)| path.starts_with(&**start)));
             let from = from.map_or(own, |(_, base)| base).clone();
-            let below = self.area(inner, &from, line, Some(head), draft);
+            let (below, base) = self.area(inner, &from, line, Some(head), draft);
             if let Head::Start(path, _) = head {
-                let base = Base { settings: below.settings.clone(), answer: below.answer.clone(), steps: below.steps.clone() };
-                starts.push((path.clone(), base));
+                let settings = Settings { internal: below.settings.internal, ..base.settings };
+                starts.push((path.clone(), Base { settings, steps: below.steps.clone(), ..base }));
             }
             found[n] = Some(Arc::new(Area { at: line.at(), ..below }));
         }
@@ -1362,13 +1383,13 @@ impl Loader {
         // The line itself says what is done there.
         blocks.push((Head::Pattern(scripts), line.clone(), vec![line.clone()]));
     }
+}
 
-    /// Nobody else gets in where some are let in.
-    fn finish_access(&mut self, settings: &mut Settings) {
-        let ends = settings.access.last().is_some_and(|(_, net)| net.is_none());
-        if !ends && settings.access.iter().any(|(allow, _)| *allow) {
-            settings.access.push((false, None));
-        }
+/// Nobody else gets in where some are let in.
+fn close(rules: &mut Access) {
+    let is_closed = rules.last().is_some_and(|(_, net)| net.is_none());
+    if !is_closed && rules.iter().any(|(allow, _)| *allow) {
+        rules.push((false, None));
     }
 }
 
@@ -1497,26 +1518,6 @@ impl Loader {
                 }
                 None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
             },
-            "ask" if is_off => settings.ask = None,
-            "ask" => match first {
-                Some(word) => {
-                    let path = self.text(word);
-                    let mut sets = Vec::new();
-                    for line in line.block.iter().flatten() {
-                        match (line.name(), line.words.get(1)) {
-                            ("set", Some(name)) if line.words.len() > 2 => {
-                                sets.push((self.slot(name.text.trim_matches(['{', '}'])), self.joined(&line.words[2..])));
-                            }
-                            _ => {
-                                let fix = Fix::Line("set {who} {app.header.x-user}".to_owned());
-                                self.wrong(line.at(), "in this block, values of the answer are kept, and nothing else", fix);
-                            }
-                        }
-                    }
-                    settings.ask = Some(Ask { path, sets });
-                }
-                None => self.needs(line, None, "a path").unwrap_or_default(),
-            },
             "need" => match first.map(|word| &*word.text) {
                 Some("any") => settings.any = true,
                 Some("all") => settings.any = false,
@@ -1533,6 +1534,7 @@ impl Loader {
                         }
                     }
                 }
+                close(&mut rules);
                 let methods = words.iter().map(|word| word.text.to_uppercase()).collect();
                 settings.other_methods = Some((methods, rules));
             }
@@ -1973,10 +1975,129 @@ impl Loader {
     }
 
     /// Reads a line that says who answers.
+    /// An application, and the path that takes the place of the block's own.
+    fn app(&mut self, line: &Line, words: &[Word], head: Option<&Head>) -> Option<App> {
+        let Some(first) = words.first() else { return self.needs(line, None, "an address") };
+        let (to, tls, by) = self.target(line, words)?;
+        let path = match by {
+            None => None,
+            Some(by) if by.contains('{') => Some(NewPath::Whole(self.text(&Word { text: by, ..first.clone() }))),
+            Some(by) => match head.and_then(Head::path) {
+                Some(path) => Some(NewPath::Start { skip: path.len(), by }),
+                None if matches!(head, Some(Head::Pattern(_) | Head::Named(_))) => {
+                    let bare = first.text.strip_suffix(&*by).unwrap_or(&first.text).to_owned();
+                    let text = "no path can stand behind the address here, because nobody knows which part of a pattern it replaces";
+                    self.wrong(first.at, text, Fix::Here(bare));
+                    return None;
+                }
+                None => Some(NewPath::Start { skip: 1, by }),
+            },
+        };
+        Some(App { to, tls, path, fcgi: None })
+    }
+
+    /// Reads who is asked before a request may pass, and who gets a copy of it. Returns whether the line says so.
+    fn second(&mut self, line: &Line, own: &mut Base, head: Option<&Head>) -> bool {
+        let words = &line.words[1..];
+        let is_off = words.first().is_some_and(|word| word.text == "off");
+        match line.name() {
+            "ask" if is_off => own.ask = None,
+            "ask" => {
+                // The question goes to one path, whatever the visitor wants.
+                let who = match self.who(line, words, None) {
+                    Some(Second::App(App { path: Some(NewPath::Start { by, .. }), to, tls, fcgi })) => {
+                        Some(Second::App(App { path: Some(NewPath::Whole(Text::fixed(&by))), to, tls, fcgi }))
+                    }
+                    who => who,
+                };
+                let mut sets = Vec::new();
+                for line in line.block.iter().flatten() {
+                    match (line.name(), line.words.get(1)) {
+                        ("set", Some(name)) if line.words.len() > 2 => {
+                            sets.push((self.slot(name.text.trim_matches(['{', '}'])), self.joined(&line.words[2..])));
+                        }
+                        ("pass", Some(_)) if line.words[1..].iter().all(|word| is_token(&word.text)) => {
+                            // What the visitor sends under these names never gets to the application, also if the answer has none.
+                            for word in &line.words[1..] {
+                                let name = word.text.to_ascii_lowercase();
+                                let slot = self.slot(&format!("ask.{name}"));
+                                sets.push((slot, Value::AppHeader(name).into()));
+                                own.settings.app_headers.retain(|(known, _)| !known.eq_ignore_ascii_case(&word.text));
+                                own.settings.app_headers.push((word.text.clone(), Some(Value::Slot(slot).into())));
+                            }
+                        }
+                        _ => {
+                            let fix = Fix::Line("pass Remote-User Remote-Groups".to_owned());
+                            let text = "this block says what of the answer goes on: \"pass\" with names of headers, or \"set\"";
+                            self.wrong(line.at(), text, fix);
+                        }
+                    }
+                }
+                own.ask = who.map(|who| (who, sets)).or(own.ask.take());
+            }
+            "copy" if is_off => own.copies.clear(),
+            "copy" => {
+                let without = [&words.get(words.len().wrapping_sub(2)), &words.last()].map(|word| word.map_or("", |word| &*word.text));
+                let (words, with_body) = match without {
+                    ["without", "body"] => (&words[..words.len() - 2], false),
+                    _ => (words, true),
+                };
+                own.copies.extend(self.who(line, words, head).map(|who| (who, with_body)));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn who(&mut self, line: &Line, words: &[Word], head: Option<&Head>) -> Option<Second> {
+        match words {
+            [] => self.needs(line, None, "a path of this site, or the address of an application"),
+            [path] if path.text.starts_with('/') => Some(Second::Path(self.text(path))),
+            [path, more, ..] if path.text.starts_with('/') => self.needs(line, Some(more), "nothing more behind the path"),
+            _ => self.app(line, words, head).map(Second::App),
+        }
+    }
+
+    /// Gives an application that is asked beside another one a block of its own. It is asked in the same way.
+    fn beside(&mut self, who: &Second, settings: &Settings, title: &str) -> Beside {
+        let app = match who {
+            Second::Path(path) => return Beside::Path(path.clone()),
+            Second::App(app) => app.clone(),
+        };
+        // What has to come before an answer has been done for the visitor.
+        let settings = Settings {
+            errors: Vec::new(),
+            tries: None,
+            access: Vec::new(),
+            login: None,
+            ask: None,
+            copies: Vec::new(),
+            other_methods: None,
+            internal: false,
+            limits: Vec::new(),
+            rules: None,
+            cache: Cache::default(),
+            logs: Vec::new(),
+            ..settings.clone()
+        };
+        self.config.areas += 1;
+        Beside::App(Arc::new(Area {
+            at: At::default(),
+            number: self.config.areas - 1,
+            title: format!("{title} beside"),
+            settings,
+            steps: Vec::new(),
+            answer: Answer::App(app),
+            below: Vec::new(),
+            exact: HashMap::new(),
+            starts: Vec::new(),
+            patterns: Vec::new(),
+        }))
+    }
+
     fn answer(&mut self, line: &Line, settings: &mut Settings, head: Option<&Head>) -> Option<Answer> {
         let words = &line.words[1..];
         let first = words.first();
-        let path = head.and_then(Head::path);
         match line.name() {
             "files" | "file" => {
                 let Some(root) = first else { return self.needs(line, None, "a folder") };
@@ -1996,26 +2117,7 @@ impl Loader {
                 settings.root = Some(Folder { root, skip, is_file });
                 Some(Answer::Files)
             }
-            "app" => {
-                let Some(first) = first else { return self.needs(line, None, "an address") };
-                let (to, tls, by) = self.target(line, words)?;
-                let new = match by {
-                    None => None,
-                    Some(by) if by.contains('{') => Some(NewPath::Whole(self.text(&Word { text: by, ..first.clone() }))),
-                    Some(by) => match path {
-                        Some(path) => Some(NewPath::Start { skip: path.len(), by }),
-                        None if matches!(head, Some(Head::Pattern(_) | Head::Named(_))) => {
-                            let bare = first.text.strip_suffix(&*by).unwrap_or(&first.text).to_owned();
-                            let text =
-                                "no path can stand behind the address here, because nobody knows which part of a pattern it replaces";
-                            self.wrong(first.at, text, Fix::Here(bare));
-                            return None;
-                        }
-                        None => Some(NewPath::Start { skip: 1, by }),
-                    },
-                };
-                Some(Answer::App(App { to, tls, path: new, fcgi: None }))
-            }
+            "app" => self.app(line, words, head).map(Answer::App),
             "php" | "fastcgi" => {
                 if words.is_empty() {
                     return self.needs(line, None, "an address or a socket");
@@ -2126,7 +2228,7 @@ impl Loader {
                 let area = (!others.is_empty()).then(|| {
                     let base = Base { steps: Vec::new(), ..own.clone() };
                     let head = Head::Named(String::new());
-                    Arc::new(Area { at: line.at(), ..self.area(&others, &base, title, Some(&head), draft) })
+                    Arc::new(Area { at: line.at(), ..self.area(&others, &base, title, Some(&head), draft).0 })
                 });
                 Some(Step::If(Box::new(If { test, steps, area })))
             }
@@ -2507,6 +2609,65 @@ mod tests {
         assert!(find("/index.php").answer.fcgi().is_some_and(|fcgi| fcgi.is_checked && !fcgi.keeps));
         assert!(find("/blog/x.php/y").answer.fcgi().is_some());
         assert!(matches!(find("/").settings.tries, Some((_, Otherwise::Path(_)))));
+    }
+
+    #[test]
+    fn blocks_have_the_rules_of_shorter_paths() {
+        let text =
+            "rules on\nexample.com {\n rules on /own.conf\n app 127.0.0.1:1\n /a/* {\n rules on /a.conf\n }\n /a/b/* app 127.0.0.1:2\n}";
+        let config = good(text);
+        let files = |path: &str| {
+            let rules = config.sites[0].find(path.as_bytes()).settings.rules.unwrap();
+            config.rules[rules].files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!([files("/"), files("/a/x"), files("/a/b/x")], [["/own.conf"], ["/a.conf"], ["/a.conf"]]);
+    }
+
+    #[test]
+    fn headers_of_an_answer_replace_those_of_the_visitor() {
+        let text = "example.com {\n app-header Remote-User nobody\n ask 127.0.0.1:9/verify { pass Remote-User X-Role }\n app 127.0.0.1:1
+            /open/* {\n ask off\n }\n}";
+        let config = good(text);
+        for path in ["/", "/open/x"] {
+            let settings = &config.sites[0].find(path.as_bytes()).settings;
+            let own =
+                |name: &str| settings.app_headers.iter().filter(|(own, _)| own == name).map(|(_, text)| text.clone()).collect::<Vec<_>>();
+            let slot = |name: &str| config.slots.iter().position(|slot| slot == name).unwrap();
+            assert_eq!(own("Remote-User"), [Some(Value::Slot(slot("ask.remote-user")).into())], "{path}");
+            assert_eq!(own("X-Role"), [Some(Value::Slot(slot("ask.x-role")).into())], "{path}");
+        }
+        let ask = config.sites[0].area.settings.ask.as_ref().unwrap();
+        let Beside::App(asked) = &ask.who else { panic!() };
+        assert!(asked.settings.app_headers.iter().any(|(name, text)| name == "Remote-User" && text.is_none()));
+        assert_eq!(
+            ask.sets.iter().map(|(_, text)| text.clone()).collect::<Vec<_>>(),
+            ["remote-user", "x-role"].map(|name| { Text::from(Value::AppHeader(name.to_owned())) })
+        );
+    }
+
+    #[test]
+    fn a_second_one_is_asked_like_the_application() {
+        let text =
+            "example.com {\n ask 127.0.0.1:9/verify { set {who} {app.header.x-user} }\n copy 127.0.0.1:4000 without body\n app 127.0.0.1:1
+            app-header X-Who {who}\n /open/* {\n ask off\n copy /second\n }\n /none/* {\n ask /check\n copy off\n }\n}";
+        let config = good(text);
+        let whom = |who: &Beside| match who {
+            Beside::Path(path) => path.as_fixed().unwrap().to_owned(),
+            Beside::App(area) => {
+                let Answer::App(app) = &area.answer else { panic!() };
+                assert!(area.settings.app_headers.iter().any(|(name, _)| name == "X-Who") && area.settings.ask.is_none());
+                let path = if let Some(NewPath::Whole(path)) = &app.path { path.as_fixed().unwrap() } else { "" };
+                format!("{}{path}", config.groups[if let To::Group(number) = app.to { number } else { 9 }].name)
+            }
+        };
+        let all = |path: &str| {
+            let settings = &config.sites[0].find(path.as_bytes()).settings;
+            let copies = settings.copies.iter().map(|copy| format!("{} {}", whom(&copy.who), copy.with_body));
+            (settings.ask.as_ref().map(|ask| whom(&ask.who)), copies.collect::<Vec<_>>().join(", "))
+        };
+        assert_eq!(all("/"), (Some("127.0.0.1:9/verify".to_owned()), "127.0.0.1:4000 false".to_owned()));
+        assert_eq!(all("/open/x"), (None, "127.0.0.1:4000 false, /second true".to_owned()));
+        assert_eq!(all("/none/x"), (Some("/check".to_owned()), String::new()));
     }
 
     #[test]

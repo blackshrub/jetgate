@@ -4,12 +4,13 @@ use crate::{
     known::{Known, clean, encode},
 };
 use config::{
-    model::{Access, Answer, App, Area, Kind, NewStatus, Otherwise, Respond, Settings, Step, Test, Then},
+    model::{Access, Answer, App, Area, Ask, Beside, Kind, NewPath, NewStatus, Otherwise, Respond, Settings, Step, Test, Then, To},
     value::{Piece, Text, Value},
 };
 use std::{
     io::Write,
     net::{IpAddr, SocketAddr},
+    ptr,
     rc::Rc,
     sync::Arc,
 };
@@ -29,6 +30,8 @@ pub enum Next<'s> {
     Say(u16, &'static str, Vec<u8>),
     /// The visitor has to go to this address.
     Move(u16, Vec<u8>),
+    /// Somebody else has to say first whether it may pass.
+    Ask(&'s Ask),
     /// An error, for which there may be a page.
     Refuse(u16),
     /// The connection ends without a word.
@@ -201,23 +204,66 @@ fn holds(known: &mut Known, test: &Test) -> bool {
     }
 }
 
-/// Whether the visitor may come in here.
-fn allowed<'s>(known: &Known<'s>) -> Option<Next<'s>> {
-    let settings = &known.area.settings;
+/// Whether the visitor may come in here. Notes who has to be asked about it.
+fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
+    let settings: &'s Settings = &known.area.settings;
     if settings.internal && !known.is_inside {
         return Some(Next::Refuse(404));
     }
-    let lets_in = |access: &Access| {
+    known.question = None;
+    if known.is_beside {
+        return None;
+    }
+    // What the first rule says that fits, if there is one.
+    let says = |access: &Access| {
         let rule = access.iter().find(|(_, net)| net.is_none_or(|net| net.holds(known.client.ip())));
-        rule.is_none_or(|&(allow, _)| allow)
+        rule.map(|&(allow, _)| allow)
     };
     let method = known.method();
     let is_listed = |methods: &Vec<String>| methods.iter().any(|one| one.as_bytes() == method || one == "GET" && method == b"HEAD");
     let others = settings.other_methods.as_ref().filter(|(methods, _)| !is_listed(methods));
-    if !lets_in(&settings.access) || others.is_some_and(|(_, access)| !lets_in(access)) {
+    if others.is_some_and(|(_, access)| says(access) == Some(false)) {
         return Some(Next::Refuse(403));
     }
+    let said = says(&settings.access);
+    // Everybody may see the page for an error, but not with a site like nginx.
+    let ask = settings.ask.as_ref().filter(|ask| ask.is_short || !known.is_page);
+    if said == Some(false) && !(settings.any && ask.is_some()) {
+        return Some(Next::Refuse(403));
+    }
+    let is_enough = settings.any && said == Some(true);
+    known.question = ask.filter(|ask| !is_enough && !known.agreed.is_some_and(|agreed| is_same(agreed, ask)));
     None
+}
+
+/// Whether it is the same question, so that the answer is known. A request that goes from one block to another is asked about once then.
+fn is_same(one: &Ask, other: &Ask) -> bool {
+    /// Whether a text says the same for all of a request, also when its path has changed on the way.
+    fn is_steady(text: &Text) -> bool {
+        text.values().all(|value| {
+            use Value::{
+                Client, Cookie, ForwardedFor, FrontAddress, FrontPort, Header, Host, Id, Method, Peer, Protocol, Scheme, Site, Uri,
+            };
+            let is_of_visitor = matches!(value, Client | Peer | ForwardedFor | FrontAddress | FrontPort);
+            is_of_visitor || matches!(value, Header(_) | Cookie(_) | Host | Uri | Method | Scheme | Protocol | Id | Site)
+        })
+    }
+    if ptr::eq(one, other) {
+        return true;
+    }
+    let is_same_one = match (&one.who, &other.who) {
+        (Beside::Path(one), Beside::Path(other)) => one == other && is_steady(one),
+        (Beside::App(one), Beside::App(other)) => {
+            let (Answer::App(app), Answer::App(other_app)) = (&one.answer, &other.answer) else { return false };
+            let path = if let Some(NewPath::Whole(path)) = &app.path { is_steady(path) } else { false };
+            let to = if let To::Text(to) = &app.to { is_steady(to) } else { true };
+            let (headers, others) = (&one.settings.app_headers, &other.settings.app_headers);
+            let are_steady = headers.iter().filter_map(|(_, text)| text.as_ref()).all(is_steady);
+            path && to && are_steady && app.to == other_app.to && app.path == other_app.path && headers == others
+        }
+        _ => false,
+    };
+    is_same_one && one.sets == other.sets
 }
 
 /// Finds the block for another path, and what it answers.
@@ -240,7 +286,15 @@ fn named<'s>(known: &mut Known<'s>, name: &str) -> Next<'s> {
 
 /// What the block answers.
 pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
+    known.copies = &[];
+    if let Some(ask) = known.question.take() {
+        return Next::Ask(ask);
+    }
     let area: &'s Area = known.area;
+    let is_passed_on = !matches!(area.answer, Answer::Respond(_)) && !known.is_beside && !known.is_copied && !known.is_page;
+    if is_passed_on {
+        known.copies = &area.settings.copies;
+    }
     let Some((tries, otherwise)) = &area.settings.tries else { return by(known, &area.answer) };
     for text in tries {
         let path = known.filled(text);
@@ -395,6 +449,10 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         return None;
     }
     (known.is_page, known.status) = (true, status);
+    if known.is_beside {
+        // Only the number counts.
+        return None;
+    }
     let settings = &known.area.settings;
     let Some(page) = settings.errors.iter().find(|page| page.statuses.contains(&status)) else {
         // A folder may have a page of its own for it, as `404.html`.

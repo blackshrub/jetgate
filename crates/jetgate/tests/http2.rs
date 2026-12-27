@@ -1,14 +1,14 @@
 //! Checks what visitors see who speak HTTP/2. The client writes and reads every frame itself.
 mod common;
 
-use common::*;
+use common::{origin::*, *};
 use protocols::http2::hpack::{Decoder, Encoder};
 use std::{
     collections::HashMap,
     io::{BufReader, Read, Write},
     net::TcpStream,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const DATA: u8 = 0;
@@ -471,6 +471,42 @@ fn pages_from_the_cache_come_over_http2_too() {
     // Something else on this machine may ask it too.
     let count = |path: &str| application.seen.lock().unwrap().iter().filter(|head| head.contains(&format!(" {path} "))).count();
     sizes.iter().for_each(|(path, _)| assert_eq!(count(path), 1, "{path}"));
+}
+
+#[test]
+fn others_are_asked_and_get_copies_over_http2_too() {
+    let gate = Origin::new(|head, _, stream| {
+        if head.contains("x-key: yes") {
+            return reply(stream, 200, "Remote-User: alice\r\nSet-Cookie: fresh=1\r\n", b"");
+        }
+        reply(stream, 401, "Content-Type: text/html\r\nSet-Cookie: seen=1\r\n", b"<h1>Who are you?</h1>");
+    });
+    let (house, second) = [0; 2].map(|_| Origin::new(|head, _, stream| reply(stream, 200, "", target(head).as_bytes()))).into();
+    let site = format!("copy {}\nask {}/verify {{ pass Remote-User }}\napp {}", second.address, gate.address, house.address);
+    let server = Server::answering(&site, None);
+    let mut client = Client::new(&server);
+    let sent = String::from_utf8_lossy(&body(200_000)).into_owned();
+    for more in [&[("x-key", "yes"), ("content-type", "text/plain")][..], &[("x-key", "yes"), ("expect", "100-continue")]] {
+        let stream = client.ask("POST", "/a", more, false);
+        client.send(stream, sent.as_bytes());
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), answer.field("set-cookie"), &answer.body[..]), ("200", "fresh=1", &b"/a"[..]));
+    }
+    let start = Instant::now();
+    while second.count("/a") < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(2));
+    }
+    for head in house.asked("/a").iter().chain(&second.asked("/a")) {
+        assert!(head.contains("\r\nRemote-User: alice\r\n") && head.ends_with(&sent), "{}", &head[..500]);
+    }
+    let streams = ["GET", "HEAD", "POST"].map(|method| client.ask(method, "/b", &[], true));
+    for (stream, says) in streams.into_iter().zip([&b"<h1>Who are you?</h1>"[..], b"", b"<h1>Who are you?</h1>"]) {
+        let answer = client.answer(stream);
+        assert_eq!((answer.status(), answer.field("content-length"), answer.field("set-cookie")), ("401", "21", "seen=1"));
+        assert_eq!(answer.body, says);
+    }
+    assert_eq!((house.count("/b"), second.count("/b")), (0, 0));
 }
 
 #[test]

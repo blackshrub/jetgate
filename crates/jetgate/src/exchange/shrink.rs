@@ -95,7 +95,7 @@ impl Sender {
 pub async fn send_smaller(client: &mut Client<'_>, known: &mut Known<'_>, whole: Whole, mut sender: Sender) -> io::Result<()> {
     let length = whole.length();
     if length <= LONGEST {
-        let mut head = sender.head.take().unwrap_or_else(Text::new);
+        let mut head = sender.head.take().unwrap_or_default();
         if let Some((coding, form)) = form_of(known, &whole, sender.codings).await? {
             let size = (*form).as_ref().len();
             sender.tell(known, &mut head, Some(coding), Some(size as u64));

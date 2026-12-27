@@ -1,0 +1,279 @@
+//! Requests of the server's own that go out beside that of a visitor: the question whether it may pass, and copies of it.
+use super::{Client, MOST_HELD, Plan, answer, fault, hold_body, without};
+use crate::{
+    http::{self, Body, write_field},
+    known::{CONDITIONS, Carried, Known, Visitor},
+    part::{Part, Text},
+    reuse::Reused,
+    route::{self, Next},
+    runtime::here,
+    setup::Setup,
+};
+use config::{
+    model::{Answer, App, Area, Ask, Beside, CopyTo, To},
+    value::Value,
+};
+use std::{
+    cell::Cell,
+    io::{self, ErrorKind, Write},
+    mem, ptr,
+    rc::Rc,
+    sync::Arc,
+};
+
+/// So much of an answer waits until it is clear who gets it.
+const MOST_ASIDE: usize = 1 << 20;
+/// So many copies may be on their way in each worker, with so many bytes. A second application that is slow must not take up the memory.
+const MOST_COPIES: usize = 1000;
+const MOST_BYTES: usize = MOST_HELD as usize;
+/// The places of the lines in a head are only counted so far.
+const LONGEST_HEAD: usize = 64_000;
+
+/// What is said about a body.
+const ABOUT_BODIES: [&str; 3] = ["content-length", "transfer-encoding", "expect"];
+/// In these, somebody who is asked learns what the visitor wants. Nobody else may say so.
+const ABOUT_REQUESTS: [&str; 4] = ["x-forwarded-method", "x-forwarded-uri", "x-original-method", "x-original-url"];
+
+fn has(names: &[&str], name: &[u8]) -> bool {
+    names.iter().any(|one| one.as_bytes().eq_ignore_ascii_case(name))
+}
+
+/// A request like that of the visitor, up to the empty line, without some of its headers.
+fn like(known: &Known, method: &[u8], is_left_out: impl Fn(&[u8]) -> bool) -> Text {
+    let mut head = Text::new();
+    [method, b" ", known.target(), b" ", known.protocol(), b"\r\n"].iter().for_each(|part| head.extend_from_slice(part));
+    http::lines(known.lines()).filter(|(name, _)| !is_left_out(name)).for_each(|(name, value)| write_field(name, value, &mut head));
+    head
+}
+
+/// The application of a block that was made for it.
+fn application<'s>(known: &mut Known<'s>, area: &'s Area) -> Next<'s> {
+    known.area = area;
+    if let Answer::App(app) = &area.answer { Next::Forward(app) } else { Next::Refuse(404) }
+}
+
+/// An answer that waits until it is clear who gets it.
+#[derive(Default)]
+pub struct Aside {
+    head: Text,
+    body: Vec<u8>,
+}
+
+impl Aside {
+    pub fn answer(&mut self, head: Text, first: &[u8]) -> io::Result<()> {
+        self.head = head;
+        self.send(first)
+    }
+
+    pub fn send(&mut self, part: &[u8]) -> io::Result<()> {
+        // With a yes, nobody reads what else was said.
+        if self.head.get(9) == Some(&b'2') {
+            return Ok(());
+        }
+        if self.body.len() + part.len() > MOST_ASIDE {
+            return Err(ErrorKind::OutOfMemory.into());
+        }
+        self.body.extend_from_slice(part);
+        Ok(())
+    }
+}
+
+/// Asks whether a request may pass. Returns what is done then, or nothing if the visitor has the answer of the one who was asked.
+pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s Ask) -> io::Result<Option<Next<'s>>> {
+    let known = &plan.known;
+    let own = if question.is_short { &[][..] } else { &ABOUT_REQUESTS };
+    let mut head = like(known, b"GET", |name| has(&ABOUT_BODIES, name) || has(&CONDITIONS, name) || has(own, name));
+    if !question.is_short {
+        let mut url = Vec::new();
+        known.value(&Value::Scheme, &mut url);
+        url.extend_from_slice(b"://");
+        url.extend_from_slice(known.header(b"host").next().unwrap_or_default());
+        url.extend_from_slice(known.target());
+        for (name, value) in ABOUT_REQUESTS.iter().zip([known.method(), known.target(), known.method(), &url]) {
+            write_field(name.as_bytes(), value, &mut head);
+        }
+    }
+    head.extend_from_slice(b"\r\n");
+    let mut asked = Plan::new(Known::nothing(known.setup, known.visitor, known.site), Next::Drop);
+    let mut fields = http::Fields::new();
+    match http::request_again(&head, &mut fields).filter(|_| head.len() < LONGEST_HEAD) {
+        Some(r) => asked.known.read(&r),
+        None => return Ok(Some(Next::Refuse(431))),
+    };
+    asked.known.carry_on(known.carried());
+    asked.next = match &question.who {
+        Beside::Path(path) => {
+            let mut target = known.filled(path);
+            if !target.contains(&b'?') {
+                // What the visitor has asked for stands elsewhere.
+                target.push(b'?');
+            }
+            asked.known.go_to(&target);
+            route::go(&mut asked.known)
+        }
+        Beside::App(area) => application(&mut asked.known, area),
+    };
+    let mut aside = Aside::default();
+    let mut listener = if question.is_short { Client::Nobody } else { Client::Aside(&mut aside) };
+    let result = answer(&mut listener, &mut asked).await;
+    let (known, asked) = (&mut plan.known, &mut asked.known);
+    known.learn(asked);
+    for (slot, text) in &question.sets {
+        known.set(*slot, asked.filled(text));
+    }
+    let status = if result.is_ok() { asked.status } else { 502 };
+    let is_yes = matches!(status, 200..=299);
+    // If the site has a page of its own for this, as a login has, the visitor gets that one.
+    let has_page = known.area.settings.errors.iter().any(|page| page.statuses.contains(&status));
+    let is_said = result.is_ok() && !question.is_short && !is_yes && !has_page && (status < 400 || !aside.body.is_empty());
+    let keep = |names: &[&str], lines: &mut Vec<u8>| {
+        let wanted = http::lines(&asked.answer_lines).filter(|(name, _)| has(names, name));
+        wanted.for_each(|(name, value)| write_field(name, value, lines));
+    };
+    if !question.is_short && !is_said {
+        // It may want to know the visitor again, or for longer.
+        keep(&["set-cookie"], &mut known.cookies);
+    }
+    if is_yes {
+        known.agreed = Some(question);
+        return Ok(Some(route::answer(known)));
+    }
+    let is_no = matches!(status, 401 | 403);
+    // If nobody has answered, the log says why already.
+    let is_answer = asked.reply.status != 0 || asked.reply.member.is_none();
+    if !is_no && (question.is_short || status >= 400) && is_answer {
+        let why = match &result {
+            Ok(()) => format!("it answered with {status}. A yes is 200 to 299, and a no is 401 or 403"),
+            Err(e) if e.kind() == ErrorKind::OutOfMemory => "its answer is larger than 1 MB".to_owned(),
+            Err(e) => format!("its answer has ended too early: {e}"),
+        };
+        fault::say(format!("{}: asked whether a request may pass, {why}", name(known, &question.who)), known);
+    }
+    if !is_said {
+        // The visitor learns how to show who it is.
+        keep(&["www-authenticate"], &mut known.extra);
+        return Ok(Some(Next::Refuse(if question.is_short && !is_no { 500 } else { status })));
+    }
+    let Aside { mut head, body } = aside;
+    known.status = status;
+    without(&mut head, b"content-length");
+    let _ = write!(head, "content-length: {}\r\n", body.len());
+    let length = Body::Length(body.len() as u64);
+    let part = if known.is_head() { Part::EMPTY } else { Text::from(body).into() };
+    client.answer(head, length, part, true).await?;
+    Ok(None)
+}
+
+/// Counts a copy that is on its way, with the bytes of its body.
+struct Room(usize);
+
+thread_local!(static TAKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) });
+
+impl Room {
+    fn take(bytes: usize) -> Option<Self> {
+        let (copies, all) = TAKEN.get();
+        (copies < MOST_COPIES && all + bytes <= MOST_BYTES).then(|| {
+            TAKEN.set((copies + 1, all + bytes));
+            Self(bytes)
+        })
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let (copies, all) = TAKEN.get();
+        TAKEN.set((copies - 1, all - self.0));
+    }
+}
+
+/// Where a copy goes.
+enum Whom {
+    Path(Vec<u8>),
+    App(Arc<Area>),
+}
+
+/// Sends copies of a request to all who want one. Nobody waits for them. Returns what is to be done instead if the request is not as it
+/// should be.
+pub async fn copy<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, copies: &'s [CopyTo]) -> io::Result<Option<Next<'s>>> {
+    let has_body = plan.body != Body::NONE && !plan.known.gets;
+    let mut is_whole = plan.body == Body::Length(plan.held.len() as u64);
+    let is_small = !matches!(plan.body, Body::Length(length) if length > MOST_HELD);
+    if has_body && !is_whole && is_small && copies.iter().any(|copy| copy.with_body) {
+        match Reused::new(hold_body(client, plan)).await? {
+            Ok(is_all) => is_whole = is_all,
+            Err(status) => return Ok(Some(Next::Refuse(status))),
+        }
+    }
+    let known = &plan.known;
+    let body: Option<Rc<Vec<u8>>> = (has_body && is_whole).then(|| Rc::new(plan.held.to_vec()));
+    let site = known.setup.config().sites.iter().position(|site| ptr::eq(site, known.site)).unwrap_or(0);
+    for copy in copies {
+        let body = if copy.with_body { body.clone() } else { None };
+        let room = Room::take(body.as_ref().map_or(0, |body| body.len()));
+        let why = match &room {
+            _ if copy.with_body && has_body && !is_whole => {
+                Some("its body is larger than 64 MB. To send copies without bodies, write: without body")
+            }
+            None => Some("too many others are still on their way, so the second application does not keep up"),
+            Some(_) => None,
+        };
+        if let (Some(room), None) = (room, why) {
+            let head = like(known, known.method(), |name| has(&ABOUT_BODIES, name));
+            let whom = match &copy.who {
+                Beside::Path(path) => Whom::Path(known.filled(path)),
+                Beside::App(area) => Whom::App(area.clone()),
+            };
+            here().spawn(send(known.setup.clone(), known.visitor.clone(), site, head, known.carried(), whom, body, room));
+        } else if let Some(why) = why {
+            fault::say(format!("{}: a copy for it was left out: {why}", name(known, &copy.who)), known);
+        }
+    }
+    Ok(None)
+}
+
+/// The path or the address as it was written.
+fn name(known: &Known, who: &Beside) -> String {
+    let text = match who {
+        Beside::Path(path) => path,
+        Beside::App(area) => match &area.answer {
+            Answer::App(App { to: To::Group(number), .. }) => return known.setup.config().groups[*number].name.clone(),
+            Answer::App(App { to: To::Text(text), .. }) => text,
+            _ => return String::new(),
+        },
+    };
+    String::from_utf8_lossy(&known.filled(text)).into_owned()
+}
+
+#[expect(clippy::too_many_arguments, reason = "the request that it is a copy of may be over before this one is")]
+async fn send(
+    setup: Rc<Setup>,
+    visitor: Visitor,
+    site: usize,
+    mut head: Text,
+    carried: Carried,
+    whom: Whom,
+    body: Option<Rc<Vec<u8>>>,
+    _room: Room,
+) {
+    head.extend_from_slice(b"\r\n");
+    let mut plan = Plan::new(Known::nothing(&setup, &visitor, &setup.config().sites[site]), Next::Drop);
+    let mut fields = http::Fields::new();
+    let Some(r) = http::request_again(&head, &mut fields) else { return };
+    plan.known.read(&r);
+    plan.known.carry_on(carried);
+    if let Some(body) = body {
+        let length = body.len();
+        // The head does not say how long it is any more.
+        (plan.body, plan.in_chunks, plan.held) = (Body::Length(length as u64), true, Part::shared(body, 0, length));
+    }
+    plan.next = match &whom {
+        Whom::Path(target) => {
+            plan.known.go_to(target);
+            route::go(&mut plan.known)
+        }
+        Whom::App(area) => application(&mut plan.known, area),
+    };
+    // What goes wrong with the second application is in the log already, and nobody else is told.
+    let _ = answer(&mut Client::Nobody, &mut plan).await;
+    mem::drop(plan);
+}

@@ -629,7 +629,6 @@ const MISSING: &[(&str, &str)] = &[
     ("internal_redirect", "write a \"rewrite\" instead"),
     ("limit_zone", "this old line is called limit_conn_zone now"),
     ("mail", "mail is not passed on"),
-    ("mirror", "requests are not copied to a second application"),
     ("modern_browser", "write a \"map\" with {header.user-agent} instead"),
     ("modern_browser_value", "write a \"map\" with {header.user-agent} instead"),
     ("ntlm", "connections of the application are shared by all visitors"),
@@ -1516,16 +1515,7 @@ impl Translator<'_> {
             "limit_req_dry_run" | "limit_conn_dry_run" => {}
             "valid_referers" => self.referers(line, out),
             "limit_rate_after" => self.note(line.at(), "the speed is limited from the first byte on"),
-            "allow" | "deny" if once("access") => {
-                let lines = level.here(&["allow", "deny"]);
-                out.extend(lines.iter().map(|line| make(line, line.name(), line.words[1..].to_vec())));
-                // Others may come in unless something keeps them out. Here it is the other way round once some are let in.
-                let is_open =
-                    lines.iter().any(|line| line.name() == "allow") && lines.last().is_some_and(|line| line.words[1].text != "all");
-                if is_open {
-                    out.push(make(line, "allow", vec![own("all")]));
-                }
-            }
+            "allow" | "deny" if once("access") => out.extend(access(level)),
             "auth_basic" | "auth_basic_user_file" if once("login") => {
                 match (level.word("auth_basic").filter(|realm| realm.text != "off"), level.word("auth_basic_user_file")) {
                     (Some(realm), Some(file)) => {
@@ -1549,14 +1539,24 @@ impl Translator<'_> {
                 out.push(Line { block: Some(sets).filter(|sets| !sets.is_empty()), ..make(line, "ask", vec![path]) });
             }
             "satisfy" => out.push(make(line, "need", vec![first.clone()])),
+            "mirror" | "mirror_request_body" if once("copy") => {
+                if level.has_above(&["mirror"]) {
+                    out.push(make(line, "copy", vec![own("off")]));
+                }
+                let has_body = level.one("mirror_request_body").is_none_or(|line| line.words.get(1).is_some_and(|word| word.text == "on"));
+                for path in level.list(&["mirror"]).iter().filter_map(|line| line.words.get(1)).filter(|path| path.text != "off") {
+                    let mut words = vec![self.fill(path)];
+                    words.extend(["without", "body"].map(own).into_iter().filter(|_| !has_body));
+                    out.push(make(line, "copy", words));
+                }
+            }
             "limit_except" => {
                 let block = line.block.as_deref().unwrap_or_default();
                 let inner = Level { up: None, lines: block };
-                let rules = inner.here(&["allow", "deny"]).iter().map(|line| make(line, line.name(), line.words[1..].to_vec())).collect();
                 if let Some(line) = block.iter().find(|line| !matches!(line.name(), "allow" | "deny")) {
                     self.wrong(line.at(), format!("jetgate cannot do \"{}\" in \"limit_except\" yet", line.name()), Fix::Skip);
                 }
-                out.push(Line { block: Some(rules), ..make(line, "except", line.words[1..].to_vec()) });
+                out.push(Line { block: Some(access(&inner)), ..make(line, "except", line.words[1..].to_vec()) });
             }
             "limit_req" | "limit_conn" if once("limits") => self.limits(level, line, out),
             "limit_req_status" | "limit_conn_status" if once("limit status") => out.push(make(line, "limit-status", vec![first.clone()])),
@@ -2083,6 +2083,18 @@ impl Translator<'_> {
 /// Lines that say who answers.
 const ANSWERS: &[&str] = &["return", "proxy_pass", "fastcgi_pass", "stub_status", "api", "prometheus"];
 
+/// Who may come in on this level.
+fn access(level: &Level) -> Vec<Line> {
+    let lines = level.here(&["allow", "deny"]);
+    let mut rules: Vec<Line> = lines.iter().map(|line| make(line, line.name(), line.words[1..].to_vec())).collect();
+    // Others may come in unless something keeps them out. Here it is the other way round once some are let in.
+    let is_open = lines.iter().any(|line| line.name() == "allow");
+    if let Some(last) = lines.last().filter(|line| is_open && line.words[1].text != "all") {
+        rules.push(make(last, "allow", vec![word(&last.words[0], "all")]));
+    }
+    rules
+}
+
 /// Lines that were read together with another one.
 fn is_done_with(name: &str) -> bool {
     [
@@ -2120,6 +2132,7 @@ fn is_done_with(name: &str) -> bool {
         "ssl_verify",
         "ssl_trusted_certificate",
         "ssl_name",
+        "mirror",
         "mirror_request_body",
         "sub_filter_once",
         "sub_filter_types",
@@ -2889,11 +2902,36 @@ mod tests {
     }
 
     #[test]
+    fn copies_go_where_the_closest_lines_say() {
+        let (new, config) = good(
+            "server { server_name x.test; mirror /one; mirror /two; proxy_pass_header X;
+                location / { proxy_pass http://127.0.0.1:1; }
+                location /own { mirror /three; mirror_request_body off; proxy_pass http://127.0.0.1:1; }
+                location /short { mirror_request_body off; proxy_pass http://127.0.0.1:1; }
+                location /none { mirror off; proxy_pass http://127.0.0.1:1; }
+                location = /one { internal; proxy_pass http://127.0.0.1:2/new/; proxy_pass_request_body on; }
+            }",
+        );
+        let copies = |path: &str| {
+            let all = &config.sites[0].find(path.as_bytes()).settings.copies;
+            let all = all.iter().map(|copy| match &copy.who {
+                crate::model::Beside::Path(path) => format!("{} {}", path.as_fixed().unwrap(), copy.with_body),
+                crate::model::Beside::App(_) => panic!("{new}"),
+            });
+            all.collect::<Vec<_>>().join(", ")
+        };
+        assert_eq!(
+            [copies("/"), copies("/own"), copies("/short"), copies("/none")],
+            ["/one true, /two true", "/three false", "/one false, /two false", ""]
+        );
+    }
+
+    #[test]
     fn what_cannot_be_done_is_said_in_plain_words() {
         let (_, problems, notes) = say(r#"server {
                 server_name x.test;
                 sendfile on;
-                mirror /copy;
+                random_index on;
                 valid_referers none server_names *.friend.test;
                 if ($invalid_referer) { return 403; }
                 proxy_pas http://127.0.0.1;

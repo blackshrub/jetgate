@@ -10,7 +10,7 @@ use crate::{
     told::Told,
 };
 use config::{
-    model::{Area, Folder, Map, Settings, Site},
+    model::{Area, Ask, CopyTo, Folder, Map, Settings, Site},
     pattern::Pattern,
     value::{Piece, Text, Value},
 };
@@ -18,6 +18,7 @@ use std::{
     cell::Cell,
     hash::{BuildHasher, Hasher, RandomState},
     io::Write,
+    mem,
     net::{IpAddr, SocketAddr},
     rc::Rc,
 };
@@ -127,6 +128,16 @@ pub struct Known<'s> {
     /// Header lines that belong to the answer, whoever gives it.
     pub extra: Vec<u8>,
     pub reply: Reply,
+    /// It is a request of the server's own that goes out beside that of a visitor, who has been let in already or is asked about.
+    pub is_beside: bool,
+    /// Who has to say first whether it may pass, and who has said so already.
+    pub question: Option<&'s Ask>,
+    pub agreed: Option<&'s Ask>,
+    /// Cookies that it has for the visitor, whatever the answer is.
+    pub cookies: Vec<u8>,
+    /// Who gets a copy of it, and whether they have it already.
+    pub copies: &'s [CopyTo],
+    pub is_copied: bool,
     /// What the store of pages has done for it, in the words that nginx uses.
     pub cache: &'static str,
     depth: Cell<u8>,
@@ -237,7 +248,48 @@ pub fn host(name: &[u8]) -> Vec<u8> {
     bare(name).to_ascii_lowercase()
 }
 
+/// What a request that goes out beside another one knows from it.
+pub struct Carried {
+    client: SocketAddr,
+    began: u64,
+    id: u128,
+    slots: Vec<Vec<u8>>,
+    user: Vec<u8>,
+    path: Option<Vec<u8>>,
+    query: Option<Vec<u8>>,
+    is_rewritten: bool,
+    is_final: bool,
+}
+
 impl<'s> Known<'s> {
+    /// What a request beside this one has to know.
+    pub fn carried(&self) -> Carried {
+        Carried {
+            client: self.client,
+            began: self.began,
+            id: self.id(),
+            slots: self.slots.clone(),
+            user: self.user.clone(),
+            path: self.path.clone(),
+            query: self.query.clone(),
+            is_rewritten: self.is_rewritten,
+            is_final: self.is_final,
+        }
+    }
+
+    /// Makes this the request that goes out beside another one.
+    pub fn carry_on(&mut self, from: Carried) {
+        (self.is_beside, self.is_inside) = (true, true);
+        (self.client, self.began, self.slots, self.user) = (from.client, from.began, from.slots, from.user);
+        (self.path, self.query, self.is_rewritten, self.is_final) = (from.path, from.query, from.is_rewritten, from.is_final);
+        self.id.set(from.id);
+    }
+
+    /// Takes over the values that were set for a request beside this one.
+    pub fn learn(&mut self, beside: &mut Self) {
+        mem::swap(&mut self.slots, &mut beside.slots);
+    }
+
     /// A request of which nothing can be read.
     pub fn nothing(setup: &'s Rc<Setup>, visitor: &'s Visitor, site: &'s Site) -> Self {
         let mut head = Bytes::new();
@@ -276,6 +328,12 @@ impl<'s> Known<'s> {
             answer_lines: Vec::new(),
             extra: Vec::new(),
             reply: Reply::default(),
+            is_beside: false,
+            question: None,
+            agreed: None,
+            cookies: Vec::new(),
+            copies: &[],
+            is_copied: false,
             cache: "",
             depth: Cell::new(0),
         }

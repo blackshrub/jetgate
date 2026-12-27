@@ -21,8 +21,8 @@ Everything that jetgate does for other applications holds for PHP too: the firew
   never hears of it. In nginx this takes a line that many copies on the web leave out.
 - **A new release counts at once.** If the folder is a link, as Deployer and Capistrano set it, jetgate gives PHP the folder behind the
   link. OPcache then sees a new path for each release, and nobody has to restart PHP-FPM.
-- **The error log is complete.** What a script writes to its log comes to the log of jetgate with the request in front of it, and a
-  request without an answer says why:
+- **The log says which request it was.** As long as PHP has no `error_log` of its own, what a script complains about comes to the log of
+  jetgate, with the request in front of it. A request without an answer says why:
 
   ```text
   php: GET example.com/shop/7: PHP Warning:  Undefined variable $price in /var/www/example/public/shop.php on line 12

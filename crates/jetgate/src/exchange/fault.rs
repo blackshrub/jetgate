@@ -69,28 +69,33 @@ impl Fault {
 
     /// Writes down why, with the request that has shown it.
     pub fn log(&self, known: &Known) {
-        /// Until when a line is not written again, and how often it would have been.
-        static SAID: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Mutex::default);
         let Some(member) = known.reply.member.as_ref().filter(|_| !self.why.is_empty()) else { return };
         let is_misled = self.why == CLOSED && known.area.fcgi().is_none() && is_like_php(&member.name);
         let hint = if is_misled { ". PHP-FPM does so if it is asked in HTTP: write \"php\" instead of \"app\"" } else { "" };
-        let (line, now) = (format!("{}: {}{hint}", member.name, self.why), clock::now());
-        let more = {
-            let mut all = SAID.lock().unwrap_or_else(PoisonError::into_inner);
-            if all.len() >= MOST {
-                all.clear();
-            }
-            let (until, more) = all.entry(line.clone()).or_default();
-            if now < *until {
-                *more += 1;
-                return;
-            }
-            *until = now + PAUSE;
-            mem::take(more)
-        };
-        let more = if more > 0 { format!(", and {more} more since the last time") } else { String::new() };
-        eprintln!("{line} ({}{more})", fastcgi::log_line(&known.asked()));
+        say(format!("{}: {}{hint}", member.name, self.why), known);
     }
+}
+
+/// Writes a line into the log, with the request that it is about. The same one comes once a minute at most.
+pub fn say(line: String, known: &Known) {
+    /// Until when a line is not written again, and how often it would have been.
+    static SAID: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Mutex::default);
+    let now = clock::now();
+    let more = {
+        let mut all = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+        if all.len() >= MOST {
+            all.clear();
+        }
+        let (until, more) = all.entry(line.clone()).or_default();
+        if now < *until {
+            *more += 1;
+            return;
+        }
+        *until = now + PAUSE;
+        mem::take(more)
+    };
+    let more = if more > 0 { format!(", and {more} more since the last time") } else { String::new() };
+    eprintln!("{line} ({}{more})", fastcgi::log_line(&known.asked()));
 }
 
 /// Whether an address is one where PHP-FPM usually listens.

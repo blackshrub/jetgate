@@ -208,7 +208,7 @@ fn headers_and_paths_are_translated() {
 #[test]
 fn only_those_who_may_get_in() {
     let lines = "trust 127.0.0.0/8 from X-Forwarded-For\nrespond 200 \"{client}\"\n/in/* { allow 10.0.0.0/8 }\n/out/* { deny 10.1.0.0/16 }
-        /get/* { except GET { deny all } }\nlog who.log \"{client} {method} {path} {status}\" if {query.log}";
+        /get/* { except GET { deny all } }\n/some/* { except GET { allow 10.0.0.0/8 } }\nlog who.log \"{client} {method} {path} {status}\" if {query.log}";
     let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &[]);
     let from = |target: &str, client: &str| ask(&server, target, &format!("X-Forwarded-For: {client}\r\n"));
     has(&from("/", "6.6.6.6, 10.2.3.4"), &["200 ", "\r\n\r\n10.2.3.4"]);
@@ -219,6 +219,12 @@ fn only_those_who_may_get_in() {
     has(&ask(&server, "/get/x", ""), &["200 "]);
     let post = server.send("POST /get/x HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     assert_eq!(parts(&post).0, 403);
+    has(&from("/some/x", "11.2.3.4"), &["200 "]);
+    for (client, status) in [("10.2.3.4", 200), ("11.2.3.4", 403)] {
+        let line = format!("X-Forwarded-For: {client}\r\n");
+        let raw = format!("POST /some/x HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n{line}\r\n");
+        assert_eq!(parts(&server.send(&raw)).0, status, "{client}");
+    }
     has(&from("/in/logged?log=1", "11.2.3.4"), &["403 "]);
     assert_eq!(server.written("who.log", "logged"), "11.2.3.4 GET /in/logged 403\n");
 }

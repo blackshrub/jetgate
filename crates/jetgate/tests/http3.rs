@@ -1,7 +1,7 @@
 //! Checks what visitors see who speak HTTP/3. They come over a real socket, and once each to a server with io_uring and without.
 mod common;
 
-use common::{authority::*, *};
+use common::{authority::*, origin::*, *};
 use protocols::http3::qpack;
 use quinn_proto::{
     Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ReadError, StreamId, VarInt,
@@ -626,9 +626,11 @@ fn another_number_of_workers_harms_nobody() {
     let site = site(&format!("listen unix:{}", server.folder.join("door.sock").display()));
     assert!(server.change(&site).0);
     let open = |port: u16, kind: &str| {
-        let all = std::fs::read_to_string(format!("/proc/net/{kind}")).unwrap();
+        // While others open and close sockets, the kernel leaves lines out of this list or has them twice. The tenth word is the socket.
+        let lists: Vec<_> = (0..3).map(|_| std::fs::read_to_string(format!("/proc/net/{kind}")).unwrap()).collect();
         // Only sockets that wait for others have no port on the other side.
-        all.lines().filter(|line| line.contains(&format!(" 0100007F:{port:04X} 00000000:0000 "))).count()
+        let own = lists.iter().flat_map(|all| all.lines()).filter(|line| line.contains(&format!(" 0100007F:{port:04X} 00000000:0000 ")));
+        own.filter_map(|line| line.split_ascii_whitespace().nth(9)).collect::<std::collections::HashSet<_>>().len()
     };
     let port = server.address.port();
     assert_eq!((open(port, "tcp"), open(port, "udp")), (2, 2));
@@ -694,6 +696,37 @@ fn pages_from_the_cache_come_over_http3_too() {
     // Something else on this machine may ask it too.
     let count = |path: &str| application.seen.lock().unwrap().iter().filter(|head| head.contains(&format!(" {path} "))).count();
     sizes.iter().for_each(|(path, _)| assert_eq!(count(path), 1, "{path}"));
+}
+
+#[test]
+fn others_are_asked_and_get_copies_over_http3_too() {
+    let gate = Origin::new(|head, _, stream| {
+        if head.contains("x-key: yes") {
+            return reply(stream, 200, "Remote-User: alice\r\nSet-Cookie: fresh=1\r\n", b"");
+        }
+        reply(stream, 401, "Content-Type: text/html\r\nSet-Cookie: seen=1\r\n", b"<h1>Who are you?</h1>");
+    });
+    let (house, second) = [0; 2].map(|_| Origin::new(|head, _, stream| reply(stream, 200, "", target(head).as_bytes()))).into();
+    let lines = format!("copy {}\nask {}/verify {{ pass Remote-User }}\napp {}", second.address, gate.address, house.address);
+    let server = two_sites(&lines, "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    let sent = String::from_utf8_lossy(&body(200_000)).into_owned();
+    let stream = client.ask("POST", "/a", &[("x-key", "yes"), ("content-type", "text/plain")], false);
+    client.data(stream, sent.as_bytes(), true);
+    let answer = client.answer(stream);
+    assert_eq!((answer.status(), answer.field("set-cookie"), &answer.body[..]), ("200", "fresh=1", &b"/a"[..]));
+    let start = Instant::now();
+    while second.count("/a") < 1 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(2));
+    }
+    for head in house.asked("/a").iter().chain(&second.asked("/a")) {
+        assert!(head.contains("\r\nRemote-User: alice\r\n") && head.ends_with(&sent), "{}", &head[..500]);
+    }
+    let stream = client.get("/b");
+    let answer = client.answer(stream);
+    assert_eq!((answer.status(), answer.field("set-cookie"), &answer.body[..]), ("401", "seen=1", &b"<h1>Who are you?</h1>"[..]));
+    assert_eq!((house.count("/b"), second.count("/b")), (0, 0));
 }
 
 #[test]

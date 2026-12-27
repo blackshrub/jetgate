@@ -238,7 +238,6 @@ fn missing(config: &Config) -> Vec<(At, &'static str)> {
         let settings = &area.settings;
         let mut say = |is_so: bool, what| all.extend(is_so.then_some((area.at, what)));
         say(settings.login.is_some(), "login");
-        say(settings.ask.is_some(), "ask");
         say(settings.list, "list");
         say(settings.speed > 0, "speed");
         say(settings.app_certificate != Checked::No, "app-certificate");
