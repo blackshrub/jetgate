@@ -1250,8 +1250,11 @@ impl<'a> Translator<'a> {
 
     fn upstream(&mut self, line: &Line, out: &mut Vec<Line>) {
         let Some(name) = line.words.get(1) else { return };
+        let all = || line.block.iter().flatten();
+        let has_zone = all().any(|line| line.name() == "zone");
+        let has_limit = all().any(|line| line.name() == "server" && option(line, "max_conns").is_some_and(|most| most != "0"));
         let mut lines = Vec::new();
-        for line in line.block.iter().flatten() {
+        for line in all() {
             let before = lines.len();
             let first = line.words.get(1);
             match (line.name(), first) {
@@ -1265,7 +1268,15 @@ impl<'a> Translator<'a> {
                             Some(("max_fails", number)) => words.extend([word(option, "failures"), word(option, number)]),
                             Some(("fail_timeout", time)) => words.extend([word(option, "pause"), word(option, time)]),
                             None if matches!(&*option.text, "backup" | "down") => words.push(option.clone()),
-                            Some(("max_conns" | "slow_start" | "service" | "sid", _)) => {
+                            Some(("max_conns", "0")) => {}
+                            Some(("max_conns", most)) => {
+                                words.extend([word(option, "limit"), word(option, most)]);
+                                if !has_zone {
+                                    let text = "this limit holds for all workers together. Without \"zone\", each worker of nginx counts for itself";
+                                    self.note(option.at, text);
+                                }
+                            }
+                            Some(("slow_start" | "service" | "sid", _)) => {
                                 self.note(option.at, format!("\"{}\" has no meaning here yet", option.text));
                             }
                             // Names are looked up again by themselves.
@@ -1286,7 +1297,15 @@ impl<'a> Translator<'a> {
                 }
                 ("random", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "random")])),
                 ("keepalive", Some(number)) => lines.push(make(line, "keep", vec![number.clone()])),
-                ("sticky" | "sticky_cookie" | "queue" | "feedback" | "backup_switch", _) => {
+                ("queue", _) if has_limit => {
+                    // nginx waits for a minute if nobody says how long.
+                    let time = word(&line.words[0], option(line, "timeout").unwrap_or("60s"));
+                    lines.push(make(line, "queue", line.words.iter().skip(1).take(1).cloned().chain([time]).collect()));
+                }
+                ("queue", _) => {
+                    self.note(line.at(), "\"queue\" is not needed: no server here has \"max_conns\", so no request has to wait for one");
+                }
+                ("sticky" | "sticky_cookie" | "feedback" | "backup_switch", _) => {
                     self.wrong(line.at(), format!("jetgate cannot do \"{}\" yet", line.name()), Fix::Skip);
                 }
                 (
@@ -3235,6 +3254,34 @@ mod tests {
         let mut exact: Vec<_> = map.exact.keys().map(|key| String::from_utf8_lossy(key)).collect();
         exact.sort();
         assert_eq!((map.patterns.len(), exact.join(" ")), (2, ".example.org =e default ~x".to_owned()));
+    }
+
+    #[test]
+    fn a_limit_and_its_queue_come_along() {
+        let shop = |lines: &str| {
+            let site = "server { listen 8080; server_name shop.test; location / { proxy_pass http://shop; } }";
+            format!("upstream shop {{ {lines} }} {site}")
+        };
+        let file =
+            "zone shop 64k; queue 50 timeout=10s; server 10.0.0.5:8080 max_conns=100 weight=2; server 10.0.0.6:8080 max_conns=0 backup;";
+        let (new, config) = good(&shop(file));
+        for line in ["10.0.0.5:8080 limit 100 weight 2", "10.0.0.6:8080 backup", "queue 50 10s"] {
+            assert!(new.contains(line), "{line}\n{new}");
+        }
+        let group = &config.groups[0];
+        assert_eq!(group.members.iter().map(|member| member.limit).collect::<Vec<_>>(), [100, 0]);
+        assert_eq!(group.queue, Some((50, std::time::Duration::from_secs(10))));
+        let of_workers = "this limit holds for all workers together. Without \"zone\", each worker of nginx counts for itself";
+        assert!(!say(&shop(file)).2.iter().any(|text| text == of_workers));
+
+        let file = shop("server 10.0.0.5:8080 max_conns=100; queue 50;");
+        assert!(good(&file).0.contains("queue 50 60s"));
+        assert!(say(&file).2.iter().any(|text| text == of_workers));
+
+        let file = shop("server 10.0.0.5:8080 max_conns=0; queue 50;");
+        assert!(!good(&file).0.contains("queue"));
+        let why = "\"queue\" is not needed: no server here has \"max_conns\", so no request has to wait for one";
+        assert!(say(&file).2.iter().any(|text| text == why));
     }
 
     #[test]

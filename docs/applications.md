@@ -261,6 +261,9 @@ to them as they are. Two things are better here:
   answer.
 - nginx finds nothing in an answer that is compressed, and you have to take `Accept-Encoding` away yourself.
 
+`max_conns` and `queue` become [`limit` and `queue`](#no-more-than-it-can-do). The number holds for all workers together here, also without
+`zone`, and a request that finds no room gets 503 and not 502. A `queue` without a time waits for a minute, as in nginx.
+
 `health_check` and `match` of NGINX Plus work too. A check looks at the status and not at the text, and `jetgate check` names the lines
 that say more.
 
