@@ -95,6 +95,7 @@ behind `check` asks in HTTP, so it is a mistake here.
 | --- | --- | --- |
 | `allow 10.0.0.0/8` | Only these addresses get in. `deny` keeps single ones out. | everybody |
 | `app-proxy v2` | Tells the application who the visitor is. | it sees jetgate |
+| `listen 10.0.0.1:3306` | Takes only those who come to this address of the machine. | every address |
 | `timeout connect 5s` | So long may a server take before the next one gets the connection. | 5 seconds |
 | `idle 1h` | Ends a connection on which nothing has moved for so long. | 1 hour |
 | `log /var/log/jetgate/db.log` | Writes a line for each connection. | no log |
@@ -200,6 +201,8 @@ stream {
 
 In nginx, `stream` and `http` cannot have the same port. Here they can: the names in `stream` are sent on, and everybody else gets the
 websites. So there is no need to move the websites to another port and send them there from `stream`.
+
+`listen 443;` alone is IPv4 only, as in nginx. If the websites on that port have IPv6 too, a note says which line is missing.
 
 `jetgate -t` names the line and says what to write instead for what jetgate cannot do yet:
 

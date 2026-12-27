@@ -557,6 +557,21 @@ impl Translator<'_> {
         if other.is_some() && !is_named && !server.listens.iter().any(|listen| listen.default) {
             self.note(line.at(), "this server has no name, and another one takes what is left: nobody can reach it");
         }
+        // Whoever comes over IPv6 asks for a name of this server, and gets a website that does not have it.
+        let only_ipv4 = server.listens.iter().find(|listen| {
+            let has_ipv6 = |other: &Listen| other.port == listen.port && matches!(other.address.as_deref(), None | Some("[::]"));
+            listen.address.as_deref() == Some("0.0.0.0")
+                && !server.listens.iter().any(has_ipv6)
+                && self.websites.iter().any(|(other, _)| has_ipv6(other))
+        });
+        if let Some(Listen { port, tls, proxy, .. }) = only_ipv4 {
+            let more = [(tls, " ssl"), (proxy, " proxy_protocol")].iter().filter(|(is, _)| **is).map(|(_, word)| *word).collect::<String>();
+            let text = format!(
+                "these names are sent on over IPv4 only, as in nginx, and over IPv6 the websites on port {port} get the visitors. Add \"listen \
+                 [::]:{port}{more};\" to send them on there too"
+            );
+            self.note(line.at(), text);
+        }
         let is_for_all = !has_map && !shares;
         if let Some(line) = level.here(&["server_name"]).first().filter(|_| has_map || (is_for_all && !has_tls)) {
             let why = if has_map { "the names in the map decide" } else { "this server gets everybody on its port" };

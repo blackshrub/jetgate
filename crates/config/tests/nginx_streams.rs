@@ -288,3 +288,37 @@ fn a_port_that_websites_have_is_only_shared_by_names() {
     let checked = read("beside", &file("server { listen 8080; ssl_preread on; server_name a.example.com; proxy_pass 10.0.0.5:443; }"));
     assert!(checked.config.is_some() && checked.problems.is_empty(), "{}", checked.report(Path::new("nginx.conf"), true));
 }
+
+#[test]
+fn names_that_only_ipv4_sends_on_are_noted() {
+    let note = "these names are sent on over IPv4 only, as in nginx, and over IPv6 the websites on port 443 get the visitors. Add \"listen \
+                [::]:443;\" to send them on there too";
+    let all = [
+        ("listen 443; listen [::]:443;", "listen 443;", true),
+        ("listen 443; listen [::]:443;", "listen 443; listen [::]:443;", false),
+        ("listen 10.0.0.1:443;", "listen 10.0.0.1:443;", false),
+        ("listen 8080; listen [::]:8080;", "listen 443;", false),
+    ];
+    for (website, sent_on, is_said) in all {
+        let checked = read(
+            "ipv6",
+            &format!(
+                "http {{
+                    server {{ {website} server_name www.example.com; root /var/www; }}
+                }}
+                stream {{
+                    server {{ {sent_on} ssl_preread on; server_name a.example.com; proxy_pass 10.0.0.5:443; }}
+                }}"
+            ),
+        );
+        assert!(checked.problems.is_empty(), "{}", checked.report(Path::new("nginx.conf"), true));
+        let notes: Vec<&str> = checked.notes.iter().map(|note| &*note.text).collect();
+        assert_eq!(notes.contains(&note), is_said, "{website} {sent_on}\n{notes:#?}");
+        if is_said {
+            // It is true: the port is open for IPv6, and the name leads on from IPv4 alone.
+            let config = checked.config.unwrap();
+            assert_eq!(port(&config, FOUR).0, [("a.example.com", 0)]);
+            assert!(port(&config, SIX).0.is_empty());
+        }
+    }
+}
