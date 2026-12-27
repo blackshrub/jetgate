@@ -1,5 +1,5 @@
 //! An application that answers as a test says.
-use super::{body, content};
+use super::{Answer, Server, body, content};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -150,4 +150,34 @@ pub fn large_answers() -> (Origin, Notes) {
         all.add(&format!("{path} {}", if is_whole { "is done" } else { "was cut off" }));
     });
     (origin, notes)
+}
+
+/// Two applications that say their name, and a site whose visitors stay with one of them. `site` is how the block of the site begins.
+pub fn shop(site: &str, files: &[(&str, &str)]) -> ([Origin; 2], Server) {
+    let origins = ["first", "second"].map(|name| Origin::new(move |_, _, stream| reply(stream, 200, "", name.as_bytes())));
+    let [one, two] = origins.each_ref().map(|origin| origin.address);
+    let config = format!("{site}\n rules off\n app shop\n}}\ngroup shop {{\n {one}\n {two}\n sticky shop-server\n}}\n");
+    (origins, Server::with(&config, files))
+}
+
+/// Names and values.
+pub type Fields<'a> = [(&'a str, &'a str)];
+
+/// Checks that a visitor stays with the application that answered first, and gets the cookie once. `ask` sends a request for `/stay` with
+/// these fields on a connection of its own, and `end` is how the line with the cookie ends.
+pub fn check_stays(origins: &[Origin; 2], end: &str, ask: &dyn Fn(&Fields<'_>) -> Answer) {
+    let first = ask(&[]);
+    let (cookie, rest) = first.field("set-cookie").split_once(';').expect("a new visitor gets a cookie");
+    assert_eq!(rest, format!(" Path=/; HttpOnly; SameSite=Lax{end}"));
+    for _ in 0..20 {
+        // Over HTTP/2 and HTTP/3, browsers send each cookie in a field of its own.
+        let answer = ask(&[("cookie", "a=1"), ("cookie", cookie), ("cookie", "b=2")]);
+        assert_eq!((answer.status(), &answer.body, answer.field("set-cookie")), ("200", &first.body, ""));
+    }
+    let mut counts = origins.each_ref().map(|origin| origin.count("/stay"));
+    counts.sort_unstable();
+    assert_eq!(counts, [0, 21]);
+    let seen = origins.each_ref().map(|origin| origin.asked("/stay").concat().to_lowercase()).concat();
+    assert_eq!(seen.matches("cookie: a=1; b=2\r\n").count(), 20, "{seen}");
+    assert!(!seen.contains("shop-server"), "{seen}");
 }

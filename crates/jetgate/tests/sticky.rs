@@ -3,8 +3,10 @@ mod common;
 
 use common::{Server, ask};
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
     process::Command,
     sync::{
         Arc, Mutex,
@@ -58,8 +60,10 @@ impl App {
     }
 }
 
+/// The site of a test. Programs that ask every new port of a machine what it is get an answer from the server itself.
 fn site(lines: &str) -> String {
-    format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp shop\n}}\ngroup shop {{\n{lines}\n}}\n")
+    let strangers = "localhost 127.0.0.1 {\nlisten 127.0.0.1:0\nrules off\nrespond 404\n}";
+    format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp shop\n}}\n{strangers}\ngroup shop {{\n{lines}\n}}\n")
 }
 
 /// Who answers, and the line with a new cookie if there is one.
@@ -163,4 +167,34 @@ fn an_answer_for_everybody_has_no_cookie() {
     for cookie in ["", "shop-server=0123456789abcdef", ""] {
         assert_eq!(visit(&kept, "/", cookie), (who.clone(), None));
     }
+}
+
+#[test]
+fn all_workers_know_all_visitors() {
+    let [(_first, one), (_second, two)] = ["first", "second"].map(App::start);
+    let site = site(&format!("{one}\n{two}\nsticky shop-server"));
+    let mut server = Server::with(&site, &[]);
+    let visitors = ["first", "second"].map(|name| (name, cookie_of(&server, name)));
+    let key = fs::metadata(server.folder.join("state/sticky.key")).unwrap();
+    assert_eq!(key.permissions().mode() & 0o777, 0o600);
+    for workers in [1, 8] {
+        fs::write(server.folder.join("jetgate.conf"), format!("workers {workers}\n{site}")).unwrap();
+        let (is_fine, said) = server.restart();
+        assert!(is_fine, "{said}");
+        // Each on a connection of its own. That one of eight workers gets none of them happens once in ten million times.
+        for _ in 0..70 {
+            for (name, cookie) in &visitors {
+                assert_eq!(visit(&server, "/", cookie), ((*name).to_owned(), None));
+            }
+        }
+    }
+}
+
+#[test]
+fn it_says_so_when_the_key_cannot_be_kept() {
+    let [(_first, one), (_second, two)] = ["first", "second"].map(App::start);
+    let server = Server::launch(&site(&format!("{one}\n{two}\nsticky shop-server")), &[], &[("JETGATE_STATE", "/proc/none")]);
+    let cookie = cookie_of(&server, "second");
+    assert_eq!(visit(&server, "/", &cookie), ("second".to_owned(), None));
+    assert!(server.logged("because the key for their cookies cannot be kept in /proc/none/sticky.key: "));
 }

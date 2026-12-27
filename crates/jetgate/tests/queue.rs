@@ -44,7 +44,12 @@ impl Slow {
             while !head.ends_with(b"\r\n\r\n") {
                 (from.read_until(b'\n', &mut head).ok()? > 0).then_some(())?;
             }
-            let path = String::from_utf8_lossy(&head).split(' ').nth(1)?.to_owned();
+            let head = String::from_utf8_lossy(&head).to_lowercase();
+            // Some machines have a program that asks every new port what it is. What it wants does not count.
+            if !head.contains("\r\nhost: example.org\r\n") {
+                return None;
+            }
+            let path = head.split(' ').nth(1)?.to_owned();
             self.most.fetch_max(self.now.fetch_add(1, SeqCst) + 1, SeqCst);
             self.seen.lock().unwrap().push(path.clone());
             while path == "/hold" && !self.may_end.load(SeqCst) {
@@ -66,8 +71,10 @@ impl Slow {
     }
 }
 
+/// The site of a test. Programs that ask every new port of a machine what it is get an answer from the server itself.
 fn site(lines: &str) -> String {
-    format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp shop\n}}\ngroup shop {{\n{lines}\n}}\n")
+    let strangers = "localhost 127.0.0.1 {\nlisten 127.0.0.1:0\nrules off\nrespond 404\n}";
+    format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp shop\n}}\n{strangers}\ngroup shop {{\n{lines}\n}}\n")
 }
 
 /// Sends a request on a connection of its own, and gives it time to line up.
@@ -86,7 +93,7 @@ fn a_limit_holds_for_all_workers_together() {
         let start = Instant::now();
         thread::scope(|scope| {
             for _ in 0..40 {
-                scope.spawn(|| assert_eq!(server.get("/").0, 200));
+                scope.spawn(|| assert_eq!(server.get("/").0, 200, "{}", server.log.lock().unwrap()));
             }
         });
         assert_eq!([first.most.load(SeqCst), second.most.load(SeqCst)], [2, 2]);
