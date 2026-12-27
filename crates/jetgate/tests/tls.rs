@@ -77,6 +77,26 @@ fn everything_works_over_tls_too() {
     }
 }
 
+/// Many programs send a small piece only once the one before has arrived. After the handshake they need a sign of that, or their
+/// request waits 40 ms for the kernel to give one.
+#[test]
+fn a_visitor_hears_something_right_after_the_handshake() {
+    let server = start("respond 200 hello", "", &[]);
+    let name = ServerName::try_from("site.test").unwrap();
+    let mut visitor = ClientConnection::new(client(false, false), name).unwrap();
+    let mut socket = server.connect();
+    while visitor.is_handshaking() {
+        visitor.complete_io(&mut socket).unwrap();
+    }
+    visitor.write_tls(&mut socket).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let count = visitor.read_tls(&mut socket).expect("the server says nothing before the first request");
+    assert!(count > 0, "the server has closed the connection");
+
+    let mut stream = BufReader::new(StreamOwned::new(visitor, socket));
+    assert_eq!(ask(&mut stream, "/", "").0, 200);
+}
+
 #[test]
 fn a_tunnel_goes_through_tls() {
     let application = Application::start();

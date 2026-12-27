@@ -146,6 +146,9 @@ impl Socket {
             if self.with_tls(tls::Connection::ready) == Some(true) {
                 // All that the other side has to say may come in one piece with the end of the handshake.
                 self.ended.set(is_last);
+                if part.is_empty() {
+                    self.say_tickets();
+                }
                 return Ok(part);
             }
             if is_last {
@@ -190,6 +193,18 @@ impl Socket {
         }
         secure.is_urgent = false;
         self.start(Text::from(mem::take(&mut secure.waiting)).into(), false);
+    }
+
+    /// Sends the tickets now instead of with the first answer, unless the request is here already. A visitor who sends small pieces
+    /// only once the last one has arrived would wait for a sign of it, and the kernel gives one by itself only after 40 ms.
+    fn say_tickets(&self) {
+        if net::more_has_come(self.descriptor) {
+            return;
+        }
+        if let Some(secure) = &self.secure {
+            secure.borrow_mut().is_urgent = true;
+        }
+        self.say_waiting();
     }
 
     pub async fn connect(address: &Address) -> io::Result<Self> {
