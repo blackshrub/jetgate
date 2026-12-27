@@ -11,10 +11,10 @@ use std::{
     process,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU16, Ordering::Relaxed},
         mpsc,
     },
-    thread,
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
@@ -240,6 +240,58 @@ fn another_server_steps_in_for_one_that_is_down() {
     });
 }
 
+/// One that says who it is and can go away: once the value is dropped, nobody listens there any more.
+struct Leaves {
+    address: SocketAddr,
+    is_gone: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Leaves {
+    fn begin(address: SocketAddr, name: &'static str) -> Self {
+        let (listener, is_gone) = (TcpListener::bind(address).unwrap(), Arc::new(AtomicBool::new(false)));
+        let seen = is_gone.clone();
+        let serve = move || {
+            for stream in listener.incoming().take_while(|_| !seen.load(Relaxed)) {
+                thread::spawn(move || say_who(stream.unwrap(), name));
+            }
+        };
+        Self { address, is_gone, thread: Some(thread::spawn(serve)) }
+    }
+}
+
+impl Drop for Leaves {
+    fn drop(&mut self) {
+        self.is_gone.store(true, Relaxed);
+        // It looks when somebody comes.
+        let _ = TcpStream::connect(self.address);
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+#[test]
+fn a_check_finds_out_who_is_away_before_a_visitor_does() {
+    both(|has_ring| {
+        let (first, second, free) = (Leaves::begin(nobody(), "first "), Leaves::begin(nobody(), "second "), nobody());
+        let away = first.address;
+        let group = format!("group rooms {{\n {away}\n {}\n check every 1s\n}}\n", second.address);
+        let front = Server::begin(&format!("{group}tcp://:{} {{\n app rooms\n}}\n", free.port()), &[], has_ring);
+        let who = || String::from_utf8(exchange(visit(free), b"hello").unwrap()).unwrap();
+        wait_until("visitors of the first", || who() == "first hello");
+        wait_until("visitors of the second", || who() == "second hello");
+        drop(first);
+        assert!(front.logged(&format!("{away} in the group rooms gets no requests until its checks pass: nobody listens there")));
+        for _ in 0..10 {
+            assert_eq!(who(), "second hello");
+        }
+        let _first = Leaves::begin(away, "first ");
+        assert!(front.logged(&format!("{away} in the group rooms is back after ")));
+        wait_until("visitors of the first again", || who() == "first hello");
+        // Nobody was sent to the one that was away.
+        assert!(!front.log.lock().unwrap().contains("has not taken a connection"));
+    });
+}
+
 #[test]
 fn the_application_hears_who_the_visitor_is() {
     both(|has_ring| {
@@ -426,11 +478,13 @@ fn talk(address: SocketAddr, name: &str, is_old: bool, text: &[u8]) -> io::Resul
 
 /// An application that hears everything first, and answers with its own name before it.
 fn named(name: &'static str) -> SocketAddr {
-    behind(move |mut stream| {
-        let mut all = name.as_bytes().to_vec();
-        let _ = stream.read_to_end(&mut all);
-        let _ = stream.write_all(&all);
-    })
+    behind(move |stream| say_who(stream, name))
+}
+
+fn say_who(mut stream: TcpStream, name: &str) {
+    let mut all = name.as_bytes().to_vec();
+    let _ = stream.read_to_end(&mut all);
+    let _ = stream.write_all(&all);
 }
 
 #[test]
