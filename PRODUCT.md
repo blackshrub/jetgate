@@ -112,6 +112,6 @@ disk or the cache.
 - 2026-12-27: there is one edition, and everything is in it. What others keep for a paid edition is built here for everybody, each piece
   so that it is better in its foundation than the one that is sold. The README and the website open with what the others cannot change:
   what they live from, how they are built, and what all their users rely on. The speed is the proof.
-- 2026-12-27: website, README and documentation are written formally, in the terms that the industry uses, for somebody who has to
-  decide. Headings say what a section contains, charts are ordinary ones with unit, conditions and source, and what is missing is
-  named. There is no slogan.
+- 2026-12-27: website, README and documentation use formal words, in the terms that the industry uses, for somebody who has to decide.
+  They convince by showing: every section has a picture of a real measurement or a real recording, and little text around it. Charts
+  carry their unit, conditions and source, and what is missing is named. There is no slogan.

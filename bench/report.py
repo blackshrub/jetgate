@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Puts the results of the benchmarks into docs/numbers.md, both tables, into the chart of the README, and into the website.
+"""Puts the results of the benchmarks into docs/numbers.md, both tables, into the pictures of the README, and into the website.
 
 usage: bench/report.py
 It reads bench/results/without-*.txt, which bench/proxy.py printed, and with-*.txt from bench/firewall.py. Other work on the
@@ -7,9 +7,9 @@ machine can only make a round worse, so it takes the best round of every server.
 """
 import json
 import re
-from html import escape
 from pathlib import Path
 
+import pictures
 from servers import FIREWALLS
 
 HERE = Path(__file__).resolve().parent
@@ -19,9 +19,6 @@ OURS = "jetgate"
 FEWER = "Traefik"
 #: Why a server has no number with a firewall.
 WITHOUT_ONE = {"H2O": "no free firewall found", "lighttpd": "no free firewall found", "Varnish": "not tested", "Pingora": "a library"}
-#: Background, text, quiet text, line, the bars of the others and the bar of jetgate. The drawing has a background of its own, so it
-#: can be read on the light and on the dark pages of GitHub.
-COLOURS = ("#ffffff", "#17191c", "#545b63", "#a9b1b9", "#a7afb8", "#ffc800")
 
 
 def read(kind):
@@ -80,76 +77,6 @@ def tables(without, guarded, memory, more_memory):
     )
 
 
-def chart(all_without, all_guarded, wide):
-    """Both benchmarks as bars on one scale: side by side, or one above the other for a phone."""
-    without, guarded = all_without[DIFFERENT], all_guarded[DIFFERENT]
-    page, ink, quiet, line, grey, accent = COLOURS
-    names = sorted(without, key=lambda n: -without[n][0])
-    pitch, thick, label, value = 27, 15, 104, 58
-    width = 840 if wide else 360
-    panel = (width - label - 24) // 2 if wide else width - label
-    scale = (panel - value) / max(rate for rate, *_ in without.values())
-    parts = []
-
-    def text(x, y, words, size=13, colour=ink, weight=400, anchor="start"):
-        parts.append(f'<text x="{x:.0f}" y="{y:.0f}" font-size="{size}" font-weight="{weight}" fill="{colour}" text-anchor="{anchor}">{escape(words)}</text>')
-
-    def bars(left_edge, top, title, under, values):
-        text(left_edge, top, title, 16, weight=600)
-        text(left_edge, top + 19, under, colour=quiet)
-        if values is guarded:
-            text(left_edge + panel, top + 19, "remaining", colour=quiet, anchor="end")
-        top += 34
-        parts.append(f'<path d="M{left_edge - 0.5} {top}v{pitch * len(names)}" stroke="{line}"/>')
-        for row, name in enumerate(names):
-            middle, ours = top + pitch * (row + 0.5), name == OURS
-            if name not in values:
-                text(left_edge + 8, middle + 4.5, WITHOUT_ONE[name], colour=quiet)
-                continue
-            rate = values[name][0]
-            length = max(rate * scale, 1.5)
-            curve = min(4, length)
-            parts.append(
-                f'<path d="M{left_edge} {middle - thick / 2}h{length - curve:.1f}q{curve:.1f} 0 {curve:.1f} {curve:.1f}v{thick - 2 * curve:.1f}'
-                f'q0 {curve:.1f} -{curve:.1f} {curve:.1f}h-{length - curve:.1f}z" fill="{accent if ours else grey}"/>'
-            )
-            text(left_edge + length + 7, middle + 4.5, f"{rate:,}", weight=600 if ours else 400)
-            if values is guarded:
-                text(left_edge + panel, middle + 4.5, share(left(all_without, all_guarded, name), name), weight=600, anchor="end")
-
-    def servers(top):
-        for row, name in enumerate(names):
-            text(label - 10, top + 34 + pitch * (row + 0.5) + 4.5, name, weight=600 if name == OURS else 400, anchor="end")
-
-    text(0, 20, "Throughput without and with a web application firewall" if wide else "Throughput and firewall", 19, weight=600)
-    about = ["Requests per second on two processor cores, higher is", "better. Every request is different. Both charts use one scale."]
-    for row, words in enumerate([" ".join(about)] if wide else about):
-        text(0, 42 + 18 * row, words, colour=quiet)
-    first, second = ("Without a firewall", "reverse proxy, responses of 1 KB"), ("With a firewall", "OWASP Core Rule Set enabled")
-    top = 82 if wide else 102
-    servers(top)
-    bars(label, top, *first, without)
-    height = 34 + pitch * len(names)
-    if not wide:
-        top += height + 44
-        servers(top)
-    bars(label + panel + 24 if wide else label, top, *second, guarded)
-    top += height + 26
-    note = ["* Traefik was tested with 8 connections, because of the", "memory that its firewall needs."]
-    for words in [" ".join(note)] if wide else note:
-        text(0, top, words, 12, quiet)
-        top += 17
-    side, above = (36, 28) if wide else (18, 20)
-    whole, height = width + 2 * side, top + 2 * above - 12
-    return (
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-{side} -{above} {whole} {height}" width="{whole}" height="{height}" role="img" '
-        'font-family="-apple-system, BlinkMacSystemFont, \'Segoe UI\', \'Noto Sans\', Helvetica, Arial, sans-serif" style="font-variant-numeric: tabular-nums">'
-        f'<title>Requests per second without and with a web application firewall</title><path d="M{0.5 - side} {0.5 - above}h{whole - 1}v{height - 1}h-{whole - 1}z" fill="{page}" stroke="#dfe3e7"/>'
-        + "".join(parts)
-        + "</svg>\n"
-    )
-
-
 def numbers(without, guarded, memory, more_memory):
     """What the website shows: the same numbers as in docs/numbers.md. A server without a tested firewall has no `with`."""
     servers = []
@@ -176,9 +103,8 @@ def main():
         if found != 1:
             raise SystemExit(f"docs/numbers.md needs one place marked {name}")
     page.write_text(words)
-    (docs / "speed.svg").write_text(chart(without, guarded, wide=True))
-    (docs / "speed-phone.svg").write_text(chart(without, guarded, wide=False))
     (HERE.parent / "site/src/numbers.json").write_text(numbers(without, guarded, memory, more_memory))
+    pictures.main()
 
 
 main()
