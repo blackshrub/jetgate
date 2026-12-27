@@ -115,6 +115,14 @@ pub fn paused(group: &Group, known: &Known) {
     say(format!("{}: {all} paused, so nobody answers. To send requests again: jetgate resume {first}", names.join(", ")), known);
 }
 
+/// Writes down that all applications have as many requests as they may.
+pub fn full(group: &Group, known: &Known) {
+    let names: Vec<_> = group.members().iter().map(|member| &*member.name).collect();
+    let all = if names.len() == 1 { "it has as many requests as its" } else { "all of them have as many requests as their" };
+    let more = if group.has_queue() { ", and nobody else could wait, or wait any longer" } else { "" };
+    say(format!("{}: {all} limit allows{more}", names.join(", ")), known);
+}
+
 /// Writes a line into the log, with the request that it is about. The same one comes once a minute at most.
 pub fn say(line: String, known: &Known) {
     /// Until when a line is not written again, and how often it would have been.

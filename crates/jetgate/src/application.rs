@@ -1,6 +1,7 @@
 //! The applications behind the server, and the connections to them.
 pub mod check;
 pub mod health;
+pub mod queue;
 
 use crate::{
     clock,
@@ -12,6 +13,7 @@ use crate::{
 };
 use config::model::{self, Config, Pick};
 use health::Health;
+use queue::Queue;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
@@ -103,6 +105,17 @@ pub struct Group {
     members: Vec<Rc<Member>>,
     pick: Pick,
     turn: Cell<u64>,
+    /// While all are at their limit, so many requests wait, for so long.
+    queue: Option<(Arc<Queue>, usize, Duration)>,
+}
+
+/// Why nobody gets a request.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refused {
+    /// All that could answer are at their limit.
+    Full,
+    /// There is nobody who may be asked, or who has not been asked yet.
+    Nobody,
 }
 
 pub struct Member {
@@ -115,6 +128,10 @@ pub struct Member {
     /// After so many failures in a row it is left alone for a while. Zero: never.
     failures: u32,
     pause: Duration,
+    /// So many requests at a time at most, in all workers together. Zero: any number.
+    limit: u32,
+    /// Who has to know when one of them ends.
+    queue: Option<Arc<Queue>>,
     /// What all workers know about it.
     pub health: Arc<Health>,
     credit: Cell<i64>,
@@ -171,6 +188,8 @@ impl Member {
             is_down: member.down,
             failures: member.failures,
             pause: member.pause,
+            limit: member.limit,
+            queue: group.queue.map(|_| Queue::of(&group.name)),
             busy: health.count(),
             health,
             credit: Cell::new(0),
@@ -196,6 +215,11 @@ impl Member {
     /// Whether requests may go there at all.
     fn is_wanted(&self) -> bool {
         !self.is_down && !self.health.is_paused()
+    }
+
+    /// Whether it may get one more request.
+    fn has_room(&self) -> bool {
+        self.limit == 0 || self.health.has_place(self.limit)
     }
 
     /// Counts an answer, and how long it took until its head was here.
@@ -236,7 +260,8 @@ impl Member {
     fn is_like(&self, other: &Self) -> bool {
         let words =
             |member: &Self| (member.weight, member.is_backup, member.is_down, member.failures, member.pause, member.keep, member.keep_time);
-        self.name == other.name && words(self) == words(other)
+        let limits = |member: &Self| (member.limit, member.queue.is_some());
+        self.name == other.name && words(self) == words(other) && limits(self) == limits(other)
     }
 
     /// A connection that is still open, and that has carried requests before.
@@ -307,16 +332,25 @@ impl Member {
 pub struct Busy(pub Rc<Member>);
 
 impl Busy {
-    pub fn new(member: Rc<Member>) -> Self {
+    /// Nothing if it has as many as it may.
+    fn new(member: &Rc<Member>) -> Option<Self> {
+        if member.limit > 0 && !member.health.take_place(member.limit) {
+            return None;
+        }
         // Nobody else writes it.
         member.busy.store(member.busy.load(Relaxed) + 1, Relaxed);
-        Self(member)
+        Some(Self(member.clone()))
     }
 }
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.0.busy.store(self.0.busy.load(Relaxed).saturating_sub(1), Relaxed);
+        let member = &self.0;
+        member.busy.store(member.busy.load(Relaxed).saturating_sub(1), Relaxed);
+        if member.limit > 0 {
+            member.health.give_place_back();
+            member.queue.iter().for_each(|queue| queue.call_first());
+        }
     }
 }
 
@@ -335,16 +369,23 @@ impl Group {
             }
             Rc::new(new)
         });
-        Self { members: members.collect(), pick: group.pick.clone(), turn: Cell::new(0) }
+        let members = members.collect();
+        let queue = group.queue.map(|(most, time)| (Queue::of(&group.name), most, time));
+        Self { members, pick: group.pick.clone(), turn: Cell::new(0), queue }
     }
 
     pub fn members(&self) -> &[Rc<Member>] {
         &self.members
     }
 
-    /// Whether there is somebody who has not been asked yet.
+    /// Whether requests wait in a line while all are at their limit.
+    pub fn has_queue(&self) -> bool {
+        self.queue.is_some()
+    }
+
+    /// Whether there is somebody who has not been asked yet, and who has room.
     pub fn has_more(&self, tried: u64) -> bool {
-        self.members.iter().enumerate().any(|(n, member)| member.is_wanted() && (n >= 64 || tried >> n & 1 == 0))
+        self.members.iter().enumerate().any(|(n, member)| member.is_wanted() && (n >= 64 || tried >> n & 1 == 0) && member.has_room())
     }
 
     /// Whether nobody gets a request because somebody has said so.
@@ -358,28 +399,47 @@ impl Group {
     }
 
     /// Chooses who gets a request. `tried` has one bit for each that has failed with it.
-    pub fn choose(&self, key: &[u8], tried: u64) -> Option<(usize, &Rc<Member>)> {
+    pub fn choose(&self, key: &[u8], tried: u64) -> Result<(usize, Busy), Refused> {
+        // Nobody overtakes those who wait.
+        if self.queue.as_ref().is_some_and(|(queue, ..)| queue.length() > 0) {
+            return Err(Refused::Full);
+        }
+        self.look(key, tried)
+    }
+
+    fn look(&self, key: &[u8], tried: u64) -> Result<(usize, Busy), Refused> {
         let is_new = |n: usize| n >= 64 || tried >> n & 1 == 0;
         if let [only] = &self.members[..] {
-            let chosen = (is_new(0) && only.is_wanted()).then_some((0, only))?;
+            if !is_new(0) || !only.is_wanted() {
+                return Err(Refused::Nobody);
+            }
+            let busy = Busy::new(only).ok_or(Refused::Full)?;
             only.health.try_anyway();
-            return Some(chosen);
+            return Ok((0, busy));
         }
         let all = || self.members.iter().enumerate().filter(|(n, member)| is_new(*n) && member.is_wanted());
         loop {
             let now = clock::now();
-            let well = |is_backup: bool| all().filter(move |(_, member)| member.is_backup == is_backup && member.health.is_open(now));
+            let is_fine = |member: &Member| member.health.is_open(now) && member.has_room();
+            let well = |is_backup: bool| all().filter(move |(_, member)| member.is_backup == is_backup && is_fine(member));
             let Some(is_backup) = [false, true].into_iter().find(|&is_backup| well(is_backup).next().is_some()) else { break };
-            let chosen = self.pick(well(is_backup).collect(), key)?;
+            let (number, member) = self.pick(well(is_backup).collect(), key).ok_or(Refused::Nobody)?;
+            // Another worker may have been faster.
+            let Some(busy) = Busy::new(member) else { continue };
             // If it was left out until now, one request finds out whether it is back. The others go elsewhere.
-            if chosen.1.health.takes(now, chosen.1.pause) {
-                return Some(chosen);
+            if member.health.takes(now, member.pause) {
+                return Ok((number, busy));
             }
         }
+        // Room at one that is well is worth more than an answer from one that is not.
+        if all().any(|(_, member)| member.limit > 0 && member.health.is_open(clock::now())) {
+            return Err(Refused::Full);
+        }
         // All of them have failed lately. One of them may be back.
-        let chosen = self.pick(all().collect(), key)?;
-        chosen.1.health.try_anyway();
-        Some(chosen)
+        let (number, member) = self.pick(all().collect(), key).ok_or(Refused::Nobody)?;
+        let busy = Busy::new(member).ok_or(Refused::Full)?;
+        member.health.try_anyway();
+        Ok((number, busy))
     }
 
     fn pick<'a>(&self, all: Vec<(usize, &'a Rc<Member>)>, key: &[u8]) -> Option<(usize, &'a Rc<Member>)> {
@@ -446,7 +506,7 @@ pub fn single(text: &str, names: &Names) -> Option<Group> {
         let (name, port) = address.rsplit_once(':').map_or(Some((address, 80)), |(name, port)| Some((name, port.parse().ok()?)))?;
         name.parse().map_or_else(|_| model::Address::Name(name.to_owned(), port), |ip| model::Address::Ip(ip, port))
     };
-    let member = model::Member { address, weight: 1, backup: false, down: false, failures: 0, pause: Duration::ZERO };
+    let member = model::Member { address, weight: 1, backup: false, down: false, failures: 0, pause: Duration::ZERO, limit: 0 };
     let name = text.to_owned();
     let group = model::Group { name, members: vec![member], keep: 64, keep_time: Duration::from_secs(60), ..Default::default() };
     Some(Group::new(&group, names, None))

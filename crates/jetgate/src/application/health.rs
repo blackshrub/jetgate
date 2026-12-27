@@ -6,7 +6,10 @@ use std::{
     mem,
     sync::{
         Arc, LazyLock, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
+        atomic::{
+            AtomicBool, AtomicU32, AtomicU64,
+            Ordering::{Relaxed, SeqCst},
+        },
     },
     time::Duration,
 };
@@ -31,6 +34,8 @@ pub struct Health {
     about: Mutex<(u64, String)>,
     /// The requests under way, as each worker counts them for itself.
     busy: Mutex<Vec<Arc<AtomicU32>>>,
+    /// The same in one number, only for one that has a limit.
+    taken: AtomicU32,
 }
 
 /// How an application is, for people.
@@ -86,6 +91,19 @@ impl Health {
     /// How many requests are under way in all workers.
     pub fn busy(&self) -> u32 {
         lock(&self.busy).iter().map(|count| count.load(Relaxed)).sum()
+    }
+
+    /// Whether there is one of so many places left. All workers share them.
+    pub fn has_place(&self, limit: u32) -> bool {
+        self.taken.load(SeqCst) < limit
+    }
+
+    pub fn take_place(&self, limit: u32) -> bool {
+        self.taken.fetch_update(SeqCst, SeqCst, |taken| (taken < limit).then_some(taken + 1)).is_ok()
+    }
+
+    pub fn give_place_back(&self) {
+        self.taken.fetch_sub(1, SeqCst);
     }
 
     /// Says whether checks decide from now on.
