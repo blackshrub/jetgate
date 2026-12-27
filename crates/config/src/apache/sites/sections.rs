@@ -395,21 +395,27 @@ impl<'a> Sites<'a> {
     }
 
     /// `Order`, `Allow from` and `Deny from` of Apache 2.2.
-    fn order(&mut self, lines: &[&'a Line]) -> Option<Who> {
+    fn order(&mut self, lines: &[&'a Line], asker: Asker<'a, '_>) -> Option<Who> {
         let (mut allow, mut deny, mut allow_wins) = (Who::nobody(), Who::nobody(), true);
         for line in lines {
             if line.name() == "order" {
                 allow_wins = line.words.get(1).is_some_and(|order| order.text.eq_ignore_ascii_case("deny,allow"));
                 continue;
             }
-            let list = if line.name() == "allow" { &mut allow } else { &mut deny };
+            let is_deny = line.name() == "deny";
             for from in line.words.iter().skip(2) {
-                let one = if from.text.eq_ignore_ascii_case("all") { Some(Who::default()) } else { None };
-                let Some(one) = one.or_else(|| Some(Who { only: Some(vec![net(&from.text)?]), ..Who::default() })) else {
+                let one = if goes_by(from).is_some() {
+                    self.those_with(line, from, is_deny, asker)?
+                } else if from.text.eq_ignore_ascii_case("all") {
+                    Who::default()
+                } else if let Some(net) = net(&from.text) {
+                    Who { only: Some(vec![net]), ..Who::default() }
+                } else {
                     let text = format!("\"{}\" goes by {}, and jetgate only goes by addresses", self.shown(line), from.text);
                     self.once(line.at(), text, Some("Write the addresses, such as Require ip 192.0.2.7"));
                     return None;
                 };
+                let list = if is_deny { &mut deny } else { &mut allow };
                 *list = std::mem::take(list).or(one);
             }
         }
@@ -535,7 +541,7 @@ impl<'a> Sites<'a> {
             }
             section.new = new;
             if !old.is_empty() {
-                section.old = self.order(&old);
+                section.old = self.order(&old, asker);
             }
             self.answers(inner, Asker { what: "about a header", is_early: false, ..asker }, &mut section.lines);
             self.pages(inner, &mut section.lines);

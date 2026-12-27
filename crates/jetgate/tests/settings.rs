@@ -318,6 +318,8 @@ fn a_variable_of_apache_decides_who_gets_in() {
     let not = |name: &str| format!("<RequireAll>\nRequire all granted\nRequire not env {name}\n</RequireAll>");
     let both = |net: &str| format!("<RequireAll>\nRequire ip {net}\nRequire not env bad\n</RequireAll>");
     let one = |net: &str| format!("Require ip {net}\nRequire env good");
+    let old = |order: &str, allow: &str, deny: &str| format!("Order {order}\nAllow from {allow}\nDeny from {deny}");
+    let both_of = format!("{bad}{key}");
     let (club, mut wrong) = (format!("Directory {folder}/club"), Vec::new());
     for (section, rule, requests) in [
         ("Location /", not("bad"), &[("/a.txt", bad, "403"), ("/a.txt", "", "200"), ("/club/a.pdf", bad, "403")][..]),
@@ -346,6 +348,30 @@ fn a_variable_of_apache_decides_who_gets_in() {
         ("Location /club", "Order deny,allow\nDeny from 127.0.0.0/8\nAllow from 127.0.0.9".to_owned(), &[("/club/a.txt", "", "403")]),
         // Apache comes to `SetEnv` too late.
         ("Location /club", "Require env late".to_owned(), &[("/club/a.txt", "", "403"), ("/a.txt", "", "200")]),
+        // The old words. The first one is how most sites keep a robot out.
+        ("Location /", old("allow,deny", "all", "env=bad"), &[("/a.txt", bad, "403"), ("/a.txt", "", "200"), ("/club/a.pdf", bad, "403")]),
+        (&*club, old("Allow,Deny", "all", "env=bad"), &[("/club/a.pdf", bad, "403"), ("/club/a.txt", "", "200"), ("/a.txt", bad, "200")]),
+        (
+            "FilesMatch \"\\.pdf$\"",
+            old("allow,deny", "all", "env=other env=bad"),
+            &[("/club/a.pdf", bad, "403"), ("/club/a.pdf", "X-Other: 1\r\n", "403"), ("/club/a.pdf", "", "200"), ("/a.txt", bad, "200")],
+        ),
+        ("Location /club", "Deny from env=bad".to_owned(), &[("/club/a.txt", bad, "403"), ("/club/a.txt", "", "200")]),
+        ("Location /club", old("deny,allow", "env=good", "all"), &[("/club/a.txt", "", "403"), ("/club/a.txt", key, "200")]),
+        ("Location /club", old("deny,allow", "192.0.2.7 env=good", "all"), &[("/club/a.txt", "", "403"), ("/club/a.txt", key, "200")]),
+        ("Location /club", old("allow,deny", "env=!bad", "192.0.2.7"), &[("/club/a.txt", bad, "403"), ("/club/a.txt", "", "200")]),
+        ("Location /club", old("allow,deny", "all", "env=!good"), &[("/club/a.txt", "", "403"), ("/club/a.txt", key, "200")]),
+        // Who fits both lists: the word that comes last counts.
+        (
+            "Location /club",
+            old("deny,allow", "env=good", "env=bad"),
+            &[("/club/a.txt", bad, "403"), ("/club/a.txt", &both_of, "200"), ("/club/a.txt", "", "200")],
+        ),
+        (
+            "Location /club",
+            old("allow,deny", "env=good", "env=bad"),
+            &[("/club/a.txt", key, "200"), ("/club/a.txt", &both_of, "403"), ("/club/a.txt", "", "403")],
+        ),
     ] {
         let sets = [
             ("bad", "BrowserMatch BadBot bad\n"),

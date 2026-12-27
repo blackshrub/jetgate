@@ -597,7 +597,9 @@ fn a_rule_that_goes_by_a_variable_is_an_if() {
     let lines = "BrowserMatch BadBot bad\nSetEnvIf X-Key ^open$ good\n\
                  <Location /club>\nRequire ip 10.0.0.0/8\nRequire env good\n</Location>\n\
                  <Location /shop>\n<RequireAll>\nRequire ip 10.0.0.0/8\nRequire not env bad\n</RequireAll>\n</Location>\n\
-                 <Location /old>\nOrder deny,allow\nDeny from 10.0.0.0/8\nAllow from 10.0.0.5\n</Location>";
+                 <Location /old>\nOrder deny,allow\nDeny from 10.0.0.0/8\nAllow from 10.0.0.5\n</Location>\n\
+                 <Location /bots>\nOrder Allow,Deny\nAllow from all\nDeny from env=bad\n</Location>\n\
+                 <Location /team>\nOrder deny,allow\nDeny from all\nAllow from 10.0.0.0/8 env=good\n</Location>";
     let (text, notes) = said("apache-rules-env", &site(lines));
     assert!(notes.is_empty(), "{notes:?}");
     let two = |first: &str, second: &str| {
@@ -607,6 +609,8 @@ fn a_rule_that_goes_by_a_variable_is_an_if() {
         ("/club", two("not {listed}", "not {good}")),
         ("/shop", "        allow 10.0.0.0/8\n\n        if {bad} {\n            respond 403\n        }\n".to_owned()),
         ("/old", two("not {listed-2}", "{listed}")),
+        ("/bots", "        if {bad} {\n            respond 403\n        }\n".to_owned()),
+        ("/team", two("not {listed}", "not {good}")),
     ] {
         for path in [path.to_owned(), format!("{path}/*")] {
             let block = format!("    {path} {{\n{inside}    }}\n");
@@ -632,6 +636,18 @@ fn rules_that_would_leave_a_folder_open_are_refused() {
             "<Location /x>\n<RequireAll>\nRequire all granted\n<RequireNone>\nRequire env bad\n</RequireNone>\n</RequireAll>\n</Location>",
             ":9:1: \"Require env bad\" should keep somebody out, but no line sets bad, so it keeps out nobody\n  \
              9 | Require env bad\n    | ^^^^^^^\n  \
+             Write the line that sets it, such as: SetEnvIf User-Agent BadBot bad\n",
+        ),
+        (
+            "SetEnv bad 1\n<Location /x>\nOrder allow,deny\nAllow from all\nDeny from env=bad\n</Location>",
+            ":9:1: \"Deny from env=bad\" should keep somebody out, but Apache fills in SetEnv only after it has decided who gets in, so it keeps out nobody\n  \
+             9 | Deny from env=bad\n    | ^^^^\n  \
+             Write the line that sets it, such as: SetEnvIf User-Agent BadBot bad\n",
+        ),
+        (
+            "<Location /x>\nOrder allow,deny\nAllow from env=!bad\n</Location>",
+            ":7:1: \"Allow from env=!bad\" should keep somebody out, but no line sets bad, so it keeps out nobody\n  \
+             7 | Allow from env=!bad\n    | ^^^^^\n  \
              Write the line that sets it, such as: SetEnvIf User-Agent BadBot bad\n",
         ),
         (
@@ -1110,7 +1126,7 @@ fn what_shall_not_get_smaller_stays_as_it_is() {
     );
 }
 
-/// Whoever cannot be followed is a mistake, and so is every line that lets people in or keeps them out by a variable.
+/// Whoever cannot be followed is a mistake, and so is a rule that would keep out nobody.
 #[test]
 fn variables_that_cannot_be_followed_say_what_to_write() {
     let (folder, checked) = folder(
@@ -1146,7 +1162,7 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
              <Location /shop>\n\
              Order allow,deny\n\
              Allow from all\n\
-             Deny from env=bad\n\
+             Deny from env=gone\n\
              </Location>\n\
              <Location /cart>\n\
              <RequireAll>\n\
@@ -1228,10 +1244,10 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          | ^^^^^^\n  \
          Write it outside of all sections, by the address: SetEnvIf Request_URI ^/health dontlog\n\
          \n\
-         httpd.conf:30:1: \"Deny from env=bad\" goes by env=bad, and jetgate only goes by addresses\n  \
-         30 | Deny from env=bad\n     \
+         httpd.conf:30:1: \"Deny from env=gone\" should keep somebody out, but no line sets gone, so it keeps out nobody\n  \
+         30 | Deny from env=gone\n     \
          | ^^^^\n  \
-         Write the addresses, such as Require ip 192.0.2.7\n\
+         Write the line that sets it, such as: SetEnvIf User-Agent BadBot gone\n\
          \n\
          httpd.conf:35:1: \"Require not env gone\" should keep somebody out, but no line sets gone, so it keeps out nobody\n  \
          35 | Require not env gone\n     \
