@@ -9,7 +9,7 @@ use crate::{
     numbers::{Ended, Reason, Sending},
     part::{Part, Text},
     route::says,
-    runtime::here,
+    runtime::{here, sleep},
     secure::Port,
     server::{Counted, encrypt, meet},
     setup::Setup,
@@ -341,11 +341,14 @@ async fn join(socket: &Socket, link: &Socket, stream: &Stream, told: &Told, came
     let application = (link, Ended::Application, Ended::ApplicationLost);
     let mut there = pin!(pass_on(visitor, application, |length| count(0, length), &both));
     let mut back = pin!(pass_on(application, visitor, |length| count(1, length), &both));
-    match first_of(there.as_mut(), back.as_mut()).await {
+    let is_whole = match first_of(there.as_mut(), back.as_mut()).await {
         Either::First(true) => back.await,
         Either::Second(true) => there.await,
         _ => false,
     };
+    // The application may have answered early, and closed while the visitor still speaks. If something of that stayed unread, the kernel
+    // would break the connection off and forget what of the answer is still on its way.
+    while is_whole && socket.receive().await.is_ok_and(|part| !part.is_empty()) {}
     both.ended.get().unwrap_or(Ended::Idle)
 }
 
@@ -373,17 +376,45 @@ async fn pass_on(from: (&Socket, Ended, Ended), to: (&Socket, Ended, Ended), cou
     if both.ended.get().is_none() {
         both.ended.set(Some(ended));
     }
-    if ended == Ended::Idle {
-        return false;
+    if ended != Ended::Idle {
+        both.silence.set(both.silence.get().min(AFTER));
+        here().limit(both.silence.get());
+        if ended == lost {
+            // What breaks off must not look complete to the other side either.
+            arrive(to, both.silence.get()).await;
+            net::reset(to.as_raw_fd());
+            return false;
+        }
+        // The other side hears that nothing follows, and may finish what it has to say.
+        match to.finish().await {
+            Ok(()) => {
+                to.end();
+                return true;
+            }
+            Err(e) if !is_late(&e) => return true,
+            Err(_) => {}
+        }
     }
-    // The other side hears that nothing follows, and may finish what it has to say.
-    both.silence.set(both.silence.get().min(AFTER));
-    here().limit(both.silence.get());
-    match to.finish().await {
-        Ok(()) => to.end(),
-        Err(e) => return !is_late(&e),
+    // It is jetgate that cuts the connection here, and neither of them may take that for an end.
+    [from, to].iter().for_each(|side| net::reset(side.as_raw_fd()));
+    false
+}
+
+/// Waits until one side has got all that was sent to it, as long as some of it still arrives.
+async fn arrive(side: &Socket, silence: Duration) {
+    if side.flush().await.is_err() {
+        return;
     }
-    true
+    let mut left = net::on_its_way(side.as_raw_fd());
+    while left > 0 && !here().is_late() {
+        // The kernel does not say when it has arrived.
+        sleep(Duration::from_millis(10)).await;
+        let now = net::on_its_way(side.as_raw_fd());
+        if now < left {
+            here().limit(silence);
+        }
+        left = now;
+    }
 }
 
 #[cfg(test)]

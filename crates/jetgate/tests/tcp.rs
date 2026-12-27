@@ -5,8 +5,9 @@ mod common;
 use common::{authority::*, *};
 use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
-    io::{self, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::fd::AsRawFd,
     process,
     sync::{
         Arc,
@@ -282,7 +283,9 @@ fn only_who_is_allowed_gets_in_and_a_line_says_how_it_went() {
 #[test]
 fn a_connection_ends_when_nothing_moves_on_it() {
     both(|has_ring| {
-        let (front, address) = for_all(&format!("app {}\n idle 1s\n log streams.log", echo()), has_ring);
+        let (say, hear) = mpsc::channel();
+        let back = behind(move |stream| say.send(io::copy(&mut &stream, &mut &stream).map_err(|e| e.kind())).unwrap());
+        let (front, address) = for_all(&format!("app {back}\n idle 1s\n log streams.log"), has_ring);
         let mut stream = visit(address);
         // As long as something does, it stays.
         for _ in 0..4 {
@@ -291,9 +294,116 @@ fn a_connection_ends_when_nothing_moves_on_it() {
             stream.read_exact(&mut [0]).unwrap();
         }
         let start = Instant::now();
-        assert!(!matches!(stream.read(&mut [0]), Ok(1..)));
+        // Neither of them takes it for a normal end.
+        assert_eq!(stream.read(&mut [0]).unwrap_err().kind(), ErrorKind::ConnectionReset);
         assert!((500..5000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+        // Others who test on this machine may have come to the same port.
+        let mut results = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(10)).ok());
+        assert!(results.any(|result| result == Err(ErrorKind::ConnectionReset)));
         has(&front.written("streams.log", "end="), &[" in=4 out=4 ", " end=idle\n"]);
+    });
+}
+
+/// More than what somebody who reads slowly has got when all of it is sent.
+const MUCH: usize = 1_000_000;
+
+/// Waits until the other side has got all that was sent on this connection.
+fn wait_for_all(stream: &TcpStream) {
+    let mut left = 1;
+    while left > 0 {
+        thread::sleep(Duration::from_millis(1));
+        // SAFETY: the kernel writes one number there.
+        assert_eq!(unsafe { libc::ioctl(stream.as_raw_fd(), libc::TIOCOUTQ, &raw mut left) }, 0);
+    }
+}
+
+/// Breaks a connection off, as the kernel does it for a program that is gone all at once.
+fn break_off(stream: TcpStream) {
+    wait_for_all(&stream);
+    let now = libc::linger { l_onoff: 1, l_linger: 0 };
+    // SAFETY: the value has the size that is passed.
+    let result = unsafe {
+        libc::setsockopt(stream.as_raw_fd(), libc::SOL_SOCKET, libc::SO_LINGER, (&raw const now).cast(), size_of_val(&now) as u32)
+    };
+    assert_eq!(result, 0);
+}
+
+/// Reads until the end, and says how much came and how it ended.
+fn heard(from: &mut (impl Read + ?Sized)) -> (usize, Result<(), ErrorKind>) {
+    let mut all = Vec::new();
+    let result = from.read_to_end(&mut all);
+    (all.len(), result.map(|_| ()).map_err(|e| e.kind()))
+}
+
+#[test]
+fn what_breaks_off_does_not_look_complete() {
+    both(|has_ring| {
+        let (say, hear) = mpsc::channel();
+        let breaking = behind(move |mut stream| {
+            stream.read_exact(&mut [0; 5]).unwrap();
+            stream.write_all(&[7; MUCH]).unwrap();
+            break_off(stream);
+            say.send(()).unwrap();
+        });
+        // This visitor still has much to read when the application is gone.
+        let ask_slowly = |visitor: &mut dyn Stays| {
+            visitor.write_all(b"hello").unwrap();
+            let mut first = 0;
+            while hear.try_recv().is_err() {
+                match visitor.read(&mut [0; 10_000]) {
+                    Ok(count @ 1..) => first += count,
+                    other => return (first, other.map(|_| ()).map_err(|e| e.kind())),
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+            thread::sleep(Duration::from_millis(100));
+            let (rest, result) = heard(visitor);
+            (first + rest, result)
+        };
+        let broken = (MUCH, Err(ErrorKind::ConnectionReset));
+        let (front, address) = for_all(&format!("app {breaking}\n log streams.log"), has_ring);
+        assert_eq!(ask_slowly(&mut visit(address)), broken);
+        has(&front.written("streams.log", "end="), &[&format!(" in=5 out={MUCH} "), " end=application-lost\n"]);
+        // Where jetgate takes the encryption off, it does not say within it that this is the end either.
+        let front = Server::begin(&opened("site.test", "a.pem a.key", &format!("app {breaking}")), &certificates(), has_ring);
+        assert_eq!(ask_slowly(&mut StreamOwned::new(tls("site.test"), visit(front.address))), broken);
+
+        let (say, hear) = mpsc::channel();
+        let hearing = behind(move |mut stream| say.send(heard(&mut stream)).unwrap());
+        let (front, address) = for_all(&format!("app {hearing}\n log streams.log"), has_ring);
+        let mut visitor = visit(address);
+        visitor.write_all(&[7; MUCH]).unwrap();
+        break_off(visitor);
+        assert_eq!(hear.recv_timeout(Duration::from_secs(10)).unwrap(), broken);
+        has(&front.written("streams.log", "end="), &[&format!(" in={MUCH} out=0 "), " end=visitor-lost\n"]);
+    });
+}
+
+#[test]
+fn an_early_answer_arrives_while_the_visitor_goes_on() {
+    both(|has_ring| {
+        // The first one says that nothing follows. The other one just closes, and leaves so much unread that the kernel breaks it off.
+        for says_so in [true, false] {
+            let early = behind(move |mut stream| {
+                stream.read_exact(&mut [0; 5]).unwrap();
+                stream.write_all(&[7; MUCH]).unwrap();
+                if says_so {
+                    stream.shutdown(Shutdown::Write).unwrap();
+                }
+                wait_for_all(&stream);
+            });
+            let (_front, address) = for_all(&format!("app {early}"), has_ring);
+            let mut visitor = visit(address);
+            let mut going_on = visitor.try_clone().unwrap();
+            going_on.write_all(b"hello").unwrap();
+            let sender = thread::spawn(move || while going_on.write_all(&[1; 10_000]).is_ok() {});
+            thread::sleep(Duration::from_millis(100));
+            let (length, result) = heard(&mut visitor);
+            assert_eq!(length, MUCH, "{says_so} {result:?}");
+            assert!(result.is_ok() || !says_so, "{result:?}");
+            let _ = visitor.shutdown(Shutdown::Both);
+            sender.join().unwrap();
+        }
     });
 }
 
