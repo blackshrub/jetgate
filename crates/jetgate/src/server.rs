@@ -14,7 +14,7 @@ use crate::{
     secure::{Port, Secure},
     setup::{Live, Setup},
     socket::Socket,
-    told,
+    tcp, told,
 };
 use protocols::http3::{Arrival, Home};
 use std::{
@@ -478,10 +478,12 @@ impl Worker {
         // The door may have been closed since then, and another one taken its place.
         let Some(door) = live.door(&visitor) else { return };
         let port = live.ports.at(door.listener).cloned();
-        if live.config.listeners[door.listener].proxy {
-            here().spawn(introduce(socket, visitor, port, counted));
+        let listener = &live.config.listeners[door.listener];
+        let way = (!listener.streams.is_empty()).then(|| tcp::Way { setup: self.setup.clone(), listener: door.listener });
+        if listener.proxy {
+            here().spawn(introduce(socket, visitor, port, way, counted));
         } else {
-            meet(socket, visitor, port, Part::EMPTY, counted);
+            meet(socket, visitor, port, way, Part::EMPTY, counted);
         }
     }
 }
@@ -508,11 +510,12 @@ pub fn guest(door: usize, arrival: Arrival) -> Guest {
     found.expect("only a worker has visitors")
 }
 
-/// Begins with a visitor of whom these bytes have come already.
-fn meet(socket: Socket, visitor: Visitor, port: Option<Arc<Port>>, came: Part, counted: Counted) {
-    match port {
-        Some(port) => here().spawn(greet(socket, visitor, port, came, counted)),
-        None => here().spawn(http1::serve(socket, visitor, came, counted)),
+/// Begins with a visitor of whom these bytes have come already. With a `way`, it may be one who is sent on.
+pub fn meet(socket: Socket, visitor: Visitor, port: Option<Arc<Port>>, way: Option<tcp::Way>, came: Part, counted: Counted) {
+    match (way, port) {
+        (Some(way), port) => here().spawn(tcp::sort(socket, visitor, port, way, came, counted)),
+        (None, Some(port)) => here().spawn(greet(socket, visitor, port, came, counted)),
+        (None, None) => here().spawn(http1::serve(socket, visitor, came, counted)),
     };
 }
 
@@ -524,7 +527,7 @@ fn limit(visitor: &Visitor) {
 }
 
 /// Lets the server in front say who the visitor is, before anything else is read.
-async fn introduce(socket: Socket, mut visitor: Visitor, port: Option<Arc<Port>>, counted: Counted) {
+async fn introduce(socket: Socket, mut visitor: Visitor, port: Option<Arc<Port>>, way: Option<tcp::Way>, counted: Counted) {
     limit(&visitor);
     let mut came = Part::EMPTY;
     let (used, said) = loop {
@@ -543,7 +546,7 @@ async fn introduce(socket: Socket, mut visitor: Visitor, port: Option<Arc<Port>>
     };
     came.skip(used);
     visitor.told = said.map(Box::new);
-    meet(socket, visitor, port, came, counted);
+    meet(socket, visitor, port, way, came, counted);
 }
 
 /// Says that somebody has come to a door where only servers may come that say who their visitor is. Once a minute is enough.
@@ -559,6 +562,20 @@ fn complain(visitor: &Visitor) {
     }
 }
 
+/// Goes through the handshake with somebody of whom these bytes have come already. Returns what has come behind it, or nothing if it
+/// has failed.
+pub async fn encrypt(socket: &mut Socket, visitor: &mut Visitor, port: &Port, came: Part) -> Option<Part> {
+    Turn::to_begin(HANDSHAKE).await;
+    let connection = port.tls.connection(Some(visitor.reached().ip()));
+    let Ok(first) = socket.encrypt(connection, came).await else {
+        with_worker(|worker| worker.handshakes.borrow_mut().failed += 1);
+        return None;
+    };
+    visitor.secure = socket.with_tls(|connection| Box::new(Secure::new(connection, port)));
+    visitor.secure.iter().for_each(|secure| _ = with_worker(|worker| worker.handshakes.borrow_mut().add(secure)));
+    Some(first)
+}
+
 /// Goes through the handshake with a new client, and finds out what it speaks. All that is needed for it is given back then:
 /// another task serves the client.
 async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, mut came: Part, counted: Counted) {
@@ -569,18 +586,9 @@ async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, mut ca
     }
     // Some speak HTTP at a port for HTTPS. They are told where to go.
     if !came.is_empty() && !came[0].is_ascii_uppercase() {
-        Turn::to_begin(HANDSHAKE).await;
-        let connection = port.tls.connection(Some(visitor.reached().ip()));
-        match socket.encrypt(connection, came).await {
-            Ok(first) => came = first,
-            Err(_) => {
-                with_worker(|worker| worker.handshakes.borrow_mut().failed += 1);
-                return;
-            }
-        }
+        let Some(first) = encrypt(&mut socket, &mut visitor, &port, came).await else { return };
+        came = first;
     }
-    visitor.secure = socket.with_tls(|connection| Box::new(Secure::new(connection, &port)));
-    visitor.secure.iter().for_each(|secure| _ = with_worker(|worker| worker.handshakes.borrow_mut().add(secure)));
     if came.is_empty() && visitor.secure.is_none() {
         return;
     }

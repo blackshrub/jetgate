@@ -1059,3 +1059,326 @@ there is no site here, so nobody would get an answer
 1 mistake. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== lines that need HTTP where connections are sent on
+tcp://turn.example.com:443 {
+    app 127.0.0.1:5349
+    /api/* app 127.0.0.1:3000
+    files /var/www
+    timeout idle 10m
+    app-header X-Real-IP {client}
+    limit 10 connections per client
+}
+---
+jetgate.conf:3:5: "/api/*" is a path. Paths need HTTP, and with tcp:// nobody looks into the connections
+  3 |     /api/* app 127.0.0.1:3000
+    |     ^^^^^^
+  Take this out. Or make it a website, if HTTP is spoken here: write turn.example.com:443 in place of tcp://turn.example.com:443.
+
+jetgate.conf:4:5: "files" needs HTTP, and with tcp:// nobody looks into the connections
+  4 |     files /var/www
+    |     ^^^^^
+  Take this out. Or make it a website, if HTTP is spoken here: write turn.example.com:443 in place of tcp://turn.example.com:443.
+
+jetgate.conf:5:5: "timeout idle" needs HTTP, and with tcp:// nobody looks into the connections
+  5 |     timeout idle 10m
+    |     ^^^^^^^
+  Write this instead:
+    |     idle 10m
+
+jetgate.conf:6:5: "app-header" needs HTTP, and with tcp:// nobody looks into the connections
+  6 |     app-header X-Real-IP {client}
+    |     ^^^^^^^^^^
+  Write this instead:
+    |     app-proxy v2
+
+jetgate.conf:7:5: "limit" does not work with tcp:// yet
+  7 |     limit 10 connections per client
+    |     ^^^^^
+  Take this line out. Who may come at all is said with "allow" and "deny".
+
+5 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== lines for TLS where connections go on as they came
+tcp://turn.example.com {
+    listen 8443 tls
+    certificate /etc/ssl/turn.pem /etc/ssl/turn.key
+    app https://10.0.0.5
+}
+---
+jetgate.conf:2:17: with tcp:// the connections go on as they came, so the application opens TLS and has the certificate
+  2 |     listen 8443 tls
+    |                 ^^^
+  Take "tls" out. Or write tls://turn.example.com in the head of the site, and jetgate opens TLS.
+  1 more like this: jetgate.conf:3
+
+jetgate.conf:4:9: the connections go on as they are, so only an address and a port may stand here
+  4 |     app https://10.0.0.5
+    |         ^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     app 10.0.0.5:443
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a name both as a website and with tcp://
+tcp://example.com { app 127.0.0.1:5349 }
+example.com { files /var/www }
+---
+jetgate.conf:1:1: "example.com" is a website on this port as well, and only one of them can have the name
+  1 | tcp://example.com { app 127.0.0.1:5349 }
+    | ^^^^^^^^^^^^^^^^^
+  Give one of them another name or another port.
+  The other one: jetgate.conf:2
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== everybody on a port that has websites
+example.com { files /var/www }
+tcp://:443 { app 127.0.0.1:5349 }
+---
+jetgate.conf:2:1: this port has websites too, so not everybody who comes there can be sent on
+  2 | tcp://:443 { app 127.0.0.1:5349 }
+    | ^^^^^^^^^^
+  Write a name in the head, such as tcp://turn.example.com, and only those who ask for it are sent on. Or take another port.
+  The other one: jetgate.conf:1
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== names that no greeting asks for
+tcp://3306 { app 10.0.0.5:3306 }
+tcp:// { app 10.0.0.5:3306 }
+tcp://10.0.0.1:3306 { app 10.0.0.5:3306 }
+tcp://www.example.* { app 10.0.0.5:3306 }
+tcp://turn.example.com, example.com { app 10.0.0.5:3306 }
+---
+jetgate.conf:1:1: a port has a colon before it
+  1 | tcp://3306 { app 10.0.0.5:3306 }
+    | ^^^^^^^^^^
+  Write this instead:
+    | tcp://:3306 { app 10.0.0.5:3306 }
+
+jetgate.conf:2:1: a name or a port has to follow here
+  2 | tcp:// { app 10.0.0.5:3306 }
+    | ^^^^^^
+  Write this instead:
+    | tcp://:3306 { app 10.0.0.5:3306 }
+
+jetgate.conf:3:1: the greeting of TLS never asks for an address, so nobody would get here
+  3 | tcp://10.0.0.1:3306 { app 10.0.0.5:3306 }
+    | ^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    | tcp://:3306 {
+    |     listen 10.0.0.1:3306
+    |     ...
+    | }
+
+jetgate.conf:4:1: with tcp:// and tls://, a star may only stand at the beginning of a name
+  4 | tcp://www.example.* { app 10.0.0.5:3306 }
+    | ^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    | tcp://*.example.com { app 10.0.0.5:3306 }
+
+jetgate.conf:5:25: "example.com" is a website, and other names of this block send connections on as they are
+  5 | tcp://turn.example.com, example.com { app 10.0.0.5:3306 }
+    |                         ^^^^^^^^^^^
+  Give the website a block of its own. The two have different lines.
+
+5 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== connections that go nowhere, or to two places
+tcp://:3306 { idle 1h }
+tcp://:3307 { app 10.0.0.5:3306; app 10.0.0.6:3306 }
+tcp://:3308 { app {host}:3306 }
+---
+jetgate.conf:1:1: nobody knows where the connections of this site go
+  1 | tcp://:3306 { idle 1h }
+    | ^^^^^^^^^^^
+  Add this to the site:
+    |     app 127.0.0.1:5349
+
+jetgate.conf:2:34: "app" stands in this site twice, so nobody knows where the connections go
+  2 | tcp://:3307 { app 10.0.0.5:3306; app 10.0.0.6:3306 }
+    |                                  ^^^
+  Write all addresses behind one "app", with a comma between them.
+
+jetgate.conf:3:19: no request is read here that could fill in "{host}:3306"
+  3 | tcp://:3308 { app {host}:3306 }
+    |                   ^^^^^^^^^^^
+  Write this instead:
+    | tcp://:3308 { app 127.0.0.1:5349 }
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== the lines of tcp:// in a website and above the sites
+idle 1h
+example.com {
+    files /var/www
+    idle 10m
+    app-proxy v2
+}
+---
+jetgate.conf:1:1: "idle" says something about one site, so it belongs into its block
+  1 | idle 1h
+    | ^^^^
+  Write this instead:
+    | tcp://turn.example.com {
+    |     app 127.0.0.1:5349
+    |     idle 1h
+    | }
+
+jetgate.conf:4:5: "idle" is only for sites with tcp:// or tls://, which send connections on as they are
+  4 |     idle 10m
+    |     ^^^^
+  Write this instead:
+    |     timeout idle 10m
+
+jetgate.conf:5:5: "app-proxy" is only for sites with tcp:// or tls://, which send connections on as they are
+  5 |     app-proxy v2
+    |     ^^^^^^^^^
+  Take this line out. The application of a website finds the visitor in the header X-Forwarded-For.
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== what idle, app-proxy and log can say
+tcp://:3306 {
+    app 10.0.0.5:3306
+    idle forever
+    app-proxy v3
+    log /var/log/db.log combined
+    ap-proxy v2
+}
+---
+jetgate.conf:3:10: "idle" needs a time, such as 1h
+  3 |     idle forever
+    |          ^^^^^^^
+  Write this instead:
+    |     idle 1h
+
+jetgate.conf:4:15: "app-proxy" needs v2 or v1
+  4 |     app-proxy v3
+    |               ^^
+  Write this instead:
+    |     app-proxy v2
+
+jetgate.conf:5:25: a log of connections has lines of its own form, because there are no requests in it
+  5 |     log /var/log/db.log combined
+    |                         ^^^^^^^^
+  Write this instead:
+    |     log /var/log/db.log
+
+jetgate.conf:6:5: there is no line "ap-proxy"
+  6 |     ap-proxy v2
+    |     ^^^^^^^^
+  Write this instead:
+    |     app-proxy v2
+
+4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a group that picks by something of HTTP where connections are sent on
+group web { 10.0.0.5:8080; pick by {uri} }
+tcp://:3307 { app web }
+---
+jetgate.conf:2:19: the group "web" picks by {uri}, and no request is read here that has it
+  2 | tcp://:3307 { app web }
+    |                   ^^^
+  Write "pick by {client}" in the group, or make another group for this site.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a check in HTTP where connections are sent on
+group db {
+    10.0.0.5:3306
+    check /health every 5s status 200 204 fails 3 host db.example.com
+}
+group mail {
+    10.0.0.6:993
+    check /
+}
+tcp://:3306 { app db }
+tls://mail.example.com {
+    app mail
+}
+tcp://:993 app mail
+---
+jetgate.conf:3:11: this asks for /health in HTTP, but the group "db" is only used by sites like tcp://:3306. An application that does not speak HTTP would count as down for ever. Without a path, a connection is enough
+  3 |     check /health every 5s status 200 204 fails 3 host db.example.com
+    |           ^^^^^^^
+  Write this instead:
+    |     check every 5s fails 3
+
+jetgate.conf:7:11: this asks for / in HTTP, but the group "mail" is only used by sites like tls://mail.example.com. An application that does not speak HTTP would count as down for ever. Without a path, a connection is enough
+  7 |     check /
+    |           ^
+  Write this instead:
+    |     check every 2s
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== two sites that get the same connections
+tcp://turn.example.com { app 10.0.0.5:443 }
+tls://turn.example.com { app 10.0.0.6:443 }
+tcp://:3306 { app 10.0.0.5:3306 }
+tcp://:3306 { app 10.0.0.6:3306 }
+---
+jetgate.conf:2:1: "turn.example.com" is sent on by another site on this port already
+  2 | tls://turn.example.com { app 10.0.0.6:443 }
+    | ^^^^^^^^^^^^^^^^^^^^^^
+  Write the addresses of both behind one "app", or give this one another name or another port.
+  The other one: jetgate.conf:1
+
+jetgate.conf:4:1: another site gets everybody on this port already
+  4 | tcp://:3306 { app 10.0.0.6:3306 }
+    | ^^^^^^^^^^^
+  Write the addresses of both behind one "app", or give this one another name or another port.
+  The other one: jetgate.conf:3
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== the PROXY protocol for one of two sites on a port
+example.com { files /var/www }
+tcp://turn.example.com { listen 443 proxy; app 10.0.0.5:443 }
+---
+jetgate.conf:2:1: another site uses this port without the PROXY protocol
+  2 | tcp://turn.example.com { listen 443 proxy; app 10.0.0.5:443 }
+    | ^^^^^^^^^^^^^^^^^^^^^^
+  Give one of them another port, or write the same words behind "listen" in both.
+  The other one: jetgate.conf:1
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== TLS without a certificate
+tls://localhost:1936 { app 10.0.0.5:1935 }
+tls://*.example.com { app 10.0.0.5:1935 }
+tls://live.example.com { app 10.0.0.5:1935; certificate off }
+---
+jetgate.conf:1:1: this site needs a certificate of its own. Nobody gives one for names that are not public
+  1 | tls://localhost:1936 { app 10.0.0.5:1935 }
+    | ^^^^^^^^^^^^^^^^^^^^
+  Add this to the site, or write tcp://localhost to do without:
+    |     certificate /etc/ssl/localhost.pem /etc/ssl/localhost.key
+
+jetgate.conf:2:1: jetgate cannot get a certificate for *.example.com by itself. A name with a star takes a change in the DNS
+  2 | tls://*.example.com { app 10.0.0.5:1935 }
+    | ^^^^^^^^^^^^^^^^^^^
+  Add this to the site, or write each name in place of the star, such as www.example.com:
+    |     certificate /etc/ssl/example.com.pem /etc/ssl/example.com.key
+
+jetgate.conf:3:45: with tls://, jetgate opens TLS, and it cannot do that without a certificate
+  3 | tls://live.example.com { app 10.0.0.5:1935; certificate off }
+    |                                             ^^^^^^^^^^^
+  Take this line out. Or write tcp:// in the head, and the connections go on as they came.
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

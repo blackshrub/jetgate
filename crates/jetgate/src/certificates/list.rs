@@ -24,11 +24,18 @@ struct Row {
 /// All names that visitors can ask for with TLS, by their site.
 pub fn names(live: &Live) -> BTreeMap<usize, BTreeSet<String>> {
     let mut all = BTreeMap::<usize, BTreeSet<String>>::new();
-    for hosts in live.config.listeners.iter().filter(|listener| listener.tls).map(|listener| &listener.hosts) {
+    for listener in live.config.listeners.iter().filter(|listener| listener.tls) {
+        let (hosts, streams) = (&listener.hosts, &listener.streams);
         hosts.all().for_each(|target| _ = all.entry(target.site).or_default());
         let ends = hosts.ends.iter().map(|(end, target)| (format!("*{end}"), target));
         for (name, target) in hosts.exact.iter().map(|(name, target)| (name.clone(), target)).chain(ends) {
             all.entry(target.site).or_default().insert(name);
+        }
+        let ends = streams.ends.iter().map(|(end, number)| (format!("*{end}"), number));
+        let named =
+            streams.exact.iter().map(|(name, number)| (name.clone(), number)).chain(ends).map(|(name, number)| (Some(name), number));
+        for (name, number) in named.chain(streams.other.iter().map(|number| (None, number))) {
+            all.entry(live.config.sites.len() + number).or_default().extend(name);
         }
     }
     all
@@ -39,7 +46,9 @@ fn rows(live: &Live, now: u64) -> BTreeSet<Row> {
     for (site, mut names) in names(live) {
         let shown: Vec<_> = live.ports.shown(site).iter().map(|one| Certificate::read(one)).collect();
         let mut paths: Vec<String> = Vec::new();
-        match &live.config.sites[site].tls.certificate {
+        // The application has the certificate if the connection is sent on as it came.
+        let Some(tls) = live.config.tls(site) else { continue };
+        match &tls.certificate {
             model::Certificate::None => continue,
             model::Certificate::Files(pairs) => {
                 paths = pairs.iter().map(|(chain, _)| chain.display().to_string()).collect();

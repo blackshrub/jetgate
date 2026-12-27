@@ -9,9 +9,11 @@ pub enum Place {
     Site,
     /// In a site or in a block for a path. Above the sites it holds for all of them.
     Anywhere,
+    /// Only in a site with `tcp://` or `tls://`.
+    Stream,
 }
 
-use Place::{Anywhere, Site, Top};
+use Place::{Anywhere, Site, Stream, Top};
 
 /// The name of a line, where it may stand, an example, and what it does.
 pub const LINES: &[(&str, Place, &str, &str)] = &[
@@ -294,6 +296,14 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Who gives the certificates, and whom to write to.",
     ),
     ("dns", Top, "dns 1.1.1.1", "Where names are looked up."),
+    // Connections that are sent on without looking into them.
+    (
+        "app-proxy",
+        Stream,
+        "app-proxy v2\napp-proxy v1",
+        "Tells the application who the visitor is, with the PROXY protocol. Only for sites with tcp:// or tls://.",
+    ),
+    ("idle", Stream, "idle 1h", "Ends a connection on which nothing moves for so long. Only for sites with tcp:// or tls://."),
     (
         "group",
         Top,
@@ -321,7 +331,7 @@ pub fn most(name: &str, first: &str) -> usize {
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
         | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" => 1,
+        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
         "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
         "app-certificate" | "certificate" => 3,
         "cache-store" => 4,

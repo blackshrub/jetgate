@@ -7,7 +7,7 @@ pub use list::{list, numbers};
 
 use crate::{clock, setup::Live};
 use certificates::{Control, Event, Issuer, Settings, Wanted, covers, run};
-use config::model::{self, Certificate};
+use config::model::{self, Certificate, Config};
 use std::{
     collections::HashMap,
     env,
@@ -112,11 +112,12 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
     let stopped = Arc::new(Control::default());
     stopped.stop();
     run(&settings(stopped), &wanted, &answers, |event| keeper.take(event, true));
-    for Order { wanted, .. } in keeper.orders.iter().filter(|order| is_start && order.shown.is_none()) {
+    for Order { wanted, sites, .. } in keeper.orders.iter().filter(|order| is_start && order.shown.is_none()) {
         let from = wanted.issuer.directory.split('/').nth(2).unwrap_or_default();
         eprintln!(
-            "{}: waiting for the certificate from {from}. Until it is here, visitors get the site with http:// only.",
-            wanted.names.join(", ")
+            "{}: waiting for the certificate from {from}. Until it is here, {}.",
+            wanted.names.join(", "),
+            meanwhile(&keeper.live.config, sites)
         );
     }
     let control = Arc::<Control>::default();
@@ -132,12 +133,22 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
     Some(Running { control, thread })
 }
 
+/// What visitors get as long as there is no certificate for these sites.
+fn meanwhile(config: &Config, sites: &[usize]) -> &'static str {
+    let is_website = |site: &usize| *site < config.sites.len();
+    match (sites.iter().any(is_website), sites.iter().all(is_website)) {
+        (_, true) => "visitors get the site with http:// only",
+        (true, _) => "visitors get the website with http:// only, and nobody gets in with tls://",
+        _ => "nobody gets in",
+    }
+}
+
 impl Keeper {
     /// Each site gets a certificate. Those on several ports that share a name share the certificate too.
     fn new(live: Arc<Live>, base: &Path) -> Self {
         let (mut orders, mut places): (Vec<Order>, HashMap<String, usize>) = Default::default();
-        for (number, site) in live.config.sites.iter().enumerate() {
-            let Certificate::Automatic { issuer, names, files } = &site.tls.certificate else { continue };
+        for (number, tls) in live.config.all_tls() {
+            let Certificate::Automatic { issuer, names, files } = &tls.certificate else { continue };
             let place = names.iter().find_map(|name| places.get(name)).copied().unwrap_or(orders.len());
             if place == orders.len() {
                 let issuer = issuer_from(&live.config.issuers[*issuer]);

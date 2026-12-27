@@ -142,6 +142,13 @@ fn a_check_finds_what_only_the_start_would() {
 }
 
 #[test]
+fn connections_whose_tls_ends_here_need_no_certificate_from_files() {
+    let text = "tls://turn.example.org:8443 {\n    app 127.0.0.1:5349\n}\nhttp://turn.example.org respond 404\n";
+    let (end, out, _) = Folder::with(&[("jetgate.conf", text)]).run(&["check", "."]);
+    assert_eq!(end, 0, "{out}");
+}
+
+#[test]
 fn files_of_nginx_are_read_as_nginx_does() {
     let folder = Folder::with(&[("nginx.conf", NGINX), ("more/site.conf", MORE), ("logs/other.log", "")]);
     let (end, out, errors) = folder.run(&["-t", "-c", "nginx.conf"]);

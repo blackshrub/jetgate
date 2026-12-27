@@ -598,8 +598,9 @@ impl Found {
         }
         let mut wrong = String::new();
         if is_check {
-            for log in &mut config.logs {
-                let path = self.base.join(std::mem::replace(&mut log.path, "/dev/null".into()));
+            let of_streams = config.streams.iter_mut().flat_map(|stream| &mut stream.logs);
+            for path in config.logs.iter_mut().map(|log| &mut log.path).chain(of_streams) {
+                let path = self.base.join(std::mem::replace(path, "/dev/null".into()));
                 let error = can_write(&path).err();
                 error.iter().for_each(|e| wrong += &(log::trouble(&path, e) + "\n"));
             }

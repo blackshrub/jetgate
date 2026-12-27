@@ -96,10 +96,14 @@ groups:
 | `jetgate_cache_limit_bytes` | gauge | `cache` | Memory that a cache may take. |
 | `jetgate_cache_pages` | gauge | `cache` | Pages in a cache. |
 | `jetgate_firewall_requests_total` | counter | `site`, `verdict` | Requests that the firewall has looked at, and what it said. |
+| `jetgate_stream_connections` | gauge | `site` | Open connections of sites with tcp:// or tls://. |
+| `jetgate_stream_connections_total` | counter | `site`, `end` | Connections of sites with tcp:// or tls:// that have ended, and how. |
+| `jetgate_stream_received_bytes_total` | counter | `site` | Bytes that went from visitors to the applications of sites with tcp:// or tls://. |
+| `jetgate_stream_sent_bytes_total` | counter | `site` | Bytes that went from the applications of sites with tcp:// or tls:// to visitors. |
 | `jetgate_application_requests_total` | counter | `application`, `member`, `code` | Answers of the applications, by their status. |
 | `jetgate_application_failures_total` | counter | `application`, `member`, `reason` | Requests for which an application had no good answer, and why. |
 | `jetgate_application_answer_seconds` | histogram | `application`, `member` | Time from the moment an application has the request to the head of its answer. |
-| `jetgate_application_busy` | gauge | `application`, `member` | Requests that an application is working on. |
+| `jetgate_application_busy` | gauge | `application`, `member` | Requests that an application is working on, and connections that were sent on to it. |
 | `jetgate_application_idle_connections` | gauge | `application`, `member` | Open connections to an application that wait for a request. |
 | `jetgate_application_up` | gauge | `application`, `member` | 0 while an application is left out because it has failed, otherwise 1. Meanwhile others get its requests, if there are any. |
 | `jetgate_application_paused` | gauge | `application`, `member` | 1 for an application that gets no requests because of: jetgate pause |
@@ -115,13 +119,28 @@ groups:
 
 What stands in the labels:
 
-- `site` is the first name that the configuration gives the site, and `_` for one without a name.
+- `site` is the first name that the configuration gives the site, and `_` for one without a name. With [`tcp://` or `tls://`](tcp.md) it is the
+  first head as you wrote it, such as `tcp://:3306`.
 - `code` is the status that the visitor got. Two of them never left the server: 444 is a request that was dropped without an answer, and
   499 one whose visitor left before there was an answer.
 - `application` is the name of a group, or the address that stands behind `app` or `php`. `member` is the address that got the request.
 - `result` says what the cache did. With `hit`, `stale`, `updating` and `revalidated` your application did not have to make the page again.
   With `miss`, `expired` and `bypass` it did.
 - `verdict` is `passed`, `noticed` if a rule has written something down, or `refused`.
+- `end` is how a connection came to its end that was sent on. The log has the same words. Bytes of such a connection count as soon as they
+  have moved, not only when it ends:
+
+| End | What happened |
+| --- | --- |
+| `visitor` | The visitor was done first. |
+| `application` | The application was done first. |
+| `visitor-lost` | The visitor was gone all at once. |
+| `application-lost` | The application was gone all at once. |
+| `idle` | Nothing has moved for as long as the line `idle` allows, usually 1 hour. |
+| `unreachable` | No server of the application has taken the connection. |
+| `denied` | `allow` and `deny` keep this visitor out. |
+| `handshake` | A visitor of a site with `tls://` did not get through the handshake, for example because it does not trust the certificate. |
+
 - `reason` is why an application had no good answer:
 
 | Reason | What happened |

@@ -129,6 +129,32 @@ fn set(socket: &impl AsRawFd, level: i32, name: i32, value: i32) -> io::Result<(
     checked(unsafe { libc::setsockopt(socket.as_raw_fd(), level, name, (&raw const value).cast(), 4) }).map(|_| ())
 }
 
+/// Has the kernel find out within two minutes that the other side is gone without a word. A local socket has no use for that.
+pub fn keep_alive(socket: RawFd) {
+    let _ = set(&socket, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1);
+    for (name, value) in [(libc::TCP_KEEPIDLE, 60), (libc::TCP_KEEPINTVL, 15), (libc::TCP_KEEPCNT, 4)] {
+        let _ = set(&socket, libc::IPPROTO_TCP, name, value);
+    }
+}
+
+/// Has the other side see a broken connection instead of an end as soon as this one is closed. What has not arrived by then is lost. The
+/// kernel cannot do this to a local socket, which ends as always.
+pub fn reset(socket: RawFd) {
+    let at_once = libc::linger { l_onoff: 1, l_linger: 0 };
+    // SAFETY: the value has the size that is passed.
+    unsafe { libc::setsockopt(socket, libc::SOL_SOCKET, libc::SO_LINGER, (&raw const at_once).cast(), size_of_val(&at_once) as u32) };
+}
+
+/// How much of what was sent has not arrived yet. Nothing more will arrive once the connection is gone, and a local socket loses nothing.
+pub fn on_its_way(socket: RawFd) -> i32 {
+    // SAFETY: the descriptor stays open for the time of the calls, and is not closed by them.
+    let stream = std::mem::ManuallyDrop::new(unsafe { TcpStream::from_raw_fd(socket) });
+    let mut count = 0;
+    // SAFETY: the kernel writes one number there.
+    let is_known = stream.peer_addr().is_ok() && unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &raw mut count) } == 0;
+    if is_known { count } else { 0 }
+}
+
 /// Sends at once what was held back for more to come.
 pub fn uncork(socket: RawFd) {
     let _ = set(&socket, libc::IPPROTO_TCP, libc::TCP_NODELAY, 1);

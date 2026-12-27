@@ -206,13 +206,15 @@ impl Checked {
         if !self.problems.is_empty() && (self.kind != Kind::Nginx || self.lines.is_empty()) {
             return;
         }
+        // In our own language a note with a cure is a mistake. One without a cure is only good to know.
+        let is_mistake = |note: &Problem| !matches!(note.fix, crate::tree::Fix::Nothing);
         match load::load(&self.lines) {
             // nginx starts with a site that never answers, and only warns.
-            Ok((config, notes)) if self.kind == Kind::Nginx || notes.is_empty() => {
+            Ok((config, notes)) if self.kind == Kind::Nginx || !notes.iter().any(is_mistake) => {
                 self.config = Some(config);
                 self.notes.extend(notes);
             }
-            Ok((_, notes)) => self.problems.extend(notes),
+            Ok((_, notes)) => self.problems.extend(notes.into_iter().filter(is_mistake)),
             Err(problems) if self.kind == Kind::Nginx => self.problems.extend(problems.into_iter().map(for_nginx)),
             Err(problems) => self.problems.extend(problems),
         }
@@ -231,7 +233,7 @@ impl Checked {
         } else {
             self.mistakes(path, shown, &mut out);
         }
-        if self.kind == Kind::Nginx && !self.notes.is_empty() {
+        if !self.notes.is_empty() {
             self.not_needed(shown, &mut out);
         }
         if self.is_fine() {
@@ -278,8 +280,10 @@ impl Checked {
     fn sites(&self, path: &Path, shown: usize, out: &mut String) {
         let Some(config) = &self.config else { return };
         let files = self.files().len();
-        let _ = writeln!(out, "{} is fine: {} in {}.\n", path.display(), count(config.sites.len(), "site"), count(files, "file"));
-        let rows: Vec<[String; 3]> = config.sites.iter().enumerate().map(|(number, site)| row(config, number, site)).collect();
+        let all = config.sites.len() + config.streams.len();
+        let _ = writeln!(out, "{} is fine: {} in {}.\n", path.display(), count(all, "site"), count(files, "file"));
+        let mut rows: Vec<[String; 3]> = config.sites.iter().enumerate().map(|(number, site)| row(config, number, site)).collect();
+        rows.extend(config.streams.iter().enumerate().map(|(number, stream)| stream_row(config, number, stream)));
         let widths = [0, 1].map(|column| rows.iter().take(shown).map(|row| row[column].chars().count()).max().unwrap_or(0));
         for [names, ports, answer] in rows.iter().take(shown) {
             let _ = writeln!(out, "  {names:0$}  {ports:1$}  {answer}", widths[0], widths[1]);
@@ -333,18 +337,6 @@ impl Checked {
 }
 
 fn row(config: &Config, number: usize, site: &Site) -> [String; 3] {
-    let mut names: Vec<&str> = Vec::new();
-    for name in &site.names {
-        // The scheme stands in the next column.
-        let bare = name.trim_start_matches("https://").trim_start_matches("http://");
-        if !names.contains(&bare) {
-            names.push(bare);
-        }
-    }
-    let mut names = names.join(", ");
-    if names.chars().count() > 44 {
-        names = names.chars().take(41).collect::<String>().trim_end().to_owned() + "...";
-    }
     let is_here = |target: &crate::model::Target| target.site == number && !target.to_https;
     let mut ports: Vec<String> = Vec::new();
     for listener in &config.listeners {
@@ -363,7 +355,47 @@ fn row(config: &Config, number: usize, site: &Site) -> [String; 3] {
             ports.push(port);
         }
     }
-    [names, ports.join(" "), describe(config, &site.area)]
+    [shown(&site.names), ports.join(" "), describe(config, &site.area)]
+}
+
+/// The names of a site for one line. The scheme stands in the next column.
+fn shown(names: &[String]) -> String {
+    let mut all: Vec<&str> = Vec::new();
+    for name in names {
+        let bare = ["https://", "http://", "tcp://", "tls://"].iter().find_map(|scheme| name.strip_prefix(scheme)).unwrap_or(name);
+        if !all.contains(&bare) {
+            all.push(bare);
+        }
+    }
+    let all = all.join(", ");
+    if all.chars().count() > 44 { all.chars().take(41).collect::<String>().trim_end().to_owned() + "..." } else { all }
+}
+
+fn stream_row(config: &Config, number: usize, stream: &crate::model::Stream) -> [String; 3] {
+    let mut ports: Vec<String> = Vec::new();
+    for listener in &config.listeners {
+        let streams = &listener.streams;
+        let mut all = streams.exact.values().chain(streams.ends.iter().map(|(_, number)| number)).chain(&streams.other);
+        let port = match &listener.address {
+            crate::model::Address::Ip(_, port) => format!("{}:{port}", if stream.tls.is_some() { "tls" } else { "tcp" }),
+            _ => "socket".to_owned(),
+        };
+        if all.any(|&own| own == number) && !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
+    [shown(&stream.names), ports.join(" "), goes_on(config, stream)]
+}
+
+/// Where the connections of a site go.
+fn goes_on(config: &Config, stream: &crate::model::Stream) -> String {
+    let app = config.groups.get(stream.app).map_or(String::new(), |group| {
+        // A group without a name of its own is called like its first address.
+        let more = group.members.len().saturating_sub(1);
+        let is_address = crate::load::address(&group.name, None).is_some();
+        if more > 0 && is_address { format!("{} and {more} more", group.name) } else { group.name.clone() }
+    });
+    if stream.tls.is_some() { format!("opens TLS and goes on to {app}") } else { format!("goes on to {app} as it came") }
 }
 
 fn target(config: &Config, to: &To) -> String {
@@ -403,8 +435,8 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
     let config = checked.config.as_ref().ok_or("The configuration has mistakes. See them with: jetgate check")?;
     let (tls, rest) = match url.split_once("://") {
         Some(("http", rest)) => (false, rest),
-        Some(("https", rest)) => (true, rest),
-        Some(_) => return Err("The address has to begin with http:// or https://".to_owned()),
+        Some(("https" | "tcp" | "tls", rest)) => (true, rest),
+        Some(_) => return Err("The address has to begin with http://, https://, tcp:// or tls://".to_owned()),
         None => (true, url),
     };
     let (host, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
@@ -413,6 +445,14 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
         host.rsplit_once(':').and_then(|(name, port)| Some((name, port.parse().ok()?))).unwrap_or((host, if tls { 443 } else { 80 }));
     let is_port = |listener: &&crate::model::Listener| matches!(&listener.address, crate::model::Address::Ip(_, known) if *known == port);
     let listener = config.listeners.iter().find(is_port).ok_or_else(|| format!("No site listens on port {port}."))?;
+    // Without TLS there is no greeting that could ask for a name.
+    let greeting = Some(name.to_lowercase()).filter(|name| tls && !name.is_empty());
+    if let Some(number) = listener.stream(greeting.as_deref()) {
+        return Ok(explain_stream(checked, config, &config.streams[number], name, port));
+    }
+    if listener.hosts.any().is_none() {
+        return Err(format!("No site on port {port} has the name {name}. The connection is closed."));
+    }
     let Some(found) = listener.hosts.find(&name.to_lowercase()) else {
         return Err(format!("No site has the name {name}. Visitors get 421."));
     };
@@ -458,6 +498,28 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
         line("cache", config.caches.get(store).map_or(String::new(), |store| store.name.clone()));
     }
     Ok(out)
+}
+
+/// What happens to a connection that is sent on.
+fn explain_stream(checked: &Checked, config: &Config, stream: &crate::model::Stream, name: &str, port: u16) -> String {
+    let mut out = if name.is_empty() { format!("port {port}\n\n") } else { format!("{name} on port {port}\n\n") };
+    let mut line = |what: &str, text: String| {
+        let _ = writeln!(out, "  {what:<10}{text}");
+    };
+    line("site", format!("{}  ({})", stream.names.join(", "), checked.sources.place(stream.at)));
+    line("answer", goes_on(config, stream));
+    if let Some(version) = stream.app_proxy {
+        let version = if version == crate::model::ProxyProtocol::V1 { 1 } else { 2 };
+        line("visitor", format!("the application is told who it is, with version {version} of the PROXY protocol"));
+    }
+    line("idle", format!("ends when nothing has moved for {}s", stream.idle.as_secs()));
+    if !stream.access.is_empty() {
+        line("access", format!("{} for addresses", count(stream.access.len(), "rule")));
+    }
+    for log in &stream.logs {
+        line("log", log.display().to_string());
+    }
+    out
 }
 
 fn limit_text(limit: &crate::model::Limit) -> String {

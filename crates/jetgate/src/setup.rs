@@ -12,7 +12,7 @@ use crate::{
     links::Rule,
     log::{self, Log},
     memory,
-    numbers::OfSite,
+    numbers::{OfSite, OfStream},
     runtime::{here, sleep},
     secure::Ports,
     smaller::{Encoders, Improver, Smaller},
@@ -36,7 +36,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 
@@ -51,6 +51,8 @@ pub struct Live {
     ready: Vec<Ready>,
     pub counters: Vec<Arc<Counter>>,
     pub logs: Vec<Log>,
+    /// Those of each stream, as places in `logs`.
+    pub stream_logs: Vec<Vec<usize>>,
     pub lookup: Lookup,
     /// The names of applications stay known because of these.
     _found: Vec<Found>,
@@ -372,6 +374,11 @@ fn titled(config: &Config) -> impl Iterator<Item = (Title<'_>, &Site, &Area)> {
     })
 }
 
+/// What a site with `tcp://` or `tls://` is called in the numbers: its first head, as it was written.
+fn stream_name(stream: &model::Stream) -> &str {
+    stream.names.first().map_or("_", |name| name)
+}
+
 /// The counter in the configuration before that has counted the same. Those without a name are called after their line, which may have
 /// moved since then.
 fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize> {
@@ -391,8 +398,8 @@ impl Live {
         gaps.dedup();
         if !gaps.is_empty() {
             let lines = gaps.iter().fold(String::new(), |mut all, (at, what)| {
-                let advice = "Take the line out to do without it";
-                let _ = writeln!(all, "{}: this version of jetgate cannot do \"{what}\" yet. {advice}", place(*at));
+                let place = place(*at);
+                let _ = writeln!(all, "{place}: this version of jetgate cannot do \"{what}\" yet. Take the line out to do without it");
                 all
             });
             return Err(lines);
@@ -434,6 +441,19 @@ impl Live {
             let log = Log::open(path.clone(), config.formats[log.format].1.clone(), before.map_or(&[], |before| &before.logs));
             logs.push(log.map_err(|e| log::trouble(&path, &e))?);
         }
+        let mut stream_logs = Vec::new();
+        for stream in &config.streams {
+            let mut own = Vec::new();
+            for path in stream.logs.iter().map(|path| base.join(path)) {
+                let known = logs.iter().skip(config.logs.len()).position(|log: &Log| log.path() == path);
+                own.push(known.map_or(logs.len(), |place| config.logs.len() + place));
+                if known.is_none() {
+                    let log = Log::open(path.clone(), Text(Vec::new()), before.map_or(&[], |before| &before.logs));
+                    logs.push(log.map_err(|e| log::trouble(&path, &e))?);
+                }
+            }
+            stream_logs.push(own);
+        }
         let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
         Ok(Self {
             config,
@@ -444,6 +464,7 @@ impl Live {
             ready,
             counters,
             logs,
+            stream_logs,
             lookup,
             _found: found,
             stores,
@@ -524,6 +545,8 @@ pub struct Setup {
     is_old: Cell<bool>,
     /// What this worker has counted for each site, by the names in `live`.
     pub counted: Vec<Rc<RefCell<OfSite>>>,
+    /// The same for those whose connections are sent on, by their name.
+    pub counted_streams: HashMap<String, Rc<RefCell<OfStream>>>,
 }
 
 impl Setup {
@@ -543,8 +566,14 @@ impl Setup {
             let same = before.and_then(|before| Some(&before.counted[before.live.names.iter().position(|old| old == name)?]));
             same.cloned().unwrap_or_default()
         });
+        // There are names if somebody wants to know the numbers.
+        let streams = live.config.streams.iter().filter(|_| !live.names.is_empty()).map(|stream| {
+            let same = before.and_then(|before| before.counted_streams.get(stream_name(stream)));
+            (stream_name(stream).to_owned(), same.cloned().unwrap_or_default())
+        });
         Self {
             counted: counted.collect(),
+            counted_streams: streams.collect(),
             groups: groups.collect(),
             others: before.map(|before| before.others.clone()).unwrap_or_default(),
             files: before.map(|before| before.files.clone()).unwrap_or_default(),
@@ -585,7 +614,9 @@ impl Setup {
 
     fn times_at(&self, listener: Option<usize>) -> &Times {
         let target = listener.and_then(|listener| self.hosts(listener).any());
-        &self.config().sites[target.map_or(0, |target| target.site)].area.settings.times
+        // There may be no website at all.
+        static USUAL: LazyLock<Times> = LazyLock::new(Times::default);
+        self.config().sites.get(target.map_or(0, |target| target.site)).map_or(&*USUAL, |site| &site.area.settings.times)
     }
 
     pub fn ready(&self, area: &Area) -> &Ready {
@@ -609,6 +640,11 @@ impl Setup {
     /// Where the requests of a site are counted. Nothing if nobody wants to know.
     pub fn numbers(&self, site: &Site) -> Option<&RefCell<OfSite>> {
         self.ready(&site.area).counted.map(|number| &*self.counted[number])
+    }
+
+    /// The same for the connections of a site that are sent on.
+    pub fn stream_numbers(&self, stream: &model::Stream) -> Option<&RefCell<OfStream>> {
+        self.counted_streams.get(stream_name(stream)).map(|own| &**own)
     }
 
     /// Whether anything is counted.

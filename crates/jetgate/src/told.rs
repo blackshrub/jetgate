@@ -117,7 +117,6 @@ fn checksum(bytes: impl Iterator<Item = u8>) -> u32 {
 }
 
 /// Says between whom a connection is, in the first or the second version of the protocol.
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn write(told: &Told, version: u8, out: &mut Vec<u8>) {
     let (from, to) = (told.from.ip().to_canonical(), told.to.ip().to_canonical());
     // Both have to be of the same kind.

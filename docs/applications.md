@@ -64,7 +64,8 @@ ones it is back. If a request finds out first that nobody is there, this counts 
 - A good answer has a status from 200 to 399. You can say it more exactly: `check /health status 200 204`.
 - `within 1s` is how long an answer may take, `fails 3 passes 1` how many it takes to change something, and `host shop.example.com` the
   name in the question.
-- `check every 5s` without a path only opens a connection. This is for PHP-FPM, which does not speak HTTP.
+- `check every 5s` without a path only opens a connection. This is for PHP-FPM, which does not speak HTTP, and for groups that only
+  sites with `tcp://` and `tls://` use.
 - When none of them is well, visitors still get to one. A bad answer may be better than none.
 
 ## A new version of your application

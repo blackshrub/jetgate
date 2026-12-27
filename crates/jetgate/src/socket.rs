@@ -143,11 +143,13 @@ impl Socket {
         self.secure = Some(Box::new(RefCell::new(secure)));
         loop {
             let (part, is_last) = self.open(came)?;
+            if self.with_tls(tls::Connection::ready) == Some(true) {
+                // All that the other side has to say may come in one piece with the end of the handshake.
+                self.ended.set(is_last);
+                return Ok(part);
+            }
             if is_last {
                 return Err(ErrorKind::UnexpectedEof.into());
-            }
-            if self.with_tls(tls::Connection::ready) == Some(true) {
-                return Ok(part);
             }
             came = poll_fn(|_| {
                 self.say_waiting();
