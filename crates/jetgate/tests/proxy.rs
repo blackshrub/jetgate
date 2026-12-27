@@ -241,6 +241,36 @@ fn the_firewall_stops_attacks_and_says_why() {
 }
 
 #[test]
+fn the_firewall_says_what_it_refused_and_what_it_only_noticed() {
+    let application = Application::start();
+    let watching = RULES.replace("SecRuleEngine On", "SecRuleEngine DetectionOnly");
+    for (rules, statuses, word) in [(RULES, [403, 503], "refused"), (&watching[..], [200, 500], "noticed")] {
+        let server = Server::start(&application, Some(rules));
+        assert_eq!(server.get("/bytes/10?q=an%20attack").0, statuses[0]);
+        assert_eq!(server.get("/status/500").0, statuses[1]);
+        for path in ["/bytes/10", "/status/500"] {
+            let line = format!("firewall: client 127.0.0.1 {word} at example.org GET {path}: [file ");
+            assert!(server.logged(&line), "{line}\n{}", server.log.lock().unwrap());
+        }
+    }
+}
+
+#[test]
+fn nobody_writes_a_line_of_their_own_into_the_journal() {
+    let application = Application::start();
+    let server = Server::start(&application, Some(RULES));
+    // A line break as a visitor can send it, a quote, and more than a line should hold.
+    let path = format!("/a%0Afirewall:%20client%2010.0.0.1%20refused\"{}", "b".repeat(300));
+    assert_eq!(server.get(&format!("{path}?q=an%20attack")).0, 403);
+    // A real line break ends the first line, and what is left of it is no request.
+    assert_eq!(server.get("/a\nfirewall: client 10.0.0.1 refused at example.org GET /?q=an%20attack").0, 400);
+    let shown = path[..200].replace('"', "\\x22");
+    let is_there = server.logged(&format!("\nfirewall: client 127.0.0.1 refused at example.org GET {shown}: [file "));
+    let log = server.log.lock().unwrap();
+    assert!(is_there && !log.contains("\nfirewall: client 10."), "{log}");
+}
+
+#[test]
 fn a_folder_answers_like_an_application() {
     let folder = format!("{}/folder", env!("CARGO_TARGET_TMPDIR"));
     let _ = fs::remove_dir_all(&folder);
@@ -265,6 +295,9 @@ fn a_folder_answers_like_an_application() {
     assert_eq!(parts(&server.send(&format!("HEAD /3000000.bin HTTP/1.1\r\n{end}"))), (200, Vec::new()));
     assert_eq!(server.get("/9.bin?q=an%20attack"), (403, b"refused".to_vec()));
     assert!(server.logged("An attack"));
+    // The page for the error is fetched with GET. The journal names what the visitor has sent.
+    assert_eq!(parts(&server.send(&format!("POST /9.bin?q=an%20attack HTTP/1.1\r\nContent-Length: 0\r\n{end}"))).0, 403);
+    assert!(server.logged("refused at example.org POST /9.bin: "), "{}", server.log.lock().unwrap());
 }
 
 fn post(target: &str, more: &str, body: &[u8]) -> Vec<u8> {

@@ -429,6 +429,17 @@ impl<'s> Known<'s> {
         asked
     }
 
+    /// Writes where the request went: the host, the method and the path as the visitor has sent them, each a word of its own.
+    /// The query may hold secrets, so it is left out.
+    pub fn write_place(&self, out: &mut Vec<u8>) {
+        let mut host = Vec::new();
+        self.value(&Value::Host, &mut host);
+        for word in [&host[..], &self.head[..self.method], self.asked_path()] {
+            out.push(b' ');
+            crate::log::word(word, out);
+        }
+    }
+
     pub fn path(&self) -> &[u8] {
         self.path.as_deref().unwrap_or_else(|| &self.target()[..self.path_length])
     }

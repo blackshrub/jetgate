@@ -43,6 +43,20 @@ SecRuleRemoveById 920350
 
 An error in a rule file prevents the start of the server, and the message names the line.
 
+## Log
+
+Each finding is one line on standard error, and under systemd the journal keeps it:
+
+```text
+firewall: client 203.0.113.9 refused at example.com GET /index.html: [file "built-in/rules/REQUEST-949-BLOCKING-EVALUATION.conf"] [line "225"] [id "949110"] [msg "Inbound Anomaly Score Exceeded (Total Score: 25)"] [ver "OWASP_CRS/4.32.0"] [tag "anomaly-evaluation"] [tag "OWASP_CRS"]
+```
+
+- `refused` stands for a request that the firewall turned away. `noticed` stands for one that a rule reported and that continued, for example
+  with `rules watch`. A program that blocks addresses, such as CrowdSec, must read only the lines with `refused`.
+- Then follow the host, the method and the path, without the query.
+- Host and path end after 200 bytes. A space, a quotation mark, a backslash and every byte outside printable ASCII appear as `\xNN`, so no
+  request can add a line of its own.
+
 ## Performance
 
 The firewall reduces the cost of each request as follows:

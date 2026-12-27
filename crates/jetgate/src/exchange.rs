@@ -29,7 +29,6 @@ use std::{
     future::{Future, poll_fn},
     io::{self, ErrorKind, Write},
     mem,
-    net::SocketAddr,
     ops::Range,
     os::fd::AsRawFd,
     pin::pin,
@@ -618,7 +617,7 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
     let counting = plan.counting.take().map(|counting| (counting.time(), counting));
     let mut verdict = None;
     if let Some((number, mut t)) = plan.inspection.take() {
-        verdict = Some(conclude(setup, number, &mut t, plan.known.client, plan.is_judged));
+        verdict = Some(conclude(setup, number, &mut t, &plan.known, plan.is_judged));
         setup.inspections.borrow_mut().push(t);
     }
     if has_logs || counting.is_some() {
@@ -852,26 +851,33 @@ fn offer_quic(known: &Known, head: &mut Vec<u8>) {
 }
 
 /// Lets the rules judge the request as a whole, and writes down what they found.
-fn conclude(setup: &Setup, number: usize, t: &mut Inspection, client: SocketAddr, is_judged: bool) -> numbers::Verdict {
+fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_judged: bool) -> numbers::Verdict {
     let (firewall, watch) = setup.firewall(number);
     firewall.finish(&mut watch.borrow_mut(), t);
-    let mut log = Vec::new();
-    for e in t.events() {
-        let _ = write!(log, "firewall: client {}:", client.ip());
-        t.write_event(&firewall.program, e, &mut log);
-        log.push(b'\n');
-    }
-    if let Some(reason) = t.refused() {
-        let _ = writeln!(log, "firewall: client {}: {reason}", client.ip());
-    }
-    if !log.is_empty() {
+    let has_found = !t.events().is_empty() || t.refused().is_some();
+    if has_found {
+        // Whoever bans clients by these lines has to know which of them stand for a request that was turned away.
+        let word = if is_judged { "refused" } else { "noticed" };
+        let mut start = format!("firewall: client {} {word} at", known.client.ip()).into_bytes();
+        known.write_place(&mut start);
+        start.push(b':');
+        let mut log = Vec::new();
+        for e in t.events() {
+            log.extend_from_slice(&start);
+            t.write_event(&firewall.program, e, &mut log);
+            log.push(b'\n');
+        }
+        if let Some(reason) = t.refused() {
+            log.extend_from_slice(&start);
+            let _ = writeln!(log, " {reason}");
+        }
         // A log that cannot be written must not stop the server.
         let _ = io::stderr().write_all(&log);
     }
-    match (is_judged, log.is_empty()) {
+    match (is_judged, has_found) {
         (true, _) => numbers::Verdict::Refused,
-        (false, true) => numbers::Verdict::Passed,
-        (false, false) => numbers::Verdict::Noticed,
+        (false, true) => numbers::Verdict::Noticed,
+        (false, false) => numbers::Verdict::Passed,
     }
 }
 
