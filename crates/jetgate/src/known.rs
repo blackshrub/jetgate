@@ -147,6 +147,8 @@ pub struct Known<'s> {
     pub agreed: Option<&'s Ask>,
     /// Cookies that it has for the visitor, whatever the answer is.
     pub cookies: Vec<u8>,
+    /// The line with the cookie that says which application the visitor stays with, if they need a new one.
+    pub place: Vec<u8>,
     /// It wants a page out of the cache, and may do so.
     pub purge: Option<&'s Purge>,
     /// The method of a visitor who wants that page, and whether they come over TLS.
@@ -354,6 +356,7 @@ impl<'s> Known<'s> {
             question: None,
             agreed: None,
             cookies: Vec::new(),
+            place: Vec::new(),
             purge: None,
             stands_for: None,
             copies: &[],
@@ -611,7 +614,7 @@ impl<'s> Known<'s> {
         Some(out)
     }
 
-    fn cookie(&self, name: &str) -> Option<&[u8]> {
+    pub fn cookie(&self, name: &str) -> Option<&[u8]> {
         self.header(b"cookie").flat_map(|line| line.split(|&c| c == b';')).find_map(|pair| {
             let rest = pair.trim_ascii().strip_prefix(name.as_bytes())?;
             rest.strip_prefix(b"=")

@@ -413,6 +413,8 @@ pub struct Group {
     pub check: Option<Check>,
     /// While all members are at their limit, so many requests wait for one of them, for so long at most.
     pub queue: Option<(usize, Duration)>,
+    /// A visitor stays with the member that answered first. This is the name of the cookie that says which, and how long it is kept.
+    pub sticky: Option<(String, Option<Duration>)>,
 }
 
 /// How the server finds out by itself whether the members of a group are well.

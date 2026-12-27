@@ -64,6 +64,10 @@ first, jetgate uses that certificate. Once you remove it with all its files, jet
 **With the files of nginx or Angie there is nothing to add.** jetgate knows the folders of certbot, acme.sh, dehydrated, lego and the client
 in Angie, and does the same by itself.
 
+A `location` for `/.well-known/acme-challenge/` stays if it leads to another program, for example with `proxy_pass`. It also stays if the
+certificate comes from a folder that jetgate does not know. Then somebody else gets the certificate and needs the question of the issuer.
+jetgate answers only for certificates that it has ordered itself.
+
 ## Certificates of your own
 
 A name with a star, and an authority in your company, take a certificate that you bring:

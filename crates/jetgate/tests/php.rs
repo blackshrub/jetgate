@@ -534,3 +534,20 @@ fn the_log_says_why_there_is_no_answer() {
         assert_eq!(server.log.lock().unwrap().matches(&why).count(), 1, "{why}");
     }
 }
+
+#[test]
+fn a_visitor_stays_with_one_php_and_no_script_sees_the_cookie() {
+    let all = ["first", "second"].map(|name| Scripts::start(move |told| page(&format!("{name} {}", told.get("HTTP_COOKIE")))));
+    let [one, two] = all.each_ref().map(|scripts| scripts.address);
+    let block = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\nphp shop\n}\n";
+    let server = Server::with(&format!("{block}group shop {{\n{one}\n{two}\nsticky shop-server\n}}\n"), &[("www/index.php", "")]);
+    let answer = ask(&server, "/index.php", "");
+    let cookie = answer.split("set-cookie: ").nth(1).and_then(|line| line.split(';').next()).expect("a new visitor gets a cookie");
+    let who = answer.rsplit("\r\n\r\n").next().unwrap().trim_end_matches(" -");
+    for (sent, told) in [(format!("a=1; {cookie}\r\nCookie: b=2"), "a=1; b=2"), (cookie.to_owned(), "-")] {
+        for _ in 0..6 {
+            let again = ask(&server, "/index.php", &format!("Cookie: {sent}\r\n"));
+            assert!(again.ends_with(&format!("\r\n\r\n{who} {told}")) && !again.contains("set-cookie: "), "{again}");
+        }
+    }
+}

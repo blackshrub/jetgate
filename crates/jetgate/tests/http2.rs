@@ -856,3 +856,13 @@ fn a_page_that_is_here_says_what_it_needs() {
         assert_eq!(&*ask("/zipped-now", &OPENS).interim.concat(), wanted);
     }
 }
+
+#[test]
+fn a_visitor_stays_with_one_application_over_http2_too() {
+    let (origins, server) = shop("example.org {\n listen 127.0.0.1:0", &[]);
+    check_stays(&origins, "", &|fields| {
+        let mut client = Client::new(&server);
+        let stream = client.ask("GET", "/stay", fields, true);
+        client.answer(stream).clone()
+    });
+}

@@ -307,10 +307,10 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "group",
         Top,
-        "group shop { 10.0.0.5:8080 }\ngroup shop { 10.0.0.5:8080 weight 2; 10.0.0.6:8080 backup; pick least-busy; keep 64 60s; check /health every 2s }\ngroup shop { 10.0.0.5:8080 limit 100; 10.0.0.6:8080 limit 100; queue 50 10s }",
+        "group shop { 10.0.0.5:8080 }\ngroup shop { 10.0.0.5:8080 weight 2; 10.0.0.6:8080 backup; pick least-busy; keep 64 60s; check /health every 2s }\ngroup shop { 10.0.0.5:8080 limit 100; 10.0.0.6:8080 limit 100; queue 50 10s }\ngroup shop { 10.0.0.5:8080; 10.0.0.6:8080; sticky shop-server 1h }",
         "Gives a name to the addresses of an application. In its block, pick says who gets a request, keep how many connections stay open, \
          and check how to find out who is well. limit is how many requests one of them gets at a time, and queue how many wait when all \
-         are at their limit, and how long.",
+         are at their limit, and how long. sticky names a cookie, with which a visitor stays with the one that answered first.",
     ),
     ("map", Top, "map {mobile} from {header.user-agent} { ~*phone 1 }", "Gives a value for a value."),
     ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like."),

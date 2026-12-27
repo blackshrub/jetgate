@@ -1,6 +1,7 @@
 //! Applications that speak FastCGI, as PHP does. What they are told, and what they answer in place of a head as HTTP has it.
 use super::{ANSWER_HEAD, Plan, fault::Fault};
 use crate::{
+    application::sticky,
     http::{self, Field, Names, hop_by_hop, write_field},
     known::Known,
     numbers::Reason,
@@ -8,7 +9,7 @@ use crate::{
     tags,
 };
 use config::{
-    model::Fcgi,
+    model::{App, Fcgi},
     value::{Text, Value},
 };
 use fastcgi::{BODY_END, MAX_RECORD, Params, Reader, stdin};
@@ -107,7 +108,7 @@ fn folder(known: &Known, root: &Text, out: &mut Vec<u8>) {
 }
 
 /// Writes a request: what the script is told, and the body if all of it is here.
-pub fn request(plan: &Plan<'_>, fcgi: &Fcgi, whole: bool) -> Bytes {
+pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Bytes {
     let known = &plan.known;
     let ready = known.setup.ready(known.area);
     let replaced = if plan.asks_page { &ready.replaced_for_all } else { &ready.replaced };
@@ -145,7 +146,12 @@ pub fn request(plan: &Plan<'_>, fcgi: &Fcgi, whole: bool) -> Bytes {
     // Which names may be there more than once.
     let (_, twice) = all.iter().map(|(name, _)| http::mark(name)).fold((0, 0), |(once, twice), mark| (once | mark, twice | once & mark));
     let mut has_host = false;
+    let cookies = sticky::cookies_for(known, app, replaced);
+    cookies.iter().filter(|line| !line.is_empty()).for_each(|line| _ = params.header(b"cookie", line));
     for (n, &(name, value)) in all.iter().enumerate() {
+        if cookies.is_some() && name.eq_ignore_ascii_case(b"cookie") {
+            continue;
+        }
         let is_length = length.is_none() && name.eq_ignore_ascii_case(b"content-length");
         if is_length || hop_by_hop(name) || is_replaced(name) {
             continue;

@@ -1,7 +1,11 @@
 //! Checks what visitors see who come over TLS. A small authority of our own signs the certificates, so clients check them for real.
 mod common;
 
-use common::{authority::*, *};
+use common::{
+    authority::*,
+    origin::{check_stays, shop},
+    *,
+};
 use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::aws_lc_rs::kx_group, pki_types::ServerName};
 use std::{
     fs,
@@ -285,4 +289,17 @@ fn mistakes_name_the_line_and_the_file() {
         assert!(!result.status.success() && said.contains("jetgate.conf:3") && said.contains(wanted), "{said}");
     }
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_visitor_stays_with_one_application_over_tls_too() {
+    let (origins, server) = shop("site.test {\n listen 127.0.0.1:0 tls\n certificate a.pem a.key", &certificates());
+    let client = client(false, false);
+    check_stays(&origins, "; Secure", &|fields| {
+        let lines: String = fields.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+        let (status, head, body) = ask(&mut visit(&server, "site.test", &client), "/stay", &lines);
+        let status = (":status".to_owned(), status.to_string());
+        let fields = head.lines().filter_map(|line| line.split_once(": ")).map(|(name, value)| (name.to_lowercase(), value.to_owned()));
+        Answer { head: [status].into_iter().chain(fields).collect(), body, ..Answer::default() }
+    });
 }

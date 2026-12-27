@@ -817,3 +817,13 @@ fn requests_are_counted_over_http3_too() {
         has(&page, &["\njetgate_connections 1\n", "\njetgate_tls_handshakes_total{version=\"TLSv1.3\",resumed=\"no\"} 1\n"]);
     }
 }
+
+#[test]
+fn a_visitor_stays_with_one_application_over_http3_too() {
+    let (origins, server) = shop("site.test {\n listen 127.0.0.1:0 tls\n certificate a.pem a.key", &certificates());
+    check_stays(&origins, "; Secure", &|fields| {
+        let mut client = Client::new(&server);
+        let stream = client.ask("GET", "/stay", fields, true);
+        client.answer(stream).clone()
+    });
+}

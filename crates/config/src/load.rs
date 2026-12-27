@@ -842,6 +842,22 @@ impl Loader {
                         return self.wrong(line.at(), text, Fix::Line("queue 50 10s".to_owned()));
                     }
                 },
+                ("sticky", Some(_)) if group.sticky.is_some() => {
+                    let text = "a visitor stays with one address already, and one cookie is enough to know which";
+                    return self.wrong(line.at(), text, Fix::Do("Take this line out, or the other \"sticky\" of this group.".to_owned()));
+                }
+                ("sticky", Some(word)) => match (line.words.get(2).map(|word| time(&word.text)), line.words.len()) {
+                    _ if !is_cookie_name(&word.text) => {
+                        let text = format!("\"{}\" is no name for a cookie. It has letters, digits, - and _", word.text);
+                        return self.wrong(word.at, text, Fix::Here(format!("{}-server", name.text)));
+                    }
+                    (None, 2) => group.sticky = Some((word.text.clone(), None)),
+                    (Some(Some(time)), 3) if time.as_secs() > 0 => group.sticky = Some((word.text.clone(), Some(time))),
+                    _ => {
+                        let text = "\"sticky\" names the cookie that says where a visitor stays, and how long the browser keeps it";
+                        return self.wrong(line.at(), text, Fix::Line(format!("sticky {} 1h", word.text)));
+                    }
+                },
                 ("check", _) => group.check = self.check(line),
                 _ => group.members.extend(self.member(&line.words, None)),
             }
@@ -1001,6 +1017,11 @@ impl Loader {
         }
         Some((To::Group(number), tls, path))
     }
+}
+
+/// Whether browsers and applications all read it as the name of a cookie.
+fn is_cookie_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
 }
 
 /// How many idle connections to an application each worker keeps.
@@ -1489,6 +1510,12 @@ impl Loader {
         {
             let text = format!("the group \"{}\" picks by {by}, and no request is read here that has it", group.name);
             let fix = "Write \"pick by {client}\" in the group, or make another group for this site.";
+            self.wrong(line.words[1].at, text, Fix::Do(fix.to_owned()));
+            return None;
+        }
+        if group.sticky.is_some() {
+            let text = format!("the group \"{}\" knows its visitors by a cookie, and no request is read here that has one", group.name);
+            let fix = "Write \"pick by {client}\" in the group instead of \"sticky\", or make another group for this site.";
             self.wrong(line.words[1].at, text, Fix::Do(fix.to_owned()));
             return None;
         }

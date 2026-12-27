@@ -17,16 +17,50 @@ type Wake = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
 pub struct Queue {
-    line: Mutex<VecDeque<(u64, Option<Wake>)>>,
+    line: Mutex<VecDeque<Waiting>>,
     /// How many there are in it, for those who want to know only that.
     length: AtomicUsize,
     last: AtomicU64,
+}
+
+struct Waiting {
+    number: u64,
+    /// The only one that it waits for, because the visitor stays there. Without this it takes any.
+    own: Option<usize>,
+    wake: Option<Wake>,
+}
+
+/// What those in front wait for.
+#[derive(Default)]
+pub struct Front {
+    takes_any: bool,
+    wanted: Vec<usize>,
 }
 
 /// Somebody in the line. When this is dropped, the next one may go on.
 struct Place<'a> {
     queue: &'a Queue,
     number: u64,
+}
+
+impl Front {
+    fn add(&mut self, own: Option<usize>) {
+        match own {
+            Some(own) if !self.wants(own) => self.wanted.push(own),
+            Some(_) => {}
+            None => self.takes_any = true,
+        }
+    }
+
+    /// Whether somebody in front waits for this one alone.
+    pub fn wants(&self, member: usize) -> bool {
+        self.wanted.contains(&member)
+    }
+
+    /// Whether nobody in front would take the place that this one waits for.
+    pub fn leaves(&self, own: Option<usize>) -> bool {
+        !self.takes_any && own.is_none_or(|own| !self.wants(own))
+    }
 }
 
 impl Queue {
@@ -43,7 +77,7 @@ impl Queue {
         new
     }
 
-    fn line(&self) -> MutexGuard<'_, VecDeque<(u64, Option<Wake>)>> {
+    fn line(&self) -> MutexGuard<'_, VecDeque<Waiting>> {
         self.line.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -52,72 +86,115 @@ impl Queue {
         self.length.load(SeqCst)
     }
 
-    /// Has the first one look whether there is room.
-    pub fn call_first(&self) {
+    /// What everybody in the line waits for.
+    pub fn front(&self) -> Front {
+        let mut front = Front::default();
+        self.line().iter().for_each(|waiting| front.add(waiting.own));
+        front
+    }
+
+    /// Has the first one who can use it look whether there is room at this one.
+    pub fn call(&self, member: usize) {
         if self.length() == 0 {
             return;
         }
-        let wake = self.line().front_mut().and_then(|(_, wake)| wake.take());
+        let wake = self.line().iter_mut().find(|waiting| waiting.own.is_none_or(|own| own == member)).and_then(|first| first.wake.take());
         if let Some(wake) = wake {
             wake();
         }
     }
 
-    fn line_up(&self, most: usize) -> Option<Place<'_>> {
+    /// Has everybody look who has nobody in front for the same place.
+    fn call_all_first(&self) {
+        let (mut front, mut wakes) = (Front::default(), Vec::new());
+        for waiting in self.line().iter_mut() {
+            if front.leaves(waiting.own) {
+                wakes.extend(waiting.wake.take());
+            }
+            front.add(waiting.own);
+            if front.takes_any {
+                break;
+            }
+        }
+        wakes.into_iter().for_each(|wake| wake());
+    }
+
+    fn line_up(&self, most: usize, own: Option<usize>) -> Option<Place<'_>> {
         let mut line = self.line();
         if line.len() >= most {
             return None;
         }
         let number = self.last.fetch_add(1, SeqCst);
-        line.push_back((number, None));
+        line.push_back(Waiting { number, own, wake: None });
         self.length.store(line.len(), SeqCst);
         Some(Place { queue: self, number })
     }
 }
 
 impl Place<'_> {
-    /// Says how to call it from now on. Returns whether it is the first.
-    fn listen(&self, wake: Wake) -> bool {
-        let mut line = self.queue.line();
-        let Some(place) = line.iter().position(|(number, _)| *number == self.number) else { return false };
-        line[place].1 = Some(wake);
-        place == 0
+    /// Says how to call it from now on, and what it waits for. Returns what those in front of it wait for.
+    fn listen(&self, wake: Wake, own: Option<usize>) -> Front {
+        let (mut line, mut front) = (self.queue.line(), Front::default());
+        for waiting in line.iter_mut() {
+            if waiting.number == self.number {
+                (waiting.wake, waiting.own) = (Some(wake), own);
+                break;
+            }
+            front.add(waiting.own);
+        }
+        front
     }
 }
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
         let mut line = self.queue.line();
-        let Some(place) = line.iter().position(|(number, _)| *number == self.number) else { return };
-        line.remove(place);
+        let Some(place) = line.iter().position(|waiting| waiting.number == self.number) else { return };
+        let mut front = Front::default();
+        line.iter().take(place).for_each(|waiting| front.add(waiting.own));
+        let was_first = line.remove(place).is_some_and(|gone| front.leaves(gone.own));
         self.queue.length.store(line.len(), SeqCst);
         drop(line);
         // It may have been called for room that it does not need, and there may be more room than for one.
-        if place == 0 {
-            self.queue.call_first();
+        if was_first {
+            self.queue.call_all_first();
         }
     }
 }
 
 impl Group {
-    /// Waits until somebody has room, for as long as the group allows.
-    pub async fn wait(&self, key: &[u8], tried: u64) -> Result<(usize, Busy), Refused> {
+    /// Waits until somebody has room, for as long as the group allows. A visitor who stays with one of them waits for that one, and goes
+    /// elsewhere only when the time is over.
+    pub async fn wait(&self, key: &[u8], tried: u64, own: Option<usize>) -> Result<(usize, Busy), Refused> {
         let Some((queue, most, time)) = &self.queue else { return Err(Refused::Full) };
-        let place = queue.line_up(*most).ok_or(Refused::Full)?;
+        let own_now = || own.filter(|&own| self.answers_its_own(own, tried));
+        let id = |own: usize| self.members[own].id();
+        let elsewhere = || {
+            let front = queue.front();
+            if own_now().is_some() && front.leaves(None) { self.look_behind(&front, key, tried) } else { Err(Refused::Full) }
+        };
+        let Some(place) = queue.line_up(*most, own_now().map(id)) else { return elsewhere() };
         let until = here().now() + time.as_millis() as u64;
         let mut is_late = false;
         loop {
             let (call, wake) = call();
+            let own = own_now();
             // Whoever ends between this look and the last one has called nobody. That is why it looks after it can be called.
-            if place.listen(Box::new(wake)) || is_late {
-                match self.look(key, tried) {
+            let front = place.listen(Box::new(wake), own.map(id));
+            if front.leaves(own.map(id)) || is_late {
+                let chosen = match own {
+                    Some(own) => self.take(own).ok_or(Refused::Full),
+                    None => self.look_behind(&front, key, tried),
+                };
+                match chosen {
                     Err(Refused::Full) => {}
                     chosen => return chosen,
                 }
             }
             let left = Duration::from_millis(until.saturating_sub(here().now()));
             if left.is_zero() {
-                return Err(Refused::Full);
+                drop(place);
+                return elsewhere();
             }
             here().limit(left.min(LOOK_AGAIN));
             // The first one may wait for another application than the rest, so everybody looks now and then.

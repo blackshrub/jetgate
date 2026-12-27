@@ -93,6 +93,56 @@ fn the_site_is_there_before_its_certificate_and_a_stored_one_is_used_at_once() {
 }
 
 #[test]
+fn a_proof_that_is_handed_on_reaches_the_other_program() {
+    let other = "location / { return 200 \"proof $request_uri\"; }";
+    let way = |to: &str| {
+        let proofs = format!("location ^~ /.well-known/acme-challenge/ {{ proxy_pass http://{to}; }}");
+        format!("{proofs} location / {{ return 301 https://$host$request_uri; }}")
+    };
+    let site = |lines: &str| Server::with(&format!("events {{}} http {{ server {{ listen {HOME}:0; {lines} }} }}\n"), &[]);
+    let origin = site(other);
+    let server = site(&format!("server_name example.org; {}", way(&origin.address.to_string())));
+    let proof = "/.well-known/acme-challenge/abc";
+    has(&common::ask(&server, proof, ""), &["HTTP/1.1 200 ", &format!("proof {proof}")]);
+    for path in ["/", "/a?b=1", "/.well-known/other"] {
+        has(&common::ask(&server, path, ""), &["HTTP/1.1 301 ", &format!("https://example.org{path}\r\n")]);
+    }
+
+    // At the usual ports. The second name only has HTTPS, and the default server answers for it at port 80.
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("handed-on-{}", process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let [chain, key] = ["chain.pem", "key.pem"].map(|name| folder.join(name).display().to_string());
+    let mut make = Command::new("openssl");
+    make.args("req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=example.com".split(' '));
+    said(make.args(["-addext", "subjectAltName=DNS:example.com,DNS:www.example.com", "-keyout", &key, "-out", &chain]));
+    let config = format!(
+        "worker_processes 2;\nevents {{}} http {{
+            server {{ listen {HOME}:8888; {other} }}
+            server {{ listen 80 default_server; server_name example.com; {} }}
+            server {{
+                listen 443 ssl; server_name example.com www.example.com; ssl_certificate {chain}; ssl_certificate_key {key};
+                location / {{ return 200 home; }}
+            }}
+        }}\n",
+        way(&format!("{HOME}:8888"))
+    );
+    fs::write(folder.join("jetgate.conf"), config).unwrap();
+    let names = ["example.com", "www.example.com"];
+    let ask = |name: &str, more: &str| {
+        let resolve = format!("--resolve {name}:80:{HOME} --resolve {name}:443:{HOME}");
+        format!("curl -s -m 5 {resolve} -w ' %{{http_code}} %{{redirect_url}}\\n' {more}\n")
+    };
+    let commands = names.map(|name| {
+        let all = [format!("http://{name}{proof}"), format!("-o /dev/null http://{name}/a?b"), format!("-k https://{name}/")];
+        all.map(|more| ask(name, &more)).concat()
+    });
+    let Some(all) = alone(&folder, &commands.concat()) else { return eprintln!("skipped: no network of its own is allowed here") };
+    let wanted = names.map(|name| format!("proof {proof} 200 \n 301 https://{name}/a?b\nhome 200 \n"));
+    assert_eq!(all, wanted.concat());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn what_another_program_got_is_used_at_once_and_kept() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("others-{}", process::id()));
     fs::create_dir_all(&folder).unwrap();

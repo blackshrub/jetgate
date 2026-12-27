@@ -1,6 +1,6 @@
 //! What happens to a request, whichever protocol brought it.
 use crate::{
-    application::{self, Busy, Group, Member, Refused},
+    application::{self, Busy, Group, Member, Refused, sticky},
     buffers::Kind,
     clock, errors,
     files::{self, Offer, Sent},
@@ -405,14 +405,19 @@ fn request_for(known: &Known, r: &http::Request, app: &App, asks_page: bool) -> 
     }
     let is_without = known.gets && r.body != Body::NONE;
     let tags = if asks_page { Vec::new() } else { tags::given(known, replaced) };
-    if is_without || !tags.is_empty() {
+    let cookies = sticky::cookies_for(known, app, replaced);
+    if is_without || !tags.is_empty() || cookies.is_some() {
         let mut without = replaced.clone();
         if is_without {
             // It goes without its body, so it must not announce one.
             without.add("content-length");
         }
         tags.iter().for_each(|(name, _)| without.add(name));
+        if cookies.is_some() {
+            without.add("cookie");
+        }
         r.write(&without, &mut out);
+        cookies.iter().filter(|line| !line.is_empty()).for_each(|line| write_field(b"cookie", line, &mut out));
         tags.iter().for_each(|(name, list)| write_field(name.as_bytes(), list, &mut out));
     } else {
         r.write(replaced, &mut out);
@@ -1201,6 +1206,11 @@ impl Shape {
             head.splice(..end, format!("HTTP/1.1 {shown} {}\r\n", http::reason(shown)).into_bytes());
         }
         add_lines(known, shown, false, &mut head);
+        let place = mem::take(&mut known.place);
+        // What others may get as well says nothing about this visitor.
+        if !place.is_empty() && !self.is_kept && self.age.is_none() && !sticky::is_shared(r) {
+            head.extend_from_slice(&place);
+        }
         let has_body = !is_known && !(self.is_page && known.is_head());
         let (body, range) = match r.body {
             _ if !has_body => (Body::NONE, 0..0),
@@ -1371,14 +1381,15 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     let key = group.key().map_or(Vec::new(), |text| plan.known.filled(text));
     let most = if retry.tries == 0 { group.members().len() } else { retry.tries as usize };
     let started = here().now();
+    let own = group.own(&plan.known);
     let (mut tried, mut tries, mut status) = (0, 0, 502);
     let mut again = None;
     loop {
         let is_again = again.is_some();
         // From here on it counts as busy, so that nobody ends it.
-        let mut chosen = again.take().map_or_else(|| group.choose(&key, tried), Ok);
+        let mut chosen = again.take().map_or_else(|| group.choose(&key, tried, own), Ok);
         if matches!(chosen, Err(Refused::Full)) && group.has_queue() {
-            chosen = Reused::new(group.wait(&key, tried)).await;
+            chosen = Reused::new(group.wait(&key, tried, own)).await;
         }
         let (number, busy) = match chosen {
             Ok(chosen) => chosen,
@@ -1394,6 +1405,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
             }
         };
         let member = &busy.0;
+        plan.known.place = group.cookie(&plan.known, own, number, tried);
         let since = plan.known.setup.counts().then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
         let used = if is_again { None } else { member.used() };
@@ -1463,7 +1475,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
 /// The request as it is sent: with what it says about its body, and with the body if all of it is here.
 fn complete(plan: &mut Plan<'_>, app: &App, whole: bool) -> Text {
     if let Some(fcgi) = &app.fcgi {
-        return script::request(plan, fcgi, whole);
+        return script::request(plan, app, fcgi, whole);
     }
     let mut text = plan.text.take().unwrap_or_else(|| {
         // It was meant for somebody else first.
