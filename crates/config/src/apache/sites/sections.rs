@@ -2,7 +2,7 @@
 //!
 //! Apache adds up all sections that fit. jetgate picks one block. So every block with a path holds the result for its
 //! addresses, and the blocks for file names stand in each of them: no file gets past a rule because another block won.
-use super::{Line, Sites, Word, is_in, last, make, paths::block, word};
+use super::{Line, Sites, Word, is_in, last, make, marks::Asker, paths::block, word};
 use std::{
     cell::Cell,
     net::{Ipv4Addr, Ipv6Addr},
@@ -366,7 +366,13 @@ impl<'a> Sites<'a> {
     }
 
     /// The sections among these lines, and `Options` outside of them.
-    pub(super) fn sections(&mut self, lines: &'a [Line], within: Option<&str>, all: &mut Vec<Section<'a>>) {
+    pub(super) fn sections(
+        &mut self,
+        lines: &'a [Line],
+        (site, around): (&'a [Line], &[&'a Line]),
+        within: Option<&str>,
+        all: &mut Vec<Section<'a>>,
+    ) {
         for line in lines {
             if within.is_none() && line.name() == "options" {
                 let place = Place::Address(String::new());
@@ -453,7 +459,8 @@ impl<'a> Sites<'a> {
             if !old.is_empty() {
                 section.old = self.order(&old);
             }
-            self.answers(inner, &mut section.lines);
+            let around: Vec<_> = around.iter().copied().chain([line]).collect();
+            self.answers(inner, Asker { what: "about a header", site, around: &around }, &mut section.lines);
             self.pages(inner, &mut section.lines);
             self.kept(inner, &mut section.lines);
             self.smaller(inner, &[self.main, lines], &mut section.lines);
@@ -475,7 +482,7 @@ impl<'a> Sites<'a> {
             let folder = if let Place::Folder(folder) = &section.place { Some(folder.clone()) } else { None };
             all.push(section);
             if let Some(folder) = folder {
-                self.sections(inner, Some(&folder), all);
+                self.sections(inner, (site, &around), Some(&folder), all);
             }
         }
     }

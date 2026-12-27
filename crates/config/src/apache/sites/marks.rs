@@ -1,6 +1,6 @@
 //! Variables that lines set for some requests and that others go by: `SetEnvIf`, `BrowserMatch`, `SetEnv`.
 //!
-//! Apache fills them in for each request. Here a map says what one is, and only if a log goes by it.
+//! Apache fills them in for each request. Here a map says what one is, and only if a log or a header goes by it.
 use super::{Line, Sites, Word, is_in, last, word};
 use crate::{
     tree::write,
@@ -38,6 +38,27 @@ struct Mark<'a> {
     /// The addresses that its section is about, as a pattern.
     within: Option<Word>,
     value: Option<&'a str>,
+}
+
+/// Whoever goes by a variable: a line of a site or above all of them, and the sections around it.
+#[derive(Clone, Copy)]
+pub(super) struct Asker<'a, 'b> {
+    /// What the variable decides, for people.
+    pub what: &'static str,
+    /// The lines of the `VirtualHost`, or those above all sites.
+    pub site: &'a [Line],
+    /// What stands in these holds for sure where the line does.
+    pub around: &'b [&'a Line],
+}
+
+/// When a line with a condition counts.
+pub(super) enum When {
+    Always,
+    Never,
+    /// If this value is not empty, or only if it is.
+    By(String, bool),
+    /// Nothing here says this.
+    Unknown,
 }
 
 /// One of our values, `~` or `~*`, and the pattern that it has to fit.
@@ -116,7 +137,7 @@ fn is_read(lines: &[Line], name: &str) -> bool {
 }
 
 /// The lines in sections, each with its section. Those of other sites are not among them.
-fn inside(lines: &[Line]) -> Vec<(Option<&Line>, &Line)> {
+pub(super) fn inside(lines: &[Line]) -> Vec<(Option<&Line>, &Line)> {
     let mut out = Vec::new();
     for section in lines.iter().filter(|line| !is_in(" virtualhost ifmodule ", line.name())) {
         let inner = section.block.as_deref().unwrap_or_default();
@@ -192,13 +213,9 @@ impl<'a> Sites<'a> {
     pub(super) fn condition(&mut self, condition: &'a Word, site: &'a [Line]) -> Option<Option<String>> {
         let shown = &condition.text;
         let known = goes_by(condition);
+        let who = Asker { what: "what gets into a log", site, around: &[] };
         let value = match &known {
-            Some((_, name)) if name == "https" => Some("{https}".to_owned()),
-            Some((_, name)) => {
-                let marks = self.marks_of(name, site)?;
-                let is_foreign = marks.is_empty() && BY_MODULES.iter().any(|start| name.starts_with(start));
-                if is_foreign { None } else { Some(self.after(name, site, &marks, false, 1)?) }
-            }
+            Some((_, name)) => self.is_there(name, who)?,
             None => None,
         };
         let Some(((is_not, name), value)) = known.zip(value) else {
@@ -228,12 +245,79 @@ impl<'a> Sites<'a> {
         None
     }
 
+    /// Whether a request has a variable: "1", nothing, or the value that says one of both. The inner answer is missing if only a
+    /// module of Apache knows it, the outer one if there is a mistake, which has been said then.
+    fn is_there(&mut self, name: &str, who: Asker<'a, '_>) -> Option<Option<String>> {
+        if name == "https" {
+            return Some(Some("{https}".to_owned()));
+        }
+        let marks = self.marks_of(name, who)?;
+        if marks.is_empty() && BY_MODULES.iter().any(|start| name.starts_with(start)) {
+            return Some(None);
+        }
+        self.after(name, who, &marks, false, 1).map(Some)
+    }
+
+    /// Whether the variable of a line above the sites gets something else in one of them. This is a mistake, and it is said here.
+    fn is_set_below(&mut self, word: &Word, name: &str, who: Asker<'a, '_>) -> bool {
+        let is_host = |line: &&Line| line.name() == "virtualhost";
+        let in_host = |host: &Line| host.block.as_deref().is_some_and(|inner| is_set(inner, name));
+        if !std::ptr::eq(self.main, who.site) || !self.main.iter().filter(is_host).any(in_host) {
+            return false;
+        }
+        let text = format!("this line stands above the sites, and one of them sets {} by itself", name.to_ascii_uppercase());
+        self.once(word.at, text, Some("Write this line into each <VirtualHost> that needs it."));
+        true
+    }
+
+    /// When a header with this condition is set. No answer if there is a mistake, which has been said then.
+    pub(super) fn when(&mut self, condition: &Word, who: Asker<'a, '_>) -> Option<When> {
+        let Some((is_not, name)) = goes_by(condition) else { return Some(When::Unknown) };
+        if self.is_set_below(condition, &name, who) {
+            return None;
+        }
+        Some(match self.is_there(&name, who)? {
+            None => When::Unknown,
+            Some(value) if value.is_empty() || value == "1" => {
+                if value.is_empty() == is_not {
+                    When::Always
+                } else {
+                    When::Never
+                }
+            }
+            Some(value) => When::By(value, is_not),
+        })
+    }
+
+    /// A value that is `yes` when this holds and `no` when not.
+    pub(super) fn either(&mut self, name: &str, about: &Word, value: &str, is_not: bool, yes: &str, no: &str) -> String {
+        let name = format!("{name}-if-{}{}", if is_not { "not-" } else { "" }, value.trim_matches(['{', '}']));
+        let (there, missing) = if is_not { (no, yes) } else { (yes, no) };
+        let case = Line { words: vec![word(about, ""), word(about, missing)], ..Line::default() };
+        self.map(&name, 1, value, vec![case], there)
+    }
+
+    /// Says that this line cannot be followed where it stands.
+    fn cannot_follow(&mut self, line: &Line, named: &Word, who: Asker<'a, '_>) {
+        let text = format!("\"{}\" decides {}, and this version cannot follow it here", self.shown(line), who.what);
+        let named = named.text.trim_start_matches('!');
+        let fix = if who.around.is_empty() {
+            format!("Write it outside of all sections, by the address: SetEnvIf Request_URI ^/health {named}")
+        } else {
+            "Give the variable another name in one of these sections, so that each goes by its own.".to_owned()
+        };
+        self.once(line.at(), text, Some(&fix));
+    }
+
     /// The lines about a variable, the one that counts most at the end. Apache goes through those with a pattern first, then through
     /// `SetEnv`, and each time through the main server, the site and the sections.
-    fn marks_of(&mut self, name: &str, site: &'a [Line]) -> Option<Vec<Mark<'a>>> {
+    fn marks_of(&mut self, name: &str, who: Asker<'a, '_>) -> Option<Vec<Mark<'a>>> {
+        let Asker { site, around, .. } = who;
         let places = if std::ptr::eq(self.main, site) { vec![site] } else { vec![self.main, site] };
         let sets = |line: &'a Line| variables(line).into_iter().rfind(|(_, one, _)| one == name);
         let (mut out, mut number): (Vec<Mark>, usize) = (Vec::new(), 0);
+        let is_same = |one: &Line, other: &Line| one.words.iter().map(|word| &word.text).eq(other.words.iter().map(|word| &word.text));
+        let mut twin = None;
         for has_pattern in [true, false] {
             // `UnsetEnv` in a site takes away what `SetEnv` says above it.
             let is_undone = !has_pattern && places.len() > 1 && site.iter().any(|line| line.name() == "unsetenv" && sets(line).is_some());
@@ -251,39 +335,46 @@ impl<'a> Sites<'a> {
                 if takes_away && (section.is_none() || out.iter().all(|mark| test(mark.line).is_some())) {
                     continue;
                 }
-                let within = section.map(addresses);
+                let within = section.filter(|section| !around.iter().any(|one| std::ptr::eq(*one, *section))).map(addresses);
+                // The same line in another section says nothing new, whether that one holds as well or not.
+                let has_twin = || around.iter().filter_map(|section| section.block.as_deref()).flatten().any(|one| is_same(one, line));
+                if !takes_away && matches!(within, Some(None)) && has_twin() {
+                    twin = Some((line, named));
+                    continue;
+                }
                 if takes_away || line.name() == "passenv" || matches!(within, Some(None)) {
-                    let text = format!("\"{}\" decides what gets into a log, and this version cannot follow it here", self.shown(line));
-                    let named = named.text.trim_start_matches('!');
-                    let fix = format!("Write it outside of all sections, by the address: SetEnvIf Request_URI ^/health {named}");
-                    self.once(line.at(), text, Some(&fix));
+                    self.cannot_follow(line, named, who);
                     return None;
                 }
                 out.push(Mark { number, line, within: within.flatten(), value });
             }
         }
+        if let Some((line, named)) = twin.filter(|(line, _)| out.iter().any(|mark| !is_same(mark.line, line))) {
+            self.cannot_follow(line, named, who);
+            return None;
+        }
         Some(out)
     }
 
     /// What a variable is after these lines: a text, or the map that says it. The last line that fits counts, so it comes first in there.
-    fn after(&mut self, name: &str, site: &'a [Line], marks: &[Mark<'a>], is_value: bool, depth: usize) -> Option<String> {
+    fn after(&mut self, name: &str, who: Asker<'a, '_>, marks: &[Mark<'a>], is_value: bool, depth: usize) -> Option<String> {
         let Some((last, before)) = marks.split_last() else { return Some(String::new()) };
         let becomes = |mark: &Mark| match mark.value {
             Some(value) if is_value => plain(value),
             Some(_) => "1".to_owned(),
             None => String::new(),
         };
-        let tests = self.tests(last, site)?;
+        let tests = self.tests(last, who)?;
         let [(from, sign, pattern), more @ ..] = &tests[..] else { return Some(becomes(last)) };
         if let [(own, own_sign, own_pattern)] = more {
-            let other = self.after(name, site, before, is_value, depth + 1)?;
+            let other = self.after(name, who, before, is_value, depth + 1)?;
             let inner = self.map(name, depth + 1, own, vec![case(own_sign, own_pattern, &becomes(last))], &other);
             return Some(self.map(name, depth, from, vec![case(sign, pattern, &inner)], &other));
         }
         // Lines next to each other that look at the same thing are one map.
         let (mut cases, mut rest) = (Vec::new(), marks);
         while let Some((mark, before)) = rest.split_last() {
-            let tests = self.tests(mark, site)?;
+            let tests = self.tests(mark, who)?;
             let [(other, sign, pattern)] = &tests[..] else { break };
             if other != from {
                 break;
@@ -291,12 +382,12 @@ impl<'a> Sites<'a> {
             cases.push(case(sign, pattern, &becomes(mark)));
             rest = before;
         }
-        let other = self.after(name, site, rest, is_value, depth + 1)?;
+        let other = self.after(name, who, rest, is_value, depth + 1)?;
         Some(self.map(name, depth, from, cases, &other))
     }
 
     /// What has to fit so that a line counts: the address of its section, and its own pattern.
-    fn tests(&mut self, mark: &Mark<'a>, site: &'a [Line]) -> Option<Vec<Test>> {
+    fn tests(&mut self, mark: &Mark<'a>, who: Asker<'a, '_>) -> Option<Vec<Test>> {
         let mut out = Vec::new();
         if let Some(pattern) = &mark.within {
             self.asks = true;
@@ -304,13 +395,13 @@ impl<'a> Sites<'a> {
         }
         if let Some((seen, pattern)) = test(mark.line) {
             let sign = if mark.line.name().ends_with("nocase") { "~*" } else { "~" };
-            out.push((self.source(mark, seen, site)?, sign, pattern.clone()));
+            out.push((self.source(mark, seen, who)?, sign, pattern.clone()));
         }
         Some(out)
     }
 
     /// Our value for what a line looks at.
-    fn source(&mut self, mark: &Mark<'a>, seen: &str, site: &'a [Line]) -> Option<String> {
+    fn source(&mut self, mark: &Mark<'a>, seen: &str, who: Asker<'a, '_>) -> Option<String> {
         let name = seen.to_ascii_lowercase();
         let shown = self.shown(mark.line);
         let is_name = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
@@ -334,7 +425,7 @@ impl<'a> Sites<'a> {
             }
             _ => {
                 // The value of a line before, or a header.
-                let mut marks = self.marks_of(&name, site)?;
+                let mut marks = self.marks_of(&name, who)?;
                 marks.retain(|one| one.number < mark.number);
                 if marks.is_empty() {
                     return Some(format!("{{header.{name}}}"));
@@ -344,13 +435,13 @@ impl<'a> Sites<'a> {
                     self.once(mark.line.at(), text, Some("Let this line look at the header or the address itself."));
                     return None;
                 }
-                return self.after(&name, site, &marks, true, 1);
+                return self.after(&name, who, &marks, true, 1);
             }
         };
         Some(ours.to_owned())
     }
 
-    /// The value of the map that says this. It stands above the sites once, for every log that goes by it.
+    /// The value of the map that says this. It stands above the sites once, for all that go by it.
     fn map(&mut self, name: &str, number: usize, from: &str, mut cases: Vec<Line>, other: &str) -> String {
         let place = cases[0].words[0].clone();
         if !other.is_empty() {

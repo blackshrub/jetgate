@@ -15,6 +15,8 @@ mod paths;
 mod sections;
 mod smaller;
 
+use marks::Asker;
+
 /// What this version cannot translate yet, and what each group decides.
 /// Whoever translates one of these names takes it out of here.
 const LATER: &[(&str, &[&str])] = &[
@@ -416,7 +418,7 @@ impl<'a> Sites<'a> {
         let mut top = Vec::new();
         self.settings(self.main, &mut top);
         let mut shared = Vec::new();
-        self.sections(self.main, None, &mut shared);
+        self.sections(self.main, (self.main, &[]), None, &mut shared);
         let every_site_asks = std::mem::take(&mut self.asks);
         let mut sites = Vec::new();
         for host in &hosts {
@@ -439,7 +441,7 @@ impl<'a> Sites<'a> {
                 self.kept(host.lines, &mut lines);
                 let mut own = Vec::new();
                 if !std::ptr::eq(host.lines, self.main) {
-                    self.sections(host.lines, None, &mut own);
+                    self.sections(host.lines, (host.lines, &[]), None, &mut own);
                 }
                 let all: Vec<_> = shared.iter().chain(&own).collect();
                 self.merge(&all, folder, blocks, host.line, &mut lines);
@@ -479,7 +481,7 @@ impl<'a> Sites<'a> {
     /// The lines that mean the same above the sites and in one of them.
     fn settings(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
         self.logs(lines, out);
-        self.answers(lines, out);
+        self.answers(lines, Asker { what: "about a header", site: lines, around: &[] }, out);
         self.pages(lines, out);
         let around = [self.main];
         self.smaller(lines, if std::ptr::eq(lines, self.main) { &[] } else { &around }, out);

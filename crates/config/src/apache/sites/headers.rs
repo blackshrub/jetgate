@@ -1,5 +1,6 @@
 //! What answers and requests carry along: headers, how long browsers keep a file, types, sizes and times.
-use super::{Line, Sites, Word, all, last, values};
+use super::marks::{Asker, When, inside};
+use super::{Line, Sites, Word, all, is_in, last, values};
 use crate::{
     nginx::{make, word},
     value::plain,
@@ -147,18 +148,30 @@ fn ending(word: &Word) -> String {
     word.text.trim_start_matches('.').to_ascii_lowercase()
 }
 
+/// The name of the header that a line is about.
+fn named(line: &Line) -> Option<String> {
+    let has_list = line.words.get(1).is_some_and(|word| is_in(" always onsuccess ", &word.text.to_ascii_lowercase()));
+    line.words.get(2 + usize::from(has_list)).map(|word| word.text.trim_end_matches(':').to_ascii_lowercase())
+}
+
+/// Our last line for a header of the requests.
+fn last_of<'b>(lines: &'b [Line], key: &str) -> Option<&'b Line> {
+    let is_it = |word: &Word| word.text.trim_start_matches('-').eq_ignore_ascii_case(key);
+    lines.iter().rfind(|line| line.name() == "app-header" && line.words.get(1).is_some_and(is_it))
+}
+
 /// A header of the answers: its name, its value, whether every answer has it, and our line.
 type Header = (String, Option<String>, bool, Line);
 
 impl<'a> Sites<'a> {
     /// All that holds above the sites and in one of them.
-    pub fn answers(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
-        let engine = last(lines, "sslengine").or_else(|| last(self.main, "sslengine"));
-        let tls = (!std::ptr::eq(lines, self.main)).then(|| engine.is_some_and(|word| word.text.eq_ignore_ascii_case("on")));
+    pub(super) fn answers(&mut self, lines: &'a [Line], who: Asker<'a, '_>, out: &mut Vec<Line>) {
+        let engine = last(who.site, "sslengine").or_else(|| last(self.main, "sslengine"));
+        let tls = (!std::ptr::eq(who.site, self.main)).then(|| engine.is_some_and(|word| word.text.eq_ignore_ascii_case("on")));
         let mut done = Vec::new();
         for line in lines {
             match line.name() {
-                "header" | "requestheader" => self.header(line, tls, &mut done, out),
+                "header" | "requestheader" => self.header(line, (lines, who), tls, &mut done, out),
                 "addtype" => self.file_type(line, out),
                 _ => {}
             }
@@ -216,8 +229,56 @@ impl<'a> Sites<'a> {
         out.push(make(line, "type", words));
     }
 
+    /// Whether something would be lost when a condition does not hold: then the header has to stay as it was, and only one value can be
+    /// named for that. This is a mistake, and it is said here.
+    fn is_lost(&mut self, line: &Line, condition: &Word, name: &str, (lines, who): (&'a [Line], Asker<'a, '_>)) -> bool {
+        let key = name.to_ascii_lowercase();
+        let is_request = line.name() == "requestheader";
+        let places: &[&'a [Line]] = if std::ptr::eq(self.main, who.site) { &[self.main] } else { &[self.main, who.site] };
+        let inner: Vec<_> = places.iter().flat_map(|place| inside(place)).map(|(_, line)| line).collect();
+        let outer = places.iter().flat_map(|place| place.iter());
+        let has_expiry = || outer.clone().chain(inner.iter().copied()).any(|line| line.name().starts_with("expires"));
+        let by_itself = match &*key {
+            "cache-control" | "expires" => !is_request && has_expiry(),
+            _ if is_request => is_in(" host forwarded x-real-ip ", &key) || key.starts_with("x-forwarded-"),
+            _ => is_in(" etag last-modified vary accept-ranges date server set-cookie ", &key) || key.starts_with("content-"),
+        };
+        if by_itself {
+            let text = if key == "set-cookie" {
+                format!(
+                    "an answer may have more than one {name}, and jetgate would keep one of them where \"{}\" does not hold",
+                    condition.text
+                )
+            } else {
+                format!("jetgate writes {name} by itself, and would lose it where \"{}\" does not hold", condition.text)
+            };
+            self.wrong(line.at(), text, "Write the line without the condition if it may always hold. If not, take it out.");
+            return true;
+        }
+        let texts = |line: &Line| line.words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
+        let is_always = |line: &Line| line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case("always"));
+        let is_other = |other: &&Line| {
+            let is_here = lines.iter().any(|one| std::ptr::eq(one, *other));
+            let is_apart = if is_here { !is_request && is_always(other) != is_always(line) } else { texts(other) != texts(line) };
+            other.name() == line.name() && named(other).is_some_and(|name| name == key) && is_apart
+        };
+        // What stands in sections counts after the lines outside of them, so those need not look there.
+        let sections: &[&Line] = if who.around.is_empty() { &[] } else { &inner };
+        let Some(other) = outer.clone().chain(sections.iter().copied()).find(is_other) else { return false };
+        let text = format!("\"{}\" is about {name} too, and would be lost where \"{}\" does not hold", self.shown(other), condition.text);
+        self.wrong(line.at(), text, format!("Write both lines for {name} next to each other, with the same first words."));
+        true
+    }
+
     /// `Header` and `RequestHeader`.
-    fn header(&mut self, line: &Line, tls: Option<bool>, done: &mut Vec<Header>, out: &mut Vec<Line>) {
+    fn header(
+        &mut self,
+        line: &Line,
+        (lines, who): (&'a [Line], Asker<'a, '_>),
+        tls: Option<bool>,
+        done: &mut Vec<Header>,
+        out: &mut Vec<Line>,
+    ) {
         let is_request = line.name() == "requestheader";
         let mut words = &line.words[1..];
         let is = |word: Option<&Word>, name: &str| word.is_some_and(|word| word.text.eq_ignore_ascii_case(name));
@@ -265,15 +326,29 @@ impl<'a> Sites<'a> {
                 return;
             }
         }
+        let mut goes_by = None;
         if let Some(condition) = words.get(needed) {
-            match holds(&condition.text, tls) {
-                Some(true) => {}
-                Some(false) => return self.note(line.at(), format!("{} never holds in this site, so {name} is left out", condition.text)),
-                None => {
+            // This line is in every guide to mod_deflate, which does not compress for some old browsers.
+            if name.eq_ignore_ascii_case("vary") && condition.text.eq_ignore_ascii_case("env=!dont-vary") {
+                return self.note(line.at(), "jetgate compresses for every browser that asks for it, so this Vary has no use here");
+            }
+            let when = match holds(&condition.text, tls) {
+                Some(true) => When::Always,
+                Some(false) => When::Never,
+                None => match self.when(condition, who) {
+                    Some(when) => when,
+                    None => return,
+                },
+            };
+            match when {
+                When::Always => {}
+                When::Never => return self.note(line.at(), format!("{} never holds in this site, so {name} is left out", condition.text)),
+                When::By(value, is_not) => goes_by = Some((condition, value, is_not)),
+                When::Unknown => {
                     let rest: Vec<_> = line.words[1..].iter().map(|word| &*word.text).filter(|text| *text != condition.text).collect();
                     self.wrong(
                         line.at(),
-                        format!("jetgate has no condition for a header, so {name} would not go by \"{}\"", condition.text),
+                        format!("jetgate cannot say when \"{}\" holds, so {name} would always be there", condition.text),
                         format!("To have it always, write: {} {}. If not, take the line out.", self.spelled(line.at()), rest.join(" ")),
                     );
                     return;
@@ -316,13 +391,42 @@ impl<'a> Sites<'a> {
             self.note(line.at(), about);
         }
         let sign = match &*action {
+            "unset" if goes_by.is_some() => "",
             "unset" => "-",
             "add" | "append" | "merge" if !is_request => "+",
             _ => "",
         };
+        let has_condition = goes_by.is_some();
+        let text = match goes_by {
+            Some((condition, value, is_not)) => {
+                let no = if sign == "+" {
+                    String::new()
+                } else {
+                    let before =
+                        if is_request { last_of(out, &key) } else { done.iter().rfind(|(known, ..)| *known == key).map(|one| &one.3) };
+                    match before.map(|line| &line.words[1..]) {
+                        _ if self.is_lost(line, condition, name, (lines, who)) => return,
+                        Some([first, ..]) if first.text.starts_with('-') => String::new(),
+                        Some([first, ..]) if first.text.starts_with('+') => {
+                            let text =
+                                format!("a line before adds to {name}, and that would be lost where \"{}\" does not hold", condition.text);
+                            return self.wrong(line.at(), text, "Write the line that sets it first, and after it the one that adds to it.");
+                        }
+                        Some([_, value, ..]) => value.text.clone(),
+                        _ if is_request => format!("{{header.{key}}}"),
+                        _ => format!("{{app.header.{key}}}"),
+                    }
+                };
+                Some(self.either(&key, condition, &value, is_not, &text.unwrap_or_default(), &no))
+            }
+            None => text,
+        };
         let mut new = vec![word(place, format!("{sign}{name}"))];
         new.extend(text.iter().map(|text| word(place, &**text)));
         if is_request {
+            if has_condition {
+                out.retain(|line| last_of(std::slice::from_ref(line), &key).is_none());
+            }
             return out.push(make(line, ours, new));
         }
         if !always && sign != "-" {

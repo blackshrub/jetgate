@@ -454,7 +454,7 @@ fn headers_that_cannot_be_translated_say_what_to_write() {
         &[(
             "httpd.conf",
             "Listen 80\n<VirtualHost *:80>\n    ServerName example.com\n    DocumentRoot /var/www/example\n    \
-             Header always edit Set-Cookie ^(.*)$ $1;Secure\n    Header set X-Robots-Tag noindex env=PRIVATE\n    \
+             Header always edit Set-Cookie ^(.*)$ $1;Secure\n    Header set X-Robots-Tag noindex env=REDIRECT_PRIVATE\n    \
              Header set X-Took \"%D us\"\n    ExpiresActive On\n    ExpiresByType text/html \"modification plus 1 hour\"\n    \
              ExpiresByType application/x-thing A60\n    AddType application/x-httpd-php .php\n</VirtualHost>\n",
         )],
@@ -464,8 +464,8 @@ fn headers_that_cannot_be_translated_say_what_to_write() {
         "httpd.conf:5:5: \"Header always edit Set-Cookie ^(.*)$ $1;Secure\" changes a part of Set-Cookie, and jetgate only sets or removes a whole header\n  \
          5 |     Header always edit Set-Cookie ^(.*)$ $1;Secure\n    |     ^^^^^^\n  \
          Write the whole value with \"set\", or let the application send Set-Cookie the way you want it.\n\n\
-         httpd.conf:6:5: jetgate has no condition for a header, so X-Robots-Tag would not go by \"env=PRIVATE\"\n  \
-         6 |     Header set X-Robots-Tag noindex env=PRIVATE\n    |     ^^^^^^\n  \
+         httpd.conf:6:5: jetgate cannot say when \"env=REDIRECT_PRIVATE\" holds, so X-Robots-Tag would always be there\n  \
+         6 |     Header set X-Robots-Tag noindex env=REDIRECT_PRIVATE\n    |     ^^^^^^\n  \
          To have it always, write: Header set X-Robots-Tag noindex. If not, take the line out.\n\n\
          httpd.conf:7:5: jetgate has no value for %D, so X-Took would be wrong\n  \
          7 |     Header set X-Took \"%D us\"\n    |     ^^^^^^\n  \
@@ -1173,11 +1173,6 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          | ^^^^^^\n  \
          Write it outside of all sections, by the address: SetEnvIf Request_URI ^/health dontlog\n\
          \n\
-         httpd.conf:26:1: jetgate has no condition for a header, so X-Robots-Tag would not go by \"env=bad\"\n  \
-         26 | Header set X-Robots-Tag noindex env=bad\n     \
-         | ^^^^^^\n  \
-         To have it always, write: Header set X-Robots-Tag noindex. If not, take the line out.\n\
-         \n\
          httpd.conf:30:1: \"Deny from env=bad\" goes by env=bad, and jetgate only goes by addresses\n  \
          30 | Deny from env=bad\n     \
          | ^^^^\n  \
@@ -1193,11 +1188,205 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          | ^^^^^^^^^^^^^^^^^^^^^\n  \
          Write one of them outside of all sections, or take it out.\n\
          \n\
-         17 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
+         16 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
          Change the lines above, then look again with: jetgate check FOLDER\n\
          \n\
          Good to know:\n  \
          httpd.conf:9: env=HTTPS never holds in this site, so X-Tls is left out\n\
          "
+    );
+}
+
+#[test]
+fn a_header_goes_by_what_other_lines_say_about_a_request() {
+    let lines = r##"SetEnvIf Request_URI ^/private PRIVATE
+SetEnvIf Origin ^https://shop\.example\.com$ SHOP
+Header always set X-Robots-Tag noindex env=PRIVATE
+Header set Access-Control-Allow-Origin https://shop.example.com env=SHOP
+Header append X-Kind open env=!PRIVATE
+Header unset X-Powered-By env=!PRIVATE
+Header set X-Cache long
+Header set X-Cache none env=PRIVATE
+Header set X-Never 1 env=NOBODY
+Header set X-Ever 1 env=!NOBODY
+Header append Vary User-Agent env=!dont-vary
+RequestHeader set X-Area private env=PRIVATE
+RequestHeader unset X-Debug env=!PRIVATE
+<FilesMatch "\.(woff2?|ttf)$">
+SetEnvIf Origin ^https://(www|shop)\.example\.com$ FONTS
+Header set Timing-Allow-Origin * env=FONTS
+</FilesMatch>
+<FilesMatch "\.(png|jpg)$">
+SetEnvIf Origin ^https://(www|shop)\.example\.com$ FONTS
+Header set Timing-Allow-Origin * env=FONTS
+</FilesMatch>"##;
+    let (lines, notes) = said("marks-headers", &site(lines));
+    assert_eq!(
+        lines,
+        r##"map {private} from {asked} {
+    ~ ^/private 1
+}
+
+map {x-robots-tag-if-private} from {private} {
+    "" {app.header.x-robots-tag}
+    else noindex
+}
+
+map {shop} from {header.origin} {
+    ~ ^https://shop\.example\.com$ 1
+}
+
+map {access-control-allow-origin-if-shop} from {shop} {
+    "" {app.header.access-control-allow-origin}
+    else https://shop.example.com
+}
+
+map {x-kind-if-not-private} from {private} {
+    "" open
+}
+
+map {x-powered-by-if-not-private} from {private} {
+    "" ""
+    else {app.header.x-powered-by}
+}
+
+map {x-cache-if-private} from {private} {
+    "" long
+    else none
+}
+
+map {x-area-if-private} from {private} {
+    "" {header.x-area}
+    else private
+}
+
+map {x-debug-if-not-private} from {private} {
+    "" ""
+    else {header.x-debug}
+}
+
+map {fonts} from {header.origin} {
+    ~ ^https://(www|shop)\.example\.com$ 1
+}
+
+map {timing-allow-origin-if-fonts} from {fonts} {
+    "" {app.header.timing-allow-origin}
+    else *
+}
+
+http://example.com, http://* {
+    set {asked} {path}
+    app-header X-Area {x-area-if-private}
+    app-header X-Debug {x-debug-if-not-private}
+    header X-Robots-Tag {x-robots-tag-if-private}
+    header Access-Control-Allow-Origin {access-control-allow-origin-if-shop} ok
+    header +X-Kind {x-kind-if-not-private} ok
+    header X-Powered-By {x-powered-by-if-not-private} ok
+    header X-Cache {x-cache-if-private} ok
+    header X-Ever 1 ok
+    files /var/www
+
+    ~ /[^/]*\.(png|jpg)$ {
+        header Timing-Allow-Origin {timing-allow-origin-if-fonts} ok
+    }
+
+    ~ /[^/]*\.(woff2?|ttf)$ {
+        header Timing-Allow-Origin {timing-allow-origin-if-fonts} ok
+    }
+}
+"##
+    );
+    assert_eq!(
+        notes,
+        [
+            "jetgate sends X-Kind as a line of its own, and Apache adds it to the one that is there. It means the same",
+            "env=NOBODY never holds in this site, so X-Never is left out",
+            "jetgate compresses for every browser that asks for it, so this Vary has no use here",
+        ]
+    );
+}
+
+#[test]
+fn a_header_whose_other_side_would_be_lost_says_what_to_write() {
+    let text = r##"Listen 80
+Header set X-All 1 env=SHOP
+<VirtualHost *:80>
+ServerName example.com
+DocumentRoot /var/www
+SetEnvIf Origin shop SHOP
+Header set ETag 1 env=SHOP
+Header unset Set-Cookie env=SHOP
+RequestHeader set X-Forwarded-For 1 env=SHOP
+Header set X-Two 1
+Header always set X-Two 2 env=SHOP
+Header add X-Three 1
+Header set X-Three 2 env=SHOP
+Header set X-Four 1
+Header set X-Five 1 "expr=%{REQUEST_URI} =~ /x/"
+Header set X-Six 1 env=REDIRECT_STATUS
+<Files "*.txt">
+Header set X-Four 2 env=SHOP
+SetEnvIf Origin a TEXT
+Header set X-Seven 1 env=TEXT
+</Files>
+<Files "a.*">
+SetEnvIf Origin b TEXT
+</Files>
+</VirtualHost>
+"##;
+    let (folder, checked) = folder("marks-headers-lost", &[("httpd.conf", text)]);
+    let said = checked.report(&folder, true).replace(&format!("{}/", folder.display()), "");
+    let (said, _) = said.split_once("\n\n10 mistakes in 1 file.").unwrap();
+    assert_eq!(
+        said,
+        r##"httpd.conf:2:20: this line stands above the sites, and one of them sets SHOP by itself
+  2 | Header set X-All 1 env=SHOP
+    |                    ^^^^^^^^
+  Write this line into each <VirtualHost> that needs it.
+
+httpd.conf:7:1: jetgate writes ETag by itself, and would lose it where "env=SHOP" does not hold
+  7 | Header set ETag 1 env=SHOP
+    | ^^^^^^
+  Write the line without the condition if it may always hold. If not, take it out.
+
+httpd.conf:8:1: an answer may have more than one Set-Cookie, and jetgate would keep one of them where "env=SHOP" does not hold
+  8 | Header unset Set-Cookie env=SHOP
+    | ^^^^^^
+  Write the line without the condition if it may always hold. If not, take it out.
+
+httpd.conf:9:1: jetgate writes X-Forwarded-For by itself, and would lose it where "env=SHOP" does not hold
+  9 | RequestHeader set X-Forwarded-For 1 env=SHOP
+    | ^^^^^^^^^^^^^
+  Write the line without the condition if it may always hold. If not, take it out.
+
+httpd.conf:11:1: "Header set X-Two 1" is about X-Two too, and would be lost where "env=SHOP" does not hold
+  11 | Header always set X-Two 2 env=SHOP
+     | ^^^^^^
+  Write both lines for X-Two next to each other, with the same first words.
+
+httpd.conf:13:1: a line before adds to X-Three, and that would be lost where "env=SHOP" does not hold
+  13 | Header set X-Three 2 env=SHOP
+     | ^^^^^^
+  Write the line that sets it first, and after it the one that adds to it.
+
+httpd.conf:15:1: jetgate cannot say when "expr=%{REQUEST_URI} =~ /x/" holds, so X-Five would always be there
+  15 | Header set X-Five 1 "expr=%{REQUEST_URI} =~ /x/"
+     | ^^^^^^
+  To have it always, write: Header set X-Five 1. If not, take the line out.
+
+httpd.conf:16:1: jetgate cannot say when "env=REDIRECT_STATUS" holds, so X-Six would always be there
+  16 | Header set X-Six 1 env=REDIRECT_STATUS
+     | ^^^^^^
+  To have it always, write: Header set X-Six 1. If not, take the line out.
+
+httpd.conf:18:1: "Header set X-Four 1" is about X-Four too, and would be lost where "env=SHOP" does not hold
+  18 | Header set X-Four 2 env=SHOP
+     | ^^^^^^
+  Write both lines for X-Four next to each other, with the same first words.
+
+httpd.conf:23:1: "SetEnvIf Origin b TEXT" decides about a header, and this version cannot follow it here
+  23 | SetEnvIf Origin b TEXT
+     | ^^^^^^^^
+  Give the variable another name in one of these sections, so that each goes by its own."##
     );
 }
