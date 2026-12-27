@@ -417,7 +417,7 @@ jetgate.conf:4:5: "add_header" is a line of nginx. jetgate has other words for i
   4 |     add_header X-Frame-Options "SAMEORIGIN" always;
     |     ^^^^^^^^^^
   Write this instead:
-    |     header X-Frame-Options SAMEORIGIN
+    |     header +X-Frame-Options SAMEORIGIN
 
 jetgate.conf:5:5: "return" is a line of nginx. jetgate has other words for it
   5 |     return 301 https://example.org$request_uri;

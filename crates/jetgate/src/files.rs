@@ -208,7 +208,7 @@ impl File {
 
     /// Has a better form made if this one is sent often.
     fn improve(&self, known: &Known, codings: Codings) {
-        known.setup.live.improver.look(&self.uses, codings, self.forms(), self.length, |coding, level| {
+        known.setup.live.improver.look(Some(&self.uses), codings, (self.forms(), self.length), |which, level| {
             let (shared, id, length) = (Arc::downgrade(&self.shared), self.id, self.length as usize);
             let file = if let Content::Open(file) = &self.content { Some(file.try_clone().ok()?) } else { None };
             Some(Box::new(move || {
@@ -221,9 +221,9 @@ impl File {
                 let Some(text) = read.as_ref().or(shared.bytes.as_ref().map(|(bytes, _)| bytes)).filter(|text| !text.is_empty()) else {
                     return;
                 };
-                let bytes = smaller::at_once(coding, level, [&text[..]].into_iter());
+                let bytes = smaller::at_once(which, level, [&text[..]].into_iter());
                 if let Some(room) = shared.budget.take(bytes.len() as u64 + FORMS) {
-                    shared.forms.add_better(coding as usize, bytes, room);
+                    shared.forms.add(which, bytes, room);
                 }
             }))
         });

@@ -61,13 +61,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("list", Anywhere, "list on", "Shows what is in a folder without an index."),
     ("type", Anywhere, "type application/wasm wasm", "The type of files with these endings."),
     ("default-type", Anywhere, "default-type text/plain", "The type of all other files."),
-    ("charset", Anywhere, "charset utf-8", "Written behind the type of texts."),
+    ("charset", Anywhere, "charset utf-8", "Written behind the type of texts, if the application does not say it."),
     // What visitors get.
     (
         "header",
         Anywhere,
-        "header X-Frame-Options DENY\nheader +Link \"</style.css>; rel=preload\"\nheader -Server",
-        "Sets a header. With + it is added, with - it is removed.",
+        "header X-Frame-Options DENY\nheader +Link \"</style.css>; rel=preload\"\nheader -Server\nheader Cache-Control no-cache ok",
+        "Sets a header. With + it stands beside those of the application, with - it is removed. With ok at the end, errors do not get it.",
     ),
     (
         "errors",
@@ -140,8 +140,9 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "hide",
         Anywhere,
-        "hide X-Powered-By\nhide -Server",
-        "Leaves out headers of the application. Server and X-Accel-... are left out without a line, unless a - stands before the name.",
+        "hide X-Cache-Status\nhide -Server",
+        "Leaves out headers of the application. Those that say what it runs on, like Server and X-Powered-By, are left out without a line, \
+         unless a - stands before the name.",
     ),
     (
         "app-redirect",

@@ -13,6 +13,7 @@ mod control;
 mod datagram;
 mod doors;
 mod epoll;
+mod errors;
 mod exchange;
 mod files;
 mod handover;

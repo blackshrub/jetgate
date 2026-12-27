@@ -5,6 +5,8 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{self, Command},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
 };
 
 /// An example, and where it stands.
@@ -51,6 +53,17 @@ fn codes(text: &str) -> Vec<&str> {
     text.split("```").step_by(2).flat_map(|text| text.split('`').skip(1).step_by(2)).collect()
 }
 
+/// Checks all of them, several at a time, because each one loads the rules anew.
+fn side_by_side<T: Sync>(all: &[T], check: impl Fn(&T) + Sync) {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        while let Some(one) = all.get(next.fetch_add(1, Ordering::Relaxed)) {
+            check(one);
+        }
+    };
+    thread::scope(|scope| (0..8).for_each(|_| _ = scope.spawn(work)));
+}
+
 /// A folder with the files that the examples speak of.
 struct Folder(PathBuf);
 
@@ -65,8 +78,9 @@ impl Folder {
     }
 
     /// What jetgate finds wrong with a configuration.
-    fn problems(&self, name: &str, text: &str) -> Vec<String> {
-        let file = self.0.join(name);
+    fn problems(&self, end: &str, text: &str) -> Vec<String> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let file = self.0.join(format!("{}.{end}", NEXT.fetch_add(1, Ordering::Relaxed)));
         fs::write(&file, text).unwrap();
         let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args(["check", "--json"]).arg(&file).output().unwrap();
         let said = String::from_utf8([run.stdout, run.stderr].concat()).unwrap();
@@ -89,9 +103,9 @@ impl Folder {
         } else {
             "http://example.org {\nrules off\nrespond 204\n}\n"
         };
-        let top = self.problems("jetgate.conf", &format!("{line}\n{site}"));
+        let top = self.problems("jetgate", &format!("{line}\n{site}"));
         if !top.is_empty() {
-            let inside = self.problems("jetgate.conf", &site.replace("respond 204", &format!("files www\n{line}")));
+            let inside = self.problems("jetgate", &site.replace("respond 204", &format!("files www\n{line}")));
             assert!(inside.is_empty(), "{place}: {line}\nat the top: {top:?}\nin a site: {inside:?}");
         }
     }
@@ -106,31 +120,34 @@ impl Drop for Folder {
 #[test]
 fn every_example_works() {
     let folder = Folder::new("examples");
-    let mut count = 0;
-    for Example { place, kind, text } in pages().iter().flat_map(|(page, text)| examples(page, text)) {
-        match &*kind {
+    let count = AtomicUsize::new(0);
+    let all: Vec<Example> = pages().iter().flat_map(|(page, text)| examples(page, text)).collect();
+    side_by_side(&all, |Example { place, kind, text }| {
+        match &**kind {
             "jetgate" if text.contains('{') && !text.lines().all(|line| line.split_whitespace().count() > 1 && !line.ends_with('{')) => {
-                let problems = folder.problems("jetgate.conf", &text);
+                let problems = folder.problems("jetgate", text);
                 assert!(problems.is_empty(), "{place}: {problems:?}");
             }
-            "jetgate" => text.lines().for_each(|line| folder.check_line(&place, line)),
+            "jetgate" => text.lines().for_each(|line| folder.check_line(place, line)),
             "nginx" => {
-                let problems = folder.problems("nginx.conf", &text);
+                let problems = folder.problems("nginx", text);
                 assert!(problems.is_empty(), "{place}: {problems:?}");
             }
-            "sh" | "ini" | "logrotate" | "modsecurity" | "text" => continue,
+            "sh" | "ini" | "logrotate" | "modsecurity" | "text" => return,
             other => panic!("{place}: nobody checks examples of \"{other}\""),
         }
-        count += 1;
-    }
-    assert!(count > 5, "{count} examples");
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    let count = count.into_inner();
+    assert!(count > 30, "{count} examples");
 }
 
 #[test]
 fn every_line_in_a_table_works() {
     let folder = Folder::new("tables");
-    let mut count = 0;
-    for (page, text) in pages() {
+    let mut all = Vec::new();
+    let pages = pages();
+    for (page, text) in &pages {
         let mut is_table_of_lines = false;
         for (number, line) in text.lines().enumerate() {
             let Some(row) = line.strip_prefix("| ") else {
@@ -140,12 +157,12 @@ fn every_line_in_a_table_works() {
             let first = row.split(" | ").next().unwrap();
             is_table_of_lines |= first == "Line";
             for code in codes(first).into_iter().filter(|_| is_table_of_lines) {
-                folder.check_line(&format!("{page}:{}", number + 1), code);
-                count += 1;
+                all.push((format!("{page}:{}", number + 1), code));
             }
         }
     }
-    assert!(count > 10, "{count} lines");
+    side_by_side(&all, |(place, line)| folder.check_line(place, line));
+    assert!(all.len() > 30, "{} lines", all.len());
 }
 
 #[test]

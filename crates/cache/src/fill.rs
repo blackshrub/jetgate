@@ -95,9 +95,12 @@ impl Fill {
         }
         let Draft { mut front, form, room, pieces, body, length, growing, .. } = draft;
         front.finish(length);
-        let body = Arc::new(Body { pieces: tidy(pieces, length), length, room: Some(body), forms: OnceLock::new() });
-        let stored = Arc::new(Stored { front, body, room: Some(room) });
-        let is_kept = self.job.take()?.keep(stored.clone(), form, now);
+        let job = self.job.take()?;
+        // Many applications make the same page again and again. Then all that was made of the old one is still right.
+        let same = job.old.as_ref().map(|old| &old.body).filter(|old| old.length == length && is_same(&old.pieces, &pieces));
+        let new = || Arc::new(Body { pieces: tidy(pieces, length), length, room: Some(body), forms: OnceLock::new() });
+        let stored = Arc::new(Stored { front, body: same.cloned().unwrap_or_else(new), room: Some(room) });
+        let is_kept = job.keep(stored.clone(), form, now);
         // Whoever has waited for its end finds it in the store now.
         if let Some(growing) = growing {
             growing.finish(true);
@@ -235,6 +238,27 @@ impl Job {
         drop(gone);
         self.fetching.finish(end);
     }
+}
+
+/// Whether two texts of the same length are the same, however they are cut into pieces.
+fn is_same(one: &[Arc<[u8]>], other: &[Arc<[u8]>]) -> bool {
+    let (mut others, mut left) = (other.iter(), &[][..]);
+    one.iter().all(|piece| {
+        let mut piece = &piece[..];
+        while !piece.is_empty() {
+            if left.is_empty() {
+                let Some(next) = others.next() else { return false };
+                left = next;
+            }
+            let (head, rest) = piece.split_at(piece.len().min(left.len()));
+            let (start, more) = left.split_at(head.len());
+            if head != start {
+                return false;
+            }
+            (piece, left) = (rest, more);
+        }
+        true
+    })
 }
 
 /// Puts small pieces together, so that nobody has to send many of them.

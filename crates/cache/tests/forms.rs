@@ -2,6 +2,7 @@
 mod common;
 use cache::{Forms, Found, Which};
 use common::{Calls, MINUTE, NOW, Site, complete, kind};
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::thread;
@@ -29,15 +30,27 @@ fn a_form_is_made_once_and_the_others_wait_for_it() {
     assert_eq!(forms.smallest(|kind| kind != 1), None);
     assert!(forms.bytes(Which { kind: 2, is_better: true }).is_empty());
 
-    assert!(forms.ask_for_better(1) && !forms.ask_for_better(1) && forms.ask_for_better(2));
-    forms.add_better(1, vec![2; 2000], site.store.room(3000, NOW).unwrap());
-    forms.add_better(2, vec![3; 2500], site.store.room(2500, NOW).unwrap());
-    let better = Which { kind: 1, is_better: true };
+    let (better, other) = (Which { kind: 1, is_better: true }, Which { kind: 2, is_better: true });
+    assert!(!forms.ask_for(quick), "it is there");
+    assert!(forms.ask_for(better) && !forms.ask_for(better) && forms.ask_for(other));
+    forms.give_up(better);
+    assert!(forms.ask_for(better) && !forms.ask_for(other), "only that one is free again");
+    forms.add(better, vec![2; 2000], site.store.room(3000, NOW).unwrap());
+    forms.add(other, vec![3; 2500], site.store.room(2500, NOW).unwrap());
     assert_eq!((forms.count(), forms.smallest(|_| true)), (3, Some(better)));
     assert_eq!(forms.smallest(|kind| kind == 2), Some(Which { kind: 2, is_better: true }));
 
     let taken = site.store.numbers().bytes - before;
     assert!((7500..=7500 + 3 * 512).contains(&taken), "{taken} bytes");
+}
+
+#[test]
+fn all_threads_know_about_how_often_it_was_sent() {
+    let (forms, own) = (Forms::default(), Cell::new(0));
+    assert_eq!((forms.count_use(None), forms.count_use(None)), (Some(1), Some(2)));
+    let news: Vec<_> = (0..20).filter_map(|_| forms.count_use(Some(&own))).collect();
+    // The first, the second, the fourth, the eighth and the sixteenth time.
+    assert_eq!((own.get(), news), (20, vec![3, 4, 6, 10, 18]));
 }
 
 #[test]
@@ -59,6 +72,32 @@ fn a_renewed_page_keeps_its_forms() {
     let new = fill.refresh(MINUTE.as_bytes(), NOW + 2000).unwrap();
     assert!(!Arc::ptr_eq(&page, &new));
     assert_eq!(new.forms().bytes(new.forms().smallest(|_| true).unwrap()), [7; 3]);
+}
+
+#[test]
+fn the_same_text_once_more_keeps_its_forms() {
+    let site = Site::new(4 << 20, |_| {});
+    let old = "Cache-Control: max-age=1\r\n";
+    let text = [b'a'; 100_000];
+    let page = site.put("/", "", old, &text, NOW).unwrap();
+    page.forms().begin(2, || {}).unwrap().finish(vec![7; 3], site.store.room(3, NOW).unwrap());
+    let bytes = site.store.numbers().bytes;
+    let new = |text: &[u8], now| {
+        let Found::Renew { mut fill, .. } = site.ask("/", "", now) else { panic!("it is old") };
+        assert!(fill.head(200, format!("{old}X-Time: {now}\r\n").as_bytes(), now));
+        // It may come in other pieces than the last time.
+        text.chunks(30_000).for_each(|piece| assert!(fill.piece(piece.into(), now)));
+        fill.commit(now).unwrap()
+    };
+    let same = new(&text, NOW + 2000);
+    assert!(String::from_utf8_lossy(same.head()).contains("X-Time: "), "the rest is new");
+    assert_eq!(same.forms().count(), 1);
+    drop(page);
+    assert!(site.store.numbers().bytes.abs_diff(bytes) < 100, "the text is there once");
+    let mut other = text;
+    other[99_999] = b'b';
+    assert_eq!(new(&other, NOW + 4000).forms().count(), 0);
+    assert_eq!(new(&text[1..], NOW + 6000).forms().count(), 0);
 }
 
 #[test]

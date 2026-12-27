@@ -150,6 +150,9 @@ fn files_of_nginx_ask_their_way() {
     let answer = ask(&server, "/a", "X-Key: basic\r\n");
     has(&answer, &["HTTP/1.1 401 ", "WWW-Authenticate: Basic realm=\"House\"\r\n"]);
     assert!(!answer.contains("seen=1"), "{answer}");
+    // The page for people knows whether the browser is going to ask for the password.
+    has(&ask(&server, "/a", "X-Key: basic\r\nAccept: text/html\r\n"), &["Try again, and enter your user name", "<a href=\"\">"]);
+    has(&ask(&server, "/a", "Accept: text/html\r\n"), &["HTTP/1.1 401 ", "Log in to the site first", "<a href=\"/\">"]);
     let answer = ask(&server, "/a", "X-Key: no\r\n");
     assert!(answer.starts_with("HTTP/1.1 403 ") && !answer.contains("Go away"), "{answer}");
     has(&ask(&server, "/a", "X-Key: login\r\n"), &["HTTP/1.1 500 "]);

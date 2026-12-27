@@ -252,7 +252,7 @@ fn rules_and_limits_hold() {
     let stream = client.get("/");
     assert_eq!(client.answer(stream).status(), "421");
     client.host = "example.org".to_owned();
-    let stream = client.ask("GET", "/", &[("x-long", &"x".repeat(20_000)[..])], true);
+    let stream = client.ask("GET", "/", &[("x-long", &"x".repeat(40_000)[..])], true);
     assert_eq!(client.answer(stream).status(), "431");
     let stream = client.ask("POST", "/echo", &[], false);
     client.data(stream, b"q=attack", true);

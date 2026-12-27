@@ -2,7 +2,7 @@
 use crate::{
     application::{self, Busy, Group, Member},
     buffers::Kind,
-    clock,
+    clock, errors,
     files::{self, Offer, Sent},
     http::{self, Body, Chunks, Head, write_field},
     http1,
@@ -532,10 +532,21 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
     }
 }
 
-/// Answers with the first error that there was, and nothing else.
+/// Answers with the first error that there was. Whoever only asks beside a request needs no words.
 async fn refuse(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
-    let status = plan.known.status;
-    say(client, &mut plan.known, status, None, ("", Vec::new())).await
+    let known = &mut plan.known;
+    let status = known.status;
+    if status < 400 || known.is_beside {
+        return say(client, known, status, None, ("", Vec::new())).await;
+    }
+    let (kind, text) = errors::text(known, status);
+    known.extra.extend_from_slice(b"vary: accept\r\n");
+    let mut head = Text::new();
+    http::write_start(status, text.len(), &mut head);
+    if !known.setup.ready(known.area).dropped.takes(b"content-type", b"", false) {
+        write_field(b"content-type", kind.as_bytes(), &mut head);
+    }
+    send_text(client, known, status, head, text.into()).await
 }
 
 /// Answers with a text, or with nothing but a head.
@@ -543,12 +554,16 @@ async fn say(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, to: Op
     let (kind, text) = text;
     let mut head = Text::new();
     http::write_start(status, text.len(), &mut head);
-    if !text.is_empty() && !known.setup.ready(known.area).dropped.has(b"content-type") {
+    if !text.is_empty() && !known.setup.ready(known.area).dropped.takes(b"content-type", b"", is_good(status)) {
         route::write_kind(&known.area.settings, known.path(), kind, &mut head);
     }
     if let Some(to) = to.filter(|to| http::is_value(to)) {
         write_field(b"location", to, &mut head);
     }
+    send_text(client, known, status, head, text).await
+}
+
+async fn send_text(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, mut head: Text, text: Vec<u8>) -> io::Result<()> {
     add_lines(known, status, true, &mut head);
     let length = Body::Length(text.len() as u64);
     let part = if known.is_head() { Part::EMPTY } else { Text::from(text).into() };
@@ -908,7 +923,10 @@ impl Shape {
             false if is_smaller => &ready.dropped_if_smaller,
             false => &ready.dropped,
         };
-        r.write(dropped, &mut head);
+        // An answer that is the page for an error says so.
+        let shown = known.page_status.unwrap_or(status);
+        r.write(dropped, is_good(shown), &mut head);
+        tell_charset(&known.area.settings, &mut head);
         match status {
             // Whoever gets one knows that there is no body, and no length may be there.
             204 => without(&mut head, b"content-length"),
@@ -935,8 +953,6 @@ impl Shape {
             without(&mut head, b"location");
             write_field(b"location", &new, &mut head);
         }
-        // An answer that is the page for an error says so.
-        let shown = known.page_status.unwrap_or(status);
         if forms.is_some() {
             tell_forms(ready, is_good(shown), is_smaller, r, &mut head);
         }
@@ -966,6 +982,16 @@ impl Shape {
         }
         let codings = if body == Body::NONE { Codings::NONE } else { codings };
         Ok(Sender { head: Some(head), body, range, at: 0, codings, kind, press: None })
+    }
+}
+
+/// Says how a text of an application is written, if the configuration knows it and the application says nothing.
+fn tell_charset(settings: &Settings, head: &mut Vec<u8>) {
+    let Some(charset) = &settings.charset else { return };
+    let Some(kind) = http::values(head, b"content-type").next() else { return };
+    if route::has_charset(kind) && !kind.to_ascii_lowercase().windows(8).any(|word| word == b"charset=") {
+        let end = kind.as_ptr() as usize - head.as_ptr() as usize + kind.len();
+        head.splice(end..end, [b"; charset=", charset.as_bytes()].concat());
     }
 }
 

@@ -11,13 +11,11 @@ use crate::{
     setup::Setup,
     socket::{self, Socket, Source},
 };
-use config::model;
+use config::model::{self, REQUEST_HEAD};
 use std::{future::poll_fn, io, mem, ops::Range, os::fd::RawFd, rc::Rc, task::Poll, time::Duration};
 
 /// What a client says first that speaks HTTP/2.
 const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n";
-/// The head of a request may be this long.
-const REQUEST_HEAD: usize = 8 * 1024;
 /// A client has to take this much in the time of one step.
 const STEP: usize = 256 * 1024;
 /// So much of a body that nobody wants is read, so that the connection can go on.
@@ -167,6 +165,8 @@ impl Client {
                 return None;
             }
             Head::Bad => 400,
+            // Not even its first line has an end, and that is the address.
+            _ if !self.held.contains(&b'\n') => 414,
             _ => 431,
         };
         // Nobody knows where the next request would start.

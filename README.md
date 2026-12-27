@@ -174,6 +174,15 @@ That is the whole file. All it takes is that the name points to your server and 
 same for Angie. More than 700 directives that nginx lists for its web server have an answer in our tests: jetgate does the same, or does it
 without the line, or stops and names the file, the line, and what to write instead. It never skips a line in silence.
 
+**See first what you gain, on your own pages.** [`bench/compare`](bench/compare) asks your old server and jetgate for the same pages in turns,
+over HTTP/1.1, HTTP/2 and HTTP/3. For each host it says which one was faster, on a first visit and on the pages after it, how many
+bytes each has sent, and where an answer was not the same. So you can move one host after the other, and only those that win.
+
+```sh
+cd bench/compare && cargo build --release
+target/release/compare 192.0.2.10:443 127.0.0.1:8443 pages.txt
+```
+
 **Your own application** may send requests that look like an attack, as with every firewall that uses these rules. So start with
 `rules watch`: jetgate then writes down what it would refuse and lets it pass. Files of nginx without rules of their own begin that way
 by themselves. Exceptions are written as for ModSecurity, for example `SecRuleRemoveById 942100`, in a file that you add with
@@ -400,10 +409,12 @@ the cache and the rules in front of it. [Another server in front](docs/behind.md
 [A login](docs/access.md) in front of any application, with Authelia, authentik, oauth2-proxy or your own, and
 [a copy of every request](docs/copy.md) for the version that you want to try next.
 [A cache](docs/cache.md) that asks your application once however many visitors come, shows the last good page when the application
-is down, and lets go of a page the moment you say so. Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
-and access by address. The complete OWASP rules with your exceptions, before your application sees a byte. `jetgate check` for the
-configuration, before you start it. [Changes and new versions](docs/running.md) while everybody stays connected, over HTTP/3 too: a
-mistake changes nothing, and if a new version falls over, the one before takes its place back by itself.
+is down, and lets go of a page the moment you say so. [Errors](docs/errors.md) that tell people what to do and programs what happened,
+also without a line. [Headers](docs/headers.md), without those that give away what your application runs on. Uploads, redirects, rewrites,
+logs in your format. Limits on requests, connections, sizes and time, and access by address. The complete OWASP rules with your exceptions,
+before your application sees a byte. `jetgate check` for the configuration, before you start it.
+[Changes and new versions](docs/running.md) while everybody stays connected, over HTTP/3 too: a mistake changes nothing, and if a new
+version falls over, the one before takes its place back by itself.
 
 **In the works, in this order:**
 

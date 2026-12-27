@@ -1,0 +1,387 @@
+//! Asks two servers in turns for the same pages, and says where their answers differ and which of them is faster.
+//!
+//! usage: compare OLD NEW PAGES [--rounds N] [--protocols 123] [--from ADDRESS] [--at-once N] [--largest KB] [--roots FILE] [--raw FOLDER]
+//!                [--old-http3 ADDRESS]
+//!
+//! OLD and NEW are addresses with a port. PAGES is a file with one page in each line, such as https://example.org/about. Every host is
+//! asked over HTTP/1.1, HTTP/2 and HTTP/3: first with a new connection for its first page, as on a first visit, then for one page after
+//! the other on connections that stay open. Both servers are asked right after each other, and take turns in who goes first, so whatever
+//! else the machine does meets both.
+mod visitor;
+
+use rustls::{ClientConfig, RootCertStore, client::Resumption, crypto::aws_lc_rs, pki_types::pem::PemObject};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fmt::Write as _,
+    fs,
+    io::Read,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    process::exit,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use visitor::{Answer, Visitor};
+
+/// A new pair of connections after so many pages, so that nobody runs into a limit for a single visitor.
+const PAGES_PER_CONNECTION: usize = 20;
+/// Lines of an answer that say nothing about the page, or something else each time.
+const NOT_COMPARED: [&str; 11] = [
+    "age",
+    "alt-svc",
+    "connection",
+    "content-encoding",
+    "content-length",
+    "date",
+    "etag",
+    "keep-alive",
+    "server",
+    "transfer-encoding",
+    "vary",
+];
+
+struct Plan {
+    to: [SocketAddr; 2],
+    /// The old server may have another port for HTTP/3, when something in front of it gives it the packets of port 443.
+    old_http3: SocketAddr,
+    rounds: usize,
+    /// Larger answers are compared once and never timed: they only show how fast this machine copies bytes.
+    largest: usize,
+    protocols: Vec<u8>,
+    from: Option<IpAddr>,
+    visitors: AtomicU32,
+    tls: Arc<ClientConfig>,
+}
+
+/// What the servers took for the same page, in milliseconds.
+type Pair = [f64; 2];
+
+/// What came out for one host over one protocol.
+#[derive(Default)]
+struct Outcome {
+    first: Vec<Pair>,
+    next: BTreeMap<String, Vec<Pair>>,
+    /// What was not the same, for each page.
+    differences: BTreeMap<String, Vec<String>>,
+    same: usize,
+    /// Bytes of all bodies as they were sent, so made smaller or not.
+    sent: [usize; 2],
+    errors: Vec<String>,
+}
+
+fn stop(why: &str) -> ! {
+    eprintln!(
+        "{why}\n\nusage: compare OLD NEW PAGES [--rounds N] [--protocols 123] [--from ADDRESS] [--at-once N] [--largest KB] [--roots FILE] \
+         [--raw FOLDER] [--old-http3 ADDRESS]"
+    );
+    exit(2)
+}
+
+fn plain(answer: &Answer) -> Vec<u8> {
+    let body = &answer.body;
+    let mut plain = Vec::new();
+    match answer.field("content-encoding") {
+        Some("br") => {
+            let _ = brotli_decompressor::Decompressor::new(&body[..], 64 << 10).read_to_end(&mut plain);
+        }
+        Some("gzip") if body.len() > 18 => plain = miniz_oxide::inflate::decompress_to_vec(&body[10..]).unwrap_or_default(),
+        Some("zstd") => {
+            plain = vec![0; 64 << 20];
+            let length = zstd_safe::decompress(&mut plain[..], body).unwrap_or(0);
+            plain.truncate(length);
+        }
+        _ => plain.clone_from(body),
+    }
+    plain
+}
+
+/// How many words one text has and the other does not.
+fn apart(one: &[u8], other: &[u8]) -> usize {
+    let mut count = HashMap::<&[u8], i32>::new();
+    let words = |text| <[u8]>::split(text, |byte: &u8| !byte.is_ascii_alphanumeric());
+    words(one).for_each(|word| *count.entry(word).or_default() += 1);
+    words(other).for_each(|word| *count.entry(word).or_default() -= 1);
+    count.values().map(|n| n.unsigned_abs() as usize).sum()
+}
+
+/// What is not the same in these answers. `again` is a second one of the old server: what changes there by itself may change here too.
+fn differences(old: &Answer, again: &Answer, new: &Answer) -> Vec<String> {
+    let mut found = Vec::new();
+    if old.status != new.status {
+        found.push(format!("status: {} and now {}", old.status, new.status));
+    }
+    let lines = |answer: &Answer| {
+        let mut lines = BTreeMap::<String, Vec<String>>::new();
+        for (name, value) in &answer.fields {
+            // Of a cookie, its name and what is asked of the browser. What is in it is nobody's business.
+            let value = if name == "set-cookie" {
+                let (cookie, rest) = value.split_once(';').unwrap_or((value, ""));
+                format!("{}=...;{rest}", cookie.split('=').next().unwrap_or_default())
+            } else {
+                value.clone()
+            };
+            lines.entry(name.clone()).or_default().push(value);
+        }
+        // Nobody reads the same line twice, or cares which one comes first.
+        for values in lines.values_mut() {
+            values.sort();
+            values.dedup();
+        }
+        lines
+    };
+    let (before, twice, now) = (lines(old), lines(again), lines(new));
+    for name in before.keys().chain(now.keys().filter(|name| !before.contains_key(*name))) {
+        if !NOT_COMPARED.contains(&&**name) && before.get(name) != now.get(name) && before.get(name) == twice.get(name) {
+            let show = |lines: Option<&Vec<String>>| lines.map_or("nothing".to_owned(), |values| values.join(" | "));
+            found.push(format!("{name}: {} and now {}", show(before.get(name)), show(now.get(name))));
+        }
+    }
+    let [one, two, three] = [old, again, new].map(plain);
+    if one != three {
+        let (itself, now) = (apart(&one, &two), apart(&one, &three));
+        if now > 4.max(3 * itself) {
+            found.push(format!(
+                "body: {} and now {} bytes, {now} words are not the same ({itself} change by themselves)",
+                one.len(),
+                three.len()
+            ));
+        }
+    }
+    found
+}
+
+impl Plan {
+    fn visit(&self, server: usize, protocol: u8, host: &str, from: Option<IpAddr>) -> std::io::Result<Visitor> {
+        let to = if (server, protocol) == (0, 3) { self.old_http3 } else { self.to[server] };
+        Visitor::new(protocol, from, to, host, &self.tls)
+    }
+
+    /// The address of the next visitor.
+    fn address(&self) -> Option<IpAddr> {
+        let number = self.visitors.fetch_add(1, Relaxed);
+        self.from.map(|from| match from {
+            IpAddr::V4(from) => IpAddr::V4((u32::from(from) + number % 60_000).into()),
+            IpAddr::V6(from) => IpAddr::V6(from),
+        })
+    }
+
+    fn compare(&self, host: &str, pages: &[String], protocol: u8) -> Outcome {
+        let mut result = Outcome::default();
+        let mut timed = Vec::new();
+        let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+        // Once without a clock: what is the same, and everything that is only done once is done.
+        let from = self.address();
+        for page in pages {
+            let ask = |server| self.visit(server, protocol, host, from).and_then(|mut visitor| visitor.get(page));
+            match (ask(0), ask(0), ask(1), ask(1)) {
+                (Ok(old), Ok(again), Ok(_), Ok(new)) => {
+                    match differences(&old, &again, &new) {
+                        found if found.is_empty() => result.same += 1,
+                        found => drop(result.differences.insert(page.clone(), found)),
+                    }
+                    if old.body.len().max(new.body.len()) <= self.largest {
+                        timed.push(page);
+                        [&old, &new].iter().zip(&mut result.sent).for_each(|(answer, sent)| *sent += answer.body.len());
+                    }
+                }
+                (Err(e), ..) | (_, Err(e), ..) => result.errors.push(format!("{page}: the old server: {e}")),
+                (.., Err(e), _) | (.., Err(e)) => result.errors.push(format!("{page}: the new server: {e}")),
+            }
+        }
+        if !result.errors.is_empty() || timed.is_empty() {
+            return result;
+        }
+        for round in 0..self.rounds {
+            let mut pair = [0.0; 2];
+            let from = self.address();
+            let mut went_well = true;
+            for server in [round % 2, 1 - round % 2] {
+                let since = Instant::now();
+                match self.visit(server, protocol, host, from).and_then(|mut visitor| visitor.get(timed[0])) {
+                    Ok(_) => pair[server] = ms(since.elapsed()),
+                    Err(e) => {
+                        result.errors.push(format!("a first visit to the {} server: {e}", ["old", "new"][server]));
+                        went_well = false;
+                    }
+                }
+            }
+            if went_well {
+                result.first.push(pair);
+            }
+        }
+        let mut asked = 0;
+        let mut open: Option<[Visitor; 2]> = None;
+        for round in 0..self.rounds {
+            for &page in &timed {
+                if asked % PAGES_PER_CONNECTION == 0 {
+                    open = None;
+                }
+                asked += 1;
+                let both = match &mut open {
+                    Some(both) => both,
+                    none => {
+                        let from = self.address();
+                        match (self.visit(0, protocol, host, from), self.visit(1, protocol, host, from)) {
+                            (Ok(old), Ok(new)) => none.insert([old, new]),
+                            (Err(e), _) | (_, Err(e)) => {
+                                result.errors.push(format!("a new connection: {e}"));
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let mut pair = [0.0; 2];
+                let mut fault = None;
+                for server in [round % 2, 1 - round % 2] {
+                    match both[server].get(page) {
+                        Ok(answer) => pair[server] = ms(answer.whole),
+                        Err(e) => {
+                            fault = Some(format!("{page}, the {} server on a connection that stays open: {e}", ["old", "new"][server]))
+                        }
+                    }
+                }
+                match fault {
+                    None => result.next.entry(page.clone()).or_default().push(pair),
+                    // Every server may end a connection that stays open. The next page gets a new one.
+                    Some(fault) => {
+                        result.errors.push(fault);
+                        asked = 0;
+                    }
+                }
+            }
+        }
+        result
+    }
+}
+
+/// The value that this share of them stays below.
+fn at(pairs: &[Pair], server: usize, share: f64) -> f64 {
+    let mut values: Vec<f64> = pairs.iter().map(|pair| pair[server]).collect();
+    values.sort_by(f64::total_cmp);
+    values.get(((values.len() as f64 * share) as usize).min(values.len().saturating_sub(1))).copied().unwrap_or(f64::NAN)
+}
+
+/// Whether the new one is faster, by how many of the pairs it wins. A coin would be this far off once in 700 tries.
+fn verdict(pairs: &[Pair]) -> &'static str {
+    let (wins, all) = (pairs.iter().filter(|pair| pair[1] < pair[0]).count() as f64, pairs.len() as f64);
+    match (wins - all / 2.0) / (all / 4.0).sqrt() {
+        z if z >= 3.0 => "faster",
+        z if z <= -3.0 => "SLOWER",
+        _ => "the same",
+    }
+}
+
+fn main() {
+    let mut words = std::env::args().skip(1);
+    let (mut plain, mut options) = (Vec::new(), HashMap::new());
+    while let Some(word) = words.next() {
+        match word.strip_prefix("--") {
+            Some(name) => drop(options.insert(name.to_owned(), words.next().unwrap_or_else(|| stop(&format!("--{name} needs a value"))))),
+            None => plain.push(word),
+        }
+    }
+    let [old, new, pages] = &plain[..] else { stop("compare needs three things: the old server, the new server and a file with pages") };
+    let number = |name: &str, usual: usize| {
+        options.get(name).map_or(usual, |value| value.parse().unwrap_or_else(|_| stop(&format!("--{name} needs a number, not {value}"))))
+    };
+    let mut roots = RootCertStore::empty();
+    let file = options.get("roots").map_or("/etc/ssl/certs/ca-certificates.crt", |file| &**file);
+    let found = rustls::pki_types::CertificateDer::pem_file_iter(file).unwrap_or_else(|e| stop(&format!("{file} cannot be read: {e}")));
+    roots.add_parsable_certificates(found.flatten());
+    // The key exchange of today's browsers, and always the whole of it.
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = vec![aws_lc_rs::kx_group::X25519MLKEM768, aws_lc_rs::kx_group::X25519, aws_lc_rs::kx_group::SECP256R1];
+    let tls = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions().unwrap();
+    let mut tls = tls.with_root_certificates(roots).with_no_client_auth();
+    tls.resumption = Resumption::disabled();
+    let address =
+        |text: &String| text.parse().unwrap_or_else(|_| stop(&format!("{text} is not an address with a port, such as 127.0.0.1:443")));
+    let plan = Plan {
+        to: [address(old), address(new)],
+        old_http3: address(options.get("old-http3").unwrap_or(old)),
+        rounds: number("rounds", 40),
+        largest: number("largest", 2048) << 10,
+        protocols: options.get("protocols").map_or("123", |text| text).bytes().map(|byte| byte - b'0').collect(),
+        from: options.get("from").map(|text| text.parse().unwrap_or_else(|_| stop(&format!("{text} is not an address")))),
+        visitors: AtomicU32::new(0),
+        tls: Arc::new(tls),
+    };
+    let list = fs::read_to_string(pages).unwrap_or_else(|e| stop(&format!("{pages} cannot be read: {e}")));
+    let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
+    for page in list.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let rest = page.strip_prefix("https://").unwrap_or_else(|| stop(&format!("{page} does not begin with https://")));
+        let (host, target) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let target = if target.is_empty() { "/" } else { target }.to_owned();
+        match hosts.iter_mut().find(|(name, _)| name == host) {
+            Some((_, targets)) => targets.push(target),
+            None => hosts.push((host.to_owned(), vec![target])),
+        }
+    }
+    let raw = options.get("raw").map(PathBuf::from);
+    if let Some(folder) = &raw {
+        fs::create_dir_all(folder).unwrap_or_else(|e| stop(&format!("{}: {e}", folder.display())));
+    }
+    println!(
+        "{:32} {:>4} {:>5} {:>22} {:>22} {:>22} {:>22}  answers",
+        "", "HTTP", "pages", "first visit p50 ms", "next page p50 ms", "next page p95 ms", "KB sent"
+    );
+    let (at_work, tables) = (AtomicUsize::new(0), Mutex::new([String::new(), String::new()]));
+    thread::scope(|scope| {
+        for _ in 0..number("at-once", 1) {
+            scope.spawn(|| {
+                while let Some((host, pages)) = hosts.get(at_work.fetch_add(1, Relaxed)) {
+                    for &protocol in &plan.protocols {
+                        let result = plan.compare(host, pages, protocol);
+                        let next: Vec<Pair> = result.next.values().flatten().copied().collect();
+                        let show = |old: f64, new: f64| format!("{old:8.2} {new:8.2} {:>3.0}%", 100.0 * new / old);
+                        let both = |pairs: &[Pair], share| show(at(pairs, 0, share), at(pairs, 1, share));
+                        let [old, new] = result.sent.map(|bytes| bytes as f64 / 1024.0);
+                        let mut lines = format!(
+                            "{host:32} {protocol:>4} {:>5} {} {} {} {}  {} same, {} not, {} faults; {} / {}\n",
+                            pages.len(),
+                            both(&result.first, 0.5),
+                            both(&next, 0.5),
+                            both(&next, 0.95),
+                            show(old, new),
+                            result.same,
+                            result.differences.len(),
+                            result.errors.len(),
+                            verdict(&result.first),
+                            verdict(&next),
+                        );
+                        let mut tables = tables.lock().unwrap();
+                        for (page, found) in &result.differences {
+                            found.iter().for_each(|what| _ = writeln!(tables[1], "{host}\t{protocol}\t{page}\t{what}"));
+                        }
+                        result.errors.iter().for_each(|what| _ = writeln!(tables[1], "{host}\t{protocol}\t-\tFAULT {what}"));
+                        result
+                            .first
+                            .iter()
+                            .for_each(|[old, new]| _ = writeln!(tables[0], "{host}\t{protocol}\tfirst\t{}\t{old:.3}\t{new:.3}", pages[0]));
+                        for (page, pairs) in &result.next {
+                            pairs
+                                .iter()
+                                .for_each(|[old, new]| _ = writeln!(tables[0], "{host}\t{protocol}\tnext\t{page}\t{old:.3}\t{new:.3}"));
+                        }
+                        if raw.is_none() {
+                            result.errors.iter().take(3).for_each(|what| _ = writeln!(lines, "    fault: {what}"));
+                            for (page, found) in result.differences.iter().take(5) {
+                                found.iter().for_each(|what| _ = writeln!(lines, "    {page}: {what}"));
+                            }
+                        }
+                        print!("{lines}");
+                    }
+                }
+            });
+        }
+    });
+    if let Some(folder) = raw {
+        let [times, differences] = tables.into_inner().unwrap();
+        fs::write(folder.join("times.tsv"), times).unwrap();
+        fs::write(folder.join("differences.tsv"), differences).unwrap();
+    }
+}

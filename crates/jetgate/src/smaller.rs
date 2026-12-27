@@ -33,10 +33,15 @@ const MANY: usize = 64;
 const PATIENCE: u32 = 5;
 /// One of so many answers is looked at, to see how much of it was new.
 const SOME: u32 = 16;
-/// Once a worker has sent a form this often, a better one is worth its time,
-const OFTEN: u32 = 32;
-/// but not for longer texts, nor for a page that will soon be another one.
-const NOT_BETTER: u64 = 2 << 20;
+/// The smallest form there is takes a hundred times as long as a good one, so a text has to be sent this often before it is worth it.
+const OFTEN: u32 = 16;
+/// How hard to try when nobody waits: for a text that is sent once more, and for one that is sent often. The good form of the others
+/// is there already, because the first visitor got it. Zstandard in a good form is hardly smaller than in the first one, so it has
+/// none of its own.
+const WITHOUT_HURRY: [(Coding, Option<u8>, u8); 3] = [(Coding::Brotli, Some(6), 11), (Coding::Zstd, None, 19), (Coding::Gzip, None, 9)];
+/// For a longer text than this, the smallest form would take ten seconds and more, and 50 MB of memory meanwhile.
+const LONG: u64 = 4 << 20;
+/// Nothing is worth it for a page that will soon be another one.
 const SOON: u64 = 10_000;
 
 type Levels = [u8; Coding::ALL.len()];
@@ -413,46 +418,53 @@ impl Whole {
     }
 }
 
-/// Makes the smallest forms there are, one after the other, and lets everybody else go first.
-pub struct Improver(Later);
+/// Makes better forms, one after the other, and lets everybody else go first.
+pub struct Improver {
+    good: Later,
+    /// These take so long that the good ones do not wait for them.
+    best: Later,
+}
 
 impl Default for Improver {
     fn default() -> Self {
-        Self(Later::new("smaller", 19))
+        Self { good: Later::new("smaller", 19), best: Later::new("smallest", 19) }
     }
 }
 
 impl Improver {
-    /// Counts how often a form was sent, and has a better one made if it is worth it.
-    pub fn look(&self, uses: &Cell<u32>, codings: Codings, forms: &Forms, length: u64, job: impl FnOnce(Coding, u8) -> Option<Job>) {
-        let count = uses.get().wrapping_add(1);
-        uses.set(count);
-        if !count.is_multiple_of(OFTEN) || length > NOT_BETTER {
-            return;
-        }
-        // gzip at its best is hardly smaller than it is anyway.
-        let Some((coding, level)) = [(Coding::Brotli, 11), (Coding::Zstd, 19)].into_iter().find(|(coding, _)| codings.has(*coding)) else {
-            return;
-        };
-        if forms.ask_for_better(coding as usize)
-            && let Some(job) = job(coding, level)
+    /// Counts that a text was sent, and has a better form of it made if it is worth it. `own` is the count of this worker.
+    pub fn look(
+        &self,
+        own: Option<&Cell<u32>>,
+        codings: Codings,
+        (forms, length): (&Forms, u64),
+        job: impl FnOnce(Which, u8) -> Option<Job>,
+    ) {
+        let Some(uses) = forms.count_use(own) else { return };
+        let Some((coding, good, best)) = WITHOUT_HURRY.into_iter().find(|(coding, ..)| codings.has(*coding)) else { return };
+        let is_better = uses >= OFTEN && length <= LONG;
+        let which = Which { kind: coding as usize, is_better };
+        let (level, line) = if is_better { (Some(best), &self.best) } else { (good, &self.good) };
+        if let Some(level) = level
+            && forms.ask_for(which)
+            && !job(which, level).is_some_and(|job| line.add(job))
         {
-            // If there is too much to do already, the form stays as it is.
-            self.0.add(job);
+            // There is too much to do already, or it is too late for this one. Somebody may ask again.
+            forms.give_up(which);
         }
     }
 
-    pub fn look_at_page(&self, uses: &Cell<u32>, codings: Codings, page: &Arc<Stored>, store: &Store, known: &Known) {
+    pub fn look_at_page(&self, own: Option<&Cell<u32>>, codings: Codings, page: &Arc<Stored>, store: &Store, known: &Known) {
         if is_personal(page, known) {
             return;
         }
-        self.look(uses, codings, page.forms(), page.length(), |coding, level| {
+        self.look(own, codings, (page.forms(), page.length()), |which, level| {
             let (page, store) = (page.is_fresh(clock::since_1970() + SOON).then(|| Arc::downgrade(page))?, store.clone());
             Some(Box::new(move || {
                 let Some(page) = page.upgrade() else { return };
-                let bytes = at_once(coding, level, page.pieces().iter().map(|piece| &piece[..]));
+                let bytes = at_once(which, level, page.pieces().iter().map(|piece| &piece[..]));
                 if let Some(room) = store.room(bytes.len() as u64 + FORMS, clock::since_1970()) {
-                    page.forms().add_better(coding as usize, bytes, room);
+                    page.forms().add(which, bytes, room);
                 }
             }))
         });
@@ -460,8 +472,8 @@ impl Improver {
 }
 
 /// Makes a form of a text whose parts are all here.
-pub fn at_once<'a>(coding: Coding, level: u8, parts: impl Iterator<Item = &'a [u8]> + Clone) -> Vec<u8> {
-    let (mut encoder, mut out) = (Encoder::new(coding, level), Vec::new());
+pub fn at_once<'a>(which: Which, level: u8, parts: impl Iterator<Item = &'a [u8]> + Clone) -> Vec<u8> {
+    let (mut encoder, mut out) = (Encoder::new(Coding::ALL[which.kind], level), Vec::new());
     encoder.begin(Some(parts.clone().map(|part| part.len() as u64).sum()));
     parts.for_each(|part| encoder.add(part, Then::More, &mut out));
     encoder.add(b"", Then::Nothing, &mut out);

@@ -321,11 +321,11 @@ fn a_page_is_made_smaller_once_for_all() {
                 (206, "", &text.as_bytes()[10..100]),
                 "a part is one of the text as it is"
             );
+            // All forms are there now, and whoever can read them all gets the smallest. It may have become even smaller meanwhile.
+            let least = ["zstd", "br", "gzip"].map(|coding| get(&server, path, &format!("Accept-Encoding: {coding}\r\n")).sent);
             let seen = get(&server, path, &format!("{ALL}Range: bytes=10-99\r\nIf-Range: W/\"one~jet\"\r\n"));
             assert_eq!((seen.status, seen.text.len()), (200, text.len()), "nobody can put two forms together");
-            // All forms are there now, and whoever can read them all gets the smallest.
-            let least = ["zstd", "br", "gzip"].map(|coding| get(&server, path, &format!("Accept-Encoding: {coding}\r\n")).sent);
-            assert_eq!(Some(&seen.sent), least.iter().min(), "{least:?}");
+            assert!(least.iter().all(|&size| seen.sent <= size), "{} {least:?}", seen.sent);
             let seen = head(&server, path, ALL);
             assert_eq!((&*seen.coding, seen.sent, seen.field("content-length")), ("zstd", 0, ""));
             let asked = origin.asked(path);
@@ -459,6 +459,39 @@ fn files_get_smaller_too() {
         assert_eq!(body, b"made before");
         let seen = get(&server, "/made.js", "Accept-Encoding: gzip\r\n");
         assert_eq!((&*seen.coding, seen.text.len()), ("gzip", 5000));
+    }
+}
+
+#[test]
+fn what_is_sent_again_gets_smaller() {
+    // It has to be one that people have written. Made up ones have too little in common with those that Brotli is made for.
+    let text = include_str!("../../../README.md").to_owned();
+    let origin = application(text.clone());
+    let files = [("www/index.html", &*text)];
+    for has_ring in [true, false] {
+        let lines = format!("cache 1m\n/file/* {{ files www }}\napp {}", origin.address);
+        let server = Server::begin(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &files, has_ring);
+        for path in ["/page", "/file/"] {
+            // Whoever comes first gets what is made fastest. For the next ones there is something better, and in the end the best.
+            let mut steps: Vec<(String, usize)> = Vec::new();
+            for number in 1.. {
+                let seen = get(&server, path, ALL);
+                assert!(seen.text == text.as_bytes(), "{path} {number}\n{}", seen.head);
+                let step = (seen.coding, seen.sent);
+                if steps.last().is_none_or(|last| *last != step) {
+                    assert!(steps.len() < 2 || step.1 < steps[steps.len() - 1].1, "{path} {number}: {step:?} after {steps:?}");
+                    steps.push(step);
+                }
+                if number > 2 && steps.len() > 2 {
+                    break;
+                }
+                // Each of the many workers would need more for itself.
+                assert!(number < 200, "{path}: {steps:?}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let codings: Vec<&str> = steps.iter().map(|(coding, _)| &**coding).collect();
+            assert_eq!(codings, ["zstd", "br", "br"], "{path}: {steps:?}");
+        }
     }
 }
 

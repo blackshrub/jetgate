@@ -85,6 +85,65 @@ fn errors_have_pages() {
 }
 
 #[test]
+fn an_error_without_a_page_says_what_to_do() {
+    let lines = "files www\nerrors 410 /gone.html\n/gone { respond 410 }\n/down { app http://127.0.0.1:1 }\n/old { respond 404 \"\" }
+        /as/404 { respond 404 }\n/as/401 { respond 401 }\n/as/403 { respond 403 }\n/as/405 { respond 405 }\n/as/429 { respond 429 }\n/as/418 { respond 418 }\n/as/451 { respond 451 }";
+    let server = Server::with(
+        &format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nheader X-All yes\n{lines}\n}}"),
+        &[("www/a.txt", "a"), ("www/gone.html", "own page")],
+    );
+    let browser = "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n";
+    let page = ask(&server, "/style.css", browser);
+    has(&page, &["404 Not Found\r\n", "content-type: text/html; charset=utf-8", "vary: accept", "X-All: yes", "\r\n\r\n<!doctype html>"]);
+    let home = "<a href=\"/\">Go to the home page</a>";
+    has(&page, &["<title>There is no page at this address</title>", home, ">Error 404<"]);
+    // Nobody is sent to where they are.
+    assert!(!ask(&server, "/", browser).contains("<a "));
+    has(&ask(&server, "/?a=1", browser), &[home]);
+    has(&ask(&server, "/down", browser), &["502 Bad Gateway", "The site did not answer.", "<a href=\"\">Try again</a>"]);
+    // Whoever has sent something hears whether it has arrived, and gets no link that would open the same page without it.
+    let send = |path: &str| {
+        let head = format!("POST {path} HTTP/1.1\r\nHost: example.org\r\n{browser}Content-Length: 0\r\nConnection: close\r\n\r\n");
+        String::from_utf8(server.send(&head)).unwrap()
+    };
+    has(
+        &send("/down"),
+        &["The site did not answer.", "may or may not have arrived. Before you send it again, look for a confirmation", home],
+    );
+    for (status, words) in [
+        (401, "You have to log in first."),
+        (403, "A safety check may have stopped it by mistake."),
+        (404, "What you sent was not accepted, and that is not your fault."),
+        (405, "The site cannot take what you sent."),
+        (429, "What you sent was not accepted. Wait a few minutes"),
+        (418, "Go back and check what you filled in."),
+        (451, "The reason is a legal one."),
+    ] {
+        let path = format!("/as/{status}");
+        let (opened, sent) = (ask(&server, &path, browser), send(&path));
+        has(&sent, &[words, home, &format!(">Error {status}<")]);
+        assert!(!opened.contains("ou sent") && opened.contains("<a "), "{opened}");
+        assert!([&opened, &sent].iter().all(|page| !["{title}", "{what}", "{now}", "{link}", "{number}"].iter().any(|n| page.contains(n))));
+    }
+    // Programs do not read pages.
+    let answer = ask(&server, "/none", "Accept: application/json\r\n");
+    has(&answer, &["content-type: application/problem+json", "\r\n\r\n{\"title\":\"Not Found\",\"status\":404}\n"]);
+    has(&ask(&server, "/none", "Accept: */*\r\n"), &["content-type: text/plain", "\r\n\r\n404 Not Found\n"]);
+    // What the configuration says comes first, also if it says nothing.
+    has(&ask(&server, "/gone", browser), &["410 Gone", "\r\n\r\nown page"]);
+    assert!(ask(&server, "/old", browser).ends_with("\r\n\r\n"));
+    let head = String::from_utf8(server.send("HEAD /none HTTP/1.1\r\nHost: example.org\r\nAccept: text/html\r\nConnection: close\r\n\r\n"))
+        .unwrap();
+    assert!(head.ends_with("\r\n\r\n") && !head.contains("content-length: 0"), "{head}");
+    // Behind this there is a browser whose cookies have become too large.
+    let large = format!("GET / HTTP/1.1\r\nHost: example.org\r\nCookie: {}\r\n\r\n", "a".repeat(200_000));
+    let answer = String::from_utf8(server.send(&large)).unwrap();
+    has(&answer, &["431 ", "Your browser sent more than the site accepts.", "delete the cookies of this site", home]);
+    let long = format!("GET /{} HTTP/1.1\r\nHost: example.org\r\n\r\n", "a".repeat(200_000));
+    has(&String::from_utf8(server.send(&long)).unwrap(), &["414 ", "This address is too long.", home]);
+}
+
+#[test]
 fn steps_change_where_a_request_goes() {
     let application = Application::start();
     let lines = format!(
@@ -177,7 +236,7 @@ fn headers_and_paths_are_translated() {
         /v1/* {{ app http://{at}/head/; app-header X-Real-IP {{client}}; app-header -Accept; app-header Host inner.example }}
         /as-it-is/* {{ app http://{at} }}\n/fixed {{ app http://{at}/head/fixed?a={{query.b}} }}
         /to/* {{ app http://{at}/; app-redirect http://inner.example/ /outer/; hide X-Hidden }}\n/files/* {{ internal; files files }}
-        /shown/* {{ app http://{at}/; hide -Server }}",
+        /shown/* {{ app http://{at}/; hide -Server -X-Powered-By }}",
     );
     let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
     let server = Server::with(&config, &[("files/a.txt", "a file")]);
@@ -202,13 +261,69 @@ fn headers_and_paths_are_translated() {
     has(&ask(&server, "/to/says/302?Location:%20https://other.example/", ""), &["Location: https://other.example/\r\n"]);
     assert!(!ask(&server, "/to/says/200?X-Hidden:%201", "").contains("X-Hidden"));
     // What it says about itself and to the server in front of it is nothing for visitors, until a line says so.
-    for (name, is_shown) in [("Server", true), ("X-Accel-Expires", false), ("X-Accel-Buffering", false)] {
+    for (name, is_shown) in [("Server", true), ("X-Powered-By", true), ("X-Runtime", false), ("X-Accel-Expires", false)] {
         assert!(!ask(&server, &format!("/to/says/200?{name}:%201"), "").contains(name), "{name}");
         assert_eq!(ask(&server, &format!("/shown/says/200?{name}:%201"), "").contains(&format!("\r\n{name}: 1\r\n")), is_shown, "{name}");
     }
     // The application may name a file that nobody else can ask for.
     has(&ask(&server, "/files/a.txt", ""), &["404 "]);
     has(&ask(&server, "/to/says/200?X-Accel-Redirect:%20/files/a.txt", ""), &["200 ", "content-type: text/plain", "\r\n\r\na file"]);
+}
+
+#[test]
+fn an_added_header_stands_beside_that_of_the_application() {
+    // The path says which status, type and header the application answers with.
+    let origin = Origin::new(|head, _, stream| {
+        let mut words = target(head)[1..].split('/');
+        let mut next = || words.next().unwrap_or_default().replace('_', "/");
+        let (status, kind, frames) = (next().parse().unwrap(), next(), next());
+        let lines = format!("Content-Type: {kind}\r\nX-Frame-Options: {frames}\r\nCache-Control: max-age=60\r\n");
+        reply(stream, status, &lines, b"text");
+    });
+    let at = origin.address;
+    let config = format!(
+        "events {{}}
+        http {{
+            charset utf-8;
+            proxy_cache_path cache keys_zone=pages:1m;
+            server {{
+                listen 127.0.0.1:0;
+                add_header X-Frame-Options SAMEORIGIN;
+                add_header Cache-Control max-age=60 always;
+                location / {{ proxy_pass http://{at}; }}
+                location /kept/ {{ proxy_pass http://{at}/; proxy_cache pages; }}
+                location /new/ {{ proxy_pass http://{at}/; expires 1h; }}
+                location = /own {{ add_header Content-Type text/css; return 200 text; }}
+            }}
+        }}"
+    );
+    let server = Server::with(&config, &[]);
+    let values = |target: &str, name: &str| {
+        let answer = ask(&server, target, "");
+        let lines = answer.lines().filter_map(|line| line.split_once(": "));
+        lines.filter(|line| line.0.eq_ignore_ascii_case(name)).map(|line| line.1.to_owned()).collect::<Vec<_>>().join(" and ")
+    };
+    // Out of the cache it is the same as from the application.
+    for start in ["", "/kept", "/kept"] {
+        for (target, name, expected) in [
+            ("/200/text_html/DENY", "x-frame-options", "DENY and SAMEORIGIN"),
+            ("/200/text_html/SAMEORIGIN", "x-frame-options", "SAMEORIGIN"),
+            ("/404/text_html/SAMEORIGIN", "x-frame-options", "SAMEORIGIN"),
+            ("/404/text_html/DENY", "x-frame-options", "DENY"),
+            ("/200/text_html/DENY", "cache-control", "max-age=60"),
+            ("/404/text_html/DENY", "cache-control", "max-age=60"),
+            ("/200/text_html/DENY", "content-type", "text/html; charset=utf-8"),
+            ("/404/application_javascript/DENY", "content-type", "application/javascript; charset=utf-8"),
+            ("/200/text_plain;Charset=latin1/DENY", "content-type", "text/plain;Charset=latin1"),
+            ("/200/application_json/DENY", "content-type", "application/json"),
+        ] {
+            assert_eq!(values(&format!("{start}{target}"), name), expected, "{start}{target}");
+        }
+    }
+    // A time is only for what is there: what the application says about its error counts.
+    assert_eq!(values("/new/200/text_html/DENY", "cache-control"), "max-age=60 and max-age=3600");
+    assert_eq!(values("/new/404/text_html/DENY", "cache-control"), "max-age=60");
+    assert_eq!(values("/own", "content-type"), "text/css");
 }
 
 #[test]
@@ -391,19 +506,19 @@ fn what_nginx_never_sends_stays_here() {
         ("beside.test", "/", 200, "app /"),
         ("beside.test", "/index.php", 200, "app /index.php"),
         ("alias.test", "/a/index.php", 200, "app /a/index.php"),
-        ("php.test", "/index.html", 502, ""),
-        ("php.test", "/index.php", 502, ""),
+        ("php.test", "/index.html", 502, "502 Bad Gateway\n"),
+        ("php.test", "/index.php", 502, "502 Bad Gateway\n"),
         ("named.test", "/index.html", 200, "home"),
-        ("named.test", "/", 502, ""),
+        ("named.test", "/", 502, "502 Bad Gateway\n"),
         ("tilde.test", "/", 200, "home"),
-        ("tilde.test", "/a~", 404, ""),
+        ("tilde.test", "/a~", 404, "404 Not Found\n"),
         ("look.test", "/", 200, "other"),
         ("look.test", "/empty", 200, "other"),
         ("look.test", "/index.html", 200, "app /index.html"),
         ("wp.test", "/", 200, "home"),
-        ("wp.test", "/empty/", 403, ""),
+        ("wp.test", "/empty/", 403, "403 Forbidden\n"),
         ("wp.test", "/empty/x.txt", 200, "x"),
-        ("wp.test", "/none", 502, ""),
+        ("wp.test", "/none", 502, "502 Bad Gateway\n"),
     ] {
         let answer = server.send(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
         let (is, body) = parts(&answer);

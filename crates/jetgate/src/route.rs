@@ -8,6 +8,7 @@ use config::{
         Access, Answer, App, Area, Ask, Beside, Kind, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut, Test, Then, To,
     },
     pattern::Pattern,
+    types,
     value::{Piece, Text, Value},
 };
 use std::{
@@ -543,14 +544,19 @@ pub fn kind_of<'s>(settings: &'s Settings, path: &[u8]) -> &'s str {
     kind(settings, path).unwrap_or(&settings.type_of_others)
 }
 
+/// Whether the types of such texts say how they are written.
+pub fn has_charset(kind: &[u8]) -> bool {
+    let kind = types::bare(kind).to_ascii_lowercase();
+    matches!(&kind[..], b"application/javascript" | b"application/rss+xml") || kind.starts_with(b"text/") && kind != b"text/event-stream"
+}
+
 /// Writes the type of what is sent, with its alphabet if it is a text.
 /// `other` is for what has no name that says it.
 pub fn write_kind(settings: &Settings, path: &[u8], other: &str, out: &mut Vec<u8>) {
     let kind = kind_of(settings, path);
     let kind = if kind == "application/octet-stream" && !other.is_empty() { other } else { kind };
     [b"content-type: ", kind.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
-    let is_text = kind.starts_with("text/") || matches!(kind, "application/javascript" | "application/rss+xml");
-    if let Some(charset) = settings.charset.as_ref().filter(|_| is_text && !kind.contains("charset=")) {
+    if let Some(charset) = settings.charset.as_ref().filter(|_| has_charset(kind.as_bytes()) && !kind.contains("charset=")) {
         [b"; charset=", charset.as_bytes()].iter().for_each(|part| out.extend_from_slice(part));
     }
     out.extend_from_slice(b"\r\n");

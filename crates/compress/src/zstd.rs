@@ -6,6 +6,8 @@ pub struct Zstd(CCtx<'static>);
 
 /// How far back it looks: 256 KB, or as far as a shorter answer goes. More would take more memory for each visitor.
 const WINDOW: u32 = 18;
+/// From level 16 on it is 4 MB. They are for texts that are made smaller once and sent often.
+const LARGEST_WINDOW: u32 = 22;
 
 /// The length of the head of a frame, by the flags behind its first four bytes.
 pub fn head(frame: &[u8]) -> usize {
@@ -26,7 +28,8 @@ pub fn pad(room: &mut [u8]) {
 impl Zstd {
     pub fn new(level: u8) -> Self {
         let mut context = CCtx::create();
-        for parameter in [CParameter::CompressionLevel(i32::from(level.clamp(1, 19))), CParameter::WindowLog(WINDOW)] {
+        let window = if level < 16 { WINDOW } else { LARGEST_WINDOW };
+        for parameter in [CParameter::CompressionLevel(i32::from(level.clamp(1, 19))), CParameter::WindowLog(window)] {
             context.set_parameter(parameter).expect("zstd knows its own parameters");
         }
         Self(context)

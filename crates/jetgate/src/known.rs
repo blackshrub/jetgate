@@ -376,6 +376,11 @@ impl<'s> Known<'s> {
         if self.gets && !self.is_head() { b"GET" } else { &self.head[..self.method] }
     }
 
+    /// The visitor has asked for something that may change what is there.
+    pub fn sends(&self) -> bool {
+        !matches!(&self.head[..self.method], b"" | b"GET" | b"HEAD")
+    }
+
     /// The visitor wants the whole, whatever has become of it.
     pub fn is_plain(&self) -> bool {
         self.names & CONDITION_MARKS == 0 || CONDITIONS.iter().all(|name| self.header(name.as_bytes()).next().is_none())

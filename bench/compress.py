@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 from common import FOLDER, SAME, application, compare, isolate, ours, quiet_cores, running, setup, wrk
-from servers import SERVERS, program
+from servers import SERVERS, TEMPORARY, program
 
 APPLICATION, FIRST, OURS = 38080, 38081, 38180
 PAGES = {"8 KB": "html-4k-2.html", "25 KB": "html-16k-4.html", "72 KB": "html-64k-0.html"}
@@ -49,7 +49,6 @@ def nginx(command, s):
         more = f"brotli on; brotli_comp_level 4; brotli_types {TYPES}; zstd on; zstd_comp_level 3; zstd_types {TYPES};"
     if s.way == "cache":
         keep = "proxy_cache pages; proxy_cache_valid 10m; proxy_cache_lock on;"
-    temporary = " ".join(f"{kind}_temp_path {kind};" for kind in ("client_body", "proxy", "fastcgi", "uwsgi", "scgi"))
     # The application must not compress: here the server has to.
     forward = f'proxy_pass http://application; proxy_http_version 1.1; proxy_set_header Connection ""; proxy_set_header Accept-Encoding ""; {keep}'
     if s.way == "files":
@@ -57,7 +56,7 @@ def nginx(command, s):
     (s.folder / "nginx.conf").write_text(
         f"{load} user root; worker_processes {s.workers}; daemon off; pid nginx.pid; error_log error.log crit;\n"
         "worker_rlimit_nofile 65536; events { worker_connections 16384; }\n"
-        f"http {{ {temporary} access_log off; sendfile on; tcp_nopush on; keepalive_requests 1000000000; types {{ text/html html; }}\n"
+        f"http {{ {TEMPORARY} access_log off; sendfile on; tcp_nopush on; keepalive_requests 1000000000; types {{ text/html html; }}\n"
         "open_file_cache max=1000 inactive=60s; proxy_buffers 16 32k; proxy_buffer_size 32k;\n"
         f"gzip on; gzip_comp_level 5; gzip_proxied any; gzip_vary on; gzip_types {TYPES}; {more}\n"
         f"proxy_cache_path {s.folder}/pages levels=1:2 keys_zone=pages:32m max_size=1g inactive=1h use_temp_path=off;\n"

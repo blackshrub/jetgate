@@ -138,9 +138,14 @@ fn heads_follow_the_rules() {
     );
     let two_lengths = "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n";
     assert_eq!(parts(&server.send(&request("/smuggled", two_lengths))).0, 400);
-    let endless = format!("GET /long HTTP/1.1\r\nX: {}", "x".repeat(8 << 10));
-    assert_eq!(parts(&server.send(&endless[..8 << 10])).0, 431);
+    let (endless, longest) = (format!("GET /long HTTP/1.1\r\nX: {}", "x".repeat(32 << 10)), format!("GET /long{}", "x".repeat(32 << 10)));
+    assert_eq!(parts(&server.send(&endless[..32 << 10])).0, 431);
+    assert_eq!(parts(&server.send(&longest[..32 << 10])).0, 414);
     assert!(!application.saw("/smuggled") && !application.saw("/long"));
+    // Somebody with very many cookies.
+    let cookies = (0..300).map(|i| format!("cookie-{i}={}", "x".repeat(90))).collect::<Vec<_>>().join("; ");
+    let (status, seen) = parts(&server.send(&request("/head", &format!("Connection: close\r\nCookie: {cookies}\r\n"))));
+    assert!(status == 200 && String::from_utf8(seen).unwrap().contains(&format!("Cookie: {cookies}\r\n")));
 }
 
 #[test]
@@ -168,7 +173,7 @@ fn crowd(server: &Server) {
                     } else if !server.guarded || n % 3 > 0 {
                         assert!(server.get(&format!("/bytes/{size}?n={n}")) == (200, body(size)), "{size} bytes");
                     } else {
-                        assert_eq!(server.get(&format!("/bytes/{size}?n=attack")), (403, Vec::new()));
+                        assert_eq!(server.get(&format!("/bytes/{size}?n=attack")), (403, b"403 Forbidden\n".to_vec()));
                     }
                 }
             });
@@ -187,13 +192,13 @@ fn the_firewall_stops_attacks_and_says_why() {
     let application = Application::start();
     let server = Server::start(&application, Some(RULES));
     assert!(server.get("/bytes/1000?q=hello") == (200, body(1000)));
-    assert_eq!(server.get("/bytes/1000?q=an%20attack"), (403, Vec::new()));
+    assert_eq!(server.get("/bytes/1000?q=an%20attack"), (403, b"403 Forbidden\n".to_vec()));
     assert!(server.logged("client 127.0.0.1") && server.logged("An attack"), "{}", server.log.lock().unwrap());
     let redirect = String::from_utf8(server.send(&request("/old", "Connection: close\r\n"))).unwrap();
     assert!(redirect.starts_with("HTTP/1.1 302") && redirect.contains("\r\nlocation: https://example.org/new\r\n"), "{redirect}");
     assert_eq!(server.send(&request("/drop", "")), b"");
     assert!(!application.saw("attack") && !application.saw("/old") && !application.saw("/drop"));
-    assert_eq!(server.get("/status/500"), (503, Vec::new()));
+    assert_eq!(server.get("/status/500"), (503, b"503 Service Unavailable\n".to_vec()));
     assert!(server.logged("A broken application"));
     crowd(&server);
 }
@@ -218,7 +223,7 @@ fn a_folder_answers_like_an_application() {
         assert!(head.contains(&format!("\r\ncontent-length: {size}\r\n")) && head.contains(" GMT\r\n"), "{head}");
         answer = &answer[answer.len() - rest.len() + size..];
     }
-    assert_eq!(parts(answer), (404, Vec::new()));
+    assert_eq!(parts(answer), (404, b"404 Not Found\n".to_vec()));
     let end = "Host: example.org\r\nConnection: close\r\n\r\n";
     assert_eq!(parts(&server.send(&format!("HEAD /3000000.bin HTTP/1.1\r\n{end}"))), (200, Vec::new()));
     assert_eq!(server.get("/9.bin?q=an%20attack"), (403, b"refused".to_vec()));
@@ -292,7 +297,7 @@ fn the_firewall_reads_bodies() {
         answers.into_iter().next().unwrap()
     };
     assert_eq!(send(b"q=hello"), (200, b"q=hello".to_vec()));
-    assert_eq!(send(b"q=an+attack"), (403, Vec::new()));
+    assert_eq!(send(b"q=an+attack"), (403, b"403 Forbidden\n".to_vec()));
     assert!(!application.saw("attack"));
 }
 

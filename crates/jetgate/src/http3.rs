@@ -10,7 +10,7 @@ use crate::{
     server::{self, Guest},
     streams::{self, Carrier, Incoming},
 };
-use config::model::Times;
+use config::model::{REQUEST_HEAD, Times};
 use io_uring::types::Timespec;
 use protocols::{
     Fields,
@@ -66,7 +66,7 @@ enum State {
 }
 
 fn limits(times: &Times) -> Limits {
-    Limits { extended_connect: true, idle: times.idle, head: times.head, ..Limits::default() }
+    Limits { fields: REQUEST_HEAD as u32, extended_connect: true, idle: times.idle, head: times.head, ..Limits::default() }
 }
 
 /// Serves everybody who comes in through this socket, until its door is closed.

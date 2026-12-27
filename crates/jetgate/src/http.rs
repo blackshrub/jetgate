@@ -144,6 +144,52 @@ impl Names {
     }
 }
 
+/// What an application says and its visitors do not get.
+#[derive(Debug, Default, Clone)]
+pub struct Dropped {
+    lines: Vec<DroppedLine>,
+    marks: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DroppedLine {
+    name: Vec<u8>,
+    /// Only with this value, because the same line is added here.
+    value: Option<Vec<u8>>,
+    from_errors: bool,
+}
+
+impl Dropped {
+    /// All lines with this name, or only those of answers that are no error.
+    pub fn add(&mut self, name: &str, from_errors: bool) {
+        self.add_line(name, None, from_errors);
+    }
+
+    /// Only the same line, which nobody needs twice.
+    pub fn add_same(&mut self, name: &str, value: &str, from_errors: bool) {
+        self.add_line(name, Some(value.trim_ascii().into()), from_errors);
+    }
+
+    fn add_line(&mut self, name: &str, value: Option<Vec<u8>>, from_errors: bool) {
+        self.marks |= mark(name.as_bytes());
+        self.lines.push(DroppedLine { name: name.into(), value, from_errors });
+    }
+
+    fn all(&self, name: &[u8]) -> impl Iterator<Item = &DroppedLine> {
+        let lines = if self.marks & mark(name) == 0 { &[] } else { &self.lines[..] };
+        lines.iter().filter(move |line| line.name.eq_ignore_ascii_case(name))
+    }
+
+    /// Whether good answers never have a line with this name of their own.
+    pub fn has(&self, name: &[u8]) -> bool {
+        self.all(name).any(|line| line.value.is_none())
+    }
+
+    pub fn takes(&self, name: &[u8], value: &[u8], is_good: bool) -> bool {
+        self.all(name).any(|line| (is_good || line.from_errors) && line.value.as_ref().is_none_or(|only| only == value))
+    }
+}
+
 /// One bit out of 64 for a name. Two names may have the same one, but those that are looked for hardly ever share it with those that
 /// are often there.
 pub const fn mark(name: &[u8]) -> u64 {
@@ -491,12 +537,12 @@ impl<'a> Lines<'a> {
         Some(())
     }
 
-    /// Writes the headers that are for the other side too, without these.
-    fn write(&self, headers: &[Field], without: &Names, out: &mut Vec<u8>) {
+    /// Writes the headers that are for the other side too, without some whose names have these marks.
+    fn write(&self, headers: &[Field], marks: u64, is_out: impl Fn(&[u8], &[u8]) -> bool, out: &mut Vec<u8>) {
         if !self.unusual && !self.nominated {
             let mut ends = self.ends;
-            if without.marks & self.names != 0 {
-                ends |= headers.iter().enumerate().fold(0, |ends, (n, (name, _))| ends | u128::from(without.has(name)) << n);
+            if marks & self.names != 0 {
+                ends |= headers.iter().enumerate().fold(0, |ends, (n, (name, value))| ends | u128::from(is_out(name, value)) << n);
             }
             let place = |n: usize| headers.get(n).map_or(self.raw.len(), |(name, _)| name.as_ptr() as usize - self.raw.as_ptr() as usize);
             let mut from = 0;
@@ -514,7 +560,7 @@ impl<'a> Lines<'a> {
             connection.any(|h| tokens(h.1).any(|t| t.eq_ignore_ascii_case(name)))
         };
         for (name, value) in headers {
-            if !hop_by_hop(name) && !without.has(name) && !(self.nominated && is_nominated(name)) {
+            if !hop_by_hop(name) && !is_out(name, value) && !(self.nominated && is_nominated(name)) {
                 write_field(name, value, out);
             }
         }
@@ -667,7 +713,7 @@ impl Request<'_> {
 
     /// Writes the headers for the application but these.
     pub fn write(&self, without: &Names, out: &mut Vec<u8>) {
-        self.lines.write(self.headers, without, out);
+        self.lines.write(self.headers, without.marks, |name, _| without.has(name), out);
     }
 }
 
@@ -700,10 +746,10 @@ impl Response<'_> {
     }
 
     /// Writes the head that goes to the client, up to the lines about the connection and the empty one at the end.
-    pub fn write(&self, without: &Names, out: &mut Vec<u8>) {
+    pub fn write(&self, without: &Dropped, is_good: bool, out: &mut Vec<u8>) {
         out.clear();
         [b"HTTP/1.1 ", &self.lines.first[9..], b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
-        self.lines.write(self.headers, without, out);
+        self.lines.write(self.headers, without.marks, |name, value| without.takes(name, value, is_good), out);
     }
 }
 

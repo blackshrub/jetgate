@@ -192,8 +192,8 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
         let form = made.map_or_else(|| form_of_page(page, which), |made| made.form(page, which));
         let (length, mut head) = ((*form).as_ref().len(), sender.head.take().unwrap_or_else(Text::new));
         if length > 0 {
-            if let (Some(made), Some(store), false) = (made, store(known), which.is_better) {
-                known.setup.live.improver.look_at_page(&made.uses, sender.codings, page, store, known);
+            if let Some(store) = store(known).filter(|_| !which.is_better) {
+                known.setup.live.improver.look_at_page(made.map(|made| &made.uses), sender.codings, page, store, known);
             }
             sender.tell(known, &mut head, Some(Coding::ALL[which.kind]), Some(length as u64));
             return Way::Here(head, sender.body, Part::shared(form, 0, length));
@@ -231,9 +231,10 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sen
     let start = || {
         let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
         let dropped = if is_smaller { &ready.dropped_if_smaller } else { &ready.dropped };
-        for (name, value) in http::lines(page.head()).filter(|(name, _)| !dropped.has(name)) {
+        for (name, value) in http::lines(page.head()).filter(|(name, value)| !dropped.takes(name, value, true)) {
             write_field(name, value, &mut head);
         }
+        super::tell_charset(&known.area.settings, &mut head);
         if smaller.is_some() {
             tell_forms(ready, true, is_smaller, page.head(), &mut head);
         }

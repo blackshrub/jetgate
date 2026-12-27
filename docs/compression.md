@@ -7,8 +7,11 @@ first start, over HTTP/1.1, HTTP/2 and HTTP/3. There is no module to build and n
 
 - **A text is made smaller once, for everybody.** Files, and pages from [the cache](cache.md), keep their small forms. If a hundred visitors
   want a form that is not there yet, one of them makes it and the others get it too. After that it costs no compression at all.
-- **It gets better while your site runs.** What is asked for often is compressed again with the strongest settings, Brotli 11 and
-  Zstandard 19. This happens in a thread that lets everything else go first, so no visitor waits for it.
+- **It gets better while your site runs.** The first visitor gets the form that is made fastest. When a second one comes, jetgate makes a
+  smaller one, and after about 16 visitors the smallest there is, with Brotli 11. That one saves another fifth: on 101 texts of real
+  websites it was 19 to 22% smaller than the first. All of it happens in threads that let everything else go first, so no visitor waits.
+- **A page that comes back the same keeps its forms.** When a page in the cache is too old, most applications send the same text once more.
+  jetgate notices, and goes on with what it has made of it.
 - **A page for one visitor is not compressed from scratch.** Most of it is the same for everybody. jetgate finds out what that is,
   and from then on compresses [only what is new](#only-what-is-new).
 - **Your application need not know about it.** An answer that comes at once is compressed at once and has a `Content-Length`. A stream
@@ -73,7 +76,7 @@ They stand above the sites, in a site, or in a part of it.
 | --- | --- | --- |
 | `compress off` | Sends texts as they are. | `compress on` |
 | `compress brotli gzip` | Only these. | `zstd brotli gzip` |
-| `compress zstd 6 brotli 5 gzip 9` | How hard to try. zstd: 1 to 19, Brotli: 0 to 11, gzip: 1 to 6 for our own engine, 7 to 9 for zlib-rs. | `zstd 3 brotli 4 gzip 5` |
+| `compress zstd 6 brotli 6 gzip 9` | How hard to try for somebody who waits. zstd: 1 to 19, Brotli: 0 to 11, gzip: 1 to 6 for our own engine, 7 to 9 for zlib-rs. | `zstd 3 brotli 5 gzip 5` |
 | `compress over 4KB` | From which size on. | `over 1000` |
 | `compress types application/x-own` | These types too. | |
 | `compress-learn off` | Compresses every answer from scratch, and never compares them. | `compress-learn on` |

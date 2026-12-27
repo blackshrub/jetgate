@@ -12,15 +12,26 @@ pub struct Brotli {
 
 /// How far back it looks: 256 KB, or as far as a shorter answer goes. More would take more memory for each visitor.
 const WINDOW: u32 = 18;
+/// For the last two levels it is 4 MB. They are for texts that are made smaller once and sent often.
+const LARGEST_WINDOW: u32 = 22;
+/// From level 5 to 8 the library has no search of its own for windows shorter than this. What it takes instead needs ten times as long.
+const LEAST_WINDOW: u32 = 17;
 
 impl Brotli {
     pub fn new(level: u8) -> Self {
-        Self { level: level.min(11), state: BrotliEncoderStateStruct::new(StandardAlloc::default()) }
+        // Level 9 saves one byte in three hundred more than 8, and needs up to six times as long.
+        let level = if level == 9 { 8 } else { level.min(11) };
+        Self { level, state: BrotliEncoderStateStruct::new(StandardAlloc::default()) }
     }
 
     pub fn begin(&mut self, length: Option<u64>) {
         self.state = BrotliEncoderStateStruct::new(StandardAlloc::default());
-        let window = length.map_or(WINDOW, |length| (length + 16).next_power_of_two().trailing_zeros().clamp(12, WINDOW));
+        let (least, most) = match self.level {
+            ..=4 => (12, WINDOW),
+            5..=9 => (LEAST_WINDOW, WINDOW),
+            10.. => (12, LARGEST_WINDOW),
+        };
+        let window = length.map_or(WINDOW, |length| (length + 16).next_power_of_two().trailing_zeros().clamp(least, most));
         self.state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, u32::from(self.level));
         self.state.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, window);
         if let Some(length) = length {

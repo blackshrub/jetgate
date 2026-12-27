@@ -685,9 +685,27 @@ pub enum Checked {
     ByFile(PathBuf),
 }
 
-/// What an application says to the server in front of it, and about itself. That is nothing for visitors.
-pub const USUALLY_HIDDEN: [&str; 7] =
-    ["server", "x-accel-buffering", "x-accel-charset", "x-accel-expires", "x-accel-limit-rate", "x-accel-redirect", "x-pad"];
+/// The head of a request may be this long: its first line and all its headers. It is the same for every version of HTTP, so that a page
+/// does not depend on it.
+pub const REQUEST_HEAD: usize = 32 << 10;
+
+/// What an application says to the server in front of it, and about the software that it runs on. That is nothing for visitors, and
+/// useful for whoever looks for a version with a known hole.
+pub const USUALLY_HIDDEN: [&str; 12] = [
+    "server",
+    "x-accel-buffering",
+    "x-accel-charset",
+    "x-accel-expires",
+    "x-accel-limit-rate",
+    "x-accel-redirect",
+    "x-aspnet-version",
+    "x-aspnetmvc-version",
+    "x-generator",
+    "x-pad",
+    "x-powered-by",
+    // How long it has thought, which can give away what it has found.
+    "x-runtime",
+];
 
 pub fn usually_hidden() -> Vec<String> {
     USUALLY_HIDDEN.map(str::to_owned).to_vec()
@@ -800,7 +818,7 @@ impl Default for Times {
 
 impl Default for Compress {
     fn default() -> Self {
-        Self { gzip: Some(5), brotli: Some(4), zstd: Some(3), least: 1000, types: Vec::new(), ready_made: true, learn: true }
+        Self { gzip: Some(5), brotli: Some(5), zstd: Some(3), least: 1000, types: Vec::new(), ready_made: true, learn: true }
     }
 }
 

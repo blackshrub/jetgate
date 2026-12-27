@@ -1,7 +1,8 @@
 //! Reads the configuration of nginx, Angie, OpenResty and Tengine, and says the same in our language.
 use crate::{
     glob,
-    load::is_public,
+    load::{self, is_public},
+    model::REQUEST_HEAD,
     tree::{At, Ends, Fix, Line, Problem, Sources, Word, nearest, sorted},
     types,
     value::VALUES,
@@ -708,20 +709,6 @@ const MODULES: &[(&str, &str)] = &[
     ("xslt_", "XML is not changed"),
 ];
 
-/// Two of these in one answer would be a mistake, and errors need them too.
-const FOR_SECURITY: &[&str] = &[
-    "content-security-policy",
-    "cross-origin-embedder-policy",
-    "cross-origin-opener-policy",
-    "cross-origin-resource-policy",
-    "permissions-policy",
-    "referrer-policy",
-    "strict-transport-security",
-    "x-content-type-options",
-    "x-frame-options",
-    "x-xss-protection",
-];
-
 /// What every PHP script is told anyway.
 const PARAMS: &[(&str, &[&str])] = &[
     ("CONTENT_LENGTH", &["$content_length"]),
@@ -1100,7 +1087,16 @@ impl<'a> Translator<'a> {
     fn other(&mut self, line: &Line) {
         let name = line.name();
         match fate(name) {
-            Fate::NotNeeded => self.note(line.at(), format!("\"{name}\" is not needed")),
+            Fate::NotNeeded => {
+                let mut sizes = line.words.iter().skip(1).filter_map(|word| load::size(&word.text));
+                let most = sizes.next().zip(sizes.next()).map_or(0, |(count, size)| count.saturating_mul(size));
+                let text = if name == "large_client_header_buffers" && most > REQUEST_HEAD as u64 {
+                    format!("the headers of a request may have {} KB here, all of them together", REQUEST_HEAD >> 10)
+                } else {
+                    format!("\"{name}\" is not needed")
+                };
+                self.note(line.at(), text);
+            }
             Fate::Counted => {
                 self.note(line.at(), format!("\"{name}\" is left out: the numbers of the server are where a line \"metrics\" stands"))
             }
@@ -1762,10 +1758,10 @@ impl Translator<'_> {
             if value.text.is_empty() || small == "alt-svc" {
                 continue;
             }
-            let is_for_security = FOR_SECURITY.contains(&&*small);
-            let sign = if is_for_security { "" } else { "+" };
+            // They stand beside those of the application. Only a second type for one text would be a mistake.
+            let sign = if small == "content-type" { "" } else { "+" };
             let mut words = vec![word(name, format!("{sign}{}", name.text)), self.fill(value)];
-            if !is_for_security && line.words.get(3).is_none_or(|word| word.text != "always") {
+            if line.words.get(3).is_none_or(|word| word.text != "always") {
                 words.push(word(name, "ok"));
             }
             out.push(make(line, "header", words));
@@ -3094,15 +3090,16 @@ mod tests {
         let hidden = |lines: &str, more: &str| {
             let file = format!("server {{ server_name x.test; {lines} location / {{ {more} proxy_pass http://127.0.0.1:1; }} }}");
             let mut hidden = good(&file).1.sites[0].find(b"/").settings.hidden.clone();
-            hidden.retain(|name| !name.starts_with("x-accel-") && name != "x-pad");
+            hidden.retain(|name| matches!(&**name, "server" | "x-powered-by" | "x-a" | "x-b" | "x-c"));
             hidden.sort();
             hidden.join(" ")
         };
-        assert_eq!(hidden("", ""), "server");
-        assert_eq!(hidden("proxy_hide_header X-A;", ""), "server x-a");
-        assert_eq!(hidden("proxy_hide_header X-A;", "proxy_hide_header X-B;"), "server x-b");
-        assert_eq!(hidden("proxy_hide_header X-A;", "proxy_pass_header Server; proxy_pass_header X-C;"), "x-a");
-        assert_eq!(hidden("proxy_pass_header Server;", "proxy_pass_header Date;"), "server");
+        assert_eq!(hidden("", ""), "server x-powered-by");
+        assert_eq!(hidden("proxy_hide_header X-A; proxy_hide_header X-Powered-By;", ""), "server x-a x-powered-by");
+        assert_eq!(hidden("proxy_hide_header X-A;", "proxy_hide_header X-B;"), "server x-b x-powered-by");
+        assert_eq!(hidden("proxy_hide_header X-A;", "proxy_pass_header Server; proxy_pass_header X-C;"), "x-a x-powered-by");
+        assert_eq!(hidden("proxy_pass_header X-Powered-By;", ""), "server");
+        assert_eq!(hidden("proxy_pass_header Server;", "proxy_pass_header Date;"), "server x-powered-by");
     }
 
     #[test]
@@ -3135,6 +3132,7 @@ mod tests {
         let (_, problems, notes) = say(r#"server {
                 server_name x.test;
                 sendfile on;
+                large_client_header_buffers 4 32k;
                 random_index on;
                 valid_referers none server_names *.friend.test;
                 if ($invalid_referer) { return 403; }
@@ -3144,7 +3142,10 @@ mod tests {
         assert_eq!(problems.len(), 3, "{problems:?}");
         assert!(problems.iter().any(|text| text.contains("has a line \"proxy_pas\"")), "{problems:?}");
         assert!(problems.iter().any(|text| text.contains("no value $remote_adr")), "{problems:?}");
-        assert!(notes.iter().any(|text| text == "\"sendfile\" is not needed"), "{notes:?}");
+        for wanted in ["\"sendfile\" is not needed", "the headers of a request may have 32 KB here, all of them together"] {
+            assert!(notes.iter().any(|text| text == wanted), "{notes:?}");
+        }
+        assert_eq!(say("server { large_client_header_buffers 4 8k; }").2[0], "\"large_client_header_buffers\" is not needed");
     }
 
     #[test]

@@ -9,6 +9,7 @@ use crate::{
     socket::Socket,
     streams::{self, Carrier, Incoming, Stream},
 };
+use config::model::REQUEST_HEAD;
 use protocols::{
     Fields,
     http2::{Code, Connection, Handler, Limits},
@@ -23,8 +24,13 @@ use std::{
     time::Duration,
 };
 
-const LIMITS: Limits =
-    Limits { streams: 128, stream_window: 1024 * 1024, connection_window: 1024 * 1024, fields: 16 * 1024, extended_connect: true };
+const LIMITS: Limits = Limits {
+    streams: 128,
+    stream_window: 1024 * 1024,
+    connection_window: 1024 * 1024,
+    fields: REQUEST_HEAD as u32,
+    extended_connect: true,
+};
 /// Once so much waits for the piece before it to leave, no answer adds more.
 const AHEAD: usize = 64 * 1024;
 

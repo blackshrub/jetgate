@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from servers import FIREWALLS, IMAGES, SERVERS, program
+from servers import FIREWALLS, IMAGES, SERVERS, TEMPORARY, program
 
 TICKS = os.sysconf("SC_CLK_TCK")
 UNITS = {"us": 1e-3, "ms": 1, "s": 1e3}
@@ -135,7 +135,7 @@ def application(port, www, workers):
     (folder / "nginx.conf").write_text(
         f"user root; worker_processes {workers}; daemon off; pid nginx.pid; error_log error.log crit;\n"
         "worker_rlimit_nofile 65536; events { worker_connections 16384; }\n"
-        "http { access_log off; keepalive_requests 1000000000; open_file_cache max=1000 inactive=60s; output_buffers 2 128k;\n"
+        f"http {{ {TEMPORARY} access_log off; keepalive_requests 1000000000; open_file_cache max=1000 inactive=60s; output_buffers 2 128k;\n"
         f"server {{ listen 127.0.0.1:{port} reuseport backlog=4096; root {www}; }} }}\n"
     )
     return [*program("angie", "/usr/sbin/angie"), "-p", f"{folder}/", "-c", f"{folder}/nginx.conf", "-e", f"{folder}/error.log"]

@@ -1,7 +1,7 @@
-//! How small and how fast, on the files in a folder: `cargo run --release -p compress --example speed FOLDER [zlib]`
+//! How small and how fast, on the files in a folder: `cargo run --release -p compress --example speed FOLDER [gzip|zstd|br|zlib]`
 //!
-//! `bench/texts.py` fills a folder with pages, scripts and styles of real websites. With `zlib` it only compares our engine for gzip
-//! with zlib-rs, which other programs use.
+//! `bench/texts.py` fills a folder with pages, scripts and styles of real websites. With the name of a coding it leaves the others out.
+//! With `zlib` it only compares our engine for gzip with zlib-rs, which other programs use.
 use compress::{Coding, Encoder, Then};
 use std::{env, fs, time::Instant};
 use zlib_rs::{Deflate, DeflateConfig, DeflateFlush};
@@ -35,12 +35,17 @@ fn main() {
     let mut files: Vec<Vec<u8>> = fs::read_dir(folder).unwrap().map(|entry| fs::read(entry.unwrap().path()).unwrap()).collect();
     files.sort_by_key(Vec::len);
     let classes = [(0, 4), (4, 16), (16, 64), (64, 256), (256, 2048)];
-    let engines: Vec<_> = if arguments.next().is_some_and(|word| word == "zlib") {
+    let only = arguments.next();
+    let engines: Vec<_> = if only.as_deref() == Some("zlib") {
         [ours(Coding::Gzip, 5)].into_iter().chain((1..=9).map(zlib)).collect()
     } else {
-        let levels =
-            [(Coding::Gzip, &[5, 7, 9][..]), (Coding::Zstd, &[1, 2, 3, 5, 9, 12, 19]), (Coding::Brotli, &[0, 1, 2, 3, 4, 5, 6, 9, 11])];
-        levels.into_iter().flat_map(|(coding, levels)| levels.iter().map(move |&level| ours(coding, level))).collect()
+        let levels = [
+            (Coding::Gzip, &[5, 7, 9][..]),
+            (Coding::Zstd, &[1, 2, 3, 5, 9, 12, 19]),
+            (Coding::Brotli, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+        ];
+        let wanted = levels.into_iter().filter(|(coding, _)| only.as_deref().is_none_or(|only| only == coding.name()));
+        wanted.flat_map(|(coding, levels)| levels.iter().map(move |&level| ours(coding, level))).collect()
     };
     print!("{:12}", "");
     classes.iter().for_each(|(low, high)| print!("{:>21}", format!("{low} to {high} KB")));
