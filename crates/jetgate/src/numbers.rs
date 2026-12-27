@@ -9,7 +9,7 @@ use crate::{
     server::{self, Shared},
     setup::{Live, Setup},
 };
-use config::model::{CacheStore, Site};
+use config::model::{CacheStore, Site, Stream};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -182,6 +182,74 @@ impl Drop for Counting<'_> {
     }
 }
 
+/// How a connection that was sent on came to its end: who was done first, or what stood in its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    Visitor,
+    Application,
+    /// One side was gone all at once.
+    VisitorLost,
+    ApplicationLost,
+    /// Nothing has moved for too long.
+    Idle,
+    /// No server of the application has taken it.
+    Unreachable,
+    Denied,
+}
+
+const ENDS: [&str; 7] = ["visitor", "application", "visitor-lost", "application-lost", "idle", "unreachable", "denied"];
+
+impl Ended {
+    /// The word for it, in the log as in the numbers.
+    pub fn word(self) -> &'static str {
+        ENDS[self as usize]
+    }
+}
+
+/// What a worker has counted for a site whose connections are sent on.
+#[derive(Clone, Default)]
+pub struct OfStream {
+    open: u64,
+    ended: [u64; ENDS.len()],
+    /// Bytes that went there, and that came back.
+    moved: [u64; 2],
+}
+
+impl OfStream {
+    fn join(&mut self, other: &Self) {
+        self.open += other.open;
+        self.ended.iter_mut().zip(other.ended).for_each(|(own, more)| *own += more);
+        self.moved.iter_mut().zip(other.moved).for_each(|(own, more)| *own += more);
+    }
+}
+
+/// A connection that is sent on, for the numbers of its site.
+pub struct Sending<'s>(&'s RefCell<OfStream>);
+
+impl<'s> Sending<'s> {
+    /// Nothing if nobody wants to know the numbers.
+    pub fn begin(setup: &'s Setup, stream: &Stream) -> Option<Self> {
+        let own = setup.stream_numbers(stream)?;
+        own.borrow_mut().open += 1;
+        Some(Self(own))
+    }
+
+    /// Counts bytes there (0) or back (1) as soon as they have moved, because such a connection may stay for days.
+    pub fn moved(&self, way: usize, more: u64) {
+        self.0.borrow_mut().moved[way] += more;
+    }
+
+    pub fn end(&self, ended: Ended) {
+        self.0.borrow_mut().ended[ended as usize] += 1;
+    }
+}
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().open -= 1;
+    }
+}
+
 /// Why there is no good answer from an application.
 #[derive(Clone, Copy)]
 pub enum Reason {
@@ -318,6 +386,8 @@ struct Own {
     live: Arc<Live>,
     /// In the order of the names in `live`.
     sites: Vec<OfSite>,
+    /// Each with the name of its site.
+    streams: Vec<(String, OfStream)>,
     /// Each with the name of its group, its own, and whether the configuration has it.
     members: Vec<(String, String, bool, OfMember)>,
     connections: u64,
@@ -328,8 +398,9 @@ impl Own {
     fn copy() -> Option<Self> {
         let (setup, (connections, handshakes)) = (server::current()?, server::arrivals()?);
         let sites = setup.counted.iter().map(|site| site.borrow().clone()).collect();
+        let streams = setup.counted_streams.iter().map(|(name, own)| (name.clone(), own.borrow().clone())).collect();
         let members = setup.members().into_iter().map(|(group, member, is_known)| (group, member.name.clone(), is_known, member.numbers()));
-        Some(Self { live: setup.live.clone(), sites, members: members.collect(), connections, handshakes })
+        Some(Self { live: setup.live.clone(), sites, streams, members: members.collect(), connections, handshakes })
     }
 }
 
@@ -338,6 +409,7 @@ struct Sum {
     shared: &'static Shared,
     live: Arc<Live>,
     sites: BTreeMap<String, OfSite>,
+    streams: BTreeMap<String, OfStream>,
     /// By the name of the group and that of the member.
     members: BTreeMap<(String, String), OfMember>,
     connections: u64,
@@ -357,8 +429,8 @@ impl Sum {
         let all = given.try_iter().collect::<Option<Vec<Own>>>().filter(|_| are_all_here)?;
         let live = all.first()?.live.clone();
         let certificates = certificates::numbers(&live, clock::since_1970() / 1000);
-        let (sites, members, handshakes) = Default::default();
-        let mut sum = Self { shared, live, sites, members, connections: 0, handshakes, certificates };
+        let (sites, streams, members, handshakes) = Default::default();
+        let mut sum = Self { shared, live, sites, streams, members, connections: 0, handshakes, certificates };
         all.iter().for_each(|own| sum.add(own));
         sum.sites.values_mut().for_each(|site| {
             site.answers.sort_unstable();
@@ -374,6 +446,9 @@ impl Sum {
         static SEEN: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
         for (name, site) in own.live.names.iter().zip(&own.sites) {
             self.sites.entry(name.clone()).or_default().join(site);
+        }
+        for (name, stream) in &own.streams {
+            self.streams.entry(name.clone()).or_default().join(stream);
         }
         for (group, member, is_known, numbers) in &own.members {
             let mut seen = lock(&SEEN);
@@ -467,6 +542,11 @@ impl Page {
         sum.sites.iter().for_each(|(site, own)| self.line(&[("site", site)], number(own)));
     }
 
+    /// A line for each site whose connections are sent on.
+    fn streams(&mut self, sum: &Sum, number: impl Fn(&OfStream) -> u64) {
+        sum.streams.iter().for_each(|(site, own)| self.line(&[("site", site)], number(own)));
+    }
+
     /// A line for each application that has a number.
     fn members(&mut self, sum: &Sum, number: impl Fn(&OfMember) -> Option<u64>) {
         for ((group, member), own) in &sum.members {
@@ -497,7 +577,7 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 34] = [
+const NUMBERS: [Number; 38] = [
     ("jetgate_info", GAUGE, "The version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
     ("jetgate_workers", GAUGE, "Workers that serve visitors.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
@@ -561,6 +641,27 @@ const NUMBERS: [Number; 34] = [
             all.for_each(|(verdict, number)| page.line(&[("site", site), ("verdict", verdict)], number));
         }
     }),
+    ("jetgate_stream_connections", GAUGE, "Open connections of sites with tcp:// or tls://.", |page, sum| {
+        page.streams(sum, |own| own.open)
+    }),
+    ("jetgate_stream_connections_total", COUNTER, "Connections of sites with tcp:// or tls:// that have ended, and how.", |page, sum| {
+        for (site, own) in &sum.streams {
+            let all = ENDS.iter().zip(own.ended);
+            all.for_each(|(end, number)| page.line(&[("site", site), ("end", end)], number));
+        }
+    }),
+    (
+        "jetgate_stream_received_bytes_total",
+        COUNTER,
+        "Bytes that went from visitors to the applications of sites with tcp:// or tls://.",
+        |page, sum| page.streams(sum, |own| own.moved[0]),
+    ),
+    (
+        "jetgate_stream_sent_bytes_total",
+        COUNTER,
+        "Bytes that went from the applications of sites with tcp:// or tls:// to visitors.",
+        |page, sum| page.streams(sum, |own| own.moved[1]),
+    ),
     ("jetgate_application_requests_total", COUNTER, "Answers of the applications, by their status.", |page, sum| {
         for ((group, member), own) in &sum.members {
             for (code, number) in &own.answers {
@@ -583,9 +684,14 @@ const NUMBERS: [Number; 34] = [
             all.for_each(|((group, member), own)| page.times(&[("application", group), ("member", member)], &own.times));
         },
     ),
-    ("jetgate_application_busy", GAUGE, "Requests that an application is working on.", |page, sum| {
-        page.members(sum, |own| Some(own.busy));
-    }),
+    (
+        "jetgate_application_busy",
+        GAUGE,
+        "Requests that an application is working on, and connections that were sent on to it.",
+        |page, sum| {
+            page.members(sum, |own| Some(own.busy));
+        },
+    ),
     ("jetgate_application_idle_connections", GAUGE, "Open connections to an application that wait for a request.", |page, sum| {
         page.members(sum, |own| Some(own.idle));
     }),

@@ -6,9 +6,9 @@ use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs,
-    io::{BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     mem,
-    net::SocketAddr,
+    net::{SocketAddr, TcpListener},
     path::Path,
     thread,
     time::{Duration, Instant},
@@ -145,7 +145,7 @@ type Said = BTreeMap<String, (String, BTreeSet<String>, String)>;
 fn the_documentation_has_all_of_them() {
     let application = Application::start();
     let config = format!(
-        "cache-store pages 10MB\nsite.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrules own.conf\n\
+        "cache-store pages 10MB\ntcp://other.test {{\nlisten 127.0.0.1:0\napp 127.0.66.9:9\n}}\nsite.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrules own.conf\n\
          app http://{}\ncache 1m\ncache in pages\n/numbers {{\nmetrics\n}}\n}}\n",
         application.address
     );
@@ -357,6 +357,59 @@ fn nginx_shows_them_to_everybody_and_check_says_so() {
         assert!(said.contains("is fine") && !said.contains(hint), "{lines}: {said}");
     }
     has(&look("api /status/; allow 127.0.0.1; deny all;", "80"), &["is fine", "\"api\" gives JSON in Angie"]);
+}
+
+#[test]
+fn connections_that_are_sent_on_are_counted_while_they_last() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || io::copy(&mut &stream, &mut &stream));
+        }
+    });
+    let sent_on = |name: &str, lines: &str| format!("tcp://{name} {{\nlisten 127.0.0.1:0\n{lines}\n}}\n");
+    // Nobody listens at the second one.
+    let text = config("rules off\nrespond 200 \"before\"")
+        + &sent_on("open.test", &format!("app {echo}"))
+        + &sent_on("away.test", "app 127.0.66.9:9")
+        + &sent_on("private.test", &format!("app {echo}\ndeny 127.0.0.1"));
+    let server = Server::with(&text, &[]);
+    let greeting = |name: &str| {
+        let (mut bytes, name) = (Vec::new(), ServerName::try_from(name.to_owned()).unwrap());
+        ClientConnection::new(client(false, false), name).unwrap().write_tls(&mut bytes).unwrap();
+        bytes
+    };
+    let ended = |name: &str, end: &str| format!("jetgate_stream_connections_total{{site=\"tcp://{name}\",end=\"{end}\"}}");
+    let of = |name: &str, what: &str| format!("jetgate_stream_{what}{{site=\"tcp://{name}\"}}");
+    let [open, there, back] = ["connections", "received_bytes_total", "sent_bytes_total"].map(|what| of("open.test", what));
+
+    // What has moved is known while the connection is open.
+    let bytes = greeting("open.test");
+    let mut stream = server.connect();
+    stream.write_all(&bytes).unwrap();
+    stream.read_exact(&mut vec![0; bytes.len()]).unwrap();
+    let length = bytes.len() as f64;
+    let all = wait(&server, &back, length);
+    check(&all, &[(&open, 1.0), (&there, length), (&ended("open.test", "visitor"), 0.0), (&ended("away.test", "unreachable"), 0.0)]);
+
+    // A change of the configuration goes on with the same numbers, also for a connection from before.
+    let (is_done, said) = server.change(&text.replace("before", "after"));
+    assert!(is_done, "{said}");
+    check(&numbers(&server), &[(&open, 1.0), (&there, length)]);
+    stream.write_all(b"more").unwrap();
+    stream.read_exact(&mut [0; 4]).unwrap();
+    drop(stream);
+    let all = wait(&server, &ended("open.test", "visitor"), 1.0);
+    check(&all, &[(&open, 0.0), (&there, length + 4.0), (&back, length + 4.0)]);
+
+    for (name, end) in [("away.test", "unreachable"), ("private.test", "denied")] {
+        let mut stream = server.connect();
+        stream.write_all(&greeting(name)).unwrap();
+        assert!(!matches!(stream.read(&mut [0]), Ok(1..)));
+        let all = wait(&server, &ended(name, end), 1.0);
+        check(&all, &[(&of(name, "connections"), 0.0), (&of(name, "received_bytes_total"), 0.0), (&of(name, "sent_bytes_total"), 0.0)]);
+    }
 }
 
 #[test]

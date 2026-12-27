@@ -5,7 +5,7 @@ use crate::{
     exchange::fault::Fault,
     known::Visitor,
     net,
-    numbers::Reason,
+    numbers::{Ended, Reason, Sending},
     part::{Part, Text},
     route::says,
     runtime::here,
@@ -150,35 +150,6 @@ fn name(walk: &mut Walk) -> Result<Option<String>, Stop> {
     Ok(None)
 }
 
-/// How a connection came to its end: who was done first, or what stood in its way.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Ended {
-    Visitor,
-    Application,
-    /// One side was gone all at once.
-    VisitorLost,
-    ApplicationLost,
-    /// Nothing has moved for too long.
-    Idle,
-    /// No server of the application has taken it.
-    Unreachable,
-    Denied,
-}
-
-impl Ended {
-    fn word(self) -> &'static str {
-        match self {
-            Self::Visitor => "visitor",
-            Self::Application => "application",
-            Self::VisitorLost => "visitor-lost",
-            Self::ApplicationLost => "application-lost",
-            Self::Idle => "idle",
-            Self::Unreachable => "unreachable",
-            Self::Denied => "denied",
-        }
-    }
-}
-
 /// Where somebody has come in, if some of those who come in there are sent on.
 pub struct Way {
     pub setup: Rc<Setup>,
@@ -234,16 +205,22 @@ async fn send_on(socket: Socket, visitor: Visitor, setup: Rc<Setup>, number: usi
     let told = visitor.told.as_deref().copied().unwrap_or(Told { from: visitor.peer, to: visitor.server });
     let client = told.from.ip().to_canonical();
     let since = here().now();
+    let counting = Sending::begin(&setup, stream);
     let moved = [Cell::new(0), Cell::new(0)];
+    let count = |way: usize, more: u64| {
+        moved[way].set(moved[way].get() + more);
+        counting.iter().for_each(|counting| counting.moved(way, more));
+    };
     let mut busy = None;
     let ended = if says(&stream.access, client) == Some(false) {
         Ended::Denied
     } else if let Some((link, member)) = connect(&setup, stream, client).await {
         busy = Some(member);
-        join(&socket, &link, stream, &told, came, &moved).await
+        join(&socket, &link, stream, &told, came, &count).await
     } else {
         Ended::Unreachable
     };
+    counting.iter().for_each(|counting| counting.end(ended));
     let logs = &setup.live.stream_logs[number];
     if !logs.is_empty() {
         let mut time = Vec::new();
@@ -311,11 +288,11 @@ struct Both {
     ended: Cell<Option<Ended>>,
 }
 
-/// Connects a visitor with the application, until both are done. `moved` counts what goes there and what comes back.
-async fn join(socket: &Socket, link: &Socket, stream: &Stream, told: &Told, came: Part, moved: &[Cell<u64>; 2]) -> Ended {
+/// Connects a visitor with the application, until both are done. `count` hears of all that goes there (0) and comes back (1).
+async fn join(socket: &Socket, link: &Socket, stream: &Stream, told: &Told, came: Part, count: &impl Fn(usize, u64)) -> Ended {
     [socket, link].iter().for_each(|side| net::keep_alive(side.as_raw_fd()));
     here().limit(stream.idle);
-    moved[0].set(came.len() as u64);
+    count(0, came.len() as u64);
     let mut head = Vec::new();
     if let Some(version) = stream.app_proxy {
         told::write(told, if version == ProxyProtocol::V1 { 1 } else { 2 }, &mut head);
@@ -329,8 +306,8 @@ async fn join(socket: &Socket, link: &Socket, stream: &Stream, told: &Told, came
     let both = Both { silence: Cell::new(stream.idle), ended: Cell::new(None) };
     let visitor = (socket, Ended::Visitor, Ended::VisitorLost);
     let application = (link, Ended::Application, Ended::ApplicationLost);
-    let mut there = pin!(pass_on(visitor, application, &moved[0], &both));
-    let mut back = pin!(pass_on(application, visitor, &moved[1], &both));
+    let mut there = pin!(pass_on(visitor, application, |length| count(0, length), &both));
+    let mut back = pin!(pass_on(application, visitor, |length| count(1, length), &both));
     match first_of(there.as_mut(), back.as_mut()).await {
         Either::First(true) => back.await,
         Either::Second(true) => there.await,
@@ -341,7 +318,7 @@ async fn join(socket: &Socket, link: &Socket, stream: &Stream, told: &Told, came
 
 /// Passes on what comes from one side until there is no more of it. Both directions count as life. Returns whether the other one may
 /// go on. Each side comes with what to say if it is done, and if it is lost.
-async fn pass_on(from: (&Socket, Ended, Ended), to: (&Socket, Ended, Ended), moved: &Cell<u64>, both: &Both) -> bool {
+async fn pass_on(from: (&Socket, Ended, Ended), to: (&Socket, Ended, Ended), count: impl Fn(u64), both: &Both) -> bool {
     let ((from, done, lost), (to, _, refused)) = (from, to);
     let ended = loop {
         let part = match from.receive().await {
@@ -358,7 +335,7 @@ async fn pass_on(from: (&Socket, Ended, Ended), to: (&Socket, Ended, Ended), mov
         if let Err(e) = to.send(part, false).await {
             break if is_late(&e) { Ended::Idle } else { refused };
         }
-        moved.set(moved.get() + length);
+        count(length);
     };
     if both.ended.get().is_none() {
         both.ended.set(Some(ended));

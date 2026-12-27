@@ -12,7 +12,7 @@ use crate::{
     links::Rule,
     log::{self, Log},
     memory,
-    numbers::OfSite,
+    numbers::{OfSite, OfStream},
     runtime::{here, sleep},
     secure::Ports,
     smaller::{Encoders, Improver, Smaller},
@@ -374,6 +374,11 @@ fn titled(config: &Config) -> impl Iterator<Item = (Title<'_>, &Site, &Area)> {
     })
 }
 
+/// What a site with `tcp://` or `tls://` is called in the numbers: its first head, as it was written.
+fn stream_name(stream: &model::Stream) -> &str {
+    stream.names.first().map_or("_", |name| name)
+}
+
 /// The counter in the configuration before that has counted the same. Those without a name are called after their line, which may have
 /// moved since then.
 fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize> {
@@ -540,6 +545,8 @@ pub struct Setup {
     is_old: Cell<bool>,
     /// What this worker has counted for each site, by the names in `live`.
     pub counted: Vec<Rc<RefCell<OfSite>>>,
+    /// The same for those whose connections are sent on, by their name.
+    pub counted_streams: HashMap<String, Rc<RefCell<OfStream>>>,
 }
 
 impl Setup {
@@ -559,8 +566,14 @@ impl Setup {
             let same = before.and_then(|before| Some(&before.counted[before.live.names.iter().position(|old| old == name)?]));
             same.cloned().unwrap_or_default()
         });
+        // There are names if somebody wants to know the numbers.
+        let streams = live.config.streams.iter().filter(|_| !live.names.is_empty()).map(|stream| {
+            let same = before.and_then(|before| before.counted_streams.get(stream_name(stream)));
+            (stream_name(stream).to_owned(), same.cloned().unwrap_or_default())
+        });
         Self {
             counted: counted.collect(),
+            counted_streams: streams.collect(),
             groups: groups.collect(),
             others: before.map(|before| before.others.clone()).unwrap_or_default(),
             files: before.map(|before| before.files.clone()).unwrap_or_default(),
@@ -627,6 +640,11 @@ impl Setup {
     /// Where the requests of a site are counted. Nothing if nobody wants to know.
     pub fn numbers(&self, site: &Site) -> Option<&RefCell<OfSite>> {
         self.ready(&site.area).counted.map(|number| &*self.counted[number])
+    }
+
+    /// The same for the connections of a site that are sent on.
+    pub fn stream_numbers(&self, stream: &model::Stream) -> Option<&RefCell<OfStream>> {
+        self.counted_streams.get(stream_name(stream)).map(|own| &**own)
     }
 
     /// Whether anything is counted.
