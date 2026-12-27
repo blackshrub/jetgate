@@ -913,6 +913,15 @@ pub fn translate(lines: &[Line]) -> Translated {
     }
     let mut translator = Translator { problems: translator.problems, notes: translator.notes, ..Translator::default() };
     translator.learn(http);
+    // What a single file does not say may stand in the one around it.
+    if has("http") && http.iter().all(|line| line.name() != "client_max_body_size") {
+        let at = Word { at: http.first().map(Line::at).unwrap_or_default(), ..Word::default() };
+        out.push(Line {
+            words: vec![word(&at, "upload"), word(&at, "1MB")],
+            block: None,
+            remarks: vec!["nginx refuses larger uploads when no line names a limit.".to_owned()],
+        });
+    }
     if is_piece || has("http") {
         translator.http(http, &mut out);
     }
@@ -3058,6 +3067,16 @@ mod tests {
         let start = text.find(head).unwrap_or_else(|| panic!("no {head} in\n{text}"));
         let end = text[start..].find("\n    }").map_or(text.len(), |end| start + end);
         &text[start..end]
+    }
+
+    #[test]
+    fn uploads_have_the_limit_of_nginx() {
+        let site = "server { listen 80; server_name a.example; root /var/www; }";
+        let (new, config) = good(&format!("http {{ {site} }}"));
+        assert!(new.contains("upload 1MB") && config.sites[0].area.settings.upload == 1 << 20, "{new}");
+        for text in [format!("http {{ client_max_body_size 8m; {site} }}"), site.to_owned()] {
+            assert!(!good(&text).0.contains("upload 1MB"), "{text}");
+        }
     }
 
     #[test]

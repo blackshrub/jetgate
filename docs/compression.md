@@ -57,7 +57,8 @@ compressed yet, and all types that end in `+json`, `+xml`, `+text` or `+yaml`.
 
 These stay as they are:
 
-- what is compressed already: pictures, videos, archives, and answers that your application has compressed itself;
+- what is compressed already: pictures, videos, archives, answers that your application has compressed itself, and answers with a
+  `Content-Encoding` from a `header` line;
 - a part of a file, so that a download can go on where it stopped;
 - an answer with `Cache-Control: no-transform` or with a digest of its bytes, such as `Content-Digest`;
 - a stream of events (`text/event-stream`);

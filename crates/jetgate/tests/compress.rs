@@ -421,9 +421,12 @@ fn files_get_smaller_too() {
         ("www/photo.jpg", &*small),
         ("www/made.js", &*small),
         ("www/made.js.br", "made before"),
+        ("www/packed/a.js", &*small),
+        ("www/packed/a.js.br", "made before"),
     ];
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n/packed/* {\nheader Content-Encoding gzip\n}\n}\n";
     for has_ring in [true, false] {
-        let server = Server::begin("example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n", &files, has_ring);
+        let server = Server::begin(config, &files, has_ring);
         for _ in 0..2 {
             for (path, coding, text) in [
                 ("/", "zstd", &small),
@@ -465,6 +468,11 @@ fn files_get_smaller_too() {
         assert_eq!(body, b"made before");
         let seen = get(&server, "/made.js", "Accept-Encoding: gzip\r\n");
         assert_eq!((&*seen.coding, seen.text.len()), ("gzip", 5000));
+        // A line says that this one is compressed already.
+        let raw = server.send(&request("/packed/a.js", &format!("{ALL}Connection: close\r\n")));
+        let text = String::from_utf8_lossy(&raw);
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert!(head.to_ascii_lowercase().matches("content-encoding: ").count() == 1 && body == small, "{head}");
     }
 }
 
