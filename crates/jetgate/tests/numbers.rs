@@ -359,15 +359,47 @@ fn nginx_shows_them_to_everybody_and_check_says_so() {
     has(&look("api /status/; allow 127.0.0.1; deny all;", "80"), &["is fine", "\"api\" gives JSON in Angie"]);
 }
 
-#[test]
-fn connections_that_are_sent_on_are_counted_while_they_last() {
+/// A server that sends back what it gets.
+fn echo() -> std::net::SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let echo = listener.local_addr().unwrap();
+    let address = listener.local_addr().unwrap();
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             thread::spawn(move || io::copy(&mut &stream, &mut &stream));
         }
     });
+    address
+}
+
+#[test]
+fn where_tls_ends_here_the_text_is_counted() {
+    // A port that the system gives to nobody, at an address that no other test has.
+    let address = format!("127.0.91.{}:61443", std::process::id() % 250 + 1);
+    let text =
+        config("rules off\nrespond 200") + &format!("tls://site.test {{\nlisten {address}\ncertificate a.pem a.key\napp {}\n}}\n", echo());
+    let server = Server::with(&text, &common::authority::certificates());
+    let of = |what: &str| format!("jetgate_stream_{what}{{site=\"tls://site.test\"}}");
+    let ended = |end: &str| format!("jetgate_stream_connections_total{{site=\"tls://site.test\",end=\"{end}\"}}");
+    let visit = || std::net::TcpStream::connect(&address).unwrap();
+    let begin = || ClientConnection::new(client(false, false), ServerName::try_from("site.test").unwrap()).unwrap();
+
+    let mut stream = rustls::StreamOwned::new(begin(), visit());
+    stream.write_all(b"hello").unwrap();
+    stream.read_exact(&mut [0; 5]).unwrap();
+    let all = wait(&server, &of("sent_bytes_total"), 5.0);
+    check(&all, &[(&of("connections"), 1.0), (&of("received_bytes_total"), 5.0), (&ended("handshake"), 0.0)]);
+    stream.conn.send_close_notify();
+    stream.flush().unwrap();
+    check(&wait(&server, &ended("visitor"), 1.0), &[(&of("connections"), 0.0), (&ended("handshake"), 0.0)]);
+
+    // This one leaves in the middle of the handshake.
+    begin().write_tls(&mut visit()).unwrap();
+    check(&wait(&server, &ended("handshake"), 1.0), &[(&of("connections"), 0.0), (&of("received_bytes_total"), 5.0)]);
+}
+
+#[test]
+fn connections_that_are_sent_on_are_counted_while_they_last() {
+    let echo = echo();
     let sent_on = |name: &str, lines: &str| format!("tcp://{name} {{\nlisten 127.0.0.1:0\n{lines}\n}}\n");
     // Nobody listens at the second one.
     let text = config("rules off\nrespond 200 \"before\"")

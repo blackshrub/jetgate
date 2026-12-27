@@ -1,4 +1,5 @@
-//! Connections that go on to an application as they came, whatever is spoken in them. The name in their TLS greeting says to which one.
+//! Connections that go on to an application, whatever is spoken in them. The name in their TLS greeting says to which one. With `tcp://`
+//! they go on as they came, with `tls://` jetgate takes the encryption off.
 use crate::{
     application::Busy,
     clock,
@@ -10,7 +11,7 @@ use crate::{
     route::says,
     runtime::here,
     secure::Port,
-    server::{Counted, meet},
+    server::{Counted, encrypt, meet},
     setup::Setup,
     socket::{Either, Socket, first_of},
     told::{self, Told},
@@ -36,6 +37,8 @@ use std::{
 /// A greeting may be so long, and take so long to come.
 const MOST: usize = 16 * 1024;
 const GREETING: Duration = Duration::from_secs(5);
+/// The rest of the handshake may take so long, if it is jetgate that answers.
+const HANDSHAKE: Duration = Duration::from_secs(10);
 /// Once one side is done, the connection ends when the other one is silent for so long.
 const AFTER: Duration = Duration::from_secs(30);
 /// The longest record of TLS, with what its encryption may add.
@@ -163,10 +166,11 @@ fn is_late(error: &io::Error) -> bool {
 
 /// Finds out for whom a connection is. The websites get what has come of it as it is, and read nothing twice.
 pub async fn sort(socket: Socket, visitor: Visitor, port: Option<Arc<Port>>, way: Way, mut came: Part, counted: Counted) {
-    let Way { setup, listener } = way;
-    let listener = &setup.config().listeners[listener];
+    let listener = &way.setup.config().listeners[way.listener];
     let mut name = None;
-    if listener.streams.has_names() {
+    // Some wait until the server has spoken, but nobody does so who wants TLS from jetgate.
+    let may_wait = listener.streams.other.is_some_and(|number| way.setup.config().streams[number].tls.is_none());
+    if listener.streams.has_names() || !may_wait {
         here().limit(GREETING);
         loop {
             match read(&came) {
@@ -178,8 +182,7 @@ pub async fn sort(socket: Socket, visitor: Visitor, port: Option<Arc<Port>>, way
                         Ok(part) if part.is_empty() => break,
                         Ok(part) if came.is_empty() => came = part,
                         Ok(part) => came.append(&part),
-                        // Some wait until the server has spoken. That can only be one that takes everybody.
-                        Err(e) if is_late(&e) && listener.streams.other.is_some() => break,
+                        Err(e) if is_late(&e) && may_wait => break,
                         Err(_) => return,
                     }
                     continue;
@@ -193,14 +196,23 @@ pub async fn sort(socket: Socket, visitor: Visitor, port: Option<Arc<Port>>, way
     // Without a website either, nobody here has this name.
     let is_for_websites = number.is_none() && listener.hosts.any().is_some();
     if let Some(number) = number {
-        send_on(socket, visitor, setup, number, name, came, counted).await;
+        send_on(socket, visitor, way, number, name, came, counted).await;
     } else if is_for_websites {
         meet(socket, visitor, port, None, came, counted);
     }
 }
 
 /// Sends a connection on to its application, and writes down how that went.
-async fn send_on(socket: Socket, visitor: Visitor, setup: Rc<Setup>, number: usize, name: Option<String>, came: Part, _counted: Counted) {
+async fn send_on(
+    mut socket: Socket,
+    mut visitor: Visitor,
+    way: Way,
+    number: usize,
+    name: Option<String>,
+    mut came: Part,
+    _counted: Counted,
+) {
+    let Way { setup, listener } = way;
     let stream = &setup.config().streams[number];
     let told = visitor.told.as_deref().copied().unwrap_or(Told { from: visitor.peer, to: visitor.server });
     let client = told.from.ip().to_canonical();
@@ -212,13 +224,19 @@ async fn send_on(socket: Socket, visitor: Visitor, setup: Rc<Setup>, number: usi
         counting.iter().for_each(|counting| counting.moved(way, more));
     };
     let mut busy = None;
-    let ended = if says(&stream.access, client) == Some(false) {
-        Ended::Denied
-    } else if let Some((link, member)) = connect(&setup, stream, client).await {
+    let ended = 'end: {
+        if says(&stream.access, client) == Some(false) {
+            break 'end Ended::Denied;
+        }
+        if stream.tls.is_some() {
+            here().limit(HANDSHAKE);
+            let Some(port) = setup.live.ports.at(listener) else { break 'end Ended::Handshake };
+            let Some(first) = encrypt(&mut socket, &mut visitor, port, came).await else { break 'end Ended::Handshake };
+            came = first;
+        }
+        let Some((link, member)) = connect(&setup, stream, client).await else { break 'end Ended::Unreachable };
         busy = Some(member);
         join(&socket, &link, stream, &told, came, &count).await
-    } else {
-        Ended::Unreachable
     };
     counting.iter().for_each(|counting| counting.end(ended));
     let logs = &setup.live.stream_logs[number];

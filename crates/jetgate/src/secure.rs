@@ -2,7 +2,7 @@
 use crate::{certificates::Troubles, clock};
 use certificates::Answers;
 use config::{
-    model::{self, Config, Hosts},
+    model::{self, Config, Listener},
     tree::At,
 };
 use protocols::http3::Handshake;
@@ -63,10 +63,14 @@ impl Ports {
         let mut found: HashMap<usize, Site> = HashMap::new();
         let mut kinds: Vec<Arc<Rules>> = Vec::new();
         let mut rules = HashMap::new();
-        for target in config.listeners.iter().filter(|listener| listener.tls).flat_map(|listener| listener.hosts.all()) {
-            let number = target.site;
+        for number in config.listeners.iter().flat_map(|listener| ending_at(config, listener)) {
+            let Some(tls) = config.tls(number) else { continue };
             found.entry(number).or_insert_with(|| {
-                let site = reader.site(&config.sites[number].tls, place);
+                let mut site = reader.site(tls, place);
+                // What is sent on has a protocol of its own, which jetgate does not know.
+                if number >= config.sites.len() {
+                    site.rules.protocols.clear();
+                }
                 // Which protocols a site speaks says nothing about how strict it is.
                 let own = Rules { protocols: Vec::new(), ..site.rules.clone() };
                 let kind = kinds.iter().position(|known| **known == own).unwrap_or(kinds.len());
@@ -80,38 +84,31 @@ impl Ports {
         let mut ports: Vec<Option<Arc<Port>>> = Vec::new();
         let answers = Arc::<Answers>::default();
         for (number, listener) in config.listeners.iter().enumerate() {
-            let hosts = &listener.hosts;
-            let Some(first) = hosts.any().filter(|_| listener.tls && reader.problems.is_empty()) else {
+            let sites = ending_at(config, listener);
+            if sites.is_empty() || !reader.problems.is_empty() {
                 ports.push(None);
                 continue;
-            };
+            }
             // Most sites listen at an address of each kind. Both then share all there is.
-            let same = config.listeners[..number].iter().zip(&ports).find(|(other, port)| port.is_some() && other.hosts == *hosts);
+            let is_same = |other: &Listener| other.hosts == listener.hosts && other.streams == listener.streams;
+            let same = config.listeners[..number].iter().zip(&ports).find(|(other, port)| port.is_some() && is_same(other));
             if let Some((_, port)) = same {
                 ports.push(port.clone());
                 continue;
             }
-            let mut sites = vec![first.site];
-            let mut places = HashMap::from([(first.site, 0)]);
-            for target in hosts.all() {
-                places.entry(target.site).or_insert_with(|| {
-                    sites.push(target.site);
-                    sites.len() - 1
-                });
-            }
             let list = sites.iter().map(|number| found[number].clone()).collect();
-            let by_name = finder(hosts.clone(), places);
-            match Sites::new(list, by_name) {
+            let places = sites.iter().enumerate().map(|(place, &number)| (number, place)).collect();
+            match Sites::new(list, finder(listener.clone(), config.sites.len(), places)) {
                 Ok(ready) => {
                     let answers = answers.clone();
                     let tls = Tls::new(ready.answering(move |name| answers.name(name)));
                     let has_quic = sites.iter().enumerate().filter(|(place, _)| tls.has_quic(*place));
-                    let quic = has_quic.map(|(_, &number)| config.sites[number].area.number).collect();
+                    let quic = has_quic.filter_map(|(_, &number)| Some(config.sites.get(number)?.area.number)).collect();
                     let rules = sites.iter().map(|number| rules[number].clone()).collect();
                     ports.push(Some(Arc::new(Port { tls, sites, rules, quic })));
                 }
                 Err((number, problem)) => {
-                    reader.say(place(config.sites[sites[number]].tls.at), &problem);
+                    reader.say(place(config.tls(sites[number]).map_or_else(At::default, |tls| tls.at)), &problem);
                     ports.push(None);
                 }
             }
@@ -128,8 +125,9 @@ impl Ports {
                 reader.notes.push(format!("{}: {why} {then}", place(site.tls.at)));
             }
         }
-        let is_waiting = |site: &model::Site| matches!(site.tls.certificate, model::Certificate::Automatic { .. });
-        let lacks = config.sites.iter().map(|site| RwLock::new((!is_waiting(site)).then(Vec::new))).collect();
+        let is_waiting = |tls: &model::Tls| matches!(tls.certificate, model::Certificate::Automatic { .. });
+        let all = (0..config.sites.len() + config.streams.len()).map(|number| config.tls(number));
+        let lacks = all.map(|tls| RwLock::new((!tls.is_some_and(is_waiting)).then(Vec::new))).collect();
         if !reader.problems.is_empty() {
             return Err(reader.problems);
         }
@@ -169,8 +167,27 @@ impl Ports {
     }
 }
 
-fn finder(hosts: Hosts, places: HashMap<usize, usize>) -> impl Fn(&str) -> Option<usize> + Send + Sync {
-    move |name| places.get(&hosts.find(name)?.site).copied()
+/// The numbers of all whose TLS ends at a port, each once. The first one speaks for the port as long as nobody has said a name.
+fn ending_at(config: &Config, listener: &Listener) -> Vec<usize> {
+    if !listener.tls {
+        return Vec::new();
+    }
+    let (hosts, streams) = (&listener.hosts, &listener.streams);
+    let websites = hosts.any().into_iter().chain(hosts.all()).map(|target| target.site);
+    let sent_on = |number: &usize| config.sites.len() + number;
+    let named = streams.exact.values().chain(streams.ends.iter().map(|(_, number)| number));
+    let mut known = HashSet::new();
+    let all = streams.other.iter().map(sent_on).chain(websites).chain(named.map(sent_on));
+    all.filter(|&number| config.tls(number).is_some() && known.insert(number)).collect()
+}
+
+/// Finds the place of a site in its port. It asks as `tcp::sort` does, so that nobody gets the certificate of one and the application
+/// of another.
+fn finder(listener: Listener, websites: usize, places: HashMap<usize, usize>) -> impl Fn(&str) -> Option<usize> + Send + Sync {
+    move |name| {
+        let sent_on = listener.stream(Some(name)).and_then(|number| places.get(&(websites + number)));
+        sent_on.or_else(|| places.get(&listener.hosts.find(name)?.site)).copied()
+    }
 }
 
 /// Reads files. Each is read once, however many sites use it.

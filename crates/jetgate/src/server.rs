@@ -562,6 +562,20 @@ fn complain(visitor: &Visitor) {
     }
 }
 
+/// Goes through the handshake with somebody of whom these bytes have come already. Returns what has come behind it, or nothing if it
+/// has failed.
+pub async fn encrypt(socket: &mut Socket, visitor: &mut Visitor, port: &Port, came: Part) -> Option<Part> {
+    Turn::to_begin(HANDSHAKE).await;
+    let connection = port.tls.connection(Some(visitor.reached().ip()));
+    let Ok(first) = socket.encrypt(connection, came).await else {
+        with_worker(|worker| worker.handshakes.borrow_mut().failed += 1);
+        return None;
+    };
+    visitor.secure = socket.with_tls(|connection| Box::new(Secure::new(connection, port)));
+    visitor.secure.iter().for_each(|secure| _ = with_worker(|worker| worker.handshakes.borrow_mut().add(secure)));
+    Some(first)
+}
+
 /// Goes through the handshake with a new client, and finds out what it speaks. All that is needed for it is given back then:
 /// another task serves the client.
 async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, mut came: Part, counted: Counted) {
@@ -572,18 +586,9 @@ async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, mut ca
     }
     // Some speak HTTP at a port for HTTPS. They are told where to go.
     if !came.is_empty() && !came[0].is_ascii_uppercase() {
-        Turn::to_begin(HANDSHAKE).await;
-        let connection = port.tls.connection(Some(visitor.reached().ip()));
-        match socket.encrypt(connection, came).await {
-            Ok(first) => came = first,
-            Err(_) => {
-                with_worker(|worker| worker.handshakes.borrow_mut().failed += 1);
-                return;
-            }
-        }
+        let Some(first) = encrypt(&mut socket, &mut visitor, &port, came).await else { return };
+        came = first;
     }
-    visitor.secure = socket.with_tls(|connection| Box::new(Secure::new(connection, &port)));
-    visitor.secure.iter().for_each(|secure| _ = with_worker(|worker| worker.handshakes.borrow_mut().add(secure)));
     if came.is_empty() && visitor.secure.is_none() {
         return;
     }

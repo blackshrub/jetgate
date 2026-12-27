@@ -45,6 +45,17 @@ pub struct Config {
     pub areas: usize,
 }
 
+impl Config {
+    /// The TLS of a site by its number. Those whose connections are sent on have their numbers behind the websites, and only
+    /// `tls://` has any.
+    pub fn tls(&self, number: usize) -> Option<&Tls> {
+        match self.sites.get(number) {
+            Some(site) => Some(&site.tls),
+            None => self.streams.get(number - self.sites.len())?.tls.as_ref(),
+        }
+    }
+}
+
 /// An address where clients come in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listener {

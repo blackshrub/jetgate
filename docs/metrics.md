@@ -119,7 +119,7 @@ groups:
 
 What stands in the labels:
 
-- `site` is the first name that the configuration gives the site, and `_` for one without a name. With `tcp://` or `tls://` it is the
+- `site` is the first name that the configuration gives the site, and `_` for one without a name. With [`tcp://` or `tls://`](tcp.md) it is the
   first head as you wrote it, such as `tcp://:3306`.
 - `code` is the status that the visitor got. Two of them never left the server: 444 is a request that was dropped without an answer, and
   499 one whose visitor left before there was an answer.
@@ -139,6 +139,7 @@ What stands in the labels:
 | `idle` | Nothing has moved for as long as the line `idle` allows, usually 1 hour. |
 | `unreachable` | No server of the application has taken the connection. |
 | `denied` | `allow` and `deny` keep this visitor out. |
+| `handshake` | A visitor of a site with `tls://` did not get through the handshake, for example because it does not trust the certificate. |
 
 - `reason` is why an application had no good answer:
 

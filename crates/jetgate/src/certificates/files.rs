@@ -36,8 +36,8 @@ struct Group {
 impl Files {
     pub fn new(live: &Live, base: &Path) -> Self {
         let mut groups: Vec<Group> = Vec::new();
-        for (number, site) in live.config.sites.iter().enumerate() {
-            let model::Certificate::Files(files) = &site.tls.certificate else { continue };
+        for number in 0..live.config.sites.len() + live.config.streams.len() {
+            let Some(model::Certificate::Files(files)) = live.config.tls(number).map(|tls| &tls.certificate) else { continue };
             // Without a port for TLS, nobody has read them.
             if live.ports.shown(number).is_empty() {
                 continue;

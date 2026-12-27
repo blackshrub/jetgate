@@ -195,9 +195,11 @@ pub enum Ended {
     /// No server of the application has taken it.
     Unreachable,
     Denied,
+    /// The visitor did not get through the handshake of TLS.
+    Handshake,
 }
 
-const ENDS: [&str; 7] = ["visitor", "application", "visitor-lost", "application-lost", "idle", "unreachable", "denied"];
+const ENDS: [&str; 8] = ["visitor", "application", "visitor-lost", "application-lost", "idle", "unreachable", "denied", "handshake"];
 
 impl Ended {
     /// The word for it, in the log as in the numbers.

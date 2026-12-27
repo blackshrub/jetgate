@@ -1,4 +1,5 @@
-//! Checks connections that go on as they came: by the name in their TLS greeting, or all that come to a port.
+//! Checks connections that are sent on: by the name in their TLS greeting, or all that come to a port. As they came, or without the
+//! encryption.
 mod common;
 
 use common::{authority::*, *};
@@ -294,4 +295,129 @@ fn a_connection_ends_when_nothing_moves_on_it() {
         assert!((500..5000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
         has(&front.written("streams.log", "end="), &[" in=4 out=4 ", " end=idle\n"]);
     });
+}
+
+/// The block of a name whose TLS ends at jetgate.
+fn opened(name: &str, files: &str, lines: &str) -> String {
+    format!("tls://{name} {{\n listen 127.0.0.1:0\n certificate {files}\n {lines}\n}}\n")
+}
+
+/// Sends this within TLS, says that nothing follows, and returns all that comes back until the server says the same. The client only
+/// takes the certificate of this name.
+fn talk(address: SocketAddr, name: &str, is_old: bool, text: &[u8]) -> io::Result<Vec<u8>> {
+    let connection = ClientConnection::new(client(is_old, false), ServerName::try_from(name.to_owned()).unwrap()).unwrap();
+    let mut stream = StreamOwned::new(connection, visit(address));
+    stream.write_all(text)?;
+    stream.conn.send_close_notify();
+    stream.flush()?;
+    let mut all = Vec::new();
+    stream.read_to_end(&mut all).map(|_| all)
+}
+
+/// An application that hears everything first, and answers with its own name before it.
+fn named(name: &'static str) -> SocketAddr {
+    behind(move |mut stream| {
+        let mut all = name.as_bytes().to_vec();
+        let _ = stream.read_to_end(&mut all);
+        let _ = stream.write_all(&all);
+    })
+}
+
+#[test]
+fn each_name_gets_its_certificate_and_its_application_the_text() {
+    both(|has_ring| {
+        let config = opened("site.test", "a.pem a.key", &format!("app {}", named("one ")))
+            + &opened("other.test", "b.pem b.key", &format!("app {}", named("two ")));
+        let front = Server::begin(&config, &certificates(), has_ring);
+        let much: Vec<u8> = (0..3_000_000u32).map(|number| (number / 7) as u8).collect();
+        for is_old in [false, true] {
+            // The application only answers once it has heard that the visitor is done.
+            assert_eq!(talk(front.address, "site.test", is_old, b"hello").unwrap(), b"one hello");
+            assert_eq!(talk(front.address, "other.test", is_old, b"hello").unwrap(), b"two hello");
+            assert!(talk(front.address, "site.test", is_old, &much).unwrap() == [b"one ", &much[..]].concat());
+        }
+        // Nobody else gets as much as a certificate, and what is not encrypted goes nowhere.
+        for bytes in [&greeting("third.test")[..], b"GET / HTTP/1.1\r\n\r\n"] {
+            assert!(exchange(front.connect(), bytes).unwrap_or_default().is_empty());
+        }
+    });
+}
+
+#[test]
+fn an_application_may_speak_first_and_close_first() {
+    both(|has_ring| {
+        let back = behind(|mut stream| stream.write_all(b"welcome").unwrap());
+        let free = nobody();
+        let config = format!("tls://:{} {{\n certificate a.pem a.key\n app {back}\n}}\n", free.port());
+        let _front = Server::begin(&config, &certificates(), has_ring);
+        // Some programs do not say for whom they come.
+        for has_name in [true, false] {
+            let mut config = (*client(false, false)).clone();
+            config.enable_sni = has_name;
+            let connection = ClientConnection::new(config.into(), ServerName::try_from("site.test").unwrap()).unwrap();
+            let mut all = String::new();
+            // Without a goodbye within TLS, this would be an error.
+            StreamOwned::new(connection, visit(free)).read_to_string(&mut all).unwrap();
+            assert_eq!(all, "welcome");
+        }
+        let answer = exchange(visit(free), b"not encrypted").unwrap_or_default();
+        assert!(!String::from_utf8_lossy(&answer).contains("welcome"));
+    });
+}
+
+#[test]
+fn websites_and_both_ways_to_send_on_share_a_port() {
+    both(|has_ring| {
+        let website = "other.test {\n listen 127.0.0.1:0 tls\n rules off\n certificate b.pem b.key\n respond 200 \"a website\"\n}\n";
+        let config = opened("site.test", "a.pem a.key", &format!("app {}", named("text ")))
+            + &sent_on("third.test", &format!("app {}", echo()))
+            + website;
+        let front = Server::begin(&config, &certificates(), has_ring);
+        for _ in 0..3 {
+            assert_eq!(talk(front.address, "site.test", false, b"hello").unwrap(), b"text hello");
+            assert!(page(&front, "other.test").unwrap().ends_with("a website"));
+            let bytes = greeting("third.test");
+            assert!(exchange(front.connect(), &bytes).unwrap() == bytes);
+        }
+    });
+}
+
+#[test]
+fn the_log_counts_the_text_and_says_when_a_handshake_fails() {
+    both(|has_ring| {
+        let back = named("");
+        let config = opened("site.test", "a.pem a.key", &format!("app {back}\n log streams.log"))
+            + &opened("other.test", "b.pem b.key", &format!("app {back}\n deny 127.0.0.1\n log streams.log"));
+        let front = Server::begin(&config, &certificates(), has_ring);
+        assert_eq!(talk(front.address, "site.test", false, b"hello").unwrap(), b"hello");
+        front.written("streams.log", "end=visitor");
+        // This one leaves as soon as it has seen the certificate. The other one does not get to see any.
+        assert!(!exchange(front.connect(), &greeting("site.test")).unwrap().is_empty());
+        front.written("streams.log", "end=handshake");
+        assert!(exchange(front.connect(), &greeting("other.test")).unwrap_or_default().is_empty());
+        let log = front.written("streams.log", "end=denied");
+        has(
+            &log,
+            &[&format!("] \"site.test\" {back} in=5 out=5 time=0."), "] \"site.test\" - in=0 out=0", "] \"other.test\" - in=0 out=0"],
+        );
+        assert_eq!(log.lines().count(), 3, "{log}");
+    });
+}
+
+#[test]
+fn a_new_certificate_in_the_files_needs_no_reload() {
+    let front = Server::begin(&opened("site.test", "a.pem a.key", &format!("app {}", echo())), &certificates(), true);
+    let shown = || {
+        let mut stream = StreamOwned::new(tls("site.test"), front.connect());
+        stream.write_all(b"x").unwrap();
+        stream.read_exact(&mut [0]).unwrap();
+        stream.conn.peer_certificates().unwrap()[0].to_vec()
+    };
+    let first = shown();
+    let (chain, key) = signed_again("site.test");
+    std::fs::write(front.folder.join("a.pem"), chain).unwrap();
+    std::fs::write(front.folder.join("a.key"), key).unwrap();
+    // With this command the server looks at once, and not only when it is time to.
+    front.say("certificates");
+    assert!(shown() != first);
 }

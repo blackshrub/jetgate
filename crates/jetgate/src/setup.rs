@@ -273,7 +273,8 @@ fn missing(config: &Config) -> Vec<(At, &'static str)> {
         say(settings.app_certificate != model::Checked::No, "app-certificate");
         say(answers(area).any(|answer| matches!(answer, Answer::App(app) if app.tls)), "applications behind https");
     }
-    all.extend(config.streams.iter().filter(|stream| stream.tls.is_some()).map(|stream| (stream.at, "tls://")));
+    let has_no_files = |tls: &model::Tls| !matches!(tls.certificate, model::Certificate::Files(_));
+    all.extend(config.streams.iter().filter(|stream| stream.tls.as_ref().is_some_and(has_no_files)).map(|stream| (stream.at, "tls://")));
     all
 }
 
@@ -398,9 +399,13 @@ impl Live {
         gaps.dedup();
         if !gaps.is_empty() {
             let lines = gaps.iter().fold(String::new(), |mut all, (at, what)| {
-                let advice =
-                    if what.ends_with("://") { "Take the site out to do without it" } else { "Take the line out to do without it" };
-                let _ = writeln!(all, "{}: this version of jetgate cannot do \"{what}\" yet. {advice}", place(*at));
+                let place = place(*at);
+                let _ = if *what == "tls://" {
+                    let advice = "Name the files of one that you have with \"certificate CHAIN KEY\", without \"renew\"";
+                    writeln!(all, "{place}: this version of jetgate cannot get or renew a certificate for tls:// yet. {advice}")
+                } else {
+                    writeln!(all, "{place}: this version of jetgate cannot do \"{what}\" yet. Take the line out to do without it")
+                };
                 all
             });
             return Err(lines);
