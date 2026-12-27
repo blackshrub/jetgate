@@ -767,3 +767,45 @@ fn open_connections_outlive_a_reload_and_a_restart() {
         all("two ");
     });
 }
+
+/// A server that reads a greeting of TLS and says who it is.
+fn greeted_by(name: &'static str) -> SocketAddr {
+    behind(move |mut stream| {
+        let mut head = [0; 5];
+        stream.read_exact(&mut head).unwrap();
+        let mut rest = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        stream.read_exact(&mut rest).unwrap();
+        stream.write_all(name.as_bytes()).unwrap();
+    })
+}
+
+#[test]
+fn a_file_of_nginx_chooses_by_the_name() {
+    both(|has_ring| {
+        let (one, two, three) = (greeted_by("one"), greeted_by("two"), greeted_by("three"));
+        let front = nobody();
+        let text = format!(
+            "events {{ worker_connections 1024; }}
+            stream {{
+                map $ssl_preread_server_name $to {{
+                    hostnames;
+                    a.example.com one;
+                    *.example.com two;
+                    default {three};
+                }}
+                upstream one {{ server {one}; }}
+                upstream two {{ server {two}; }}
+                server {{
+                    listen {front};
+                    ssl_preread on;
+                    proxy_pass $to;
+                }}
+            }}"
+        );
+        let _server = Server::begin(&text, &[], has_ring);
+        for (name, wanted) in [("a.example.com", "one"), ("b.example.com", "two"), ("c.b.example.com", "two"), ("example.net", "three")] {
+            let said = exchange(visit(front), &greeting(name)).unwrap();
+            assert_eq!(String::from_utf8_lossy(&said), wanted, "{name}");
+        }
+    });
+}
