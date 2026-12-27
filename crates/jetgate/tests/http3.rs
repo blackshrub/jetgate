@@ -498,6 +498,15 @@ fn browsers_hear_that_there_is_http3() {
     // The administrator knows better.
     let server = two_sites("header Alt-Svc \"clear\"\n respond 200 a", "respond 200 b", &[], true);
     assert_eq!(told(&server, "site.test", &["site.test"]), [Some("clear".to_owned())]);
+    // An application knows its own ports, and not those of this server.
+    let origin = Origin::new(|_, _, stream| reply(stream, 200, "Alt-Svc: h3=\":9443\"\r\n", b"a"));
+    let site = |more: &str| format!("{more}\n app {}", origin.address);
+    let server = two_sites(&site(""), &site("http3 off"), &[], true);
+    assert_eq!(told(&server, "site.test", &["site.test", "site.test"]), [offer("443"), None]);
+    assert_eq!(told(&server, "other.test", &["other.test"]), [Some("h3=\":9443\"".to_owned())]);
+    let server = two_sites(&site("hide Alt-Svc"), &site("header -Alt-Svc"), &[], true);
+    assert_eq!(told(&server, "site.test", &["site.test"]), [offer("443")]);
+    assert_eq!(told(&server, "other.test", &["other.test"]), [None]);
 }
 
 #[test]

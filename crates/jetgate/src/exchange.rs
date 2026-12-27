@@ -742,8 +742,7 @@ fn offer_quic(known: &Known, head: &mut Vec<u8>) {
     let live = &known.setup.live;
     let door = live.door(visitor).filter(|door| door.has_quic);
     let is_served = door.and_then(|door| live.ports.at(door.listener)).is_some_and(|port| port.serves_with_quic(site));
-    let name = b"\nalt-svc:";
-    let is_said = known.setup.ready(known.area).dropped.has(b"alt-svc") || head.windows(name.len()).any(|at| at.eq_ignore_ascii_case(name));
+    let is_said = known.area.settings.headers.iter().any(|line| line.name.eq_ignore_ascii_case("alt-svc"));
     if is_served && !is_said {
         // The port as the visitor knows it. The one here can be another, behind a router or for a container.
         let port = known.header(b"host").next().and_then(port).unwrap_or(443);

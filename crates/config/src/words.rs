@@ -263,7 +263,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "http3",
         Site,
         "http3 off",
-        "HTTP/3 comes with TLS, over UDP at the same port. With this line, visitors of the site get HTTP/2 and HTTP/1.1 only.",
+        "HTTP/3 comes with TLS, over UDP at the same port. Browsers are told so, and what the application says about it (Alt-Svc) is left \
+         out. With this line, visitors of the site get HTTP/2 and HTTP/1.1 only.",
     ),
     ("tls-ciphers", Site, "tls-ciphers TLS_AES_128_GCM_SHA256", "The ciphers, the best first."),
     (

@@ -174,10 +174,11 @@ fn keeping(cache: &model::Cache, one_coding: bool) -> Option<(usize, Arc<cache::
 }
 
 impl Ready {
-    fn new(area: &Area, site: &Area, config: &Config, firewalls: &[Arc<Judge>], smaller: Option<Smaller>) -> Self {
+    fn new(area: &Area, site: &Site, config: &Config, firewalls: &[Arc<Judge>], smaller: Option<Smaller>) -> Self {
         let mut ready = Self { smaller, ..Self::default() };
         let settings = &area.settings;
-        ready.trusts_others = (&settings.trust, &settings.trust_header) != (&site.settings.trust, &site.settings.trust_header);
+        let of_site = &site.area.settings;
+        ready.trusts_others = (&settings.trust, &settings.trust_header) != (&of_site.trust, &of_site.trust_header);
         ready.shows_hidden = area.title.contains("/.") || area.title.contains("/\\.");
         for line in &settings.headers {
             match &line.change {
@@ -197,6 +198,10 @@ impl Ready {
             ["expires", "cache-control"].iter().for_each(|name| ready.dropped.add(name, false));
         }
         settings.hidden.iter().for_each(|name| ready.dropped.add(name, true));
+        // What an application says about its own ports would lead visitors past this server.
+        if site.tls.http3 {
+            ready.dropped.add("alt-svc", true);
+        }
         ready.dropped_if_known = ready.dropped.clone();
         ["content-length", "content-type", "content-encoding", "accept-ranges"]
             .iter()
@@ -401,7 +406,7 @@ impl Live {
             let same = known.get(&title).filter(|old| old.settings.compress == area.settings.compress);
             let same = before.zip(same).and_then(|(before, old)| before.ready[old.number].smaller.as_ref());
             let smaller = Smaller::new(&area.settings.compress, &learner, same);
-            ready[area.number] = Ready::new(area, &site.area, &config, &firewalls, smaller);
+            ready[area.number] = Ready::new(area, site, &config, &firewalls, smaller);
         }
         let mut names = Vec::new();
         if blocks(&config).iter().flat_map(|(_, area)| answers(area)).any(|answer| matches!(answer, Answer::Metrics { .. })) {
