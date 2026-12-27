@@ -193,6 +193,10 @@ struct Loader {
     /// What the configuration itself has given names to.
     known: HashMap<String, Value>,
     named_groups: HashMap<String, usize>,
+    /// The groups that websites ask in HTTP.
+    asked: HashSet<usize>,
+    /// The checks that ask for a path, each with the number of its group.
+    questions: Vec<(usize, Line)>,
     /// Every set of rules that has been named. Those that no block uses are never loaded.
     sets: Vec<RuleSet>,
     /// Chosen like nginx does, in the site that is being read.
@@ -320,6 +324,7 @@ impl Loader {
             loader.problems.push(Problem::new(at, "there is no site here, so nobody would get an answer", fix));
         }
         loader.stay_inside();
+        loader.ask_nobody_in_vain();
         loader.config.listeners.sort_by_key(|listener| format!("{:?}", listener.address));
         if self.problems.is_empty() { Ok((self.config, self.notes)) } else { Err(self.problems) }
     }
@@ -839,7 +844,39 @@ impl Loader {
             let text = format!("there is a group \"{}\" already, so nobody knows which one is meant", name.text);
             return self.wrong(name.at, text, Fix::Here(format!("{}-2", name.text)));
         }
+        if group.check.as_ref().is_some_and(|check| check.path.is_some()) {
+            let line = line.block.iter().flatten().rfind(|line| line.name() == "check").cloned();
+            self.questions.extend(line.map(|line| (self.config.groups.len(), line)));
+        }
         self.config.groups.push(group);
+    }
+
+    /// Finds checks with a question in HTTP for applications that only get connections. One that does not speak HTTP would never pass.
+    fn ask_nobody_in_vain(&mut self) {
+        for (number, line) in std::mem::take(&mut self.questions) {
+            let site = self.config.streams.iter().find(|stream| stream.app == number);
+            let Some(site) = site.filter(|_| !self.asked.contains(&number)) else { continue };
+            let mut right = line.words.clone();
+            let path = right.remove(1);
+            let mut is_http = false;
+            right.retain(|word| {
+                is_http = match &*word.text {
+                    "status" | "host" => true,
+                    "check" | "every" | "within" | "fails" | "passes" => false,
+                    _ => is_http,
+                };
+                !is_http
+            });
+            if !right.iter().any(|word| word.text == "every") {
+                right.splice(1..1, ["every", "2s"].map(|text| Word { text: text.to_owned(), ..Word::default() }));
+            }
+            let text = format!(
+                "this asks for {} in HTTP, but the group \"{}\" is only used by sites like {}. An application that does not speak HTTP \
+                 would count as down for ever. Without a path, a connection is enough",
+                path.text, self.config.groups[number].name, site.names[0]
+            );
+            self.wrong(path.at, text, Fix::Line(as_written(&right, false)));
+        }
     }
 
     /// Reads how the server finds out whether the members of a group are well.
@@ -1429,19 +1466,15 @@ impl Loader {
         }
         let (To::Group(number), ..) = self.target(line, words)? else { return None };
         let group = &self.config.groups[number];
-        let (text, fix) = if group.check.as_ref().is_some_and(|check| check.path.is_some()) {
-            let text = format!("the group \"{}\" is checked with a path, and that needs HTTP", group.name);
-            (text, "Write \"check\" without a path in the group. A connection is enough then.")
-        } else if let Pick::By(by) = &group.pick
+        if let Pick::By(by) = &group.pick
             && by.to_string() != "{client}"
         {
             let text = format!("the group \"{}\" picks by {by}, and no request is read here that has it", group.name);
-            (text, "Write \"pick by {client}\" in the group, or make another group for this site.")
-        } else {
-            return Some(number);
-        };
-        self.wrong(line.words[1].at, text, Fix::Do(fix.to_owned()));
-        None
+            let fix = "Write \"pick by {client}\" in the group, or make another group for this site.";
+            self.wrong(line.words[1].at, text, Fix::Do(fix.to_owned()));
+            return None;
+        }
+        Some(number)
     }
 
     /// What to say about a line that means nothing where nobody looks into the connections.
@@ -2592,6 +2625,11 @@ impl Loader {
     fn app(&mut self, line: &Line, words: &[Word], head: Option<&Head>) -> Option<App> {
         let Some(first) = words.first() else { return self.needs(line, None, "an address") };
         let (to, tls, by) = self.target(line, words)?;
+        match to {
+            To::Group(number) => self.asked.extend([number]),
+            // Any of them may be meant.
+            To::Text(_) => self.asked.extend(0..self.config.groups.len()),
+        }
         let path = match by {
             None => None,
             Some(by) if by.contains('{') => Some(NewPath::Whole(self.text(&Word { text: by, ..first.clone() }))),

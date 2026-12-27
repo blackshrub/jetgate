@@ -1281,21 +1281,44 @@ jetgate.conf:6:5: there is no line "ap-proxy"
 4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
-=== a group that needs HTTP where connections are sent on
-group shop { 10.0.0.5:8080; check /health every 2s }
+=== a group that picks by something of HTTP where connections are sent on
 group web { 10.0.0.5:8080; pick by {uri} }
-tcp://:3306 { app shop }
 tcp://:3307 { app web }
 ---
-jetgate.conf:3:19: the group "shop" is checked with a path, and that needs HTTP
-  3 | tcp://:3306 { app shop }
-    |                   ^^^^
-  Write "check" without a path in the group. A connection is enough then.
-
-jetgate.conf:4:19: the group "web" picks by {uri}, and no request is read here that has it
-  4 | tcp://:3307 { app web }
+jetgate.conf:2:19: the group "web" picks by {uri}, and no request is read here that has it
+  2 | tcp://:3307 { app web }
     |                   ^^^
   Write "pick by {client}" in the group, or make another group for this site.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a check in HTTP where connections are sent on
+group db {
+    10.0.0.5:3306
+    check /health every 5s status 200 204 fails 3 host db.example.com
+}
+group mail {
+    10.0.0.6:993
+    check /
+}
+tcp://:3306 { app db }
+tls://mail.example.com {
+    app mail
+}
+tcp://:993 app mail
+---
+jetgate.conf:3:11: this asks for /health in HTTP, but the group "db" is only used by sites like tcp://:3306. An application that does not speak HTTP would count as down for ever. Without a path, a connection is enough
+  3 |     check /health every 5s status 200 204 fails 3 host db.example.com
+    |           ^^^^^^^
+  Write this instead:
+    |     check every 5s fails 3
+
+jetgate.conf:7:11: this asks for / in HTTP, but the group "mail" is only used by sites like tls://mail.example.com. An application that does not speak HTTP would count as down for ever. Without a path, a connection is enough
+  7 |     check /
+    |           ^
+  Write this instead:
+    |     check every 2s
 
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
