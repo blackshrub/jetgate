@@ -119,6 +119,43 @@ fn requests_may_come_together_or_in_pieces() {
 }
 
 #[test]
+fn names_that_programs_mix_up_stay_here() {
+    let forged = "X_Forwarded_For: 10.9.9.9\r\nX.Forwarded.For: 10.9.9.9\r\nApi_Key: k1\r\nConnection: close\r\n";
+    let application = Application::start();
+    let address = application.address;
+    let own = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\napp http://{address}\n\
+        /pass/* {{ app http://{address}/; app-underscore on; app-header X-Key {{header.api-key}} }}\n}}\n"
+    );
+    let nginx = |line: &str| {
+        let locations = format!(
+            "location / {{ proxy_pass http://{address}; proxy_set_header X-Forwarded-For $remote_addr; proxy_set_header X-Key $http_api_key; }}"
+        );
+        format!("http {{ {line} server {{ listen 127.0.0.1:0; server_name example.org; {locations} }} }}")
+    };
+    let all = [
+        (own.clone(), "/head", false),
+        (own, "/pass/head", true),
+        (nginx(""), "/head", false),
+        (nginx("underscores_in_headers on;"), "/head", true),
+    ];
+    for (config, path, passes) in &all {
+        for has_ring in [true, false] {
+            let server = Server::begin(config, &[], has_ring);
+            let (status, seen) = parts(&server.send(&request(path, forged)));
+            let seen = String::from_utf8(seen).unwrap();
+            assert!(status == 200 && seen.contains("X-Forwarded-For: 127.0.0.1\r\n") && !seen.contains("10.9.9.9"), "{config}{seen}");
+            let is_there = |line: &str| seen.contains(line) == *passes;
+            assert!(is_there("Api_Key: k1\r\n") && is_there("X-Key: k1\r\n"), "{config}{seen}");
+        }
+    }
+    // The firewall sees what was sent.
+    let rule = "SecRuleEngine On\nSecRule REQUEST_HEADERS:X_Forwarded_For \"@streq 10.9.9.9\" \"id:1,phase:1,deny,status:403\"\n";
+    let server = Server::start(&application, Some(rule));
+    assert_eq!(parts(&server.send(&request("/head", forged))).0, 403);
+}
+
+#[test]
 fn heads_follow_the_rules() {
     let application = Application::start();
     let server = Server::start(&application, None);

@@ -2052,6 +2052,7 @@ impl Loader {
             "errors" if is_none => settings.errors.clear(),
             "errors" => self.errors(line, settings),
             "errors-from-app" => settings.errors_of_app = self.switch(line),
+            "app-underscore" => settings.underscores = self.switch(line),
             "replace" if words.len() == 1 && is_none => settings.replace.clear(),
             "replace" => self.replace(line, settings),
             "expires" => {

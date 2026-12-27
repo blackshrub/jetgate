@@ -416,11 +416,11 @@ fn request_for(known: &Known, r: &http::Request, app: &App, asks_page: bool) -> 
         if cookies.is_some() {
             without.add("cookie");
         }
-        r.write(&without, &mut out);
+        r.write(&without, known.area.settings.underscores, &mut out);
         cookies.iter().filter(|line| !line.is_empty()).for_each(|line| write_field(b"cookie", line, &mut out));
         tags.iter().for_each(|(name, list)| write_field(name.as_bytes(), list, &mut out));
     } else {
-        r.write(replaced, &mut out);
+        r.write(replaced, known.area.settings.underscores, &mut out);
     }
     out.extend_from_slice(&ready.added);
     for (name, value) in &ready.added_filled {

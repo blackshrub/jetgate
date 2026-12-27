@@ -629,6 +629,8 @@ pub struct Settings {
     pub errors: Vec<ErrorPage>,
     /// Errors of the application are answered with the pages above.
     pub errors_of_app: bool,
+    /// Applications also get the headers of a request whose names have an underscore.
+    pub underscores: bool,
     pub compress: Compress,
     pub expires: Option<Expires>,
     pub charset: Option<String>,
@@ -1024,6 +1026,7 @@ impl Default for Settings {
             headers: Vec::new(),
             errors: Vec::new(),
             errors_of_app: false,
+            underscores: false,
             compress: Compress::default(),
             expires: None,
             charset: None,

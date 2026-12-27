@@ -719,6 +719,14 @@ impl<'s> Known<'s> {
 
     pub fn value(&self, value: &Value, out: &mut Vec<u8>) {
         let part = match value {
+            // As with `$http_api_key` in nginx, which takes only these two by their exact names.
+            Value::Header(name)
+                if self.area.settings.underscores
+                    && !["user-agent", "x-forwarded-for"].iter().any(|exact| exact.eq_ignore_ascii_case(name)) =>
+            {
+                let all = self.places.lines(&self.head).filter_map(|line| http::value_of_either(line, name.as_bytes()));
+                return join(all, between(name), out);
+            }
             Value::Header(name) => return join(self.header(name.as_bytes()), between(name), out),
             Value::Host => {
                 let name = self.header(b"host").next().map(host).filter(|name| !name.is_empty());

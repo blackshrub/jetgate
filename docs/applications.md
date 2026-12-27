@@ -258,9 +258,15 @@ For a site or a path:
 | `app-finishes on` | The application server completes its work after the client has disconnected. | `off` |
 | `early-hints off` | `off`: browsers learn [which files a page needs](order.md#before-the-page) only from the page itself. | `on` |
 | `app-header X-Real-IP {client}` | An additional request header, besides [the standard ones](behind.md#what-the-application-learns). | |
+| `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
 | `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in redirects from the application server. | its own address |
 | `hide X-Cache-Status` | A response header that is [not sent to clients](headers.md). | |
 | `replace old new once` | Replaces text in responses. `off` disables the replacements of the site. | |
+
+Request headers whose names contain characters other than letters, digits and hyphens are not forwarded. Many application servers treat
+`X_Forwarded_For` and `X-Forwarded-For` as the same variable, so a client could forge its address. With `app-underscore on`, names with an
+underscore are permitted, except for those that correspond to a header set by jetgate, and `{header.api-key}` also stands for a header named
+`api_key`. The settings of an nginx configuration for such names are applied in the same way.
 
 For a group:
 

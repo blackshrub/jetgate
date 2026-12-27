@@ -794,6 +794,25 @@ fn answers_get_smaller_over_http3_too() {
 }
 
 #[test]
+fn names_that_programs_mix_up_stay_here_over_http3_too() {
+    let application = Application::start();
+    for (lines, passes, has_ring) in
+        [("", false, true), ("", false, false), ("app-underscore on", true, true), ("app-underscore on", true, false)]
+    {
+        let server = two_sites(&format!("app http://{}\n{lines}", application.address), "respond 200", &[], has_ring);
+        let mut client = Client::new(&server);
+        // The second time the names come out of the table.
+        for _ in 0..2 {
+            let forged = [("x_forwarded_for", "10.9.9.9"), ("x.forwarded.for", "10.9.9.9"), ("api_key", "k1")];
+            let stream = client.ask("GET", "/head", &forged, true);
+            let seen = String::from_utf8(client.answer(stream).body.clone()).unwrap().to_lowercase();
+            assert!(seen.contains("x-forwarded-for: 127.0.0.1\r\n") && !seen.contains("10.9.9.9"), "{seen}");
+            assert_eq!(seen.contains("api_key: k1\r\n"), passes, "{seen}");
+        }
+    }
+}
+
+#[test]
 fn only_what_is_new_gets_compressed_over_http3_too() {
     let origin = visitors::application();
     let server = two_sites(&format!("app {}", origin.address), "respond 200", &[], true);
