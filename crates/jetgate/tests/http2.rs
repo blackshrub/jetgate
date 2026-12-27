@@ -554,16 +554,9 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
         while client.read() {}
 
         // The same at the end of the server, which waits for the answers.
-        assert!(server.change(&site(door, "four")).0);
-        let log = server.log.lock().unwrap().clone();
-        server.address = log
-            .lines()
-            .rev()
-            .find_map(|line| line.strip_prefix("listening on 127"))
-            .map(|rest| format!("127{rest}"))
-            .unwrap()
-            .parse()
-            .unwrap();
+        let (is_done, said) = server.change(&site(door, "four"));
+        assert!(is_done, "{said}");
+        server.address = said.lines().find_map(|line| line.strip_prefix("listening on ")).unwrap().parse().unwrap();
         let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
         let (slow, first) = (client.get("/slow/500"), idle.get("/"));
         assert_eq!(idle.answer(first).body, b"four");
