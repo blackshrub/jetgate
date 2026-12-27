@@ -542,12 +542,145 @@ fn drop_longer(literals: &mut Vec<Vec<u8>>) {
     });
 }
 
+/// Whether a pattern names something that an address has no more once it is decoded and tidied: `%`, `//`, `/./`, `..` or a dot at
+/// the end. `/\.` alone does not count, because hidden files begin like that. A pattern that cannot be read here counts.
+pub fn names_untidy(pattern: &str) -> bool {
+    syntax::parse_with(&translate(pattern.as_bytes()), &syntax()).map_or(true, |hir| edges(&hir).is_untidy)
+}
+
+/// Which signs a pattern can begin and end with, as far as they matter in an address.
+#[derive(Clone, Copy, Default)]
+struct Edges {
+    first: u8,
+    last: u8,
+    /// It may stand for no sign at all.
+    is_optional: bool,
+    is_untidy: bool,
+}
+
+impl Edges {
+    const DOT: u8 = 1;
+    const SLASH: u8 = 2;
+    const END: u8 = 4;
+    const NOTHING: Self = Self { first: 0, last: 0, is_optional: true, is_untidy: false };
+
+    fn of(sign: u8) -> Self {
+        let edge = match sign {
+            b'.' => Self::DOT,
+            b'/' => Self::SLASH,
+            _ => 0,
+        };
+        Self { first: edge, last: edge, is_optional: false, is_untidy: sign == b'%' }
+    }
+
+    fn or(self, other: Self) -> Self {
+        Self {
+            first: self.first | other.first,
+            last: self.last | other.last,
+            is_optional: self.is_optional || other.is_optional,
+            is_untidy: self.is_untidy || other.is_untidy,
+        }
+    }
+
+    fn then(self, next: Self) -> Self {
+        let after_dot = self.last & Self::DOT != 0 && next.first != 0;
+        let two_slashes = self.last & next.first & Self::SLASH != 0;
+        Self {
+            first: self.first | if self.is_optional { next.first } else { 0 },
+            last: next.last | if next.is_optional { self.last } else { 0 },
+            is_optional: self.is_optional && next.is_optional,
+            is_untidy: self.is_untidy || next.is_untidy || after_dot || two_slashes,
+        }
+    }
+}
+
+fn edges(hir: &Hir) -> Edges {
+    let signs = |hir: &Hir| -> Vec<u8> {
+        let class = match hir.kind() {
+            HirKind::Class(Class::Bytes(class)) => Some(class.clone()),
+            // `(/|x)` comes as one of these.
+            HirKind::Class(Class::Unicode(class)) => class.to_byte_class(),
+            _ => None,
+        };
+        class.iter().flat_map(|class| class.ranges()).flat_map(|range| range.start()..=range.end()).collect()
+    };
+    match hir.kind() {
+        HirKind::Look(Look::End) => Edges { first: Edges::END, ..Edges::NOTHING },
+        HirKind::Empty | HirKind::Look(_) => Edges::NOTHING,
+        HirKind::Literal(text) => text.0.iter().fold(Edges::NOTHING, |all, sign| all.then(Edges::of(*sign))),
+        // `/../` is often written without `\`, so a sign of any kind may be meant as a dot. `[^/]` and its like name nothing.
+        HirKind::Class(_) => match &signs(hir)[..] {
+            [] => Edges { is_untidy: true, ..Edges::default() },
+            all if all.len() == 256 => Edges::of(b'.'),
+            most if most.len() > 128 => Edges::default(),
+            some => some.iter().map(|sign| Edges::of(*sign)).reduce(Edges::or).unwrap_or_default(),
+        },
+        HirKind::Repetition(more) if more.max.is_none() && signs(&more.sub).len() == 256 => {
+            Edges { is_optional: more.min == 0, ..Edges::default() }
+        }
+        HirKind::Repetition(more) => {
+            let one = edges(&more.sub);
+            let all = if more.max == Some(1) { one } else { one.then(one) };
+            Edges { is_optional: one.is_optional || more.min == 0, ..all }
+        }
+        HirKind::Capture(group) => edges(&group.sub),
+        HirKind::Concat(parts) => parts.iter().fold(Edges::NOTHING, |all, part| all.then(edges(part))),
+        HirKind::Alternation(parts) => parts.iter().map(edges).reduce(Edges::or).unwrap_or_default(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn need(pattern: &str) -> Need {
         Pattern::new(pattern).unwrap().need()
+    }
+
+    #[test]
+    fn a_pattern_can_be_about_an_address_that_is_not_tidy() {
+        for pattern in [
+            "%2e",
+            "a%",
+            "[a-z%]",
+            r"\x2f\x2f",
+            "//",
+            r"\/\/",
+            "/{2}",
+            "/+x",
+            "(/|x)(/|y)",
+            "[/][/]",
+            "/[a-z]?/",
+            "/../",
+            r"\.\.",
+            r"\.{2}",
+            "[.][.]",
+            r"(\.x?)\.",
+            r"/\./",
+            r"/\.?/",
+            r"/\.$",
+            "(?!x)y",
+            r"(/admin|\.\./)",
+            r"(\.|/)(\.|/)",
+        ] {
+            assert!(names_untidy(pattern), "{pattern}");
+        }
+        for pattern in [
+            "^/private",
+            "^/private(/|$)",
+            "^/private/?$",
+            "^/(a|b)/.*$",
+            r"/\.(git|svn)",
+            r"^/\.well-known/",
+            r"\.(gif|jpe?g)$",
+            r"^/.+\.php$",
+            "^/[^/]+/x",
+            r"^/robots.txt$",
+            r"(\.env|/\.git)",
+            r"^/user/[0-9]+/\w+",
+        ] {
+            assert!(!names_untidy(pattern), "{pattern}");
+        }
     }
 
     fn matches(pattern: &str, value: &[u8]) -> bool {

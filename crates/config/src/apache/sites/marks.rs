@@ -6,6 +6,7 @@ use crate::{
     tree::write,
     value::{plain, value},
 };
+use firewall::pattern::names_untidy;
 
 const NAMES: &str = " setenvif setenvifnocase browsermatch browsermatchnocase setenv unsetenv passenv ";
 
@@ -35,6 +36,8 @@ struct Mark<'a> {
     /// Its place in the order in which Apache goes through all lines.
     number: usize,
     line: &'a Line,
+    /// In a section Apache has decoded and tidied the address by the time it comes to the line.
+    is_inside: bool,
     /// The addresses that its section is about, as a pattern.
     within: Option<Word>,
     value: Option<&'a str>,
@@ -386,7 +389,7 @@ impl<'a> Sites<'a> {
                     self.cannot_follow(line, named, who);
                     return None;
                 }
-                out.push(Mark { number, line, within: within.flatten(), value });
+                out.push(Mark { number, line, is_inside: section.is_some(), within: within.flatten(), value });
             }
         }
         if let Some((line, named)) = twin.filter(|(line, _)| out.iter().any(|mark| !is_same(mark.line, line))) {
@@ -449,6 +452,9 @@ impl<'a> Sites<'a> {
         let name = seen.to_ascii_lowercase();
         let shown = self.shown(mark.line);
         let is_name = name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+        if name == "request_uri" && !mark.is_inside && test(mark.line).is_some_and(|(_, pattern)| names_untidy(&pattern.text)) {
+            return Some(self.typed(&mark.line.words[0]));
+        }
         self.asks |= name == "request_uri";
         let ours = match &*name {
             "request_uri" => ASKED,
@@ -486,6 +492,12 @@ impl<'a> Sites<'a> {
             }
         };
         Some(ours.to_owned())
+    }
+
+    /// The address as it was typed, without what follows `?`. Apache makes one slash of those it begins with. Only a pattern that names
+    /// what a tidy address has no more goes by it: for all others the tidy one keeps out more, such as `/%70rivate` for `^/private`.
+    fn typed(&mut self, place: &Word) -> String {
+        self.map("typed", 1, "{uri}", vec![case("~", &word(place, "^/*(/[^?]*)"), "{1}")], "")
     }
 
     /// The value of the map that says this. It stands above the sites once, for all that go by it.

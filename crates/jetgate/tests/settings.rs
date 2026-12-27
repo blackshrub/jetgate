@@ -399,6 +399,66 @@ fn a_variable_of_apache_decides_who_gets_in() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Outside of all sections Apache compares a pattern with the address as it was typed, before it has decoded and tidied it.
+#[test]
+fn a_pattern_of_apache_sees_the_address_as_it_was_typed() {
+    let folder = format!("{}/apache-typed", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(format!("{folder}/private")).unwrap();
+    ["a.txt", "a b.txt", "a..txt", "private/a.txt"].iter().for_each(|name| fs::write(format!("{folder}/{name}"), "text").unwrap());
+    // Apache has no word for `rules off`. The firewall refuses `/../` by itself, and here only the rule may.
+    let alone = |lines: &str| {
+        let path = format!("{folder}.conf");
+        fs::write(&path, lines).unwrap();
+        let mut sources = config::tree::Sources::default();
+        let Ok(lines) = config::apache::read(&mut sources, std::path::Path::new(&path)) else { panic!("{path} cannot be read") };
+        let text = config::tree::write(&config::apache::translate(&sources, &lines).lines);
+        assert!(text.contains("\n    files "), "{text}");
+        text.replacen("\n    files ", "\n    rules off\n    files ", 1)
+    };
+    let mut wrong = Vec::new();
+    for (pattern, refused, let_in) in [
+        ("%2e", &["/a%2etxt", "/%2e/a.txt", "/private/%2e%2e/a.txt"][..], &["/a.txt", "/a.txt?b=%2e"][..]),
+        ("%2f", &["/private%2fa.txt"], &["/private/a.txt", "/a.txt?b=%2f"]),
+        ("//", &["/private//a.txt", "/private/..//a.txt"], &["/a.txt", "/a.txt?b=//", "//a.txt", "http://example.org/a.txt"]),
+        ("\\.\\.", &["/private/../a.txt", "/a..txt"], &["/a.txt", "/a.txt?b=.."]),
+        ("%", &["/a%20b.txt", "/%61.txt"], &["/a.txt?b=%20"]),
+        ("^/private", &["/private/a.txt", "//private/a.txt", "/private//a.txt", "/%70rivate/a.txt"], &["/a.txt", "/a.txt?/private"]),
+        // Without a rule that fits, each of them is let in.
+        (
+            "^/none",
+            &[],
+            &[
+                "/a%2etxt",
+                "/%2e/a.txt",
+                "/private/%2e%2e/a.txt",
+                "/private%2fa.txt",
+                "/private//a.txt",
+                "/private/..//a.txt",
+                "/private/../a.txt",
+                "/a..txt",
+                "/a%20b.txt",
+                "/%61.txt",
+                "/%70rivate/a.txt",
+            ],
+        ),
+    ] {
+        let lines = format!(
+            "Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}\nSetEnvIf Request_URI {pattern} bad\n\
+             <Location />\nOrder allow,deny\nAllow from all\nDeny from env=bad\n</Location>\n"
+        );
+        let server = Server::with(&alone(&lines), &[]);
+        for (targets, status) in [(refused, "403"), (let_in, "200")] {
+            for target in targets {
+                let answer = ask(&server, target, "");
+                if answer.split(' ').nth(1) != Some(status) {
+                    wrong.push(format!("{pattern}: {target} is not {status}: {}", answer.lines().next().unwrap_or_default()));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn an_added_header_stands_beside_that_of_the_application() {
     // The path says which status, type and header the application answers with.

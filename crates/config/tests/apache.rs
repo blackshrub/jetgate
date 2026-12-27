@@ -623,6 +623,27 @@ fn a_rule_that_goes_by_a_variable_is_an_if() {
     }
 }
 
+/// Outside of sections Apache has not decoded and tidied the address yet. Only a pattern about that goes by the address as it was
+/// typed: for the usual ones the tidy address keeps out more.
+#[test]
+fn a_pattern_about_the_typing_goes_by_the_address_as_it_was_typed() {
+    let door = "Order allow,deny\nAllow from all\nDeny from env=bad\n</Location>";
+    let lines = format!("SetEnvIfNoCase Request_URI %2E bad\nSetEnvIf Request_URI ^/private bad\n<Location /x>\n{door}");
+    let (text, notes) = said("apache-typed", &site(&lines));
+    assert!(notes.is_empty(), "{notes:?}");
+    for part in [
+        "map {typed} from {uri} {\n    ~ ^/*(/[^?]*) {1}\n}\n",
+        "map {bad-2} from {typed} {\n    ~* %2E 1\n}\n",
+        "map {bad} from {asked} {\n    ~ ^/private 1\n    else {bad-2}\n}\n",
+        "    set {asked} {path}\n",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    // In a section Apache looks at the tidy one, whatever the pattern is.
+    let (text, _) = said("apache-typed-inside", &site(&format!("<Location /x>\nSetEnvIf Request_URI %2e bad\n{door}")));
+    assert!(text.contains("map {bad} from {asked} {\n    ~ %2e 1\n}\n") && !text.contains("{typed}"), "{text}");
+}
+
 #[test]
 fn rules_that_would_leave_a_folder_open_are_refused() {
     let cases = [
