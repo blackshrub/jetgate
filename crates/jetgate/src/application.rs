@@ -2,9 +2,11 @@
 pub mod check;
 pub mod health;
 pub mod queue;
+pub mod sticky;
 
 use crate::{
     clock,
+    known::Known,
     net::Address,
     numbers::{OfMember, Reason},
     runtime::{here, sleep},
@@ -13,7 +15,7 @@ use crate::{
 };
 use config::model::{self, Config, Pick};
 use health::Health;
-use queue::Queue;
+use queue::{Front, Queue};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
@@ -29,6 +31,7 @@ use std::{
     task::Poll,
     time::Duration,
 };
+use sticky::Sticky;
 
 /// The addresses that a name has at the moment.
 pub type Found = Arc<RwLock<Vec<SocketAddr>>>;
@@ -107,6 +110,8 @@ pub struct Group {
     turn: Cell<u64>,
     /// While all are at their limit, so many requests wait, for so long.
     queue: Option<(Arc<Queue>, usize, Duration)>,
+    /// How a visitor stays with one of them.
+    sticky: Option<Sticky>,
 }
 
 /// Why nobody gets a request.
@@ -215,6 +220,11 @@ impl Member {
     /// Whether requests may go there at all.
     fn is_wanted(&self) -> bool {
         !self.is_down && !self.health.is_paused()
+    }
+
+    /// Tells it from all others, in every worker.
+    fn id(&self) -> usize {
+        Arc::as_ptr(&self.health) as usize
     }
 
     /// Whether it may get one more request.
@@ -349,7 +359,7 @@ impl Drop for Busy {
         member.busy.store(member.busy.load(Relaxed).saturating_sub(1), Relaxed);
         if member.limit > 0 {
             member.health.give_place_back();
-            member.queue.iter().for_each(|queue| queue.call_first());
+            member.queue.iter().for_each(|queue| queue.call(member.id()));
         }
     }
 }
@@ -369,9 +379,10 @@ impl Group {
             }
             Rc::new(new)
         });
-        let members = members.collect();
+        let members: Vec<_> = members.collect();
         let queue = group.queue.map(|(most, time)| (Queue::of(&group.name), most, time));
-        Self { members, pick: group.pick.clone(), turn: Cell::new(0), queue }
+        let sticky = group.sticky.as_ref().map(|(name, time)| Sticky::new(name, *time, &members));
+        Self { members, pick: group.pick.clone(), turn: Cell::new(0), queue, sticky }
     }
 
     pub fn members(&self) -> &[Rc<Member>] {
@@ -398,13 +409,29 @@ impl Group {
         if let Pick::By(text) = &self.pick { Some(text) } else { None }
     }
 
-    /// Chooses who gets a request. `tried` has one bit for each that has failed with it.
-    pub fn choose(&self, key: &[u8], tried: u64) -> Result<(usize, Busy), Refused> {
+    /// Chooses who gets a request. `tried` has one bit for each that has failed with it, and `own` is the one where the visitor stays.
+    pub fn choose(&self, key: &[u8], tried: u64, own: Option<usize>) -> Result<(usize, Busy), Refused> {
         // Nobody overtakes those who wait.
-        if self.queue.as_ref().is_some_and(|(queue, ..)| queue.length() > 0) {
-            return Err(Refused::Full);
+        let line = self.queue.as_ref().filter(|(queue, ..)| queue.length() > 0);
+        let front = line.map_or_else(Front::default, |(queue, ..)| queue.front());
+        if let Some(own) = own.filter(|&own| self.answers_its_own(own, tried)) {
+            if front.leaves(Some(self.members[own].id()))
+                && let Some(chosen) = self.take(own)
+            {
+                return Ok(chosen);
+            }
+            if self.queue.is_some() {
+                return Err(Refused::Full);
+            }
         }
-        self.look(key, tried)
+        if front.leaves(None) { self.look_behind(&front, key, tried) } else { Err(Refused::Full) }
+    }
+
+    /// Looks for one that nobody in front waits for.
+    fn look_behind(&self, front: &Front, key: &[u8], tried: u64) -> Result<(usize, Busy), Refused> {
+        let wanted = self.members.iter().take(64).enumerate().filter(|(_, member)| front.wants(member.id()));
+        let wanted = wanted.fold(0, |all, (n, _)| all | 1 << n);
+        self.look(key, tried | wanted).map_err(|why| if wanted > 0 { Refused::Full } else { why })
     }
 
     fn look(&self, key: &[u8], tried: u64) -> Result<(usize, Busy), Refused> {
@@ -476,6 +503,11 @@ impl Group {
             }
         }
     }
+}
+
+/// The group with a name that an application stands for.
+fn group_of<'k>(known: &'k Known, app: &model::App) -> Option<&'k Group> {
+    if let model::To::Group(number) = &app.to { known.setup.groups.get(*number).map(|group| &**group) } else { None }
 }
 
 /// The group for an address that is only known now, as `host:port` or `unix:/path`. The rest is the path behind it.

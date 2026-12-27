@@ -91,6 +91,35 @@ shop.example.com {
 - Whoever closes the page makes room for the next one.
 - A `backup` gets requests when all others are at their limit.
 
+## A visitor stays with one of them
+
+Some applications keep a basket or a half finished upload in their own memory. Each visitor then has to come back to the same one:
+
+```jetgate
+group shop {
+  10.0.0.5:8080
+  10.0.0.6:8080
+  sticky shop-server 1h
+}
+
+shop.example.com {
+  app shop
+}
+```
+
+- Whoever is new goes where `pick` says, and gets a cookie named `shop-server` with the answer. It lasts for 1 hour, and then the visitor
+  is new again. Without a time, it ends with the browser.
+- The cookie holds a hash, and only your server has the key to it, so nobody can find out an address with it. The key is in
+  `/var/lib/jetgate/sticky.key`, so visitors stay after a restart as well.
+- The application does not get this cookie, and scripts in the page cannot read it.
+- An application that is paused still answers its own visitors, and new ones go elsewhere.
+- If one fails, or is no longer in the group, its visitors go to another one and get a new cookie.
+- If one is at its `limit`, its visitors wait for it as long as `queue` allows, and then go to another one. Without `queue` they do that
+  at once. They keep their cookie, so the next request goes to their own one again.
+- An answer that others may get too comes without the cookie: one for the `cache`, or one with `cache-control: public`.
+- Two groups behind one name need two names for their cookies.
+- With `tcp://` nobody reads a cookie. Write `pick by {client}` there.
+
 ## A new version of your application
 
 Run the new one next to the old one, with both in the group. Then say who gets the requests:
@@ -217,6 +246,7 @@ In a group:
 | `10.0.0.5:8080 failures 3 pause 30s` | How many failures in a row it takes, and how long it is left alone then. | `failures 1 pause 10s` |
 | `10.0.0.5:8080 limit 100` | [So many requests at a time](#no-more-than-it-can-do) at most. | any number |
 | `queue 50 10s` | So many requests wait while all are at their limit, and for how long. | nobody waits |
+| `sticky shop-server 1h` | A visitor stays with the one that answered first. The cookie has this name, and lasts so long. | no cookie; without a time it ends with the browser |
 | `pick least-busy` | Who gets the next request: also `turns`, `random`, and `by` with a value. | `turns` |
 | `keep 64 60s` | So many connections stay open for each worker, for so long. | `keep 64 60s` |
 | `check /health every 2s` | How jetgate finds out [who is well](#who-is-well). | requests find out |

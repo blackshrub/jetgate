@@ -286,9 +286,9 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Sock
     }
     let mut tried = 0;
     for _ in 0..group.members().len() {
-        let mut chosen = group.choose(&key, tried);
+        let mut chosen = group.choose(&key, tried, None);
         if matches!(chosen, Err(Refused::Full)) {
-            chosen = group.wait(&key, tried).await;
+            chosen = group.wait(&key, tried, None).await;
             if chosen.is_err() {
                 complain(stream, &group.members()[0].name, "it has as many connections as its limit allows, as has everybody in its group");
             }
