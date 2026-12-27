@@ -102,6 +102,12 @@ impl Folder {
         assert!(problems.is_empty(), "{place}: {line}: {problems:?}");
     }
 
+    /// Loads one line in a site whose connections are sent on.
+    fn check_line_of_stream(&self, place: &str, line: &str) {
+        let problems = self.problems("jetgate", &format!("tcp://:3306 {{\napp 10.0.0.5:3306\n{line}\n}}\n"));
+        assert!(problems.is_empty(), "{place}: {line}: {problems:?}");
+    }
+
     /// Loads one line, at the top of a configuration or in a site.
     fn check_line(&self, place: &str, line: &str) {
         // Without the OWASP rules, it is much quicker.
@@ -163,14 +169,15 @@ fn every_line_in_a_table_works() {
             };
             let first = row.split(" | ").next().unwrap();
             let title = *title.get_or_insert(first);
-            for code in codes(first).into_iter().filter(|_| matches!(title, "Line" | "In its block")) {
-                all.push((format!("{page}:{}", number + 1), code, title == "Line"));
+            for code in codes(first).into_iter().filter(|_| matches!(title, "Line" | "In its block" | "In such a site")) {
+                all.push((format!("{page}:{}", number + 1), code, title));
             }
         }
     }
-    side_by_side(&all, |(place, line, is_of_site)| match is_of_site {
-        true => folder.check_line(place, line),
-        false => folder.check_line_of_group(place, line),
+    side_by_side(&all, |(place, line, title)| match *title {
+        "Line" => folder.check_line(place, line),
+        "In its block" => folder.check_line_of_group(place, line),
+        _ => folder.check_line_of_stream(place, line),
     });
     assert!(all.len() > 30, "{} lines", all.len());
 }

@@ -5,9 +5,14 @@ mod common;
 use common::{authority::*, *};
 use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
+    fs,
     io::{self, ErrorKind, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, net::UnixListener},
+    },
+    path::Path,
     process,
     sync::{
         Arc,
@@ -41,6 +46,16 @@ fn nobody() -> SocketAddr {
         let port = 61_000 + (process::id() as u16 % 40 * 100 + NEXT.fetch_add(1, Relaxed)) % 4_000;
         if TcpListener::bind(("0.0.0.0", port)).is_ok() {
             return SocketAddr::from(([127, 0, 0, 1], port));
+        }
+    }
+}
+
+/// The same in IPv6, where somebody else may have the port.
+fn nobody_in_ipv6() -> SocketAddr {
+    loop {
+        let address = SocketAddr::from((Ipv6Addr::LOCALHOST, nobody().port()));
+        if TcpListener::bind(address).is_ok() {
+            return address;
         }
     }
 }
@@ -314,6 +329,47 @@ fn the_application_hears_who_the_visitor_is() {
         let front = Server::begin(&config, &[], has_ring);
         let all = [&b"PROXY TCP4 192.0.2.7 198.51.100.1 50007 443\r\n"[..], &greeting("site.test")].concat();
         assert!(exchange(front.connect(), &all).unwrap() == all);
+    });
+}
+
+#[test]
+fn visitors_may_come_over_ipv6() {
+    both(|has_ring| {
+        let (say, hear) = mpsc::channel();
+        let back = behind(move |stream| say.send(io::copy(&mut &stream, &mut &stream).map_err(|e| e.kind())).unwrap());
+        let address = nobody_in_ipv6();
+        let lines = format!("listen {address}\n app {back}\n app-proxy v1\n log streams.log");
+        let front = Server::begin(&format!("tcp://:{} {{\n {lines}\n}}\n", address.port()), &[], has_ring);
+        let stream = visit(address);
+        let all = format!("PROXY TCP6 ::1 ::1 {} {}\r\nhello", stream.local_addr().unwrap().port(), address.port());
+        assert_eq!(String::from_utf8(exchange(stream, b"hello").unwrap()).unwrap(), all);
+        // Others who test on this machine may have come to the same port.
+        let mut results = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(10)).ok());
+        assert!(results.any(|result| result == Ok(all.len() as u64)));
+        has(&front.written("streams.log", "end="), &["::1 - - [", &format!("] \"-\" {back} in=5 out={} ", all.len()), " end=visitor\n"]);
+    });
+}
+
+#[test]
+fn an_application_may_have_a_local_socket() {
+    both(|has_ring| {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tcp-{}-{has_ring}.sock", process::id()));
+        let _ = fs::remove_file(&path);
+        let (listener, (say, hear)) = (UnixListener::bind(&path).unwrap(), mpsc::channel());
+        // The server may run as another user than the test.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming().map(Result::unwrap) {
+                say.send(io::copy(&mut &stream, &mut &stream).map_err(|e| e.kind())).unwrap();
+            }
+        });
+        let back = format!("unix:{}", path.display());
+        let (front, address) = for_all(&format!("app {back}\n log streams.log"), has_ring);
+        assert_eq!(exchange(visit(address), b"hello").unwrap(), b"hello");
+        let mut results = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(10)).ok());
+        assert!(results.any(|result| result == Ok(5)));
+        has(&front.written("streams.log", "end="), &["127.0.0.1 - - [", &format!("] \"-\" {back} in=5 out=5 "), " end=visitor\n"]);
+        fs::remove_file(&path).unwrap();
     });
 }
 
