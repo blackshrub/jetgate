@@ -6,7 +6,9 @@ use crate::{
     commands::{Place, Start},
     control::{self, Call, Control},
     doors::{Door, Doors},
-    epoll, fail,
+    epoll,
+    exchange::purge,
+    fail,
     handover::{self, Gift, Line, Older, Program},
     log::{self, Log},
     memory, net,
@@ -424,6 +426,7 @@ impl Keeper {
             "reload" => self.reload(),
             "reopen" => self.reopen(),
             "status" => Ok(self.status()),
+            word if word.starts_with("purge ") => Ok(purge::by_name(&self.live.stores, word["purge ".len()..].trim())),
             "restart" => return self.restart(call),
             word @ ("stop" | "quit") => {
                 let is_soon = word == "stop";

@@ -399,6 +399,12 @@ const NOT_NEEDED: &[&str] = &[
     "brotli_comp_level",
     "brotli_min_length",
     "brotli_window",
+    "cache_purge_background_queue",
+    "cache_purge_batch_size",
+    "cache_purge_queue_size",
+    "cache_purge_response_type",
+    "cache_purge_throttle_ms",
+    "cache_purge_vary_aware",
     "charset_types",
     "chunked_transfer_encoding",
     "client_body_buffer_size",
@@ -589,7 +595,6 @@ const NOT_NEEDED_THERE: &[&str] = &[
     "http_version",
     "limit_rate",
     "max_temp_file_size",
-    "pass_header",
     "request_buffering",
     "request_dynamic",
     "send_lowat",
@@ -653,7 +658,6 @@ const MISSING: &[(&str, &str)] = &[
 /// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
 const MISSING_THERE: &[(&str, &str)] = &[
     ("bind", "the address that connections go out from cannot be chosen"),
-    ("cache_purge", "one page cannot be taken out of the cache yet"),
     ("cookie_domain", "cookies of the application are not changed yet"),
     ("cookie_flags", "cookies of the application are not changed yet"),
     ("cookie_path", "cookies of the application are not changed yet"),
@@ -859,10 +863,17 @@ struct Translator<'a> {
     own: HashMap<String, String>,
     /// Those that a table makes. A `set` in a server may give them another value there.
     of_maps: HashSet<String>,
+    /// Somebody takes pages out of a cache and has to know their keys.
+    has_purge: bool,
+    /// These lines stand in a file of ours, where an application gets the usual headers without a line.
+    is_piece: bool,
     first_by_chance: Vec<At>,
     /// The names of the server that is read now.
     names: Vec<String>,
 }
+
+/// Lines about what an application is told.
+const SET_HEADERS: [&str; 2] = ["proxy_set_header", "grpc_set_header"];
 
 /// What `daemon on` asks for, and what happens instead.
 pub const STAYS: &str = "\"daemon on\" does nothing: jetgate stays in the foreground. In a service of systemd, write Type=notify";
@@ -951,6 +962,10 @@ impl<'a> Translator<'a> {
                 "limit_req_zone" | "limit_conn_zone" => {
                     let name = option(line, "zone").and_then(|zone| zone.split(':').next());
                     self.zones.extend(name.map(|name| (name.to_owned(), line)));
+                    None
+                }
+                name if name.ends_with("_cache_purge") => {
+                    self.has_purge = true;
                     None
                 }
                 _ => None,
@@ -1247,8 +1262,9 @@ impl<'a> Translator<'a> {
             let (Some(first), Some(to)) = (line.words.first(), line.words.get(1)) else { continue };
             let to = self.fill(to);
             let key = &*first.text;
+            let is_else = key == "default" && !first.quoted;
             let mut texts = match key.strip_prefix('~') {
-                _ if key == "default" && !first.quoted => vec!["else".to_owned()],
+                _ if is_else => vec!["else".to_owned()],
                 Some(_) => vec![self.regex(first).text],
                 None => vec![key.strip_prefix('\\').unwrap_or(key).to_owned()],
             };
@@ -1257,7 +1273,7 @@ impl<'a> Translator<'a> {
             }
             let before = lines.len();
             for text in texts {
-                let is_word = matches!(&*text, "else") && key != "default";
+                let is_word = !is_else && !key.starts_with('~') && (matches!(&*text, "else" | "default") || text.starts_with(['~', '=']));
                 lines.push(Line { words: vec![Word { quoted: is_word, ..word(first, text) }, to.clone()], ..Line::default() });
             }
             Self::keep_remarks(line, before, &mut lines);
@@ -1329,11 +1345,11 @@ pub fn in_our_words(line: &Line) -> Option<String> {
     let mut translator = Translator::default();
     let lines = [line.clone()];
     translator.learn(&lines);
-    let mut translator = Translator { own: std::mem::take(&mut translator.own), ..Translator::default() };
+    let mut translator = Translator { own: std::mem::take(&mut translator.own), is_piece: true, ..Translator::default() };
     let level = Level { up: None, lines: &lines };
     let mut out = Vec::new();
     match line.name() {
-        "location" => translator.locations(&level, &mut out),
+        "location" => translator.locations(&level, &Reach::Site, &mut out),
         "server" => translator.servers(&level, &mut out),
         name => {
             translator.settings(&level, &Reach::Named, &mut out);
@@ -1592,12 +1608,19 @@ impl Translator<'_> {
                     match rest {
                         "pass" | "param" if family != "uwsgi_" && family != "scgi_" && family != "grpc_" => {}
                         "set_header" if once("app-header") => self.app_headers(level, line, out),
-                        "hide_header" if once("hide") => {
-                            if level.has_above(&[name]) {
+                        "hide_header" | "pass_header" if once("hide") => {
+                            let [hidden, shown] = [key("hide_header"), key("pass_header")];
+                            if level.has_above(&[&hidden, &shown]) {
                                 out.push(make(line, "hide", vec![own("none")]));
                             }
-                            let words = level.here(&[name]).iter().filter_map(|line| line.words.get(1).cloned()).collect();
-                            out.push(make(line, "hide", words));
+                            let names = |name: &str| level.list(&[name]).into_iter().filter_map(|line| line.words.get(1).cloned());
+                            // The others are shown anyway.
+                            let is_hidden = |name: &Word| crate::model::USUALLY_HIDDEN.contains(&&*name.text.to_ascii_lowercase());
+                            let shown = names(&shown).filter(is_hidden).map(|name| word(&name, format!("-{}", name.text)));
+                            let words: Vec<Word> = names(&hidden).chain(shown).collect();
+                            if !words.is_empty() {
+                                out.push(make(line, "hide", words));
+                            }
                         }
                         "redirect" if once("app-redirect") => {
                             if level.has_above(&[name]) {
@@ -1652,6 +1675,9 @@ impl Translator<'_> {
                         "read_timeout" => out.push(make(line, "timeout", vec![own("answer"), first.clone()])),
                         "intercept_errors" => out.push(make(line, "errors-from-app", vec![first.clone()])),
                         "cache" | "cache_valid" if once("cache") => self.cache(level, line, family, out),
+                        "cache_purge" if !is_key(line) => self.purge(level, line, out),
+                        // That is what the block answers.
+                        "cache_purge" => {}
                         "cache_key" => {
                             let key = self.fill(first);
                             out.push(make(line, "cache-key", vec![key]));
@@ -1908,25 +1934,70 @@ impl Translator<'_> {
             words.extend(line.words[1..].iter().cloned());
         }
         out.push(make(line, "cache", words));
+        if self.has_purge && level.one(&key("cache_key")).is_none() {
+            // Whoever wants to take a page out writes the key that nginx makes by itself.
+            let usual = self.fill(&word(zone, "$scheme$proxy_host$request_uri"));
+            out.push(make(line, "cache-key", vec![usual]));
+        }
     }
 
-    /// Headers for the application. Those that everybody writes are there without a line.
+    /// Who may take pages out of the cache: `on`, a method, or a condition, and the addresses behind `from`.
+    fn purge(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        let words = &line.words[1..];
+        let Some(first) = words.first() else { return };
+        let own = |text: &str| word(first, text);
+        if first.text == "off" {
+            return out.push(make(line, "cache-purge", vec![own("off")]));
+        }
+        if first.text.contains('$') {
+            let mut all = vec![own("if")];
+            all.extend(self.fills(words));
+            return out.push(make(line, "cache-purge", all));
+        }
+        if !matches!(&*first.text, "on" | "PURGE") {
+            let text = format!("jetgate takes pages out for the method PURGE, and not for {}", first.text);
+            return self.wrong(first.at, text, Fix::Here("PURGE".to_owned()));
+        }
+        if let Some(all) = words.iter().find(|word| word.text == "purge_all") {
+            let fix = Fix::Do("Leave it out, and ask with PURGE for the address /* to empty the cache of a site.".to_owned());
+            return self.wrong(all.at, "jetgate takes out only what a request names", fix);
+        }
+        let addresses = words.iter().skip_while(|word| word.text != "from").skip(1);
+        let mut all = vec![own("from")];
+        all.extend(addresses.cloned());
+        if all.len() == 1 {
+            all.push(own("all"));
+        }
+        all.extend([own("or"), own(missing(level))]);
+        out.push(make(line, "cache-purge", all));
+    }
+
+    /// Headers for the application. If all are there that every application gets, they need no line.
     fn app_headers(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
-        let names = ["proxy_set_header", "grpc_set_header"];
-        let lines = level.here(&names);
-        let find = |name: &str| lines.iter().find(|line| line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case(name)));
-        let host = find("Host").and_then(|line| line.words.get(2)).map_or("$proxy_host", |word| &word.text);
-        // An application that is told who the visitor is belongs to this server. Others get only what is written.
-        let is_ours = host.contains("$host") || host.contains("$http_host") || find("X-Forwarded-For").is_some();
-        if !is_ours || level.has_above(&names) {
-            out.push(make(first, "app-header", vec![word(&first.words[0], if is_ours { "default" } else { "none" })]));
+        let lines = level.here(&SET_HEADERS);
+        let has = |name: &str| lines.iter().any(|line| line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case(name)));
+        let here = &first.words[0];
+        // Whoever writes these three wants what every application gets here. Others get only what is written.
+        let is_ours = self.is_piece || ["Host", "X-Forwarded-For", "X-Forwarded-Proto"].iter().all(|name| has(name));
+        let has_other = level.up.is_some_and(|up| up.all().any(|up| !up.here(&[SET_HEADERS[0], SET_HEADERS[1], "proxy_pass"]).is_empty()));
+        if !is_ours {
+            out.push(make(first, "app-header", vec![word(here, "none")]));
+        } else if has_other && !self.is_piece {
+            out.push(make(first, "app-header", vec![word(here, "default")]));
+        }
+        if !has("Host") && !self.is_piece {
+            out.push(make(first, "app-header", vec![word(here, "Host"), word(here, "{app}")]));
         }
         for line in lines {
             let (Some(name), Some(value)) = (line.words.get(1), line.words.get(2)) else { continue };
             let is_usual = match (&*name.text.to_ascii_lowercase(), &*value.text) {
                 // These belong to the connection, or are never passed on.
                 ("connection" | "upgrade" | "proxy" | "early-data", _) => true,
-                ("host", "$proxy_host") => !is_ours,
+                ("host", "$host" | "$http_host") if !is_ours => {
+                    // It is passed on as it came, which needs no work.
+                    out.push(make(line, "app-header", vec![name.clone(), word(value, "{header.host}")]));
+                    true
+                }
                 ("host" | "x-forwarded-host", "$host" | "$http_host") => is_ours,
                 ("x-forwarded-for", "$proxy_add_x_forwarded_for") | ("x-forwarded-proto", "$scheme") => is_ours,
                 _ => false,
@@ -2083,6 +2154,17 @@ impl Translator<'_> {
 /// Lines that say who answers.
 const ANSWERS: &[&str] = &["return", "proxy_pass", "fastcgi_pass", "stub_status", "api", "prometheus"];
 
+/// Whether a line about taking pages out names a zone and a key. Then it is an answer, and not something about other answers.
+fn is_key(line: &Line) -> bool {
+    let words = &line.words[1..];
+    words.len() > 1 && !words[0].text.contains('$') && !words[1..].iter().any(|word| word.text == "from") && words[0].text != "on"
+}
+
+/// The number for a page that is not there.
+fn missing(level: &Level) -> &'static str {
+    if level.word("cache_purge_legacy_status").is_some_and(|word| word.text == "off") { "404" } else { "412" }
+}
+
 /// Who may come in on this level.
 fn access(level: &Level) -> Vec<Line> {
     let lines = level.here(&["allow", "deny"]);
@@ -2098,6 +2180,7 @@ fn access(level: &Level) -> Vec<Line> {
 /// Lines that were read together with another one.
 fn is_done_with(name: &str) -> bool {
     [
+        "cache_purge_legacy_status",
         "add_header",
         "error_page",
         "gzip",
@@ -2123,6 +2206,7 @@ fn is_done_with(name: &str) -> bool {
         "access_log",
         "set_header",
         "hide_header",
+        "pass_header",
         "redirect",
         "next_upstream",
         "next_upstream_tries",
@@ -2374,7 +2458,7 @@ impl Translator<'_> {
         self.answer(&level, line, &Reach::Site, &mut lines);
         // A server that always answers by itself never looks at its locations.
         if level.here(&["return"]).is_empty() {
-            self.locations(&level, &mut lines);
+            self.locations(&level, &Reach::Site, &mut lines);
         } else if let Some(line) = level.here(&["location"]).first() {
             self.note(line.at(), "nobody gets here, because the server has a \"return\" for everything");
         }
@@ -2455,7 +2539,7 @@ impl Translator<'_> {
         }
     }
 
-    fn locations(&mut self, level: &Level, out: &mut Vec<Line>) {
+    fn locations(&mut self, level: &Level, around: &Reach, out: &mut Vec<Line>) {
         for line in level.here(&["location"]) {
             if is_challenge(line) {
                 self.note(line.at(), "certificates come by themselves, so this path is not needed");
@@ -2496,12 +2580,17 @@ impl Translator<'_> {
                     continue;
                 }
             };
+            if *around == Reach::Pattern && reach != Reach::Pattern {
+                let text = "nginx never looks into this block, because the one around it is a pattern. It is left out here too";
+                self.note(line.at(), text);
+                continue;
+            }
             let below = level.below(line.block.as_deref().unwrap_or_default());
             let mut lines = Vec::new();
             self.settings(&below, &reach, &mut lines);
             self.steps(&below, &mut lines);
             self.answer(&below, line, &reach, &mut lines);
-            self.locations(&below, &mut lines);
+            self.locations(&below, &reach, &mut lines);
             out.push(Line { words, block: Some(lines), remarks: line.remarks.clone() });
         }
     }
@@ -2514,7 +2603,8 @@ impl Translator<'_> {
         let folder = here_is("alias").or_else(|| here_is("root"));
         let has_app = level.up.is_some_and(|up| up.all().any(|up| ANSWERS.iter().any(|name| !up.here(&[name]).is_empty())));
         let is_site = *reach == Reach::Site;
-        let answers = ANSWERS.iter().find_map(|name| here_is(name));
+        let purges = FAMILIES.iter().find_map(|family| here_is(&format!("{family}cache_purge"))).filter(|line| is_key(line));
+        let answers = here_is("return").or(purges).or_else(|| ANSWERS.iter().find_map(|name| here_is(name)));
         if let Some(line) = folder.or_else(|| level.one("root").filter(|_| is_site || has_app && answers.is_none())) {
             let Some(to) = line.words.get(1) else { return };
             let mut to = self.fill(to);
@@ -2550,6 +2640,14 @@ impl Translator<'_> {
             return;
         };
         match line.name() {
+            name if name.ends_with("_cache_purge") => {
+                let mut key = self.fill(&line.words[2]);
+                if line.words.get(3).is_some_and(|word| word.text == "purge_all") {
+                    key.text = "*".to_owned();
+                }
+                let words = vec![line.words[1].clone(), key, word(here, "or"), word(here, missing(level))];
+                out.push(make(line, "purge", words));
+            }
             "return" if line.words.len() > 1 => {
                 // nginx answers here before it asks who somebody is.
                 if *reach != Reach::If {
@@ -2589,6 +2687,11 @@ impl Translator<'_> {
                     }
                 }
                 out.push(make(line, "app", vec![to]));
+                if level.list(&SET_HEADERS).is_empty() && !self.is_piece {
+                    // nginx tells the application nothing about the visitor, and calls it by its own name.
+                    out.push(make(line, "app-header", vec![word(here, "none")]));
+                    out.push(make(line, "app-header", vec![word(here, "Host"), word(here, "{app}")]));
+                }
             }
             "fastcgi_pass" => self.php(level, line, out),
             _ => out.push(make(line, "metrics", if line.name() == "stub_status" { vec![word(here, "short")] } else { Vec::new() })),
@@ -2710,6 +2813,7 @@ mod tests {
                 location /api/ {
                     proxy_set_header Host $host;
                     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                    proxy_set_header X-Forwarded-Proto $scheme;
                     proxy_set_header Upgrade $http_upgrade;
                     proxy_pass http://127.0.0.1:3000/;
                 }
@@ -2795,7 +2899,7 @@ mod tests {
             r#"
             upstream shop { least_conn; server 10.0.0.5:8080 weight=3 max_fails=2 fail_timeout=10s; server 10.0.0.6; keepalive 32; }
             map $http_user_agent $mobile { default 0; ~*(android|iphone) 1; }
-            map $host $client { default a; .example.org b; }
+            map $host $client { default a; .example.org b; \default c; "\~x" d; =e f; "~*a \"b" g; '~ c' h; }
             geo $inner { default 0; 10.0.0.0/8 1; }
             limit_req_zone $binary_remote_addr zone=each:10m rate=10r/s;
             limit_conn_zone $server_name zone=all:10m;
@@ -2822,6 +2926,11 @@ mod tests {
             "limit 100 connections per {site} as all",
             "limit-status 503",
             "map {client_} from {host}",
+            "\"default\" c",
+            "\"~x\" d",
+            "\"=e\" f",
+            r#"~* "a \"b" g"#,
+            "~ \" c\" h",
             "app-header X-Client {client_}",
             "by address",
             "app shop",
@@ -2829,6 +2938,10 @@ mod tests {
             assert!(new.contains(line), "{line}\n{new}");
         }
         assert_eq!(config.groups.len(), 1);
+        let map = config.maps.iter().find(|map| map.name == "client_").unwrap();
+        let mut exact: Vec<_> = map.exact.keys().map(|key| String::from_utf8_lossy(key)).collect();
+        exact.sort();
+        assert_eq!((map.patterns.len(), exact.join(" ")), (2, ".example.org =e default ~x".to_owned()));
     }
 
     #[test]
@@ -2899,6 +3012,30 @@ mod tests {
             }
         }
         assert_eq!(unknown, Vec::<&str>::new());
+    }
+
+    #[test]
+    fn a_block_that_nginx_never_reaches_is_left_out() {
+        let file = r"server { server_name x.test; location ~ ^/in/ { location /in/a/ { } location = /in/b { } location ~ c$ { } } }";
+        let (new, _) = good(file);
+        assert!(new.contains("~ ^/in/") && new.contains("~ c$") && !new.contains("/in/a") && !new.contains("/in/b"), "{new}");
+        assert_eq!(say(file).2.iter().filter(|text| text.contains("nginx never looks into this block")).count(), 2);
+    }
+
+    #[test]
+    fn headers_of_an_application_are_hidden_as_nginx_does_it() {
+        let hidden = |lines: &str, more: &str| {
+            let file = format!("server {{ server_name x.test; {lines} location / {{ {more} proxy_pass http://127.0.0.1:1; }} }}");
+            let mut hidden = good(&file).1.sites[0].find(b"/").settings.hidden.clone();
+            hidden.retain(|name| !name.starts_with("x-accel-") && name != "x-pad");
+            hidden.sort();
+            hidden.join(" ")
+        };
+        assert_eq!(hidden("", ""), "server");
+        assert_eq!(hidden("proxy_hide_header X-A;", ""), "server x-a");
+        assert_eq!(hidden("proxy_hide_header X-A;", "proxy_hide_header X-B;"), "server x-b");
+        assert_eq!(hidden("proxy_hide_header X-A;", "proxy_pass_header Server; proxy_pass_header X-C;"), "x-a");
+        assert_eq!(hidden("proxy_pass_header Server;", "proxy_pass_header Date;"), "server");
     }
 
     #[test]

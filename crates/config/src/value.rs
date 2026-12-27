@@ -74,7 +74,7 @@ values! {
     "time.unix" TimeUnix "Seconds since 1970, with thousandths.",
     "connection" Connection "The number of the connection.",
     "connection.requests" ConnectionRequests "How many requests came on it.",
-    "app" App "The address of the application as it was written.",
+    "app" App "The application as the block names it: an address, or a group.",
     "app.port" AppPort "Its port.",
     "app.address" AppAddress "The address that the request was sent to.",
     "app.status" AppStatus "The number of the application's answer.",
@@ -197,6 +197,11 @@ impl Text {
 
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    /// Whether it fills in what the groups of a pattern have found.
+    pub fn has_parts(&self) -> bool {
+        self.values().any(|value| matches!(value, Value::Group(_)))
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> {

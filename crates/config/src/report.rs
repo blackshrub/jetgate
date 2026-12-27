@@ -392,6 +392,7 @@ fn describe(config: &Config, area: &Area) -> String {
             _ => format!("answers {}", respond.status),
         },
         Answer::Metrics { .. } => "metrics".to_owned(),
+        Answer::Purge(what) => format!("takes pages out of the cache-store {}", config.caches[what.store].name),
     }
 }
 

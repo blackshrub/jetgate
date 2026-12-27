@@ -44,6 +44,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ),
     ("respond", Anywhere, "respond 404 \"Nothing here\"\nrespond 204", "Answers with a number, and a text if there is one."),
     ("metrics", Anywhere, "metrics\nmetrics short", "Answers with the numbers of the server."),
+    (
+        "purge",
+        Anywhere,
+        "purge default {header.x-key}\npurge default {scheme}://{host}/{1} or 404",
+        "Takes the page with this key out of a cache-store, or with * at its end all whose keys begin so.",
+    ),
     // Files.
     ("index", Anywhere, "index index.html\nindex index.html index.htm", "The file that stands for a folder."),
     (
@@ -131,7 +137,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "app-header X-Real-IP {client}\napp-header -Accept-Encoding",
         "Sets a header that the application gets. With - it is removed. Host and X-Forwarded-For are always there.",
     ),
-    ("hide", Anywhere, "hide X-Powered-By", "Leaves out a header of the application."),
+    (
+        "hide",
+        Anywhere,
+        "hide X-Powered-By\nhide -Server",
+        "Leaves out headers of the application. Server and X-Accel-... are left out without a line, unless a - stands before the name.",
+    ),
     (
         "app-redirect",
         Anywhere,
@@ -176,6 +187,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("cache-together", Anywhere, "cache-together 5s", "Lets those who want the same wait for one of them."),
     ("cache-ignore", Anywhere, "cache-ignore Set-Cookie", "Headers of the application that the cache does not listen to."),
     ("cache-uses", Anywhere, "cache-uses 2", "Keeps an answer only once it was asked for so often."),
+    (
+        "cache-purge",
+        Anywhere,
+        "cache-purge\ncache-purge from private 203.0.113.7\ncache-purge off",
+        "Lets these addresses take pages out of the cache with the method PURGE. Without an address, only this machine may.",
+    ),
     (
         "log",
         Anywhere,

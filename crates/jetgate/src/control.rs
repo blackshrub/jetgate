@@ -18,6 +18,9 @@ const NAME: &str = "jetgate/";
 /// How long the other side may take for a line.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// The longest line, which may name a page.
+const LONGEST: u64 = 100_000;
+
 /// What a command says to find out which server this is.
 pub const WHO: &str = "who";
 
@@ -58,7 +61,7 @@ impl Control {
                 stream.set_read_timeout(Some(PATIENCE))?;
                 stream.set_write_timeout(Some(PATIENCE))?;
                 let mut word = String::new();
-                BufReader::new(&stream).take(100).read_line(&mut word)?;
+                BufReader::new(&stream).take(LONGEST).read_line(&mut word)?;
                 Ok(word.trim().to_owned())
             };
             if !rights::other_end(&stream).is_ok_and(|who| who.uid == 0 || rights::is_own(who.uid)) {

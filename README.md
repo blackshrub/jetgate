@@ -397,8 +397,8 @@ Groups of applications over TCP or local sockets, with weights and a second try 
 the cache and the rules in front of it. [Another server in front](docs/behind.md) that says with the PROXY protocol who comes.
 [A login](docs/access.md) in front of any application, with Authelia, authentik, oauth2-proxy or your own, and
 [a copy of every request](docs/copy.md) for the version that you want to try next.
-[A cache](docs/cache.md) that asks your application once however many visitors come, and shows the last good page when the application
-is down. Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
+[A cache](docs/cache.md) that asks your application once however many visitors come, shows the last good page when the application
+is down, and lets go of a page the moment you say so. Uploads, redirects, rewrites, error pages, headers, logs in your format. Limits on requests, connections, sizes and time,
 and access by address. The complete OWASP rules with your exceptions, before your application sees a byte. `jetgate check` for the
 configuration, before you start it. [Changes and new versions](docs/running.md) while everybody stays connected, over HTTP/3 too: a
 mistake changes nothing, and if a new version falls over, the one before takes its place back by itself.

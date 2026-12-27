@@ -93,14 +93,10 @@ pub fn store<'s>(known: &Known<'s>) -> Option<&'s Store> {
     Some(known.setup.store(*number).0)
 }
 
-/// What tells a page from all others.
-fn key(known: &Known, app: &App) -> Text {
+/// The address of a page, always written in the same way.
+pub fn address(known: &Known) -> Text {
     let mut key = Text::new();
-    if let Some(text) = &known.area.settings.cache.key {
-        known.fill(text, &mut key);
-        return key;
-    }
-    let (scheme, port) = if known.visitor.secure.is_some() { ("https://", &b":443"[..]) } else { ("http://", &b":80"[..]) };
+    let (scheme, port) = if known.is_secure() { ("https://", &b":443"[..]) } else { ("http://", &b":80"[..]) };
     key.extend_from_slice(scheme.as_bytes());
     let host = known.header(b"host").next().filter(|host| !host.is_empty());
     key.extend_from_slice(host.unwrap_or_else(|| known.site.names.first().map_or(b"", |name| bare(name.as_bytes()))));
@@ -110,6 +106,17 @@ fn key(known: &Known, app: &App) -> Text {
         key.truncate(length);
     }
     key.extend_from_slice(known.target());
+    key
+}
+
+/// What tells a page from all others.
+pub fn key(known: &Known, app: &App) -> Text {
+    if let Some(text) = &known.area.settings.cache.key {
+        let mut key = Text::new();
+        known.fill(text, &mut key);
+        return key;
+    }
+    let mut key = address(known);
     key.push(b'\n');
     // Another application has another answer, and so has the same one for another path.
     match &app.to {

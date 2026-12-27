@@ -4,12 +4,15 @@ use crate::{
     known::{Known, clean, encode},
 };
 use config::{
-    model::{Access, Answer, App, Area, Ask, Beside, Kind, NewPath, NewStatus, Otherwise, Respond, Settings, Step, Test, Then, To},
+    model::{
+        Access, Answer, App, Area, Ask, Beside, Kind, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut, Test, Then, To,
+    },
+    pattern::Pattern,
     value::{Piece, Text, Value},
 };
 use std::{
     io::Write,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     ptr,
     rc::Rc,
     sync::Arc,
@@ -32,6 +35,8 @@ pub enum Next<'s> {
     Move(u16, Vec<u8>),
     /// Somebody else has to say first whether it may pass.
     Ask(&'s Ask),
+    /// Pages have to leave a cache.
+    Purge(&'s TakeOut),
     /// An error, for which there may be a page.
     Refuse(u16),
     /// The connection ends without a word.
@@ -54,19 +59,26 @@ enum Turn<'s> {
 pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> {
     let site = known.site;
     believe(known, &site.area.settings);
-    if let Some(port) = https {
+    if !site.patterns.is_empty() {
+        let mut host = Vec::new();
+        known.value(&Value::Host, &mut host);
+        site.patterns.iter().any(|pattern| known.fits(pattern, &host));
+    }
+    let moved = https.map(|port| {
         let mut to = b"https://".to_vec();
         known.value(&Value::Host, &mut to);
         if port != 443 {
             let _ = write!(to, ":{port}");
         }
         to.extend_from_slice(known.target());
-        return Some(Next::Move(if known.is_safe() { 301 } else { 308 }, to));
+        Next::Move(if known.is_safe() { 301 } else { 308 }, to)
+    });
+    if moved.is_some() && known.method() != b"PURGE" {
+        return moved;
     }
-    if let Turn::Done(next) = steps(known, &site.steps) {
-        return Some(next);
-    }
-    find(known)
+    let found = if let Turn::Done(next) = steps(known, &site.steps) { Some(next) } else { find(known) };
+    // Whoever may take pages out needs no TLS for it.
+    if known.purge.is_some() { found } else { moved.or(found) }
 }
 
 /// Believes those in front of this server about the address of the visitor. The nearest one that is not trusted is the visitor.
@@ -97,7 +109,12 @@ fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         known.turns += 1;
         known.is_final = false;
         let site = known.site;
-        known.area = site.find(known.path());
+        let mut patterns: Vec<&Pattern> = Vec::new();
+        known.area = site.find_by(known.path(), |pattern| patterns.push(pattern));
+        if !patterns.is_empty() {
+            let path = known.path().to_vec();
+            patterns.into_iter().for_each(|pattern| _ = known.fits(pattern, &path));
+        }
         if let Some(instead) = known.instead.filter(|_| known.area.number == site.area.number) {
             known.area = instead;
         }
@@ -231,6 +248,21 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     if said == Some(false) && !(settings.any && ask.is_some()) {
         return Some(Next::Refuse(403));
     }
+    if let Some(purge) = &settings.cache.purge {
+        let is_meant = known.method() == b"PURGE" && !purge.from.is_empty();
+        let client = known.client.ip();
+        // A program on this machine that asks for the site by its name comes from the public address.
+        let is_here = known.client == known.visitor.peer && client == known.visitor.server.ip();
+        let may = |ip: IpAddr| purge.from.iter().any(|net| net.is_none_or(|net| net.holds(ip)));
+        if is_meant && !may(client) && !(is_here && may(IpAddr::V4(Ipv4Addr::LOCALHOST))) {
+            let text = format!("{client} may not take pages out of the cache. This line allows it: cache-purge from {client}\n");
+            return Some(Next::Say(403, "text/plain", text.into_bytes()));
+        }
+        if is_meant || purge.when.iter().any(|text| known.holds(text)) {
+            known.purge = Some(purge);
+            return None;
+        }
+    }
     let is_enough = settings.any && said == Some(true);
     known.question = ask.filter(|ask| !is_enough && !known.agreed.is_some_and(|agreed| is_same(agreed, ask)));
     None
@@ -291,7 +323,8 @@ pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
         return Next::Ask(ask);
     }
     let area: &'s Area = known.area;
-    let is_passed_on = !matches!(area.answer, Answer::Respond(_)) && !known.is_beside && !known.is_copied && !known.is_page;
+    let is_passed_on =
+        !matches!(area.answer, Answer::Respond(_)) && !known.is_beside && !known.is_copied && !known.is_page && known.purge.is_none();
     if is_passed_on {
         known.copies = &area.settings.copies;
     }
@@ -351,6 +384,7 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
             if is_checked && !is_there(&known.script().0) { Next::Refuse(404) } else { Next::Forward(app) }
         }
         Answer::Respond(respond) => say(known, respond),
+        Answer::Purge(what) => Next::Purge(what),
         _ => Next::Refuse(404),
     }
 }

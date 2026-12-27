@@ -1,7 +1,7 @@
 //! Checks that the server does what its configuration says.
 mod common;
 
-use common::*;
+use common::{origin::*, *};
 use std::{
     fs,
     io::{Read, Write},
@@ -176,7 +176,8 @@ fn headers_and_paths_are_translated() {
         "header X-Frame-Options DENY\nheader X-Seen \"{{client}} {{status}}\"\nheader -X-Application
         /v1/* {{ app http://{at}/head/; app-header X-Real-IP {{client}}; app-header -Accept; app-header Host inner.example }}
         /as-it-is/* {{ app http://{at} }}\n/fixed {{ app http://{at}/head/fixed?a={{query.b}} }}
-        /to/* {{ app http://{at}/; app-redirect http://inner.example/ /outer/; hide X-Hidden }}\n/files/* {{ internal; files files }}",
+        /to/* {{ app http://{at}/; app-redirect http://inner.example/ /outer/; hide X-Hidden }}\n/files/* {{ internal; files files }}
+        /shown/* {{ app http://{at}/; hide -Server }}",
     );
     let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
     let server = Server::with(&config, &[("files/a.txt", "a file")]);
@@ -200,6 +201,11 @@ fn headers_and_paths_are_translated() {
     has(&ask(&server, "/to/says/302?Location:%20http://inner.example/a", ""), &["location: /outer/a\r\n"]);
     has(&ask(&server, "/to/says/302?Location:%20https://other.example/", ""), &["Location: https://other.example/\r\n"]);
     assert!(!ask(&server, "/to/says/200?X-Hidden:%201", "").contains("X-Hidden"));
+    // What it says about itself and to the server in front of it is nothing for visitors, until a line says so.
+    for (name, is_shown) in [("Server", true), ("X-Accel-Expires", false), ("X-Accel-Buffering", false)] {
+        assert!(!ask(&server, &format!("/to/says/200?{name}:%201"), "").contains(name), "{name}");
+        assert_eq!(ask(&server, &format!("/shown/says/200?{name}:%201"), "").contains(&format!("\r\n{name}: 1\r\n")), is_shown, "{name}");
+    }
     // The application may name a file that nobody else can ask for.
     has(&ask(&server, "/files/a.txt", ""), &["404 "]);
     has(&ask(&server, "/to/says/200?X-Accel-Redirect:%20/files/a.txt", ""), &["200 ", "content-type: text/plain", "\r\n\r\na file"]);
@@ -309,4 +315,126 @@ fn it_says_why_it_does_not_start() {
         has(&String::from_utf8_lossy(&ended.stderr), &expected);
         fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
+}
+
+#[test]
+fn an_application_is_told_what_nginx_tells_it() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "", head.as_bytes()));
+    let at = origin.address;
+    let config = format!(
+        r#"events {{}}
+        http {{
+            upstream shop {{ server {at}; }}
+            server {{
+                listen 127.0.0.1:0;
+                location /plain/ {{ proxy_pass http://{at}; location /plain/in/ {{ proxy_set_header Host $host;
+                    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto $scheme;
+                    proxy_pass http://{at}; }} }}
+                location /group/ {{ proxy_set_header X-A "$proxy_host $proxy_port"; proxy_pass http://shop; }}
+                location /own/ {{ proxy_set_header Host $proxy_host; proxy_set_header X-A https://$proxy_host; proxy_pass http://shop/a/; }}
+                location /name/ {{ proxy_set_header Host $http_host; proxy_pass http://{at}; }}
+                location /for/ {{ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_pass http://{at}; }}
+                location /later/ {{ set $to {at}; proxy_set_header X-A "$proxy_host"; proxy_pass http://$to; }}
+            }}
+        }}"#
+    );
+    let server = Server::with(&config, &[]);
+    let told = |path: &str| {
+        let answer = ask(&server, path, "X-Forwarded-Proto: https\r\n");
+        let lines = answer.split("\r\n\r\n").nth(1).unwrap().lines().skip(1).map(str::to_ascii_lowercase);
+        let mut lines: Vec<String> = lines.filter(|line| !line.starts_with("accept") && !line.is_empty()).collect();
+        lines.sort();
+        lines.join("\n")
+    };
+    let port = at.port();
+    assert_eq!(told("/plain/"), format!("host: {at}\nx-forwarded-proto: https"));
+    assert_eq!(told("/plain/in/"), "host: example.org\nx-forwarded-for: 127.0.0.1\nx-forwarded-host: example.org\nx-forwarded-proto: http");
+    assert_eq!(told("/group/"), "host: shop\nx-a: shop 80\nx-forwarded-proto: https");
+    assert_eq!(told("/own/"), "host: shop\nx-a: https://shop\nx-forwarded-proto: https");
+    assert_eq!(told("/name/"), "host: example.org\nx-forwarded-proto: https");
+    assert_eq!(told("/for/"), format!("host: {at}\nx-forwarded-for: 127.0.0.1\nx-forwarded-proto: https"));
+    assert_eq!(told("/later/"), format!("host: {at}\nx-a: 127.0.0.1:{port}\nx-forwarded-proto: https"));
+}
+
+#[test]
+fn an_application_that_is_made_of_itself_does_no_harm() {
+    let site = "listen 127.0.0.1:0\nrules off\nheader X-App \"<{app}>\"\napp {there}";
+    let server = Server::with(&format!("map {{there}} from {{app}} {{ else {{app}}{{app}} }}\nexample.org {{\n{site}\n}}\n"), &[]);
+    let answer = ask(&server, "/", "");
+    assert!(answer.starts_with("HTTP/1.1 50"), "{answer}");
+}
+
+#[test]
+fn what_a_pattern_has_found_can_be_filled_in() {
+    let server = Server::with(
+        r#"events {}
+        http {
+            map $uri $new { ~^/old/(.*)/(.*)$ /new/$2/$1; ~^/(?<first>[a-z]+)/named$ yes; default none; }
+            server {
+                listen 127.0.0.1:0;
+                server_name ~^(www\.)?(?<brand>.+)\.test$;
+                add_header X-Brand "$brand $2" always;
+                add_header X-New "$new $first";
+                location / { return 200 "$1|$brand"; }
+                location ~ ^/a/(.*)\.(png|jpg)$ { return 200 "$2 of $1"; }
+                location ~ ^/b/(?<kind>[^/]+)/ {
+                    location ~ /(\d+)$ { return 200 "$kind $1 $2"; }
+                    if ($arg_a) { return 201 "$kind <$1>"; }
+                    return 200 "$kind";
+                }
+                location ~ ^/c/(.*)$ { set $x $1; rewrite ^/c/(.)(.*)$ /d/$2$1 last; }
+                location ~ ^/d/(.*)$ { return 200 "$x to $1"; }
+                location ~ ^/old/([a-z]+) { return 200 "$new $1"; }
+                location ~ ^/e/(a)?(.*)$ { return 200 "<$1><$2><$3>"; }
+            }
+        }"#,
+        &[],
+    );
+    let say = |host: &str, target: &str| {
+        let answer = server.send(&format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
+        let head = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+        let line = |name: &str| head.split(name).nth(1).unwrap_or("").split("\r\n").next().unwrap().to_owned();
+        (String::from_utf8(parts(&answer).1).unwrap(), line("x-brand: "), line("x-new: "))
+    };
+    let body = |target: &str| say("www.shop.test", target).0;
+    // The name of the site has parts too, and they count until a block finds others.
+    assert_eq!(body("/x"), "www.|shop");
+    assert_eq!(say("shop.test", "/x"), ("|shop".to_owned(), "shop shop".to_owned(), "none ".to_owned()));
+    assert_eq!(say("www.shop.test", "/a/b/c.png"), ("png of b/c".to_owned(), "shop png".to_owned(), "none ".to_owned()));
+    assert_eq!(body("/b/sofa/12"), "sofa 12 ");
+    assert_eq!(body("/b/sofa/"), "sofa");
+    assert_eq!(body("/b/sofa/?a=1"), "sofa <sofa>");
+    assert_eq!(body("/c/xyz"), "xyz to yzx");
+    // A table has its own, and those of the block count again behind it.
+    assert_eq!(body("/old/one/two"), "/new/two/one one");
+    assert_eq!(say("www.shop.test", "/shoes/named").2, "yes shoes");
+    assert_eq!([body("/e/ab"), body("/e/b")], ["<a><b><>", "<><b><>"]);
+}
+
+#[test]
+fn a_block_knows_the_parts_of_its_own_pattern() {
+    let application = Application::start();
+    let lines = format!(
+        "map {{size}} from {{path}} {{\n    ~ /(?<width>[0-9]+)x(?<height>[0-9]+)/ \"{{width}} by {{height}}\"\n    ~ /(.)$ \"one {{1}}\"\n    else none\n}}
+example.org {{
+    listen 127.0.0.1:0
+    rules off
+    header X-Size \"{{size}} {{1}}\"
+    ~ ^/user/([a-z]+)/(?<page>.*)$ {{ respond 200 \"{{1}} {{page}} {{2}} {{size}}\" }}
+    ~ ^/image/(.+)-(.+)$ {{ app http://{}/head/{{2}}/{{1}} }}
+    ~ ^/file/(.+)$ {{ file {{1}}.txt }}
+    ~ ^/go/(.+)$ {{ redirect /to/{{1}}?{{query}} }}
+    respond 200 \"<{{1}}>\"
+}}\n",
+        application.address
+    );
+    let server = Server::with(&lines, &[("a/b.txt", "a file")]);
+    let answer = ask(&server, "/user/ann/a%20b?c=d", "");
+    has(&answer, &["X-Size: none ann\r\n", "\r\n\r\nann a b a b none"]);
+    has(&ask(&server, "/user/ann/20x30/a", ""), &["X-Size: 20 by 30 ann\r\n", "\r\n\r\nann 20x30/a 20x30/a 20 by 30"]);
+    has(&ask(&server, "/image/one%20-two", ""), &["GET /head/two/one%20 HTTP/1.1\r\n"]);
+    has(&ask(&server, "/file/a/b", ""), &["200 ", "\r\n\r\na file"]);
+    has(&ask(&server, "/go/there?a=b", ""), &["301 ", "location: /to/there?a=b\r\n"]);
+    // Nothing was looked for here, so there is nothing to fill in, and the one of the table stays there.
+    has(&ask(&server, "/x", ""), &["X-Size: one x \r\n", "\r\n\r\n<>"]);
 }

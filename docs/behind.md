@@ -50,6 +50,7 @@ Both can be used together, when a CDN stands in front of your load balancer. The
 ## What the application learns
 
 `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` go to every application without a line. The address in them is the visitor's.
+A file of nginx tells the application what its `proxy_set_header` lines say, as before.
 These values can be used in every line, also in logs:
 
 | Value | What it is |

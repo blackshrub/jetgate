@@ -1,6 +1,6 @@
 //! What is known about a request, and the texts that are filled in with it.
 use crate::{
-    application::Member,
+    application::{self, Member},
     clock,
     http::{self, Places, values},
     part::Text as Bytes,
@@ -10,12 +10,12 @@ use crate::{
     told::Told,
 };
 use config::{
-    model::{Area, Ask, CopyTo, Folder, Map, Settings, Site},
+    model::{Answer, Area, Ask, CopyTo, Folder, Map, Purge, Settings, Site, To},
     pattern::Pattern,
     value::{Piece, Text, Value},
 };
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     hash::{BuildHasher, Hasher, RandomState},
     io::Write,
     mem,
@@ -112,8 +112,11 @@ pub struct Known<'s> {
     pub is_page: bool,
     pub page_status: Option<u16>,
     pub client: SocketAddr,
-    groups: Groups,
+    /// What the last pattern has found.
+    groups: RefCell<Groups>,
     slots: Vec<Vec<u8>>,
+    /// The same for names that only a table knows, which is asked while a text is written.
+    by_maps: RefCell<Vec<(usize, Vec<u8>)>>,
     pub user: Vec<u8>,
     id: Cell<u128>,
     /// When it began, in thousandths of a second.
@@ -135,6 +138,10 @@ pub struct Known<'s> {
     pub agreed: Option<&'s Ask>,
     /// Cookies that it has for the visitor, whatever the answer is.
     pub cookies: Vec<u8>,
+    /// It wants a page out of the cache, and may do so.
+    pub purge: Option<&'s Purge>,
+    /// The method of a visitor who wants that page, and whether they come over TLS.
+    pub stands_for: Option<(&'static [u8], bool)>,
     /// Who gets a copy of it, and whether they have it already.
     pub copies: &'s [CopyTo],
     pub is_copied: bool,
@@ -316,7 +323,8 @@ impl<'s> Known<'s> {
             is_page: false,
             page_status: None,
             client: visitor.origin(&site.area.settings),
-            groups: Groups::default(),
+            groups: RefCell::default(),
+            by_maps: RefCell::default(),
             slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![Vec::new(); setup.config().slots.len()] },
             user: Vec::new(),
             id: Cell::new(0),
@@ -332,6 +340,8 @@ impl<'s> Known<'s> {
             question: None,
             agreed: None,
             cookies: Vec::new(),
+            purge: None,
+            stands_for: None,
             copies: &[],
             is_copied: false,
             cache: "",
@@ -355,6 +365,11 @@ impl<'s> Known<'s> {
 
     pub fn is_head(&self) -> bool {
         self.head[..self.method] == b"HEAD"[..]
+    }
+
+    /// Whether it came over TLS.
+    pub fn is_secure(&self) -> bool {
+        self.stands_for.map_or(self.visitor.secure.is_some(), |(_, is_secure)| is_secure)
     }
 
     pub fn method(&self) -> &[u8] {
@@ -431,25 +446,22 @@ impl<'s> Known<'s> {
 
     /// Whether a pattern fits. If it does, what it has found can be filled in from now on.
     pub fn fits(&mut self, pattern: &Pattern, value: &[u8]) -> bool {
-        let mut groups = Groups::default();
-        let fits = pattern.captures(value, &mut |number, text| {
-            if number < 10 {
-                groups.ends.resize(number, groups.text.len());
-                groups.text.extend_from_slice(text);
-                groups.ends.push(groups.text.len());
-            }
-        });
-        if fits {
-            for (number, name) in pattern.names() {
-                let place = self.setup.config().slots.iter().position(|slot| slot == name);
-                if let (Some(slot), Some(text)) = (place, groups.get(*number)) {
-                    let text = text.to_vec();
-                    self.set(slot, text);
-                }
-            }
-            self.groups = groups;
+        let Some(groups) = Groups::of(pattern, value) else { return false };
+        for (slot, text) in self.named(pattern, &groups) {
+            self.set(slot, text);
         }
-        fits
+        self.groups = groups.into();
+        true
+    }
+
+    /// What the groups with a name have found, and where it belongs.
+    fn named(&self, pattern: &Pattern, groups: &Groups) -> Vec<(usize, Vec<u8>)> {
+        let slots = &self.setup.config().slots;
+        let found = pattern
+            .names()
+            .iter()
+            .filter_map(|(number, name)| Some((slots.iter().position(|slot| slot == name)?, groups.get(*number)?.to_vec())));
+        found.collect()
     }
 
     pub fn fill(&self, text: &Text, out: &mut Vec<u8>) {
@@ -567,7 +579,21 @@ impl<'s> Known<'s> {
         }
         self.depth.set(self.depth.get() + 1);
         let value = self.filled(&map.from);
-        self.fill(map.find(&value).map_or(&map.other, |found| &map.values[found]), out);
+        let (text, pattern) = map.find(&value);
+        let pattern = pattern.filter(|pattern| !pattern.names().is_empty() || text.has_parts());
+        if let Some((pattern, groups)) = pattern.and_then(|pattern| Some((pattern, Groups::of(pattern, &value)?))) {
+            for (slot, text) in self.named(pattern, &groups) {
+                let mut found = self.by_maps.borrow_mut();
+                found.retain(|(known, _)| *known != slot);
+                found.push((slot, text));
+            }
+            // Those of the block count again once the value is written.
+            let before = self.groups.replace(groups);
+            self.fill(text, out);
+            self.groups.replace(before);
+        } else {
+            self.fill(text, out);
+        }
         self.depth.set(self.depth.get() - 1);
     }
 
@@ -616,10 +642,10 @@ impl<'s> Known<'s> {
                 return;
             }
             Value::Mark if self.query().is_some() => b"?",
-            Value::Method => self.method(),
-            Value::Scheme if self.visitor.secure.is_some() => b"https",
+            Value::Method => self.stands_for.map_or_else(|| self.method(), |(method, _)| method),
+            Value::Scheme if self.is_secure() => b"https",
             Value::Scheme => b"http",
-            Value::Https if self.visitor.secure.is_some() => b"on",
+            Value::Https if self.is_secure() => b"on",
             Value::Tls => self.secure(|secure| secure.version),
             Value::TlsCipher => self.secure(|secure| secure.cipher),
             Value::TlsName => self.secure(|secure| secure.name.as_deref().unwrap_or_default()),
@@ -666,8 +692,15 @@ impl<'s> Known<'s> {
             Value::ScriptRest => return out.extend_from_slice(&self.script().1),
             Value::Cookie(name) => self.cookie(name).unwrap_or_default(),
             Value::Field(name) => self.field(name).unwrap_or_default(),
-            Value::Group(number) => self.groups.get(*number).unwrap_or_default(),
-            Value::Slot(number) => self.slots.get(*number).map_or(&b""[..], |slot| slot),
+            Value::Group(number) => return out.extend_from_slice(self.groups.borrow().get(*number).unwrap_or_default()),
+            Value::Slot(number) => match self.slots.get(*number) {
+                Some(text) if !text.is_empty() => text,
+                _ => {
+                    let found = self.by_maps.borrow();
+                    let text = found.iter().find(|(slot, _)| slot == number).map_or(&b""[..], |(_, text)| text);
+                    return out.extend_from_slice(text);
+                }
+            },
             Value::Map(number) => {
                 if let Some(map) = self.setup.config().maps.get(*number) {
                     self.map(map, out);
@@ -692,8 +725,9 @@ impl<'s> Known<'s> {
             Value::Connection => return write(out, self.visitor.number),
             Value::ConnectionRequests => return write(out, self.visitor.requests.get()),
             Value::Cache => self.cache.as_bytes(),
-            Value::App | Value::AppAddress => self.reply.name().as_bytes(),
-            Value::AppPort => self.reply.name().rsplit_once(':').map_or("", |(_, port)| port).as_bytes(),
+            Value::App => return out.extend_from_slice(self.app().0.as_bytes()),
+            Value::AppPort => return out.extend_from_slice(self.app().1.as_bytes()),
+            Value::AppAddress => self.reply.name().as_bytes(),
             Value::AppStatus if self.reply.status > 0 => return write(out, self.reply.status),
             Value::AppSeconds if self.reply.status > 0 => return seconds(self.reply.whole, out),
             Value::AppConnect if self.reply.status > 0 => return seconds(self.reply.connected, out),
@@ -709,6 +743,30 @@ impl<'s> Known<'s> {
         out.extend_from_slice(part);
     }
 
+    /// The application of the block as the configuration names it, and its port. The usual port is not part of the name.
+    fn app(&self) -> (String, String) {
+        let Answer::App(app) = &self.area.answer else { return Default::default() };
+        let name = match &app.to {
+            To::Group(number) => self.setup.config().groups[*number].name.clone(),
+            // An address may be made of itself, by a detour.
+            To::Text(_) if self.depth.get() > 8 => return Default::default(),
+            To::Text(text) => {
+                self.depth.set(self.depth.get() + 1);
+                let address = self.filled(text);
+                self.depth.set(self.depth.get() - 1);
+                application::split(&address).map_or_else(String::new, |(host, _)| host)
+            }
+        };
+        if name.starts_with("unix:") {
+            return ("localhost".to_owned(), String::new());
+        }
+        let usual = if app.tls { "443" } else { "80" };
+        match name.rsplit_once(':') {
+            Some((host, port)) if !port.ends_with(']') => (if port == usual { host.to_owned() } else { name.clone() }, port.to_owned()),
+            _ => (name, usual.to_owned()),
+        }
+    }
+
     pub fn protocol(&self) -> &[u8] {
         &self.head[self.method + self.target + 2..self.places.first() - 2]
     }
@@ -721,6 +779,19 @@ impl Reply {
 }
 
 impl Groups {
+    /// What a pattern finds in a value, if it fits.
+    fn of(pattern: &Pattern, value: &[u8]) -> Option<Self> {
+        let mut groups = Self::default();
+        let fits = pattern.captures(value, &mut |number, text| {
+            if number < 10 {
+                groups.ends.resize(number, groups.text.len());
+                groups.text.extend_from_slice(text);
+                groups.ends.push(groups.text.len());
+            }
+        });
+        fits.then_some(groups)
+    }
+
     fn get(&self, number: usize) -> Option<&[u8]> {
         let start = if number == 0 { 0 } else { *self.ends.get(number - 1)? };
         self.text.get(start..*self.ends.get(number)?)

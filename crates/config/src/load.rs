@@ -79,6 +79,7 @@ pub fn net(text: &str) -> Option<Net> {
 }
 
 /// Addresses that only exist inside a network.
+const USUAL_STORE: &str = "default";
 const PRIVATE: [&str; 6] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1", "fc00::/7"];
 
 /// These, and all others that nobody can reach from outside.
@@ -154,6 +155,8 @@ struct Base {
     ask: Option<(Second, Vec<(usize, Text)>)>,
     /// Who gets a copy, and whether the body goes along.
     copies: Vec<(Second, bool)>,
+    /// It fills in parts that a pattern has found.
+    keeps_parts: bool,
 }
 
 /// Somebody who gets a request too. How it is asked is only known once the whole block is read.
@@ -201,6 +204,8 @@ struct Loader {
     chosen: HashSet<Address>,
     /// Only reads a line that is about to be offered to somebody.
     trial: bool,
+    /// How many texts so far fill in a part that a pattern has found.
+    parts: usize,
 }
 
 /// The place of something in a list that holds everything once.
@@ -293,6 +298,7 @@ impl Loader {
             loader.top(line, &mut base);
         }
         close(&mut base.settings.access);
+        base.keeps_parts = loader.parts > 0;
         if loader.config.issuers.is_empty() {
             let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
             loader.config.issuers.push(Issuer { url, email: None, account: None });
@@ -526,7 +532,10 @@ impl Loader {
 
     fn text(&mut self, word: &Word) -> Text {
         match Text::parse(&word.text, &|name| self.known.get(name).cloned()) {
-            Ok(text) => text,
+            Ok(text) => {
+                self.parts += usize::from(text.has_parts());
+                text
+            }
             Err((offset, name)) => {
                 let shift = offset as u32 + u32::from(word.quoted);
                 let at = At { column: word.at.column + shift, length: name.len() as u32, ..word.at };
@@ -967,7 +976,9 @@ impl Loader {
         }
         self.open_ports(line, &hosts, &mut draft, number);
         let steps = std::mem::take(&mut area.steps);
-        self.config.sites.push(Site { at: line.at(), names, tls: draft.tls, steps, area: Arc::new(area), named: draft.named });
+        let patterns = hosts.iter().filter_map(|host| host.pattern.clone());
+        let patterns = patterns.filter(|pattern| area.keeps_parts || !pattern.names().is_empty()).collect();
+        self.config.sites.push(Site { at: line.at(), names, tls: draft.tls, steps, area: Arc::new(area), named: draft.named, patterns });
     }
 
     fn listen(&mut self, line: &Line, draft: &mut Draft) {
@@ -1188,10 +1199,9 @@ impl Loader {
         Some((heads, inner))
     }
 
-    /// Reads the lines of a site or of a block.
-    /// Reads a block. Also returns what others have from it.
+    /// Reads the lines of a site or of a block. Also returns what others have from it.
     fn area(&mut self, lines: &[Line], from: &Base, title: &Line, head: Option<&Head>, draft: &mut Draft) -> (Area, Base) {
-        let mut own = from.clone();
+        let (mut own, parts) = (from.clone(), self.parts);
         if self.alone && head.is_some() {
             own.steps.clear();
         }
@@ -1295,13 +1305,16 @@ impl Loader {
             exact: HashMap::new(),
             starts: Vec::new(),
             patterns: Vec::new(),
+            keeps_parts: false,
         };
         own.settings.internal = false;
         if head.is_none() {
             // Those of a site come before anybody looks for a block.
             own.steps.clear();
         }
+        own.keeps_parts |= self.parts > parts;
         self.blocks(blocks, &own, head, &mut area, draft);
+        area.keeps_parts = own.keeps_parts || self.parts > parts;
         (area, own)
     }
 
@@ -1590,8 +1603,13 @@ impl Loader {
                 }
                 _ => self.needs(line, first, "a name and a value").unwrap_or_default(),
             },
-            "hide" if is_none => settings.hidden.clear(),
-            "hide" => settings.hidden.extend(words.iter().map(|word| word.text.to_lowercase())),
+            "hide" if is_none => settings.hidden = usually_hidden(),
+            "hide" => {
+                for name in words.iter().map(|word| word.text.to_lowercase()) {
+                    settings.hidden.retain(|known| *known != name.trim_start_matches('-'));
+                    settings.hidden.extend((!name.starts_with('-')).then_some(name));
+                }
+            }
             "app-redirect" if is_none => (settings.redirects, settings.redirects_as_usual) = (Vec::new(), true),
             "app-redirect" if is_off => (settings.redirects, settings.redirects_as_usual) = (Vec::new(), false),
             "app-redirect" => match (first, words.get(1)) {
@@ -1891,6 +1909,7 @@ impl Loader {
             "cache" if is_off => cache.store = None,
             "cache" => {
                 let mut statuses = Vec::new();
+                let has_one = cache.store.is_some();
                 let mut store = None;
                 let mut rest = words.iter();
                 while let Some(word) = rest.next() {
@@ -1898,11 +1917,9 @@ impl Loader {
                         let Some(name) = rest.next() else {
                             return self.needs(line, Some(word), "the name of a store").unwrap_or_default();
                         };
-                        store = self.config.caches.iter().position(|known| known.name == name.text);
+                        store = self.store(name);
                         if store.is_none() {
-                            let near = nearest(&name.text, self.config.caches.iter().map(|store| &*store.name));
-                            let fix = near_or(near, Fix::Add("above the sites".to_owned(), format!("cache-store {} 1GB", name.text)));
-                            return self.wrong(name.at, format!("there is no cache-store \"{}\"", name.text), fix);
+                            return;
                         }
                     } else if let Some(status) = status(&word.text) {
                         statuses.push(status);
@@ -1916,16 +1933,29 @@ impl Loader {
                         return self.needs(line, Some(word), "a time, off, or in and the name of a store").unwrap_or_default();
                     }
                 }
-                let has_one = settings.cache.store.is_some();
                 if store.is_none() && !has_one {
-                    store = self.config.caches.iter().position(|known| known.name == "default");
-                    if store.is_none() {
-                        store = Some(self.config.caches.len());
-                        let idle = Duration::from_secs(3600);
-                        self.config.caches.push(CacheStore { name: "default".to_owned(), size: 256 << 20, idle });
-                    }
+                    store = Some(self.usual_store());
                 }
                 settings.cache.store = store.or(settings.cache.store);
+            }
+            "cache-purge" if is_off => cache.purge = None,
+            "cache-purge" => {
+                let mut purge = Purge { from: Vec::new(), when: Vec::new(), missing: 200 };
+                let mut part = "";
+                for word in words {
+                    match (part, &*word.text) {
+                        (_, start @ ("from" | "if" | "or")) => part = start,
+                        ("from", _) => self.nets(line, word, &mut |net| purge.from.push(net)),
+                        ("if", _) => purge.when.push(self.text(word)),
+                        ("or", text) if status(text).is_some() => purge.missing = status(text).unwrap_or(200),
+                        _ => return self.needs(line, Some(word), "from and addresses, or nothing more").unwrap_or_default(),
+                    }
+                }
+                if purge.from.is_empty() && purge.when.is_empty() {
+                    // Whoever is on this machine.
+                    purge.from.extend(["127.0.0.0/8", "::1"].iter().filter_map(|text| net(text)).map(Some));
+                }
+                settings.cache.purge = Some(purge);
             }
             "cache-key" => match first {
                 Some(word) => settings.cache.key = Some(self.text(word)),
@@ -1972,6 +2002,40 @@ impl Loader {
             },
             _ => self.unknown(line, LINES.iter().map(|(name, ..)| *name)),
         }
+    }
+
+    /// The store with this name.
+    fn store(&mut self, name: &Word) -> Option<usize> {
+        let found = self.config.caches.iter().position(|known| known.name == name.text);
+        if found.is_some() || name.text == USUAL_STORE {
+            return found.or_else(|| Some(self.usual_store()));
+        }
+        let near = nearest(&name.text, self.config.caches.iter().map(|store| &*store.name));
+        let fix = near_or(near, Fix::Add("above the sites".to_owned(), format!("cache-store {} 1GB", name.text)));
+        self.wrong(name.at, format!("there is no cache-store \"{}\"", name.text), fix);
+        None
+    }
+
+    /// The store of all who name none. It is there once somebody wants it.
+    fn usual_store(&mut self) -> usize {
+        let caches = &mut self.config.caches;
+        caches.iter().position(|known| known.name == USUAL_STORE).unwrap_or_else(|| {
+            caches.push(CacheStore { name: USUAL_STORE.to_owned(), size: 256 << 20, idle: Duration::from_secs(3600) });
+            caches.len() - 1
+        })
+    }
+
+    /// `purge STORE KEY or 404`
+    fn take_out(&mut self, line: &Line) -> Option<TakeOut> {
+        let (Some(name), Some(key)) = (line.words.get(1), line.words.get(2)) else {
+            return self.needs(line, None, "the name of a cache-store and a key");
+        };
+        let missing = match &line.words[3..] {
+            [] => 200,
+            [or, number] if or.text == "or" && status(&number.text).is_some() => status(&number.text)?,
+            [more, ..] => return self.needs(line, Some(more), "nothing more, or the word or and a number like 404"),
+        };
+        Some(TakeOut { store: self.store(name)?, key: self.text(key), missing })
     }
 
     /// Reads a line that says who answers.
@@ -2092,6 +2156,7 @@ impl Loader {
             exact: HashMap::new(),
             starts: Vec::new(),
             patterns: Vec::new(),
+            keeps_parts: false,
         }))
     }
 
@@ -2161,6 +2226,7 @@ impl Loader {
                 Some("short") => Some(Answer::Metrics { short: true }),
                 Some(_) => self.needs(line, first, "nothing more, or the word short"),
             },
+            "purge" => self.take_out(line).map(Answer::Purge),
             _ => None,
         }
     }
@@ -2293,7 +2359,7 @@ impl Loader {
                 return self.wrong(line.at(), text, Fix::Line(as_written(&right, true)));
             }
         };
-        let mut shared = 0.0;
+        let (mut shared, parts) = (0.0, self.parts);
         for line in block {
             let (word, value) = match &line.words[..] {
                 [tilde, pattern, value] if matches!(&*tilde.text, "~" | "~*") => {
@@ -2308,6 +2374,11 @@ impl Loader {
                 }
             };
             let value = self.text(value);
+            if word.text == "default" && !word.quoted {
+                let text = "what counts for everything else is called \"else\" here. The word \"default\" itself is written with quotes";
+                self.wrong(word.at, text, Fix::Here("else".to_owned()));
+                continue;
+            }
             if word.text == "else" && !word.quoted {
                 map.other = value;
                 continue;
@@ -2339,6 +2410,8 @@ impl Loader {
                 map.exact.insert(text.to_lowercase().into_bytes(), next);
             }
         }
+        // These parts are those of its own patterns.
+        self.parts = parts;
         map.nets.sort_by_key(|(net, _)| std::cmp::Reverse(net.bits));
         map.ends.sort_by_key(|(end, _)| std::cmp::Reverse(end.len()));
         map.starts.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
@@ -2743,12 +2816,12 @@ mod tests {
         assert!(config.slots.contains(&"brand".to_owned()) && config.slots.contains(&"n".to_owned()));
         assert_eq!(config.maps[2].nets[0].0.bits, 16, "the narrowest comes first");
         assert_eq!(config.maps[1].shares[0].0, (1u64 << 32) / 10);
-        let find = |map: usize, value: &str| config.maps[map].find(value.as_bytes());
-        assert_eq!(["Shop.test", "a.shop.test", "x12", "other.test"].map(|name| find(0, name)), [Some(0), Some(1), Some(2), None]);
-        let of = |map: usize, value: &str| find(map, value).map(|number| config.maps[map].values[number].clone());
-        assert_eq!([of(2, "10.1.2.3"), of(2, "10.2.2.3")], [Some(Text::fixed("2")), Some(Text::fixed("1"))]);
-        assert_eq!([find(2, "11.0.0.1"), find(2, "no address")], [None, None]);
-        let share = (0..1000).filter(|n| find(1, &format!("10.0.{}.{}", n / 256, n % 256)).is_some()).count();
+        let find = |map: usize, value: &str| config.maps[map].find(value.as_bytes()).0.as_fixed().unwrap().to_owned();
+        for (name, last) in [("Shop.test", 1), ("a.shop.test", 2), ("x12", 3), ("other.test", 4)] {
+            assert_eq!(find(0, name), format!("10.0.0.{last}:80"));
+        }
+        assert_eq!(["10.1.2.3", "10.2.2.3", "11.0.0.1", "no address"].map(|address| find(2, address)), ["2", "1", "0", "0"]);
+        let share = (0..1000).filter(|n| find(1, &format!("10.0.{}.{}", n / 256, n % 256)) == "a").count();
         assert!((60..140).contains(&share), "{share} of 1000 are not 10%");
         assert_eq!(config.sites[0].steps.len(), 3);
         assert!(matches!(&config.sites[0].area.answer, Answer::App(App { to: To::Text(_), .. })));

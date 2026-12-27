@@ -100,6 +100,15 @@ In a file of logrotate it stands behind postrotate, and \"delaycompress\" is not
         Now(|asked| order(asked, "reopen")),
     ),
     (
+        "purge",
+        "ADDRESS [PATH]",
+        "Takes a page out of the cache, so that the next visitor gets a new one.
+For example: jetgate purge https://example.org/news/today
+A star at the end stands for all that begin so: jetgate purge 'https://example.org/news/*'
+With \"cache-key\" in the configuration, write the key of the page instead of its address. For the whole cache: jetgate purge '*'",
+        Now(purge),
+    ),
+    (
         "status",
         "[PATH]",
         "Says how the running server is.
@@ -435,6 +444,18 @@ impl Place {
 /// Has a running server do something, and says how that went.
 fn order(asked: &mut Asked, word: &str) -> bool {
     let server = asked.server(word);
+    give(&server, word)
+}
+
+fn purge(asked: &mut Asked) -> bool {
+    if asked.free.is_empty() {
+        refuse("Which page? For example: jetgate purge https://example.org/news/today");
+    }
+    let page = asked.free.remove(0);
+    give(&asked.server("purge"), &format!("purge {}", page.to_string_lossy()))
+}
+
+fn give(server: &Server, word: &str) -> bool {
     match server.ask(word) {
         Ok(Ok(text)) => tell(&text),
         Ok(Err(text)) => {

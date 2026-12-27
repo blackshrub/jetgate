@@ -404,12 +404,13 @@ impl Epoll {
             Job::Close(descriptor) => {
                 // The next descriptor may get the same number, and must not inherit anything.
                 if let Some(watch) = self.watches.get_mut(descriptor as usize) {
-                    watch.events = 0;
                     for tag in watch.waiting.drain(..) {
                         self.works[tag as usize] = None;
                         done.push((tag, -libc::ECANCELED, 0));
                     }
                 }
+                // Closing it is not enough: a program that is being started has it too for a moment, and so long epoll would go on.
+                self.leave(descriptor);
                 // SAFETY: whoever asked for this has given it up.
                 unsafe { libc::close(descriptor) };
             }
@@ -471,6 +472,7 @@ impl Epoll {
     fn look_for(&mut self, descriptor: RawFd, events: u32) -> io::Result<()> {
         let watch = &mut self.watches[descriptor as usize];
         let how = match (watch.events, events) {
+            (0, 0) => return Ok(()),
             (0, _) => libc::EPOLL_CTL_ADD,
             (_, 0) => libc::EPOLL_CTL_DEL,
             _ => libc::EPOLL_CTL_MOD,
@@ -484,8 +486,8 @@ impl Epoll {
         Ok(())
     }
 
-    /// Has epoll forget a shared descriptor when nobody waits for it. Once it is closed, the next one with this number must not
-    /// inherit anything.
+    /// Has epoll forget a descriptor when nobody waits for it. Once it is closed, the next one with this number must not inherit
+    /// anything.
     fn leave(&mut self, descriptor: RawFd) {
         if self.watches.get(descriptor as usize).is_some_and(|watch| watch.events != 0 && watch.waiting.is_empty()) {
             let _ = self.look_for(descriptor, 0);

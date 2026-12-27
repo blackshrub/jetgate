@@ -134,7 +134,8 @@ fn comes_later(value: &Value) -> bool {
 fn is_of_address(value: &Value) -> bool {
     use Value::*;
     let is_of_request = matches!(value, Host | Path | Uri | Query | MarkedQuery | Mark | Method | Scheme | Https | Protocol | Field(_));
-    is_of_request || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root | RealRoot)
+    is_of_request
+        || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root | RealRoot | App | AppPort)
 }
 
 /// How a block wants to have its answers kept.

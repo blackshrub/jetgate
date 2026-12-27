@@ -1,7 +1,8 @@
 //! Checks the answers that are kept for the next ones who ask for the same.
 mod common;
 
-use common::{origin::*, *};
+use common::{authority::*, origin::*, *};
+use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::Shutdown,
@@ -350,6 +351,279 @@ fn missing_pages_do_not_reach_the_application_twice() {
         has(&ask(&server, "/nowhere", ""), &["HTTP/1.1 404 ", "\r\n\r\nour own page"]);
     }
     assert_eq!(origin.count("/nowhere"), 1);
+}
+
+/// Asks with the method PURGE: the number of the answer and its text.
+fn purge(server: &Server, target: &str, more: &str) -> (u16, String) {
+    let raw = format!("PURGE {target} HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n{more}\r\n");
+    let (number, body) = parts(&server.send(&raw));
+    (number, String::from_utf8(body).unwrap())
+}
+
+const ONE: &str = "One page was taken out of the cache.\n";
+const NOTHING: &str = "Nothing was kept for it.\n";
+
+/// How often the application has got the method PURGE.
+fn purges(origin: &Origin) -> usize {
+    origin.seen.lock().unwrap().iter().filter(|head| head.starts_with("PURGE ")).count()
+}
+
+fn fine(stream: &mut std::net::TcpStream) {
+    reply(stream, 200, LONG, b"page");
+}
+
+#[test]
+fn a_page_is_taken_out_for_a_request_that_may_do_so() {
+    let origin = Origin::new(|_, _, stream| fine(stream));
+    for has_ring in [true, false] {
+        // With the rules on, which forbid the method to everybody else.
+        let site = format!("listen 127.0.0.1:0\nheader X-Cache {{cache}}\ncache 1m\ncache-purge\napp {}", origin.address);
+        let server = Server::begin(&format!("example.org {{\n{site}\n}}\n"), &[], has_ring);
+        let count = purges(&origin);
+        for target in ["/news/one", "/news/one?a=1", "/news/two", "/other"] {
+            until(&server, target, "HIT");
+        }
+        assert_eq!(purge(&server, "/news/one", ""), (200, ONE.to_owned()));
+        // Every worker keeps copies of its own, and none of them may give it out any more.
+        assert_eq!(how(&ask(&server, "/news/one", "")), "MISS");
+        for target in ["/news/one?a=1", "/news/two", "/other"] {
+            assert_eq!(how(&ask(&server, target, "")), "HIT", "{target}");
+        }
+        assert_eq!(purge(&server, "/news/*", ""), (200, "3 pages were taken out of the cache.\n".to_owned()));
+        assert_eq!(how(&ask(&server, "/other", "")), "HIT");
+        for target in ["/news/one", "/news/one?a=1", "/news/two"] {
+            assert_eq!(how(&ask(&server, target, "")), "MISS", "{target}");
+        }
+        assert_eq!(purge(&server, "/never", ""), (200, NOTHING.to_owned()));
+        assert_eq!(purges(&origin), count, "the application was asked");
+    }
+}
+
+#[test]
+fn only_the_named_addresses_take_pages_out() {
+    let origin = Origin::new(|_, _, stream| fine(stream));
+    let far = server(&origin, "cache-purge from 192.0.2.0/24", true);
+    until(&far, "/a", "HIT");
+    let refused = "127.0.0.1 may not take pages out of the cache. This line allows it: cache-purge from 127.0.0.1\n";
+    assert_eq!(purge(&far, "/a", ""), (403, refused.to_owned()));
+    assert_eq!(how(&ask(&far, "/a", "")), "HIT");
+    // This machine is this machine, whichever of its addresses it uses. A visitor of a proxy on it is somebody else.
+    let everywhere = "example.org {\nlisten 0.0.0.0:0\nrules off\nheader X-Cache {cache}\ncache 1m\ncache-purge\n\
+                      trust 127.0.0.0/8 from X-Forwarded-For\napp ADDRESS\n}\n";
+    let own = Server::with(&everywhere.replace("ADDRESS", &origin.address.to_string()), &[]);
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    // Nothing is sent: this only asks which address of its own the machine would use.
+    let public = probe.connect("192.0.2.1:9").ok().map(|()| probe.local_addr().unwrap().ip());
+    for address in ["127.0.0.1".parse().ok(), public].into_iter().flatten() {
+        until(&own, "/a", "HIT");
+        let mut stream = std::net::TcpStream::connect((address, own.address.port())).unwrap();
+        stream.write_all(b"PURGE /a HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n").unwrap();
+        assert_eq!(next_answer(&mut BufReader::new(stream)), (200, ONE.into()), "{address}");
+    }
+    assert_eq!(purge(&own, "/a", "X-Forwarded-For: 192.0.2.7\r\n").0, 403);
+    // Without the line, the method is the application's business.
+    let without = server(&origin, "", true);
+    until(&without, "/a", "HIT");
+    assert_eq!(purge(&without, "/a", ""), (200, "page".to_owned()));
+    assert_eq!(purges(&origin), 1);
+    assert_eq!(how(&ask(&without, "/a", "")), "HIT");
+    // A block can shut what the site has opened, and say another number for nothing.
+    let lines = "cache-purge from all or 412\n/shut/* {\ncache-purge off\n}\n/closed/* {\nallow 192.0.2.0/24\n}";
+    let some = server(&origin, lines, true);
+    until(&some, "/shut/a", "HIT");
+    assert_eq!(purge(&some, "/a", ""), (412, NOTHING.to_owned()));
+    purge(&some, "/shut/a", "");
+    assert_eq!(how(&ask(&some, "/shut/a", "")), "HIT");
+    assert_eq!(purge(&some, "/closed/a", "").0, 403);
+}
+
+/// Applications ask from the same machine, and there nobody has a certificate at hand.
+#[test]
+fn pages_of_a_site_with_tls_are_taken_out_without_it() {
+    let origin = Origin::new(|_, _, stream| fine(stream));
+    let lines = |purge: &str| format!("header X-Cache {{cache}}\ncache 1m\n{purge}\napp {}", origin.address);
+    let server = two_sites(&lines("cache-purge"), &lines("cache-purge from 192.0.2.0/24"), &[], true);
+    let secure = |host: &'static str| {
+        let connection = ClientConnection::new(client(false, false), ServerName::try_from(host).unwrap()).unwrap();
+        let mut stream = StreamOwned::new(connection, server.connect());
+        write!(stream, "GET /a HTTP/1.1\r\nHost: {host}\r\n\r\n").unwrap();
+        how(&next_head(&mut BufReader::new(stream)).0).to_owned()
+    };
+    let plain = |method: &str, host: &str| {
+        String::from_utf8(server.send(&format!("{method} /a HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"))).unwrap()
+    };
+    for host in ["site.test", "other.test"] {
+        while secure(host) != "HIT" {}
+    }
+    has(&plain("PURGE", "site.test"), &["HTTP/1.1 200 ", ONE]);
+    assert_eq!(secure("site.test"), "MISS");
+    // Everything else goes to HTTPS, and so does whoever may not take pages out.
+    has(&plain("GET", "site.test"), &["HTTP/1.1 301 ", "location: https://site.test:"]);
+    let refused = plain("PURGE", "other.test");
+    assert!(!refused.starts_with("HTTP/1.1 200 "), "{refused}");
+    assert_eq!(secure("other.test"), "HIT");
+    assert_eq!(purges(&origin), 0);
+}
+
+#[test]
+fn keys_of_a_site_find_their_page_too() {
+    let origin = Origin::new(|_, _, stream| fine(stream));
+    let lines = "cache-key {scheme}{method}{host}{uri}\ncache-purge\n/purge {\npurge default {header.x-key} or 404\n}\n\
+                 /when/* {\ncache-purge if {header.x-gone}\n}";
+    let server = server(&origin, lines, true);
+    let fill = |target: &str| {
+        until(&server, target, "HIT");
+        let head = format!("HEAD {target} HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n");
+        (0..2).for_each(|_| drop(server.send(&head)));
+    };
+    // One for GET and one for HEAD, as the key wants it.
+    fill("/a");
+    assert_eq!(purge(&server, "/a", ""), (200, "2 pages were taken out of the cache.\n".to_owned()));
+    assert_eq!(how(&ask(&server, "/a", "")), "MISS");
+    fill("/b/1");
+    fill("/b/2");
+    assert_eq!(purge(&server, "/b/*", ""), (200, "4 pages were taken out of the cache.\n".to_owned()));
+    assert_eq!(how(&ask(&server, "/b/1", "")), "MISS");
+    // A block of its own takes the key as it is.
+    fill("/c");
+    has(&ask(&server, "/purge", "X-Key: httpGETexample.org/c\r\n"), &["HTTP/1.1 200 ", ONE]);
+    assert_eq!(how(&ask(&server, "/c", "")), "MISS");
+    has(&ask(&server, "/purge", "X-Key: httpGETexample.org/none\r\n"), &["HTTP/1.1 404 ", NOTHING]);
+    has(&ask(&server, "/purge", "X-Key: httpHEADexample.org/*\r\n"), &["HTTP/1.1 200 ", ONE]);
+    // A condition, as in NGINX Plus, with any method.
+    fill("/when/a");
+    has(&ask(&server, "/when/a", "X-Gone: 1\r\n"), &["HTTP/1.1 204 "]);
+    assert_eq!(how(&ask(&server, "/when/a", "")), "MISS");
+    assert_eq!(how(&ask(&server, "/when/a", "X-Gone: 0\r\n")), "HIT");
+}
+
+#[test]
+fn a_page_leaves_by_its_name_on_the_command_line() {
+    let origin = Origin::new(|_, _, stream| fine(stream));
+    let server = server(&origin, "/key/* {\ncache-key {scheme}:{uri}\n}", true);
+    let say = |name: &str| {
+        let run = std::process::Command::new(env!("CARGO_BIN_EXE_jetgate"));
+        let number = server.first().to_string();
+        let run = { run }.args(["purge", name, &number]).output().unwrap();
+        (run.status.success(), String::from_utf8([run.stdout, run.stderr].concat()).unwrap())
+    };
+    for target in ["/a", "/a/b", "/a?c", "/key/a"] {
+        until(&server, target, "HIT");
+    }
+    assert_eq!(say("http://EXAMPLE.org:80/a"), (true, ONE.to_owned()));
+    assert_eq!(how(&ask(&server, "/a", "")), "MISS");
+    assert_eq!(how(&ask(&server, "/a?c", "")), "HIT");
+    assert_eq!(say("example.org/a?c"), (true, ONE.to_owned()));
+    assert_eq!(say("http:/key/a"), (true, ONE.to_owned()));
+    assert_eq!(say("http://example.org/a*"), (true, "2 pages were taken out of the cache.\n".to_owned()));
+    let (is_done, said) = say("https://example.org/a");
+    assert!(is_done && said.starts_with(NOTHING) && said.contains("jetgate purge 'https://example.org/news/*'"), "{said}");
+    assert_eq!(say("https://example.org/none/*"), (true, NOTHING.to_owned()));
+    say("*");
+    assert_eq!(say("*"), (true, "The cache is empty already.\n".to_owned()));
+    until(&server, "/a", "HIT");
+    assert!(say("*").0);
+    assert_eq!(how(&ask(&server, "/a", "")), "MISS");
+    // The longest address that fits into a request.
+    let long = format!("/{}", "a".repeat(7000));
+    until(&server, &long, "HIT");
+    assert_eq!(say(&format!("http://example.org{long}")), (true, ONE.to_owned()));
+}
+
+#[test]
+fn files_of_nginx_take_pages_out_in_all_their_ways() {
+    let origin = Origin::new(|_, _, stream| fine(stream));
+    let app = origin.address;
+    let config = format!(
+        r#"events {{}}
+        http {{
+            map $request_method $of {{ HEAD HEAD; default GET; }}
+            map $request_method $wants_out {{ PURGE 1; default 0; }}
+            map "$remote_addr:$request_method" $may_purge {{ ~^127\. 1; default 0; }}
+            proxy_cache_path /tmp/none levels=1:2 keys_zone=pages:1m;
+            add_header X-Cache $upstream_cache_status;
+            proxy_cache pages;
+            proxy_set_header Host $host;
+            server {{
+                listen 127.0.0.1:0;
+                proxy_cache_key "$scheme$of$host$request_uri";
+                location / {{ proxy_pass http://{app}; }}
+                location = /purge {{
+                    limit_except POST {{ deny all; }}
+                    if ($may_purge = 0) {{ return 403; }}
+                    proxy_cache_purge pages $http_x_purge_key;
+                }}
+                location ~ /out(/.*) {{
+                    allow 127.0.0.1;
+                    deny all;
+                    proxy_cache_purge pages "$scheme$of$host$1";
+                }}
+                location ~ /closed(/.*) {{ allow 192.0.2.1; deny all; proxy_cache_purge pages "$scheme$of$host$1"; }}
+                location /method/ {{ proxy_pass http://{app}; proxy_cache_purge PURGE from 127.0.0.1; }}
+                location /far/ {{ proxy_pass http://{app}; proxy_cache_purge PURGE from 192.0.2.1; }}
+                location /plus/ {{ proxy_pass http://{app}; proxy_cache_purge $wants_out; }}
+            }}
+            server {{
+                listen 127.0.0.1:0;
+                server_name usual.test;
+                location / {{ proxy_pass http://{app}; }}
+                location ~ /out(/.*) {{ proxy_cache_purge pages ${{scheme}}{app}$1$is_args$args; cache_purge_legacy_status off; }}
+            }}
+        }}"#
+    );
+    let server = Server::with(&config, &[]);
+    let say = |method: &str, host: &str, target: &str, more: &str| {
+        let raw = format!("{method} {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n{more}\r\n");
+        parts(&server.send(&raw)).0
+    };
+    let gone = |target: &str| how(&ask(&server, target, "")) == "MISS";
+    for target in ["/a", "/b?c=d", "/method/a", "/far/a", "/plus/a"] {
+        until(&server, target, "HIT");
+    }
+    assert_eq!(say("POST", "example.org", "/purge", "X-Purge-Key: httpGETexample.org/a\r\nContent-Length: 0\r\n"), 200);
+    assert!(gone("/a"));
+    assert_eq!(say("POST", "example.org", "/purge", "X-Purge-Key: httpGETexample.org/none\r\nContent-Length: 0\r\n"), 412);
+    assert_eq!(say("PUT", "example.org", "/purge", "X-Purge-Key: httpGETexample.org/a\r\nContent-Length: 0\r\n"), 403);
+    // The path of the location has no query, and that of nginx has none either.
+    assert_eq!(say("GET", "example.org", "/out/b?c=d", ""), 412);
+    assert!(!gone("/b?c=d"));
+    assert_eq!(say("GET", "example.org", "/out/a", ""), 200);
+    assert!(gone("/a"));
+    assert_eq!(say("GET", "example.org", "/closed/a", ""), 403);
+    assert_eq!(say("PURGE", "example.org", "/method/a", ""), 200);
+    assert!(gone("/method/a"));
+    assert_eq!(say("PURGE", "example.org", "/method/none", ""), 412);
+    assert_eq!(say("PURGE", "example.org", "/far/a", ""), 403);
+    assert!(!gone("/far/a"));
+    assert_eq!(say("PURGE", "example.org", "/plus/a", ""), 204);
+    assert!(gone("/plus/a"));
+    // The key that nginx makes by itself.
+    for _ in 0..2 {
+        assert_eq!(say("GET", "usual.test", "/b?c=d", ""), 200);
+    }
+    let count = origin.count("/b?c=d");
+    assert_eq!(say("GET", "usual.test", "/out/b?c=d", ""), 200);
+    assert_eq!(say("GET", "usual.test", "/out/b?c=d", ""), 404);
+    assert_eq!(say("GET", "usual.test", "/b?c=d", ""), 200);
+    assert_eq!(origin.count("/b?c=d"), count + 1);
+}
+
+#[test]
+fn two_applications_with_one_key_do_not_share_their_pages() {
+    let [one, two] = ["one", "two"].map(|name| Origin::new(move |_, _, stream| reply(stream, 200, LONG, name.as_bytes())));
+    let site = |name: &str, origin: &Origin| {
+        format!("server {{ listen 127.0.0.1:0; server_name {name}.test; location / {{ proxy_pass http://{}; }} }}\n", origin.address)
+    };
+    let lines = "proxy_cache_path /tmp/none keys_zone=z:1m; proxy_cache z; proxy_cache_key $scheme$proxy_host$request_uri;";
+    let config = format!("events {{}}\nhttp {{ {lines}\n{}{} }}\n", site("one", &one), site("two", &two));
+    let server = Server::with(&config, &[]);
+    for _ in 0..3 {
+        for name in ["one", "two"] {
+            let raw = format!("GET /page HTTP/1.1\r\nHost: {name}.test\r\nConnection: close\r\n\r\n");
+            assert_eq!(parts(&server.send(&raw)), (200, name.as_bytes().to_vec()));
+        }
+    }
+    assert_eq!((one.count("/page"), two.count("/page")), (1, 1));
 }
 
 #[test]

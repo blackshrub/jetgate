@@ -50,6 +50,54 @@ An application with `Vary` gets a copy for each kind of visitor. `Vary: Accept-E
 gives those who have this cookie answers of their own, and never shows them to anybody else. In nginx this takes `proxy_cache_bypass` and
 `proxy_no_cache` together, and with only one of them the page of one visitor can go to all others.
 
+## Taking pages out before their time
+
+A page has changed, and nobody should see the old one any more. On the server:
+
+```sh
+jetgate purge https://example.com/news/today
+jetgate purge 'https://example.com/news/*'
+```
+
+A star at the end stands for all that begin so, and `jetgate purge '*'` empties the cache. The next visitor gets the new page, whichever
+worker answers.
+
+An application can say it with a request. One line allows that:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+  cache 10m
+  cache-purge
+}
+```
+
+```sh
+curl -X PURGE https://example.com/news/today
+curl -X PURGE 'https://example.com/news/*'
+```
+
+The answer says how many pages were taken out. Only this machine may ask, over HTTP as well as HTTPS. `cache-purge from 10.0.0.0/8` lets
+others do it, and everybody else gets a 403. **If a proxy, a tunnel or a load balancer runs on the same machine, say so with
+[`trust` or `proxy`](behind.md).** Without that line, its visitors look like this machine and can empty your cache.
+
+An application that knows only the keys of its pages gets an address of its own for them:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+  cache 10m
+  cache-key {host}{uri}
+  /purge {
+    allow 127.0.0.0/8 10.0.0.0/8
+    purge default {header.x-purge-key} or 404
+  }
+}
+```
+
+`curl -H 'X-Purge-Key: example.com/news/*' https://example.com/purge` takes out the news. `default` is the usual store, and `or 404` is the
+answer if there was nothing to take out.
+
 ## All lines
 
 | Line | What it does | Without it |
@@ -64,6 +112,9 @@ gives those who have this cookie answers of their own, and never shows them to a
 | `cache-uses 2` | Keeps a page only once it was asked for so often. | `1` |
 | `cache-skip {query.fresh}` | Asks the application, and keeps its answer for all. | |
 | `cache-leave-out {cookie.session}` | Does not keep the answer. What is there is still sent. | |
+| `cache-purge from private` | Who may take pages out with the method `PURGE`. | `PURGE` goes to the application |
+| `cache-purge if {header.x-gone}` | Takes the page out if one of these is there, whatever the method. The answer is an empty 204. | |
+| `purge default {header.x-key}` | In a block: takes out the page with this key. | |
 | `cache-store pictures 1GB idle 7d` | Above the sites: a store of its own, for `cache 7d in pictures`. | one of 256 MB for all sites |
 
 A value counts as there when it is neither empty nor `0`.
@@ -86,13 +137,13 @@ A value counts as there when it is neither empty nor `0`.
 ## Coming from nginx
 
 jetgate reads `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_key`, `proxy_cache_bypass`, `proxy_no_cache`,
-`proxy_cache_use_stale`, `proxy_cache_lock`, `proxy_cache_min_uses` and `proxy_ignore_headers`, and their `fastcgi_` relatives, as they are.
-Four things are different:
+`proxy_cache_use_stale`, `proxy_cache_lock`, `proxy_cache_min_uses`, `proxy_cache_purge` and `proxy_ignore_headers`, and their `fastcgi_`
+relatives, as they are. `proxy_cache_purge` is read in the three ways in which people write it: with `PURGE from`, with a zone and a key,
+and with a variable, as in NGINX Plus. Three things are different:
 
 - Pages are kept in memory only, at most 256 MB for each `proxy_cache_path`. After a restart the cache is empty.
 - What nginx does only with a line, jetgate always does: one request at a time for a page, renewal in the background, and `If-Modified-Since`
   to the application.
 - Answers from the cache have an `Age` header, as RFC 9111 wants.
-- A page cannot be purged by hand yet. `cache-skip` renews one.
 
 `jetgate check` names every line that has no effect here.

@@ -126,6 +126,8 @@ pub struct Site {
     pub area: Arc<Area>,
     /// Blocks that are only called by others.
     pub named: HashMap<String, Arc<Area>>,
+    /// Those of its names of which it fills in what they have found.
+    pub patterns: Vec<Pattern>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +204,8 @@ pub struct Area {
     /// The longest first. The last word says whether it is taken before any pattern.
     pub starts: Vec<(Vec<u8>, usize, bool)>,
     pub patterns: Vec<(Pattern, usize)>,
+    /// It fills in parts that a pattern has found, or a block below does.
+    pub keeps_parts: bool,
 }
 
 /// Who answers.
@@ -217,6 +221,16 @@ pub enum Answer {
     Metrics {
         short: bool,
     },
+    Purge(TakeOut),
+}
+
+/// Takes the pages with this key out of a store, or with a star at its end all whose keys begin so.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TakeOut {
+    pub store: usize,
+    pub key: Text,
+    /// The number of the answer if there were none.
+    pub missing: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -398,8 +412,17 @@ pub struct Map {
 }
 
 impl Map {
-    /// The number of the value that belongs to this one, if it is listed.
-    pub fn find(&self, value: &[u8]) -> Option<usize> {
+    /// The value that belongs to this one, and the pattern that has found it.
+    pub fn find(&self, value: &[u8]) -> (&Text, Option<&Pattern>) {
+        if let Some(number) = self.listed(value) {
+            return (&self.values[number], None);
+        }
+        let found = self.patterns.iter().find(|(pattern, _)| pattern.is_match(value));
+        found.map_or((&self.other, None), |(pattern, number)| (&self.values[*number], Some(pattern)))
+    }
+
+    /// The number of the value if this one is listed without a pattern.
+    fn listed(&self, value: &[u8]) -> Option<usize> {
         if !self.nets.is_empty() {
             let address = std::str::from_utf8(value).ok()?.parse().ok()?;
             return self.nets.iter().find(|(net, _)| net.holds(address)).map(|&(_, number)| number);
@@ -411,8 +434,7 @@ impl Map {
         let small = value.to_ascii_lowercase();
         let end = || self.ends.iter().find(|(end, _)| small.ends_with(end)).map(|&(_, number)| number);
         let start = || self.starts.iter().find(|(start, _)| small.starts_with(start)).map(|&(_, number)| number);
-        let pattern = || self.patterns.iter().find(|(pattern, _)| pattern.is_match(value)).map(|&(_, number)| number);
-        self.exact.get(&small).copied().or_else(end).or_else(start).or_else(pattern)
+        self.exact.get(&small).copied().or_else(end).or_else(start)
     }
 }
 
@@ -661,6 +683,14 @@ pub enum Checked {
     ByFile(PathBuf),
 }
 
+/// What an application says to the server in front of it, and about itself. That is nothing for visitors.
+pub const USUALLY_HIDDEN: [&str; 7] =
+    ["server", "x-accel-buffering", "x-accel-charset", "x-accel-expires", "x-accel-limit-rate", "x-accel-redirect", "x-pad"];
+
+pub fn usually_hidden() -> Vec<String> {
+    USUALLY_HIDDEN.map(str::to_owned).to_vec()
+}
+
 /// What an application is told about a visitor. The connection comes from this server, so it could not know otherwise.
 pub fn usual_app_headers() -> Vec<(String, Option<Text>)> {
     let host = || Value::Header("host".to_owned());
@@ -715,6 +745,18 @@ pub struct Cache {
     pub ignore: Vec<String>,
     /// Kept only once it was asked for so often.
     pub uses: u32,
+    pub purge: Option<Purge>,
+}
+
+/// Who may take a page out by asking for it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Purge {
+    /// These addresses with the method PURGE. None is everybody.
+    pub from: Vec<Option<Net>>,
+    /// Every request for which one of these holds.
+    pub when: Vec<Text>,
+    /// The number of the answer if there was no page.
+    pub missing: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -782,6 +824,7 @@ impl Default for Cache {
             together,
             ignore: Vec::new(),
             uses: 1,
+            purge: None,
         }
     }
 }
@@ -827,7 +870,7 @@ impl Default for Settings {
             app_headers: usual_app_headers(),
             app_certificate: Checked::No,
             app_name: None,
-            hidden: Vec::new(),
+            hidden: usually_hidden(),
             retry: Retry::default(),
             redirects: Vec::new(),
             redirects_as_usual: true,
@@ -841,9 +884,15 @@ impl Default for Settings {
 impl Site {
     /// The innermost block that answers a path, or the site itself.
     pub fn find(&self, path: &[u8]) -> &Arc<Area> {
+        self.find_by(path, |_| {})
+    }
+
+    /// The same. `each` gets the patterns that have led there, if somebody wants to know what they have found.
+    pub fn find_by<'a>(&'a self, path: &[u8], mut each: impl FnMut(&'a Pattern)) -> &'a Arc<Area> {
         let mut area = &self.area;
-        while let Some(below) = area.find(path) {
+        while let Some((below, pattern)) = area.find(path) {
             area = below;
+            pattern.filter(|pattern| below.keeps_parts || !pattern.names().is_empty()).into_iter().for_each(&mut each);
         }
         area
     }
@@ -864,16 +913,18 @@ impl Site {
 }
 
 impl Area {
-    /// The block below this one that answers a path, if there is one.
-    pub fn find(&self, path: &[u8]) -> Option<&Arc<Self>> {
+    /// The block below this one that answers a path, if there is one, and its pattern if it has one.
+    fn find(&self, path: &[u8]) -> Option<(&Arc<Self>, Option<&Pattern>)> {
         if let Some(&number) = self.exact.get(path) {
-            return Some(&self.below[number]);
+            return Some((&self.below[number], None));
         }
         let start = self.starts.iter().find(|(start, ..)| path.starts_with(start));
         if let Some(&(_, number, true)) = start {
-            return Some(&self.below[number]);
+            return Some((&self.below[number], None));
         }
-        let pattern = self.patterns.iter().find(|(pattern, _)| pattern.is_match(path)).map(|&(_, number)| number);
-        pattern.or(start.map(|&(_, number, _)| number)).map(|number| &self.below[number])
+        if let Some((pattern, number)) = self.patterns.iter().find(|(pattern, _)| pattern.is_match(path)) {
+            return Some((&self.below[*number], Some(pattern)));
+        }
+        start.map(|&(_, number, _)| (&self.below[number], None))
     }
 }

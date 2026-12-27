@@ -1034,6 +1034,41 @@ mod tests {
         assert_eq!(in_both(use_again), [5; 2]);
     }
 
+    /// A program that is being started has all descriptors for a moment, so what is closed here is not gone yet.
+    #[test]
+    fn the_number_of_a_connection_that_somebody_else_still_holds_can_be_used_again() {
+        fn write_soon(mut other: UnixStream) -> thread::JoinHandle<UnixStream> {
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(20));
+                other.write_all(b"What?").unwrap();
+                other
+            })
+        }
+        async fn use_again() -> usize {
+            let (other, own) = UnixStream::pair().unwrap();
+            own.set_nonblocking(true).unwrap();
+            let held = own.try_clone().unwrap();
+            let number = own.into_raw_fd();
+            let first = Socket::accepted(number);
+            let writer = write_soon(other);
+            first.receive().await.unwrap();
+            drop(first);
+            sleep(Duration::from_millis(5)).await;
+            // Something comes for the one who is gone, while the next one has the number.
+            writer.join().unwrap().write_all(b"Hello?").unwrap();
+            let (other, own) = UnixStream::pair().unwrap();
+            own.set_nonblocking(true).unwrap();
+            // SAFETY: nobody uses this number now.
+            assert_eq!(unsafe { libc::dup2(own.as_raw_fd(), number) }, number);
+            sleep(Duration::from_millis(5)).await;
+            let writer = write_soon(other);
+            let length = Socket::accepted(number).receive().await.unwrap().len();
+            drop((writer.join(), held));
+            length
+        }
+        assert_eq!(in_both(use_again), [5; 2]);
+    }
+
     #[test]
     fn receives_when_all_buffers_are_in_use() {
         async fn keep_all() -> (bool, bool, bool) {

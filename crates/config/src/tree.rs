@@ -448,6 +448,16 @@ fn write_lines(lines: &[Line], depth: usize, out: &mut String) {
 
 fn write_word(word: &Word, is_first: bool, out: &mut String) {
     let text = &word.text;
+    // At the start of a line in a table, quotes tell a value from a word of the language. A pattern has them behind its sign.
+    if is_first && word.quoted && (matches!(&**text, "else" | "default") || text.starts_with(['~', '='])) {
+        return write_quoted(text, out);
+    }
+    if is_first && !word.quoted && text.starts_with('~') && text.contains([' ', '\t', '"']) {
+        let sign = if text.starts_with("~*") { "~*" } else { "~" };
+        out.push_str(sign);
+        out.push(' ');
+        return write_quoted(&text[sign.len()..], out);
+    }
     let special = text.is_empty()
         || text.contains([' ', '\t', '\n', '\r', '"'])
         || text.starts_with(['#', '\'', ','])
@@ -457,6 +467,10 @@ fn write_word(word: &Word, is_first: bool, out: &mut String) {
     if !special || is_first && !text.contains(' ') && !text.is_empty() {
         return out.push_str(text);
     }
+    write_quoted(text, out);
+}
+
+fn write_quoted(text: &str, out: &mut String) {
     out.push('"');
     let mut rest = text.chars().peekable();
     while let Some(c) = rest.next() {

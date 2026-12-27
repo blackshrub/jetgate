@@ -38,6 +38,7 @@ use std::{
 mod beside;
 mod cached;
 mod fault;
+pub mod purge;
 mod script;
 mod shrink;
 use beside::Aside;
@@ -229,6 +230,10 @@ fn challenge(setup: &Setup, visitor: &Visitor, r: &http::Request) -> Option<Vec<
 fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Option<Next<'s>> {
     let (known, settings) = (&plan.known, plan.settings());
     let setup = known.setup;
+    if known.purge.is_some() {
+        // No application sees it, and the rules forbid its method.
+        return None;
+    }
     if matches!(r.body, Body::Length(length) if settings.upload > 0 && length > settings.upload) {
         return Some(Next::Refuse(413));
     }
@@ -469,6 +474,9 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
 /// Goes from one way to answer to the next until one of them works.
 async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<()> {
     let mut next = mem::replace(&mut plan.next, Next::Drop);
+    if let Some(wish) = plan.known.purge.take() {
+        next = purge::purge(&mut plan.known, wish, next);
+    }
     loop {
         if !plan.known.copies.is_empty() {
             let copies = mem::take(&mut plan.known.copies);
@@ -505,6 +513,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             }
             Next::Say(status, kind, text) => return say(client, &mut plan.known, status, None, (kind, text)).await,
             Next::Move(status, to) => return say(client, &mut plan.known, status, Some(&to), ("", Vec::new())).await,
+            Next::Purge(what) => purge::take_out(&plan.known, what),
             Next::Ask(question) => match Box::pin(beside::ask(client, plan, question)).await? {
                 Some(next) => next,
                 None => return Ok(()),
@@ -982,7 +991,11 @@ fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let rest = to.strip_prefix(b"http://")?;
-    let after = |name: &str| rest.strip_prefix(name.as_bytes()).filter(|rest| rest.first() == Some(&b'/'));
+    let after = |name: &str| {
+        // An application that is told its name without the usual port writes it so too.
+        let names = [Some(name), name.strip_suffix(":80")].into_iter().flatten();
+        names.filter_map(|name| rest.strip_prefix(name.as_bytes())).find(|rest| rest.first() == Some(&b'/'))
+    };
     let member = known.reply.member.as_ref().and_then(|member| after(&member.name));
     let group = || if let To::Group(number) = &app.to { after(&known.setup.config().groups[*number].name) } else { None };
     // Nobody knows any more which of the applications has given an answer that comes from the store.
