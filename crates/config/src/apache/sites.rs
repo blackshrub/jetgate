@@ -10,6 +10,7 @@ use std::collections::HashSet;
 mod headers;
 mod https;
 mod logs;
+mod marks;
 mod paths;
 mod sections;
 mod smaller;
@@ -72,11 +73,6 @@ const LATER: &[(&str, &[&str])] = &[
             "RewriteBase",
             "RewriteOptions",
             "FallbackResource",
-            "SetEnv",
-            "SetEnvIf",
-            "SetEnvIfNoCase",
-            "BrowserMatch",
-            "PassEnv",
             "php_value",
             "php_flag",
             "php_admin_value",
@@ -103,7 +99,8 @@ const DONE: &str = " customlog transferlog logformat directoryindex redirect red
     expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset \
     directory directorymatch files filesmatch location locationmatch require requireall requireany requirenone \
     order allow deny allowoverride allowoverridelist options \
-    addoutputfilterbytype addoutputfilter setoutputfilter ";
+    addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \
+    unsetenv passenv ";
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
@@ -148,8 +145,12 @@ pub struct Sites<'a> {
     by_itself: Vec<At>,
     for_tls: Vec<At>,
     messages: Vec<At>,
+    /// Variables that only old browsers need.
+    for_old: Vec<At>,
     /// The lines `log-format` that go above the sites.
     formats: Vec<Line>,
+    /// The maps that say what a variable is.
+    maps: Vec<Line>,
 }
 
 /// The lines with this name.
@@ -198,7 +199,9 @@ impl<'a> Sites<'a> {
             by_itself: Vec::new(),
             for_tls: Vec::new(),
             messages: Vec::new(),
+            for_old: Vec::new(),
             formats: Vec::new(),
+            maps: Vec::new(),
         }
     }
 
@@ -443,13 +446,16 @@ impl<'a> Sites<'a> {
             sites.push(Line { words: names, block: Some(lines), remarks: host.line.remarks.clone() });
         }
         self.unused(&shared);
-        self.said.lines = self.formats();
+        let formats = self.formats();
+        self.said.lines = std::mem::take(&mut self.maps);
+        self.said.lines.extend(formats);
         self.said.lines.extend(top);
         self.said.lines.extend(sites);
         for (lines, why) in [
             (std::mem::take(&mut self.by_itself), "jetgate does this by itself or has no use for it"),
             (std::mem::take(&mut self.for_tls), "TLS is safe here without these lines"),
             (std::mem::take(&mut self.messages), "jetgate writes its messages where the system collects them"),
+            (std::mem::take(&mut self.for_old), "only browsers from before 2010 need this"),
         ] {
             let mut names: Vec<_> = lines.iter().map(|at| self.spelled(*at)).collect();
             names.sort_unstable();
@@ -467,6 +473,7 @@ impl<'a> Sites<'a> {
         self.pages(lines, out);
         let around = [self.main];
         self.smaller(lines, if std::ptr::eq(lines, self.main) { &[] } else { &around }, out);
+        self.marks(lines);
         for line in lines {
             self.other(line);
         }

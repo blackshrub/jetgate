@@ -168,8 +168,8 @@ fn what_stays_out_is_said_once_for_each_name() {
              Write that file as SSLCertificateFile, and take out this line.\n\n1 mistake in 1 file",
         ),
         (
-            "CustomLog /var/log/httpd/example.log combined env=!dontlog",
-            "4:51: \"env=!dontlog\" picks the requests for this log, and this version cannot do that yet, so all of them would be in it\n  4 |     CustomLog /var/log/httpd/example.log combined env=!dontlog\n    |                                                   ^^^^^^^^^^^^\n  Take out env=!dontlog if the log may have every request.\n\n1 mistake in 1 file",
+            "CustomLog /var/log/httpd/example.log combined expr=%{TIME}",
+            "4:51: \"expr=%{TIME}\" picks the requests for this log, and this version cannot do that yet, so all of them would be in it\n  4 |     CustomLog /var/log/httpd/example.log combined expr=%{TIME}\n    |                                                   ^^^^^^^^^^^^\n  Take out expr=%{TIME} if the log may have every request.\n\n1 mistake in 1 file",
         ),
         (
             "CustomLog /var/log/httpd/example.log \"%h %{TRACE}e\"",
@@ -766,6 +766,433 @@ fn filters_that_do_something_else_say_what_to_write() {
          \n\
          7 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
          Change the lines above, then look again with: jetgate check FOLDER\n\
+         "
+    );
+}
+
+/// A map says what a variable is, and the last line that fits counts.
+#[test]
+fn a_log_goes_by_what_other_lines_say_about_a_request() {
+    let (lines, notes) = said(
+        "marks-logs",
+        "Listen 80\n\
+         SetEnvIf Request_URI \"^/health$\" dontlog\n\
+         CustomLog /var/log/httpd/access.log common env=!dontlog\n\
+         CustomLog /var/log/httpd/shop.log combined env=shop\n\
+         <VirtualHost *:80>\n\
+         ServerName example.com\n\
+         DocumentRoot /var/www\n\
+         SetEnvIfNoCase User-Agent \"uptime check\" DontLog=yes\n\
+         SetEnvIf User-Agent ^curl/ dontlog\n\
+         SetEnvIf Remote_Addr ^10\\. !dontlog\n\
+         SetEnvIf X-Forwarded-For . forwarded\n\
+         CustomLog /var/log/httpd/direct.log combined env=!forwarded\n\
+         CustomLog /var/log/httpd/proxy.log \"%{X-Forwarded-For}i %U\" env=forwarded\n\
+         CustomLog /var/log/httpd/people.log combined env=!dontlog\n\
+         CustomLog /var/log/httpd/debug.log combined env=debug\n\
+         CustomLog /var/log/httpd/all.log combined env=!debug\n\
+         CustomLog /var/log/httpd/plain.log combined env=!HTTPS\n\
+         </VirtualHost>\n\
+         <VirtualHost *:80>\n\
+         ServerName example.org\n\
+         DocumentRoot /var/www\n\
+         SetEnv dontlog\n\
+         </VirtualHost>\n\
+         <VirtualHost *:80>\n\
+         ServerName example.net\n\
+         DocumentRoot /var/www\n\
+         <Location /server-status>\n\
+         SetEnv dontlog 1\n\
+         </Location>\n\
+         <Location /ping/>\n\
+         SetEnv dontlog 1\n\
+         </Location>\n\
+         <LocationMatch \"^/img/\">\n\
+         SetEnvIf Request_Method GET dontlog\n\
+         </LocationMatch>\n\
+         </VirtualHost>\n\
+         <VirtualHost *:80>\n\
+         ServerName example.info\n\
+         DocumentRoot /var/www\n\
+         SetEnvIf Remote_Addr ^127\\. path=local\n\
+         SetEnvIf path ^local$ quiet\n\
+         CustomLog /var/log/httpd/info.log combined env=!quiet\n\
+         </VirtualHost>\n\
+         <VirtualHost *:80>\n\
+         ServerName example.biz\n\
+         DocumentRoot /var/www\n\
+         SetEnv SHOP\n\
+         </VirtualHost>\n\
+         ",
+    );
+    assert_eq!(
+        lines,
+        "map {dontlog} from {path} {\n    \
+         ~ ^/health$ 1\n\
+         }\n\
+         \n\
+         map {not-dontlog} from {dontlog} {\n    \
+         \"\" 1\n\
+         }\n\
+         \n\
+         map {forwarded} from {header.x-forwarded-for} {\n    \
+         ~ . 1\n\
+         }\n\
+         \n\
+         map {not-forwarded} from {forwarded} {\n    \
+         \"\" 1\n\
+         }\n\
+         \n\
+         map {dontlog-2} from {header.user-agent} {\n    \
+         ~ ^curl/ 1\n    \
+         ~* \"uptime check\" 1\n    \
+         else {dontlog}\n\
+         }\n\
+         \n\
+         map {dontlog-3} from {client} {\n    \
+         ~ ^10\\. \"\"\n    \
+         else {dontlog-2}\n\
+         }\n\
+         \n\
+         map {not-dontlog-3} from {dontlog-3} {\n    \
+         \"\" 1\n\
+         }\n\
+         \n\
+         map {not-https} from {https} {\n    \
+         \"\" 1\n\
+         }\n\
+         \n\
+         map {dontlog-4} from {method} {\n    \
+         ~ GET 1\n    \
+         else {dontlog}\n\
+         }\n\
+         \n\
+         map {dontlog-5} from {path} {\n    \
+         ~ ^/img/ {dontlog-4}\n    \
+         else {dontlog}\n\
+         }\n\
+         \n\
+         map {dontlog-6} from {path} {\n    \
+         ~ ^/ping/ 1\n    \
+         ~ ^/server-status(/|$) 1\n    \
+         else {dontlog-5}\n\
+         }\n\
+         \n\
+         map {not-dontlog-6} from {dontlog-6} {\n    \
+         \"\" 1\n\
+         }\n\
+         \n\
+         map {env-path} from {client} {\n    \
+         ~ ^127\\. local\n\
+         }\n\
+         \n\
+         map {quiet} from {env-path} {\n    \
+         ~ ^local$ 1\n\
+         }\n\
+         \n\
+         map {not-quiet} from {quiet} {\n    \
+         \"\" 1\n\
+         }\n\
+         \n\
+         log-format common \"{client} - {user} [{time}] \\\"{request}\\\" {status} {sent.body}\"\n\
+         log-format custom_1 \"{header.x-forwarded-for} {path}\"\n\
+         log /var/log/httpd/access.log common if {not-dontlog}\n\
+         \n\
+         http://example.com, http://* {\n    \
+         log off\n    \
+         log /var/log/httpd/direct.log if {not-forwarded}\n    \
+         log /var/log/httpd/proxy.log custom_1 if {forwarded}\n    \
+         log /var/log/httpd/people.log if {not-dontlog-3}\n    \
+         log /var/log/httpd/all.log\n    \
+         log /var/log/httpd/plain.log if {not-https}\n    \
+         files /var/www\n\
+         }\n\
+         \n\
+         http://example.org {\n    \
+         log off\n    \
+         files /var/www\n\
+         }\n\
+         \n\
+         http://example.net {\n    \
+         log off\n    \
+         log /var/log/httpd/access.log common if {not-dontlog-6}\n    \
+         files /var/www\n\
+         }\n\
+         \n\
+         http://example.info {\n    \
+         log off\n    \
+         log /var/log/httpd/info.log if {not-quiet}\n    \
+         files /var/www\n\
+         }\n\
+         \n\
+         http://example.biz {\n    \
+         log off\n    \
+         log /var/log/httpd/access.log common if {not-dontlog}\n    \
+         log /var/log/httpd/shop.log\n    \
+         files /var/www\n\
+         }\n\
+         "
+    );
+    assert_eq!(
+        notes,
+        [
+            "no line sets debug for example.com, so nothing gets into this log, and it stays out",
+            "every request for example.org has dontlog, so none of them gets into this log",
+        ]
+    );
+}
+
+/// Debian and Red Hat have such lines in every configuration.
+#[test]
+fn variables_for_old_browsers_are_one_note() {
+    let (lines, notes) = said(
+        "marks-browsers",
+        "Listen 80\n\
+         <IfModule mod_setenvif.c>\n\
+         BrowserMatch \"Mozilla/2\" nokeepalive\n\
+         BrowserMatch \"MSIE 4\\.0b2;\" nokeepalive downgrade-1.0 force-response-1.0\n\
+         BrowserMatch \"RealPlayer 4\\.0\" force-response-1.0\n\
+         BrowserMatch \"Microsoft Data Access Internet Publishing Provider\" redirect-carefully\n\
+         BrowserMatch \" Konqueror/4\" redirect-carefully\n\
+         BrowserMatchNoCase \\bMSIE !no-gzip !gzip-only-text/html\n\
+         </IfModule>\n\
+         <VirtualHost *:80>\n\
+         ServerName example.com\n\
+         DocumentRoot /var/www\n\
+         SetEnvIf User-Agent \".*MSIE.*\" nokeepalive ssl-unclean-shutdown downgrade-1.0 force-response-1.0\n\
+         UnsetEnv LD_LIBRARY_PATH\n\
+         </VirtualHost>\n\
+         ",
+    );
+    assert_eq!(
+        lines,
+        "http://example.com, http://* {\n    \
+         files /var/www\n\
+         }\n\
+         "
+    );
+    assert_eq!(
+        notes,
+        [
+            "jetgate does this by itself or has no use for it: UnsetEnv",
+            "only browsers from before 2010 need this: !gzip-only-text/html, !no-gzip, downgrade-1.0, force-response-1.0, nokeepalive, redirect-carefully, ssl-unclean-shutdown",
+        ]
+    );
+}
+
+/// `no-gzip` counts more than every filter.
+#[test]
+fn what_shall_not_get_smaller_stays_as_it_is() {
+    let (lines, notes) = said(
+        "marks-smaller",
+        "Listen 80\n\
+         <VirtualHost *:80>\n\
+         ServerName example.com\n\
+         DocumentRoot /var/www\n\
+         <Location />\n\
+         SetOutputFilter DEFLATE\n\
+         SetEnvIfNoCase Request_URI \\.(?:gif|jpe?g|png)$ no-gzip dont-vary\n\
+         </Location>\n\
+         <Location /events>\n\
+         SetEnv no-gzip 1\n\
+         </Location>\n\
+         </VirtualHost>\n\
+         <VirtualHost *:80>\n\
+         ServerName example.org\n\
+         DocumentRoot /var/www\n\
+         SetEnv no-gzip\n\
+         AddOutputFilterByType DEFLATE text/html\n\
+         <Location /texts>\n\
+         UnsetEnv no-gzip\n\
+         </Location>\n\
+         </VirtualHost>\n\
+         ",
+    );
+    assert_eq!(
+        lines,
+        "http://example.com, http://* {\n    \
+         files /var/www\n\
+         \n    \
+         /events {\n        \
+         compress off\n    \
+         }\n\
+         \n    \
+         /events/* {\n        \
+         compress off\n    \
+         }\n\
+         }\n\
+         \n\
+         http://example.org {\n    \
+         compress off\n    \
+         files /var/www\n\
+         \n    \
+         /texts {\n        \
+         compress on\n    \
+         }\n\
+         \n    \
+         /texts/* {\n        \
+         compress on\n    \
+         }\n\
+         }\n\
+         "
+    );
+    assert_eq!(
+        notes,
+        [
+            "\"SetOutputFilter DEFLATE\" is about all answers. Pictures, films and archives stay as they are here: they do not get smaller",
+            "\"SetEnvIfNoCase Request_URI \\.(?:gif|jpe?g|png)$ no-gzip dont-vary\" is not needed, because jetgate leaves these files as they are",
+            "jetgate makes texts smaller without a line for it, for each browser in the best way it knows",
+        ]
+    );
+}
+
+/// Whoever cannot be followed is a mistake, and so is every line that lets people in or keeps them out by a variable.
+#[test]
+fn variables_that_cannot_be_followed_say_what_to_write() {
+    let (folder, checked) = folder(
+        "marks-wrong",
+        &[(
+            "httpd.conf",
+            "Listen 80\n\
+             <VirtualHost *:80>\n\
+             ServerName example.com\n\
+             DocumentRoot /var/www\n\
+             SetEnv APP_ENV production\n\
+             PassEnv HOME LANG\n\
+             SetEnvIf Authorization \"(.*)\" HTTP_AUTHORIZATION=$1\n\
+             SetEnvIf X-Forwarded-Proto https HTTPS=on\n\
+             Header set X-Tls yes env=HTTPS\n\
+             SetEnvIf Request_URI\n\
+             SetEnvIf Request_URI \\.(js|png)$ no-gzip\n\
+             SetEnvIf Referer example no-gzip\n\
+             SetEnvIf Remote_Host example\\.net$ friend\n\
+             CustomLog /var/log/httpd/a.log combined env=friend\n\
+             SetEnvIf ^X-Bot.* 1 bot\n\
+             CustomLog /var/log/httpd/b.log combined env=!bot\n\
+             SetEnvIf X-Way (.*) way=$1\n\
+             SetEnvIf way ^/out out\n\
+             CustomLog /var/log/httpd/c.log combined env=out\n\
+             CustomLog /var/log/httpd/d.log combined env=SSL_CLIENT_VERIFY\n\
+             <Directory /var/www/health>\n\
+             SetEnv dontlog\n\
+             </Directory>\n\
+             CustomLog /var/log/httpd/e.log combined env=!dontlog\n\
+             BrowserMatchNoCase badbot bad\n\
+             Header set X-Robots-Tag noindex env=bad\n\
+             <Location /shop>\n\
+             Order allow,deny\n\
+             Allow from all\n\
+             Deny from env=bad\n\
+             </Location>\n\
+             <Location /cart>\n\
+             <RequireAll>\n\
+             Require all granted\n\
+             Require not env bad\n\
+             </RequireAll>\n\
+             </Location>\n\
+             <Location /raw>\n\
+             SetEnv no-gzip 1\n\
+             </Location>\n\
+             <Location /raw/data>\n\
+             AddOutputFilterByType DEFLATE model/obj\n\
+             </Location>\n\
+             </VirtualHost>\n\
+             ",
+        )],
+    );
+    let report = checked.report(&folder, true).replace(&format!("{}/", folder.display()), "");
+    assert_eq!(
+        report.replace(&*folder.to_string_lossy(), "FOLDER"),
+        "httpd.conf:5:8: APP_ENV is for PHP or an application, and this version cannot hand it on yet\n  \
+         5 | SetEnv APP_ENV production\n    \
+         |        ^^^^^^^\n  \
+         If nothing needs it, write \"# jetgate: skip\" above this line. Otherwise write the site in our own language for now, with: php /run/php/php-fpm.sock { param APP_ENV \"...\" }\n\
+         \n\
+         httpd.conf:6:9: HOME is for PHP or an application, and this version cannot hand it on yet\n  \
+         6 | PassEnv HOME LANG\n    \
+         |         ^^^^\n  \
+         If nothing needs it, write \"# jetgate: skip\" above this line. Otherwise write the site in our own language for now, with: php /run/php/php-fpm.sock { param HOME \"...\" }\n\
+         \n\
+         httpd.conf:6:14: LANG is for PHP or an application, and this version cannot hand it on yet\n  \
+         6 | PassEnv HOME LANG\n    \
+         |              ^^^^\n  \
+         If nothing needs it, write \"# jetgate: skip\" above this line. Otherwise write the site in our own language for now, with: php /run/php/php-fpm.sock { param LANG \"...\" }\n\
+         \n\
+         httpd.conf:7:31: HTTP_AUTHORIZATION is for PHP or an application, and this version cannot hand it on yet\n  \
+         7 | SetEnvIf Authorization \"(.*)\" HTTP_AUTHORIZATION=$1\n    \
+         |                               ^^^^^^^^^^^^^^^^^^^^^\n  \
+         If nothing needs it, write \"# jetgate: skip\" above this line. Otherwise write the site in our own language for now, with: php /run/php/php-fpm.sock { param HTTP_AUTHORIZATION \"...\" }\n\
+         \n\
+         httpd.conf:8:34: HTTPS is for PHP or an application, and this version cannot hand it on yet\n  \
+         8 | SetEnvIf X-Forwarded-Proto https HTTPS=on\n    \
+         |                                  ^^^^^^^^\n  \
+         If nothing needs it, write \"# jetgate: skip\" above this line. Otherwise write the site in our own language for now, with: php /run/php/php-fpm.sock { param HTTPS \"...\" }\n\
+         \n\
+         httpd.conf:10:1: \"SetEnvIf Request_URI\" is not whole\n  \
+         10 | SetEnvIf Request_URI\n     \
+         | ^^^^^^^^\n  \
+         Write it like: SetEnvIf Request_URI ^/health dontlog\n\
+         \n\
+         httpd.conf:11:1: \"SetEnvIf Request_URI \\.(js|png)$ no-gzip\" is also about files that jetgate makes smaller, and this version cannot leave them out yet\n  \
+         11 | SetEnvIf Request_URI \\.(js|png)$ no-gzip\n     \
+         | ^^^^^^^^\n  \
+         Write it into the site in our own language: ~ \\.(js|png)$ { compress off }\n\
+         \n\
+         httpd.conf:12:1: \"SetEnvIf Referer example no-gzip\" keeps some answers from getting smaller, and this version cannot pick them out\n  \
+         12 | SetEnvIf Referer example no-gzip\n     \
+         | ^^^^^^^^\n  \
+         Take no-gzip out if they may get smaller. If not, write it for all answers: SetEnv no-gzip 1\n\
+         \n\
+         httpd.conf:13:1: \"SetEnvIf Remote_Host example\\.net$ friend\" goes by a name, and jetgate only goes by addresses\n  \
+         13 | SetEnvIf Remote_Host example\\.net$ friend\n     \
+         | ^^^^^^^^\n  \
+         Write the address, such as: SetEnvIf Remote_Addr ^192\\.0\\.2\\.7$ dontlog\n\
+         \n\
+         httpd.conf:15:1: \"SetEnvIf ^X-Bot.* 1 bot\" looks at every header that fits \"^X-Bot.*\", and jetgate looks at one\n  \
+         15 | SetEnvIf ^X-Bot.* 1 bot\n     \
+         | ^^^^^^^^\n  \
+         Write one line for each header, with its whole name.\n\
+         \n\
+         httpd.conf:18:1: \"SetEnvIf way ^/out out\" goes by a part of what another line found, and this version cannot do that yet\n  \
+         18 | SetEnvIf way ^/out out\n     \
+         | ^^^^^^^^\n  \
+         Let this line look at the header or the address itself.\n\
+         \n\
+         httpd.conf:20:41: \"env=SSL_CLIENT_VERIFY\" picks the requests for this log, and this version cannot do that yet, so all of them would be in it\n  \
+         20 | CustomLog /var/log/httpd/d.log combined env=SSL_CLIENT_VERIFY\n     \
+         |                                         ^^^^^^^^^^^^^^^^^^^^^\n  \
+         Take out env=SSL_CLIENT_VERIFY if the log may have every request.\n\
+         \n\
+         httpd.conf:22:1: \"SetEnv dontlog\" decides what gets into a log, and this version cannot follow it here\n  \
+         22 | SetEnv dontlog\n     \
+         | ^^^^^^\n  \
+         Write it outside of all sections, by the address: SetEnvIf Request_URI ^/health dontlog\n\
+         \n\
+         httpd.conf:26:1: jetgate has no condition for a header, so X-Robots-Tag would not go by \"env=bad\"\n  \
+         26 | Header set X-Robots-Tag noindex env=bad\n     \
+         | ^^^^^^\n  \
+         To have it always, write: Header set X-Robots-Tag noindex. If not, take the line out.\n\
+         \n\
+         httpd.conf:30:1: \"Deny from env=bad\" goes by env=bad, and jetgate only goes by addresses\n  \
+         30 | Deny from env=bad\n     \
+         | ^^^^\n  \
+         Write the addresses, such as Require ip 192.0.2.7\n\
+         \n\
+         httpd.conf:35:1: \"Require not env bad\" is a rule for visitors that this version cannot translate\n  \
+         35 | Require not env bad\n     \
+         | ^^^^^^^\n  \
+         Write who may come in with \"Require ip\"\n\
+         \n\
+         httpd.conf:42:1: \"AddOutputFilterByType DEFLATE model/obj\" and \"SetEnv no-gzip\" stand in different sections, and this version cannot tell which of them counts\n  \
+         42 | AddOutputFilterByType DEFLATE model/obj\n     \
+         | ^^^^^^^^^^^^^^^^^^^^^\n  \
+         Write one of them outside of all sections, or take it out.\n\
+         \n\
+         17 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
+         Change the lines above, then look again with: jetgate check FOLDER\n\
+         \n\
+         Good to know:\n  \
+         httpd.conf:9: env=HTTPS never holds in this site, so X-Tls is left out\n\
          "
     );
 }

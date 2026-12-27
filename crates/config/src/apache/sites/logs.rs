@@ -1,5 +1,5 @@
 //! What is written about every request: the files of logs, and how their lines look.
-use super::{Line, Sites, Word, all};
+use super::{Line, Sites, Word, all, marks};
 use crate::{
     nginx::{make, word},
     tree::At,
@@ -164,15 +164,20 @@ impl<'a> Sites<'a> {
     pub(super) fn logs(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
         let logs = |lines: &'a [Line]| lines.iter().filter(|line| matches!(line.name(), "customlog" | "transferlog"));
         let is_site = !std::ptr::eq(lines, self.main);
-        if let Some(first) = logs(lines).next().filter(|_| is_site && logs(self.main).next().is_some()) {
+        // A site without logs has those above it. They stand in it once more if it sets what they go by.
+        let changes = |log: &Line| log.words.get(3).and_then(marks::goes_by).is_some_and(|(_, name)| marks::is_set(lines, &name));
+        let is_again = is_site && logs(lines).next().is_none() && logs(self.main).any(changes);
+        let from = if is_again { self.main } else { lines };
+        if let Some(first) = logs(from).next().filter(|_| is_site && logs(self.main).next().is_some()) {
             out.push(make(first, "log", vec![word(&first.words[0], "off")]));
         }
-        for line in logs(lines) {
-            out.extend(self.log(line, lines));
+        for line in logs(from) {
+            out.extend(self.log(line, from, lines));
         }
     }
 
-    fn log(&mut self, line: &'a Line, lines: &'a [Line]) -> Option<Line> {
+    /// `lines` have the formats that the log may name, and `site` says which variables a request has.
+    fn log(&mut self, line: &'a Line, lines: &'a [Line], site: &'a [Line]) -> Option<Line> {
         let Some(file) = line.words.get(1) else {
             let name = self.spelled(line.at());
             let fix = format!("Write the file after it, such as {name} /var/log/apache2/access.log");
@@ -183,17 +188,17 @@ impl<'a> Sites<'a> {
         if file.text == "/dev/null" {
             return None;
         }
+        let condition = match line.words.get(3) {
+            Some(condition) => self.condition(condition, site)?,
+            None => None,
+        };
         let format = self.format(line, lines);
-        if let Some(condition) = line.words.get(3) {
-            let shown = &condition.text;
-            let text =
-                format!("\"{shown}\" picks the requests for this log, and this version cannot do that yet, so all of them would be in it");
-            self.once(condition.at, text, Some(&format!("Take out {shown} if the log may have every request.")));
-            return None;
-        }
         let path = if file.text.starts_with('|') { self.path_behind(file) } else { Some(self.path(file)) };
         let mut words = vec![path?];
         words.extend(format.filter(|name| name != "combined").map(|name| word(line.words.get(2).unwrap_or(file), name)));
+        if let Some(value) = condition {
+            words.extend(["if", &value].map(|text| word(&line.words[3], text)));
+        }
         Some(make(line, "log", words))
     }
 

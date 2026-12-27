@@ -11,7 +11,8 @@ use std::{
 
 /// The settings that a section may hold like a site.
 const SETTINGS: &str = " header requestheader expiresactive expiresdefault expiresbytype limitrequestbody addtype adddefaultcharset \
-    directoryindex errordocument addoutputfilterbytype addoutputfilter setoutputfilter ";
+    directoryindex errordocument addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \
+    unsetenv passenv ";
 
 /// Who gets in: nobody of `not`, and if there is a list, only those of `only`.
 #[derive(Clone, Default, PartialEq)]
@@ -456,6 +457,7 @@ impl<'a> Sites<'a> {
             self.pages(inner, &mut section.lines);
             self.kept(inner, &mut section.lines);
             self.smaller(inner, &[self.main, lines], &mut section.lines);
+            self.marks(inner);
             // `*.txt` is also about A.TXT here, so a rule that lets people in says it exactly.
             let lets_in = [&section.new, &section.old].into_iter().flatten().any(|who| !who.is_nobody());
             if let Place::Pattern(head, _) = &mut section.place
