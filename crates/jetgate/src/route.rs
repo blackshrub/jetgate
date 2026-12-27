@@ -508,7 +508,13 @@ fn index(known: &Known, names: &[Text], folder: &[u8]) -> Option<(Vec<u8>, Optio
             return Some((name, None));
         }
         let path = [folder, &name].concat();
-        let found = known.look(known.area, &known.file(&path)?);
+        let mut place = known.file(&path)?;
+        // "file" says where the folder is, whatever the path. The page lies in it.
+        if known.area.settings.root.as_ref().is_some_and(|root| root.is_file) {
+            place.push(b'/');
+            place.extend_from_slice(&name);
+        }
+        let found = known.look(known.area, &place);
         found.file().is_some().then_some((path, Some(found)))
     })
 }

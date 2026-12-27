@@ -2565,6 +2565,43 @@ fn has_needed(lines: &[Line], is_renewed: bool) -> bool {
     })
 }
 
+/// The sign of a location, and its path.
+fn place(line: &Line) -> Option<(&str, Word)> {
+    let (sign, path) = match &line.words[1..] {
+        [path] => ("", path),
+        [sign, path] => (&*sign.text, path),
+        _ => return None,
+    };
+    // `location ~\.php$` is written without a space now and then. After a sign of its own, `~$` is a pattern for names that end so.
+    let joined = ["~*", "~", "="].into_iter().filter(|_| sign.is_empty());
+    let (sign, text) = joined
+        .filter_map(|sign| Some((sign, path.text.strip_prefix(sign)?.to_owned())))
+        .next()
+        .unwrap_or_else(|| (sign, path.text.clone()));
+    Some((sign, Word { text, ..path.clone() }))
+}
+
+/// If an application answers at `/shop/`, nginx sends whoever asks for `/shop` there, before it looks at patterns and at who somebody is.
+/// Only a block for `/shop` itself comes first. This makes the block that does the same, in the words of nginx.
+fn way_to_slash(line: &Line, beside: &[&Line]) -> Option<Line> {
+    let has_app = line.block.iter().flatten().any(|line| matches!(line.name(), "proxy_pass" | "fastcgi_pass"));
+    let (_, path) = place(line).filter(|(sign, _)| has_app && matches!(*sign, "" | "^~") && !is_challenge(line))?;
+    let short = path.text.strip_suffix('/').filter(|short| short.starts_with('/') && !short.contains(['*', '{']))?;
+    if beside.iter().filter_map(|line| place(line)).any(|(sign, other)| !sign.starts_with('~') && other.text == short) {
+        return None;
+    }
+    let mut to = String::new();
+    for byte in path.text.bytes() {
+        match byte.is_ascii_alphanumeric() || b"/-._~!&'()+,;=:@".contains(&byte) {
+            true => to.push(byte.into()),
+            false => to.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    let answer = make(line, "return", vec![word(&path, "301"), word(&path, to + "$is_args$args")]);
+    let way = make(line, "location", vec![word(&path, "="), word(&path, short)]);
+    Some(Line { block: Some(vec![answer]), ..way })
+}
+
 impl Translator<'_> {
     fn servers(&mut self, http: &Level, out: &mut Vec<Line>) {
         let mut servers: Vec<Server> = Vec::new();
@@ -2832,28 +2869,21 @@ impl Translator<'_> {
     }
 
     fn locations(&mut self, level: &Level, around: &Reach, out: &mut Vec<Line>) {
-        for line in level.here(&["location"]) {
+        let here = level.here(&["location"]);
+        // Whoever writes a line of nginx into a file of ours is shown that line in our words, and nothing beside it.
+        let has_ways = *around != Reach::Pattern && !self.is_piece;
+        let ways: Vec<_> = here.iter().map(|line| way_to_slash(line, &here).filter(|_| has_ways)).collect();
+        for line in here.into_iter().zip(&ways).flat_map(|(line, way)| std::iter::once(line).chain(way)) {
             if is_challenge(line) && !is_needed(line, self.renewed) {
                 self.note(line.at(), "certificates come by themselves, so this path is not needed");
                 continue;
             }
-            let (sign, path) = match &line.words[1..] {
-                [path] => ("", path),
-                [sign, path] => (&*sign.text, path),
-                _ => {
-                    let sign = line.words.get(1).map_or("/", |word| &*word.text);
-                    let right = if matches!(sign, "~" | "~*") { format!("{sign} \\.png$") } else { "/images/".to_owned() };
-                    self.wrong(line.at(), "\"location\" needs one path", Fix::Line(format!("location {right} {{")));
-                    continue;
-                }
+            let Some((sign, path)) = place(line) else {
+                let sign = line.words.get(1).map_or("/", |word| &*word.text);
+                let right = if matches!(sign, "~" | "~*") { format!("{sign} \\.png$") } else { "/images/".to_owned() };
+                self.wrong(line.at(), "\"location\" needs one path", Fix::Line(format!("location {right} {{")));
+                continue;
             };
-            // `location ~\.php$` is written without a space now and then. After a sign of its own, `~$` is a pattern for names that end so.
-            let joined = ["~*", "~", "="].into_iter().filter(|_| sign.is_empty());
-            let (sign, text) = joined
-                .filter_map(|sign| Some((sign, path.text.strip_prefix(sign)?.to_owned())))
-                .next()
-                .unwrap_or_else(|| (sign, path.text.clone()));
-            let path = Word { text, ..path.clone() };
             let is_path = path.text.starts_with('/') && !path.text.contains(['*', '{']);
             let (words, reach) = match sign {
                 "~" | "~*" => (vec![word(&path, sign), self.regex(&path)], Reach::Pattern),
@@ -3240,6 +3270,23 @@ mod tests {
         assert!(matches!(config.sites[0].find(b"/index.php").answer, Answer::Respond(_)));
         assert!(matches!(find("/moved/a").answer, Answer::Respond(_)) && find("/moved/a").settings.tries.is_none());
         assert!(matches!(find("/outer/img/a").answer, Answer::Files) && matches!(find("/other").answer, Answer::Files));
+    }
+
+    #[test]
+    fn a_path_without_its_slash_leads_to_the_application() {
+        let new = good(
+            "server { listen 8080; server_name a.test; deny 10.0.0.1; location / { proxy_pass http://127.0.0.1:1; }
+                location /shop/ { proxy_pass http://127.0.0.1:1; location /shop/in/ { fastcgi_pass 127.0.0.1:1; } }
+                location ~ ^/shop$ { return 403; }
+                location ^~ '/a b/' { proxy_pass http://127.0.0.1:1; }
+                location /own/ { proxy_pass http://127.0.0.1:1; } location = /own { return 200; }
+                location /near/ { proxy_pass http://127.0.0.1:1; } location /near { return 200; }
+                location /files/ { root /w; } }",
+        )
+        .0;
+        let sent: Vec<_> = new.lines().map(str::trim).filter(|line| line.starts_with("redirect")).collect();
+        assert_eq!(sent, ["redirect /shop/in/{?query}", "redirect /shop/{?query}", "redirect /a%20b/{?query}"], "{new}");
+        assert!(block(&new, "/shop {").contains("allow all"), "{new}");
     }
 
     #[test]
