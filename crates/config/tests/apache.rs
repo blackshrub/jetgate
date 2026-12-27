@@ -3,7 +3,7 @@ use config::{
     apache,
     load::load,
     report::{Checked, Kind, check, check_with},
-    tree::{Sources, write},
+    tree::{Line, Sources, write},
 };
 use std::{env, fs, path::PathBuf};
 
@@ -499,6 +499,33 @@ fn lines_of_the_command_line_beside_a_file_of_apache_are_ours() {
 /// A site in /var/www with these lines.
 fn site(lines: &str) -> String {
     format!("Listen 80\n<VirtualHost *:80>\nServerName example.com\nDocumentRoot /var/www\n{lines}\n</VirtualHost>\n")
+}
+
+/// Files in the same block as an answer would go out before it, also the source of an application.
+fn sends_files_first(lines: &[Line]) -> bool {
+    let has = |names: &[&str]| lines.iter().any(|line| names.contains(&line.name()));
+    has(&["files", "file"]) && has(&["app", "fastcgi", "redirect", "respond"])
+        || lines.iter().filter_map(|line| line.block.as_ref()).any(|block| sends_files_first(block))
+}
+
+#[test]
+fn a_folder_beside_an_answer_is_never_sent() {
+    let everybody =
+        ["Redirect / https://example.org/", "Redirect gone /", "Alias /shop /var/files/shop\nRedirect permanent / https://example.org/"];
+    let some = [
+        "Alias /shop /var/files/shop\nRedirect /shop https://example.org/shop",
+        "Alias /shop/ /var/files/shop/\nRedirectMatch 403 \\.inc$\n<Directory /var/files/shop>\nRequire ip 10.0.0.0/8\n</Directory>",
+    ];
+    for lines in everybody.iter().chain(&some) {
+        let (folder, checked) = folder("answers", &[("httpd.conf", &site(lines))]);
+        assert!(checked.is_fine(), "{}", checked.report(&folder, false));
+        assert!(!sends_files_first(&checked.lines), "{}", write(&checked.lines));
+        let config = checked.config.unwrap();
+        for path in ["/", "/index.php", "/shop/config.inc"].iter().filter(|_| everybody.contains(lines)) {
+            let area = config.sites[0].find(path.as_bytes());
+            assert!(format!("{:?}", area.answer).starts_with("Respond") && area.settings.tries.is_none(), "{lines}: {path}");
+        }
+    }
 }
 
 /// The rules for visitors that hold for an address, as the server reads them.
