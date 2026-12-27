@@ -68,6 +68,29 @@ ones it is back. If a request finds out first that nobody is there, this counts 
   sites with `tcp://` and `tls://` use.
 - When none of them is well, visitors still get to one. A bad answer may be better than none.
 
+## No more than it can do
+
+Many applications get slower with each request that they work on at the same time, until nobody gets an answer. You can say how many
+each of them takes, and how many may wait:
+
+```jetgate
+group shop {
+  10.0.0.5:8080 limit 100
+  10.0.0.6:8080 limit 100
+  queue 50 10s
+}
+
+shop.example.com {
+  app shop
+}
+```
+
+- `limit 100` holds for all workers together. A WebSocket counts for as long as it is open.
+- When both have 100 requests, 50 more wait for up to 10 seconds, and whoever came first is next. All others get 503 at once, and so does
+  a request whose time is over. Without `queue`, nobody waits.
+- Whoever closes the page makes room for the next one.
+- A `backup` gets requests when all others are at their limit.
+
 ## A new version of your application
 
 Run the new one next to the old one, with both in the group. Then say who gets the requests:
@@ -192,6 +215,8 @@ In a group:
 | `10.0.0.5:8080 backup` | It only gets requests when no other one can answer. | |
 | `10.0.0.5:8080 down` | It gets none. For a while, `jetgate pause` is easier. | |
 | `10.0.0.5:8080 failures 3 pause 30s` | How many failures in a row it takes, and how long it is left alone then. | `failures 1 pause 10s` |
+| `10.0.0.5:8080 limit 100` | [So many requests at a time](#no-more-than-it-can-do) at most. | any number |
+| `queue 50 10s` | So many requests wait while all are at their limit, and for how long. | nobody waits |
 | `pick least-busy` | Who gets the next request: also `turns`, `random`, and `by` with a value. | `turns` |
 | `keep 64 60s` | So many connections stay open for each worker, for so long. | `keep 64 60s` |
 | `check /health every 2s` | How jetgate finds out [who is well](#who-is-well). | requests find out |

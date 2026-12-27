@@ -97,7 +97,7 @@ impl Folder {
 
     /// Loads one line in the block of a group.
     fn check_line_of_group(&self, place: &str, line: &str) {
-        let config = format!("group shop {{\n10.0.0.9:80\n{line}\n}}\nhttp://example.org {{\nrules off\napp shop\n}}\n");
+        let config = format!("group shop {{\n10.0.0.9:80 limit 9\n{line}\n}}\nhttp://example.org {{\nrules off\napp shop\n}}\n");
         let problems = self.problems("jetgate", &config);
         assert!(problems.is_empty(), "{place}: {line}: {problems:?}");
     }

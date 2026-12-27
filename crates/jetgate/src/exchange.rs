@@ -1,6 +1,6 @@
 //! What happens to a request, whichever protocol brought it.
 use crate::{
-    application::{self, Busy, Group, Member},
+    application::{self, Busy, Group, Member, Refused},
     buffers::Kind,
     clock, errors,
     files::{self, Offer, Sent},
@@ -1299,13 +1299,22 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     loop {
         let is_again = again.is_some();
         // From here on it counts as busy, so that nobody ends it.
-        let chosen = again.take().or_else(|| group.choose(&key, tried).map(|(number, member)| (number, Busy::new(member.clone()))));
-        let Some((number, busy)) = chosen else {
-            if tries == 0 && group.is_paused() {
-                fault::paused(&group, &plan.known);
-                status = 503;
+        let mut chosen = again.take().map_or_else(|| group.choose(&key, tried), Ok);
+        if matches!(chosen, Err(Refused::Full)) && group.has_queue() {
+            chosen = Reused::new(group.wait(&key, tried)).await;
+        }
+        let (number, busy) = match chosen {
+            Ok(chosen) => chosen,
+            Err(why) => {
+                if tries == 0 && why == Refused::Full {
+                    fault::full(&group, &plan.known);
+                    status = 503;
+                } else if tries == 0 && group.is_paused() {
+                    fault::paused(&group, &plan.known);
+                    status = 503;
+                }
+                return Ok(Some(plan.failed(app, status)));
             }
-            return Ok(Some(plan.failed(app, status)));
         };
         let member = &busy.0;
         let since = plan.known.setup.counts().then(Instant::now);

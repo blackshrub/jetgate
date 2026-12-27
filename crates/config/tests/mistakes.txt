@@ -1382,3 +1382,41 @@ jetgate.conf:3:45: with tls://, jetgate opens TLS, and it cannot do that without
 3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== limits and a queue
+group shop {
+    10.0.0.5:8080 limit none
+    10.0.0.6:8080 limit 100
+    queue 50 10s
+}
+group blog {
+    10.0.0.7:8080
+    queue 50 10s
+}
+group news {
+    10.0.0.8:8080 limit 10
+    queue many
+}
+example.com {
+    app shop
+}
+---
+jetgate.conf:2:19: "limit" does not belong to an address
+  2 |     10.0.0.5:8080 limit none
+    |                   ^^^^^
+  After an address there may be: weight 2, limit 100, backup, down, failures 3, pause 30s.
+  Several addresses have a comma between them.
+
+jetgate.conf:8:5: nobody ever waits in this queue, because no address in the group has a limit
+  8 |     queue 50 10s
+    |     ^^^^^
+  Say how many requests an application takes at a time: 10.0.0.5:8080 limit 100
+
+jetgate.conf:12:5: "queue" says how many requests wait while all applications are at their limit, and how long
+  12 |     queue many
+     |     ^^^^^
+  Write this instead:
+     |     queue 50 10s
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

@@ -1,7 +1,7 @@
 //! Connections that go on to an application, whatever is spoken in them. The name in their TLS greeting says to which one. With `tcp://`
 //! they go on as they came, with `tls://` jetgate takes the encryption off.
 use crate::{
-    application::Busy,
+    application::{Busy, Refused},
     clock,
     exchange::fault::Fault,
     known::Visitor,
@@ -286,8 +286,15 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Sock
     }
     let mut tried = 0;
     for _ in 0..group.members().len() {
-        let (number, member) = group.choose(&key, tried)?;
-        let busy = Busy::new(member.clone());
+        let mut chosen = group.choose(&key, tried);
+        if matches!(chosen, Err(Refused::Full)) {
+            chosen = group.wait(&key, tried).await;
+            if chosen.is_err() {
+                complain(stream, &group.members()[0].name, "it has as many connections as its limit allows, as has everybody in its group");
+            }
+        }
+        let (number, busy) = chosen.ok()?;
+        let member = &busy.0;
         match member.connect(stream.connect).await {
             Ok(link) => {
                 member.health.has_answered();

@@ -411,6 +411,8 @@ pub struct Group {
     pub keep: usize,
     pub keep_time: Duration,
     pub check: Option<Check>,
+    /// While all members are at their limit, so many requests wait for one of them, for so long at most.
+    pub queue: Option<(usize, Duration)>,
 }
 
 /// How the server finds out by itself whether the members of a group are well.
@@ -439,6 +441,8 @@ pub struct Member {
     /// So many failures within this time take it out for this time. Zero: never.
     pub failures: u32,
     pub pause: Duration,
+    /// So many requests at a time at most, in all workers together. Zero: any number.
+    pub limit: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

@@ -771,20 +771,21 @@ impl Loader {
             self.wrong(first.at, format!("\"{}\" {what}", first.text), Fix::Here(right));
             return None;
         };
-        let mut member = Member { address, weight: 1, backup: false, down: false, failures: 1, pause: Duration::from_secs(10) };
+        let mut member = Member { address, weight: 1, backup: false, down: false, failures: 1, pause: Duration::from_secs(10), limit: 0 };
         let mut rest = rest.iter();
         while let Some(word) = rest.next() {
             let mut next = |read: &dyn Fn(&str) -> bool| rest.next().is_some_and(|word| read(&word.text));
             let is_fine = match &*word.text {
-                "weight" => next(&|text| text.parse::<u32>().is_ok_and(|n| n > 0)),
+                "weight" | "limit" => next(&|text| text.parse::<u32>().is_ok_and(|n| n > 0)),
                 "failures" => next(&|text| text.parse::<u32>().is_ok()),
                 "pause" => next(&|text| time(text).is_some()),
                 "backup" | "down" => true,
                 _ => false,
             };
             if !is_fine {
-                let near = nearest(&word.text, ["weight", "backup", "down", "failures", "pause"]).filter(|near| *near != word.text);
-                let all = "After an address there may be: weight 2, backup, down, failures 3, pause 30s.\n  Several addresses have a comma between them.";
+                let near =
+                    nearest(&word.text, ["weight", "limit", "backup", "down", "failures", "pause"]).filter(|near| *near != word.text);
+                let all = "After an address there may be: weight 2, limit 100, backup, down, failures 3, pause 30s.\n  Several addresses have a comma between them.";
                 if self::address(&word.text, None).is_some_and(|address| !matches!(address, Address::Name(..)) || word.text.contains(':')) {
                     let last = &words[words.iter().position(|other| other.at == word.at).unwrap_or(1) - 1];
                     self.wrong(last.at, "a comma is missing between these addresses", Fix::Here(format!("{},", last.text)));
@@ -800,6 +801,7 @@ impl Loader {
                 "backup" => member.backup = true,
                 "down" => member.down = true,
                 "weight" => member.weight = rest.next()?.text.parse().ok()?,
+                "limit" => member.limit = rest.next()?.text.parse().ok()?,
                 "failures" => member.failures = rest.next()?.text.parse().ok()?,
                 _ => member.pause = time(&rest.next()?.text)?,
             }
@@ -832,6 +834,14 @@ impl Loader {
                         return self.wrong(line.at(), text, Fix::Line("keep 64 60s".to_owned()));
                     }
                 },
+                ("queue", Some(word)) => match (word.text.parse(), line.words.get(2).map(|word| time(&word.text)), line.words.len()) {
+                    (Ok(most @ 1..), None, 2) => group.queue = Some((most, QUEUE_TIME)),
+                    (Ok(most @ 1..), Some(Some(time)), 3) if !time.is_zero() => group.queue = Some((most, time)),
+                    _ => {
+                        let text = "\"queue\" says how many requests wait while all applications are at their limit, and how long";
+                        return self.wrong(line.at(), text, Fix::Line("queue 50 10s".to_owned()));
+                    }
+                },
                 ("check", _) => group.check = self.check(line),
                 _ => group.members.extend(self.member(&line.words, None)),
             }
@@ -839,6 +849,12 @@ impl Loader {
         if group.members.is_empty() {
             let fix = Fix::Add("into its block".to_owned(), "    10.0.0.5:8080".to_owned());
             return self.wrong(line.at(), format!("the group \"{}\" has no address", name.text), fix);
+        }
+        if group.queue.is_some() && group.members.iter().all(|member| member.limit == 0) {
+            let line = line.block.iter().flatten().rfind(|line| line.name() == "queue").unwrap_or(line);
+            let text = "nobody ever waits in this queue, because no address in the group has a limit";
+            let fix = Fix::Do("Say how many requests an application takes at a time: 10.0.0.5:8080 limit 100".to_owned());
+            return self.wrong(line.at(), text, fix);
         }
         if self.config.groups.iter().any(|known| known.name == group.name) {
             let text = format!("there is a group \"{}\" already, so nobody knows which one is meant", name.text);
@@ -989,6 +1005,8 @@ impl Loader {
 
 /// How many idle connections to an application each worker keeps.
 const KEEP: usize = 64;
+/// How long a request waits for an application that has room, unless the group says it.
+const QUEUE_TIME: Duration = Duration::from_secs(10);
 
 /// A site while its lines are read.
 #[derive(Default)]
