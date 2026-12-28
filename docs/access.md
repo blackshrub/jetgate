@@ -122,12 +122,11 @@ To show a page of the site instead of the response of the authentication service
 ## JSON Web Tokens
 
 `token` admits only clients that present a valid JSON Web Token ([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519)). jetgate verifies the
-token itself and sends no request to an authentication service:
+token itself and sends no request to an authentication service. The address of the issuer is sufficient:
 
 ```jetgate
 api.example.com {
-  token keys.json {
-    issuer https://accounts.example.com
+  token https://accounts.example.com {
     audience shop-api
     need role admin editor
   }
@@ -136,19 +135,47 @@ api.example.com {
 }
 ```
 
-`keys.json` contains the keys of the issuer as a JSON Web Key Set. Identity providers publish it at the address that their OpenID
-configuration lists as `jwks_uri`. jetgate reads the file at startup and at every reload, and reports a file that it cannot use.
+jetgate reads the OpenID configuration of the issuer, obtains its public keys and renews them. When the issuer changes a key, no reload is
+required. The address has to be written exactly as in the claim `iss` of the tokens:
+
+| Issuer | Address |
+| --- | --- |
+| Keycloak | `https://sso.example.com/realms/shop` |
+| Microsoft Entra ID | `https://login.microsoftonline.com/TENANT-ID/v2.0` |
+| Google | `https://accounts.google.com` |
+| Auth0 | `https://TENANT.auth0.com/`, with the slash at the end |
+| GitLab | `https://gitlab.com`, or the address of your own instance |
+| GitHub Actions | `https://token.actions.githubusercontent.com` |
+
+`audience` belongs in every such block. An issuer usually serves several applications, and without `audience`, a token that was issued for
+one of them is accepted by all. `jetgate check` reports a block without it.
+
+Keys can also come from a file, for example when the server has no connection to the issuer:
+
+```jetgate
+api.example.com {
+  token keys.json {
+    issuer https://accounts.example.com
+    audience shop-api
+  }
+  app 127.0.0.1:8080
+}
+```
+
+The file contains a JSON Web Key Set. Identity providers publish it at the address that their OpenID configuration lists as `jwks_uri`.
+jetgate reads the file at startup and at every reload, and reports a file that it cannot use.
 
 Every setting of the block is optional:
 
 | Setting | Meaning |
 | --- | --- |
-| `issuer` | The accepted issuers, compared with the claim `iss`. |
+| `issuer` | The accepted issuers, compared with the claim `iss`. The default is the address behind `token`. |
 | `audience` | The accepted recipients, compared with the claim `aud`. |
 | `need` | A claim and its accepted values, one of which is sufficient. If there are several lines, all of them have to be met. |
 | `from` | The location of the token: `cookie` or `header`, and its name. The default is `Authorization: Bearer`. |
 | `leeway` | The permitted difference between the clocks of the issuer and the server. The default is 60 seconds. |
 | `without-end` | Accepts tokens without an expiration time. |
+| `keys` | The address of the key set, for an issuer that publishes no OpenID configuration. |
 
 In this example, the token is stored in a cookie. `token off` exempts a path from the check:
 
@@ -164,6 +191,11 @@ app.example.com {
 - **Responses:** a request without a token receives status 401. An invalid token is answered with status 401 and the reason, and a token
   without a required claim with status 403, as specified in [RFC 6750](https://www.rfc-editor.org/rfc/rfc6750). A request with two
   different tokens receives status 400, because the application could read the one that was not verified.
+- **Keys of an issuer:** they are obtained over HTTPS with a verified certificate and renewed after the period that the issuer states, or
+  after one hour. A token with an unknown key causes one additional request, at most every 30 seconds. Until the issuer has answered, the
+  client receives status 503 with `Retry-After`.
+- **Unavailable issuer:** the previous keys remain in use. They are stored in `/var/lib/jetgate/issuers`, so they are also available after a
+  restart. As long as no key has been obtained, no client is admitted.
 - **Claims:** `{token.sub}` contains the claim `sub`, and `{token.address.country}` contains a claim within an object. The entries of a
   list are separated by commas. Claims are available in headers, conditions and logs, and as the key of a rate limit. A header that is set
   with `app-header` replaces the header of the same name that the client has sent.

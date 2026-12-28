@@ -826,11 +826,20 @@ pub enum Beside {
 #[derive(Debug)]
 pub struct Token {
     pub at: At,
-    pub keys: tokens::Keys,
+    pub keys: TokenKeys,
     pub wanted: tokens::Wanted,
     /// Claims, each with the values of which it has to have one.
     pub needs: Vec<(String, Vec<String>)>,
     pub from: Carrier,
+}
+
+/// Where the keys come from that tokens are checked with.
+#[derive(Debug)]
+pub enum TokenKeys {
+    /// From a file, which has been read.
+    File(tokens::Keys),
+    /// From an issuer, which publishes them.
+    Issuer(tokens::issuer::Place),
 }
 
 /// Where a token stands in a request.

@@ -145,8 +145,11 @@ fn page(text: &str) -> Vec<Vec<u8>> {
 }
 
 /// A site with scripts, and with these lines.
+/// The site of a test. Programs that ask every new port of a machine what it is get an answer from the server itself.
 fn site(scripts: &Scripts, block: &str, lines: &str) -> Server {
-    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\nphp {}{block}\n{lines}\n}}", scripts.address);
+    let strangers = "localhost 127.0.0.1 {\nlisten 127.0.0.1:0\nrules off\nrespond 404\n}";
+    let own = format!("listen 127.0.0.1:0\nrules off\nfiles www\nphp {}{block}\n{lines}", scripts.address);
+    let config = format!("example.org {{\n{own}\n}}\n{strangers}\n");
     let files = ["www/index.php", "www/app.php", "www/blog/index.php", "www/a.txt"].map(|name| (name, "of a file"));
     Server::with(&config, &files)
 }

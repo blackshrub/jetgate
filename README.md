@@ -141,7 +141,7 @@ All functions are part of the one program and need no additional module.
 | [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, own rules and exclusions in the rule language of ModSecurity, detection mode |
 | [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, post-quantum key exchange |
 | [Response cache](docs/cache.md) | One request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
-| [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, JSON Web Tokens, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
+| [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, JSON Web Tokens with the keys of Keycloak, Entra ID or any other OpenID Connect issuer, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
 | [Applications](docs/applications.md) | HTTP, WebSocket, [PHP-FPM and FastCGI](docs/php.md), [a copy of each request](docs/copy.md) for a test system |
 | [Delivery](docs/compression.md) | HTTP/1.1, HTTP/2 and HTTP/3, Zstandard, Brotli and gzip, [prioritised delivery and 103 Early Hints](docs/order.md) |
 | [TCP and TLS forwarding](docs/tcp.md) | Databases, mail and other protocols, by port or by server name |

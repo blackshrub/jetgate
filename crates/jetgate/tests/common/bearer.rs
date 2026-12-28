@@ -16,7 +16,7 @@ pub const OTHER: [u8; 32] = [8; 32];
 pub const CLAIMS: &str = r#"{"iss":"https://accounts.example.com","aud":["shop-api","mail"],"sub":"alice","role":"editor",
     "realm_access":{"roles":["buyer","seller"]},"exp":99999999999}"#;
 
-fn base64url(bytes: &[u8]) -> String {
+pub fn base64url(bytes: &[u8]) -> String {
     const SIGNS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for part in bytes.chunks(3) {

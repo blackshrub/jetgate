@@ -865,13 +865,13 @@ api.example.com {
     /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
 }
 ---
-jetgate.conf:3:11: jetgate cannot fetch keys yet: save them into a file
+jetgate.conf:3:11: this is a file of the issuer, and its name belongs here, as in the claim iss of its tokens
   3 |     token https://accounts.example.com/keys.json
     |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
   Write this instead:
-    |     token keys.json
+    |     token https://accounts.example.com { keys https://accounts.example.com/keys.json }
 
-jetgate.conf:4:10: "token" needs a file with keys
+jetgate.conf:4:10: "token" needs a file with keys, or the address of who makes the tokens
   4 |     /a/* token
     |          ^^^^^
   Write this instead:
@@ -888,7 +888,7 @@ jetgate.conf:6:16: the keys in jetgate.conf cannot be used: it is not JSON, or a
     |                ^^^^^^^^^^^^
   Save the key set (JWKS) that the issuer of the tokens publishes into this file.
 
-jetgate.conf:6:31: this block says which tokens are good, with issuer, audience, need, from, leeway and without-end
+jetgate.conf:6:31: this block says which tokens are good, with issuer, audience, need, from, leeway, keys and without-end
   6 |     /c/* token jetgate.conf { role admin; leeway soon; from session; need role; without-end yes }
     |                               ^^^^
   Write this instead:
@@ -919,6 +919,50 @@ jetgate.conf:6:81: "without-end" stands alone
     |     without-end
 
 9 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== tokens and who makes them
+api.example.com {
+    app 127.0.0.1:3000
+    token http://accounts.example.com
+    /a/* token https://accounts.example.com/.well-known/openid-configuration { audience shop }
+    /b/* token https:// { keys keys.json }
+    /c/* token https://accounts.example.com { keys http://10.0.0.7/keys.json; keys }
+    /d/* token keys.json { keys https://accounts.example.com/keys.json }
+}
+---
+jetgate.conf:3:11: keys come only over https, because anybody on the way could put in their own
+  3 |     token http://accounts.example.com
+    |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     token https://accounts.example.com
+  1 more like this: jetgate.conf:6
+
+jetgate.conf:4:16: this is a file of the issuer, and its name belongs here, as in the claim iss of its tokens
+  4 |     /a/* token https://accounts.example.com/.well-known/openid-configuration { audience shop }
+    |                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     /a/* token https://accounts.example.com { audience shop }
+
+jetgate.conf:5:16: keys cannot come from here: this takes https and the name of a host
+  5 |     /b/* token https:// { keys keys.json }
+    |                ^^^^^^^^
+  Write this instead:
+    |     /b/* token https://accounts.example.com { keys keys.json }
+  1 more like this: jetgate.conf:5
+
+jetgate.conf:6:79: "keys" names one address, where the issuer publishes its keys
+  6 |     /c/* token https://accounts.example.com { keys http://10.0.0.7/keys.json; keys }
+    |                                                                               ^^^^
+  Write this instead:
+    |     keys https://accounts.example.com/keys.json
+
+jetgate.conf:7:33: the keys come from keys.json already
+  7 |     /d/* token keys.json { keys https://accounts.example.com/keys.json }
+    |                                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  Leave this line out, or name the issuer of the tokens instead of the file.
+
+7 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
 === nginx with a block that has no end
@@ -1666,4 +1710,21 @@ jetgate.conf:4:41: a title of several words needs quotation marks
 
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== tokens of an issuer for whatever application
+api.example.com {
+    token https://accounts.example.com
+    /admin/* token https://accounts.example.com { need role admin }
+    /shop/* token https://accounts.example.com { audience shop }
+    app :3000
+}
+---
+jetgate.conf is fine: 1 site in 1 file.
+
+  api.example.com  https  app :3000
+
+Good to know:
+  jetgate.conf:2: tokens that this issuer has made for other applications get in too. Name yours with "audience"
+
+Start it with: jetgate jetgate.conf
 

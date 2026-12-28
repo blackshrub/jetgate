@@ -77,10 +77,10 @@ struct Keeper {
     orders: Vec<Order>,
 }
 
-/// The thread that gets certificates and renews them.
+/// A thread that gets something from others for as long as the server runs, such as certificates.
 pub struct Running {
-    control: Arc<Control>,
-    thread: thread::JoinHandle<()>,
+    pub control: Arc<Control>,
+    pub thread: thread::JoinHandle<()>,
 }
 
 impl Running {
@@ -227,7 +227,7 @@ fn issuer_from(issuer: &model::Issuer) -> Issuer {
 }
 
 /// Authorities that this machine trusts besides the public ones, for an issuer of one's own. Many programs read the same variable.
-fn roots() -> Vec<CertificateDer<'static>> {
+pub fn roots() -> Vec<CertificateDer<'static>> {
     let Some(file) = env::var_os("SSL_CERT_FILE").filter(|file| !file.is_empty()) else { return Vec::new() };
     let mut roots = tls::authorities(Path::new(&file)).unwrap_or_else(|problem| {
         eprintln!("SSL_CERT_FILE: {problem}");

@@ -13,6 +13,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use tokens::issuer::is_safe;
 
 /// Reads the size of something: `512KB`, `50m`, `1GB` or bytes.
 pub fn size(text: &str) -> Option<u64> {
@@ -2752,19 +2753,23 @@ impl Loader {
         Some(App { to, tls, path, fcgi: None })
     }
 
-    /// Reads which tokens let a visitor in. The keys are read at once, so that a broken file is found before somebody needs it.
+    /// Reads which tokens let a visitor in. A file with keys is read at once, so that a broken one is found before
+    /// somebody needs it.
     fn token(&mut self, line: &Line) -> Option<Token> {
         /// What each line of the block says, and how it is right.
-        const RIGHT: [(&str, &str, &str); 6] = [
+        const RIGHT: [(&str, &str, &str); 7] = [
             ("issuer", "names who makes the tokens, as in their claim iss", "issuer https://accounts.example.com"),
             ("audience", "names whom the tokens are for, as in their claim aud", "audience shop-api"),
             ("need", "names a claim, and the values that are good", "need role admin editor"),
             ("from", "says where the token stands: cookie or header, and a name", "from cookie session"),
             ("leeway", "says how far the clocks may be apart", "leeway 30s"),
             ("without-end", "stands alone", "without-end"),
+            ("keys", "names one address, where the issuer publishes its keys", "keys https://accounts.example.com/keys.json"),
         ];
-        let [file] = &line.words[1..] else { return self.needs(line, line.words.get(2), "a file with keys") };
-        let (mut wanted, mut needs, mut from) = (tokens::Wanted::default(), Vec::new(), Carrier::Bearer);
+        let [source] = &line.words[1..] else {
+            return self.needs(line, line.words.get(2), "a file with keys, or the address of who makes the tokens");
+        };
+        let (mut wanted, mut needs, mut from, mut set) = (tokens::Wanted::default(), Vec::new(), Carrier::Bearer, None);
         let texts = |words: &[Word]| words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
         for line in line.block.iter().flatten() {
             match (line.name(), &line.words[1..]) {
@@ -2778,37 +2783,82 @@ impl Loader {
                 }
                 ("leeway", [word]) if time(&word.text).is_some() => wanted.leeway = time(&word.text).unwrap_or_default().as_secs(),
                 ("without-end", []) => wanted.may_lack_end = true,
+                ("keys", [word]) if set.is_none() => set = Some(word),
                 (name, _) => {
-                    let names = "this block says which tokens are good, with issuer, audience, need, from, leeway and without-end";
+                    let names = "this block says which tokens are good, with issuer, audience, need, from, leeway, keys and without-end";
                     let known = RIGHT.iter().find(|(known, ..)| *known == name);
                     let text = known.map_or_else(|| names.to_owned(), |(_, says, _)| format!("\"{name}\" {says}"));
                     self.wrong(line.at(), text, Fix::Line(known.unwrap_or(&RIGHT[2]).2.to_owned()));
                 }
             }
         }
-        if file.text.contains("://") {
-            self.wrong(file.at, "jetgate cannot fetch keys yet: save them into a file", Fix::Here("keys.json".to_owned()));
+        if source.text.contains("://") {
+            if wanted.issuers.is_empty() {
+                wanted.issuers.push(source.text.clone());
+            }
+            // Many applications share an issuer, such as that of a company or of everybody with an account there.
+            if wanted.audiences.is_empty() && needs.is_empty() {
+                let text = "tokens that this issuer has made for other applications get in too. Name yours with \"audience\"";
+                self.notes.push(Problem::note(line.at(), text));
+            }
+            let keys = set.map(|word| word.text.clone());
+            let keys = TokenKeys::Issuer(tokens::issuer::Place { address: source.text.clone(), names: wanted.issuers.clone(), keys });
+            return self.is_issuer(source, set).then(|| Token { at: line.at(), keys, wanted, needs, from });
+        }
+        if let Some(set) = set {
+            let fix = "Leave this line out, or name the issuer of the tokens instead of the file.";
+            self.wrong(set.at, format!("the keys come from {} already", source.text), Fix::Do(fix.to_owned()));
             return None;
         }
         if self.trial {
             return None;
         }
-        let path = self.base.join(&file.text);
+        let path = self.base.join(&source.text);
         let keys = match std::fs::read(&path) {
             Ok(text) => tokens::Keys::read(&text).map_err(|why| {
                 let fix = "Save the key set (JWKS) that the issuer of the tokens publishes into this file.";
-                Problem::new(file.at, format!("the keys in {} cannot be used: {why}", path.display()), Fix::Do(fix.to_owned()))
+                Problem::new(source.at, format!("the keys in {} cannot be used: {why}", path.display()), Fix::Do(fix.to_owned()))
             }),
-            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Err(no_file(&self.base, file)),
-            Err(why) => Err(cannot_read(file.at, &path, why.to_string())),
+            Err(why) if why.kind() == std::io::ErrorKind::NotFound => Err(no_file(&self.base, source)),
+            Err(why) => Err(cannot_read(source.at, &path, why.to_string())),
         };
         match keys {
-            Ok(keys) => Some(Token { at: line.at(), keys, wanted, needs, from }),
+            Ok(keys) => Some(Token { at: line.at(), keys: TokenKeys::File(keys), wanted, needs, from }),
             Err(problem) => {
                 self.problems.push(problem);
                 None
             }
         }
+    }
+
+    /// Whether keys can come from this issuer, and from the address of its key set, if the block names one.
+    fn is_issuer(&mut self, issuer: &Word, set: Option<&Word>) -> bool {
+        let before = self.problems.len();
+        for (word, example) in [(Some(issuer), "https://accounts.example.com"), (set, "https://accounts.example.com/keys.json")] {
+            let Some(word) = word.filter(|word| !is_safe(&word.text)) else { continue };
+            let safe = word.text.split_once("://").map(|(_, rest)| format!("https://{rest}")).filter(|safe| is_safe(safe));
+            let text = match safe {
+                Some(_) => "keys come only over https, because anybody on the way could put in their own",
+                None => "keys cannot come from here: this takes https and the name of a host",
+            };
+            self.wrong(word.at, text, Fix::Here(safe.unwrap_or_else(|| example.to_owned())));
+        }
+        // The issuer is asked below its address where its keys are. The address of a file would only ever get a no.
+        let text = &issuer.text;
+        let front = match text.split_once("/.well-known/") {
+            Some((front, _)) => Some(front),
+            None => text.match_indices('/').nth(2).filter(|_| text.ends_with(".json")).map(|(at, _)| &text[..at]),
+        };
+        if let Some(front) = front.filter(|_| self.problems.len() == before) {
+            let is_about = text.ends_with("/openid-configuration");
+            let right = if is_about { front.to_owned() } else { format!("{front} {{ keys {text} }}") };
+            self.wrong(
+                issuer.at,
+                "this is a file of the issuer, and its name belongs here, as in the claim iss of its tokens",
+                Fix::Here(right),
+            );
+        }
+        self.problems.len() == before
     }
 
     /// Reads who is asked before a request may pass, and who gets a copy of it. Returns whether the line says so.

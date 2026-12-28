@@ -14,10 +14,13 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+use tokens::issuer::is_safe;
 
 const LOOKUP: Duration = Duration::from_secs(10);
 const CONNECT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
+/// For a question outside of an order, from the search for the address to the last byte.
+const WHOLE: Duration = Duration::from_secs(10);
 /// Bytes of one answer, with its headers.
 const MOST: usize = 1 << 20;
 /// Seconds that an issuer can ask to wait: a day.
@@ -31,6 +34,8 @@ pub struct Answer {
     pub location: Option<String>,
     /// Seconds to wait before the next question, at most a day.
     pub wait: Option<u64>,
+    /// For how many seconds the answer is good, if it says so.
+    pub max_age: Option<u64>,
     links: Vec<String>,
     pub body: Vec<u8>,
 }
@@ -96,7 +101,7 @@ impl Client {
         Ok(Self { config: Arc::new(config), control, open: None })
     }
 
-    pub fn send(&mut self, method: &str, url: &str, body: Option<&str>) -> Result<Answer, String> {
+    pub(crate) fn send(&mut self, method: &str, url: &str, body: Option<&str>) -> Result<Answer, String> {
         let wrong = || format!("{url:?} is no address of an issuer. It has to begin with https://.");
         if url.bytes().any(|byte| !byte.is_ascii_graphic()) {
             return Err(wrong());
@@ -118,7 +123,7 @@ impl Client {
             connection.get_mut().sock.until = Instant::now() + ANSWER;
             let sent = connection.get_mut().write_all(request.as_bytes()).and_then(|()| connection.get_mut().flush());
             let error = match sent.and_then(|()| connection.fill_buf().map(<[u8]>::is_empty)) {
-                Ok(false) => match read_answer(&mut connection, method == "HEAD") {
+                Ok(false) => match read_answer(&mut connection, method == "HEAD", MOST) {
                     Ok((answer, keep)) => {
                         self.open = keep.then(|| (place.to_string(), connection));
                         return Ok(answer);
@@ -130,38 +135,79 @@ impl Client {
                 Ok(true) => ErrorKind::UnexpectedEof.into(),
                 Err(error) => error,
             };
-            return Err(self.explain(place, &error));
+            return Err(self.explain(place, &error, ANSWER));
         }
+    }
+
+    /// Asks an address once, over a connection of its own, and reads at most so many bytes. If the answer names another address, that one
+    /// is not asked. Only this machine itself is asked without TLS. Returns the status, for how many seconds the answer is good if it
+    /// says so, and the body.
+    pub fn fetch(&self, url: &str, most: usize) -> Result<(u16, Option<u64>, Vec<u8>), String> {
+        let until = Instant::now() + WHOLE;
+        let wrong = || format!("{url:?} cannot be asked. The address has to begin with https://.");
+        let (scheme, rest) = url.split_once("://").filter(|_| is_safe(url)).ok_or_else(wrong)?;
+        let is_plain = scheme == "http";
+        let (place, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+        let (host, port) = split(place, if is_plain { 80 } else { 443 }).ok_or_else(wrong)?;
+        let request = format!(
+            "GET {}{path} HTTP/1.1\r\nHost: {place}\r\nUser-Agent: jetgate/{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+            if path.starts_with('/') { "" } else { "/" },
+            env!("CARGO_PKG_VERSION")
+        );
+        let secure = match ServerName::try_from(host.to_string()) {
+            _ if is_plain => None,
+            Ok(name) => Some(self.secure(host, name)?),
+            Err(_) => return Err(wrong()),
+        };
+        let stream = Timed { socket: self.reach(host, port, until, is_plain)?, until };
+        let answer = match secure {
+            Some(connection) => ask(StreamOwned::new(connection, stream), &request, most),
+            None => ask(stream, &request, most),
+        };
+        self.control.release();
+        let answer = answer.map_err(|error| self.explain(place, &error, WHOLE))?;
+        Ok((answer.status, answer.max_age, answer.body))
     }
 
     /// `None` if this is no name or address that one can connect to.
     fn connect(&self, place: &str) -> Option<Result<Connection, String>> {
-        let port = place.rsplit_once(':').filter(|(_, port)| !port.ends_with(']'));
-        let (host, port) = port.map_or(Some((place, 443)), |(host, port)| Some((host, port.parse().ok()?)))?;
-        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let (host, port) = split(place, 443)?;
         let name = ServerName::try_from(host.to_string()).ok()?;
+        let until = Instant::now() + LOOKUP + CONNECT;
+        Some(
+            self.reach(host, port, until, false)
+                .and_then(|socket| Ok(BufReader::new(StreamOwned::new(self.secure(host, name)?, Timed { socket, until })))),
+        )
+    }
+
+    fn secure(&self, host: &str, name: ServerName<'static>) -> Result<ClientConnection, String> {
+        ClientConnection::new(self.config.clone(), name).map_err(|error| format!("No connection to {host}: {error}."))
+    }
+
+    /// Connects, and remembers the socket, so that `stop` can end the wait for an answer.
+    fn reach(&self, host: &str, port: u16, until: Instant, only_here: bool) -> Result<TcpStream, String> {
+        let left = |most: Duration| until.saturating_duration_since(Instant::now()).min(most);
         let wanted = (host.to_string(), port);
-        let Some(Ok(found)) = self.within(LOOKUP, move || wanted.to_socket_addrs().map(Vec::from_iter)) else {
-            return Some(Err(format!("The address of {host} was not found. Does DNS work on this server?")));
+        let Some(Ok(mut found)) = self.within(left(LOOKUP), move || wanted.to_socket_addrs().map(Vec::from_iter)) else {
+            return Err(format!("The address of {host} was not found. Does DNS work on this server?"));
         };
-        let until = Instant::now() + CONNECT;
+        // Whatever the name leads to.
+        found.retain(|address| !only_here || address.ip().is_loopback());
+        let limit = left(CONNECT);
+        let until = Instant::now() + limit;
         // Each address gets its share of the time, so one that does not answer leaves some for the others.
-        let socket = self.within(CONNECT, move || {
+        let socket = self.within(limit, move || {
             found.iter().enumerate().find_map(|(at, address)| {
                 let share = until.saturating_duration_since(Instant::now()) / (found.len() - at) as u32;
                 TcpStream::connect_timeout(address, share.max(Duration::from_millis(1))).ok()
             })
         });
         let Some(Some(socket)) = socket else {
-            return Some(Err(format!("No connection to {host}. May this server open connections to port {port}?")));
+            return Err(format!("No connection to {host}. May this server open connections to port {port}?"));
         };
         let ready = socket.set_nodelay(true).and_then(|()| self.control.hold(&socket));
-        let connection = ClientConnection::new(self.config.clone(), name);
-        Some(match (ready, connection) {
-            (Ok(()), Ok(connection)) => Ok(BufReader::new(StreamOwned::new(connection, Timed { socket, until }))),
-            (Err(error), _) => Err(self.explain(place, &error)),
-            (_, Err(error)) => Err(format!("No connection to {host}: {error}.")),
-        })
+        ready.map_err(|error| self.explain(host, &error, CONNECT))?;
+        Ok(socket)
     }
 
     /// Does what nobody can cut short in a thread of its own. `None` if the time is over or the server stops before it is done.
@@ -179,12 +225,12 @@ impl Client {
         }
     }
 
-    fn explain(&self, place: &str, error: &Error) -> String {
+    fn explain(&self, place: &str, error: &Error, limit: Duration) -> String {
         if self.control.stopped() {
             return "The server is stopping.".to_string();
         }
         match (error.kind(), error.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>())) {
-            (ErrorKind::TimedOut | ErrorKind::WouldBlock, _) => format!("{place} did not answer within {} seconds.", ANSWER.as_secs()),
+            (ErrorKind::TimedOut | ErrorKind::WouldBlock, _) => format!("{place} did not answer within {} seconds.", limit.as_secs()),
             (_, Some(rustls::Error::InvalidCertificate(error))) => {
                 format!("The certificate of {place} is not trusted ({error}). Is the clock of this server right?")
             }
@@ -218,15 +264,42 @@ fn read_wait(value: &str, now: u64) -> Option<u64> {
     Some(wait.min(LONGEST_WAIT))
 }
 
+/// For how many seconds an answer is good (RFC 9111, 5.2.2), if it says so.
+fn read_max_age(value: &str) -> Option<u64> {
+    let seconds = |part: &str| {
+        let (name, seconds) = part.split_once('=').unwrap_or((part, ""));
+        match name.trim().to_ascii_lowercase().as_str() {
+            "max-age" => seconds.trim().trim_matches('"').parse().ok(),
+            "no-cache" | "no-store" => Some(0),
+            _ => None,
+        }
+    };
+    value.split(',').filter_map(seconds).min()
+}
+
+/// The host and the port of a place such as `example.org:444` or `[::1]`.
+fn split(place: &str, usual: u16) -> Option<(&str, u16)> {
+    let port = place.rsplit_once(':').filter(|(_, port)| !port.ends_with(']'));
+    let (host, port) = port.map_or(Some((place, usual)), |(host, port)| Some((host, port.parse().ok()?)))?;
+    Some((host.trim_start_matches('[').trim_end_matches(']'), port))
+}
+
+/// Sends a request and reads the answer.
+fn ask(mut stream: impl Read + Write, request: &str, most: usize) -> io::Result<Answer> {
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+    Ok(read_answer(&mut BufReader::new(stream), false, most)?.0)
+}
+
 /// Reads one answer, and says whether the connection is good for another request.
-fn read_answer(stream: &mut impl BufRead, only_head: bool) -> io::Result<(Answer, bool)> {
-    let mut left = MOST;
+fn read_answer(stream: &mut impl BufRead, only_head: bool, most: usize) -> io::Result<(Answer, bool)> {
+    let mut left = most;
     loop {
         let line = read_line(stream, &mut left)?;
         let status = line.strip_prefix("HTTP/1.").and_then(|rest| rest.get(2..5)?.parse().ok());
         let mut answer = Answer { status: status.ok_or_else(|| wrong("the answer is not HTTP"))?, ..Answer::default() };
         let (mut length, mut chunked, mut keep) = (None, false, line.starts_with("HTTP/1.1"));
-        let (mut wait, mut date) = (None, None);
+        let (mut wait, mut date, mut age) = (None, None, 0);
         loop {
             let line = read_line(stream, &mut left)?;
             if line.is_empty() {
@@ -239,6 +312,8 @@ fn read_answer(stream: &mut impl BufRead, only_head: bool) -> io::Result<(Answer
                 "location" => answer.location = Some(value.to_string()),
                 "retry-after" => wait = Some(value.to_string()),
                 "date" => date = from_http_date(value),
+                "cache-control" => answer.max_age = read_max_age(value).or(answer.max_age),
+                "age" => age = value.parse().unwrap_or(0),
                 "link" => answer.links.push(value.to_string()),
                 "content-length" => length = Some(value.parse().map_err(|_| wrong("the answer has a broken length"))?),
                 "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
@@ -249,6 +324,7 @@ fn read_answer(stream: &mut impl BufRead, only_head: bool) -> io::Result<(Answer
         // The clock of this server may be wrong, so it counts only if the answer has no date.
         let now = date.unwrap_or_else(|| SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |now| now.as_secs()));
         answer.wait = wait.and_then(|wait| read_wait(&wait, now));
+        answer.max_age = answer.max_age.map(|seconds| seconds.saturating_sub(age));
         match (length, chunked) {
             // An interim answer: the real one follows.
             _ if (100..200).contains(&answer.status) => continue,
@@ -284,7 +360,7 @@ mod tests {
     use std::net::TcpListener;
 
     fn read(text: &str) -> io::Result<(Answer, bool)> {
-        read_answer(&mut BufReader::with_capacity(7, text.as_bytes()), false)
+        read_answer(&mut BufReader::with_capacity(7, text.as_bytes()), false, MOST)
     }
 
     #[test]
@@ -407,6 +483,49 @@ mod tests {
         assert_eq!(fails("https://127.0.0.1:1/dir"), "No connection to 127.0.0.1. May this server open connections to port 1?");
         for wrong in ["http://127.0.0.1/", "https://127.0.0.1", "https://a b/", "https://127.0.0.1:x/", "https:///", "https://a/\r\nX: y"] {
             assert!(fails(wrong).contains("is no address of an issuer"), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn an_answer_says_for_how_long_it_is_good() {
+        for (value, seconds) in [
+            ("max-age=60", Some(60)),
+            ("public, Max-Age=\"60\", immutable", Some(60)),
+            ("max-age=60, no-cache", Some(0)),
+            ("no-store", Some(0)),
+            ("s-maxage=60", None),
+            ("max-age=soon", None),
+        ] {
+            assert_eq!(read_max_age(value), seconds, "{value}");
+        }
+    }
+
+    #[test]
+    fn a_question_outside_of_an_order_is_asked_once_and_never_in_the_open() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let home = format!("http://{}", listener.local_addr().unwrap());
+        let seen = thread::spawn(move || {
+            let answers = [
+                "200 OK\r\nCache-Control: public, max-age=60\r\nAge: 10\r\nContent-Length: 3\r\n\r\nabc",
+                "302 Found\r\nLocation: /b\r\nContent-Length: 0\r\n\r\n",
+                "200 OK\r\nContent-Length: 2000\r\n\r\n",
+            ];
+            answers.map(|answer| {
+                let mut stream = BufReader::new(listener.accept().unwrap().0);
+                let mut head = String::new();
+                while stream.read_line(&mut head).unwrap() > 2 {}
+                stream.get_mut().write_all(format!("HTTP/1.1 {answer}").as_bytes()).unwrap();
+                head
+            })
+        });
+        let client = Client::new(&[], Arc::default()).unwrap();
+        assert_eq!(client.fetch(&format!("{home}/a?b"), 1000), Ok((200, Some(50), b"abc".to_vec())));
+        assert_eq!(client.fetch(&home, 1000), Ok((302, None, Vec::new())));
+        assert!(client.fetch(&home, 1000).unwrap_err().contains("too large"));
+        let [first, second, _] = seen.join().unwrap();
+        assert!(first.starts_with("GET /a?b HTTP/1.1\r\n") && second.starts_with("GET / HTTP/1.1\r\n"), "{first}{second}");
+        for url in ["http://192.0.2.1/", "http://example.org/", "ftp://127.0.0.1/", "127.0.0.1"] {
+            assert!(client.fetch(url, 1000).unwrap_err().contains("https://"), "{url}");
         }
     }
 }
