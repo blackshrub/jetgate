@@ -80,13 +80,21 @@ impl Wrong {
 
 /// What a token says that has passed every check.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Claims(Value);
+pub struct Claims {
+    all: Value,
+    head: Value,
+}
 
 impl Claims {
     /// The claim with this name. A dot leads into an object: `realm_access.roles`.
     /// Names that have dots themselves, like `https://example.com/roles`, come first.
     pub fn get(&self, name: &str) -> Option<&Value> {
-        within(&self.0, name)
+        within(&self.all, name)
+    }
+
+    /// The same for the header of the token, such as `kid`. The signature covers it too.
+    pub fn head(&self, name: &str) -> Option<&Value> {
+        within(&self.head, name)
     }
 }
 
@@ -158,6 +166,6 @@ impl Keys {
         if !named(&wanted.audiences, audiences) {
             return Err(Wrong::Audience);
         }
-        Ok(Claims(claims))
+        Ok(Claims { all: claims, head })
     }
 }

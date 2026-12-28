@@ -698,6 +698,17 @@ impl<'s> Known<'s> {
         pairs.filter_map(move |pair| pair.trim_ascii().strip_prefix(name.as_bytes())?.strip_prefix(b"="))
     }
 
+    /// All fields of the query with this name, also with signs written like `%74`: the application reads those all the same.
+    pub fn fields<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a [u8]> {
+        let pairs = self.query().into_iter().flat_map(|query| query.split(|&c| c == b'&'));
+        pairs.filter_map(move |pair| {
+            let (written, value) = pair.split_at(pair.iter().position(|&c| c == b'=')?);
+            let mut plain = Vec::new();
+            firewall::transform::percent_decode(written, &mut plain);
+            (plain == name.as_bytes()).then(|| &value[1..])
+        })
+    }
+
     fn field(&self, name: &str) -> Option<&[u8]> {
         self.query()?.split(|&c| c == b'&').find_map(|pair| {
             let (start, rest) = pair.split_at_checked(name.len())?;
@@ -720,7 +731,8 @@ impl<'s> Known<'s> {
     /// In a block that asks for none, this is what was found on the way there.
     pub fn token(&self) -> Option<Rc<Checked<'s>>> {
         let area: &'s Area = self.area;
-        let mut found = self.token.borrow_mut();
+        // What says where the token stands may ask for its claims. They are empty as long as it is not checked.
+        let Ok(mut found) = self.token.try_borrow_mut() else { return None };
         let is_checked = |rule: &Token| found.as_ref().is_some_and(|found| std::ptr::eq(found.rule, rule));
         if let Some(rule) = area.settings.token.as_deref().filter(|rule| !is_checked(rule)) {
             *found = Some(Rc::new(Checked::new(self, rule)));
@@ -907,6 +919,12 @@ impl<'s> Known<'s> {
             Value::Token(name) => {
                 if let Some(token) = self.token() {
                     token.write(name, out);
+                }
+                return;
+            }
+            Value::TokenHead(name) => {
+                if let Some(token) = self.token() {
+                    token.write_head(name, out);
                 }
                 return;
             }

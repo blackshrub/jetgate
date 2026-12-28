@@ -210,12 +210,13 @@ Every setting of the block is optional:
 
 | Setting | Meaning |
 | --- | --- |
-| `issuer` | The accepted issuers, compared with the claim `iss`. The default is the address behind `token`. |
+| `issuer` | The accepted issuers, compared with the claim `iss`. The default is the address behind `token`. `issuer any` omits the comparison. |
 | `audience` | The accepted recipients, compared with the claim `aud`. |
-| `need` | A claim and its accepted values, one of which is sufficient. If there are several lines, all of them have to be met. |
-| `from` | The location of the token: `cookie` or `header`, and its name. The default is `Authorization: Bearer`. |
+| `need` | A claim and its accepted values, one of which is sufficient. If there are several lines, all of them have to be met. `need {member}` requires a value that is neither empty nor `0`, such as the result of a `map`; the response is 403, or 401 with `need {member} status 401`. |
+| `from` | The location of the token: `cookie` or `header`, and its name, or a value such as `{query.token}`. The default is `Authorization: Bearer`. |
 | `leeway` | The permitted difference between the clocks of the issuer and the server. The default is 60 seconds. |
 | `without-end` | Accepts tokens without an expiration time. |
+| `title` | The name of the protected area, which the client receives in `WWW-Authenticate`. |
 | `keys` | The address of the key set, for an issuer that publishes no OpenID configuration. |
 
 In this example, the token is stored in a cookie. `token off` exempts a path from the check:
@@ -237,9 +238,11 @@ app.example.com {
   client receives status 503 with `Retry-After`.
 - **Unavailable issuer:** the previous keys remain in use. They are stored in `/var/lib/jetgate/issuers`, so they are also available after a
   restart. As long as no key has been obtained, no client is admitted.
-- **Claims:** `{token.sub}` contains the claim `sub`, and `{token.address.country}` contains a claim within an object. The entries of a
-  list are separated by commas. Claims are available in headers, conditions and logs, and as the key of a rate limit. A header that is set
-  with `app-header` replaces the header of the same name that the client has sent.
+- **Claims:** `{token.sub}` contains the claim `sub`, and `{token.address.country}` contains a claim within an object. The name
+  of a claim is written exactly as in the token, as in `{token.https://example.com/roles}`.
+  `{token-header.kid}` contains a parameter of the header of the token. The entries of a list are separated by commas. Claims are available
+  in headers, conditions and logs, and as the key of a rate limit. A header that is set with `app-header` replaces the header of the same
+  name that the client has sent.
 - **Algorithms:** RS256, PS256, ES256 and HS256, each also with 384 and 512, and EdDSA. The key determines which algorithms are accepted.
 - **Order of checks:** address rules are evaluated first, then the password, the token, and the external authentication service.
 - **Cache:** with [`cache`](cache.md), a page is stored only if the key of the cache contains a claim, such as `{token.sub}`.
@@ -406,3 +409,25 @@ passes from one `location` to another is sent to the authentication service only
 `autoindex on` becomes `list on`, or `list json` with `autoindex_format json`. The formats `xml` and `jsonp` are not available, and jetgate
 sends the page instead. It shows sizes in kB and MB, and times in UTC. The listing names every entry of the folder, also those whose own
 `location` requires authentication.
+
+### JSON Web Tokens
+
+The lines of `auth_jwt` are read as well and protect the same paths:
+
+| nginx | jetgate |
+| --- | --- |
+| `auth_jwt "Members only"` | `token` with `title "Members only"` |
+| `auth_jwt "Members only" token=$cookie_session` | `from {cookie.session}` |
+| `auth_jwt off` | `token off` |
+| `auth_jwt_key_file keys.json` | `token keys.json` |
+| `auth_jwt_key_request /jwks` | `keys` with the address that `proxy_pass` names in `location = /jwks` |
+| `auth_jwt_leeway 30s` | `leeway 30s`; without the line, `leeway 0s` |
+| `auth_jwt_require $member error=403` | `need {member} status 403` |
+| `auth_jwt_claim_set $country address country` | `{token.address.country}` |
+| `$jwt_claim_sub`, `$jwt_header_kid` | `{token.sub}`, `{token-header.kid}` |
+
+- **Keys:** each `location` uses one file or one address. jetgate obtains the keys of an address over HTTPS itself and renews them, so
+  `auth_jwt_key_cache` and a cache for the key set are not needed. An address with `http://` is accepted only on the server itself.
+- **Encrypted tokens:** `auth_jwt_type encrypted` and `auth_jwt_type nested` are reported as errors at startup.
+- **Cache:** nginx delivers a page from `proxy_cache` to every client with a valid token. jetgate stores such a page only if
+  `proxy_cache_key` contains a claim, such as `$jwt_claim_sub`.

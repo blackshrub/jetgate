@@ -13,7 +13,7 @@ use std::{
     net::Shutdown,
     sync::{Arc, Mutex},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// When a token ends that is good for long.
@@ -228,4 +228,68 @@ fn pages_are_kept_only_for_each_visitor() {
     let [good, bad] = [&SECRET, &OTHER].map(|secret| token(secret, CLAIMS));
     has(&ask(&server, "/a", &format!("Cookie: session={good}; session={good}\r\n")), &["HTTP/1.1 200 "]);
     has(&ask(&server, "/a", &format!("Cookie: session={good}; session={bad}\r\n")), &["HTTP/1.1 400 ", "more than one token"]);
+}
+
+/// What nginx's documentation shows, with keys from an issuer and from a file.
+#[test]
+fn the_lines_of_nginx_about_tokens_count() {
+    let accounts = Accounts::new(&[1]);
+    let app = Origin::new(|head, _, stream| reply(stream, 200, "", head.as_bytes()));
+    let site = r#"events {}
+http {
+map $jwt_claim_aud $is_ours { shop 1; }
+auth_jwt_claim_set $job info "job title";
+auth_jwt_claim_set $roles https://example.org/roles;
+server {
+    listen 127.0.0.1:0;
+    server_name example.org;
+    auth_jwt "closed site";
+    auth_jwt_key_file keys.json;
+    proxy_set_header X-User $jwt_claim_sub;
+    proxy_set_header X-Job $job;
+    proxy_set_header X-Roles $roles;
+    proxy_set_header X-Kind $jwt_header_alg;
+    location / { auth_jwt_key_request /jwks; proxy_pass http://APP; }
+    location = /jwks { internal; proxy_pass http://ISSUER/keys; }
+    location /file/ { proxy_pass http://APP; }
+    location /late/ { auth_jwt_leeway 1m; proxy_pass http://APP; }
+    location /ours/ { auth_jwt_require $is_ours; proxy_pass http://APP; }
+    location /chief/ { auth_jwt_require $is_ours $jwt_claim_chief error=403; proxy_pass http://APP; }
+    location /query/ { auth_jwt "closed site" token=$arg_token; proxy_pass http://APP; }
+    location /open/ { auth_jwt off; proxy_pass http://APP; }
+}
+}
+"#;
+    let site = site.replace("APP", &app.address.to_string()).replace("ISSUER", &accounts.origin.address.to_string());
+    let server = Server::with(&site, &[("keys.json", &keys(&SECRET))]);
+    let end = Instant::now() + Duration::from_secs(10);
+    while accounts.ask(&server, 1, FAR).starts_with("HTTP/1.1 503 ") && Instant::now() < end {
+        thread::sleep(Duration::from_millis(20));
+    }
+    has(&accounts.ask(&server, 1, FAR), &["HTTP/1.1 200 ", "X-User: alice\r\n", "X-Kind: EdDSA\r\n"]);
+
+    let get = |target: &str, claims: &str| ask(&server, target, &with(&SECRET, claims));
+    let closed = "www-authenticate: Bearer realm=\"closed site\"";
+    let wrong = format!("{closed}, error=\"invalid_token\"");
+    has(&ask(&server, "/file/a", ""), &["HTTP/1.1 401 ", &format!("{closed}\r\n")]);
+    has(&ask(&server, "/file/a", &with(&[9; 32], r#"{"sub":"bob"}"#)), &["HTTP/1.1 401 ", &wrong]);
+    // A token without an end is good. One that has just ended is not, unless the clocks may differ.
+    let answer = get("/file/a", r#"{"sub":"bob","info":{"job title":"night guard"},"https://example.org/roles":["a","b"]}"#);
+    has(&answer, &["HTTP/1.1 200 ", "X-User: bob\r\n", "X-Job: night guard\r\n", "X-Roles: a,b\r\n", "X-Kind: HS256\r\n"]);
+    let ended = format!(r#"{{"exp":{}}}"#, SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() - 10);
+    has(&get("/file/a", &ended), &["HTTP/1.1 401 ", &wrong]);
+    has(&get("/late/a", &ended), &["HTTP/1.1 200 "]);
+
+    has(&get("/ours/a", r#"{"aud":"other"}"#), &["HTTP/1.1 401 ", &wrong]);
+    has(&get("/ours/a", r#"{"aud":"shop"}"#), &["HTTP/1.1 200 "]);
+    has(&get("/chief/a", r#"{"aud":"shop"}"#), &["HTTP/1.1 403 ", &format!("{closed}, error=\"insufficient_scope\"\r\n")]);
+    has(&get("/chief/a", r#"{"aud":"shop","chief":true}"#), &["HTTP/1.1 200 "]);
+    has(&ask(&server, "/open/a", ""), &["HTTP/1.1 200 "]);
+
+    // The application could read another token than the one that was checked.
+    let (good, bad) = (token(&SECRET, r#"{"sub":"bob"}"#), token(&[9; 32], r#"{"sub":"eve"}"#));
+    has(&ask(&server, &format!("/query/a?token={good}"), ""), &["HTTP/1.1 200 ", "X-User: bob\r\n"]);
+    for name in ["token", "%74oken"] {
+        has(&ask(&server, &format!("/query/a?token={good}&{name}={bad}"), ""), &["HTTP/1.1 400 "]);
+    }
 }

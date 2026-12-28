@@ -845,7 +845,11 @@ pub struct Token {
     pub wanted: tokens::Wanted,
     /// Claims, each with the values of which it has to have one.
     pub needs: Vec<(String, Vec<String>)>,
+    /// Texts that must not be empty or `0`, each with the status for whoever stays out because of it.
+    pub must: Vec<(Text, u16)>,
     pub from: Carrier,
+    /// What the tokens are for, as the visitor is told.
+    pub title: Option<Text>,
 }
 
 /// Where the keys come from that tokens are checked with.
@@ -864,6 +868,10 @@ pub enum Carrier {
     Bearer,
     Cookie(String),
     Header(String),
+    /// A field of the query.
+    Query(String),
+    /// Whatever this says.
+    Text(Text),
 }
 
 /// Who is asked whether a request may pass.

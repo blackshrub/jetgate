@@ -25,6 +25,8 @@ macro_rules! values {
             AppHeader(String),
             /// A claim of the token that the block asks for.
             Token(String),
+            /// A parameter of that token's header.
+            TokenHead(String),
             /// What a group of the last pattern matched.
             Group(usize),
             /// Something that `set` or a named group has filled.
@@ -115,6 +117,7 @@ pub const NAMED_VALUES: &[(&str, &str)] = &[
     ("answer.content-type", "A header of the answer."),
     ("app.header.content-type", "A header of the application's answer."),
     ("token.sub", "A claim of the JSON Web Token. A dot leads into an object, as in {token.realm_access.roles}."),
+    ("token-header.kid", "A parameter of the header of the JSON Web Token, such as the name of its key."),
     ("1", "What the first group of the pattern has matched, and so on up to {9}."),
 ];
 
@@ -128,18 +131,23 @@ pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value>
     }
     let small = |rest: &str| rest.to_ascii_lowercase();
     type Make = fn(String) -> Value;
-    let starts: [(&str, Make); 6] = [
+    let starts: [(&str, Make); 7] = [
         ("header.", Value::Header),
         ("cookie.", Value::Cookie),
         ("query.", Value::Field),
         ("answer.", Value::Answer),
         ("app.header.", Value::AppHeader),
         ("token.", Value::Token),
+        ("token-header.", Value::TokenHead),
     ];
     for (start, make) in starts {
         if let Some(rest) = name.strip_prefix(start).filter(|rest| !rest.is_empty()) {
             // Names of cookies, query fields and claims are exact.
-            return Some(make(if matches!(start, "cookie." | "query." | "token.") { rest.to_owned() } else { small(rest) }));
+            return Some(make(if matches!(start, "cookie." | "query." | "token." | "token-header.") {
+                rest.to_owned()
+            } else {
+                small(rest)
+            }));
         }
     }
     known(name)
@@ -174,7 +182,10 @@ impl Text {
                 }
                 continue;
             }
-            let end = rest.bytes().position(|byte| !is_name(byte)).unwrap_or(rest.len());
+            // Whoever makes the tokens names the claims, also with a space or like an address.
+            let is_claim = rest.starts_with("token.") || rest.starts_with("token-header.");
+            let is_end = |byte| if is_claim { byte == b'}' } else { !is_name(byte) };
+            let end = rest.bytes().position(is_end).unwrap_or(rest.len());
             if end == 0 || rest.as_bytes().get(end) != Some(&b'}') {
                 fixed.push('{');
                 at += 1;
@@ -254,6 +265,7 @@ impl fmt::Display for Value {
             Self::Answer(name) => write!(f, "{{answer.{name}}}"),
             Self::AppHeader(name) => write!(f, "{{app.header.{name}}}"),
             Self::Token(name) => write!(f, "{{token.{name}}}"),
+            Self::TokenHead(name) => write!(f, "{{token-header.{name}}}"),
             Self::Group(number) => write!(f, "{{{number}}}"),
             _ => write!(f, "{{...}}"),
         }

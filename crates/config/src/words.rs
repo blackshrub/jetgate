@@ -125,7 +125,7 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "token",
         Anywhere,
         "token keys.json\ntoken https://accounts.example.com\ntoken keys.json { issuer https://accounts.example.com; audience shop-api; need role admin editor }\ntoken off",
-        "Lets in only those with a good JSON Web Token. In a block stands what it has to say: issuer, audience, need. Also there: from, leeway, without-end.",
+        "Lets in only those with a good JSON Web Token. In a block stands what it has to say: issuer, audience, need. Also there: from, leeway, title, without-end.",
     ),
     (
         "ask",

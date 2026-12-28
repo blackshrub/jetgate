@@ -2777,13 +2777,24 @@ impl Loader {
     /// Reads which tokens let a visitor in. A file with keys is read at once, so that a broken one is found before
     /// somebody needs it.
     fn token(&mut self, line: &Line) -> Option<Token> {
+        /// The status of a line like `need {is_member} status 401`, which wants a text that is not empty and not `0`.
+        fn status(words: &[Word]) -> Option<u16> {
+            match words {
+                [text] if text.text.contains('{') => Some(403),
+                [text, status, number] if text.text.contains('{') && status.text == "status" => {
+                    number.text.parse().ok().filter(|number| matches!(number, 401 | 403))
+                }
+                _ => None,
+            }
+        }
         /// What each line of the block says, and how it is right.
-        const RIGHT: [(&str, &str, &str); 7] = [
+        const RIGHT: [(&str, &str, &str); 8] = [
             ("issuer", "names who makes the tokens, as in their claim iss", "issuer https://accounts.example.com"),
             ("audience", "names whom the tokens are for, as in their claim aud", "audience shop-api"),
             ("need", "names a claim, and the values that are good", "need role admin editor"),
             ("from", "says where the token stands: cookie or header, and a name", "from cookie session"),
             ("leeway", "says how far the clocks may be apart", "leeway 30s"),
+            ("title", "names what the tokens are for, as the visitor is told", "title \"Members only\""),
             ("without-end", "stands alone", "without-end"),
             ("keys", "names one address, where the issuer publishes its keys", "keys https://accounts.example.com/keys.json"),
         ];
@@ -2791,12 +2802,28 @@ impl Loader {
             return self.needs(line, line.words.get(2), "a file with keys, or the address of who makes the tokens");
         };
         let (mut wanted, mut needs, mut from, mut set) = (tokens::Wanted::default(), Vec::new(), Carrier::Bearer, None);
+        let (mut must, mut title, mut is_any) = (Vec::new(), None, false);
         let texts = |words: &[Word]| words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
         for line in line.block.iter().flatten() {
             match (line.name(), &line.words[1..]) {
+                ("issuer", [word]) if word.text == "any" => is_any = true,
                 ("issuer", words @ [_, ..]) => wanted.issuers.extend(texts(words)),
                 ("audience", words @ [_, ..]) => wanted.audiences.extend(texts(words)),
-                ("need", [claim, values @ ..]) if !values.is_empty() => needs.push((claim.text.clone(), texts(values))),
+                ("need", words @ [text, ..]) if status(words).is_some() => must.push((self.text(text), status(words).unwrap_or(403))),
+                ("need", [claim, values @ ..]) if !values.is_empty() && !claim.text.contains('{') => {
+                    needs.push((claim.text.clone(), texts(values)))
+                }
+                ("from", [text]) if text.text.contains('{') => {
+                    // A request can have two different cookies, headers or fields of one name. A text would only say the first.
+                    let name = text.text.strip_prefix('{').and_then(|text| text.strip_suffix('}')).filter(|name| !name.contains('}'));
+                    from = match name.and_then(|name| crate::value::value(name, &|_| None)) {
+                        Some(Value::Cookie(name)) => Carrier::Cookie(name),
+                        Some(Value::Field(name)) => Carrier::Query(name),
+                        Some(Value::Header(name)) if name == "authorization" => Carrier::Bearer,
+                        Some(Value::Header(name)) => Carrier::Header(name),
+                        _ => Carrier::Text(self.text(text)),
+                    };
+                }
                 ("from", [kind, name]) if kind.text == "cookie" => from = Carrier::Cookie(name.text.clone()),
                 ("from", [kind, name]) if kind.text == "header" && is_token(&name.text) => {
                     let is_usual = name.text.eq_ignore_ascii_case("authorization");
@@ -2804,9 +2831,11 @@ impl Loader {
                 }
                 ("leeway", [word]) if time(&word.text).is_some() => wanted.leeway = time(&word.text).unwrap_or_default().as_secs(),
                 ("without-end", []) => wanted.may_lack_end = true,
+                ("title", [text]) => title = Some(self.text(text)),
                 ("keys", [word]) if set.is_none() => set = Some(word),
                 (name, _) => {
-                    let names = "this block says which tokens are good, with issuer, audience, need, from, leeway, keys and without-end";
+                    let names =
+                        "this block says which tokens are good, with issuer, audience, need, from, leeway, title, keys and without-end";
                     let known = RIGHT.iter().find(|(known, ..)| *known == name);
                     let text = known.map_or_else(|| names.to_owned(), |(_, says, _)| format!("\"{name}\" {says}"));
                     self.wrong(line.at(), text, Fix::Line(known.unwrap_or(&RIGHT[2]).2.to_owned()));
@@ -2814,17 +2843,19 @@ impl Loader {
             }
         }
         if source.text.contains("://") {
-            if wanted.issuers.is_empty() {
-                wanted.issuers.push(source.text.clone());
+            let names = if wanted.issuers.is_empty() { vec![source.text.clone()] } else { wanted.issuers.clone() };
+            if !is_any {
+                wanted.issuers.clone_from(&names);
             }
             // Many applications share an issuer, such as that of a company or of everybody with an account there.
-            if wanted.audiences.is_empty() && needs.is_empty() {
-                let text = "tokens that this issuer has made for other applications get in too. Name yours with \"audience\"";
+            if wanted.audiences.is_empty() && needs.is_empty() && must.is_empty() {
+                let how = if self.alone { "Check $jwt_claim_aud with a map and auth_jwt_require" } else { "Name yours with \"audience\"" };
+                let text = format!("tokens that this issuer has made for other applications get in too. {how}");
                 self.notes.push(Problem::note(line.at(), text));
             }
             let keys = set.map(|word| word.text.clone());
-            let keys = TokenKeys::Issuer(tokens::issuer::Place { address: source.text.clone(), names: wanted.issuers.clone(), keys });
-            return self.is_issuer(source, set).then(|| Token { at: line.at(), keys, wanted, needs, from });
+            let keys = TokenKeys::Issuer(tokens::issuer::Place { address: source.text.clone(), names, keys });
+            return self.is_issuer(source, set).then(|| Token { at: line.at(), keys, wanted, needs, must, from, title });
         }
         if let Some(set) = set {
             let fix = "Leave this line out, or name the issuer of the tokens instead of the file.";
@@ -2844,7 +2875,7 @@ impl Loader {
             Err(why) => Err(cannot_read(source.at, &path, why.to_string())),
         };
         match keys {
-            Ok(keys) => Some(Token { at: line.at(), keys: TokenKeys::File(keys), wanted, needs, from }),
+            Ok(keys) => Some(Token { at: line.at(), keys: TokenKeys::File(keys), wanted, needs, must, from, title }),
             Err(problem) => {
                 self.problems.push(problem);
                 None

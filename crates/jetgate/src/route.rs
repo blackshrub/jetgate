@@ -313,7 +313,7 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         }
     }
     if has_token && !is_enough {
-        match known.token().and_then(|token| token.refusal()) {
+        match known.token().and_then(|token| token.refusal(known)) {
             None => is_enough = settings.any,
             // Whoever is asked next may still let them in.
             Some(_) if settings.any && ask.is_some() => {}

@@ -404,6 +404,7 @@ const NOT_NEEDED: &[&str] = &[
     "aio",
     "aio_write",
     "auth_delay",
+    "auth_jwt_key_cache",
     "brotli_buffers",
     "brotli_comp_level",
     "brotli_min_length",
@@ -681,7 +682,6 @@ const MISSING_THERE: &[(&str, &str)] = &[
 
 /// Modules of nginx, by the first letters of their lines.
 const MODULES: &[(&str, &str)] = &[
-    ("auth_jwt", "signed tokens are not checked yet: let the application do it with \"ask\""),
     ("auth_oidc", "a login at another service is not there yet: use \"ask\" with a program like oauth2-proxy"),
     ("oidc_provider", "a login at another service is not there yet: use \"ask\" with a program like oauth2-proxy"),
     ("charset_", "texts are not changed from one encoding into another"),
@@ -1017,6 +1017,13 @@ impl<'a> Translator<'a> {
                     self.checks.extend(name.map(|name| (name.to_owned(), (line, lines))));
                     None
                 }
+                "auth_jwt_claim_set" | "auth_jwt_header_set" if line.words.len() > 2 => {
+                    let start = if line.name() == "auth_jwt_claim_set" { "token" } else { "token-header" };
+                    let path: Vec<&str> = line.words[2..].iter().map(|word| &*word.text).collect();
+                    let name = line.words[1].text.trim_start_matches('$').to_owned();
+                    self.own.insert(name, format!("{start}.{}", path.join(".")));
+                    None
+                }
                 "set" | "auth_request_set" => line.words.get(1),
                 "map" | "geo" | "split_clients" if line.block.is_some() => line.words.last(),
                 "upstream" => {
@@ -1075,7 +1082,7 @@ impl<'a> Translator<'a> {
                 return Some(format!("{own}{}", rest.replace('_', "-")));
             }
         }
-        let exact = [("cookie_", "cookie."), ("arg_", "query.")];
+        let exact = [("cookie_", "cookie."), ("arg_", "query."), ("jwt_claim_", "token."), ("jwt_header_", "token-header.")];
         exact.iter().find_map(|(start, own)| Some(format!("{own}{}", name.strip_prefix(start)?)))
     }
 
@@ -1103,7 +1110,7 @@ impl<'a> Translator<'a> {
                 out.push('$');
             } else if let Some(own) = self.variable(name) {
                 out.push_str(&format!("{{{own}}}"));
-            } else if let Some(or) = or.or(["otel_", "p8s_"].iter().any(|start| name.starts_with(start)).then_some("")) {
+            } else if let Some(or) = or.or(["otel_", "p8s_", "jwt_payload"].iter().any(|start| name.starts_with(start)).then_some("")) {
                 out.push_str(or);
                 self.note(from.at, format!("jetgate has no value for ${name}, \"{or}\" stands there now"));
             } else {
@@ -1784,6 +1791,11 @@ impl Translator<'_> {
                 let path = self.fill(path);
                 out.push(Line { block: Some(sets).filter(|sets| !sets.is_empty()), ..make(line, "ask", vec![path]) });
             }
+            "auth_jwt" | "auth_jwt_key_file" | "auth_jwt_key_request" | "auth_jwt_leeway" | "auth_jwt_require" | "auth_jwt_type"
+                if once("token") =>
+            {
+                self.token(level, line, out);
+            }
             "satisfy" => out.push(make(line, "need", vec![first.clone()])),
             "mirror" | "mirror_request_body" if once("copy") => {
                 if level.has_above(&["mirror"]) {
@@ -2349,6 +2361,96 @@ impl Translator<'_> {
 
     // Steps.
 
+    /// `auth_jwt`, with the lines around it that say which tokens are good.
+    fn token(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        let here = &line.words[0];
+        let Some(asks) = level.one("auth_jwt").filter(|line| line.words.get(1).is_some_and(|realm| realm.text != "off")) else {
+            if level.has_above(&["auth_jwt"]) {
+                out.push(make(line, "token", vec![word(here, "off")]));
+            }
+            return;
+        };
+        if let Some(kind) = level.word("auth_jwt_type").filter(|kind| kind.text != "signed") {
+            let fix = "Let the issuer make signed tokens (JWS), and leave this line out.";
+            self.wrong(kind.at, "jetgate checks signed tokens, and cannot open encrypted ones", Fix::Do(fix.to_owned()));
+        }
+        // nginx compares the clocks to the second, and takes a token that has no end.
+        let leeway = level.word("auth_jwt_leeway").cloned().unwrap_or_else(|| word(here, "0s"));
+        let mut block = vec![make(line, "leeway", vec![leeway]), make(line, "without-end", Vec::new())];
+        let title = self.fill(&asks.words[1]);
+        block.push(make(asks, "title", vec![title]));
+        if let Some(from) = asks.words[2..].iter().find(|word| word.text.starts_with("token=")) {
+            let mut from = self.fill(from);
+            from.text.drain(.."token=".len());
+            block.push(make(asks, "from", vec![from]));
+        }
+        for line in level.list(&["auth_jwt_require"]) {
+            let status = option(line, "error").unwrap_or("401");
+            for value in line.words[1..].iter().filter(|word| !word.text.starts_with("error=")) {
+                let words = vec![self.fill(value), word(value, "status"), word(value, status)];
+                block.push(make(line, "need", words));
+            }
+        }
+        let all = level.list(&["auth_jwt_key_file", "auth_jwt_key_request"]);
+        let (Some(place), true) = (all.first().and_then(|line| line.words.get(1)), all.len() == 1) else {
+            let (text, fix) = match all.len() {
+                0 => (
+                    "nothing says here which keys these tokens are checked with",
+                    "Name the file with the key set (JWKS) beside it, with auth_jwt_key_file.",
+                ),
+                _ => ("the keys for these tokens come from one place", "Write all keys into one file, and name only that one."),
+            };
+            return self.wrong(all.last().map_or(asks.at(), |line| line.at()), text, Fix::Do(fix.to_owned()));
+        };
+        let source = if all[0].name() == "auth_jwt_key_request" {
+            let Some(address) = self.keys_behind(level, place) else { return };
+            let host = address.text.match_indices('/').nth(2).map_or(&*address.text, |(end, _)| &address.text[..end]);
+            let host = word(&address, host);
+            block.push(make(all[0], "issuer", vec![word(place, "any")]));
+            block.push(make(all[0], "keys", vec![address]));
+            host
+        } else if place.text.contains('$') {
+            let fix = "Name one file with all keys. A token says in \"kid\" which of them is its own.";
+            return self.wrong(
+                place.at,
+                "the keys are read before anybody visits, so their file has a fixed name",
+                Fix::Do(fix.to_owned()),
+            );
+        } else {
+            place.clone()
+        };
+        out.push(Line { block: Some(block), ..make(line, "token", vec![source]) });
+    }
+
+    /// The address that the path of `auth_jwt_key_request` leads to. jetgate asks there itself, and keeps the keys.
+    fn keys_behind(&mut self, level: &Level, path: &Word) -> Option<Word> {
+        let is_it = |line: &&Line| matches!(&line.words[1..], [.., last] if last.text == path.text) && !line.words[1].text.starts_with('~');
+        let place = level.all().flat_map(|level| level.here(&["location"])).find(is_it);
+        let to = place.and_then(|line| line.block.as_ref()?.iter().find(|line| line.name() == "proxy_pass")?.words.get(1));
+        let address = to.filter(|to| !to.text.contains('$')).and_then(|to| {
+            let (_, rest) = to.text.split_once("://").filter(|(scheme, _)| scheme.starts_with("http"))?;
+            let is_whole = rest.contains('/');
+            let is_group = self.groups.contains(rest.split('/').next()?);
+            (!is_group).then(|| word(to, [&*to.text, if is_whole { "" } else { &*path.text }].concat()))
+        });
+        let Some(address) = address else {
+            let fix = format!(
+                "Name the key set (JWKS) of the issuer in \"location = {}\": proxy_pass https://accounts.example.com/keys;",
+                path.text
+            );
+            self.wrong(to.map_or(path.at, |to| to.at), "jetgate fetches the keys itself, and needs their address for that", Fix::Do(fix));
+            return None;
+        };
+        let is_safe = tokens::issuer::is_safe;
+        if !is_safe(&address.text) {
+            let safe = address.text.replacen("http://", "https://", 1);
+            let safe = if is_safe(&safe) { safe } else { "https://accounts.example.com/keys".to_owned() };
+            self.wrong(address.at, "keys come only over https, because anybody on the way could put in their own", Fix::Here(safe));
+            return None;
+        }
+        Some(address)
+    }
+
     fn set(&mut self, line: &Line) -> Option<Line> {
         let (name, value) = (line.words.get(1)?, line.words.get(2)?);
         if name.text == "$limit_rate" {
@@ -2503,6 +2605,14 @@ fn is_done_with(name: &str) -> bool {
         "deny",
         "auth_basic",
         "auth_basic_user_file",
+        "auth_jwt",
+        "auth_jwt_claim_set",
+        "auth_jwt_header_set",
+        "auth_jwt_key_file",
+        "auth_jwt_key_request",
+        "auth_jwt_leeway",
+        "auth_jwt_require",
+        "auth_jwt_type",
         "auth_request",
         "auth_request_set",
         "limit_req",
@@ -2626,7 +2736,7 @@ fn is_needed(line: &Line, is_renewed: bool) -> bool {
         "add_header",
         "expires",
     ];
-    let of_everybody = ["allow", "satisfy", "auth_basic", "auth_request", "modsecurity", "access_log", "log_not_found"];
+    let of_everybody = ["allow", "satisfy", "auth_basic", "auth_jwt", "auth_request", "modsecurity", "access_log", "log_not_found"];
     let is_only_a_folder = line.block.iter().flatten().all(|line| match line.name() {
         "try_files" => line.words.last().is_some_and(|last| last.text.starts_with('=')),
         // Nobody is to see the folder itself.
@@ -3059,9 +3169,10 @@ impl Translator<'_> {
             "return" if line.words.len() > 1 => {
                 // nginx answers here before it asks who somebody is.
                 if *reach != Reach::If {
-                    let open: [(&[&str], &str, &str); 4] = [
+                    let open: [(&[&str], &str, &str); 5] = [
                         (&["allow", "deny"], "allow", "all"),
                         (&["auth_basic"], "login", "off"),
+                        (&["auth_jwt"], "token", "off"),
                         (&["auth_request"], "ask", "off"),
                         (&["limit_req", "limit_conn"], "limit", "none"),
                     ];
@@ -3731,6 +3842,41 @@ mod tests {
         assert!(notes.iter().any(|note| note.contains("no Last-Modified")), "{notes:?}");
         let (_, problems, _) = say("server { location / { secure_link_secret key; } }");
         assert!(problems[0].contains("secure_link_md5"), "{problems:?}");
+    }
+
+    #[test]
+    fn tokens_come_with_the_lines_around_them() {
+        let (new, problems, notes) = say(r#"map $jwt_claim_iss $valid { "https://id" 1; }
+auth_jwt_claim_set $job info "job title";
+auth_jwt_header_set $key kid;
+server {
+    server_name a.org;
+    auth_jwt "closed site" token=$cookie_auth;
+    auth_jwt_key_request /jwks;
+    auth_jwt_key_cache 1h;
+    location / { proxy_set_header X-User $jwt_claim_sub; proxy_set_header X-Job $job; proxy_set_header X-Key $key; proxy_pass http://127.0.0.1:3000; }
+    location /admin { auth_jwt_require $valid $jwt_claim_admin error=403; auth_jwt_leeway 30s; proxy_pass http://127.0.0.1:3000; }
+    location /open { auth_jwt off; proxy_pass http://127.0.0.1:3000; }
+    location /old { return 200 old; }
+    location = /jwks { internal; proxy_pass https://id.example.com/keys; }
+}"#);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(notes.iter().any(|note| note.contains("\"auth_jwt_key_cache\" is not needed")), "{notes:?}");
+        let site = block(&new, "token https://id.example.com {");
+        for line in
+            ["leeway 0s", "without-end", "title \"closed site\"", "from {cookie.auth}", "issuer any", "keys https://id.example.com/keys"]
+        {
+            assert!(site.contains(line), "{line} in {new}");
+        }
+        let admin = block(&new, "/admin* {");
+        for line in ["leeway 30s", "need {valid} status 403", "need {token.admin} status 403", "from {cookie.auth}"] {
+            assert!(admin.contains(line), "{line} in {new}");
+        }
+        for line in ["X-User {token.sub}", "X-Job \"{token.info.job title}\"", "X-Key {token-header.kid}"] {
+            assert!(new.contains(line), "{line} in {new}");
+        }
+        // nginx answers with "return" before it looks at the token.
+        assert!(block(&new, "/open* {").contains("token off") && block(&new, "/old* {").contains("token off"), "{new}");
     }
 
     #[test]
