@@ -52,6 +52,15 @@ impl Origin {
         origin
     }
 
+    /// It has this file, whatever it is asked for.
+    pub fn with(held: &Arc<Mutex<Held>>) -> Self {
+        let held = held.clone();
+        Self::new(move |head, _, stream| {
+            let now = held.lock().unwrap().clone();
+            now.serve(head, stream);
+        })
+    }
+
     /// The requests it got for a target.
     pub fn asked(&self, what: &str) -> Vec<String> {
         self.seen.lock().unwrap().iter().filter(|head| target(head) == what).cloned().collect()
@@ -65,6 +74,73 @@ impl Origin {
 pub fn reply(stream: &mut TcpStream, status: u16, lines: &str, body: &[u8]) {
     let head = format!("HTTP/1.1 {status} Fine\r\n{lines}Content-Length: {}\r\n\r\n", body.len());
     let _ = stream.write_all(&[head.as_bytes(), body].concat());
+}
+
+/// So large are the parts that `film` is kept in.
+pub const PART: usize = 64 << 10;
+
+/// A file as an application has it.
+#[derive(Clone)]
+pub struct Held {
+    pub name: &'static str,
+    pub lines: String,
+    pub body: Arc<Vec<u8>>,
+}
+
+impl Held {
+    pub fn new(name: &'static str, lines: &str, body: Vec<u8>) -> Arc<Mutex<Self>> {
+        Arc::new(Mutex::new(Self { name, lines: lines.to_owned(), body: Arc::new(body) }))
+    }
+
+    /// Answers with it, or with the part that is asked for, as every server for files does.
+    pub fn serve(&self, head: &str, stream: &mut TcpStream) {
+        let tag = format!("\"{}\"", self.name);
+        let lines = format!("{}ETag: {tag}\r\nAccept-Ranges: bytes\r\n", self.lines);
+        if field(head, "if-none-match").is_some_and(|known| known == tag) {
+            return reply(stream, 304, &lines, b"");
+        }
+        let total = self.body.len();
+        match field(head, "range").filter(|_| field(head, "if-range").is_none_or(|known| known == tag)) {
+            None => reply(stream, 200, &lines, &self.body),
+            Some(range) => {
+                let (from, last) = range.strip_prefix("bytes=").unwrap().split_once('-').unwrap();
+                let from: usize = from.parse().unwrap_or_else(|_| total - last.parse::<usize>().unwrap());
+                if from >= total {
+                    return reply(stream, 416, &format!("Content-Range: bytes */{total}\r\n"), b"no such part");
+                }
+                let end = last.parse().map_or(total, |last: usize| (last + 1).min(total));
+                reply(stream, 206, &format!("{lines}Content-Range: bytes {from}-{}/{total}\r\n", end - 1), &self.body[from..end]);
+            }
+        }
+    }
+}
+
+/// A line of a head.
+pub fn field<'a>(head: &'a str, wanted: &str) -> Option<&'a str> {
+    head.lines().filter_map(|line| line.split_once(": ")).find(|(name, _)| name.eq_ignore_ascii_case(wanted)).map(|(_, value)| value)
+}
+
+/// A site with a large file that the cache keeps in parts.
+pub fn film() -> (Origin, String) {
+    let origin = Origin::with(&Held::new("one", "Cache-Control: max-age=600\r\n", body(20 * PART + 9)));
+    let lines = format!("cache 1m\ncache-parts 64KB\napp {}", origin.address);
+    (origin, lines)
+}
+
+/// Asks for all of that file and for ranges of it, over HTTP/2 or HTTP/3.
+pub fn check_film(origin: &Origin, get: &mut impl FnMut(&[(&str, &str)]) -> Answer) {
+    let all = body(20 * PART + 9);
+    for _ in 0..2 {
+        let answer = get(&[]);
+        assert_eq!((answer.status(), answer.field("content-length")), ("200", &*all.len().to_string()));
+        assert!(answer.is_over && answer.reset.is_none() && answer.body == all);
+    }
+    for (range, from, end) in [("bytes=65530-65540", 65_530, 65_541), ("bytes=-3", all.len() - 3, all.len()), ("bytes=9-", 9, all.len())] {
+        let answer = get(&[("range", range)]);
+        assert!(answer.status() == "206" && answer.body == all[from..end], "{range}");
+    }
+    assert_eq!(get(&[("if-none-match", "\"one\"")]).status(), "304");
+    assert_eq!(origin.count("/film"), 21);
 }
 
 /// What an application says about its work.

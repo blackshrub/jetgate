@@ -311,6 +311,7 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("cache-together", Anywhere, "cache-together 5s", "Lets those who want the same wait for one of them."),
     ("cache-ignore", Anywhere, "cache-ignore Set-Cookie", "Headers of the application that the cache does not listen to."),
     ("cache-uses", Anywhere, "cache-uses 2", "Keeps an answer only once it was asked for so often."),
+    ("cache-parts", Anywhere, "cache-parts 1MB", "Keeps larger files in parts of this size, and fetches only those that somebody wants."),
     (
         "cache-purge",
         Anywhere,
@@ -449,8 +450,9 @@ pub fn most(name: &str, first: &str) -> usize {
         "app-redirect" if matches!(first, "~" | "~*") => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "errors-from-app" | "app-underscore" | "expires" | "ready-made"
-        | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3" | "pid-file"
-        | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "app-from" | "idle" => 1,
+        | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "cache-parts" | "workers" | "http3"
+        | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "app-from"
+        | "idle" => 1,
         "login"
         | "app-redirect"
         | "timeout"

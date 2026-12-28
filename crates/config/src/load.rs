@@ -84,6 +84,8 @@ pub fn net(text: &str) -> Option<Net> {
 const USUAL_STORE: &str = "default";
 /// So long a page stays in memory that nobody asks for.
 const USUAL_IDLE: Duration = Duration::from_secs(3600);
+/// Every part of a file is a request to the application, so they should not be too many.
+pub const SMALLEST_PART: u64 = 64 << 10;
 const PRIVATE: [&str; 6] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1", "fc00::/7"];
 
 /// These, and all others that nobody can reach from outside.
@@ -3535,6 +3537,12 @@ impl Loader {
             }
             "cache-ignore" if is_off => cache.ignore.clear(),
             "cache-ignore" => cache.ignore.extend(words.iter().map(|word| word.text.to_lowercase())),
+            "cache-parts" if is_off => cache.parts = None,
+            "cache-parts" => match first.map(|word| (word, size(&word.text))) {
+                Some((word, _)) if word.text == "on" => cache.parts = Some(1 << 20),
+                Some((_, Some(size))) if size >= SMALLEST_PART => cache.parts = Some(size),
+                _ => self.needs(line, first, "on, off, or a size from 64KB").unwrap_or_default(),
+            },
             "cache-uses" => match first.and_then(|word| word.text.parse().ok()) {
                 Some(uses) => cache.uses = uses,
                 None => self.needs(line, first, "a number").unwrap_or_default(),

@@ -645,7 +645,6 @@ const MISSING: &[(&str, &str)] = &[
     ("modern_browser_value", "write a \"map\" with {header.user-agent} instead"),
     ("num_map", "a map compares texts, not the size of numbers"),
     ("random_index", "a folder has a fixed index"),
-    ("slice", "large answers are not fetched in slices"),
     ("state", "the addresses of a group stand in the configuration"),
     ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
     ("stream", "it has to stand beside \"http\", not in it"),
@@ -726,7 +725,7 @@ const PARAMS: &[(&str, &[&str])] = &[
 /// The name of something that an application is told, its value, and whether it is only told if there is one.
 type Param<'l> = (&'l Word, &'l Word, bool);
 
-/// What an application is told in a block. The last line about a name counts.
+/// What an application is told in a block. The last line about a name counts. Which part of a file it is asked for is up to `cache-parts`.
 fn params<'l>(level: &Level<'l>, key: &str) -> Vec<Param<'l>> {
     let mut params: Vec<Param> = Vec::new();
     for line in level.list(&[key]) {
@@ -736,6 +735,7 @@ fn params<'l>(level: &Level<'l>, key: &str) -> Vec<Param<'l>> {
             params.push((name, value, only_if_there));
         }
     }
+    params.retain(|(_, value, _)| value.text != "$slice_range");
     params
 }
 
@@ -1711,6 +1711,7 @@ const TRANSLATED: &[&str] = &[
     "charset_map",
     "override_charset",
     "source_charset",
+    "slice",
 ];
 
 /// Times that both know under different names.
@@ -1934,6 +1935,15 @@ impl Translator<'_> {
                 let most = if first.text == "0" { "unlimited".to_owned() } else { size(&first.text) };
                 out.push(make(line, "upload", vec![own(&most)]));
             }
+            "slice" => {
+                let part = size(&first.text);
+                let part = match load::size(&part) {
+                    Some(0) => "off",
+                    Some(bytes) if bytes < load::SMALLEST_PART => "64KB",
+                    _ => &part,
+                };
+                out.push(make(line, "cache-parts", vec![own(part)]));
+            }
             "modsecurity" | "modsecurity_rules_file" if once("rules") => self.rules(level, line, out),
             "modsecurity_rules" => {
                 let fix =
@@ -2053,7 +2063,9 @@ impl Translator<'_> {
                         // That is what the block answers.
                         "cache_purge" => {}
                         "cache_key" => {
-                            let key = self.fill(first);
+                            // The parts of a file have keys of their own.
+                            let key = Word { text: first.text.replace("$slice_range", "").replace("${slice_range}", ""), ..first.clone() };
+                            let key = self.fill(&key);
                             out.push(make(line, "cache-key", vec![key]));
                         }
                         "cache_bypass" | "no_cache" => {
@@ -2504,6 +2516,8 @@ impl Translator<'_> {
             let is_usual = match (&*name.text.to_ascii_lowercase(), &*value.text) {
                 // These belong to the connection, or are never passed on.
                 ("connection" | "upgrade" | "proxy" | "early-data", _) => true,
+                // `cache-parts` asks for the part.
+                ("range", "$slice_range") => true,
                 ("host", "$host" | "$http_host") if !is_ours => {
                     // It is passed on as it came, which needs no work.
                     out.push(make(line, "app-header", vec![name.clone(), word(value, "{header.host}")]));

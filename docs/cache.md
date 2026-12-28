@@ -139,6 +139,33 @@ without a question to the application. After a crash, a power failure or a resta
 
 The metrics `jetgate_cache_disk_bytes`, `jetgate_cache_disk_pages` and `jetgate_cache_disk_hits_total` show the use of the disk.
 
+## Large files
+
+Videos, installers and archives are often larger than the memory of the cache. Large-File Cache divides them into parts:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+  cache 7d
+  cache-parts on
+}
+```
+
+A file larger than 1 MB is fetched and stored in parts of 1 MB, and only the parts that a client requests are fetched. Whoever jumps to the
+middle of a film does not wait for its first half. Smaller responses are stored as a whole, as before.
+
+- **One request per part.** Any number of clients can request the same file at the same time. The application server delivers each part once.
+- **One version per file.** Every part belongs to the version with which the file began. If the file changes during a download, the download
+  ends with an error, so that no client receives a mixture of two versions. The next request receives the new file.
+- **Requirements:** the application server delivers parts of a file on request (`Range`) and sends an `ETag` or `Last-Modified` header, as file
+  servers and object stores do. Responses of other applications are handled as without this line.
+- A file with a compressed form that fits into the store as a whole is stored as a whole, and so is a page in which jetgate
+  [replaces text](applications.md#response-rewriting). Larger text files are compressed during delivery.
+- `cache-parts 4MB` sets the size, from 64 KB. A part uses at most a sixteenth of the memory of the store, so a store of less than 1 MB
+  contains no parts.
+- Rules for responses inspect the first part of a file.
+- A file that is removed by its address counts as one page. A request with `*` also counts its parts.
+
 ## Upgrades and restarts
 
 The cache remains filled when the server is replaced or started again. Applications do not have to generate its pages a second time.
@@ -167,6 +194,7 @@ The cache remains filled when the server is replaced or started again. Applicati
 | `cache-together 5s` | Maximum time for which requests wait for another request that fetches the same page. | `5s` |
 | `cache-ignore Set-Cookie` | Response headers that the cache disregards. The cookie itself is never stored. | |
 | `cache-uses 2` | Number of requests for a page after which it is stored. | `1` |
+| `cache-parts on` | Stores [large files](#large-files) in parts of 1 MB and fetches only the parts that are requested. A size sets the parts, from `64KB`. | `off` |
 | `cache-skip {query.fresh}` | With one of these values, the request is sent to the application server, and the new response is stored for all clients. | |
 | `cache-leave-out {cookie.session}` | With one of these values, the response is not stored. A response that is already stored is still delivered. | |
 | `cache-purge from private` | Addresses that may remove pages with the method `PURGE`. | `PURGE` is forwarded to the application server |
@@ -183,7 +211,7 @@ The value `{cache}` contains the cache status of a request. Use it in a response
 
 | Value | Meaning |
 | --- | --- |
-| `HIT` | The response came from the cache. |
+| `HIT` | The response came from the cache. For a [large file](#large-files), this refers to its first part. |
 | `MISS` | The response came from the application server and was stored if permitted. |
 | `EXPIRED` | The stored response had expired. The client received a new one. |
 | `REVALIDATED` | The application server confirmed that the stored response is still valid. |
@@ -195,7 +223,7 @@ The value `{cache}` contains the cache status of a request. Use it in a response
 ## Migrating from nginx
 
 jetgate reads `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_key`, `proxy_cache_bypass`, `proxy_no_cache`,
-`proxy_cache_use_stale`, `proxy_cache_lock`, `proxy_cache_min_uses`, `proxy_cache_purge`, `proxy_ignore_headers` and the corresponding
+`proxy_cache_use_stale`, `proxy_cache_lock`, `proxy_cache_min_uses`, `proxy_cache_purge`, `proxy_ignore_headers`, `slice` and the corresponding
 `fastcgi_` directives unchanged. `proxy_cache_purge` is supported in its three forms: with `PURGE from`, with a zone and a key, and with a
 variable. Three differences apply:
 

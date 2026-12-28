@@ -185,6 +185,11 @@ impl Store {
         self.0.page_limit()
     }
 
+    /// Whether a page of this length fits in, with what is noted about it.
+    pub fn takes(&self, length: u64) -> bool {
+        length + length / 1024 + 8192 <= self.0.page_limit()
+    }
+
     pub(crate) fn number(&self, key: &[u8]) -> u64 {
         self.0.mixer.hash_one(key)
     }

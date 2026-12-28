@@ -1,5 +1,5 @@
 //! May an answer be kept, and for how long: RFC 9111 for a shared cache, with `X-Accel-Expires` of nginx before all else.
-use crate::{Settings, Stale, dates, heads};
+use crate::{Settings, Stale, dates, heads, stored::IN_PARTS};
 
 /// All in milliseconds, from the moment the answer came.
 #[derive(Debug, Clone, Copy, Default)]
@@ -16,7 +16,8 @@ pub struct Life {
 pub fn life(status: u16, request: &[u8], answer: &[u8], settings: &Settings, now: u64) -> Option<Life> {
     let value = |name| if settings.heeds(name) { heads::value(answer, name) } else { None };
     let control = if settings.heeds("cache-control") { Control::read(answer) } else { Control::default() };
-    let partial = status < 200 || matches!(status, 206 | 304);
+    // What stands for a page in parts lives like the page.
+    let (partial, status) = (status < 200 || status == 304, if status == IN_PARTS { 200 } else { status });
     let personal = value("set-cookie").is_some() || (heads::value(request, "authorization").is_some() && !control.for_all);
     let unwanted = settings.obey_visitor && Control::read(request).no_store;
     if partial || personal || unwanted || !heads::sound(answer) {

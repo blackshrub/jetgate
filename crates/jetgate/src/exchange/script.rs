@@ -210,6 +210,9 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
         let is_known = [(&b"if-none-match"[..], old.etag()), (b"if-modified-since", old.last_modified())];
         is_known.iter().filter_map(|(name, value)| Some((name, (*value)?))).for_each(|(name, value)| _ = params.header(name, value));
     }
+    if let Some(section) = &plan.section {
+        section.headers().for_each(|(name, value)| _ = params.header(name, &value));
+    }
     // A part of it would be another request.
     params.end().map_err(|e| if e == fastcgi::Error::Nul { 400u16 } else { 431 })?;
     match fcgi.dialect {

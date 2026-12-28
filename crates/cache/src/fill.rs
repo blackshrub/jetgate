@@ -2,10 +2,10 @@ use crate::coming::{Coming, Growing};
 use crate::room::{PAGE, PIECE, Room};
 use crate::shard::{New, Place};
 use crate::store::Errand;
-use crate::stored::{Body, Front, Stored};
+use crate::stored::{Body, Front, IN_PARTS, Stored};
 use crate::vary::Form;
 use crate::wait::{End, Fetching};
-use crate::{Arrived, Found, PageId, Stale, heads};
+use crate::{Arrived, Found, PageId, Stale, heads, rules};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 
@@ -95,8 +95,18 @@ impl Fill {
 
     /// The head of the final answer, as `name: value\r\n`. False: the page is not kept, and nobody waits for it any more.
     pub fn head(&mut self, status: u16, lines: &[u8], now: u64) -> bool {
+        self.start(status, lines, now, status != IN_PARTS)
+    }
+
+    /// The same for a page that is kept in parts: under its key stands only what tells where they are. The lines are those of the page,
+    /// but without its length.
+    pub fn head_in_parts(&mut self, lines: &[u8], now: u64) -> bool {
+        self.start(IN_PARTS, lines, now, true)
+    }
+
+    fn start(&mut self, status: u16, lines: &[u8], now: u64, is_whole: bool) -> bool {
         let Some(job) = &mut self.job else { return false };
-        job.draft = job.draft(status, lines, now);
+        job.draft = if is_whole { job.draft(status, lines, now) } else { None };
         if job.draft.is_none() {
             // After an error one tries at a time. All at once would not help an application in trouble.
             self.end(if status < 500 { End::NotKept } else { End::GivenUp });
@@ -170,6 +180,18 @@ impl Fill {
     /// The operator does not want this page in the store. Those who wait fetch it for themselves.
     pub fn refuse(mut self) {
         self.end(End::NotKept);
+    }
+
+    /// This answer is not kept, but the next one can be if it is asked for in another way. So the page is likely again, if it may be kept at
+    /// all.
+    pub fn leave_to_next(mut self, lines: &[u8], now: u64) {
+        let Some(job) = &self.job else { return };
+        let (errand, number) = (&job.errand, job.place.0);
+        let may_stay = rules::life(200, &errand.head, lines, &errand.settings, now).is_some();
+        if may_stay {
+            errand.store.part(number).write().note(number, now, errand.store.idle()).alone = false;
+        }
+        self.end(if may_stay { End::GivenUp } else { End::NotKept });
     }
 
     fn end(&mut self, end: End) {

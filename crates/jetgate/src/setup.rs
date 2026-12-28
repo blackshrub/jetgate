@@ -28,6 +28,7 @@ use crate::{
 };
 use cache::{Near, Store};
 use config::{
+    load::SMALLEST_PART,
     model::{self, Address, Answer, Area, Change, Config, Expires, Fcgi, Hosts, IN_MEMORY, Otherwise, RuleSet, Settings, Site, Times},
     tree::At,
     value::{Piece, Text, Value},
@@ -167,6 +168,8 @@ pub struct Lines {
     pub dropped_if_known: Dropped,
     /// The number of the store for the answers of the application, and how they are kept there.
     pub cache: Option<(usize, Arc<cache::Settings>)>,
+    /// Larger files than this are kept in parts of so many bytes, and how the parts are kept.
+    pub parts: Option<(u64, Arc<cache::Settings>)>,
     /// Headers that the application does not get when it is asked for a page that others may get too.
     pub replaced_for_all: Names,
     /// One of these says before anybody is asked that the answer will not be kept.
@@ -247,6 +250,21 @@ fn keeping(cache: &model::Cache, one_coding: bool) -> Option<(usize, Arc<cache::
         one_coding,
     };
     Some((cache.store?, Arc::new(settings)))
+}
+
+/// How the parts of large files are kept. They have no time of their own: what stands for the whole file has it.
+fn keeping_parts(settings: &Settings, stores: &[model::CacheStore]) -> Option<(u64, Arc<cache::Settings>)> {
+    let store = &stores[settings.cache.store?];
+    // Several of them have to fit in at once.
+    let size = settings.cache.parts?.min(store.size / 16);
+    if size < SMALLEST_PART {
+        return None;
+    }
+    let ages = Duration::from_secs(10 * 365 * 24 * 3600);
+    Some((
+        size,
+        Arc::new(cache::Settings { times: vec![(vec![0], ages)], together: Some(settings.times.answer), ..cache::Settings::default() }),
+    ))
 }
 
 impl Lines {
@@ -334,6 +352,7 @@ impl Lines {
         let is_told = |(name, _): &(String, Text)| name.eq_ignore_ascii_case(CODINGS);
         let one_coding = ready.replaced.has(CODINGS.as_bytes()) && !ready.added_filled.iter().any(is_told);
         ready.cache = keeping(&settings.cache, one_coding);
+        ready.parts = keeping_parts(settings, &config.caches);
         ready.keeps_personal = settings.cache.key.iter().flat_map(Text::values).any(|value| !is_of_address(value, &config.maps, 4));
         let left_out = if ready.cache.is_some() { &settings.cache.leave_out[..] } else { &[] };
         let later = later.into_iter().chain(left_out.iter().flat_map(Text::values));

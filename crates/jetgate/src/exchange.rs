@@ -57,6 +57,7 @@ mod grpc;
 pub mod hints;
 mod includes;
 mod memcached;
+mod parts;
 pub mod purge;
 mod replace;
 mod script;
@@ -68,6 +69,7 @@ use beside::Aside;
 pub use cached::Made;
 use fault::Fault;
 use hints::Learner;
+use parts::Said;
 pub use replace::Changes;
 use script::Records;
 pub use script::{Param, params};
@@ -132,6 +134,8 @@ pub struct Plan<'s> {
     old: Option<Arc<Stored>>,
     /// The application is asked for the page as others may get it too. What this visitor wants of it is up to us.
     asks_page: bool,
+    /// It is asked for these bytes of it only.
+    section: Option<Box<parts::Section>>,
     /// It waits so long until it is its turn.
     wait: Duration,
     places: Vec<Place<'s>>,
@@ -196,6 +200,7 @@ impl<'s> Plan<'s> {
             fill: None,
             old: None,
             asks_page: false,
+            section: None,
             wait: Duration::ZERO,
             places: Vec::new(),
             attempts: Vec::new(),
@@ -1145,6 +1150,30 @@ struct Answer {
     /// So much of it does not wait for a slow visitor.
     ahead: u64,
     learner: Option<Box<Learner>>,
+    /// It is only the start of a large file, which has so many bytes.
+    start_of: Option<u64>,
+}
+
+impl Answer {
+    /// One that nothing else is to be done with.
+    fn with(sender: Sender, r: &http::Response, ahead: u64) -> Self {
+        Self {
+            offer: None,
+            speed: None,
+            sender,
+            used: r.head_len,
+            body: r.body,
+            reusable: r.reusable,
+            upgrades: false,
+            reading: None,
+            is_watched: false,
+            packing: None,
+            records: None,
+            ahead,
+            learner: None,
+            start_of: None,
+        }
+    }
 }
 
 /// How the visitor gets an answer.
@@ -1166,6 +1195,9 @@ struct Sender {
 }
 
 impl Sender {
+    const NOBODY: Self =
+        Self { head: None, body: Body::NONE, range: 0..0, at: 0, codings: Codings::NONE, kind: None, press: None, changes: None };
+
     /// Sends what belongs to the visitor in this part. Returns whether that was all.
     async fn send(&mut self, client: &mut Client<'_>, known: &mut Known<'_>, mut part: Part, then: Then) -> io::Result<bool> {
         let (start, length) = (self.at, part.len() as u64);
@@ -1241,6 +1273,24 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
     if has_others && settings.retry.statuses.contains(&r.status) {
         return Read::Elsewhere(r.status, is_whole);
     }
+    let (used, body, reusable) = (r.head_len, r.body, r.reusable);
+    let (start, start_of) = match parts::read(plan, app, &r, is_whole) {
+        Said::Page => (None, None),
+        Said::Start(head, total) => (Some(head), total),
+        Said::Done(read) => return read,
+    };
+    let (mut fields, mut own_head) = (None, bytes);
+    let r = match &start {
+        None => r,
+        // From here on it is the start of the whole page.
+        Some(head) => match http::response(head, false, fields.insert(http::Fields::new())) {
+            Head::Ok(r) => {
+                (own_head, plan.known.reply.status) = (head, r.status);
+                r
+            }
+            _ => return Read::Stop(plan.failed(app, 502), false),
+        },
+    };
     let ready = setup.ready(plan.known.area);
     if plan.counting.is_some() {
         let kind = r.header(b"content-type").unwrap_or_default();
@@ -1250,7 +1300,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
         plan.known.reply.lines.clear();
         r.headers.iter().for_each(|(name, value)| write_field(name, value, &mut plan.known.reply.lines));
     }
-    if let Some(read) = cached::read(plan, app, &r, bytes, is_whole) {
+    if let Some(read) = cached::read(plan, app, &r, own_head, is_whole, start_of.is_some()) {
         return read;
     }
     if r.status == 206 && !plan.asks_page && plan.known.gets && Changes::new(&plan.known, 206, &r).is_some() {
@@ -1301,18 +1351,22 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
     if is_replaced(&mut plan.known, &r) {
         match plan.fill.take() {
             // The next one who asks for it gets the same without the application.
-            Some(fill) if is_whole && !is_watched => cached::keep(fill, &bytes[r.head_len..]),
+            Some(fill) if is_whole && !is_watched => cached::keep(fill, &bytes[used..]),
             Some(fill) => fill.refuse(),
             None => {}
         }
         return Read::Stop(Next::Refuse(r.status), is_whole);
+    }
+    if start_of.is_some() {
+        // The visitor gets it out of the store.
+        return Read::Answer(Answer { used, body, reusable, is_watched, packing, start_of, ..Answer::with(Sender::NOBODY, &r, 0) });
     }
     let shape = Shape { is_page: plan.asks_page, is_kept: plan.fill.is_some(), age: None };
     match shape.apply(&mut plan.known, app, &r) {
         Ok(sender) => {
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
             let speed = r.header(b"x-accel-limit-rate").and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
-            let (used, body, reusable, learner) = (r.head_len, r.body, r.reusable, Learner::new(&plan.known, &r));
+            let learner = Learner::new(&plan.known, &r);
             Read::Answer(Answer {
                 offer: bound::offer(&r).filter(|_| app.fcgi().is_none()),
                 sender,
@@ -1327,6 +1381,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
                 records: None,
                 ahead,
                 learner,
+                start_of,
             })
         }
         Err(status) => {
@@ -1746,7 +1801,10 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                         return result;
                     }
                     Asked::Again(asks_page) => {
-                        (plan.fill, plan.old, plan.asks_page) = (None, None, asks_page);
+                        plan.asks_page = asks_page;
+                        if !asks_page {
+                            (plan.fill, plan.old) = (None, None);
+                        }
                         request = match outgoing(plan, app, whole) {
                             Ok(request) => request,
                             Err(status) => return Ok(Some(Next::Refuse(status))),
@@ -1824,6 +1882,9 @@ fn complete(plan: &mut Plan<'_>, app: &App, whole: bool) -> Text {
     if let Some(old) = &plan.old {
         let is_known = [(&b"if-none-match"[..], old.etag()), (b"if-modified-since", old.last_modified())];
         is_known.iter().filter_map(|(name, value)| Some((name, (*value)?))).for_each(|(name, value)| write_field(name, value, &mut text));
+    }
+    if let Some(section) = &plan.section {
+        section.headers().for_each(|(name, value)| write_field(name, &value, &mut text));
     }
     if let Some(protocol) = &plan.upgrade {
         text.extend_from_slice(b"connection: upgrade\r\n");
@@ -2055,7 +2116,8 @@ async fn deliver<'s>(
     mut part: Part,
 ) -> io::Result<Option<Next<'s>>> {
     let time = plan.settings().times.answer;
-    let Answer { speed, mut sender, body, reusable, upgrades, reading, is_watched, packing, records, ahead, learner, .. } = answer;
+    let Answer { speed, mut sender, body, reusable, upgrades, reading, is_watched, packing, records, ahead, learner, start_of, .. } =
+        answer;
     // The application may know better than the block.
     let speed = speed.unwrap_or(plan.settings().speed);
     client.pace(speed, plan.settings().speed_after);
@@ -2093,6 +2155,9 @@ async fn deliver<'s>(
             Ok(is_last) => last = is_last,
             Err(next) => return Ok(Some(next)),
         }
+    }
+    if let Some(total) = start_of {
+        return Ok(Some(parts::begin(plan, app, source, part, last, total)));
     }
     if !sender.codings.is_empty() {
         source.link.kind.set(Kind::Long);

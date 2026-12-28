@@ -856,6 +856,17 @@ fn answers_get_smaller_over_http3_too() {
 }
 
 #[test]
+fn a_large_file_comes_in_parts_over_http3_too() {
+    let (origin, lines) = film();
+    let server = two_sites(&lines, "respond 200", &[], true);
+    let mut client = Client::new(&server);
+    check_film(&origin, &mut |more| {
+        let stream = client.ask("GET", "/film", more, true);
+        client.answer(stream).clone()
+    });
+}
+
+#[test]
 fn names_that_programs_mix_up_stay_here_over_http3_too() {
     let application = Application::start();
     for (lines, passes, has_ring) in

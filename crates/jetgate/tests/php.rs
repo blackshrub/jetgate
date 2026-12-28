@@ -155,6 +155,35 @@ fn site(scripts: &Scripts, block: &str, lines: &str) -> Server {
 }
 
 #[test]
+fn a_large_file_of_a_script_is_kept_in_parts() {
+    let all = body(5 * PART + 9);
+    let scripts = Scripts::start({
+        let all = all.clone();
+        move |told| {
+            let lines = "Cache-Control: max-age=600\r\nETag: \"one\"\r\n";
+            let range = told.get("HTTP_RANGE").strip_prefix("bytes=").and_then(|range| range.split_once('-'));
+            let answer = range.filter(|_| ["-", "\"one\""].contains(&told.get("HTTP_IF_RANGE"))).map_or_else(
+                || [format!("{lines}Content-Length: {}\r\n\r\n", all.len()).as_bytes(), &all].concat(),
+                |(from, last)| {
+                    let (from, last) = (from.parse::<usize>().unwrap(), last.parse::<usize>().unwrap().min(all.len() - 1));
+                    let range = format!("Content-Range: bytes {from}-{last}/{}\r\nContent-Length: {}\r\n", all.len(), last + 1 - from);
+                    [format!("Status: 206 Partial Content\r\n{lines}{range}\r\n").as_bytes(), &all[from..=last]].concat()
+                },
+            );
+            vec![[out(answer), end(0)].concat()]
+        }
+    });
+    let server = site(&scripts, "", "cache 1m\ncache-parts 64KB");
+    for _ in 0..2 {
+        let (status, got) = parts(&server.send(&request("/app.php", "Connection: close\r\n")));
+        assert!(status == 200 && got == all, "{status} with {} bytes", got.len());
+    }
+    let (status, got) = parts(&server.send(&request("/app.php", "Range: bytes=70000-80000\r\nConnection: close\r\n")));
+    assert!(status == 206 && got == all[70_000..=80_000]);
+    assert_eq!(scripts.count(), 6);
+}
+
+#[test]
 fn a_script_learns_the_protocol_from_a_trusted_server_in_front() {
     let scripts = Scripts::start(|_| page("hello"));
     let (trusted, other) = (site(&scripts, "", "trust 127.0.0.0/8 from X-Forwarded-For"), site(&scripts, "", ""));

@@ -1348,6 +1348,8 @@ pub struct Cache {
     pub ignore: Vec<String>,
     /// Kept only once it was asked for so often.
     pub uses: u32,
+    /// Larger files are kept in parts of so many bytes, or of less in a small store.
+    pub parts: Option<u64>,
     pub purge: Option<Purge>,
 }
 
@@ -1437,6 +1439,7 @@ impl Default for Cache {
             together,
             ignore: Vec::new(),
             uses: 1,
+            parts: None,
             purge: None,
         }
     }

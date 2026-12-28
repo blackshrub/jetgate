@@ -23,10 +23,6 @@ Linux container or in a virtual machine.
 | Mail proxy with a login of its own | [TCP forwarding](tcp.md) of the mail ports |
 | HTTP/2 and HTTP/3 to applications | HTTP/1.1 over persistent connections. [gRPC](applications.md#grpc) uses HTTP/2. |
 
-## Connections to applications
-
-- Large responses are not fetched in parts for the cache.
-
 ## TLS
 
 - Client certificates are not checked with OCSP. [Revocation lists](certificates.md#client-certificates) contain the same information, without a
@@ -34,8 +30,8 @@ Linux container or in a virtual machine.
 
 ## Cache
 
-- A response may use an eighth of the memory of its store. Larger ones are delivered, but not stored, also not
-  [on disk](cache.md#cache-on-disk).
+- A response may use an eighth of the memory of its store. Larger ones are stored [in parts](cache.md#large-files), if the application server can
+  deliver parts of a file. Without `cache-parts` they are delivered, but not stored.
 
 ## Firewall
 

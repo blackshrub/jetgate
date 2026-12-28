@@ -1,7 +1,8 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Changes, Client, Plan, Read, Sender, Shape, bound, codings_for, conclude, forward, hints, is_replaced, prepare_as, send_smaller,
-    tell_forms, write_path,
+    Changes, Client, Plan, Read, Sender, Shape, bound, codings_for, conclude, forward, hints, is_replaced,
+    parts::{self, Section},
+    prepare_as, send_smaller, tell_forms, write_path,
 };
 use crate::{
     http::{self, Body, Head, write_field},
@@ -21,6 +22,7 @@ use config::{
 };
 use std::{
     cell::{Cell, OnceCell},
+    future::{Future, ready},
     io::{self, ErrorKind, Write},
     rc::Rc,
     sync::Arc,
@@ -42,7 +44,7 @@ impl AsRef<[u8]> for Piece {
 type Bytes = Rc<dyn AsRef<[u8]>>;
 type Pieces = Rc<[Bytes]>;
 
-fn pieces_of(page: &Arc<Stored>) -> Pieces {
+pub fn pieces_of(page: &Arc<Stored>) -> Pieces {
     (0..page.pieces().len()).map(|number| Rc::new(Piece(page.clone(), number)) as Bytes).collect()
 }
 
@@ -75,6 +77,8 @@ pub enum Way {
     Long(Pieces, Sender),
     /// The visitor gets a smaller form that has to be made first, or one with other texts in it.
     Made(Whole, Sender),
+    /// It is a large file, whose parts are pages of their own.
+    Parts(Arc<Stored>),
     /// The store wants something to be done first. The text is the key of the page.
     Ask(Found, Text),
     Refuse(u16),
@@ -143,7 +147,7 @@ pub fn key(known: &Known, app: &App) -> Text {
 
 /// Looks for the answer in the store.
 pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
-    (plan.fill, plan.old, plan.asks_page, plan.known.cache) = (None, None, false, "");
+    (plan.fill, plan.old, plan.asks_page, plan.section, plan.known.cache) = (None, None, false, None, "");
     let Some((number, settings)) = store_for(plan) else { return Way::Past };
     plan.known.store = *number;
     let known = &plan.known;
@@ -186,6 +190,9 @@ pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
 
 /// Answers with a page from the store.
 pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Made>) -> Way {
+    if page.is_in_parts() {
+        return Way::Parts(page.clone());
+    }
     let (known, age) = (&mut plan.known, page.age(here().time()));
     let is_usual = page.status() == 200 && known.page_status.is_none() && known.is_plain() && !Changes::are_wanted(known, true);
     let shaped = if is_usual { Ok(usual(known, page, made, age)) } else { reshaped(known, app, page.status(), page.head(), age) };
@@ -279,7 +286,7 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sen
 }
 
 /// A page for everybody else, as if the application had just sent it.
-fn reshaped(known: &mut Known, app: &App, status: u16, lines: &[u8], age: u64) -> Result<Sender, u16> {
+pub fn reshaped(known: &mut Known, app: &App, status: u16, lines: &[u8], age: u64) -> Result<Sender, u16> {
     if known.setup.ready(known.area).wants_reply {
         known.reply.lines = lines.to_vec();
     }
@@ -304,6 +311,7 @@ pub async fn go<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
         // Most requests need none of this, so they should not carry the memory for it.
         Way::Long(pieces, sender) => Reused::new(send_all(client, &mut plan.known, pieces, sender)).await?,
         Way::Made(whole, sender) => Reused::new(send_smaller(client, &mut plan.known, whole, sender)).await?,
+        Way::Parts(page) => return Reused::new(parts::send(client, plan, app, page)).await,
         Way::Ask(found, key) => return Reused::new(ask(client, plan, app, found, key)).await,
         Way::Refuse(status) => return Ok(Some(Next::Refuse(status))),
     }
@@ -331,12 +339,13 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
             Found::Fresh(page) => (page, "HIT"),
             Found::Stale(page) => (page, "UPDATING"),
             Found::Renew { old, usable: true, fill } if !plan.known.gets => {
-                renew(&plan.known, key, old.clone(), fill);
+                renew(&plan.known, &key, Some(old.clone()), ready(Some(fill)), None);
                 (old, "STALE")
             }
             Found::Renew { old, fill, .. } => {
                 plan.known.cache = "EXPIRED";
                 (plan.old, plan.fill, plan.asks_page) = (Some(old), Some(fill), true);
+                plan.section = parts::start(&plan.known, app);
                 return forward(client, plan, app).await;
             }
             Found::Fetch(fill) => {
@@ -344,6 +353,7 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
                     plan.known.cache = "MISS";
                 }
                 plan.asks_page = fill.is_likely();
+                plan.section = if plan.asks_page { parts::start(&plan.known, app) } else { None };
                 // An answer to HEAD has no body that could be kept.
                 plan.fill = (plan.asks_page || !plan.known.is_head()).then_some(fill);
                 return forward(client, plan, app).await;
@@ -441,8 +451,9 @@ async fn follow<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
     }
 }
 
-/// Asks the store about the head of an answer. Returns what is done if the visitor does not get this answer.
-pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[u8], is_whole: bool) -> Option<Read<'s>> {
+/// Asks the store about the head of an answer. Returns what is done if the visitor does not get this answer. `is_start` says that there is
+/// more of the page than this answer has.
+pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[u8], is_whole: bool, is_start: bool) -> Option<Read<'s>> {
     let (mut fill, now) = (plan.fill.take()?, here().time());
     if r.status >= 400
         && let Some(page) = fill.fall_back(Stale::Status(r.status), now)
@@ -459,13 +470,18 @@ pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[
     let known = &plan.known;
     if bound::offer(r).is_some() || known.area.settings.cache.leave_out.iter().any(|text| known.holds(text)) {
         fill.refuse();
-    } else if fill.head(r.status, lines, now) {
-        plan.fill = Some(fill);
-        return None;
+    } else if !plan.asks_page && parts::may_come_in_parts(known, app, r) {
+        fill.leave_to_next(&parts::but_length(lines), now);
+    } else {
+        let is_kept = if is_start { fill.head_in_parts(&parts::but_length(lines), now) } else { fill.head(r.status, lines, now) };
+        plan.fill = is_kept.then_some(fill);
+        if is_kept {
+            return None;
+        }
     }
     // A part of an answer that is not kept can only come from the application.
     let wants_part = known.method() == b"GET" && known.header(b"range").next().is_some();
-    (plan.asks_page && r.status == 200 && wants_part).then_some(Read::Again(false))
+    (is_start || plan.asks_page && r.status == 200 && wants_part).then_some(Read::Again(false))
 }
 
 /// Keeps an answer that is here as a whole.
@@ -487,10 +503,17 @@ pub fn add(fill: &mut Option<Fill>, part: Part) -> Part {
     Part::shared(Rc::new(bytes), 0, length)
 }
 
-/// Fetches a page again while visitors still get the old one.
-fn renew(known: &Known, key: Text, old: Arc<Stored>, fill: Fill) {
-    let (setup, visitor, head) = (known.setup.clone(), known.visitor.clone(), known.head.to_vec());
+/// Fetches a page again while visitors still get the old one, or one part of it.
+pub fn renew(
+    known: &Known,
+    key: &[u8],
+    old: Option<Arc<Stored>>,
+    fill: impl Future<Output = Option<Fill>> + 'static,
+    section: Option<Box<Section>>,
+) {
+    let (setup, visitor, head, key) = (known.setup.clone(), known.visitor.clone(), known.head.to_vec(), key.to_vec());
     here().spawn(async move {
+        let Some(fill) = fill.await else { return };
         let mut plan = {
             let mut fields = http::Fields::new();
             let Some(r) = http::request_again(&head, &mut fields) else { return };
@@ -500,7 +523,8 @@ fn renew(known: &Known, key: Text, old: Arc<Stored>, fill: Fill) {
             && store_for(&plan).is_some()
             && self::key(&plan.known, app)[..] == key[..]
         {
-            (plan.fill, plan.old, plan.asks_page) = (Some(fill), Some(old), true);
+            (plan.fill, plan.old, plan.asks_page) = (Some(fill), old, true);
+            plan.section = section.or_else(|| parts::start(&plan.known, app));
             // If that fails, there is still the old page, and the next visitor who asks for it tries again.
             let _ = forward(&mut Client::Nobody, &mut plan, app).await;
         }

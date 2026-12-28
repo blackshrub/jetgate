@@ -37,9 +37,17 @@ pub(crate) struct Body {
     pub forms: OnceLock<Box<Forms>>,
 }
 
+/// The status of what stands in the store for a page that is kept in parts. No other page has it.
+pub const IN_PARTS: u16 = 206;
+
 impl Stored {
     pub fn status(&self) -> u16 {
         self.front.status()
+    }
+
+    /// Whether this only says where the parts of the page are. The body is for the one who has written it.
+    pub fn is_in_parts(&self) -> bool {
+        self.status() == IN_PARTS
     }
 
     /// Lines `name: value\r\n`, ready to send, with the right `Content-Length`. `Age` is missing: see `age`.
