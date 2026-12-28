@@ -1,9 +1,12 @@
-# Another server in front of jetgate
+# Client addresses behind a load balancer or CDN
 
-A load balancer, a CDN or HAProxy hands the connections of your visitors on as its own. Unless it says who they are, every visitor has the
-address of that server in your logs, your limits and your rules. There are two ways to say it, and jetgate reads both.
+jetgate identifies each client by its own address when a load balancer, a CDN or HAProxy forwards the connections. Without this information,
+all clients appear in logs, limits and rules with the address of that server. The server in front can transmit the address in two ways: with
+the PROXY protocol or in a header.
 
-## The PROXY protocol: said once for each connection
+## PROXY protocol
+
+The address is transmitted once for each connection:
 
 ```jetgate
 example.com {
@@ -14,24 +17,26 @@ example.com {
 }
 ```
 
-The server in front writes who comes before the first byte of the connection, so it does not have to look into it: TLS, HTTP/2 and
-WebSocket go through as they are. jetgate reads both versions of the protocol, and compares the checksum if there is one.
+The server in front sends the address before the first byte of the connection and does not have to inspect the content. TLS, HTTP/2 and
+WebSocket pass through unchanged. jetgate reads both versions of the protocol, and verifies the checksum if there is one.
 
-- **`proxy` is strict.** A connection that begins with anything else is closed, and the log says once a minute who came without it. The
-  other way round it is a mistake too: a door without the word `proxy` takes what the server in front writes for a broken request.
-- **`trust` names who is believed.** Without this line everybody who reaches that door is believed, so let nobody else reach it: listen on
-  an address of your own network, or name the servers in front.
-- The health checks of the server in front come without a visitor. They have the address of that server.
+- **Strict check:** a port with the word `proxy` closes every connection that begins with other data, and the log names the source once a
+  minute. A port without this word treats the data of the server in front as an invalid request.
+- **Trusted servers:** `trust ... from proxy` names the servers whose information is accepted. Without this line, jetgate accepts it from
+  everyone who can reach the port. In this case, prevent other access: listen on an address of your internal network, or name the servers in
+  front.
+- **Health checks:** the health checks of the server in front are not sent for a client. They appear with the address of that server.
 
-How the others send it:
+Configuration of the server in front:
 
-| In front | Its line |
+| Server in front | Configuration |
 | --- | --- |
 | HAProxy | `server web 10.0.0.5:8443 send-proxy-v2` |
-| nginx, Angie | `proxy_protocol on;` in a `stream` server |
 | AWS Network Load Balancer | the attribute "Proxy protocol v2" of the target group |
 
-## A header: said with each request
+## Header in each request
+
+The address is transmitted with every request:
 
 ```jetgate
 example.com {
@@ -41,25 +46,50 @@ example.com {
 }
 ```
 
-jetgate reads the header from its right end and stops at the first address that is not one of yours. What a visitor has written into it
-before is never believed. A CDN that sends only one address works the same way: `trust 192.0.2.0/24 from X-Real-IP`, with its addresses in
-the line.
+jetgate evaluates the header from right to left and stops at the first address that is not one of the trusted servers. Entries that a client
+has added itself are never accepted. A CDN that sends only one address works in the same way: `trust 192.0.2.0/24 from X-Real-IP`, with the
+addresses of the CDN.
 
-Both can be used together, when a CDN stands in front of your load balancer. Then `trust` names the CDN, and the door has the word `proxy`.
+Both methods can be combined when a CDN is located in front of your load balancer. The first `trust` line names the load balancer, the second
+one the CDN:
+
+```jetgate
+example.com {
+  listen 10.0.0.5:8443 tls proxy
+  trust 10.0.0.0/8 from proxy
+  trust 192.0.2.0/24 from X-Forwarded-For
+  app 127.0.0.1:3000
+}
+```
 
 ## What the application learns
 
-`X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` go to every application without a line. The address in them is the visitor's.
-A file of nginx tells the application what its `proxy_set_header` lines say, as before.
-An application that does not speak HTTP hears it with [`app-proxy`](tcp.md#telling-the-application-who-comes), in the PROXY protocol.
-These values can be used in every line, also in logs:
+Every application receives `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` without configuration. The address in them is that
+of the client. An application that does not use HTTP receives the address in the PROXY protocol, with
+[`app-proxy`](tcp.md#telling-the-application-who-comes).
 
-| Value | What it is |
+The following values can be used in every line, including those for logs:
+
+| Value | Meaning |
 | --- | --- |
-| `{client}`, `{client.port}` | The visitor, as far as `trust` allows it to be believed. |
+| `{client}`, `{client.port}` | The address and the port of the client, as determined by `trust`. |
 | `{peer}` | The address that the connection comes from: the server in front. |
-| `{front.address}`, `{front.port}` | What the visitor reached: the address of the server in front if it uses the PROXY protocol. |
-| `{server.address}`, `{port}` | Where the connection came in here. |
+| `{front.address}`, `{front.port}` | The address and the port that the client has reached: those of the server in front if it uses the PROXY protocol. |
+| `{front.client}`, `{front.client.port}` | The address and the port of the client that the PROXY protocol names, even if `trust` does not name the server that sent it. Empty without the PROXY protocol. |
+| `{server.address}`, `{port}` | The address and the port of jetgate that received the connection. |
 
-Files of nginx work as they are: `listen ... proxy_protocol`, `set_real_ip_from`, `real_ip_header` and the variables `$proxy_protocol_addr`,
-`$proxy_protocol_port`, `$proxy_protocol_server_addr` and `$proxy_protocol_server_port`.
+## Directive reference
+
+| Line | Description |
+| --- | --- |
+| `listen 10.0.0.5:8443 tls proxy` | Accepts only connections that begin with the PROXY protocol. |
+| `trust 10.0.0.0/8 from proxy` | The servers whose information in the PROXY protocol is accepted. |
+| `trust 10.0.0.0/8 from X-Forwarded-For` | The servers whose entries in this header are accepted. |
+
+## Migrating from nginx
+
+jetgate reads `listen ... proxy_protocol`, `set_real_ip_from`, `real_ip_header` and the variables `$proxy_protocol_addr`,
+`$proxy_protocol_port`, `$proxy_protocol_server_addr` and `$proxy_protocol_server_port` unchanged. The application receives the headers that
+the `proxy_set_header` directives define, as before.
+
+If nginx or Angie remains in front of jetgate, `proxy_protocol on;` in a `stream` server transmits the addresses of the clients.

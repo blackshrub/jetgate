@@ -1,7 +1,8 @@
-# Web application firewall
+# Full-Speed Firewall
 
-jetgate contains a web application firewall that evaluates every request against the [OWASP Core Rule Set](https://coreruleset.org). It is
-active for all sites without configuration and reads rules in the language of ModSecurity.
+The web application firewall of jetgate evaluates every request against the [OWASP Core Rule Set](https://coreruleset.org), at
+[12 times the throughput](numbers.md#with-a-web-application-firewall) of the second fastest server with these rules. It is active for all
+sites without configuration and reads rules in SecRule, the language of the rule set.
 
 ## Configuration
 
@@ -34,7 +35,7 @@ A higher level also refuses more legitimate requests. Test the application at th
 
 ## Custom rules and exceptions
 
-Rule files use the syntax of ModSecurity. This example excludes one form field from a rule and removes another rule completely:
+Rule files are written in SecRule, the language of the Core Rule Set. This example excludes one form field from a rule and removes another rule completely:
 
 ```modsecurity
 SecRuleUpdateTargetById 942100 "!ARGS:comment"

@@ -1,6 +1,7 @@
-# Response cache
+# Self-Refreshing Cache
 
-The cache stores responses of application servers in memory and delivers them to all clients that request the same content. Use it to reduce
+The cache stores responses of application servers in memory and delivers them to all clients that request the same content. When a page
+expires, visitors still get it at once, while jetgate fetches the next one. Use it to reduce
 the load on an application and to keep a site available when the application fails. It supports HTTP/1.1, HTTP/2 and HTTP/3 and requires no
 additional software.
 
@@ -34,7 +35,7 @@ The `cache` line enables the following functions:
 
 ## Time to live
 
-The time to live of a response is determined by the first of these values that is present, in the same order as in nginx:
+The time to live of a response is determined by the first of these values that is present:
 
 1. `X-Accel-Expires` from the application server
 2. `Cache-Control: s-maxage`, then `max-age`
@@ -56,9 +57,7 @@ copies.
 ## Personalized content
 
 **An application that identifies users by a cookie and does not declare this in its response headers requires the line
-`cache-private {cookie.session}`.** Clients with this cookie receive responses of their own, which are never delivered to other clients. In
-nginx, this requires `proxy_cache_bypass` and `proxy_no_cache` together. With only one of them, the page of one user can be delivered to all
-others.
+`cache-private {cookie.session}`.** Clients with this cookie receive responses of their own, which are never delivered to other clients.
 
 ## Cache purge
 
@@ -151,11 +150,14 @@ The value `{cache}` contains the cache status of a request. Use it in a response
 jetgate reads `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_key`, `proxy_cache_bypass`, `proxy_no_cache`,
 `proxy_cache_use_stale`, `proxy_cache_lock`, `proxy_cache_min_uses`, `proxy_cache_purge`, `proxy_ignore_headers` and the corresponding
 `fastcgi_` directives unchanged. `proxy_cache_purge` is supported in its three forms: with `PURGE from`, with a zone and a key, and with a
-variable as in NGINX Plus. Three differences apply:
+variable. Three differences apply:
 
 - Responses are stored in memory only, with a maximum of 256 MB for each `proxy_cache_path`. The cache is empty after a restart.
 - Request coalescing, background updates and conditional requests to the application server are always enabled. In nginx, each requires a
   directive.
 - Responses from the cache have an `Age` header, as specified in RFC 9111.
+
+`cache-private` replaces the pair of `proxy_cache_bypass` and `proxy_no_cache`. If a configuration has only one of the two, the page of one
+user can be delivered to others.
 
 `jetgate check` reports every line that has no effect in jetgate.

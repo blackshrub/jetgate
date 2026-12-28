@@ -94,8 +94,12 @@ fn believe(known: &mut Known, settings: &Settings) {
     known.client = known.visitor.origin(settings);
     let Some(name) = settings.trust_header.as_deref().filter(|_| !settings.trust.is_empty()) else { return };
     let is_trusted = |address: IpAddr| settings.trust.iter().any(|net| net.holds(address));
-    let mut client = known.client;
     let lines: Vec<&[u8]> = known.header(name.as_bytes()).collect();
+    let mut client = known.client;
+    if settings.like_nginx && !lines.is_empty() && is_trusted(known.visitor.peer.ip()) {
+        // `set_real_ip_from` means the server that the connection comes from, also if the PROXY protocol names another one.
+        client = known.visitor.peer;
+    }
     for item in lines.iter().rev().flat_map(|line| line.rsplit(|&c| c == b',')) {
         if !is_trusted(client.ip()) {
             break;

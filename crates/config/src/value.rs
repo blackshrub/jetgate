@@ -62,6 +62,8 @@ values! {
     "port" ServerPort "Its port.",
     "front.address" FrontAddress "The address that the visitor reached. It is that of the server in front, if that one says so.",
     "front.port" FrontPort "Its port.",
+    "front.client" FrontClient "The address of the visitor that the server in front names with the PROXY protocol, also without \"trust\".",
+    "front.client.port" FrontClientPort "Its port.",
     "server.name" ServerName "The name of this machine.",
     "site" Site "The first name of the site.",
     "file" File "The file that belongs to the path.",

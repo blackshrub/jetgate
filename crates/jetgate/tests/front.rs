@@ -99,6 +99,15 @@ fn only_those_who_are_trusted_are_believed() {
     let both = start(&format!("trust 192.0.2.7 from X-Forwarded-For\n{says}"));
     has(&come(&both, FIRST, "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\n"), &["200 ", "\r\n\r\n203.0.113.9"]);
     has(&come(&both, SECOND, "X-Forwarded-For: 203.0.113.9\r\n"), &["200 ", "\r\n\r\n2001:db8::7"]);
+    // Both kinds of the line hold beside each other, in any order. Nobody else may name the outer one.
+    for (inner, client) in [("127.0.0.0/8", "203.0.113.9"), ("10.0.0.0/8", "127.0.0.1")] {
+        let (front, header) = (format!("trust {inner} from proxy"), "trust 192.0.2.7 from X-Forwarded-For");
+        for lines in [[&*front, header], [header, &*front]] {
+            let server = start(&format!("{}\n{says}", lines.join("\n")));
+            let answer = come(&server, FIRST, "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\n");
+            has(&answer, &["200 ", &format!("\r\n\r\n{client}")]);
+        }
+    }
 }
 
 #[test]
@@ -144,4 +153,9 @@ fn files_of_nginx_say_it_their_way() {
     let says = "$remote_addr $proxy_protocol_addr $proxy_protocol_port $realip_remote_addr $proxy_protocol_server_addr $proxy_protocol_server_port";
     let server = site("set_real_ip_from 127.0.0.1; real_ip_header proxy_protocol;", says);
     has(&come(&server, FIRST, ""), &["200 ", "\r\n\r\n192.0.2.7 192.0.2.7 50007 127.0.0.1 198.51.100.1 443"]);
+    // A header counts as soon as the server that the connection comes from is trusted, whoever the PROXY protocol names.
+    let server = site("set_real_ip_from 127.0.0.1; real_ip_header X-Forwarded-For;", "$remote_addr $proxy_protocol_addr");
+    has(&come(&server, FIRST, "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\n"), &["200 ", "\r\n\r\n203.0.113.9 192.0.2.7"]);
+    let server = site("set_real_ip_from 10.0.0.0/8; real_ip_header X-Forwarded-For;", "$remote_addr");
+    has(&come(&server, FIRST, "X-Forwarded-For: 203.0.113.9\r\n"), &["200 ", "\r\n\r\n192.0.2.7"]);
 }

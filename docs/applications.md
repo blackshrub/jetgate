@@ -1,7 +1,8 @@
 # Reverse proxy and load balancing
 
 jetgate forwards requests to application servers as a reverse proxy and distributes them across the servers of a group. Use it for every
-application that listens on a TCP port or a Unix socket.
+application that listens on a TCP port or a Unix socket. The One-Pass Engine reads each request only once: load balancer, cache, firewall and
+web server work on the same result, so no second program has to parse the request again.
 
 ```jetgate
 example.com {
@@ -56,9 +57,9 @@ shop.example.com {
 - `pick by {client}` always selects the same server for the same client address.
 - `failures 3 pause 30s` takes a server out of use for 30 seconds after three consecutive requests without a response.
 
-## Health checks
+## Self-Healing Load Balancing
 
-An application server can accept connections and still be unable to work, for example without its database. Health checks request a status
+A failed server leaves the group at once and returns when it has recovered. An application server can accept connections and still be unable to work, for example without its database. Health checks request a status
 address at a fixed interval and take servers that fail out of use:
 
 ```jetgate
@@ -264,7 +265,7 @@ For a site or a path:
 | `buffer answers 1GB` | Amount of a response that is buffered for a slow client. Also `unlimited` and `off`. | `1MB` |
 | `temporary-files /var/tmp` | Folder for buffered data above 1 MB. This line stands above all sites. | `/var/tmp` |
 | `app-finishes on` | The application server completes its work after the client has disconnected. | `off` |
-| `early-hints off` | `off`: browsers learn [which files a page needs](order.md#before-the-page) only from the page itself. | `on` |
+| `early-hints off` | `off`: browsers learn [which files a page needs](order.md#predictive-loading) only from the page itself. | `on` |
 | `app-header X-Real-IP {client}` | An additional request header, besides [the standard ones](behind.md#what-the-application-learns). | |
 | `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
 | `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in redirects from the application server. | its own address |
@@ -274,8 +275,7 @@ For a site or a path:
 Request headers whose names contain characters other than letters, digits and hyphens are not forwarded. Many application servers treat
 `X_Forwarded_For` and `X-Forwarded-For` as the same variable, so a client could forge its address. With `app-underscore on`, names with an
 underscore are permitted, except for those that correspond to a header set by jetgate, and `{header.api-key}` also stands for a header named
-`api_key`. In an nginx configuration,
-`underscores_in_headers on;` has the same effect.
+`api_key`.
 
 For a group:
 
@@ -290,7 +290,7 @@ For a group:
 | `sticky shop-server 1h` | Name and lifetime of the cookie for [sticky sessions](#sticky-sessions). | no cookie; without a time, the cookie ends with the browser session |
 | `pick least-busy` | Load balancing method. Also `turns`, `random`, and `by` with a value. | `turns` |
 | `keep 64 60s` | Number of idle connections that each worker keeps open, and for how long. Responses that arrive in small parts are acknowledged immediately, so that reusing a connection does not delay them. | `keep 64 60s` |
-| `check /health every 2s` | Path and interval of the [health checks](#health-checks). | only client requests detect failures |
+| `check /health every 2s` | Path and interval of the [health checks](#self-healing-load-balancing). | only client requests detect failures |
 
 ## Migrating from nginx
 
@@ -308,6 +308,8 @@ application. jetgate uses its own cookie for both, which assigns the client with
 `max_conns` and `queue` are translated to [`limit` and `queue`](#connection-limits-and-request-queue). The limit applies to all workers
 together, also without `zone`. A request that finds no capacity receives status 503, where nginx sends 502. A `queue` without a time waits
 for 60 seconds, as in nginx.
+
+`underscores_in_headers on;` is translated to `app-underscore on`.
 
 `health_check` and `match` of NGINX Plus are supported. A health check evaluates the status code and not the body of the response.
 `jetgate check` reports the lines that require more.

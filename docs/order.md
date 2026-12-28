@@ -1,59 +1,76 @@
-# What a page needs first
+# Predictive Loading and Paint-First Delivery
 
-A browser finds everything that a page names at almost the same moment and asks for all of it at once. It also says how soon it wants
-each: the style sheet before the script at the end, and both before a picture further down. Over HTTP/2 and HTTP/3, jetgate sends the
-answers in that order, and the browser can [fetch what a page needs](#before-the-page) before it has the page. There is nothing to
-configure for either.
+Two functions make a page visible sooner, especially on slow connections. With [Predictive Loading](#predictive-loading) the browser fetches
+the files of a page before the page has arrived. With [Paint-First Delivery](#paint-first-delivery) the files that the page needs to appear
+arrive before everything else. Both are active by default over HTTP/2 and HTTP/3.
 
-This matters on slow lines. A font of 90 KB in front of a style sheet of 8 KB keeps the page white until both have arrived. With the
-style sheet in front, the text is there after the first 8 KB.
+## Predictive Loading
 
-| What the browser says | What happens |
+A browser learns from the page which files it needs, and therefore requests them late. An application may take half a second to create the
+page. A page that is ready must still be transferred, and in our tests Chrome took about 50 ms more before it evaluated the content. jetgate
+announces the files in advance with status 103 (Early Hints, [RFC 8297](https://www.rfc-editor.org/rfc/rfc8297)), and the browser requests
+them immediately.
+
+No list of files is necessary. jetgate reads the head of the page, also if the application has compressed it with gzip, and the `Link`
+headers of the response.
+
+- **Order:** all style sheets are announced first, because a browser displays nothing without them, followed by the fonts and images that
+  the page itself preloads.
+- **Limits:** jetgate announces only files of the same host, 20 at most, and no scripts.
+
+HTML files and pages from the [response cache](cache.md) are available immediately, so even the first client receives the hints. While an
+application is still creating a page, jetgate relies on earlier responses:
+
+- If the page has been requested before, jetgate announces the files that it needed the last time.
+- If nobody has requested the page yet, jetgate announces the files that the last two pages of the same host had in common.
+- After a new version of the site, the old file names are announced once more at most.
+
+jetgate sends the hints to browsers that open a page over HTTP/2 or HTTP/3. It sends none where [`replace`](applications.md) changes the
+text of the responses. If the application sends a 103 response of its own, jetgate forwards its `Link` headers to the browser as well.
+
+## Paint-First Delivery
+
+A browser finds all files that a page names at almost the same moment and requests them together. It also states how soon it needs each of
+them: the style sheet before the script at the end of the page, and both before an image further down. jetgate sends the responses in this
+order.
+
+If a font of 90 KB is sent before a style sheet of 8 KB, the page remains blank until both have arrived. If the style sheet is sent first,
+the text appears after the first 8 KB.
+
+| Priority signal | Effect |
 | --- | --- |
-| `priority: u=0` to `u=7` | The smaller number leaves first. A request without one counts as `u=3`. |
-| nothing more | Answers with the same number leave one after the other, because half a script is of no use. |
-| `i` behind the number | Answers with the same number take turns, so several pictures appear together. |
-| a PRIORITY_UPDATE frame | A picture that comes into view moves forward, even while its answer is on the way. |
+| `priority: u=0` to `u=7` | Responses with a smaller number are sent first. A request without a number is treated as `u=3`. |
+| No further parameter | Responses with the same number are sent one after the other, because half a script is of no use. |
+| `i` after the number | Responses with the same number are sent in turns, so several images appear together. |
+| `PRIORITY_UPDATE` frame | An image that scrolls into view moves forward, even while its response is being sent. |
 
-A client that says none of this, such as `curl` with several downloads, gets all of its answers in turns.
+A client that states no priorities at all, such as `curl` with several downloads, receives all of its responses in turns.
 
-The rules come from [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218). Chrome shows what it asked for in the column Priority of the
-network panel.
+The rules are defined in [RFC 9218](https://www.rfc-editor.org/rfc/rfc9218). Chrome shows the requested priority in the Priority column of
+its network panel.
 
-## Before the page
+## Personal content
 
-A browser learns from the page which files it needs, so it asks for them late. An application may take half a second for its page. A page
-that is ready still has to arrive, and in our tests Chrome took about 50 ms more before it looked into it. jetgate names the files first
-(103 Early Hints, [RFC 8297](https://www.rfc-editor.org/rfc/rfc8297)), and the browser asks for them at once.
+A page may name a file that is intended for one person. jetgate does not announce such a file to anybody else:
 
-You write no list. jetgate reads the head of the page, also if your application has compressed it with gzip, and the `Link` lines in
-front of it. It names all style sheets first, because without them a browser shows nothing, and then the fonts and pictures that the page
-itself preloads. Only files of the same host, 20 at most, and no scripts.
+- New file names are learned only from responses to clients without cookies, a login or a certificate, and only where access is open to
+  everyone.
+- Two responses must name a file before jetgate announces it to other clients.
+- A file whose name contains a word from the address of its page, as in `/invite/k3f9/theme.css`, is announced for this page only.
 
-A page out of the [cache](cache.md) or an HTML file is here already, so the first visitor hears what it needs. While your application
-still works, jetgate goes by what it has learned:
+## Verification
 
-- what the page needed the last time;
-- for a page that nobody has opened yet: what the last two pages of its host had in common;
-- what is gone. After a new version of your site, the old names are told once more at most.
-
-A page may name something that is meant for one person. That stays with this person:
-
-- New names are learned only from answers to visitors without cookies, a login or a certificate, and only where everybody may come in.
-- Two answers have to name a file before anybody else hears of it.
-- A file with a word of the page's own address in its name, as in `/invite/k3f9/theme.css`, is told for this page alone.
-
-The hints go to browsers that open a page over HTTP/2 or HTTP/3. There are none where [`replace`](applications.md) changes the text of
-the answers. If your application sends a 103 of its own, its `Link` lines go on to the browser too.
-
-To see them, open a page twice in a browser without cookies, and ask for it as a browser would:
+Open a page twice in a browser without cookies, and then request it in the same way as a browser:
 
 ```sh
 curl -v --http2 -H 'Sec-Fetch-Dest: document' https://example.com/
 ```
 
-`HTTP/2 103` with a `link` line stands in front of the answer. In Chrome, these files have `early-hints` as their initiator. This turns
-them off, for a site or for a part of it:
+The output contains `HTTP/2 103` with a `link` header before the response. In Chrome, the initiator of these files is `early-hints`.
+
+## Directive reference
+
+Early Hints can be disabled for a site or for a part of it:
 
 ```jetgate
 example.com {
@@ -62,3 +79,7 @@ example.com {
   /embed early-hints off
 }
 ```
+
+| Line | Description | Default |
+| --- | --- | --- |
+| `early-hints off` | Sends no Early Hints. | `early-hints on` |

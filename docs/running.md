@@ -1,59 +1,64 @@
-# Running jetgate
+# Operation and updates
 
-Change the configuration, install a new version, move the logs. Nobody who is on your site notices, and nobody gets an error.
+jetgate remains available during maintenance: a changed configuration, a new version and the rotation of log files cause neither
+interruptions nor errors for clients. These commands control the server:
 
 ```sh
-jetgate /etc/jetgate    # starts it
-jetgate reload          # takes over a changed configuration
-jetgate restart         # has a new version take over
-jetgate status          # says how it is
-jetgate apps            # says how the applications behind it are
-jetgate stop            # ends it
+jetgate /etc/jetgate    # starts the server
+jetgate reload          # applies a changed configuration
+jetgate restart         # switches to a new version
+jetgate status          # shows the state of the server
+jetgate apps            # shows the state of the application servers
+jetgate stop            # stops the server
 ```
 
-These commands find the running server by themselves. They come back when the work is done, say what happened, and end with 0 only if it
-worked. `jetgate help` lists all of them.
+The commands find the running server without further options. Each one returns when the operation is complete, reports the result, and exits
+with code 0 only if it was successful. `jetgate help` lists all commands.
 
-## A new configuration
+## Fail-Safe Configuration
 
-`jetgate reload` reads the files again. The same connections go on with the new configuration, also those of HTTP/2, HTTP/3 and
-WebSocket. Pages in the cache stay, and so do the counts of all limits. What you no longer listen on closes once everybody there has the
-last answer.
+`jetgate reload` reads the configuration files again. Existing connections continue with the new configuration, including those over HTTP/2,
+HTTP/3 and WebSocket. The pages in the cache and the counters of all limits are retained. A port that is no longer configured is closed when
+all clients connected to it have received their last response.
 
-**A mistake changes nothing.** The command names the file, the line and what to write instead, and the server goes on as before. So
-nobody has to say `jetgate check` first, although you can.
+**A mistake changes nothing.** jetgate checks the complete configuration before it takes effect. The command names the file, the line and the correction, and the server continues as
+before. It is therefore not necessary to run `jetgate check` first, although it is possible.
 
-Two lines count from the next `jetgate restart` on: `workers` and `user`. The command tells you when you have changed one of them.
+Changes to the lines `workers` and `user` take effect with the next `jetgate restart`. The command reports when one of them has changed.
 
-## A new version
+## Zero-Loss Upgrades
 
-Install it over the old one, then:
+A new version takes over while requests run, and none of them is lost. Install it over the old one and run:
 
 ```sh
 jetgate restart
 ```
 
-The new program starts next to the old one and gets all its open ports. From then on it answers whoever comes. The old one stays until
-the last visitor who is still there has everything.
+The new process starts beside the old one and receives all of its open ports. From then on it answers all new connections. The old process
+remains until its last client has received everything.
 
-| What is under way | What becomes of it |
+| Activity during the change | Result |
 | --- | --- |
-| A download or an upload | The old server finishes it. |
-| A connection that waits | It gets one more answer, and hears that it should come anew. |
-| HTTP/3 | The new server passes the packets on that belong to the old one. |
-| WebSocket | It stays open until one of the two sides ends it, or for as long as `finish-within` says. |
-| A visitor who comes back | TLS goes on without another full handshake. The new server has the keys. |
+| Download or upload | The old process completes it. |
+| Idle connection | It receives one more response and the instruction to connect again. |
+| HTTP/3 | The new process forwards the packets that belong to the old one. |
+| WebSocket | The connection remains open until one of the two sides closes it, or for as long as `finish-within` permits. |
+| Returning client | TLS continues without another full handshake, because the new process has the keys. |
 
-**A new version that does not work does no harm.** If it does not start, the command says why, and the old server never stopped
-answering. If it falls over in the first ten seconds, the old server takes its place back by itself. `jetgate status` tells you about it.
+**A new version that does not work causes no outage.** If it does not start, the command states the reason, and the old process has answered
+requests without interruption. If it fails within the first ten seconds, the old process takes over again automatically. `jetgate status`
+reports this.
 
-A supervisor sees one process all the time. systemd hears which process it should look at from now on. If that one is killed
-while the old server still finishes its connections, the old server ends at once, and systemd starts the service again. For everything
-else, the first process stays as a small stand-in, passes signals on, and ends when the last server has ended.
+In a [test of one minute](numbers.md#zero-loss-upgrades-under-load) with 17 takeovers and 51 changes of the configuration, jetgate answered
+1,880,880 requests and lost none.
 
-## With systemd
+A process supervisor sees one process at all times. systemd is told which process to monitor from now on. If that process is killed while
+the old one is still completing its connections, the old one ends immediately and systemd starts the service again. For every other
+supervisor, the first process remains as a small placeholder that passes signals on and ends when the last server process has ended.
 
-Write this into `/etc/systemd/system/jetgate.service`:
+## Operation with systemd
+
+Create the file `/etc/systemd/system/jetgate.service`:
 
 ```ini
 [Unit]
@@ -73,31 +78,25 @@ LimitNOFILE=1048576
 WantedBy=multi-user.target
 ```
 
-Then start it, now and at every boot:
+Start the service now and at every boot:
 
 ```sh
 systemctl enable --now jetgate
 ```
 
-`systemctl reload jetgate` fails with a message if the configuration has a mistake. With `WatchdogSec`, systemd starts the server again
-if one of its workers has not answered for half a minute. For a new version say `jetgate restart`, because `systemctl restart` ends the
-old server first.
+- **Reload:** `systemctl reload jetgate` fails with a message if the configuration contains an error.
+- **Monitoring:** with `WatchdogSec`, systemd starts the server again if one of its workers has not responded for half a minute.
+- **New versions:** use `jetgate restart`, because `systemctl restart` ends the old process first.
 
-## In a container
+## Operation in a container
 
-jetgate can be the first process of a container. `docker stop` gives visitors five seconds for the rest of their answers, and
-`docker exec NAME jetgate reload` works as everywhere else. Where the container may not use `io_uring`, jetgate uses `epoll`. There is
-nothing to set.
+jetgate can be the first process of a container. `docker stop` allows five seconds for the remaining responses, and
+`docker exec NAME jetgate reload` works as on any other system. If the container is not permitted to use `io_uring`, jetgate uses `epoll`.
+No setting is necessary.
 
-In an image that starts nginx, put jetgate at `/usr/sbin/nginx`. Called nginx, angie or openresty, it goes to the background as soon as it
-is ready, as the start scripts in such an image expect. It stays in the foreground with `daemon off;` in the configuration or after `-g`,
-as the first process of a container, and in a service of systemd with `Type=notify`. In the background, it writes its messages to the
-first file that `error_log` names, as nginx does, and `jetgate reopen` opens this file again too. Without this line, they go to the standard
-error of the command that has started the server.
+## Log rotation
 
-## Logs
-
-A program that moves the logs has to tell the server. In a file of logrotate:
+A program that rotates the log files must inform the server. Example for logrotate:
 
 ```logrotate
 /var/log/jetgate/*.log {
@@ -111,27 +110,27 @@ A program that moves the logs has to tell the server. In a file of logrotate:
 }
 ```
 
-When `jetgate reopen` is done, nobody writes to the old file any more, so `delaycompress` is not needed.
+When `jetgate reopen` has finished, nothing is written to the old file any more, so `delaycompress` is not necessary.
 
-## Rights
+## User and permissions
 
-Ports below 1024 take root, or this command once for each version:
+Ports below 1024 require root, or this command once for each version:
 
 ```sh
 sudo setcap cap_net_bind_service=+ep /usr/bin/jetgate
 ```
 
-If root starts it, one thread keeps the rights, to open ports and logs, and it never talks to visitors. All others become the user
-`jetgate` if there is one, otherwise `www-data`, or the one that you name:
+If root starts jetgate, one thread keeps the root permissions to open ports and log files, and it never communicates with clients. All other
+threads change to the user `jetgate` if it exists, otherwise to `www-data`, or to the user that you name:
 
 ```jetgate
 user jetgate
 ```
 
-Give that user nothing else to do on the machine. jetgate says so at the start if a folder of your sites is closed to it.
+This user should have no other purpose on the machine. jetgate reports at the start if the user has no access to a folder of a site.
 
-That keeps visitors away from files they should not see. Threads share their memory, though. If nothing at all should have the rights
-of root, add these lines to the unit of systemd, and let certificates and logs belong to that user:
+This separation keeps clients away from files that are not intended for them. The threads share their memory, however. If no part of the
+server may have root permissions, add these lines to the systemd unit, and make this user the owner of the certificates and log files:
 
 ```ini
 [Service]
@@ -139,36 +138,44 @@ User=jetgate
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ```
 
-## The end
+## Stopping the server
 
-`jetgate stop` closes the doors and gives visitors five seconds. `jetgate quit` gives them all the time they need, or as much as this line
-allows:
+`jetgate stop` accepts no further connections and allows five seconds for the remaining responses. `jetgate quit` allows as much time as
+they need, or as much as this line permits:
 
 ```jetgate
 finish-within 1h
 ```
 
-It counts for the old server after a `jetgate restart` too.
+The line also applies to the old process after `jetgate restart`.
 
 ## Signals
 
-They are those of nginx, so scripts for nginx work.
-
-| Signal | The same as |
+| Signal | Equivalent command |
 | --- | --- |
 | `HUP` | `jetgate reload` |
 | `USR1` | `jetgate reopen` |
-| `USR2` | `jetgate restart`. In nginx it takes two more signals to end the old server, and here none. |
+| `USR2` | `jetgate restart` |
 | `QUIT` | `jetgate quit` |
-| `TERM`, `INT` | `jetgate stop`. A second one ends it at once. |
+| `TERM`, `INT` | `jetgate stop`. A second signal ends the server immediately. |
 
-## All lines
+## Directive reference
 
-They stand above the sites.
+These lines are valid above the sites.
 
-| Line | What it does | Without it |
+| Line | Description | Default |
 | --- | --- | --- |
-| `workers 4` | How many cores to use. | all of them, or as many as the container or service may use (`--cpus`, `CPUQuota=`) |
-| `user www-data` | Who the server becomes once its ports are open, if root has started it. | the first of `jetgate`, `www-data` and `nobody` that exists |
-| `pid-file /run/jetgate.pid` | Where scripts find the number of the process. | none |
-| `finish-within 1h` | How long the last answers may take. | as long as they need |
+| `workers 4` | Sets the number of cores to use. | all of them, or as many as the container or service may use (`--cpus`, `CPUQuota=`) |
+| `user www-data` | Sets the user of the server after its ports are open, if root has started it. | the first of `jetgate`, `www-data` and `nobody` that exists |
+| `pid-file /run/jetgate.pid` | Sets the file in which scripts find the process ID. | none |
+| `finish-within 1h` | Limits the time for the last responses. | as long as they need |
+
+## Migrating from nginx
+
+- **Signals:** they are the same as in nginx, so existing scripts continue to work. After `USR2`, nginx needs two more signals to end the
+  old process, and jetgate needs none.
+- **Container images:** in an image that starts nginx, install jetgate as `/usr/sbin/nginx`. Under the name nginx, angie or openresty it
+  moves to the background as soon as it is ready, as the start scripts in such an image expect. It remains in the foreground with
+  `daemon off;` in the configuration or after `-g`, as the first process of a container, and in a systemd service with `Type=notify`.
+- **Messages:** in the background, jetgate writes its messages to the first file that `error_log` names, and `jetgate reopen` opens this
+  file again too. Without this line, they go to the standard error of the command that started the server.

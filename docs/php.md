@@ -1,6 +1,7 @@
-# PHP
+# PHP and FastCGI
 
-Two lines run WordPress, Laravel, Drupal and nearly every other PHP application:
+jetgate runs PHP applications through PHP-FPM and sends their static files itself. Two lines are sufficient for WordPress, Laravel, Drupal
+and nearly every other PHP application:
 
 ```jetgate
 example.com {
@@ -9,31 +10,31 @@ example.com {
 }
 ```
 
-jetgate sends the files of the folder itself, and gives every script to PHP-FPM. What is neither a file nor a script goes to `index.php`, with
-its query. That is what the front controllers of those applications expect, so there is no line with `try` to copy from somewhere.
+Every script goes to PHP-FPM. A request that matches neither a file nor a script goes to `index.php`, together with its query. The front
+controllers of these applications expect this, so no `try` line is required.
 
-Everything that jetgate does for other applications holds for PHP too: the firewall reads each request before a script sees it, answers get
-[smaller](compression.md) and can be [kept](cache.md), and visitors come over HTTP/2 and HTTP/3.
+Everything that jetgate provides for other applications also applies to PHP: the firewall inspects each request before a script receives it,
+responses are [compressed](compression.md) and can be [cached](cache.md), and clients connect over HTTP/2 and HTTP/3.
 
-## What you do not have to look after
+## Handled without configuration
 
-- **Uploaded files are not run as scripts.** A script has to exist under its own name. `/uploads/cat.jpg/x.php` is answered with 404, and PHP
-  never hears of it. In nginx this takes a line that many copies on the web leave out.
-- **A new release counts at once.** If the folder is a link, as Deployer and Capistrano set it, jetgate gives PHP the folder behind the
-  link. OPcache then sees a new path for each release, and nobody has to restart PHP-FPM.
-- **The log says which request it was.** As long as PHP has no `error_log` of its own, what a script complains about comes to the log of
-  jetgate, with the request in front of it. A request without an answer says why:
+- **Uploaded files:** a path such as `/uploads/cat.jpg/x.php` does not run the uploaded file `cat.jpg` as a script. A script must exist
+  under its own name. Otherwise jetgate responds with status 404, and PHP does not receive the request.
+- **New releases:** a new release takes effect immediately. If the folder is a symbolic link, as set by Deployer and Capistrano, jetgate
+  passes the folder behind the link to PHP. OPcache then sees a new path for each release, and PHP-FPM does not need a restart.
+- **Log entries:** if PHP has no `error_log` of its own, its messages appear in the log of jetgate, preceded by the request. If a request
+  receives no response, the log states the reason:
 
   ```text
   php: GET example.com/shop/7: PHP Warning:  Undefined variable $price in /var/www/example/public/shop.php on line 12
   unix:/run/php/php-fpm.sock: there is no such socket. Start the application, or correct the path (GET example.com/)
   ```
 
-- **`httpoxy` is closed.** The header `Proxy` of a visitor never becomes `HTTP_PROXY`.
+- **`httpoxy`:** the `Proxy` header of a client is never passed to a script as `HTTP_PROXY`.
 
 ## PHP in a container
 
-There the scripts lie somewhere else than here. `root` says where:
+In a container, the scripts have a different path than on the host. `root` states the path inside the container:
 
 ```jetgate
 example.com {
@@ -44,11 +45,12 @@ example.com {
 }
 ```
 
-Without that line PHP answers "File not found." or "Primary script unknown".
+Without this line, PHP reports "File not found." or "Primary script unknown".
 
-## More than one PHP
+## Several PHP servers
 
-Several addresses share the work. One that fails is left alone for a while, and the others answer for it:
+jetgate distributes the requests across all listed addresses. A server that fails is not used for some time, and the other servers process
+its requests:
 
 ```jetgate
 example.com {
@@ -57,7 +59,8 @@ example.com {
 }
 ```
 
-Two applications in one site each get their own block. The path in front of it is part of the folder here, as it is for the visitor:
+Two applications on the same site each have a block of their own. The path of the block, here `/old/`, is also part of the path to the
+files, as it is part of the address:
 
 ```jetgate
 example.com {
@@ -70,9 +73,9 @@ example.com {
 }
 ```
 
-## Pages from the cache
+## Caching
 
-WordPress makes the same page again for each visitor. `cache` keeps it, and PHP rests:
+WordPress generates a page again for every client. `cache` stores the response, so that PHP does not have to run for each request:
 
 ```jetgate
 example.com {
@@ -82,38 +85,29 @@ example.com {
 }
 ```
 
-An answer that sets a cookie or says `private` is not kept. More about this is in [the page about the cache](cache.md).
+A response that sets a cookie or is marked `private` is not stored. For details, see [Response cache](cache.md).
 
-## What the block can say
+## Processes, timeouts and uploads
 
-In the braces behind the address stands what is not as usual:
+- **Processes:** a PHP process is occupied only while its script runs. The script starts when the upload is complete, and [a slow
+  client](applications.md#slow-clients) does not occupy the process afterwards. For downloads of more than 1 MB, set how much data may be
+  buffered: `buffer answers 1GB`.
+- **Persistent connections:** with `keep`, a PHP-FPM process remains assigned to its connection even when there are no requests. jetgate
+  gives up such a connection as soon as another request is waiting, so that no client waits for an idle process.
+- **Slow scripts:** set `timeout answer 5m`, and raise `max_execution_time` in PHP as well.
+- **Large uploads:** set `upload 100MB`, and raise `post_max_size` and `upload_max_filesize` in PHP as well.
 
-- **root**, as in `php 127.0.0.1:9000 { root /var/www/html }`: where PHP sees the folder, if that is another place.
-- **index**, as in `php 127.0.0.1:9000 { index start.php }`: the script that stands for a folder, if it is not `index.php`.
-- **param**, as in `php 127.0.0.1:9000 { param APP_ENV production }`: tells every script one thing more. With `if-not-empty` behind it, it
-  is left out when there is nothing to say.
-- **split**, as in `php 127.0.0.1:9000 { split "^(.+\.php5)(/.*)$" }`: where a script ends in a path, and its `PATH_INFO` begins.
-- **keep**, as in `php 127.0.0.1:9000 { keep }`: leaves the connection open for the next request.
+## Values for scripts
 
-With `keep`, a process of PHP-FPM belongs to its connection even while nobody asks for anything. In nginx you have to count, or visitors wait
-for processes that do nothing. In jetgate such a connection gives way as soon as another request waits.
+Scripts receive the following values in `$_SERVER`: `SCRIPT_FILENAME`, `SCRIPT_NAME`, `PATH_INFO`, `DOCUMENT_ROOT`, `REQUEST_URI`,
+`QUERY_STRING`, `REQUEST_METHOD`, `REQUEST_SCHEME`, `HTTPS`, `CONTENT_TYPE`, `CONTENT_LENGTH`, `REMOTE_ADDR`, `REMOTE_PORT`, `REMOTE_USER`,
+`SERVER_NAME`, `SERVER_ADDR`, `SERVER_PORT` and `SERVER_PROTOCOL`, and each request header as `HTTP_*`. If another server is located in
+front of jetgate, `REMOTE_ADDR` still contains the address of the client, provided that [`trust`](behind.md) names that server.
 
-Slow scripts need `timeout answer 5m`, and large uploads `upload 100MB`. Raise `max_execution_time`, `post_max_size` and
-`upload_max_filesize` in PHP as well.
+## Other FastCGI applications
 
-A process is only busy while its script runs. It starts when the whole upload is here, and [a slow visitor](applications.md#slow-clients)
-does not hold it up afterwards. For downloads of more than 1 MB, say how much may wait: `buffer answers 1GB`.
-
-## What a script is told
-
-All of `$_SERVER` that nginx and Apache set: `SCRIPT_FILENAME`, `SCRIPT_NAME`, `PATH_INFO`, `DOCUMENT_ROOT`, `REQUEST_URI`, `QUERY_STRING`,
-`REQUEST_METHOD`, `REQUEST_SCHEME`, `HTTPS`, `CONTENT_TYPE`, `CONTENT_LENGTH`, `REMOTE_ADDR`, `REMOTE_PORT`, `REMOTE_USER`, `SERVER_NAME`,
-`SERVER_ADDR`, `SERVER_PORT` and `SERVER_PROTOCOL`, and each header as `HTTP_*`. If another server stands in front, `REMOTE_ADDR` is the
-visitor all the same, as soon as [`trust`](behind.md) names that server.
-
-## Other applications that speak FastCGI
-
-`fastcgi` knows nothing about folders and scripts. It tells the application what the request says, and what you add:
+`fastcgi` connects applications other than PHP that use the FastCGI protocol. It does not evaluate folders and scripts. The application
+receives the values of the request and those that you add with `param`:
 
 ```jetgate
 example.com {
@@ -124,7 +118,25 @@ example.com {
 }
 ```
 
-## Coming from nginx
+## Directive reference
 
-Give jetgate the file as it is. It reads `fastcgi_pass`, `fastcgi_param`, `fastcgi_split_path_info`, `fastcgi_index`, `fastcgi_keep_conn`,
-`fastcgi_cache` and the lines around them, also from `snippets/fastcgi-php.conf`. `jetgate check /etc/nginx` says how it understands them.
+| Line | Description |
+| --- | --- |
+| `php /run/php/php-fpm.sock` | The address of PHP-FPM: a Unix socket, or an IP address with a port. Several addresses are separated by commas. |
+| `php 127.0.0.1:9000 { root /var/www/html }` | The folder as PHP-FPM sees it, if its path differs. |
+| `php 127.0.0.1:9000 { index start.php }` | The script for a folder, if it is not `index.php`. |
+| `php 127.0.0.1:9000 { param APP_ENV production }` | An additional value for every script. With `if-not-empty` at the end, an empty value is omitted. |
+| `php 127.0.0.1:9000 { split "^(.+\.php5)(/.*)$" }` | The pattern that separates the script in a path from its `PATH_INFO`. |
+| `php 127.0.0.1:9000 { keep }` | Keeps the connection open for the next request. |
+| `fastcgi 127.0.0.1:9100` | The address of another FastCGI application. `param` and `keep` apply here as well. |
+
+## Migrating from nginx
+
+jetgate reads `fastcgi_pass`, `fastcgi_param`, `fastcgi_split_path_info`, `fastcgi_index`, `fastcgi_keep_conn`, `fastcgi_cache` and the
+related directives unchanged, including those in `snippets/fastcgi-php.conf`. `jetgate check /etc/nginx` shows how it interprets them.
+Scripts receive all values of `$_SERVER` that nginx and Apache set. Two differences apply:
+
+- **Uploaded files:** nginx requires an additional directive so that a path such as `/uploads/cat.jpg/x.php` does not reach PHP, and many
+  published configurations omit it. jetgate requires none.
+- **Persistent connections:** in nginx, the number of connections must be calculated, or clients wait for idle processes. In jetgate, this
+  is not necessary.

@@ -2179,18 +2179,23 @@ impl Loader {
                 settings.rules = Some(number_of(&mut self.sets, set));
             }
             "trust" => {
-                let mut rest = words.iter();
-                settings.trust.clear();
+                // One line for a header and one for the PROXY protocol hold beside each other: two servers may stand in front.
+                let (mut rest, mut nets, mut header) = (words.iter(), Vec::new(), None);
                 while let Some(word) = rest.next() {
                     if word.text == "from" {
                         let Some(name) = rest.next() else {
                             self.needs::<()>(line, Some(word), "the name of a header");
                             break;
                         };
-                        settings.trust_header = Some(name.text.to_lowercase()).filter(|name| name != "proxy");
+                        header = Some(name.text.to_lowercase());
                     } else {
-                        self.nets(line, word, &mut |net| settings.trust.extend(net));
+                        self.nets(line, word, &mut |net| nets.extend(net));
                     }
+                }
+                if header.as_deref() == Some("proxy") {
+                    settings.trust_front = nets;
+                } else {
+                    (settings.trust, settings.trust_header) = (nets, header);
                 }
             }
             // The application.

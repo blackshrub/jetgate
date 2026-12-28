@@ -1,6 +1,6 @@
-# TLS certificates
+# Zero-Touch Certificates
 
-jetgate obtains and renews TLS certificates automatically for every host name in the configuration. It also accepts existing certificates,
+jetgate obtains, installs and renews the TLS certificate of every host name in the configuration by itself. It also accepts existing certificates,
 for example from certbot or from a certificate authority of your organization.
 
 ```jetgate
@@ -24,6 +24,22 @@ The first certificate takes a few seconds. Until then, the site is available wit
 - **Several names:** if `www.example.com` no longer resolves to this server, the certificate for both names stays in use. Shortly before it
   expires, `example.com` receives a certificate of its own.
 - **Restart:** certificates and the time of the next attempt are stored, so a restart does not order new certificates.
+
+## Quantum-Safe Encryption
+
+An attacker can record encrypted traffic today and decrypt it when a sufficiently large quantum computer exists. jetgate prevents this with a
+key exchange that combines an elliptic curve with ML-KEM ([FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)). An attacker would have to
+break both. It is active by default for every host name, for every client that supports it, and over HTTP/1.1, HTTP/2 and HTTP/3.
+
+| Client | Key exchange |
+| --- | --- |
+| Current versions of Chrome, Edge, Firefox and Safari | X25519MLKEM768 |
+| Other clients that support ML-KEM | SecP384r1MLKEM1024 or SecP256r1MLKEM768 |
+| Older clients | X25519 or P-256, without protection against quantum computers |
+
+jetgate contains these methods itself, so the version of OpenSSL on the operating system does not matter. The signatures in the certificates
+are still conventional, because public certificate authorities do not issue others yet. They protect the connection while it is
+established, and a recording cannot be decrypted by forging them later.
 
 ## Certificate status
 
@@ -84,7 +100,7 @@ example.com, *.example.com {
 The first file contains the certificate of the site, followed by the intermediate certificates. The second file contains the private key. A
 second `certificate` line adds another certificate to the site, for example an RSA certificate for very old clients.
 
-**When the files are replaced, clients receive the new certificate within one minute.** nginx requires a reload for this. jetgate verifies
+**When the files are replaced, clients receive the new certificate within one minute, without a reload.** jetgate verifies
 the new files first. If the key does not belong to the certificate, the certificate has expired, or it lacks a name that the current one
 contains, the current certificate stays in use. The log and `jetgate certificates` state the reason.
 

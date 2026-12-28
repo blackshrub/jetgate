@@ -342,8 +342,8 @@ const VARIABLES: &[(&str, &str)] = &[
     ("proxy_add_x_forwarded_for", "forwarded-for"),
     ("proxy_host", "app"),
     ("proxy_port", "app.port"),
-    ("proxy_protocol_addr", "client"),
-    ("proxy_protocol_port", "client.port"),
+    ("proxy_protocol_addr", "front.client"),
+    ("proxy_protocol_port", "front.client.port"),
     ("proxy_protocol_server_addr", "front.address"),
     ("proxy_protocol_server_port", "front.port"),
     ("query_string", "query"),
@@ -3293,11 +3293,12 @@ mod tests {
             let (config, notes) = (good(&file).1, say(&file).2);
             let settings = &config.sites[0].area.settings;
             assert!(config.listeners[0].proxy);
-            (settings.trust.len(), settings.trust_header.clone(), notes.iter().any(|text| text.contains("that the server in front names")))
+            let is_told = notes.iter().any(|text| text.contains("that the server in front names"));
+            (settings.trust_front.len(), settings.trust.len(), settings.trust_header.clone(), is_told)
         };
-        assert_eq!(with(""), (0, None, true));
-        assert_eq!(with("set_real_ip_from 10.0.0.0/8; set_real_ip_from unix:; real_ip_header proxy_protocol;"), (2, None, false));
-        assert_eq!(with("set_real_ip_from 10.0.0.0/8; real_ip_header X-Real-IP;"), (1, Some("x-real-ip".to_owned()), false));
+        assert_eq!(with(""), (0, 0, None, true));
+        assert_eq!(with("set_real_ip_from 10.0.0.0/8; set_real_ip_from unix:; real_ip_header proxy_protocol;"), (2, 0, None, false));
+        assert_eq!(with("set_real_ip_from 10.0.0.0/8; real_ip_header X-Real-IP;"), (0, 1, Some("x-real-ip".to_owned()), false));
     }
 
     #[test]

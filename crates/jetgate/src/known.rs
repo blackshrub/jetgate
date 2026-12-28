@@ -50,10 +50,10 @@ pub struct Visitor {
 impl Visitor {
     /// Where it comes from, as far as the connection itself says so.
     pub fn origin(&self, settings: &Settings) -> SocketAddr {
-        let is_named = || settings.trust.iter().any(|net| net.holds(self.peer.ip()));
+        let is_named = || settings.trust_front.iter().any(|net| net.holds(self.peer.ip()));
         match &self.told {
             // Whoever reaches such a door is believed, unless the configuration names those who are.
-            Some(told) if settings.trust_header.is_some() || settings.trust.is_empty() || is_named() => told.from,
+            Some(told) if settings.trust_front.is_empty() || is_named() => told.from,
             _ => self.peer,
         }
     }
@@ -867,6 +867,8 @@ impl<'s> Known<'s> {
             Value::ServerPort => return write(out, self.visitor.server.port()),
             Value::FrontAddress => return write_ip(self.visitor.reached().ip(), out),
             Value::FrontPort => return write(out, self.visitor.reached().port()),
+            Value::FrontClient => return self.visitor.told.iter().for_each(|told| write_ip(told.from.ip(), out)),
+            Value::FrontClientPort => return self.visitor.told.iter().for_each(|told| write(out, told.from.port())),
             Value::ServerName => self.setup.live.machine.as_bytes(),
             Value::Site => return self.write_site(out),
             Value::File => return out.extend_from_slice(&self.file(self.path()).unwrap_or_default()),

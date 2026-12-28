@@ -671,9 +671,11 @@ pub struct Settings {
     pub rules: Option<usize>,
     /// The rules only write into the log, and let everybody pass.
     pub watch: bool,
-    /// Who is believed about the address of a visitor, and the header that says it. No header: the PROXY protocol.
+    /// Who is believed about the address of a visitor when a header says it, and that header.
     pub trust: Vec<Net>,
     pub trust_header: Option<String>,
+    /// Who is believed when the PROXY protocol says it. Nobody named: everybody who reaches such a port.
+    pub trust_front: Vec<Net>,
 
     // The application.
     pub app_headers: Vec<(String, Option<Text>)>,
@@ -1108,6 +1110,7 @@ impl Default for Settings {
             watch: false,
             trust: Vec::new(),
             trust_header: None,
+            trust_front: Vec::new(),
             app_headers: usual_app_headers(),
             app_certificate: Checked::No,
             app_name: None,

@@ -184,7 +184,8 @@ impl Ready {
         let mut ready = Self { smaller, ..Self::default() };
         let settings = &area.settings;
         let of_site = &site.area.settings;
-        ready.trusts_others = (&settings.trust, &settings.trust_header) != (&of_site.trust, &of_site.trust_header);
+        let trusted = |settings: &'_ Settings| (settings.trust.clone(), settings.trust_header.clone(), settings.trust_front.clone());
+        ready.trusts_others = trusted(settings) != trusted(of_site);
         ready.shows_hidden = area.title.contains("/.") || area.title.contains("/\\.");
         for line in &settings.headers {
             match &line.change {

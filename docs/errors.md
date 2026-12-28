@@ -1,26 +1,7 @@
-# Errors
+# Error pages
 
-You do not have to set up anything. Whoever runs into an error hears what has happened in the form that they can use:
-
-- **People in a browser** get a small page. It says what has happened and what to do now, and it shows one way to go on. Whoever has sent
-  a form reads what may have become of it, and what to look for before they send it again, so nobody orders twice. The page follows the
-  light or dark colours of the device, works without a script, and does not say which server has sent it.
-- **Programs that ask for JSON** get the form of [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457), with the type
-  `application/problem+json`:
-
-  ```json
-  {"title":"Not Found","status":404}
-  ```
-
-- **All others**, such as `curl`, get one line of text: `404 Not Found`.
-
-The `Accept` header of the request decides. An error that your application answers itself goes to the visitor as it is.
-
-## Pages of your own
-
-Put a file with the number in its name into the folder of the site, such as `404.html` or `503.html`. jetgate finds it without a line.
-
-`errors` is for pages with other names, and for several numbers at once:
+jetgate reports every error in a form that the client can use: a page for people, JSON for programs. This requires no configuration, and
+`errors` replaces the default pages with your own:
 
 ```jetgate
 example.com {
@@ -30,8 +11,31 @@ example.com {
 }
 ```
 
-The number of the answer stays what it was. With `as` you choose another one. An application that runs in the browser wants this, because
-it looks at the address itself:
+## Default responses
+
+The `Accept` header of the request determines the format:
+
+- **Browsers** receive a small page. It states what has happened and what to do next, and offers one way to continue. After a form has been
+  sent, the page explains whether the data may have arrived and what to check before sending it again, so that no order is placed twice. The
+  page follows the light or dark colours of the device, works without scripts and does not name the server software.
+- **Programs that request JSON** receive the format of [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) with the content type
+  `application/problem+json`:
+
+  ```json
+  {"title":"Not Found","status":404}
+  ```
+
+- **All other clients**, such as `curl`, receive one line of text: `404 Not Found`.
+
+An error response of the application itself is passed on unchanged.
+
+## Custom error pages
+
+Place a file with the status code in its name in the folder of the site, such as `404.html` or `503.html`. jetgate uses it without a line in
+the configuration. `errors` is intended for pages with other names and for several status codes at once, as in the example above.
+
+The status code of the response does not change. `as` sets a different one. Applications that run in the browser require this, because they
+evaluate the address themselves:
 
 ```jetgate
 app.example.com {
@@ -40,8 +44,8 @@ app.example.com {
 }
 ```
 
-`errors 404 https://example.com/search` sends people to another address. A name with an `@` leads to a block, and the block can do
-everything that a path can do:
+`errors 404 https://example.com/search` redirects clients to another address. A name with `@` refers to a block, which can contain
+everything that the block of a path can contain:
 
 ```jetgate
 example.com {
@@ -54,21 +58,25 @@ example.com {
 }
 ```
 
-## All lines
+## Size of the request headers
 
-| Line | What it does |
+The headers of a request can have a total size of 32 KB, including the address and all cookies. Beyond this limit, jetgate responds with
+status 414 if the address is too long, and with status 431 in all other cases.
+
+## Directive reference
+
+| Line | Description |
 | --- | --- |
-| `errors 404 /404.html` | Shows this page. The number stays. |
-| `errors 404 as 200 /index.html` | Shows this page and answers with 200. |
-| `errors 404 as page /find` | Shows this page and answers with the number that the page itself has. |
-| `errors 404 https://example.com/` | Sends people there, with 302. `as 301` for good. |
-| `errors 502 @down` | Goes on in the block `@down`. |
-| `errors-from-app on` | Uses your pages for the errors of the application too. |
+| `errors 404 /404.html` | Shows this page. The status code does not change. |
+| `errors 404 as 200 /index.html` | Shows this page with status 200. |
+| `errors 404 as page /find` | Shows this page with the status code of the page itself. |
+| `errors 404 https://example.com/` | Redirects clients to this address with status 302. `as 301` makes the redirect permanent. |
+| `errors 502 @down` | Continues in the block `@down`. |
+| `errors-from-app on` | Uses your pages for the errors of the application as well. |
 
-## Coming from nginx
+## Migrating from nginx
 
-jetgate reads `error_page` with all its forms, and `proxy_intercept_errors`. nginx answers an error without a page with a page that shows
-the number and the name nginx, for programs too.
+jetgate reads `error_page` in all its forms, and `proxy_intercept_errors`. Two differences apply:
 
-A request may have 32 KB of headers, its address and all cookies among them. That is as much as nginx takes in all, but there no single
-line may be longer than 8 KB. If there is more, jetgate says so with 414 when the address is to blame, and with 431 when it is the rest.
+- **Default page:** without a custom page, nginx responds with a page that shows the status code and the name nginx, also to programs.
+- **Size of the headers:** nginx accepts the same total size, but no single line of more than 8 KB.
