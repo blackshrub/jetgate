@@ -2108,10 +2108,19 @@ impl Loader {
             "compress" => self.compress(line, settings),
             "ready-made" => settings.compress.ready_made = self.switch(line),
             "compress-learn" => settings.compress.learn = self.switch(line),
-            "speed" => match first.and_then(|word| if is_off { Some(0) } else { size(&word.text) }) {
-                Some(speed) => settings.speed = speed,
-                None => self.needs(line, first, "a size").unwrap_or_default(),
-            },
+            "speed" => {
+                let speed = first.and_then(|word| if is_off { Some(0) } else { size(&word.text) });
+                let after = match words {
+                    [_] => Some(0),
+                    [_, after, much] if after.text == "after" && !is_off => size(&much.text),
+                    _ => None,
+                };
+                match (speed, after) {
+                    (Some(speed), Some(after)) => (settings.speed, settings.speed_after) = (speed, after),
+                    (None, _) => self.needs(line, first, "a size, or the word off").unwrap_or_default(),
+                    _ => self.needs(line, words.last(), "a second size as in \"after 10MB\"").unwrap_or_default(),
+                }
+            }
             // Who may do what.
             "allow" | "deny" => {
                 let allow = line.name() == "allow";

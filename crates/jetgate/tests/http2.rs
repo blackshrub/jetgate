@@ -961,3 +961,11 @@ fn passwords_are_checked_over_http2_too() {
         (answer.status().parse().unwrap(), how)
     });
 }
+
+#[test]
+fn a_speed_holds_up_no_other_answer_over_http2() {
+    let large = "x".repeat(3 << 20);
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{LIMITED}\n}}");
+    let server = Server::with(&config, &[("www/large", &large), ("www/slow/large", &large)]);
+    check_speed(&mut Client::new(&server), Client::get, |client, stream| client.answer(stream).body.len());
+}

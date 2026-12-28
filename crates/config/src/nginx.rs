@@ -1573,6 +1573,7 @@ const TRANSLATED: &[&str] = &[
     "limit_conn_zone",
     "limit_except",
     "limit_rate",
+    "limit_rate_after",
     "limit_req",
     "limit_req_zone",
     "listen",
@@ -1747,13 +1748,19 @@ impl Translator<'_> {
             }
             // Files that lie there compressed are always used.
             "gzip_static" | "brotli_static" | "zstd_static" | "gunzip" => {}
-            "limit_rate" => {
-                let speed = if first.text == "0" { "off".to_owned() } else { size(&first.text) };
-                out.push(make(line, "speed", vec![own(&speed)]));
+            "limit_rate" | "limit_rate_after" if once("speed") => {
+                let Some(rate) = level.word("limit_rate") else {
+                    return self.note(line.at(), "it has an effect only together with limit_rate");
+                };
+                let is_off = rate.text == "0";
+                let mut words = vec![own(&if is_off { "off".to_owned() } else { size(&rate.text) })];
+                if let Some(after) = level.word("limit_rate_after").filter(|after| !is_off && after.text != "0") {
+                    words.extend([own("after"), own(&size(&after.text))]);
+                }
+                out.push(make(line, "speed", words));
             }
             "limit_req_dry_run" | "limit_conn_dry_run" => {}
             "valid_referers" => self.referers(line, out),
-            "limit_rate_after" => self.note(line.at(), "the speed is limited from the first byte on"),
             "allow" | "deny" if once("access") => out.extend(access(level)),
             "auth_basic" | "auth_basic_user_file" if once("login") => {
                 match (level.word("auth_basic").filter(|realm| realm.text != "off"), level.word("auth_basic_user_file")) {

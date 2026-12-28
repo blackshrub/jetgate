@@ -35,6 +35,7 @@ mod mail;
 mod memory;
 mod net;
 mod numbers;
+mod pace;
 mod part;
 mod reuse;
 mod rights;

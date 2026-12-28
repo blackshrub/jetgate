@@ -275,7 +275,6 @@ fn missing(config: &Config) -> Vec<(At, &'static str)> {
     for (_, area) in blocks(config) {
         let settings = &area.settings;
         let mut say = |is_so: bool, what| all.extend(is_so.then_some((area.at, what)));
-        say(settings.speed > 0, "speed");
         say(settings.app_certificate != model::Checked::No, "app-certificate");
         say(answers(area).any(|answer| matches!(answer, Answer::App(app) if app.tls)), "applications behind https");
     }

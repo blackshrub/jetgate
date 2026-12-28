@@ -100,7 +100,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Finds out what the answers of a site have in common, and compresses only what is new in each of them.",
     ),
     ("ready-made", Anywhere, "ready-made on", "Uses files like style.css.br that lie there already."),
-    ("speed", Anywhere, "speed 1MB", "How many bytes an answer gets in a second."),
+    (
+        "speed",
+        Anywhere,
+        "speed 1MB\nspeed 1MB after 10MB",
+        "How many bytes an answer gets in a second, and how many leave at full speed before that.",
+    ),
     (
         "replace",
         Anywhere,
@@ -343,10 +348,10 @@ pub fn most(name: &str, first: &str) -> usize {
         "links" => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" | "expires"
-        | "ready-made" | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers"
-        | "http3" | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
+        | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
+        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
         "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
-        "app-certificate" | "certificate" => 3,
+        "app-certificate" | "certificate" | "speed" => 3,
         "cache-store" => 4,
         _ => usize::MAX,
     }

@@ -508,3 +508,18 @@ pub fn check_counts(protocol: &str, get: &mut dyn FnMut(&str) -> Answer) -> Stri
         thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// The lines of a site whose answers below `/slow/` get 1 MB in a second.
+pub const LIMITED: &str = "files www\n/slow/* speed 1MB";
+
+/// Fetches 3 MB twice on one connection. One answer gets 1 MB in a second, and the other one does not wait for it.
+pub fn check_speed<C, S>(client: &mut C, get: impl Fn(&mut C, &str) -> S, end: impl Fn(&mut C, S) -> usize) {
+    let start = Instant::now();
+    let (slow, fast) = (get(client, "/slow/large"), get(client, "/large"));
+    assert_eq!(end(client, fast), 3 << 20);
+    let free = start.elapsed().as_secs_f64();
+    assert_eq!(end(client, slow), 3 << 20);
+    let limited = start.elapsed().as_secs_f64();
+    assert!((2.0..4.0).contains(&limited), "3 MB took {limited} s");
+    assert!(free < limited / 2.0, "the other answer took {free} s of {limited}");
+}

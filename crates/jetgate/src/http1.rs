@@ -4,6 +4,7 @@ use crate::{
     http::{self, Body, Chunks, Head},
     http2,
     known::Visitor,
+    pace::Pace,
     part::{Part, Text},
     reuse::Reused,
     runtime::{Turn, here, sleep},
@@ -85,6 +86,8 @@ pub struct Client {
     chunked: Option<bool>,
     /// The application finishes its answer, whether somebody waits for it or not.
     pub is_held: bool,
+    /// The answer gets only so many bytes in a second.
+    pub pace: Option<Box<Pace>>,
     times: Times,
     /// The bytes of the last answer, and those of its head.
     pub sent: (u64, u64),
@@ -102,15 +105,17 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
         lingers: false,
         chunked: None,
         is_held: false,
+        pace: None,
         times: server::current().map_or_else(Times::default, |setup| Times::new(setup.times_for(&visitor))),
         sent: (0, 0),
     };
     // There may be very many who only wait, so this holds just what has to last from one request to the next.
     async move {
-        let mut seen = 0;
+        // Whether the start of a head is here that is not whole yet.
+        let mut seen = false;
         limit(client.times.idle.max(client.times.head));
         while client.keep_alive {
-            if client.held.len() <= seen {
+            if seen || client.held.is_empty() {
                 match poll_fn(|_| client.poll_next(&visitor)).await {
                     Ok(part) if part.is_empty() => return,
                     Ok(part) if client.held.is_empty() => client.held = part,
@@ -127,12 +132,12 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
             // Whoever waits for a request does not hold on to an old configuration.
             let Some(setup) = server::current() else { return };
             let Some(plan) = client.read_head(&setup, &visitor) else {
-                if mem::replace(&mut seen, client.held.len()) == 0 {
+                if !mem::replace(&mut seen, !client.held.is_empty()) {
                     limit(client.times.head);
                 }
                 continue;
             };
-            seen = 0;
+            seen = false;
             if Reused::new(exchange::run(&setup, &mut exchange::Client::One(&mut client), plan)).await.is_err() {
                 // An answer that ends early must not look complete.
                 return;
@@ -244,12 +249,13 @@ impl Client {
         let length = head.len() as u64;
         self.frame(&mut head, &mut first, last);
         self.sent = ((head.len() + first.len()) as u64, length);
+        let step = self.step(first.len()).await;
         limit(self.times.send);
-        if first.len() <= STEP {
+        if first.len() <= step {
             return self.socket.send_both(head, first, false).await;
         }
-        let (start, rest) = first.split(STEP);
-        self.socket.send_both(head, start, true).await?;
+        let (start, rest) = first.split(step);
+        self.socket.send_both(head, start, self.pace.is_none()).await?;
         self.push(rest).await
     }
 
@@ -295,14 +301,22 @@ impl Client {
     }
 
     async fn push(&mut self, mut part: Part) -> io::Result<()> {
-        while part.len() > STEP {
-            let (piece, rest) = part.split(STEP);
+        loop {
+            let step = self.step(part.len()).await;
             limit(self.times.send);
-            self.socket.send(piece, true).await?;
+            if part.len() <= step {
+                return self.socket.send(part, false).await;
+            }
+            let (piece, rest) = part.split(step);
+            self.socket.send(piece, self.pace.is_none()).await?;
             part = rest;
         }
-        limit(self.times.send);
-        self.socket.send(part, false).await
+    }
+
+    /// How much of this may leave now. An answer with a speed waits here until some of it is due.
+    async fn step(&mut self, length: usize) -> usize {
+        let Some(pace) = &mut self.pace else { return STEP };
+        Reused::new(pace.next(length.min(STEP), Duration::from_millis(self.times.send.into()))).await
     }
 
     /// Agrees to speak something else than HTTP. Returns what the client has already sent in it.
@@ -316,7 +330,7 @@ impl Client {
 
     /// Whether the rest of the body can come straight from another connection.
     pub fn takes_a_pipe(&self) -> bool {
-        self.chunked.is_none() && !self.socket.is_secure()
+        self.chunked.is_none() && !self.socket.is_secure() && self.pace.is_none()
     }
 
     /// Sends the start of a long answer, and the rest right from the connection it comes from, which may be silent for so long. If the
@@ -343,6 +357,9 @@ impl Client {
 
     /// Sends the head of an answer, and a part of a file.
     pub async fn send_file(&mut self, mut head: Text, file: RawFd, range: Range<u64>) -> io::Result<()> {
+        if self.pace.is_some() {
+            return Reused::new(self.send_slowly(head, file, range)).await;
+        }
         self.end_head(&mut head);
         let left = range.end - range.start;
         self.sent = (head.len() as u64 + left, head.len() as u64);
@@ -358,6 +375,20 @@ impl Client {
             match head.take() {
                 Some(head) => self.socket.send_both(head, part, at < range.end).await?,
                 None => self.socket.send(part, at < range.end).await?,
+            }
+        }
+        Ok(())
+    }
+
+    /// The same for an answer with a speed, which leaves in small steps.
+    async fn send_slowly(&mut self, head: Text, file: RawFd, range: Range<u64>) -> io::Result<()> {
+        let (mut at, mut head) = (range.start, Some(head));
+        while at < range.end {
+            let part = socket::read(file, at..range.end).await?;
+            at += part.len() as u64;
+            match head.take() {
+                Some(head) => self.answer(head, Body::Length(range.end - range.start), part, at == range.end).await?,
+                None => self.send(part, at == range.end).await?,
             }
         }
         Ok(())

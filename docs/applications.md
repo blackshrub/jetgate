@@ -208,6 +208,23 @@ example.com {
   `X-Accel-Buffering: no`.
 - `buffer off` is intended for applications that process an upload while it is being received.
 
+## Limiting the speed of a response
+
+`speed` limits how many bytes of each response are sent per second, so that large downloads do not use all of the bandwidth. It applies to
+files as well as to applications.
+
+```jetgate
+example.com {
+  files /var/www
+  /downloads/* speed 1MB after 10MB
+}
+```
+
+- The first 10 MB are sent at full speed, and the rest at 1 MB per second. Without `after`, the limit applies from the first byte.
+- Each response has its own limit. Other responses on the same HTTP/2 or HTTP/3 connection are not slowed down.
+- An application can set the limit for a single response with the header `X-Accel-Limit-Rate`, in bytes per second. `0` removes the limit.
+- A limited response is not buffered in advance. The application server remains occupied until the response has been sent.
+
 ## Client disconnects
 
 When a client disconnects before the response is complete, jetgate closes the connection to the application server immediately, so that the
@@ -263,6 +280,7 @@ For a site or a path:
 | `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. | `failure timeout` |
 | `buffer requests 100MB` | Requests up to this size are received completely before they are forwarded. Also `unlimited` and `off`. | `1MB` if the length is known, no limit for PHP |
 | `buffer answers 1GB` | Amount of a response that is buffered for a slow client. Also `unlimited` and `off`. | `1MB` |
+| `speed 1MB after 10MB` | Bytes per second for each response, and how much of it is sent at full speed first. Also `off`. | no limit |
 | `temporary-files /var/tmp` | Folder for buffered data above 1 MB. This line stands above all sites. | `/var/tmp` |
 | `app-finishes on` | The application server completes its work after the client has disconnected. | `off` |
 | `early-hints off` | `off`: browsers learn [which files a page needs](order.md#predictive-loading) only from the page itself. | `on` |
@@ -294,8 +312,8 @@ For a group:
 
 ## Migrating from nginx
 
-jetgate reads `proxy_pass`, `upstream`, `proxy_next_upstream`, `proxy_ignore_client_abort`, `proxy_buffering`, `sub_filter` and the related
-directives unchanged. Two differences apply:
+jetgate reads `proxy_pass`, `upstream`, `proxy_next_upstream`, `proxy_ignore_client_abort`, `proxy_buffering`, `limit_rate`,
+`limit_rate_after`, `sub_filter` and the related directives unchanged. Two differences apply:
 
 - **Buffering:** nginx holds a response back until a buffer is full, so event streams require `proxy_buffering off`. jetgate forwards data
   as it arrives and buffers only for slow clients. The nginx sizes are kept: complete requests, and up to 1 GB of a response.

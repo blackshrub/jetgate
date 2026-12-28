@@ -3,7 +3,9 @@ use crate::{
     exchange::{self, Plan},
     http::{self, Body},
     known::Visitor,
+    pace::Pace,
     part::{Part, Text},
+    reuse::Reused,
     runtime::{Bell, Turn, here},
     server,
     socket::{self, End},
@@ -92,6 +94,8 @@ pub struct Client {
     is_answered: Cell<bool>,
     /// How long it may take to accept a part of the answer.
     patience: Cell<Duration>,
+    /// The answer gets only so many bytes in a second.
+    pub pace: Cell<Option<Box<Pace>>>,
     /// The bytes of the answer, and those of its head.
     pub sent: Cell<(u64, u64)>,
 }
@@ -107,6 +111,7 @@ pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, reque
         expects: Cell::new(false),
         is_answered: Cell::new(false),
         patience: Cell::default(),
+        pace: Cell::default(),
         sent: Cell::default(),
     };
     stream.task.set(here().spawn(answer(client, visitor, request)));
@@ -200,9 +205,10 @@ impl Client {
     /// Sends more of the answer's body.
     pub async fn send(&self, mut part: Part, is_last: bool) -> io::Result<()> {
         let unfinished = Unfinished(self);
+        let mut open = self.step(part.len()).await;
         loop {
             self.is_here()?;
-            let taken = self.carrier.send(self.number, &self.stream, &part, is_last);
+            let taken = self.carrier.send(self.number, &self.stream, &part[..open], is_last && open == part.len());
             let (all, head) = self.sent.get();
             self.sent.set((all + taken as u64, head));
             if taken == part.len() {
@@ -211,9 +217,22 @@ impl Client {
                 return Ok(());
             }
             part.skip(taken);
+            open -= taken;
+            if open == 0 {
+                open = self.step(part.len()).await;
+                continue;
+            }
             here().limit(self.patience.get());
             self.stream.bell.next().await?;
         }
+    }
+
+    /// How much of this may leave now. An answer with a speed waits here until some of it is due.
+    async fn step(&self, length: usize) -> usize {
+        let Some(mut pace) = self.pace.take() else { return length };
+        let step = Reused::new(pace.next(length, self.patience.get())).await;
+        self.pace.set(Some(pace));
+        step
     }
 
     /// Sends the head of an answer, and a part of a file.
@@ -234,6 +253,8 @@ impl Client {
     /// Agrees to speak WebSocket. From now on the bodies in both directions carry it.
     pub async fn start_tunnel(&self, head: Text, first: Part, silence: Duration) -> io::Result<()> {
         self.patience.set(silence);
+        // What passes from now on is no answer.
+        self.pace.take();
         // The key was ours, and so is the answer to it.
         let ours = b"sec-websocket-accept:";
         let is_ours = |line: &&[u8]| line.get(..ours.len()).is_some_and(|name| name.eq_ignore_ascii_case(ours));

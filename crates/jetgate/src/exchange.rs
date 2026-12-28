@@ -10,6 +10,7 @@ use crate::{
     limits::{self, Counter},
     list, login, net,
     numbers::{self, Counting, Reason},
+    pace::Pace,
     part::{Part, Pieces, Text},
     reuse::Reused,
     route::{self, Next},
@@ -509,6 +510,15 @@ impl Client<'_> {
         }
     }
 
+    /// The answer gets so many bytes in a second, and the first ones as fast as they can leave. Zero: no limit.
+    fn pace(&mut self, speed: u64, after: u64) {
+        match self {
+            Self::One(client) => client.pace = Pace::new(speed, after),
+            Self::Many(client) => client.pace.set(Pace::new(speed, after)),
+            Self::Nobody | Self::Aside(_) => {}
+        }
+    }
+
     /// Waits until all of the answer has left.
     async fn flush(&mut self) -> io::Result<()> {
         match self {
@@ -642,6 +652,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
         next = purge::purge(&mut plan.known, wish, next);
     }
     loop {
+        client.pace(plan.settings().speed, plan.settings().speed_after);
         if !plan.known.copies.is_empty() {
             let copies = mem::take(&mut plan.known.copies);
             plan.known.is_copied = true;
@@ -986,6 +997,8 @@ fn fault_of_client(error: io::Error) -> io::Result<u16> {
 
 /// An answer of an application, once its head is read and judged.
 struct Answer {
+    /// So many bytes in a second, if the application has said so. Zero: no limit.
+    speed: Option<u64>,
     sender: Sender,
     used: usize,
     body: Body,
@@ -1140,8 +1153,9 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
     match shape.apply(&mut plan.known, app, &r) {
         Ok(sender) => {
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
+            let speed = r.header(b"x-accel-limit-rate").and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
             let (used, body, reusable, learner) = (r.head_len, r.body, r.reusable, Learner::new(&plan.known, &r));
-            Read::Answer(Answer { sender, used, body, reusable, upgrades, is_watched, records: None, ahead, learner })
+            Read::Answer(Answer { sender, speed, used, body, reusable, upgrades, is_watched, records: None, ahead, learner })
         }
         Err(status) => {
             // Others ask for the page without the conditions of this visitor.
@@ -1756,7 +1770,10 @@ async fn deliver<'s>(
     mut part: Part,
 ) -> io::Result<Option<Next<'s>>> {
     let time = plan.settings().times.answer;
-    let Answer { mut sender, body, reusable, upgrades, is_watched, records, ahead, learner, .. } = answer;
+    let Answer { speed, mut sender, body, reusable, upgrades, is_watched, records, ahead, learner, .. } = answer;
+    // The application may know better than the block.
+    let speed = speed.unwrap_or(plan.settings().speed);
+    client.pace(speed, plan.settings().speed_after);
     if upgrades {
         let head = sender.head.take().unwrap_or_else(Text::new);
         let times = (time.max(SILENCE), plan.settings().times.half_closed);
@@ -1880,7 +1897,7 @@ async fn deliver<'s>(
         let is_done = {
             let mut sending = pin!(sender.send(client, &mut plan.known, part, then));
             match feed {
-                Feed::App(source) if ahead > 0 && !matches!(next, Some(Ok((_, true)) | Err(_))) => {
+                Feed::App(source) if ahead > 0 && speed == 0 && !matches!(next, Some(Ok((_, true)) | Err(_))) => {
                     // Nobody knows how much is left if the application has not said so.
                     let left = if let Rest::Left(left) = source.rest { left } else { 0 };
                     match patience.wait(sending.as_mut(), left).await {

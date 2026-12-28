@@ -925,3 +925,10 @@ fn passwords_are_checked_over_http3_too() {
         (answer.status().parse().unwrap(), how)
     });
 }
+
+#[test]
+fn a_speed_holds_up_no_other_answer_over_http3() {
+    let large = "x".repeat(3 << 20);
+    let server = two_sites(LIMITED, "respond 200", &[("www/large", &large), ("www/slow/large", &large)], true);
+    check_speed(&mut Client::new(&server), Client::get, |client, stream| client.answer(stream).body.len());
+}

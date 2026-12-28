@@ -639,6 +639,8 @@ pub struct Settings {
     pub type_of_others: String,
     /// Bytes in a second, for each answer. Zero: as fast as it goes.
     pub speed: u64,
+    /// So many bytes of it leave as fast as they can before that.
+    pub speed_after: u64,
     pub replace: Vec<Replace>,
 
     // Files.
@@ -1082,6 +1084,7 @@ impl Default for Settings {
             types: Arc::default(),
             type_of_others: "application/octet-stream".to_owned(),
             speed: 0,
+            speed_after: 0,
             replace: Vec::new(),
             root: None,
             index: Vec::new(),
