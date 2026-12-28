@@ -113,7 +113,7 @@ for a licence, nothing is limited by sites, processor cores or memory, and a sec
 
 ## Getting started
 
-jetgate is built from source. It needs Linux and Rust 1.88 or later, and the build takes about five minutes.
+jetgate is built from source on Linux with [`cargo`](https://rustup.rs) 1.88 or later. The build takes about five minutes.
 
 ```sh
 git clone https://github.com/blackshrub/jetgate && cd jetgate
@@ -153,7 +153,7 @@ All functions are part of the one program and need no additional module.
 | [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, quantum-safe key exchange (X25519MLKEM768) |
 | [Response cache](docs/cache.md) | One request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
 | [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, names and passwords from a file, JSON Web Tokens with the keys of Keycloak, Entra ID or any other OpenID Connect issuer, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
-| [Applications](docs/applications.md) | HTTP, WebSocket, [PHP-FPM and FastCGI](docs/php.md), [a copy of each request](docs/copy.md) for a test system |
+| [Applications](docs/applications.md) | HTTP, HTTPS with certificate verification, WebSocket, [PHP-FPM and FastCGI](docs/php.md), [a copy of each request](docs/copy.md) for a test system |
 | [Delivery](docs/compression.md) | HTTP/1.1, HTTP/2 and HTTP/3, Zstandard, Brotli and gzip, [prioritised delivery and 103 Early Hints](docs/order.md) |
 | [TCP and TLS forwarding](docs/tcp.md) | Databases, mail and other protocols, by port or by server name |
 | [Operation](docs/running.md) | Configuration changes and upgrades without interrupting requests, [Prometheus metrics](docs/metrics.md), [error responses](docs/errors.md) for browsers and for programs, return to the previous version if a new one fails |
@@ -190,8 +190,8 @@ has the details and a source for every entry. Please report errors in the [issue
   firewall does not cover.
 - **One parser.** Firewall, cache and proxy work on the same parsed request, and ambiguous requests are rejected. This prevents
   [request smuggling](https://portswigger.net/web-security/request-smuggling) between them.
-- **Memory safety.** jetgate is written in Rust. Nine of its ten components are compiled with unsafe code forbidden, among them those
-  that parse requests, inspect them and keep the cache.
+- **Memory safety.** The compiler rules out buffer overflows and the use of freed memory in ten of the eleven components, among them
+  those that parse requests, inspect them and keep the cache.
 - **Bounded inspection time.** The time grows in proportion to the size of a request. The slowest request of 128 KB found in testing takes
   less than 40 ms.
 - **Encryption.** The hybrid post-quantum key exchange X25519MLKEM768 is active by default and does not depend on the OpenSSL version of

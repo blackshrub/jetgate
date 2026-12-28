@@ -681,7 +681,8 @@ pub struct Settings {
 
     // The application.
     pub app_headers: Vec<(String, Option<Text>)>,
-    pub app_certificate: Checked,
+    /// See `Settings::checked`.
+    pub app_certificate: Option<Checked>,
     /// The name that is asked for and checked with TLS. Without it, that of the address.
     pub app_name: Option<Text>,
     pub hidden: Vec<String>,
@@ -892,9 +893,8 @@ pub struct CopyTo {
 }
 
 /// How the certificate of an application is checked.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Checked {
-    #[default]
     No,
     ByKnown,
     ByFile(PathBuf),
@@ -1123,7 +1123,7 @@ impl Default for Settings {
             trust_header: None,
             trust_front: Vec::new(),
             app_headers: usual_app_headers(),
-            app_certificate: Checked::No,
+            app_certificate: None,
             app_name: None,
             hidden: usually_hidden(),
             retry: Retry::default(),
@@ -1140,6 +1140,16 @@ impl Default for Settings {
 pub const IN_MEMORY: u64 = 1 << 20;
 
 impl Settings {
+    /// How the certificate of an application is checked. In files of nginx nobody checks it until a line says so. In ours it is the other
+    /// way round.
+    pub fn checked(&self) -> &Checked {
+        match &self.app_certificate {
+            Some(how) => how,
+            None if self.like_nginx => &Checked::No,
+            None => &Checked::ByKnown,
+        }
+    }
+
     /// An application gets a request once all of its body is here, up to this size. A script can do nothing before that. Others may
     /// want to answer while a body comes in that nobody knows the length of.
     pub fn held_request(&self, is_script: bool, has_length: bool) -> u64 {

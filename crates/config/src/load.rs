@@ -2241,9 +2241,9 @@ impl Loader {
             },
             "app-certificate" => {
                 settings.app_certificate = match first.map(|word| &*word.text) {
-                    Some("any") => Checked::No,
-                    Some("checked") => Checked::ByKnown,
-                    Some(file) => Checked::ByFile(PathBuf::from(file)),
+                    Some("any") => Some(Checked::No),
+                    Some("checked") => Some(Checked::ByKnown),
+                    Some(file) => Some(Checked::ByFile(PathBuf::from(file))),
                     None => return self.needs(line, None, "checked, any, or a file with the authority").unwrap_or(true),
                 };
                 settings.app_name = match words.get(1..).unwrap_or_default() {

@@ -1,6 +1,6 @@
 //! The configuration, made ready for the workers.
 use crate::{
-    application::{self, Found, Group, Member, Names as Lookup},
+    application::{self, Found, Group, Member, Names as Lookup, Secured},
     clock,
     doors::Door,
     exchange::{Made, Param, hints::Hints, params},
@@ -269,18 +269,6 @@ impl Ready {
     }
 }
 
-/// What this version cannot do yet, and where it is asked for.
-fn missing(config: &Config) -> Vec<(At, &'static str)> {
-    let mut all = Vec::new();
-    for (_, area) in blocks(config) {
-        let settings = &area.settings;
-        let mut say = |is_so: bool, what| all.extend(is_so.then_some((area.at, what)));
-        say(settings.app_certificate != model::Checked::No, "app-certificate");
-        say(answers(area).any(|answer| matches!(answer, Answer::App(app) if app.tls)), "applications behind https");
-    }
-    all
-}
-
 /// What a block answers, and what it does if a file is not there.
 fn answers(area: &Area) -> impl Iterator<Item = &Answer> {
     let otherwise = area.settings.tries.as_ref().map(|(_, otherwise)| otherwise);
@@ -402,16 +390,6 @@ fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize
 impl Live {
     /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is.
     pub fn new(config: Config, base: &Path, place: &dyn Fn(At) -> String, before: Option<&Self>) -> Result<Self, String> {
-        let mut gaps = missing(&config);
-        gaps.dedup();
-        if !gaps.is_empty() {
-            let lines = gaps.iter().fold(String::new(), |mut all, (at, what)| {
-                let place = place(*at);
-                let _ = writeln!(all, "{place}: this version of jetgate cannot do \"{what}\" yet. Take the line out to do without it");
-                all
-            });
-            return Err(lines);
-        }
         let judges = before.map_or(&[][..], |before| &before.firewalls);
         let firewalls = config.rules.iter().map(|set| Judge::new(set, base, place, judges)).collect::<Result<Vec<_>, _>>()?;
         let learner = before.map(|before| before.learner.clone()).unwrap_or_default();
@@ -684,10 +662,11 @@ impl Setup {
     }
 
     /// The group for an address that is written in a request or worked out from it.
-    pub fn other(&self, address: String) -> Option<Rc<Group>> {
+    pub fn other(&self, address: String, is_tls: bool) -> Option<Rc<Group>> {
         if let Some(number) = self.config().groups.iter().position(|group| group.name == address) {
             return Some(self.groups[number].clone());
         }
+        let address = if is_tls { application::with_port(address) } else { address };
         let mut others = self.others.borrow_mut();
         if let Some(group) = others.get(&address) {
             return Some(group.clone());
@@ -698,6 +677,44 @@ impl Setup {
         let group = Rc::new(application::single(&address, &self.live.lookup)?);
         others.insert(address, group.clone());
         Some(group)
+    }
+
+    /// How the applications of a group are checked: encrypted if all requests to them are, and with the certificate that those want.
+    pub fn checked_with(&self, about: &model::Group, group: &Group) -> Option<Secured> {
+        let config = self.config();
+        let number = config.groups.iter().position(|one| std::ptr::eq(one, about))?;
+        let mut uses = Vec::new();
+        for (_, area) in blocks(config) {
+            for answer in answers(area) {
+                if let Answer::App(app) = answer
+                    && app.to == model::To::Group(number)
+                {
+                    uses.push((&area.settings, app.tls));
+                }
+            }
+        }
+        if config.streams.iter().any(|stream| stream.app == number) || uses.iter().any(|(_, is_tls)| !is_tls) {
+            return None;
+        }
+        let (settings, _) = uses.first()?;
+        let by = self.client(settings.checked());
+        let (by, name) = match settings.app_name.as_ref().map(|name| name.as_fixed()) {
+            None => (by, None),
+            Some(Some(name)) => (by, Some(name.to_string())),
+            // The name comes with a request, so a check cannot judge the certificate.
+            Some(None) => (tls::Client::any(), None),
+        };
+        Some(Secured::new(by, name, &about.name, group))
+    }
+
+    /// Checks the certificates of applications in this way.
+    pub fn client(&self, how: &model::Checked) -> tls::Client {
+        match how {
+            model::Checked::No => tls::Client::any(),
+            model::Checked::ByKnown => tls::Client::known(),
+            // The file was read before this configuration was taken.
+            model::Checked::ByFile(path) => self.live.ports.trusted.get(path).cloned().flatten().unwrap_or_else(tls::Client::known),
+        }
     }
 
     /// Sees to it that somebody writes the logs and closes what nobody uses. As long as there is nothing of the kind, nobody has to wake

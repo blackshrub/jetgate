@@ -45,7 +45,7 @@ impl Fault {
             ErrorKind::PermissionDenied => {
                 format!("this server may not write to the socket. Allow it to the user \"{}\", who asks", rights::own_name()).into()
             }
-            _ => format!("it cannot be reached: {e}").into(),
+            _ => insecure(e).unwrap_or_else(|| format!("it cannot be reached: {e}").into()),
         };
         Self::new(super::status_of(e), why, Reason::Unreachable)
     }
@@ -165,9 +165,59 @@ pub fn said(time: Duration) -> String {
     }
 }
 
+/// What was wrong with the encryption on the way to an application.
+fn insecure(e: &io::Error) -> Option<Cow<'static, str>> {
+    use tls::rustls::{CertificateError as Bad, Error as Broken};
+    if e.kind() == ErrorKind::UnexpectedEof {
+        return Some("it closed the connection during the TLS handshake. Does it speak TLS at this port?".into());
+    }
+    let error = match e.get_ref()?.downcast_ref()? {
+        tls::Error::Tls(error) => error,
+        other => {
+            return Some(
+                format!("it cannot be asked with https: {other}. Write the name behind \"as\": app-certificate checked as NAME").into(),
+            );
+        }
+    };
+    Some(match error {
+        Broken::InvalidMessage(_) => "it does not speak TLS there. Correct the port, or write http:// instead of https://".into(),
+        Broken::InvalidCertificate(Bad::Expired | Bad::ExpiredContext { .. }) => {
+            "its certificate has expired. Renew it, or accept it as it is with: app-certificate any".into()
+        }
+        Broken::InvalidCertificate(Bad::NotValidYet | Bad::NotValidYetContext { .. }) => {
+            "its certificate is not valid yet. Compare the clocks of both machines".into()
+        }
+        Broken::InvalidCertificate(Bad::NotValidForNameContext { expected, .. }) => {
+            let name = expected.to_str();
+            format!("its certificate is not for {name}. If it is the right application, write: app-certificate checked as NAME").into()
+        }
+        Broken::InvalidCertificate(Bad::UnknownIssuer) => {
+            "its certificate comes from an authority that is not known here. Name the file of that authority with: app-certificate FILE"
+                .into()
+        }
+        // rustls has no name of its own for what openssl makes with "req -x509".
+        Broken::InvalidCertificate(other) if format!("{other:?}").contains("CaUsedAsEndEntity") => {
+            "it has a self-signed certificate, made like one of an authority. Accept it with: app-certificate any".into()
+        }
+        Broken::InvalidCertificate(_) => format!("its certificate cannot be accepted: {error}").into(),
+        Broken::AlertReceived(alert) => format!("it ended the TLS handshake with the alert {alert:?}").into(),
+        _ => format!("the TLS handshake failed: {error}").into(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_encryption_is_told_in_plain_words() {
+        use tls::rustls::{CertificateError as Bad, Error as Broken, InvalidMessage};
+        let why = |error| Fault::away(&io::Error::new(ErrorKind::InvalidData, tls::Error::Tls(error)), Duration::ZERO).why().to_owned();
+        assert!(why(Broken::InvalidCertificate(Bad::Expired)).starts_with("its certificate has expired"));
+        assert!(why(Broken::InvalidCertificate(Bad::NotValidYet)).starts_with("its certificate is not valid yet"));
+        assert!(why(Broken::InvalidCertificate(Bad::UnknownIssuer)).contains("an authority that is not known here"));
+        assert!(why(Broken::InvalidMessage(InvalidMessage::InvalidContentType)).starts_with("it does not speak TLS there"));
+    }
 
     #[test]
     fn times_are_said_as_they_are_written() {

@@ -12,12 +12,14 @@
 #![forbid(unsafe_code)]
 
 mod certificate;
+mod client;
 mod connection;
 mod identity;
 mod sites;
 mod tickets;
 
 pub use certificate::{Certificate, Problem, authorities};
+pub use client::Client;
 pub use connection::{Connection, Error, Received, cipher_name};
 pub use identity::Identity;
 pub use rustls;

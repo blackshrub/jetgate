@@ -9,6 +9,7 @@ use crate::{
     known::Known,
     net::Address,
     numbers::{OfMember, Reason},
+    part::Part,
     runtime::{here, sleep},
     server,
     socket::{Either, Socket, first_of},
@@ -155,6 +156,28 @@ pub struct Member {
     numbers: Rc<RefCell<OfMember>>,
 }
 
+/// What the way to an application has to be: encrypted, and to somebody whose certificate was checked like this and for this name.
+pub struct Secured {
+    pub by: tls::Client,
+    /// Without one, each application is asked for by its own host.
+    pub name: Option<String>,
+}
+
+impl Secured {
+    /// Requests may name a host with its port. `address` is where the configuration sends them: a group with a name of its own is asked
+    /// for by that.
+    pub fn new(by: tls::Client, name: Option<String>, address: &str, group: &Group) -> Self {
+        let host = host_of(address);
+        let is_own = group.members.first().is_some_and(|first| host_of(&first.name) == host);
+        let name = name.filter(|name| !name.is_empty()).map(|name| host_of(&name).to_owned());
+        Self { by, name: name.or_else(|| (!is_own).then(|| host.to_owned())) }
+    }
+
+    fn name<'a>(&'a self, member: &'a Member) -> &'a str {
+        self.name.as_deref().unwrap_or_else(|| host_of(&member.name))
+    }
+}
+
 /// A request on a new connection, which may have to wait for a process.
 pub struct Wait {
     waiting: Arc<AtomicU32>,
@@ -275,14 +298,43 @@ impl Member {
         self.name == other.name && words(self) == words(other) && limits(self) == limits(other)
     }
 
-    /// A connection that is still open, and that has carried requests before.
-    pub fn used(&self) -> Option<Socket> {
+    /// A connection that is still open, and that has carried requests before. One that is encrypted belongs to its name and its kind of
+    /// check.
+    pub fn used(&self, secured: Option<&Secured>) -> Option<Socket> {
+        let fits = |socket: &Socket| match secured {
+            Some(secured) => socket.with_tls(|tls| tls.is_by(&secured.by, secured.name(self))) == Some(true),
+            None => !socket.is_secure(),
+        };
         let mut idle = self.idle.borrow_mut();
-        std::iter::from_fn(|| idle.pop()).map(|(socket, _)| socket).find(|socket| !socket.is_disturbed())
+        while let Some(place) = idle.iter().rposition(|(socket, _)| fits(socket)) {
+            let (socket, _) = idle.remove(place);
+            if !socket.is_disturbed() {
+                return Some(socket);
+            }
+        }
+        None
     }
 
-    pub async fn connect(&self, time: Duration) -> io::Result<Socket> {
+    /// A new connection, with the handshake of TLS if it is to be encrypted, all within this time.
+    pub async fn connect(&self, time: Duration, secured: Option<&Secured>) -> io::Result<Socket> {
         here().limit(time);
+        let secured = secured.map(|secured| secured.by.connect(secured.name(self))).transpose();
+        let secured = secured.map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
+        let mut socket = self.reach().await?;
+        if let Some(connection) = secured {
+            let came = socket.encrypt(connection, Part::EMPTY).await.map_err(|e| match e.kind() {
+                ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => ErrorKind::UnexpectedEof.into(),
+                _ => e,
+            })?;
+            // It would pass for the answer to the first request.
+            if !came.is_empty() {
+                return Err(io::Error::new(ErrorKind::InvalidData, "it sends something before it is asked"));
+            }
+        }
+        Ok(socket)
+    }
+
+    async fn reach(&self) -> io::Result<Socket> {
         let found = match &self.place {
             Place::Fixed(address) => return Socket::connect(address).await,
             Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).clone(),
@@ -302,7 +354,7 @@ impl Member {
     pub fn keep(self: &Rc<Self>, socket: Socket) {
         let is_wanted = self.waiting.get().is_some_and(|waiting| waiting.load(Relaxed) > 0);
         // One that is paused may be about to end, and would wait for them.
-        if is_wanted || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
+        if is_wanted || socket.is_cut() || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
             return;
         }
         // Shows at once if the application closes it.
@@ -541,11 +593,27 @@ pub fn split(address: &[u8]) -> Option<(String, &[u8])> {
         let (socket, rest) = end.map_or((address, &b""[..]), |end| (&address[..end], &address[end + 1..]));
         return Some((String::from_utf8(socket.to_vec()).ok()?, rest));
     }
-    let start = address.strip_prefix(b"http://").unwrap_or(address);
+    let start = [&b"http://"[..], b"https://"].iter().find_map(|&scheme| address.strip_prefix(scheme)).unwrap_or(address);
     let end = start.iter().position(|&c| matches!(c, b'/' | b'?')).unwrap_or(start.len());
     let host = std::str::from_utf8(&start[..end]).ok()?;
     let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']');
     (!host.is_empty() && host.chars().all(is_plain)).then(|| (host.to_owned(), &start[end..]))
+}
+
+/// The host of an address, without its port.
+pub fn host_of(address: &str) -> &str {
+    if address.starts_with("unix:") {
+        return "localhost";
+    }
+    let is_port = |port: &str| !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit());
+    let cut = address.rsplit_once(':').filter(|(host, port)| is_port(port) && (!host.contains(':') || host.ends_with(']')));
+    cut.map_or(address, |(host, _)| host).trim_start_matches('[').trim_end_matches(']')
+}
+
+/// An address for https that names no port is meant with the usual one.
+pub fn with_port(address: String) -> String {
+    let has_port = address.rsplit_once(':').is_some_and(|(_, port)| port.bytes().all(|c| c.is_ascii_digit()));
+    if has_port || address.starts_with("unix:") { address } else { address + ":443" }
 }
 
 /// A group with one address.

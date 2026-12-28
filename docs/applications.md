@@ -267,6 +267,33 @@ example.com {
   compresses the result.
 - A response that may be changed has no `ETag` and no `Last-Modified` header, and range requests are not available for it.
 
+## Applications behind HTTPS
+
+An address with `https://` is reached over TLS 1.2 or 1.3:
+
+```jetgate
+example.com {
+  app https://10.0.0.5:8443
+  app-certificate checked as shop.internal
+}
+```
+
+`app-certificate` defines which certificate the application must present:
+
+| Line | Accepted certificates |
+| --- | --- |
+| `app-certificate checked` | Valid certificates of the authorities that browsers trust. This is the default |
+| `app-certificate /etc/ssl/own-ca.pem` | Valid certificates of the authorities in this file |
+| `app-certificate any` | All, including self-signed and expired ones: the connection is encrypted, but the identity of the application is not verified |
+
+- **Name:** the certificate must be issued for the host in the `app` line, or for the name of the group. If it is issued for another name,
+  add that name with `as`. jetgate also sends the name to the application (SNI). An IP address is not sent, and the certificate must
+  contain the address.
+- **Health checks:** a group that receives requests only over HTTPS is checked over HTTPS.
+- **Errors:** if the TLS connection fails, the next server in the group receives the request. If no server is left, the client receives the
+  status 502, and the log states the reason.
+- **Not supported:** HTTP/2 to the application and a client certificate for jetgate itself.
+
 ## Directive reference
 
 For a site or a path:
@@ -286,6 +313,7 @@ For a site or a path:
 | `early-hints off` | `off`: browsers learn [which files a page needs](order.md#predictive-loading) only from the page itself. | `on` |
 | `app-header X-Real-IP {client}` | An additional request header, besides [the standard ones](behind.md#what-the-application-learns). | |
 | `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
+| `app-certificate /etc/ssl/own-ca.pem` | The certificates that an application with `https://` may present: `checked`, `any` or a file with the certificate of the authority. With `as NAME`, the name in the certificate. | `checked` |
 | `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in redirects from the application server. | its own address |
 | `hide X-Cache-Status` | A response header that is [not sent to clients](headers.md). | |
 | `replace old new once` | Replaces text in responses. `off` disables the replacements of the site. | |
@@ -328,6 +356,9 @@ together, also without `zone`. A request that finds no capacity receives status 
 for 60 seconds, as in nginx.
 
 `underscores_in_headers on;` is translated to `app-underscore on`.
+
+`proxy_ssl_verify`, `proxy_ssl_trusted_certificate` and `proxy_ssl_name` are translated to [`app-certificate`](#applications-behind-https).
+Without `proxy_ssl_verify on`, an application with `https://` may present any certificate, as in nginx.
 
 `health_check` and `match` of NGINX Plus are supported. A health check evaluates the status code and not the body of the response.
 `jetgate check` reports the lines that require more.

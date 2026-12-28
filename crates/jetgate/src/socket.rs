@@ -149,7 +149,8 @@ impl Socket {
             if self.with_tls(tls::Connection::ready) == Some(true) {
                 // All that the other side has to say may come in one piece with the end of the handshake.
                 self.ended.set(is_last);
-                if part.is_empty() {
+                // The last word of a client leaves with its first request.
+                if part.is_empty() && self.with_tls(tls::Connection::is_client) == Some(false) {
                     self.say_tickets();
                 }
                 return Ok(part);
@@ -316,6 +317,11 @@ impl Socket {
         poll_fn(|_| self.poll_receive()).await
     }
 
+    /// Whether a part of an encrypted record waits for its rest.
+    pub fn is_cut(&self) -> bool {
+        self.secure.as_ref().is_some_and(|secure| !secure.borrow().pending.is_empty())
+    }
+
     /// Whether something has come that nobody asked for, or the other side has closed.
     pub fn is_disturbed(&self) -> bool {
         self.ended.get() || self.receiving.borrow().as_ref().is_some_and(Asked::has_result)
@@ -367,10 +373,15 @@ impl Socket {
         Ok(())
     }
 
-    /// Starts to send something unencrypted, when nothing else is being sent.
+    /// Starts to send this, when nothing else is being sent.
     pub fn start_to_send(&self, part: Part, more: bool) {
-        debug_assert!(self.secure.is_none(), "it would leave as it is");
-        self.start(part, more);
+        let Some(secure) = &self.secure else { return self.start(part, more) };
+        let sealed = secure.borrow_mut().seal(&[&part]);
+        match sealed {
+            Ok(sealed) => self.start(sealed, more),
+            // Whoever waits for an answer learns that none will come.
+            Err(_) => net::shut(self.descriptor, true),
+        }
     }
 
     /// Has the kernel send this.
@@ -457,7 +468,9 @@ impl Socket {
 
     /// Sends what goes out at once, when nothing else is being sent, and the rest later. More follows at once.
     pub fn send_now(&self, mut part: Part) {
-        part.skip(net::send_start(self.descriptor, &part).unwrap_or(0));
+        if self.secure.is_none() {
+            part.skip(net::send_start(self.descriptor, &part).unwrap_or(0));
+        }
         self.start_to_send(part, true);
     }
 }

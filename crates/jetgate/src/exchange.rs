@@ -1,6 +1,6 @@
 //! What happens to a request, whichever protocol brought it.
 use crate::{
-    application::{self, Busy, Group, Member, Refused, sticky},
+    application::{self, Busy, Group, Member, Refused, Secured, sticky},
     buffers::Kind,
     clock, errors,
     files::{self, Offer, Sent},
@@ -1321,16 +1321,20 @@ fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
     if !settings.redirects_as_usual {
         return None;
     }
-    let rest = to.strip_prefix(b"http://")?;
+    let (rest, usual) = match to.strip_prefix(b"https://") {
+        Some(rest) if app.tls => (rest, ":443"),
+        _ => (to.strip_prefix(b"http://")?, ":80"),
+    };
     let after = |name: &str| {
         // An application that is told its name without the usual port writes it so too.
-        let names = [Some(name), name.strip_suffix(":80")].into_iter().flatten();
+        let names = [Some(name), name.strip_suffix(usual)].into_iter().flatten();
         names.filter_map(|name| rest.strip_prefix(name.as_bytes())).find(|rest| rest.first() == Some(&b'/'))
     };
     let member = known.reply.member.as_ref().and_then(|member| after(&member.name));
     let group = || if let To::Group(number) = &app.to { after(&known.setup.config().groups[*number].name) } else { None };
     // Nobody knows any more which of the applications has given an answer that comes from the store.
-    let others = || group_for(known, app).filter(|_| known.reply.member.is_none())?.members().iter().find_map(|member| after(&member.name));
+    let others =
+        || group_for(known, app).filter(|_| known.reply.member.is_none())?.0.members().iter().find_map(|member| after(&member.name));
     let rest = member.or_else(group).or_else(others)?;
     match &app.path {
         Some(NewPath::Start { skip, by }) => {
@@ -1403,19 +1407,33 @@ enum Asked<'s> {
     Stop(Next<'s>, bool),
 }
 
-/// The applications that may answer.
-fn group_for(known: &Known, app: &App) -> Option<Rc<Group>> {
-    match &app.to {
-        To::Group(number) => Some(known.setup.groups[*number].clone()),
-        To::Text(text) => application::split(&known.filled(text)).and_then(|(address, _)| known.setup.other(address)),
-    }
+/// The applications that may answer, and what the way to them has to be. Nothing if it is not encrypted.
+fn group_for(known: &Known, app: &App) -> Option<(Rc<Group>, Option<Secured>)> {
+    let (group, address) = match &app.to {
+        To::Group(number) if !app.tls => return Some((known.setup.groups[*number].clone(), None)),
+        To::Group(number) => (known.setup.groups[*number].clone(), known.setup.config().groups[*number].name.clone()),
+        To::Text(text) => {
+            let filled = known.filled(text);
+            let is_tls = app.tls || filled.starts_with(b"https://");
+            let (address, _) = application::split(&filled)?;
+            let group = known.setup.other(address.clone(), is_tls)?;
+            if !is_tls {
+                return Some((group, None));
+            }
+            (group, address)
+        }
+    };
+    let settings = &known.area.settings;
+    let name = settings.app_name.as_ref().map(|name| String::from_utf8_lossy(&known.filled(name)).into_owned());
+    let secured = Secured::new(known.setup.client(settings.checked()), name, &address, &group);
+    Some((group, Some(secured)))
 }
 
 /// Has a request answered by an application. Returns what is to be done instead if that does not work.
 async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App) -> io::Result<Option<Next<'s>>> {
     let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
-    let Some(group) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
+    let Some((group, secured)) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
     hints::tell(client, plan);
     // Others get what goes into the store.
     client.hold(settings.app_finishes || plan.fill.is_some());
@@ -1467,11 +1485,11 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         plan.known.place = group.cookie(&plan.known, own, number, tried);
         let since = plan.known.setup.counts().then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
-        let used = if is_again { None } else { member.used() };
+        let used = if is_again { None } else { member.used(secured.as_ref()) };
         let is_fresh = used.is_none();
         let link = match used {
             Some(link) => Ok(link),
-            None => member.connect(times.connect).await,
+            None => member.connect(times.connect, secured.as_ref()).await,
         };
         let has_left = link.is_ok() && !busy.is_over();
         let now_tried = tried | 1u64.checked_shl(number as u32).unwrap_or(0);
@@ -1517,6 +1535,10 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     }
                     Asked::Nothing(fault) => {
                         request = link.take_back().await;
+                        if link.is_secure() {
+                            // What went out was encrypted for this connection only.
+                            request = Part::from(complete(plan, app, whole));
+                        }
                         // It may have closed the connection before it saw the request.
                         if !is_fresh && is_repeatable && fault.status == 502 && !busy.is_over() {
                             again = Some((number, busy));
@@ -1862,6 +1884,7 @@ async fn deliver<'s>(
         && sender.codings.is_empty()
         && sender.changes.is_none()
         && one.takes_a_pipe()
+        && !source.link.is_secure()
     {
         let (head, before) = (sender.head.take().unwrap_or_else(Text::new), *left);
         let sent = one.pump(head, part, &source.link, left, time, (ahead > 0).then_some(&mut patience));

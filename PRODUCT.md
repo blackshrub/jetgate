@@ -65,8 +65,8 @@ disk or the cache.
 - 2026-12-25: the work for a request grows with its size and no faster, whatever it holds. Everything that reads a request
   has to keep to this, code from others included. That is why the detectors for SQL and script injection are our own.
 - 2026-12-25: what two programs could read differently is refused, such as a request with two lengths.
-- 2026-12-25: Rust, io_uring and one worker per core. Between 73 and 91% of what a proxy costs is spent in the kernel, so
-  the server saves system calls first.
+- 2026-12-25: io_uring and one worker per core. Between 73 and 91% of what a proxy costs is spent in the kernel, so the server
+  saves system calls first.
 - 2026-12-25: every number in the README comes from a script in `bench/`.
 - 2026-12-26: the server has to lead in every kind of benchmark against every popular web server. The scripts in `bench/` run all
   of them the same way, in a network of their own, and refuse an answer that is too short. A test that this server does not
@@ -83,8 +83,7 @@ disk or the cache.
 - 2026-12-26: in the main load every request has an address, a cookie, a browser and a referrer that never came before. An
   earlier version of the test sent every visitor eight times, once from each thread of the client. jetgate remembers values, so
   it looked a fifth faster than it is.
-- 2026-12-26: Rust stays, C would not make it faster. About 90% of the processor time of a forwarded request is spent in the
-  kernel, and one empty system call costs more than a microsecond on processors that need all the protections. So the ring does
+- 2026-12-26: another programming language would not make it faster. About 90% of the processor time of a forwarded request is spent in the kernel, and one empty system call costs more than a microsecond on processors that need all the protections. So the ring does
   the work for many requests in one call. In the next version long bodies move from socket to socket inside the kernel.
 - 2026-12-26: people install the server from a package and never have to build it. The first release comes with a signed
   repository of our own for apt, dnf, zypper, apk and pacman, and with a container image. After that it goes to the archives of

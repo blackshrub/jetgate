@@ -1,5 +1,5 @@
 //! Which certificate and which rules of TLS hold at which port.
-use crate::{certificates::Troubles, clock};
+use crate::{certificates::Troubles, clock, setup::blocks};
 use certificates::Answers;
 use config::{
     model::{self, Config, Listener},
@@ -40,6 +40,8 @@ pub struct Ports {
     pub troubles: Troubles,
     /// What the owner should know.
     pub notes: Vec<String>,
+    /// Those who check applications by a file, as the configuration names it.
+    pub trusted: HashMap<PathBuf, Option<tls::Client>>,
 }
 
 /// What is known about an encrypted connection.
@@ -80,6 +82,15 @@ impl Ports {
                 rules.insert(number, kinds[kind].clone());
                 site
             });
+        }
+        let mut trusted = HashMap::new();
+        for (_, area) in blocks(config) {
+            if let model::Checked::ByFile(path) = area.settings.checked() {
+                trusted.entry(path.clone()).or_insert_with(|| {
+                    let client = tls::authorities(&base.join(path)).and_then(tls::Client::trusting);
+                    client.map_err(|problem| reader.say(place(area.at), &problem)).ok()
+                });
+            }
         }
         let mut ports: Vec<Option<Arc<Port>>> = Vec::new();
         let answers = Arc::<Answers>::default();
@@ -140,7 +151,7 @@ impl Ports {
         if !reader.problems.is_empty() {
             return Err(reader.problems);
         }
-        Ok(Self { ports, rules, lacks, answers, troubles: Troubles::default(), notes: reader.notes })
+        Ok(Self { trusted, ports, rules, lacks, answers, troubles: Troubles::default(), notes: reader.notes })
     }
 
     /// What a listener needs, if it speaks TLS.

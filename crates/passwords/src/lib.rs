@@ -1,4 +1,5 @@
 //! Checks passwords with the hashes in a file, which has a line `name:hash` for everybody. `htpasswd` makes such files.
+#![forbid(unsafe_code)]
 mod bcrypt;
 mod crypt;
 

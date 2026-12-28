@@ -28,12 +28,13 @@ pub fn start(setup: &Rc<Setup>, worker: usize, workers: usize) {
         wanted.map(move |member| (about, check, group, member))
     });
     for (about, check, group, member) in members.skip(worker).step_by(workers) {
-        here().spawn(look_after(Rc::downgrade(setup), group.clone(), member.clone(), about.name.clone(), check.clone()));
+        let secured = setup.checked_with(about, group);
+        here().spawn(look_after(Rc::downgrade(setup), group.clone(), member.clone(), about.name.clone(), check.clone(), secured));
     }
 }
 
 /// Looks after one of them until another configuration holds.
-async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, name: String, check: Check) {
+async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, name: String, check: Check, secured: Option<super::Secured>) {
     let is_current = || server::current().is_some_and(|current| Weak::as_ptr(&setup) == Rc::as_ptr(&current));
     let health = &member.health;
     // As long as something is unsure, it is asked more often.
@@ -45,7 +46,7 @@ async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, na
         // Once another server is there, that one asks.
         if is_unsure || now >= due && !server::is_leaving() {
             due = now + check.every.saturating_sub(step / 2).as_millis() as u64;
-            let result = ask(&member, &check).await;
+            let result = ask(&member, &check, secured.as_ref()).await;
             if !is_current() {
                 return;
             }
@@ -83,15 +84,15 @@ fn say(member: &Member, what: impl FnOnce() -> String) {
 }
 
 /// Asks once, and says what is wrong.
-async fn ask(member: &Member, check: &Check) -> Result<(), String> {
-    let result = answer(member, check).await;
+async fn ask(member: &Member, check: &Check, secured: Option<&super::Secured>) -> Result<(), String> {
+    let result = answer(member, check, secured).await;
     here().unlimited();
     result
 }
 
-async fn answer(member: &Member, check: &Check) -> Result<(), String> {
+async fn answer(member: &Member, check: &Check, secured: Option<&super::Secured>) -> Result<(), String> {
     // The time counts until the end of the answer.
-    let link = member.connect(check.within).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;
+    let link = member.connect(check.within, secured).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;
     let Some(path) = &check.path else { return Ok(()) };
     let host = check.host.as_deref().unwrap_or(if member.name.starts_with("unix:") { "localhost" } else { &member.name });
     let mut request = Text::new();

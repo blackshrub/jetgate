@@ -1,0 +1,126 @@
+//! The side that opens a connection: this server towards an application.
+use crate::{Connection, Error, Problem};
+use rustls::{
+    ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
+    client::{
+        UnbufferedClientConnection,
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    },
+    crypto::{WebPkiSupportedAlgorithms, aws_lc_rs::default_provider, verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+};
+use std::fmt;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+
+/// Which certificates the other side may show. There is one for each kind of check in the whole process, so that a new
+/// connection goes on with the session of an older one, and never with one that was checked less strictly.
+#[derive(Clone)]
+pub struct Client(Arc<ClientConfig>);
+
+static ANY: LazyLock<Client> = LazyLock::new(|| Client::new(None));
+static KNOWN: LazyLock<Client> = LazyLock::new(|| Client::new(Some(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect())));
+type Own = (Vec<CertificateDer<'static>>, Weak<ClientConfig>);
+/// Those with authorities of their own, for as long as somebody has them.
+static OWN: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+
+impl Client {
+    /// Takes every certificate, also one that has expired or that the other side has made itself. The other side still has
+    /// to show that the key is its own.
+    pub fn any() -> Self {
+        ANY.clone()
+    }
+
+    /// Trusts the authorities that browsers trust.
+    pub fn known() -> Self {
+        KNOWN.clone()
+    }
+
+    /// Trusts these authorities and no others.
+    pub fn trusting(roots: Vec<CertificateDer<'static>>) -> Result<Self, Problem> {
+        let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
+        own.retain(|(_, client)| client.strong_count() > 0);
+        if let Some(client) = own.iter().find(|(known, _)| *known == roots).and_then(|(_, client)| client.upgrade()) {
+            return Ok(Self(client));
+        }
+        let mut store = RootCertStore::empty();
+        for root in &roots {
+            store.add(root.clone()).map_err(|error| {
+                Problem::new(format!("The certificate of an authority cannot be used: {error}"), "Ask the authority for a new copy")
+            })?;
+        }
+        let client = Self::new(Some(store));
+        own.push((roots, Arc::downgrade(&client.0)));
+        Ok(client)
+    }
+
+    /// Without authorities nothing is checked.
+    fn new(roots: Option<RootCertStore>) -> Self {
+        let provider = default_provider();
+        let algorithms = provider.signature_verification_algorithms;
+        let builder = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions();
+        let builder = builder.expect("the ciphers of the provider fit both versions");
+        let mut config = match roots {
+            Some(roots) => builder.with_root_certificates(roots).with_no_client_auth(),
+            None => builder.dangerous().with_custom_certificate_verifier(Arc::new(Any(algorithms))).with_no_client_auth(),
+        };
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Self(Arc::new(config))
+    }
+
+    /// Begins a connection to the application with this name. An address is not sent along, and the certificate has to be
+    /// for it. This side speaks first: `receive` without input says what has to be sent.
+    pub fn connect(&self, name: &str) -> Result<Connection, Error> {
+        let server = ServerName::try_from(name).map_err(|_| Error::Name)?.to_owned();
+        let connection = UnbufferedClientConnection::new(self.0.clone(), server).map_err(Error::Tls)?;
+        Ok(Connection::begun(connection, self.clone(), name))
+    }
+
+    /// Whether both check in the same way and share their sessions.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl fmt::Debug for Client {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client").finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+struct Any(WebPkiSupportedAlgorithms);
+
+impl ServerCertVerifier for Any {
+    fn verify_server_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: &ServerName<'_>,
+        _: &[u8],
+        _: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, certificate, signed, &self.0)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signed: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, certificate, signed, &self.0)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_schemes()
+    }
+}

@@ -300,7 +300,7 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Sock
         }
         let (number, busy) = chosen.ok()?;
         let member = &busy.0;
-        match member.connect(stream.connect).await {
+        match member.connect(stream.connect, None).await {
             Ok(link) => {
                 member.health.has_answered();
                 return Some((link, busy));
