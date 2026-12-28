@@ -4,6 +4,7 @@ use crate::{
     nginx::Translated,
     tree::{At, Fix, Line, Problem, SKIP, Sources, Word},
 };
+mod htaccess;
 mod sites;
 
 use std::{
@@ -164,6 +165,7 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
     }
     let mut out = Vec::new();
     reader.file(&main, At::default(), 0, &mut out)?;
+    reader.access_files(&mut out)?;
     Ok(out)
 }
 

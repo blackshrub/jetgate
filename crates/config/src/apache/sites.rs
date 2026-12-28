@@ -1,5 +1,5 @@
 //! Says in our language what the sites of Apache say.
-use super::{Line, Problem, Sources, Translated, Word};
+use super::{Line, Problem, Sources, Translated, Word, htaccess};
 use crate::{
     load::is_public,
     nginx::{is_fetched, make, word},
@@ -89,14 +89,14 @@ const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparet
     serverlimit maxrequestworkers maxclients maxconnectionsperchild maxrequestsperchild maxmemfree asyncrequestworkerfactor \
     keepalive maxkeepaliverequests user group mutex pidfile scoreboardfile defaultruntimedir coredumpdirectory \
     listenbacklog acceptfilter enablesendfile enablemmap loadmodule loadfile serveradmin serversignature servertokens \
-    usecanonicalname usecanonicalphysicalport hostnamelookups traceenable accessfilename extendedstatus rewriteengine \
+    usecanonicalname usecanonicalphysicalport hostnamelookups traceenable extendedstatus rewriteengine \
     typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote \
     deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
     brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ";
 
 /// What `translate` looks at in its own places.
-const DONE: &str = " customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
+pub(super) const DONE: &str = " accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
      virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
     sslcertificatekeyfile sslcertificatechainfile define undefine header requestheader \
     expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset \
@@ -280,6 +280,7 @@ impl<'a> Sites<'a> {
         for host in &mut hosts {
             host.first = host.ports.iter().filter(|port| seen.insert((*port).clone())).count() > 0;
         }
+        let files = all(main, htaccess::MAIN).next().and_then(|line| line.block.as_deref()).unwrap_or_default();
         for line in all(main, "listen") {
             let Some((own, Some(port))) = line.words.get(1).map(|word| address(&word.text)) else { continue };
             if hosts.iter().any(|host| host.ports.iter().any(|(_, other)| *other == port)) {
@@ -287,7 +288,7 @@ impl<'a> Sites<'a> {
             }
             match last(main, "documentroot") {
                 Some(_) if port != 443 || last(main, "sslengine").is_some() => {
-                    let mut host = self.host(line, &[], vec![(own, port)]);
+                    let mut host = self.host(line, files, vec![(own, port)]);
                     host.first = true;
                     hosts.push(host);
                 }
@@ -380,7 +381,8 @@ impl<'a> Sites<'a> {
             let text = format!("\"{}\" stands outside of a section, where Apache does not know it", self.shown(line));
             return self.wrong(line.at(), text, "Write it into the <Directory> or <Location> that it is about");
         }
-        if is_in(DONE, name) {
+        // The reader makes names with a space itself.
+        if is_in(DONE, name) || name.contains(' ') {
             return;
         }
         if is_in(BY_ITSELF, name) {

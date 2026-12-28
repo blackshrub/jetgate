@@ -3,17 +3,17 @@
 //! Apache adds up all sections that fit. jetgate picks one block. So every block with a path holds the result for its
 //! addresses, and the blocks for file names stand in each of them: no file gets past a rule because another block won.
 use super::{
-    Line, Sites, Word, is_in, last,
+    Line, Sites, Word, is_in,
     logins::{self, How, Login},
     make,
     marks::{Asker, When, goes_by, is_set},
     paths::block,
     word,
 };
+use crate::apache::htaccess;
 use std::{
     cell::Cell,
     net::{Ipv4Addr, Ipv6Addr},
-    path::Path,
 };
 
 /// The settings that a section may hold like a site.
@@ -199,8 +199,6 @@ pub(super) struct Section<'a> {
     /// How somebody logs in.
     how: Vec<&'a Line>,
     list: Option<bool>,
-    /// The line that lets `.htaccess` files count, or that forbids them.
-    override_by: Option<(&'a Line, bool)>,
     lines: Vec<Line>,
     is_used: Cell<bool>,
 }
@@ -213,7 +211,6 @@ struct State<'a> {
     any: bool,
     how: How<'a>,
     list: bool,
-    override_by: Option<(&'a Line, bool)>,
     /// The last section with a rule about visitors.
     rule: Option<&'a Line>,
     lines: Vec<Line>,
@@ -228,7 +225,6 @@ impl<'a> State<'a> {
         self.how.extend(section.how.iter().map(|&line| (line.name(), line)));
         self.old = section.old.clone().or(self.old.take());
         self.list = section.list.unwrap_or(self.list);
-        self.override_by = section.override_by.or(self.override_by);
         self.lines.retain(|line| !section.lines.iter().any(|new| kind(new) == kind(line)));
         self.lines.extend(section.lines.iter().cloned());
     }
@@ -532,14 +528,18 @@ impl<'a> Sites<'a> {
                 let list = self.options(line);
                 all.push(Section { list, ..Section::new(line, place, (0, 0)) });
             }
-            let is_folder = line.name().starts_with("directory") && line.block.is_some();
+            if within.is_none() && line.name() == htaccess::ENDED {
+                self.once(line.at(), line.words[1].text.clone(), None);
+            }
+            let is_access = line.name() == htaccess::FILE;
+            let is_folder = (is_access || line.name().starts_with("directory")) && line.block.is_some();
             let is_file = is_in(" files filesmatch ", line.name());
             if !is_folder && !is_file && !is_in(" location locationmatch ", line.name()) {
                 continue;
             }
             let is_pattern = line.name().ends_with("match") || line.words.get(1).is_some_and(|word| word.text == "~");
             let Some(about) = line.words.last().filter(|_| line.words.len() > 1) else { continue };
-            let is_wild = !is_pattern && about.text.contains(['*', '?', '[']);
+            let is_wild = !is_pattern && !is_access && about.text.contains(['*', '?', '[']);
             let place = if is_file {
                 let glob = || {
                     let sign = |sign: char| match sign {
@@ -572,9 +572,14 @@ impl<'a> Sites<'a> {
                 self.once(line.at(), text, Some(fix));
                 continue;
             };
+            // A file `.htaccess` comes right after the section of its folder. For names of files the deepest folder comes last too.
+            let depth = |folder: &str, is_access: bool| 2 * folder.matches('/').count() + usize::from(is_access);
             let rank = match &place {
-                Place::Folder(folder) => (0, folder.matches('/').count()),
-                _ if is_file => (2, 0),
+                Place::Folder(folder) => (0, depth(folder, is_access)),
+                _ if is_file => {
+                    let is_inside = around.last().is_some_and(|one| one.name() == htaccess::FILE);
+                    (2, within.map_or(0, |folder| 1 + depth(folder, is_inside)))
+                }
                 _ => (3, 0),
             };
             let mut section = Section::new(line, place, rank);
@@ -593,13 +598,29 @@ impl<'a> Sites<'a> {
                     name if is_in(logins::NAMES, name) => section.how.push(line),
                     "options" => section.list = self.options(line).or(section.list),
                     "allowoverride" | "allowoverridelist" => {
-                        let is_none = line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case("none"));
-                        section.override_by = Some((line, !is_none));
+                        if !logins::is(line, "none") && self.is_new("access files") {
+                            let text = "the files .htaccess are read together with the configuration, so a later change to one of them \
+                                counts from the next reload on";
+                            self.note(line.at(), text);
+                        }
+                    }
+                    htaccess::REFUSED => {
+                        let (text, fix) = htaccess::refusal(&self.spelled(line.at()).to_ascii_lowercase());
+                        self.once(line.at(), format!("\"{}\" {text}", self.shown(line).trim_end()), Some(&fix));
+                    }
+                    htaccess::FRONT => {
+                        let words = ["{path}".to_owned(), "{path}/".to_owned(), format!("{}{{?query}}", line.words[1].text)];
+                        section.lines.push(make(line, "try", words.map(|text| word(&line.words[0], text)).to_vec()));
                     }
                     "files" | "filesmatch" if is_folder => {}
                     name if is_in(super::DONE, name) && !is_in(SETTINGS, name) => {
-                        let text = format!("\"{}\" stands in a section, and this version only translates it outside", self.shown(line));
-                        self.once(line.at(), text, Some("Write it next to the section, with the whole address"));
+                        let (place, fix) = if around.iter().any(|one| one.name() == htaccess::FILE) {
+                            ("a file .htaccess", "Write it into the site, with the whole address, and delete the line here")
+                        } else {
+                            ("a section", "Write it next to the section, with the whole address")
+                        };
+                        let text = format!("\"{}\" stands in {place}, and this version only translates it outside", self.shown(line));
+                        self.once(line.at(), text, Some(fix));
                     }
                     _ => self.other(line),
                 }
@@ -712,7 +733,6 @@ impl<'a> Sites<'a> {
         all.iter().filter(|section| holds(section)).for_each(|section| state.add(section));
         let mut out = node.lines.clone();
         out.extend(self.difference(&state, outer, false, from));
-        self.look_for_overrides(node, &state, outer);
         // Of the blocks for names the first one counts. Those with a rule for visitors come first, the last word of Apache before.
         let mut patterns = Vec::new();
         for (number, section) in all.iter().enumerate() {
@@ -828,20 +848,6 @@ impl<'a> Sites<'a> {
         line
     }
 
-    /// Rules in `.htaccess` files would be missing.
-    fn look_for_overrides(&mut self, node: &Node, state: &State<'a>, outer: &State<'a>) {
-        let (Some(folder), Some((line, true))) = (&node.folder, state.override_by) else { return };
-        let name = last(self.main, "accessfilename").map_or(".htaccess", |name| &*name.text);
-        let found = Path::new(folder).ancestors().map(|folder| folder.join(name)).find(|file| file.is_file());
-        if let Some(file) = found {
-            let text = format!("\"{}\" lets {} count, and this version does not read it", self.shown(line), file.display());
-            self.once(line.at(), text, Some("Move its lines into a <Directory> section for that folder, then write AllowOverride None"));
-        } else if outer.override_by.is_none_or(|(known, _)| !std::ptr::eq(known, line)) {
-            let text = format!("files named {name} in {folder} are not read. Look for them with: find {folder} -name {name}");
-            self.once(line.at(), text, None);
-        }
-    }
-
     /// Says which sections no address leads to.
     pub(super) fn unused(&mut self, all: &[Section<'a>]) {
         for section in all.iter().filter(|section| !section.is_used.get()) {
@@ -861,7 +867,6 @@ impl<'a> Section<'a> {
             any: false,
             how: Vec::new(),
             list: None,
-            override_by: None,
             lines: Vec::new(),
             is_used: Cell::new(false),
         }

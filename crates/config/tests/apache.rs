@@ -108,7 +108,10 @@ fn said_with(name: &str, files: &[(&str, &str)]) -> (String, Vec<String>) {
     assert!(checked.is_fine(), "{}", checked.report(&folder, true));
     // The folder was only there for the check.
     fs::create_dir_all(&folder).unwrap();
-    files.iter().for_each(|(path, text)| fs::write(folder.join(path), text).unwrap());
+    for (path, text) in files {
+        fs::create_dir_all(folder.join(path).parent().unwrap()).unwrap();
+        fs::write(folder.join(path), text).unwrap();
+    }
     let mut sources = Sources::default();
     let lines = apache::read(&mut sources, &folder.join("httpd.conf")).ok().unwrap();
     let said = apache::translate(&sources, &lines);
@@ -745,12 +748,6 @@ fn rules_that_would_leave_a_folder_open_are_refused() {
         let start = format!("{}/httpd.conf{expected}\n1 mistake in 1 file.", folder.display());
         assert!(report.starts_with(&start), "{report}");
     }
-    // The rules of a file .htaccess would be missing.
-    let root = env::temp_dir().join(format!("jetgate-apache-override-{}/www", std::process::id()));
-    let lines = format!("DocumentRoot {0}\n<Directory {0}>\nAllowOverride All\n</Directory>", root.display());
-    let (folder, checked) = folder("override", &[("httpd.conf", &site(&lines)), ("www/.htaccess", "Require all denied\n")]);
-    let report = checked.report(&folder, true);
-    assert!(report.contains(&format!("lets {}/.htaccess count, and this version does not read it", root.display())), "{report}");
 }
 
 /// Texts get smaller without a line for it, so only what differs from that becomes one.
@@ -1791,4 +1788,120 @@ fn a_login_can_be_for_some_names_only() {
             (Some(title), &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>()[..])
         );
     }
+}
+
+/// A site in the folder `www` beside the main file, with these lines for the folder.
+fn in_www(name: &str, lines: &str) -> String {
+    let root = place(name).join("www");
+    let root = root.display();
+    format!(
+        "Listen 80\n<Directory {root}>\nRequire all granted\n{lines}\n</Directory>\n\
+         <VirtualHost *:80>\nServerName example.com\nDocumentRoot {root}\n</VirtualHost>\n"
+    )
+}
+
+#[test]
+fn a_file_htaccess_is_a_section_of_its_folder() {
+    let main = in_www("htaccess", "AllowOverride AuthConfig Limit FileInfo Options=Indexes");
+    let club = "Order deny,allow\nDeny from all\nAllow from 10.0.0.0/8\n<Files open.txt>\nOrder allow,deny\nAllow from all\n</Files>\n";
+    let (text, notes) = said_with(
+        "htaccess",
+        &[("httpd.conf", &main), ("www/.htaccess", "Header set X-Site main\nOptions +Indexes\n"), ("www/club/.htaccess", club)],
+    );
+    for part in ["X-Site", "list on", "/club/* {", "allow 10.0.0.0/8", "open\\.txt", "\\.ht"] {
+        assert!(text.contains(part), "{part} is missing:\n{text}");
+    }
+    assert_eq!(notes.iter().filter(|note| note.contains("counts from the next reload on")).count(), 1, "{notes:?}");
+}
+
+#[test]
+fn a_file_htaccess_counts_only_where_the_site_allows_it() {
+    let files = [("www/old/.htaccess", "Require all denied\n"), ("www/old/deep/.htaccess", "Require all denied\n")];
+    let mut said = Vec::new();
+    for (name, lines, deep) in
+        [("htaccess-none", "", ""), ("htaccess-less", "AllowOverride All", "None"), ("htaccess-deep", "", "AuthConfig")]
+    {
+        let inner = place(name).join("www/old/deep");
+        let old = if name == "htaccess-deep" { inner.as_path() } else { inner.parent().unwrap() };
+        let own =
+            if deep.is_empty() { String::new() } else { format!("<Directory {}>\nAllowOverride {deep}\n</Directory>\n", old.display()) };
+        let main = in_www(name, lines) + &own;
+        said.push(said_with(name, &[("httpd.conf", &main), files[0], files[1]]).0);
+    }
+    assert!(!said[0].contains("deny all") && !said[1].contains("deny all"), "{}\n{}", said[0], said[1]);
+    assert!(said[2].contains("/old/deep/* {") && !said[2].contains("/old/* {"), "{}", said[2]);
+}
+
+#[test]
+fn a_line_that_may_not_stand_in_a_file_htaccess_is_named() {
+    let cases = [
+        ("AllowOverride AuthConfig", "Header set X-A b", "\"Header set X-A b\" needs \"AllowOverride FileInfo\" to count here"),
+        ("AllowOverride All", "DocumentRoot /srv", "\"DocumentRoot /srv\" may not stand in a file like this"),
+        ("AllowOverride All", "Include more.conf", "\"Include more.conf\" may not stand in a file like this"),
+        ("AllowOverride Options=Indexes", "Options +ExecCGI", "\"Options +ExecCGI\" needs \"AllowOverride Options\""),
+        ("AllowOverrideList Require", "<Files a>\nRequire all denied\n</Files>", "\"Files a\" needs \"AllowOverride All\""),
+        ("AllowOverride All", "Redirect /a /b", "\"Redirect /a /b\" stands in a file .htaccess"),
+        (
+            "AllowOverride All",
+            "RewriteEngine On\nRewriteRule ^old$ /new [R=301]",
+            "cannot translate \"RewriteRule ^old$ /new [R=301]\" yet",
+        ),
+    ];
+    for (number, (allow, lines, said)) in cases.into_iter().enumerate() {
+        let name = format!("htaccess-refused-{number}");
+        let (folder, checked) = folder(&name, &[("httpd.conf", &in_www(&name, allow)), ("www/a/.htaccess", lines)]);
+        let report = checked.report(&folder, true);
+        assert!(!checked.is_fine() && report.contains(".htaccess:") && report.contains(said), "{report}");
+    }
+    let main = in_www("htaccess-lenient", "AllowOverride AuthConfig Nonfatal=Override");
+    let (text, _) = said_with("htaccess-lenient", &[("httpd.conf", &main), ("www/a/.htaccess", "Header set X-A b\nRequire all denied\n")]);
+    assert!(!text.contains("X-A") && text.contains("/a/* {"), "{text}");
+}
+
+#[test]
+fn the_search_for_files_htaccess_follows_links_inside_the_site_only() {
+    let folder = place("htaccess-links");
+    let main = in_www("htaccess-links", "AllowOverride All");
+    for (path, text) in
+        [("httpd.conf", &*main), ("www/a/.htaccess", "Require ip 10.0.0.0/8\n"), ("other/.htaccess", "Require all denied\n")]
+    {
+        fs::create_dir_all(folder.join(path).parent().unwrap()).unwrap();
+        fs::write(folder.join(path), text).unwrap();
+    }
+    for (to, link) in [("a", "www/also"), (".", "www/again"), ("../other", "www/out")] {
+        std::os::unix::fs::symlink(to, folder.join(link)).unwrap();
+    }
+    let mut sources = Sources::default();
+    let lines = apache::read(&mut sources, &folder.join("httpd.conf")).ok().unwrap();
+    let said = apache::translate(&sources, &lines);
+    fs::remove_dir_all(&folder).unwrap();
+    let text = write(&said.lines);
+    assert!(text.contains("/a/* {") && text.contains("/also/* {") && !text.contains("/out"), "{text}");
+    let notes = said.notes.iter().map(|note| &*note.text).collect::<Vec<_>>().join("\n");
+    for link in ["www/again", "www/out"] {
+        assert!(notes.contains(&format!("does not follow the link {}/{link}, ", folder.display())), "{notes}");
+    }
+}
+
+#[test]
+fn the_lines_of_wordpress_become_one_line() {
+    let lines = "# BEGIN WordPress\n<IfModule mod_rewrite.c>\nRewriteEngine On\n\
+        RewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\nRewriteBase /blog/\nRewriteRule ^index\\.php$ - [L]\n\
+        RewriteCond %{REQUEST_FILENAME} !-f\nRewriteCond %{REQUEST_FILENAME} !-d\nRewriteRule . /blog/index.php [L]\n</IfModule>\n# END WordPress\n";
+    let main = in_www("htaccess-wordpress", "AllowOverride All");
+    let (text, _) = said_with("htaccess-wordpress", &[("httpd.conf", &main), ("www/blog/.htaccess", lines)]);
+    assert!(text.contains("/blog/* {") && text.contains("try {path} {path}/ /blog/index.php{?query}\n"), "{text}");
+}
+
+#[test]
+fn a_file_htaccess_asks_for_a_password() {
+    let name = "htaccess-login";
+    let login = format!("AuthType Basic\nAuthName Staff\nAuthUserFile {}/users\nRequire valid-user\n", place(name).display());
+    let main = in_www(name, "AllowOverride AuthConfig");
+    let (text, _) = said_with(
+        name,
+        &[("httpd.conf", &main), ("www/staff/.htaccess", &login), ("users", "anna:$apr1$jetgate1$piw/zx7Fdix8Jjwl2D217/\n")],
+    );
+    let (_, staff) = text.split_once("/staff/* {").unwrap();
+    assert!(staff.contains("login /etc/apache2/users Staff"), "{text}");
 }

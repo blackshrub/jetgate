@@ -987,3 +987,33 @@ example.org {{
     // Nothing was looked for here, so there is nothing to fill in, and the one of the table stays there.
     has(&ask(&server, "/x", ""), &["X-Size: one x \r\n", "\r\n\r\n<>"]);
 }
+
+/// The server has no `login` yet, so these files go by addresses.
+#[test]
+fn a_file_htaccess_closes_its_folder_and_is_never_sent() {
+    let folder = format!("{}/apache-htaccess", env!("CARGO_TARGET_TMPDIR"));
+    let _ = fs::remove_dir_all(&folder);
+    for (name, text) in [
+        ("www/a.txt", "open"),
+        ("www/club/deep/a.txt", "inside"),
+        ("www/club/.htaccess", "Require ip 192.0.2.7\n"),
+        ("www/club/open/a.txt", "open"),
+        ("www/club/open/.htaccess", "Require all granted\n"),
+    ] {
+        let path = format!("{folder}/{name}");
+        fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let rule = format!("<Directory {folder}/www>\nAllowOverride AuthConfig\nRequire all granted\n</Directory>");
+    let server = Server::with(&format!("Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}/www\n{rule}\n"), &[]);
+    for (target, status) in [
+        ("/a.txt", "200 "),
+        ("/club/deep/a.txt", "403 "),
+        ("/club/open/a.txt", "200 "),
+        ("/club/.htaccess", "403 "),
+        ("/club/open/.htaccess", "403 "),
+        ("/.htaccess", "403 "),
+    ] {
+        has(&ask(&server, target, ""), &[status]);
+    }
+}

@@ -83,6 +83,9 @@ pub(super) fn block(head: Vec<Word>, lines: Vec<Line>) -> Line {
 impl<'a> Sites<'a> {
     /// A line as the user wrote it.
     pub fn shown(&self, line: &Line) -> String {
+        if line.name() == crate::apache::htaccess::FILE {
+            return self.sources.path(line.at().file).display().to_string();
+        }
         format!("{} {}", self.spelled(line.at()), values(line))
     }
 
