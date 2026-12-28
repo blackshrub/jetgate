@@ -36,6 +36,20 @@ SecArgumentsLimit 50000
 
 Add it with `rules on /etc/jetgate/large.conf`, best only for the path that needs it. A document of 1 MB takes about 65 ms of one processor core.
 
+### Responses
+
+The rules for responses are part of the built-in rule set, but the content of responses is only checked if a rule file enables it. A page
+that shows an error message of a database, the source code of an application or a listing of a folder is then replaced by status 403:
+
+```modsecurity
+SecResponseBodyAccess On
+SecResponseBodyLimitAction ProcessPartial
+```
+
+Add the file with `rules on /etc/jetgate/responses.conf`. HTML pages and plain texts are checked, up to 512 KB of each. The second line
+delivers a longer page after its first 512 KB have been checked. Without it, a longer page receives status 500. The client receives a page
+only after the check.
+
 ## Rule set and paranoia level
 
 - **Version:** the Core Rule Set 4.32.0 is a part of the program.

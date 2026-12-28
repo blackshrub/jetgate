@@ -228,6 +228,7 @@ the server changes.
 | Tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 700 tests of its own |
 | Independent audit | Not carried out yet |
 | Compatibility | [What stays the same within version 1](docs/compatibility.md) and which versions receive fixes |
+| Known limits | [What version 1 does not do](docs/limits.md), and what to use instead |
 | Support | [Issue tracker](https://github.com/blackshrub/jetgate/issues) |
 
 In development:
