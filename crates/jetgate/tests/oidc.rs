@@ -43,6 +43,8 @@ struct House {
     answers: Arc<AtomicBool>,
     /// Whoever asks for a token waits for ever.
     is_silent: Arc<AtomicBool>,
+    /// Its description names a place to sign out.
+    signs_out: Arc<AtomicBool>,
     /// The key that signs its tokens.
     key: Arc<AtomicU8>,
     grants: Arc<Mutex<Vec<Grant>>>,
@@ -58,6 +60,8 @@ impl House {
     fn new(name: &str) -> Self {
         let answers = Arc::new(AtomicBool::new(true));
         let may = answers.clone();
+        let signs_out = Arc::<AtomicBool>::default();
+        let has_way_out = signs_out.clone();
         let (is_silent, key, grants) = (Arc::<AtomicBool>::default(), Arc::new(AtomicU8::new(1)), Arc::<Mutex<Vec<Grant>>>::default());
         let (silent, signs, open) = (is_silent.clone(), key.clone(), grants.clone());
         let seen: Arc<OnceLock<Arc<Mutex<Vec<String>>>>> = Arc::default();
@@ -69,8 +73,9 @@ impl House {
                     while !may.load(SeqCst) {
                         thread::sleep(Duration::from_millis(5));
                     }
-                    let places = ["authorization_endpoint", "token_endpoint", "jwks_uri"];
-                    let places = places.map(|name| format!(r#""{name}":"http://{host}/{name}""#));
+                    let mut places = vec!["authorization_endpoint", "token_endpoint", "jwks_uri"];
+                    places.extend(has_way_out.load(SeqCst).then_some("end_session_endpoint"));
+                    let places: Vec<_> = places.iter().map(|name| format!(r#""{name}":"http://{host}/{name}""#)).collect();
                     format!(r#"{{"issuer":"http://{host}",{}}}"#, places.join(","))
                 }
                 "/jwks_uri" => keys(signs.load(SeqCst)),
@@ -92,7 +97,7 @@ impl House {
         fs::create_dir_all(&folder).unwrap();
         fs::write(folder.join("secret"), "very secret\n").unwrap();
         fs::write(folder.join("key"), KEY).unwrap();
-        Self { origin, folder, answers, is_silent, key, grants }
+        Self { origin, folder, answers, is_silent, signs_out, key, grants }
     }
 
     fn address(&self) -> String {
@@ -179,6 +184,16 @@ fn token_for(request: &str, grants: &Mutex<Vec<Grant>>, key: u8) -> (u16, String
 /// A browser that the provider has sent back, with its cookies.
 fn come_back(server: &Server, back: &str, cookies: &str) -> String {
     ask(server, back, &format!("{BROWSER}Cookie: {cookies}\r\n"))
+}
+
+/// What an answer has in it that takes the session away.
+const NO_SESSION: &str = "__Host-jetgate=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax\r\n";
+
+/// Asks to sign out. What a button sends has a body.
+fn sign_out(server: &Server, method: &str, more: &str) -> String {
+    let body = if method == "POST" { "a=b" } else { "" };
+    let head = request("/.jetgate/logout", &format!("Content-Length: {}\r\nConnection: close\r\n{more}", body.len()));
+    String::from_utf8_lossy(&server.send(&(head.replacen("GET", method, 1) + body))).into_owned()
 }
 
 /// The cookie of the session that an answer brings.
@@ -311,7 +326,6 @@ fn an_answer_that_does_not_fit_lets_nobody_in() {
         (format!("{code}&state=x{state}"), &cookie),
         (format!("{back}x"), &cookie),
         (format!("{back}&state=1"), &cookie),
-        ("/.jetgate/login".to_owned(), &cookie),
         ("/.jetgate/login?code=1&state=%0d%0aevil".to_owned(), &cookie),
         (format!("{code}&state={}", old.state), &old_cookie),
     ];
@@ -557,4 +571,85 @@ fn a_server_makes_its_own_key_once() {
     assert!(is_good, "{said}");
     has(&ask(&server, "/", &cookie(&key, &realm(HOST, &house.address(), "shop"), &anna(FAR))), &["HTTP/1.1 200 "]);
     assert_eq!(fs::read(&file).unwrap(), key);
+}
+
+#[test]
+fn who_signs_out_does_so_at_the_provider_too() {
+    let house = House::new("signs-out");
+    house.signs_out.store(true, SeqCst);
+    let server = house.server("");
+    let (back, attempt) = house.sign_in(&server, "/", |claims| claims);
+    let session = format!("Cookie: {}\r\n", session_of(&come_back(&server, &back, &attempt)));
+    let back = format!("https%3A%2F%2F{HOST}%2F.jetgate%2Flogin");
+    for method in ["GET", "HEAD", "POST"] {
+        let answer = sign_out(&server, method, &session);
+        has(&answer, &["HTTP/1.1 303 ", "cache-control: no-store\r\n", NO_SESSION]);
+        assert!(line(&answer, "location").starts_with(&format!("http://{}/end_session_endpoint?", house.address())), "{answer}");
+        for (name, value) in [("client_id", "shop"), ("post_logout_redirect_uri", back.as_str()), ("state", "signed-out")] {
+            assert_eq!(field(&answer, name), value, "{name}");
+        }
+    }
+    // The provider sends them back. Not every one sends the state along.
+    for back in ["/.jetgate/login?state=signed-out", "/.jetgate/login"] {
+        let page = ask(&server, back, BROWSER);
+        has(&page, &["HTTP/1.1 200 ", "cache-control: no-store\r\n", "<h1>You are signed out</h1>", "<a href=\"/\">Sign in again</a>"]);
+        assert!(!page.contains("at the provider") && !page.contains("Error"), "{page}");
+        // Somebody who has signed in again by now is not told otherwise.
+        assert_eq!(line(&ask(&server, back, &session), "location"), format!("https://{HOST}/"));
+    }
+    // Without the cookie a page needs a login again, and who has none does not go to the provider to sign out.
+    has(&ask(&server, "/", BROWSER), &["HTTP/1.1 302 ", "/authorization_endpoint?"]);
+    has(&sign_out(&server, "GET", ""), &["HTTP/1.1 200 ", "<h1>You are signed out</h1>"]);
+    let seen = house.origin.seen.lock().unwrap();
+    assert!(!seen.iter().any(|head| head.contains("/.jetgate/logout")), "{seen:?}");
+}
+
+#[test]
+fn a_provider_without_a_place_to_sign_out_is_named_on_the_page() {
+    let house = House::new("signs-out-here");
+    let server = house.server("");
+    let page = ["HTTP/1.1 200 ", "text/html", "cache-control: no-store\r\n", NO_SESSION, "<h1>You are signed out</h1>"];
+    let there = "To use this page again, sign in again. Your account at the provider may still be signed in on this computer.";
+    // This is the first request, so the provider may not have answered yet.
+    let answer = sign_out(&server, "GET", &house.cookie(&anna(FAR)));
+    has(&answer, &page);
+    has(&answer, &[there, "<a href=\"/\">Sign in again</a>"]);
+    // Nobody is signed in, or not any more.
+    for nobody in [String::new(), house.cookie(&anna(now() - 1))] {
+        let answer = sign_out(&server, "GET", &nobody);
+        has(&answer, &page);
+        assert!(!answer.contains("at the provider"), "{answer}");
+    }
+    // Over http no cookie comes along, so nobody reads that they are signed out.
+    has(&sign_out(&server, "GET", "X-Forwarded-Proto: http\r\n"), &["HTTP/1.1 403 ", "cache-control: no-store\r\n"]);
+}
+
+#[test]
+fn another_website_signs_nobody_out() {
+    let house = House::new("signs-nobody-out");
+    let server = house.server("");
+    let cookie = house.cookie(&anna(FAR));
+    for method in ["GET", "POST"] {
+        let answer = sign_out(&server, method, &format!("Sec-Fetch-Site: cross-site\r\n{cookie}"));
+        has(&answer, &["HTTP/1.1 200 ", "cache-control: no-store\r\n", "<h1>Do you want to sign out?</h1>"]);
+        has(&answer, &["Another website has sent you here.", "<a href=\"/.jetgate/logout\">Sign out</a>"]);
+        assert!(!answer.to_ascii_lowercase().contains("set-cookie"), "{answer}");
+    }
+    // The click on this link comes from the site itself.
+    let answer = sign_out(&server, "GET", &format!("Sec-Fetch-Site: same-origin\r\n{cookie}"));
+    has(&answer, &["HTTP/1.1 200 ", "<h1>You are signed out</h1>", NO_SESSION]);
+}
+
+#[test]
+fn an_application_gets_what_does_not_sign_out() {
+    let house = House::new("signs-out-path");
+    has(&sign_out(&house.server(""), "PUT", &house.cookie(&anna(FAR))), &["HTTP/1.1 200 ", "PUT /.jetgate/logout "]);
+    // This site has no login, another one of the same server has.
+    let [secret, key] = ["secret", "key"].map(|name| house.folder.join(name).display().to_string());
+    let login = format!("login with http://{} {{\nclient shop\nsecret file {secret}\nkey file {key}\n}}", house.address());
+    let site = |name: &str, login: &str| format!("{name} {{\nlisten 127.0.0.1:0\nrules off\n{login}\napp {}\n}}\n", house.address());
+    let server = Server::with(&(site(HOST, "") + &site("shop.example.org", &login)), &[]);
+    for method in ["GET", "POST"] {
+        has(&sign_out(&server, method, ""), &["HTTP/1.1 200 ", &format!("{method} /.jetgate/logout ")]);
+    }
 }

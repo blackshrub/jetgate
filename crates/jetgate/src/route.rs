@@ -47,6 +47,8 @@ pub enum Next<'s> {
     Wait(&'s Arc<config::model::SignIn>),
     /// The provider of a login has sent the visitor back.
     Back,
+    /// The visitor signs out.
+    Out,
     /// Pages have to leave a cache.
     Purge(&'s TakeOut),
     /// What is in a folder: its path, and where it lies.
@@ -92,9 +94,12 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
     if moved.is_some() && known.method() != b"PURGE" {
         return moved;
     }
-    // This path belongs to no block, so that no rule comes in between and no application gets to see the code.
+    // These paths belong to no block, so that no rule comes in between and no application gets to see the code.
     if moved.is_none() && signin::is_return(known) {
         return Some(Next::Back);
+    }
+    if moved.is_none() && signin::is_leaving(known) {
+        return Some(Next::Out);
     }
     let found = if let Turn::Done(next) = steps(known, &site.steps) { Some(next) } else { find(known) };
     // Whoever may take pages out needs no TLS for it.

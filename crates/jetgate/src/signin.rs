@@ -44,6 +44,10 @@ const OWN: &[u8] = b"__Host-jetgate";
 const SESSION: &str = "__Host-jetgate";
 /// So begins the cookie of somebody who is on the way to the provider.
 const ATTEMPT: &str = "__Host-jetgate-login";
+/// Whoever opens this path signs out.
+const LEAVE: &str = "/.jetgate/logout";
+/// With this word the provider sends back whom it has signed out.
+const SIGNED_OUT: &str = "signed-out";
 /// So long somebody may take at the provider, in seconds.
 const PATIENCE: u64 = 600;
 /// A browser keeps a cookie of 4096 bytes, its name and its rules included.
@@ -68,8 +72,8 @@ const ANSWER: usize = 1 << 18;
 /// When the log last heard of somebody without an open sign-in. Anybody can cause that line, so it takes the place of no other.
 static STRAYS: AtomicU64 = AtomicU64::new(0);
 
-/// What somebody reads whose sign-in did not work: the status, what has happened, and more about it. Nothing that they or the
-/// provider have sent is in it.
+/// What somebody reads whose sign-in did not work, or who signs out: the status, what has happened, and more about it. Nothing that they
+/// or the provider have sent is in it.
 struct Page(u16, &'static str, &'static str);
 
 const OVER: Page = Page(400, "This sign-in is no longer open", "It was used already, or it took more than 10 minutes.");
@@ -78,6 +82,13 @@ const FAILED: Page = Page(502, "The sign-in did not work", "The sign-in service 
 const UNANSWERED: Page = Page(502, "The sign-in service does not answer", "Try again in a minute.");
 const BUSY: Page = Page(502, "Too many people are signing in", "Try again in a minute.");
 const TOO_LONG: Page = Page(502, "The sign-in did not work", "Your account says more about you than this site can keep.");
+const OUT: Page = Page(200, "You are signed out", "To use this page again, sign in again.");
+const OUT_HERE: Page = Page(
+    200,
+    "You are signed out",
+    "To use this page again, sign in again. Your account at the provider may still be signed in on this computer.",
+);
+const SURE: Page = Page(200, "Do you want to sign out?", "Another website has sent you here.");
 
 /// A page for the visitor, and a sentence for the log.
 type Trouble = (Page, String);
@@ -235,16 +246,11 @@ fn answer<'s>(known: &mut Known<'s>, rule: &'s Arc<SignIn>) -> Next<'s> {
 
 /// Waits for the first answer of a provider, 10 seconds at most.
 pub async fn wait<'s>(known: &mut Known<'s>, rule: &'s Arc<SignIn>) -> Next<'s> {
-    let door = door(known, rule);
-    for _ in 0..200 {
-        if door.as_ref().is_none_or(|door| door.source.provider().is_some()) {
-            return route::come_in(known);
-        }
-        sleep(Duration::from_millis(50)).await;
+    let Some(door) = door(known, rule) else { return route::come_in(known) };
+    if door.has_answer().await {
+        return route::come_in(known);
     }
-    if let Some(door) = door {
-        door.say(&format!("Nobody can sign in with {}: it has not answered yet.", rule.issuer));
-    }
+    door.say(&format!("Nobody can sign in with {}: it has not answered yet.", rule.issuer));
     write_field(b"cache-control", b"no-store", &mut known.extra);
     sentence(502, SILENT)
 }
@@ -252,6 +258,14 @@ pub async fn wait<'s>(known: &mut Known<'s>, rule: &'s Arc<SignIn>) -> Next<'s> 
 /// Whether the provider of a login has sent this visitor back.
 pub fn is_return(known: &Known) -> bool {
     HAS_DOORS.load(Relaxed) && !backs(known).is_empty()
+}
+
+/// Whether somebody wants to sign out of a site that has a login.
+pub fn is_leaving(known: &Known) -> bool {
+    HAS_DOORS.load(Relaxed)
+        && [known.asked_path(), known.path()].contains(&LEAVE.as_bytes())
+        && matches!(known.method(), b"GET" | b"HEAD" | b"POST")
+        && rules(known).next().is_some()
 }
 
 /// Answers somebody whom the provider has sent back. Nobody is sent there again, or a browser would go in circles.
@@ -268,8 +282,13 @@ pub async fn come_back<'s>(known: &mut Known<'s>) -> Next<'s> {
         if backs(known).into_iter().any(|rule| door(known, rule).is_some_and(|door| door.session(known, rule).is_some())) {
             return Next::Move(303, format!("{origin}/").into_bytes());
         }
+        // The provider has signed them out. Not every one sends the state along.
+        let is_bare = ["code", "error", "state"].into_iter().all(|name| known.fields(name).next().is_none());
+        if is_bare || field(known, "state").as_deref() == Some(SIGNED_OUT) {
+            return page(&OUT, "Sign in again", "/");
+        }
         note(&STRAYS, "Somebody came back from the provider of a login without an open sign-in.");
-        return page(&OVER, &format!("{origin}/"));
+        return page(&OVER, "Try again", &format!("{origin}/"));
     };
     set_cookie(known, &name_of(&attempt.state), "", 0);
     let wanted = format!("{origin}{}", attempt.wanted);
@@ -277,20 +296,51 @@ pub async fn come_back<'s>(known: &mut Known<'s>) -> Next<'s> {
         Ok(()) => Next::Move(303, wanted.into_bytes()),
         Err((what, why)) => {
             door.say(&format!("Somebody could not sign in with {}: {why}", rule.issuer));
-            page(&what, &wanted)
+            page(&what, "Try again", &wanted)
         }
     }
 }
 
-fn page(page: &Page, wanted: &str) -> Next<'static> {
-    Next::Say(page.0, "text/html", errors::signed_out(page.0, page.1, page.2, wanted))
+/// Signs somebody out, here and at the provider. A copy of a cookie that somebody has kept stays valid until its time is up, because no
+/// server keeps a list.
+pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
+    write_field(b"cache-control", b"no-store", &mut known.extra);
+    let Some(origin) = origin(known).filter(|_| is_safe(known)) else {
+        note(&STRAYS, "Somebody wanted to sign out over http. A session travels only over https.");
+        return Next::Refuse(403);
+    };
+    // Nobody signs out by a link that they did not expect. A click on this page comes from the site itself.
+    if known.header(b"sec-fetch-site").any(|from| from == b"cross-site") {
+        return page(&SURE, "Sign out", LEAVE);
+    }
+    let found = rules(known).find_map(|rule| {
+        let door = door(known, rule)?;
+        door.session(known, rule).is_some().then_some((rule, door))
+    });
+    set_cookie(known, SESSION, "", 0);
+    let Some((rule, door)) = found else { return page(&OUT, "Sign in again", "/") };
+    // Right after a start the provider may not have answered yet.
+    door.has_answer().await;
+    let (back, provider) = (origin + &rule.back, door.source.provider().and_then(Result::ok));
+    match provider.and_then(|provider| provider.way_out(&rule.client, &back, SIGNED_OUT)) {
+        Some(address) => Next::Move(303, address.into_bytes()),
+        None => page(&OUT_HERE, "Sign in again", "/"),
+    }
 }
 
-/// The rules of this site whose provider sends people back to the path of this request.
-fn backs<'s>(known: &Known<'s>) -> Vec<&'s Arc<SignIn>> {
+fn page(page: &Page, link: &str, to: &str) -> Next<'static> {
+    Next::Say(page.0, "text/html", errors::signed_out(page.0, page.1, page.2, link, to))
+}
+
+/// The rules of this site.
+fn rules<'s>(known: &Known<'s>) -> impl Iterator<Item = &'s Arc<SignIn>> {
     let setup = known.setup;
-    let is_here = |rule: &&Arc<SignIn>| [known.asked_path(), known.path()].contains(&rule.back.as_bytes());
-    setup.live.sign_ins.sites.get(&known.site.area.number).into_iter().flatten().filter(is_here).collect()
+    setup.live.sign_ins.sites.get(&known.site.area.number).into_iter().flatten()
+}
+
+/// Those whose provider sends people back to the path of this request.
+fn backs<'s>(known: &Known<'s>) -> Vec<&'s Arc<SignIn>> {
+    rules(known).filter(|rule| [known.asked_path(), known.path()].contains(&rule.back.as_bytes())).collect()
 }
 
 /// The attempt that this answer of a provider belongs to, with its rule: the one whose cookies it can be read from.
@@ -494,6 +544,17 @@ impl Door {
     fn session(&self, known: &Known, rule: &SignIn) -> Option<Session> {
         let (seal, realm, now) = (self.seal.get()?, realm(known, rule), here().second());
         known.cookies(SESSION).find_map(|sealed| Session::from_text(&seal.open(Purpose::Session, &realm, sealed)?, now))
+    }
+
+    /// Waits for the first answer of the provider, 10 seconds at most.
+    async fn has_answer(&self) -> bool {
+        for _ in 0..200 {
+            if self.source.provider().is_some() {
+                return true;
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+        false
     }
 
     /// The address at the provider. A cookie remembers what was asked there and where the visitor wanted to go.

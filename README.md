@@ -153,7 +153,7 @@ All functions are part of the one program and need no additional module.
 | [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, updated automatically, own rules and exclusions in SecRule, the language of the rule set, detection mode |
 | [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, quantum-safe key exchange (X25519MLKEM768) |
 | [Response cache](docs/cache.md) | One request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
-| [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, names and passwords from a file, JSON Web Tokens with the keys of Keycloak, Entra ID or any other OpenID Connect issuer, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
+| [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, names and passwords from a file, [One-Line Sign-On](docs/access.md#one-line-sign-on) with Keycloak, Entra ID, Google or any other OpenID Connect provider, JSON Web Tokens with the keys of the same providers, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
 | [Applications](docs/applications.md) | HTTP, HTTPS with certificate verification, WebSocket, [gRPC](docs/applications.md#grpc), [PHP-FPM and FastCGI](docs/php.md), [a copy of each request](docs/copy.md) for a test system |
 | [Delivery](docs/compression.md) | HTTP/1.1, HTTP/2 and HTTP/3, Zstandard, Brotli and gzip, [prioritised delivery and 103 Early Hints](docs/order.md) |
 | [TCP and TLS forwarding](docs/tcp.md) | Databases, mail and other protocols, by port or by server name |
@@ -168,7 +168,7 @@ All functions are part of the one program and need no additional module.
 | Post-quantum key exchange | **Yes** | Partial | Yes | Partial | Partial | Partial |
 | Certificates issued and renewed automatically | **Yes** | Yes | Yes | Yes | Partial | Partial |
 | Validation of JSON Web Tokens | **Yes** | Yes | No | Partial | Paid | Yes |
-| Single sign-on with OpenID Connect | Partial | Paid | Partial | Partial | Partial | Yes |
+| Single sign-on with OpenID Connect | **Yes** | Paid | Partial | Partial | Partial | Yes |
 | Active health checks | **Yes** | Yes | Yes | Paid | Paid | Yes |
 | Request queue when all servers are busy | **Yes** | Yes | Partial | Paid | Paid | Yes |
 | Sticky sessions | **Yes** | Yes | Yes | Yes | Yes | Yes |
@@ -227,7 +227,7 @@ the server changes.
 | | |
 | --- | --- |
 | Version | 0.0.1, built from source |
-| Tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 700 tests of its own |
+| Tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 900 tests of its own |
 | Independent audit | Not carried out yet |
 | Compatibility | [What stays the same within version 1](docs/compatibility.md) and which versions receive fixes |
 | Known limits | [What version 1 does not do](docs/limits.md), and what to use instead |
@@ -236,7 +236,6 @@ the server changes.
 
 In development:
 
-- Single sign-on with OpenID Connect, without an external service
 - Rate limits and cache purging across several servers
 - Import of Caddy and HAProxy configurations
 - Stable release with binary packages

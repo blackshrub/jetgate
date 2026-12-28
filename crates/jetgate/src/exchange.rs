@@ -771,6 +771,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             },
             Next::Wait(rule) => Box::pin(crate::signin::wait(&mut plan.known, rule)).await,
             Next::Back => Box::pin(crate::signin::come_back(&mut plan.known)).await,
+            Next::Out => Box::pin(crate::signin::sign_out(&mut plan.known)).await,
             Next::Check(login) => {
                 Box::pin(login::check(&mut plan.known, login)).await;
                 route::come_in(&mut plan.known)

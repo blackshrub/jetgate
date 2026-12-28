@@ -1,6 +1,6 @@
 //! What a provider says about itself (OpenID Connect Discovery 1.0, 3).
 
-use crate::encode::printable;
+use crate::encode::{printable, with_fields};
 use tokens::{issuer::is_safe, json::Value};
 
 /// The addresses, by the names that they have in the description.
@@ -49,6 +49,13 @@ impl Provider {
             is_secret_in_body: takes("client_secret_post") && !takes("client_secret_basic"),
         })
     }
+
+    /// Where somebody signs out at the provider, which then sends them to `back` with this `state` (OpenID Connect RP-Initiated Logout
+    /// 1.0, 2). Not every provider has such a place.
+    pub fn way_out(&self, client: &str, back: &str, state: &str) -> Option<String> {
+        let more = [("client_id", client), ("post_logout_redirect_uri", back), ("state", state)];
+        self.end_session_endpoint.as_deref().map(|endpoint| with_fields(endpoint, &more))
+    }
 }
 
 #[cfg(test)]
@@ -77,6 +84,15 @@ mod tests {
         assert_eq!(read(r#","end_session_endpoint":"https://id.test/out""#, "").unwrap().end_session_endpoint, None);
         let local = "http://localhost:8080/token";
         assert_eq!(read("https://id.test/token", local).unwrap().token_endpoint, local);
+    }
+
+    #[test]
+    fn the_way_out_says_where_to_come_back() {
+        let out = |from: &str, to: &str| read(from, to).unwrap().way_out("shop & co", "https://shop.test/back", "done");
+        let more = "client_id=shop%20%26%20co&post_logout_redirect_uri=https%3A%2F%2Fshop.test%2Fback&state=done";
+        assert_eq!(out("", ""), Some(format!("https://id.test/out?{more}")));
+        assert_eq!(out("id.test/out", "id.test/out?realm=a"), Some(format!("https://id.test/out?realm=a&{more}")));
+        assert_eq!(out(r#","end_session_endpoint":"https://id.test/out""#, ""), None);
     }
 
     #[test]

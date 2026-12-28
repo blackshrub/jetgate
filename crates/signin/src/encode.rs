@@ -69,6 +69,16 @@ pub fn fields(fields: &[(&str, &str)]) -> String {
     fields.iter().map(|(name, value)| format!("{name}={}", percent(value))).collect::<Vec<_>>().join("&")
 }
 
+/// An address with more fields at its end. It may have some of its own.
+pub fn with_fields(address: &str, more: &[(&str, &str)]) -> String {
+    let joint = match address.split_once('?') {
+        None => "?",
+        Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
+        Some(_) => "&",
+    };
+    format!("{address}{joint}{}", fields(more))
+}
+
 /// A text with words of somebody else in it, for one line of the log: at most 200 signs, all of them printable.
 pub fn printable(text: &str) -> String {
     text.chars().take(200).map(|sign| if sign == ' ' || sign.is_ascii_graphic() { sign } else { '?' }).collect()

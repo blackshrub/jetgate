@@ -1,7 +1,8 @@
 # Access control
 
-Access rules determine which clients can open a site or a path. They evaluate the client address, a name and a password, an external login
-service, the request method or a signature in the link. Without such rules, a site is open to all clients.
+Access rules determine which clients can open a site or a path. They evaluate the client address, a name and a password, the login at an
+identity provider, an external login service, the request method or a signature in the link. Without such rules, a site is open to all
+clients.
 
 Rules of a site apply to all of its paths. The block of a path can replace them.
 
@@ -246,6 +247,89 @@ app.example.com {
 - **Algorithms:** RS256, PS256, ES256 and HS256, each also with 384 and 512, and EdDSA. The key determines which algorithms are accepted.
 - **Order of checks:** address rules are evaluated first, then the password, the token, and the external authentication service.
 - **Cache:** with [`cache`](cache.md), a page is stored only if the key of the cache contains a claim, such as `{token.sub}`.
+
+## One-Line Sign-On
+
+One line restricts a site to people who sign in with an identity provider such as Keycloak, Microsoft Entra ID or Google. jetgate performs
+the login with OpenID Connect itself. No additional service is required, and the application needs no login of its own:
+
+```jetgate
+app.example.com {
+  login with https://accounts.example.com { client my-shop; secret file /etc/jetgate/shop.secret; for groups staff admin }
+  app 127.0.0.1:3000
+  app-header X-User {login.email}
+}
+```
+
+A browser without a session is sent to the provider and returns to the requested page after the login. Other requests without a session,
+for example those of a script, receive status 401.
+
+### Setup
+
+1. Register a web application at the provider. The return address (redirect URI) is `https://app.example.com/.jetgate/login`.
+2. Save the client secret that you receive in a file of its own:
+
+   ```sh
+   umask 077
+   cat > /etc/jetgate/shop.secret
+   ```
+
+3. Add the line `login with` with the address of the provider and the client ID. The address is the same as for
+   [JSON Web Tokens](#json-web-tokens). jetgate obtains everything else from the OpenID configuration of the provider.
+
+| Setting | Meaning | Default |
+| --- | --- | --- |
+| `client my-shop` | The client ID from the provider. | required |
+| `secret file PATH` | The file with the client secret. | none, for a client without a secret |
+| `for groups staff admin` | A claim and its accepted values, one of which is sufficient. If there are several lines, all of them have to be met. | all accounts of the provider |
+| `scope email profile` | The information that is requested in addition to `openid`. | `openid` |
+| `keep 12h` | The duration of a session. | 12 hours |
+| `back /.jetgate/login` | The path of the return address. | `/.jetgate/login` |
+| `key file PATH` | The key of the sessions, if several servers share them. | a key that jetgate creates once |
+
+**Without `for`, every account of the provider is admitted.** For a public provider such as Google, this means every person with a Google
+account. `for hd example.com` restricts the access to the accounts of your own organization at Google.
+
+`login with` can also protect a part of a site. `login off` exempts a path:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+
+  /admin/* {
+    login with https://accounts.example.com { client my-shop; secret file /etc/jetgate/shop.secret }
+  }
+  /admin/health login off
+}
+```
+
+### Signing out
+
+A link to `/.jetgate/logout` ends the session. jetgate then forwards the browser to the provider, which ends its own session as well if it
+supports this ([RP-Initiated Logout](https://openid.net/specs/openid-connect-rpinitiated-1_0.html)):
+
+```html
+<form method="post" action="/.jetgate/logout"><button>Sign out</button></form>
+```
+
+Some providers keep a separate list of permitted addresses for this purpose. Enter the same return address there. If another website links
+to this path, the visitor is asked before the session ends.
+
+### Properties
+
+- **User data:** `{login.email}` and `{login.sub}` contain claims about the user and are available in headers, conditions and logs. A
+  header that is set with `app-header` replaces the header of the same name that the client has sent.
+- **Session:** it is stored in an encrypted cookie that scripts cannot read and that is sent only over HTTPS. The server stores no
+  sessions, so they remain valid after a restart. The application never receives this cookie.
+- **Validity:** a session remains valid until its time has expired, even if the account is closed at the provider in the meantime. Choose
+  a shorter time with `keep` for sensitive applications.
+- **Several lines:** lines of a site with the same provider and the same client share one session. It ends after the shortest `keep`.
+- **Security:** the login uses the authorization code flow with PKCE ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636)). The signature,
+  the recipient and the validity of each token are verified. A login that is not completed within 10 minutes has to be repeated.
+- **Unavailable provider:** people who have signed in are not affected. All others see a page that asks them to try again.
+- **Cache:** with [`cache`](cache.md), a page is stored only if the key of the cache contains a claim, such as `{login.email}`.
+- **Several servers:** create a file with `openssl rand -hex 32 > /etc/jetgate/sessions.key`, copy it to all servers and name it with
+  `key file`. A session then applies to all of them.
 
 ## Combining address rules and authentication
 

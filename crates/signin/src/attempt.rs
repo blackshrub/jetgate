@@ -2,7 +2,7 @@
 
 use crate::{
     Provider,
-    encode::{base64url, fields},
+    encode::{base64url, with_fields},
 };
 use aws_lc_rs::digest::{SHA256, digest};
 
@@ -34,23 +34,19 @@ impl Attempt {
     /// Where the visitor signs in (OpenID Connect Core 1.0, 3.1.2.1). `back` is the address here to which the provider leads back.
     pub fn address(&self, provider: &Provider, client: &str, back: &str, scope: &str) -> String {
         let challenge = base64url(digest(&SHA256, self.verifier.as_bytes()).as_ref());
-        let endpoint = &provider.authorization_endpoint;
-        let joint = match endpoint.split_once('?') {
-            None => "?",
-            Some((_, query)) if query.is_empty() || query.ends_with('&') => "",
-            Some(_) => "&",
-        };
-        let query = fields(&[
-            ("response_type", "code"),
-            ("client_id", client),
-            ("redirect_uri", back),
-            ("scope", scope),
-            ("state", &self.state),
-            ("nonce", &self.nonce),
-            ("code_challenge", &challenge),
-            ("code_challenge_method", "S256"),
-        ]);
-        format!("{endpoint}{joint}{query}")
+        with_fields(
+            &provider.authorization_endpoint,
+            &[
+                ("response_type", "code"),
+                ("client_id", client),
+                ("redirect_uri", back),
+                ("scope", scope),
+                ("state", &self.state),
+                ("nonce", &self.nonce),
+                ("code_challenge", &challenge),
+                ("code_challenge_method", "S256"),
+            ],
+        )
     }
 
     /// The text for the cookie, to be sealed.
