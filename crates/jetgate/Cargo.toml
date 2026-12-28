@@ -9,6 +9,7 @@ rust-version.workspace = true
 aws-lc-rs = { version = "1", default-features = false }
 cache = { path = "../cache" }
 certificates = { path = "../certificates" }
+cluster = { path = "../cluster" }
 compress = { path = "../compress" }
 config = { path = "../config" }
 fastcgi = { path = "../fastcgi" }

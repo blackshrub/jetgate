@@ -1,8 +1,9 @@
-//! Takes pages out of the caches: for a request that names one, and for `jetgate purge`.
-use super::cached::{address, key, store};
-use crate::{known::Known, route::Next};
+//! Takes pages out of the caches: for a request that names one, and for `jetgate purge`. The other servers of a cluster do the same.
+use super::cached::{address, key};
+use crate::{known::Known, mates, route::Next, setup::Live};
 use cache::Store;
 use config::model::{Purge, TakeOut};
+use std::slice;
 
 /// A page is kept under the method and the scheme of the visitors who want it, and not of the one who wants it gone.
 const VISITORS: [(&[u8], bool); 4] = [(b"GET", true), (b"GET", false), (b"HEAD", true), (b"HEAD", false)];
@@ -30,14 +31,16 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
         }
     }
     known.stands_for = None;
-    let own = store(known);
+    let live: &Live = &known.setup.live;
+    let own = known.setup.ready(known.area).cache.as_ref().map(|(number, _)| *number);
+    let from_own = |key: &[u8], is_beginning| own.map_or(0, |store| everywhere(live, Some(store), key, is_beginning));
     let count = |key: &Vec<u8>| {
-        let Some(end) = key.iter().rposition(|&c| c == b'*').filter(|_| is_many) else { return own.map_or(0, |store| store.purge(key)) };
+        let Some(end) = key.iter().rposition(|&c| c == b'*').filter(|_| is_many) else { return from_own(key, false) };
         if known.area.settings.cache.key.is_some() {
-            return own.map_or(0, |store| store.purge_beginning(&key[..end]));
+            return from_own(&key[..end], true);
         }
         // Other blocks of the site may keep theirs somewhere else.
-        known.setup.live.stores.iter().map(|store| store.purge_beginning(&key[..end])).sum()
+        everywhere(live, None, &key[..end], true)
     };
     let count = keys.iter().map(count).sum();
     // A condition says nothing about how it went, as in NGINX Plus.
@@ -46,8 +49,7 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
 
 /// Answers a request to a block that takes pages out.
 pub fn take_out<'s>(known: &Known<'s>, what: &TakeOut) -> Next<'s> {
-    let (store, _) = known.setup.store(what.store);
-    told(out_of(store, &known.filled(&what.key)), what.missing)
+    told(out_of(&known.setup.live, Some(what.store), &known.filled(&what.key)), what.missing)
 }
 
 fn told<'s>(count: usize, missing: u16) -> Next<'s> {
@@ -63,35 +65,52 @@ fn said(count: usize) -> String {
 }
 
 /// Takes the page with this key out, or with a star at its end all whose keys begin so.
-fn out_of(store: &Store, key: &[u8]) -> usize {
+fn out_of(live: &Live, store: Option<usize>, key: &[u8]) -> usize {
     if let Some(beginning) = key.strip_suffix(b"*") {
-        return store.purge_beginning(beginning);
+        return everywhere(live, store, beginning, true);
     }
-    match store.purge(key) {
-        // The keys that this server makes have more lines, which say who has made the page.
-        0 => store.purge_beginning(&[key, b"\n"].concat()),
-        count => count,
+    let count = everywhere(live, store, key, false);
+    if count > 0 && store.is_some() {
+        return count;
     }
+    // The keys that this server makes have more lines, which say who has made the page.
+    count + everywhere(live, store, &[key, b"\n"].concat(), true)
+}
+
+/// Takes them out of the store with this number, or out of all without one, and has the other servers of the cluster do the same.
+fn everywhere(live: &Live, store: Option<usize>, key: &[u8], is_beginning: bool) -> usize {
+    mates::tell(live, store, key, is_beginning);
+    let stores = store.map_or(&live.stores[..], |number| slice::from_ref(&live.stores[number]));
+    stores.iter().map(|store| take(store, key, is_beginning)).sum()
+}
+
+/// Takes the page with this key out of one store, or all whose keys begin like it.
+pub fn take(store: &Store, key: &[u8], is_beginning: bool) -> usize {
+    if is_beginning { store.purge_beginning(key) } else { store.purge(key) }
 }
 
 /// Takes out what somebody has named on the command line: an address, or the key of a page.
-pub fn by_name(stores: &[Store], name: &str) -> String {
+pub fn by_name(live: &Live, name: &str) -> String {
     let names = match name.split_once("://") {
         Some((scheme @ ("http" | "https"), rest)) => vec![written(scheme, rest)],
         _ => vec![name.to_owned(), written("https", name), written("http", name)],
     };
-    let count = names.iter().flat_map(|name| stores.iter().map(|store| out_of(store, name.as_bytes()))).sum();
-    if name == "*" && count == 0 {
-        return "The cache is empty already.\n".to_owned();
+    let count = names.iter().map(|name| out_of(live, None, name.as_bytes())).sum();
+    let mut answer = if name == "*" && count == 0 {
+        "The cache is empty already.\n".to_owned()
+    } else if count > 0 || name.ends_with('*') {
+        said(count)
+    } else {
+        format!(
+            "{}Each address stands for itself, with the query behind it. For all that begin alike, put a star at the end: \
+             jetgate purge 'https://example.org/news/*'\n",
+            said(0)
+        )
+    };
+    if live.mates.is_some() {
+        answer.push_str("The other servers of the cluster are told as well.\n");
     }
-    if count > 0 || name.ends_with('*') {
-        return said(count);
-    }
-    format!(
-        "{}Each address stands for itself, with the query behind it. For all that begin alike, put a star at the end: \
-         jetgate purge 'https://example.org/news/*'\n",
-        said(0)
-    )
+    answer
 }
 
 /// An address as it stands in a key.

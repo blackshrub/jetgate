@@ -14,6 +14,7 @@ use crate::{
     links::Rule,
     log::{self, Log},
     login::{self, Books},
+    mates::{self, Mates},
     memory,
     numbers::{OfSite, OfStream},
     runtime::{here, sleep},
@@ -67,6 +68,8 @@ pub struct Live {
     /// By the number of the block.
     ready: Vec<Ready>,
     pub counters: Vec<Arc<Counter>>,
+    /// The servers of the cluster, which share their limits.
+    pub mates: Option<Arc<Mates>>,
     pub logs: Vec<Log>,
     /// Those of each stream, as places in `logs`.
     pub stream_logs: Vec<Vec<usize>>,
@@ -497,9 +500,18 @@ impl Live {
             names = config.sites.iter().map(|site| name_of(site).to_owned()).collect::<BTreeSet<_>>().into_iter().collect();
             config.sites.iter().for_each(|site| ready[site.area.number].counted = names.iter().position(|name| name == name_of(site)));
         }
+        let mates = config.cluster.as_ref().map(|line| Mates::new(line, base, place, before.and_then(|before| before.mates.as_ref())));
+        let mates = mates.transpose()?;
+        // With another key every visitor has another number, and what was counted under the old one says nothing.
+        let same_key = before.filter(|before| mates::have_same_key(before.mates.as_ref(), mates.as_ref()));
         let counters = config.counters.iter().enumerate().map(|(number, counter)| {
+            let before = if counter.rate == 0 { before } else { same_key };
             let same = before.and_then(|before| Some(before.counters[same_counter(&config, number, &before.config)?].clone()));
-            same.unwrap_or_else(|| Arc::new(Counter::new(counter.rate)))
+            let new = || match &mates {
+                Some(mates) if counter.rate > 0 => Counter::shared(counter.rate, mates.secret),
+                _ => Counter::new(counter.rate),
+            };
+            same.unwrap_or_else(|| Arc::new(new()))
         });
         let stores = config.caches.iter().map(|store| {
             let same = before.and_then(|before| Some(&before.stores[before.config.caches.iter().position(|old| old.name == store.name)?]));
@@ -550,6 +562,7 @@ impl Live {
             owasp,
             ready,
             counters,
+            mates,
             logs,
             stream_logs,
             lookup,

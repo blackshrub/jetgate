@@ -1,0 +1,193 @@
+//! The messages and their short binary form: a byte for the kind, then the numbers with the highest byte first.
+
+use crate::ROOM;
+
+const USED: u8 = 1;
+const PROOF: u8 = 2;
+const PURGE: u8 = 3;
+const HEARD: u8 = 4;
+const ALIVE: u8 = 5;
+const BYE: u8 = 6;
+
+/// The hash of a key and its count.
+const KEY: usize = 8 + 4;
+/// So many keys fit into one message, beside its kind and the counter.
+const KEYS: usize = (ROOM - 1 - 8) / KEY;
+/// So long may the key of a purge be, beside the kind, the number, the cache and `is_beginning`.
+pub const LONGEST_KEY: usize = ROOM - 1 - 8 - 8 - 1;
+/// The same for the answer to an issuer.
+const LONGEST_ANSWER: usize = ROOM - 1 - 8;
+/// Stands for all caches in a [`Message::Purge`].
+pub const EVERY_STORE: u64 = 0;
+
+/// What one server tells the others.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// How often each key was let in since the last time. A key is named by its hash, see [`crate::Secret::hash_of`].
+    Used { counter: u64, keys: Vec<(u64, u32)> },
+    /// Whoever issues certificates may ask any of the servers for this answer, because they share their names.
+    Proof { number: u64, answer: String },
+    /// The page with this key leaves the cache, or every page whose key begins like it. `store` is the hash of the name of the cache, or
+    /// [`EVERY_STORE`].
+    Purge { number: u64, store: u64, key: Vec<u8>, is_beginning: bool },
+    /// The answer to the `Proof` or the `Purge` with this number.
+    Heard { number: u64 },
+    /// The sender has been running since this time.
+    Alive { since_ms: u64 },
+    /// The sender ends, and whoever hears this has everything that it had to say.
+    Bye,
+}
+
+impl Message {
+    /// The number that the answer names, for a message that wants one.
+    pub(crate) fn number(&self) -> Option<u64> {
+        match self {
+            Self::Proof { number, .. } | Self::Purge { number, .. } => Some(*number),
+            Self::Used { .. } | Self::Heard { .. } | Self::Alive { .. } | Self::Bye => None,
+        }
+    }
+
+    /// The texts to seal: one, several for a long list of keys, none for an empty one.
+    pub(crate) fn write(&self) -> Result<Vec<Vec<u8>>, String> {
+        let text = match self {
+            Self::Used { counter, keys } => {
+                let write = |keys: &[(u64, u32)]| {
+                    let mut text = begin(USED, &[*counter]);
+                    for (hash, count) in keys {
+                        text.extend(hash.to_be_bytes());
+                        text.extend(count.to_be_bytes());
+                    }
+                    text
+                };
+                return Ok(keys.chunks(KEYS).map(write).collect());
+            }
+            Self::Proof { number, answer } => {
+                if answer.len() > LONGEST_ANSWER {
+                    return Err(format!("The answer for the issuer has {} bytes, and {LONGEST_ANSWER} fit into a message.", answer.len()));
+                }
+                [begin(PROOF, &[*number]), answer.as_bytes().to_vec()].concat()
+            }
+            Self::Purge { number, store, key, is_beginning } => {
+                if key.len() > LONGEST_KEY {
+                    return Err(format!(
+                        "In a cluster the key of a purge may have {LONGEST_KEY} bytes, and this one has {}. \
+                         Purge all pages whose keys begin like it instead.",
+                        key.len()
+                    ));
+                }
+                let mut text = begin(PURGE, &[*number, *store]);
+                text.push(u8::from(*is_beginning));
+                text.extend(key);
+                text
+            }
+            Self::Heard { number } => begin(HEARD, &[*number]),
+            Self::Alive { since_ms } => begin(ALIVE, &[*since_ms]),
+            Self::Bye => begin(BYE, &[]),
+        };
+        Ok(vec![text])
+    }
+
+    /// Reads one of these texts, and nothing that [`Message::write`] would not have written.
+    pub(crate) fn read(text: &[u8]) -> Option<Self> {
+        let text = &mut &text[..];
+        let [kind] = take::<1>(text)?;
+        let message = match kind {
+            USED => {
+                let counter = number(text)?;
+                let (keys, []) = std::mem::take(text).as_chunks::<KEY>() else { return None };
+                if keys.is_empty() {
+                    return None;
+                }
+                let read = |key: &[u8; KEY]| {
+                    let key = &mut &key[..];
+                    Some((number(key)?, take(key).map(u32::from_be_bytes)?))
+                };
+                Self::Used { counter, keys: keys.iter().map(read).collect::<Option<_>>()? }
+            }
+            PROOF => Self::Proof { number: number(text)?, answer: String::from_utf8(std::mem::take(text).to_vec()).ok()? },
+            PURGE => {
+                let (number, store) = (number(text)?, number(text)?);
+                let is_beginning = match take::<1>(text)? {
+                    [0] => false,
+                    [1] => true,
+                    _ => return None,
+                };
+                Self::Purge { number, store, key: std::mem::take(text).to_vec(), is_beginning }
+            }
+            HEARD => Self::Heard { number: number(text)? },
+            ALIVE => Self::Alive { since_ms: number(text)? },
+            BYE => Self::Bye,
+            _ => return None,
+        };
+        text.is_empty().then_some(message)
+    }
+}
+
+fn begin(kind: u8, numbers: &[u64]) -> Vec<u8> {
+    let mut text = vec![kind];
+    text.extend(numbers.iter().flat_map(|number| number.to_be_bytes()));
+    text
+}
+
+/// The next bytes, if there are as many.
+pub(crate) fn take<const N: usize>(bytes: &mut &[u8]) -> Option<[u8; N]> {
+    let (first, rest) = bytes.split_first_chunk()?;
+    *bytes = rest;
+    Some(*first)
+}
+
+fn number(bytes: &mut &[u8]) -> Option<u64> {
+    take(bytes).map(u64::from_be_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::Random;
+
+    #[test]
+    fn a_long_list_of_keys_becomes_several_messages() {
+        let all: Vec<(u64, u32)> = (0..1000).map(|key| (u64::MAX - key, key as u32)).collect();
+        let used = |keys: &[(u64, u32)]| Message::Used { counter: 5, keys: keys.to_vec() };
+        let texts = used(&all).write().unwrap();
+        assert_eq!(texts.len(), 11);
+        for (text, keys) in texts.iter().zip(all.chunks(KEYS)) {
+            assert!(text.len() <= ROOM);
+            assert_eq!(Message::read(text), Some(used(keys)));
+        }
+        assert!(texts[0].len() + KEY > ROOM, "one more key would have fitted");
+        assert!(used(&[]).write().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_purge_has_to_fit_into_one_message() {
+        let purge = |length| Message::Purge { number: 1, store: 2, key: vec![b'/'; length], is_beginning: false }.write();
+        assert_eq!(purge(LONGEST_KEY).unwrap()[0].len(), ROOM);
+        assert_eq!(
+            purge(LONGEST_KEY + 1).unwrap_err(),
+            "In a cluster the key of a purge may have 1129 bytes, and this one has 1130. \
+             Purge all pages whose keys begin like it instead."
+        );
+    }
+
+    #[test]
+    fn no_reader_stumbles_over_random_bytes() {
+        let mut random = Random(2);
+        let mut read = [0; 8];
+        for round in 0..100_000 {
+            // Few bits make small numbers and valid names, so that the readers come further than the first field.
+            let few = [0xff, 0x7f, 0x01][round % 3];
+            let mut text = vec![0];
+            text.extend(random.bytes([40, ROOM - 1][round % 2]).iter().map(|byte| byte & few));
+            for kind in 0..8 {
+                text[0] = kind;
+                if let Some(message) = Message::read(&text) {
+                    assert_eq!(message.write().unwrap(), [&text[..]]);
+                    read[usize::from(kind)] += 1;
+                }
+            }
+        }
+        assert!(read[1..7].iter().all(|&times| times > 500), "{read:?}");
+        assert_eq!((read[0], read[7], Message::read(&[])), (0, 0, None));
+    }
+}

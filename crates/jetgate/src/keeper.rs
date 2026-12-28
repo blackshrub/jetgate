@@ -15,7 +15,7 @@ use crate::{
     handover::{self, Gift, Line, Older, Program},
     issuers,
     log::{self, Log},
-    memory, net, numbers,
+    mates, memory, net, numbers,
     rights::Rights,
     rules::{self, Wish},
     say,
@@ -139,6 +139,7 @@ struct Keeper {
     certificates: Option<certificates::Running>,
     issuers: Option<certificates::Running>,
     rules: Option<certificates::Running>,
+    mates: Option<mates::Running>,
     files: certificates::Files,
     signals: Signals,
     control: Option<Control>,
@@ -180,6 +181,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let cores = net::cores();
     let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
     live.ports.notes.iter().for_each(|note| say::warning!("{note}"));
+    mates::find(&live).unwrap_or_else(|why| fail(why));
     // A folder that somebody only wants to see is often one that nobody else may read.
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };
     complain(rights.as_ref(), &live, &base).iter().for_each(|text| say::warning!("{text}"));
@@ -207,6 +209,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let certificates = certificates::start(live.clone(), &base, None);
     let issuers = issuers::start(&live, None);
     let rules = rules::start(&live, None);
+    let mates = mates::start(&live, None);
     let files = certificates::Files::new(&live, &base);
     let (is_ready, all_ready) = mpsc::channel::<()>();
     for number in 0..workers {
@@ -267,6 +270,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         certificates,
         issuers,
         rules,
+        mates,
         files,
         signals,
         control: control.ok(),
@@ -493,7 +497,7 @@ impl Keeper {
                 return self.ending.iter_mut().for_each(|ending| ending.calls.extend(call.take()));
             }
             word => match word.split_once(' ') {
-                Some(("purge", page)) => Ok(purge::by_name(&self.live.stores, page.trim())),
+                Some(("purge", page)) => Ok(purge::by_name(&self.live, page.trim())),
                 Some(("pause", address)) => self.pause(address, false),
                 Some(("pause-anyway", address)) => self.pause(address, true),
                 Some(("resume", address)) => self.resume(address),
@@ -595,6 +599,7 @@ impl Keeper {
     /// From now on this holds. Returns what held until now, and whether all workers have heard of it. If something cannot be opened,
     /// everything stays as it was.
     fn take_over(&mut self, mut live: Live, base: PathBuf, said: &mut String) -> Result<(Arc<Live>, bool), String> {
+        mates::find(&live).map_err(|why| format!("{why}\nThe server goes on as before.\n"))?;
         let workers = self.shared.loads.len();
         let ears = self
             .doors
@@ -610,6 +615,7 @@ impl Keeper {
         self.certificates = certificates::start(live.clone(), &base, self.certificates.take());
         self.issuers = issuers::start(&live, self.issuers.take());
         self.rules = rules::start(&live, self.rules.take());
+        self.mates = mates::start(&live, self.mates.take());
         self.files = certificates::Files::new(&live, &base);
         let is_heard = self.shared.change(&live, ears);
         let old = mem::replace(&mut self.live, live);
@@ -793,6 +799,7 @@ impl Keeper {
             self.doors.close()
         }
         self.certificates.iter().chain(&self.issuers).chain(&self.rules).for_each(certificates::Running::stop);
+        self.mates.iter().for_each(mates::Running::stop);
         if is_soon {
             self.tell_older("stop");
         }
@@ -805,6 +812,7 @@ impl Keeper {
     }
 
     fn finish(&mut self) -> ! {
+        self.mates.take().into_iter().for_each(mates::Running::part);
         self.shared.write_logs();
         self.remove_number();
         for call in self.ending.iter_mut().flat_map(|ending| mem::take(&mut ending.calls)) {

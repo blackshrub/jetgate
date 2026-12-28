@@ -77,6 +77,9 @@ groups:
         for: 3d
       - alert: FaultOfJetgate
         expr: increase(jetgate_faults_total[1h]) > 0
+      - alert: ClusterMemberSilent
+        expr: jetgate_cluster_member_up == 0
+        for: 1m
 ```
 
 ## Reference
@@ -106,6 +109,9 @@ groups:
 | `jetgate_rules_trial_refusals` | gauge | | Requests that only the rules on trial would have refused, since the trial began. |
 | `jetgate_rules_asked_timestamp_seconds` | gauge | | Time of the last query for newer OWASP rules, in seconds since 1970. |
 | `jetgate_rules_trouble` | gauge | | 1 if the last query for newer OWASP rules failed. The log states the reason. |
+| `jetgate_cluster_member_up` | gauge | `member` | 1 if another server of the cluster was heard within the last 5 seconds, otherwise 0. |
+| `jetgate_cluster_messages_refused_total` | counter | | Messages that were not accepted, because the sender has another key, another time or no place in the cluster. |
+| `jetgate_cluster_purges_lost_total` | counter | | Purges that did not reach every server of the cluster, because more than 10,000 were waiting. |
 | `jetgate_stream_connections` | gauge | `site` | Open connections of tcp:// and tls:// services. |
 | `jetgate_stream_connections_total` | counter | `site`, `end` | Closed connections of tcp:// and tls:// services, by the way they ended. |
 | `jetgate_stream_received_bytes_total` | counter | `site` | Bytes forwarded from clients to the applications of tcp:// and tls:// services. |

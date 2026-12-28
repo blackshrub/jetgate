@@ -14,7 +14,7 @@ use rustls::{
     sign::CertifiedKey,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     io, mem,
     net::{IpAddr, Shutdown, TcpStream},
     path::PathBuf,
@@ -64,7 +64,12 @@ pub struct Answers {
 struct Waiting {
     tokens: HashMap<String, String>,
     names: HashMap<String, Arc<CertifiedKey>>,
+    /// Tokens and answers of other servers, the newest last.
+    lent: VecDeque<(String, String)>,
 }
+
+/// So many answers of other servers are kept. Nobody says when they are not needed any more.
+const MOST_LENT: usize = 1000;
 
 impl Answers {
     /// The whole answer to `/.well-known/acme-challenge/TOKEN` over HTTP.
@@ -72,7 +77,9 @@ impl Answers {
         if self.count.load(Ordering::Acquire) == 0 {
             return None;
         }
-        self.waiting.read().unwrap_or_else(PoisonError::into_inner).tokens.get(token).cloned()
+        let waiting = self.waiting.read().unwrap_or_else(PoisonError::into_inner);
+        let lent = || waiting.lent.iter().find(|(known, _)| known == token).map(|(_, answer)| answer);
+        waiting.tokens.get(token).or_else(lent).cloned()
     }
 
     /// The certificate for a handshake in which the client offers only the protocol `acme-tls/1`, by the name that it asks for.
@@ -86,7 +93,19 @@ impl Answers {
     fn change(&self, change: impl FnOnce(&mut Waiting)) {
         let mut waiting = self.waiting.write().unwrap_or_else(PoisonError::into_inner);
         change(&mut waiting);
-        self.count.store(waiting.tokens.len() + waiting.names.len(), Ordering::Release);
+        self.count.store(waiting.tokens.len() + waiting.names.len() + waiting.lent.len(), Ordering::Release);
+    }
+
+    /// Gives this answer too. Another server for the same names has ordered a certificate, and the issuer may ask here.
+    pub fn lend(&self, answer: &str) {
+        let Some((token, _)) = answer.split_once('.') else { return };
+        self.change(|waiting| {
+            waiting.lent.retain(|(known, _)| known != token);
+            waiting.lent.push_back((token.to_owned(), answer.to_owned()));
+            if waiting.lent.len() > MOST_LENT {
+                waiting.lent.pop_front();
+            }
+        });
     }
 
     fn add_token(&self, token: &str, answer: String) {
@@ -214,6 +233,8 @@ pub enum Event {
     Ready { names: Vec<String>, chain: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>, until: u64 },
     /// What is in use stays in use. `again` is the time of the next attempt. A start repeats it while the pause lasts.
     Failed { names: Vec<String>, why: String, again: u64 },
+    /// The issuer is about to ask for this answer. Other servers for the same names have to have it before the call returns.
+    Proof(String),
 }
 
 /// Seconds after the first failure, the second and so on. The last one repeats.
@@ -406,7 +427,7 @@ impl<'a> Task<'a> {
             task.held.as_ref().is_some_and(|held| held.lasts(now) && names.iter().all(|name| covers(&held.names, name)))
         };
         while !names.is_empty() && !(failed.is_some() && can_wait(self, &names)) {
-            match self.order(&names, accounts, answers, now) {
+            match self.order(&names, accounts, answers, now, &mut |answer| tell(Event::Proof(answer))) {
                 Ok((certificate, issued)) => {
                     let saved = store::save(&settings.folder, &self.entry, &issued);
                     tell(ready(&certificate, &issued));
@@ -490,14 +511,21 @@ impl<'a> Task<'a> {
     }
 
     /// One order. After a failure the test server of the issuer has to agree first, so the limits of the real one are not used up.
-    fn order(&self, names: &[String], accounts: &mut Accounts, answers: &Answers, now: u64) -> Result<(Certificate, Issued), Problem> {
+    fn order(
+        &self,
+        names: &[String],
+        accounts: &mut Accounts,
+        answers: &Answers,
+        now: u64,
+        tell: &mut dyn FnMut(String),
+    ) -> Result<(Certificate, Issued), Problem> {
         let (issuer, profile) = (&self.wanted.issuer, self.wanted.profile.as_deref());
         if let Some(staging) = issuer.staging.clone().filter(|_| self.tries.failures > 0) {
             let staging = Issuer { directory: staging, staging: None, binding: None, ..issuer.clone() };
-            accounts.get(&staging)?.order(names, profile, None, answers, now)?;
+            accounts.get(&staging)?.order(names, profile, None, answers, now, tell)?;
         }
         let replaces = self.held.as_ref().and_then(Certificate::id);
-        let issued = accounts.get(issuer)?.order(names, profile, replaces.as_deref(), answers, now)?;
+        let issued = accounts.get(issuer)?.order(names, profile, replaces.as_deref(), answers, now, tell)?;
         let certificate = issued.chain.first().and_then(|first| Certificate::read(first)).ok_or("The new certificate is broken.")?;
         Ok((certificate, issued))
     }
@@ -532,7 +560,7 @@ mod tests {
         fn failure(&self) -> (String, String, u64) {
             match self.events.recv_timeout(Duration::from_secs(60)).unwrap() {
                 Event::Failed { names, why, again } => (names.join(" "), why, again),
-                Event::Ready { names, .. } => panic!("a certificate for {names:?}"),
+                other => panic!("no failure: {other:?}"),
             }
         }
 
@@ -540,7 +568,7 @@ mod tests {
         fn ready(&self) -> u64 {
             match self.events.recv_timeout(Duration::from_secs(60)).unwrap() {
                 Event::Ready { until, .. } => until,
-                Event::Failed { names, why, .. } => panic!("no certificate for {names:?}: {why}"),
+                other => panic!("no certificate: {other:?}"),
             }
         }
 
@@ -751,6 +779,19 @@ mod tests {
         let run = start("b.example");
         thread::sleep(Duration::from_millis(500));
         stop(run);
+    }
+
+    #[test]
+    fn answers_for_other_servers_too() {
+        let answers = Answers::default();
+        answers.add_token("own", "own.thumb".to_owned());
+        ["other.thumb", "other.newer", "no dot"].iter().for_each(|answer| answers.lend(answer));
+        assert_eq!(answers.token("own").as_deref(), Some("own.thumb"));
+        assert_eq!((answers.token("other").as_deref(), answers.token("no dot")), (Some("other.newer"), None));
+        (0..MOST_LENT).for_each(|number| answers.lend(&format!("{number}.thumb")));
+        assert_eq!((answers.token("other"), answers.token("0").as_deref()), (None, Some("0.thumb")), "the oldest makes room");
+        answers.remove(&["own".to_owned(), "0".to_owned()], &[]);
+        assert_eq!((answers.token("own"), answers.token("0").as_deref()), (None, Some("0.thumb")), "only its own order is over");
     }
 
     #[test]

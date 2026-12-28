@@ -2080,3 +2080,101 @@ jetgate.conf:24:5: the session would travel in the open, because this website ha
 14 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== several servers as one
+cluster 10.0.0.1 {
+    key /etc/jetgate/cluster.key
+}
+cluster 10.0.0.1 server-2.example.com {
+    key /etc/jetgate/cluster.key
+}
+cluster 10.0.0.1 10.0.0.2 10.0.0.1 {
+    key /etc/jetgate/cluster.key
+}
+cluster ::1 ::2 ::3 ::4 ::5 ::6 ::7 ::8 ::9 ::10 ::11 ::12 ::13 ::14 ::15 ::16 ::17 ::18 ::19 ::20 ::21 ::22 ::23 ::24 ::25 ::26 ::27 ::28 ::29 ::30 ::31 ::32 ::33 ::34 ::35 ::36 ::37 ::38 ::39 ::40 ::41 ::42 ::43 ::44 ::45 ::46 ::47 ::48 ::49 ::50 ::51 ::52 ::53 ::54 ::55 ::56 ::57 ::58 ::59 ::60 ::61 ::62 ::63 ::64 ::65 {
+    key /etc/jetgate/cluster.key
+}
+cluster 10.0.0.1 10.0.0.2 {
+    port 7443
+}
+cluster 10.0.0.1 10.0.0.2 {
+    key
+}
+cluster 10.0.0.1 10.0.0.2 {
+    key /etc/jetgate/cluster.key
+    port 70000
+}
+cluster 10.0.0.1 10.0.0.2 {
+    key /etc/jetgate/cluster.key
+    prot 7443
+}
+cluster 10.0.0.1 10.0.0.2 {
+    key /etc/jetgate/cluster.key
+    10.0.0.3
+}
+cluster 10.0.0.1 10.0.0.2 {
+    key /etc/jetgate/cluster.key
+}
+cluster 10.0.0.1 10.0.0.2 {
+    key /etc/jetgate/cluster.key
+}
+example.com {
+    files /var/www
+}
+---
+jetgate.conf:1:1: a cluster has at least two servers, and this one is among them
+  1 | cluster 10.0.0.1 {
+    | ^^^^^^^
+  Write the addresses of all its servers: cluster 10.0.0.1 10.0.0.2 {
+
+jetgate.conf:4:18: "server-2.example.com" is not an address, and the servers of a cluster know each other only by address
+  4 | cluster 10.0.0.1 server-2.example.com {
+    |                  ^^^^^^^^^^^^^^^^^^^^
+  Write its address, such as 10.0.0.2. The port stands in the block.
+
+jetgate.conf:7:27: 10.0.0.1 stands here twice
+  7 | cluster 10.0.0.1 10.0.0.2 10.0.0.1 {
+    |                           ^^^^^^^^
+  Take one of them out, or write the address of the server that is missing.
+
+jetgate.conf:10:320: a cluster has at most 64 servers, and there are 65 here
+  10 | ::57 ::58 ::59 ::60 ::61 ::62 ::63 ::64 ::65 {
+     |                                         ^^^^
+  Make several clusters of them, each with a key of its own.
+
+jetgate.conf:13:1: a cluster needs a key, by which its servers know each other ("jetgate cluster-key" prints a new one)
+  13 | cluster 10.0.0.1 10.0.0.2 {
+     | ^^^^^^^
+  Add this into its block:
+     |     key /etc/jetgate/cluster.key
+
+jetgate.conf:17:5: "key" names the file with the key, which is the same on every server
+  17 |     key
+     |     ^^^
+  Write this instead:
+     |     key /etc/jetgate/cluster.key
+
+jetgate.conf:21:10: a port is a number from 1 to 65535
+  21 |     port 70000
+     |          ^^^^^
+  Write this instead:
+     |     port 7443
+
+jetgate.conf:25:5: "prot" says nothing about a cluster: its block has a key and a port
+  25 |     prot 7443
+     |     ^^^^
+  Write this instead:
+     |     port 7443
+
+jetgate.conf:29:5: "10.0.0.3" says nothing about a cluster: its block has a key and a port
+  29 |     10.0.0.3
+     |     ^^^^^^^^
+  Take this line out. The addresses of the servers stand before the block.
+
+jetgate.conf:34:1: there is a cluster already, and a server belongs to one only
+  34 | cluster 10.0.0.1 10.0.0.2 {
+     | ^^^^^^^
+  Write the addresses of all its servers into one line.
+
+10 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

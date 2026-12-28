@@ -255,6 +255,7 @@ impl Account {
         replaces: Option<&str>,
         answers: &Answers,
         now: u64,
+        tell: &mut dyn FnMut(String),
     ) -> Result<Issued, Problem> {
         let addresses = names.iter().any(|name| name.parse::<IpAddr>().is_ok());
         let short = addresses && self.directory.get("meta").get("profiles").get("shortlived") != &Value::Null;
@@ -283,7 +284,7 @@ impl Account {
             };
             let url = answer.location.ok_or_else(|| format!("{} gave no address for the order.", self.issuer))?;
             let order = Value::read(&answer.body).unwrap_or(Value::Null);
-            let mut refused = self.prove(&order, &over_tls, answers, now)?;
+            let mut refused = self.prove(&order, &over_tls, answers, now, tell)?;
             if refused.is_empty() {
                 return self.finish(&url, names);
             }
@@ -305,7 +306,14 @@ impl Account {
     }
 
     /// Shows the issuer that the names of the order lead to this server. Gives back those where it did not see it.
-    fn prove(&mut self, order: &Value, over_tls: &[Refused], answers: &Answers, now: u64) -> Result<Vec<Refused>, Problem> {
+    fn prove(
+        &mut self,
+        order: &Value,
+        over_tls: &[Refused],
+        answers: &Answers,
+        now: u64,
+        tell: &mut dyn FnMut(String),
+    ) -> Result<Vec<Refused>, Problem> {
         let thumb = base64url(digest(&SHA256, self.public().as_bytes()).as_ref());
         let mut proofs = Proofs { answers, tokens: Vec::new(), names: Vec::new() };
         let mut started = Vec::new();
@@ -328,7 +336,8 @@ impl Account {
             let authorization = format!("{token}.{thumb}");
             if challenge.get("type").text() == Some("http-01") {
                 proofs.tokens.push(token.to_string());
-                answers.add_token(token, authorization);
+                answers.add_token(token, authorization.clone());
+                tell(authorization);
             } else {
                 let key = Key::new()?;
                 let certificate = key.challenge(&name, &authorization, now)?;

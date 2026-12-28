@@ -307,6 +307,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("match", Site, "match like nginx", "Chooses among the blocks as nginx does."),
     // The server.
     ("workers", Top, "workers 8\nworkers auto", "How many cores to use."),
+    (
+        "cluster",
+        Top,
+        "cluster 10.0.0.1 10.0.0.2 { key /etc/jetgate/cluster.key }\ncluster 10.0.0.1 10.0.0.2 10.0.0.3 { key /etc/jetgate/cluster.key; port 7443 }",
+        "The addresses of several servers that share their limits and purges, with the same line on each of them. In its block, key names the \
+         file that only they have (\"jetgate cluster-key\" prints a new key), and port says where they hear each other over UDP: 7443 without it.",
+    ),
     ("user", Top, "user www-data", "Who the server becomes once it has opened its ports."),
     ("pid-file", Top, "pid-file /run/jetgate.pid", "Where scripts find the number of the process."),
     ("finish-within", Top, "finish-within 1h", "How long the last answers may take when the server ends or starts again."),

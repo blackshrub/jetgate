@@ -244,8 +244,10 @@ struct Server {
 }
 
 impl Server {
+    /// The proofs on the way are left out: here nobody else has to show them.
     fn next(&self) -> Event {
-        self.events.recv_timeout(Duration::from_secs(40)).expect("Nothing happened.")
+        let mut events = std::iter::repeat_with(|| self.events.recv_timeout(Duration::from_secs(40)).expect("Nothing happened."));
+        events.find(|event| !matches!(event, Event::Proof(_))).unwrap()
     }
 
     /// The names that failed, why, and when they are tried again.

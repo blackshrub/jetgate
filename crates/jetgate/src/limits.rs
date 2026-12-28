@@ -1,7 +1,9 @@
-//! Counts requests and connections, for all workers together.
+//! Counts requests and connections, for all workers together. The servers of a cluster count requests together as well.
+use cluster::Secret;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
+    mem,
     sync::{Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
@@ -11,22 +13,52 @@ const SHARDS: usize = 64;
 const MANY: usize = 2048;
 /// Whoever had many bad ends at once pays for all of them, but not longer than this many seconds.
 const LONGEST: u64 = 3600;
+/// This bit of [`Seen::fresh`] says that the key is on the list of its shard.
+const LISTED: u32 = 1 << 31;
 
-/// What is known about a key: when it was seen last, and how much over the rate it is, in thousandths of a request. Or how many
-/// connections it has.
+/// What is known about a key: when it was seen last, and how much of what it did is not forgiven yet, in thousandths of a request. Or how
+/// many connections it has.
 #[derive(Default)]
 struct Seen {
     last: u64,
     count: u64,
     /// So many hold a place until it is known how they end.
     open: u32,
+    /// So many were counted here, and the other servers have not heard of them yet.
+    fresh: u32,
+}
+
+impl Seen {
+    fn new(now: u64) -> Self {
+        Self { last: now, ..Self::default() }
+    }
+
+    /// One more for the other servers. True if the key has to go on the list: there are so many now, and it is not on it.
+    fn note(&mut self, least: u32) -> bool {
+        self.fresh = self.fresh.saturating_add(1);
+        let is_due = (least..LISTED).contains(&self.fresh);
+        if is_due {
+            self.fresh |= LISTED;
+        }
+        is_due
+    }
+}
+
+struct Shard {
+    seen: HashMap<u64, Seen>,
+    /// With more keys than this it is looked through.
+    many: usize,
+    /// The keys of which the other servers have to hear.
+    tell: Vec<u64>,
 }
 
 pub struct Counter {
-    shards: Vec<Mutex<(HashMap<u64, Seen>, usize)>>,
+    shards: Vec<Mutex<Shard>>,
     keys: RandomState,
     /// Thousandths of a request in a second. Zero: it counts connections.
     rate: u64,
+    /// With this, a key has the same number on every server of the cluster.
+    shared: Option<Secret>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -38,20 +70,24 @@ pub enum Verdict {
 
 impl Counter {
     pub fn new(rate: u64) -> Self {
-        Self { shards: (0..SHARDS).map(|_| Mutex::new((HashMap::new(), MANY))).collect(), keys: RandomState::new(), rate }
+        let shard = |_| Mutex::new(Shard { seen: HashMap::new(), many: MANY, tell: Vec::new() });
+        Self { shards: (0..SHARDS).map(shard).collect(), keys: RandomState::new(), rate, shared: None }
     }
 
     pub fn counts_connections(&self) -> bool {
         self.rate == 0
     }
 
-    fn shard(&self, key: u64) -> MutexGuard<'_, (HashMap<u64, Seen>, usize)> {
+    fn shard(&self, key: u64) -> MutexGuard<'_, Shard> {
         self.shards[key as usize % SHARDS].lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// What a key is called here.
     pub fn number(&self, key: &[u8]) -> u64 {
-        self.keys.hash_one(key)
+        match &self.shared {
+            Some(secret) => secret.hash_of(key),
+            None => self.keys.hash_one(key),
+        }
     }
 
     /// So much of a count is forgiven by now.
@@ -59,28 +95,39 @@ impl Counter {
         now.saturating_sub(seen.last) * self.rate / 1000
     }
 
-    /// Forgets old keys if there are many.
-    fn tidy(&self, (seen, many): &mut (HashMap<u64, Seen>, usize), now: u64) {
-        if seen.len() > *many {
-            seen.retain(|_, seen| seen.open > 0 || seen.count > self.forgiven(seen, now));
-            *many = (seen.len() * 2).max(MANY);
+    /// Forgets old keys if there are many. One on the list stays until the other servers have heard of it. One with less than that is not
+    /// worth a message once it is forgiven, and would stay for ever.
+    fn tidy(&self, shard: &mut Shard, now: u64) {
+        if shard.seen.len() > shard.many {
+            shard.seen.retain(|_, seen| seen.open > 0 || seen.fresh >= LISTED || seen.count > self.forgiven(seen, now));
+            shard.many = (shard.seen.len() * 2).max(MANY);
         }
+    }
+
+    /// So many more count that came at this time.
+    fn raise(&self, known: &mut Seen, by: u32, came: u64) {
+        let left = known.count.saturating_sub(self.forgiven(known, came));
+        // With a large burst more may be left already than an hour makes up for, and that is never lowered.
+        let most = (self.rate * LONGEST).max(1000).max(left);
+        (known.last, known.count) = (known.last.max(came), (left + u64::from(by) * 1000).min(most));
     }
 
     /// Another request. So many may come at once over the rate, and so many of those wait until it is their turn.
     pub fn request(&self, key: &[u8], burst: u32, waiting: u32, now: u64) -> Verdict {
         let key = self.number(key);
-        let mut shard = self.shard(key);
-        self.tidy(&mut shard, now);
-        let seen = &mut shard.0;
-        let is_new = !seen.contains_key(&key);
-        let known = seen.entry(key).or_insert(Seen { last: now, count: 0, open: 0 });
-        let count = if is_new { 0 } else { (known.count + 1000).saturating_sub(self.forgiven(known, now)) };
-        if count > u64::from(burst) * 1000 {
+        let shard = &mut *self.shard(key);
+        self.tidy(shard, now);
+        let known = shard.seen.entry(key).or_insert(Seen::new(now));
+        let before = known.count.saturating_sub(self.forgiven(known, now));
+        if before > u64::from(burst) * 1000 {
             return Verdict::Refuse;
         }
-        (known.last, known.count) = (now, count);
-        match count.saturating_sub(u64::from(burst - waiting.min(burst)) * 1000) {
+        (known.last, known.count) = (now, before + 1000);
+        // The others hear of a tenth of the burst at a time, so that a visitor costs few messages.
+        if self.shared.is_some() && known.note((burst / 10).max(1)) {
+            shard.tell.push(key);
+        }
+        match before.saturating_sub(u64::from(burst - waiting.min(burst)) * 1000) {
             0 => Verdict::Pass,
             over => Verdict::Wait(Duration::from_millis(over * 1000 / self.rate)),
         }
@@ -90,12 +137,12 @@ impl Counter {
     /// it until its end is known: a thousand guesses at once get no further than one after the other. `Wait` means that all places
     /// are held, so it is to ask again.
     pub fn attempt(&self, key: u64, most: u32, holds: bool, now: u64) -> Verdict {
-        let mut shard = self.shard(key);
-        if !holds && !shard.0.contains_key(&key) {
+        let shard = &mut *self.shard(key);
+        if !holds && !shard.seen.contains_key(&key) {
             return Verdict::Pass;
         }
-        self.tidy(&mut shard, now);
-        let known = shard.0.entry(key).or_insert(Seen { last: now, count: 0, open: 0 });
+        self.tidy(shard, now);
+        let known = shard.seen.entry(key).or_insert(Seen::new(now));
         let free = (u64::from(most.max(1)) * 1000).saturating_sub(known.count.saturating_sub(self.forgiven(known, now))) / 1000;
         match holds {
             _ if free == 0 => Verdict::Refuse,
@@ -110,15 +157,17 @@ impl Counter {
 
     /// How one has ended that came at this time, and whether it held a place.
     pub fn end(&self, key: u64, is_bad: bool, held: bool, came: u64) {
-        let mut shard = self.shard(key);
-        self.tidy(&mut shard, came);
-        let known = shard.0.entry(key).or_insert(Seen { last: came, count: 0, open: 0 });
+        let shard = &mut *self.shard(key);
+        self.tidy(shard, came);
+        let known = shard.seen.entry(key).or_insert(Seen::new(came));
         known.open -= u32::from(held && known.open > 0);
         if is_bad {
-            let count = (known.count.saturating_sub(self.forgiven(known, came)) + 1000).min((self.rate * LONGEST).max(1000));
-            (known.last, known.count) = (known.last.max(came), count);
+            self.raise(known, 1, came);
+            if self.shared.is_some() && known.note(1) {
+                shard.tell.push(key);
+            }
         } else if known.open == 0 && known.count == 0 {
-            shard.0.remove(&key);
+            shard.seen.remove(&key);
         }
     }
 
@@ -126,7 +175,7 @@ impl Counter {
     pub fn enter(&self, key: &[u8], most: u32) -> Option<u64> {
         let key = self.keys.hash_one(key);
         let mut shard = self.shard(key);
-        let seen = shard.0.entry(key).or_default();
+        let seen = shard.seen.entry(key).or_default();
         if seen.count >= u64::from(most) {
             return None;
         }
@@ -136,12 +185,38 @@ impl Counter {
 
     pub fn leave(&self, key: u64) {
         let mut shard = self.shard(key);
-        if let Some(seen) = shard.0.get_mut(&key) {
+        if let Some(seen) = shard.seen.get_mut(&key) {
             seen.count = seen.count.saturating_sub(1);
             if seen.count == 0 {
-                shard.0.remove(&key);
+                shard.seen.remove(&key);
             }
         }
+    }
+}
+
+/// What the servers of a cluster tell each other. Connections are not among it: each server counts its own.
+impl Counter {
+    pub fn shared(rate: u64, secret: Secret) -> Self {
+        Self { shared: Some(secret), ..Self::new(rate) }
+    }
+
+    /// Takes out what the other servers have to hear: the number of each key, and how many more were counted here. This has to be called
+    /// all the time, also while no other server answers, because the keys stay until then.
+    pub fn drain(&self, tell: &mut Vec<(u64, u32)>) {
+        for shard in &self.shards {
+            let shard = &mut *shard.lock().unwrap_or_else(PoisonError::into_inner);
+            tell.extend(shard.tell.drain(..).filter_map(|key| {
+                let known = shard.seen.get_mut(&key)?;
+                Some((key, mem::take(&mut known.fresh) & !LISTED))
+            }));
+        }
+    }
+
+    /// Another server has counted so many. `now` is the time of this one.
+    pub fn add(&self, key: u64, count: u32, now: u64) {
+        let shard = &mut *self.shard(key);
+        self.tidy(shard, now);
+        self.raise(shard.seen.entry(key).or_insert(Seen::new(now)), count, now);
     }
 }
 
@@ -195,11 +270,100 @@ mod tests {
 
     #[test]
     fn forgets_old_keys() {
-        let counter = Counter::new(1000);
-        for n in 0..1_000_000u32 {
+        // With a burst of 100 nobody hears of a single request, and that is no reason to keep it.
+        for (counter, burst) in [(Counter::new(1000), 5), (Counter::shared(1000, secret("a", 1)), 100)] {
+            for n in 0..1_000_000u32 {
+                counter.request(&n.to_le_bytes(), burst, 0, u64::from(n));
+            }
+            let kept: usize = counter.shards.iter().map(|shard| shard.lock().unwrap().seen.len()).sum();
+            assert!(kept < SHARDS * MANY * 2, "{kept}");
+        }
+        // Those that the other servers have to hear of wait for it.
+        let (counter, mut told) = (Counter::shared(1000, secret("a", 1)), Vec::new());
+        for n in 0..200_000u32 {
             counter.request(&n.to_le_bytes(), 5, 0, u64::from(n));
         }
-        let kept: usize = counter.shards.iter().map(|shard| shard.lock().unwrap().0.len()).sum();
-        assert!(kept < SHARDS * MANY * 2, "{kept}");
+        counter.drain(&mut told);
+        assert_eq!(told.len(), 200_000);
+        assert_eq!(size_of::<Seen>(), 24, "there may be millions of them");
+    }
+
+    fn secret(key: &str, own: u32) -> Secret {
+        cluster::Cluster::new(key.repeat(64).as_bytes(), own, [own as u8; 16], 0).unwrap().secret()
+    }
+
+    /// The same counter on two servers.
+    fn both(rate: u64) -> [Counter; 2] {
+        [1, 2].map(|own| Counter::shared(rate, secret("a", own)))
+    }
+
+    /// Returns how many the one has told the other for each key.
+    fn tell(from: &Counter, to: &Counter, now: u64) -> Vec<u32> {
+        let mut told = Vec::new();
+        from.drain(&mut told);
+        told.iter().for_each(|&(key, count)| to.add(key, count, now));
+        told.iter().map(|&(_, count)| count).collect()
+    }
+
+    #[test]
+    fn a_key_has_one_number_in_a_cluster() {
+        let [first, second] = both(1000);
+        assert_eq!(first.number(b"a"), second.number(b"a"));
+        assert_ne!(first.number(b"a"), Counter::shared(1000, secret("b", 1)).number(b"a"));
+    }
+
+    #[test]
+    fn two_servers_count_like_one() {
+        let ([first, second], alone, mut now) = (both(1000), Counter::new(1000), 0);
+        for n in 0..10_000u64 {
+            // More than the rate allows, and all is forgiven in the pauses.
+            now += if n % 500 == 0 { 60_000 } else { n * 7919 % 1500 };
+            let (here, there) = if n * 31 % 7 < 3 { (&first, &second) } else { (&second, &first) };
+            assert_eq!(here.request(b"a", 9, 4, now), alone.request(b"a", 9, 4, now), "request {n}");
+            tell(here, there, now);
+        }
+    }
+
+    #[test]
+    fn a_tenth_of_the_burst_is_told_at_a_time() {
+        let [first, second] = both(1000);
+        let mut passed = 0;
+        for _ in 0..100 {
+            for (here, there) in [(&first, &second), (&second, &first)] {
+                passed += u32::from(here.request(b"a", 100, 0, 0) == Verdict::Pass);
+                tell(here, there, 0);
+            }
+        }
+        assert!((100..=110).contains(&passed), "{passed}");
+        let told = |burst| {
+            first.request(b"b", burst, 0, 0);
+            tell(&first, &second, 0)
+        };
+        assert_eq!([(); 7].map(|()| told(50)).concat(), [5]);
+        assert_eq!(told(10), [3], "the same key in a limit with a smaller burst");
+    }
+
+    #[test]
+    fn bad_ends_count_on_all_servers() {
+        let [first, second] = both(84);
+        let key = first.number(b"a");
+        for _ in 0..5 {
+            assert_eq!(second.attempt(key, 5, false, 0), Verdict::Pass);
+            first.end(key, true, false, 0);
+            assert_eq!(tell(&first, &second, 0), [1]);
+        }
+        assert_eq!([&first, &second].map(|counter| counter.attempt(key, 5, true, 0)), [Verdict::Refuse, Verdict::Refuse]);
+        assert!(tell(&second, &first, 0).is_empty(), "nobody hears what is known already");
+    }
+
+    #[test]
+    fn what_others_have_counted_is_forgiven_too() {
+        let [counter, _] = both(1000);
+        let key = counter.number(b"a");
+        counter.add(key, 10, 0);
+        assert_eq!([0, 4999, 5000].map(|now| counter.request(b"a", 5, 0, now)), [Verdict::Refuse, Verdict::Refuse, Verdict::Pass]);
+        counter.add(key, u32::MAX, 5000);
+        let hour = [3_599_999, 3_600_000].map(|now| counter.request(b"a", 5, 0, now));
+        assert_eq!(hour, [Verdict::Refuse, Verdict::Pass], "an hour at most");
     }
 }

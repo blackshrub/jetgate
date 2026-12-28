@@ -189,6 +189,7 @@ impl Keeper {
                 orders.retain(|name, _| !(own.contains(name) && covers(names, name)));
             }
             Event::Failed { names, why, again } => self.note(names, why, *again),
+            Event::Proof(answer) => return self.live.mates.iter().for_each(|mates| mates.hand_on(answer)),
         }
         let order = &mut self.orders[place];
         match event {
@@ -215,7 +216,7 @@ impl Keeper {
                     order.said = problem;
                 }
             }
-            Event::Failed { .. } => {}
+            Event::Failed { .. } | Event::Proof(_) => {}
         }
     }
 }

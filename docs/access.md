@@ -405,7 +405,7 @@ example.com {
   the limit until the rate has compensated for them, for one hour at most. A limit for a whole site, such as
   `limit 20/m per client for 404`, therefore does not delay any page.
 - **Ranges** such as `for 400-499` are supported.
-- **Scope:** all workers share the counters, and a reload keeps them.
+- **Scope:** all workers share the counters, and a reload keeps them. In an [Act-as-One Cluster](cluster.md), all servers share them.
 - **Restriction:** `wait` cannot be combined with `for`, because the status code is not known before the response.
 
 ## Restrictions by request method

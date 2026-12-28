@@ -47,8 +47,21 @@ pub struct Config {
     pub caches: Vec<CacheStore>,
     pub issuers: Vec<Issuer>,
     pub dns: Vec<IpAddr>,
+    pub cluster: Option<Cluster>,
     /// How many blocks there are.
     pub areas: usize,
+}
+
+/// Several servers that share their limits and purges. Each of them has the same lines.
+#[derive(Debug, Clone)]
+pub struct Cluster {
+    pub at: At,
+    /// All of them, this server too.
+    pub members: Vec<IpAddr>,
+    /// The file with the key that only they have.
+    pub key: PathBuf,
+    /// Where they hear each other, over UDP.
+    pub port: u16,
 }
 
 impl Config {

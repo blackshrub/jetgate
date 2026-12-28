@@ -34,6 +34,7 @@ mod list;
 mod log;
 mod login;
 mod mail;
+mod mates;
 mod memory;
 mod net;
 mod numbers;

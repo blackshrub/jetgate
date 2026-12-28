@@ -583,7 +583,7 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 43] = [
+const NUMBERS: [Number; 46] = [
     ("jetgate_info", GAUGE, "Version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
     ("jetgate_workers", GAUGE, "Worker threads that serve requests.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
@@ -682,6 +682,27 @@ const NUMBERS: [Number; 43] = [
     ("jetgate_rules_trouble", GAUGE, "1 if the last query for newer OWASP rules failed. The log states the reason.", |page, sum| {
         sum.rules.iter().for_each(|rules| page.line(&[], u8::from(rules.state.said.is_some())));
     }),
+    (
+        "jetgate_cluster_member_up",
+        GAUGE,
+        "1 if another server of the cluster was heard within the last 5 seconds, otherwise 0.",
+        |page, sum| {
+            let others = sum.live.mates.iter().flat_map(|mates| mates.others());
+            others.for_each(|(ip, is_here)| page.line(&[("member", &ip.to_string())], u8::from(is_here)));
+        },
+    ),
+    (
+        "jetgate_cluster_messages_refused_total",
+        COUNTER,
+        "Messages that were not accepted, because the sender has another key, another time or no place in the cluster.",
+        |page, sum| sum.live.mates.iter().for_each(|mates| page.line(&[], mates.refused.load(Relaxed))),
+    ),
+    (
+        "jetgate_cluster_purges_lost_total",
+        COUNTER,
+        "Purges that did not reach every server of the cluster, because more than 10,000 were waiting.",
+        |page, sum| sum.live.mates.iter().for_each(|mates| page.line(&[], mates.lost.load(Relaxed))),
+    ),
     ("jetgate_stream_connections", GAUGE, "Open connections of tcp:// and tls:// services.", |page, sum| page.streams(sum, |own| own.open)),
     (
         "jetgate_stream_connections_total",

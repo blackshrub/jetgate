@@ -69,7 +69,7 @@ jetgate purge 'https://example.com/news/*'
 ```
 
 An asterisk at the end selects all addresses that begin with the text before it. `jetgate purge '*'` empties the cache. The purge applies to
-all workers, and the next client receives a new response.
+all workers, in an [Act-as-One Cluster](cluster.md) to all servers, and the next client receives a new response.
 
 An application can purge the cache with an HTTP request. This requires one line:
 

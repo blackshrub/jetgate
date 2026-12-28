@@ -4,7 +4,7 @@ use crate::{
     control::{self, Server},
     epoll, fail,
     handover::{Line, Program},
-    keeper, log, login, net,
+    keeper, log, login, mates, net,
     rights::Rights,
     setup::{self, Live},
     systemd,
@@ -163,6 +163,14 @@ The last one that can answer is only paused with --force. The port is enough for
         "ADDRESS [PATH] [--wait [TIME]]",
         "Sends requests to an application again that was paused. --wait comes back once it can answer.",
         Now(resume),
+    ),
+    (
+        "cluster-key",
+        "",
+        "Prints a new key for a cluster: several servers that share their limits and purges.
+For example: jetgate cluster-key > /etc/jetgate/cluster.key
+Each server needs the same file, and nobody else should be able to read it. The line \"cluster\" in the configuration names it.",
+        Now(|_| tell(&cluster_key())),
     ),
     (
         "rules",
@@ -687,6 +695,9 @@ impl Found {
         match &live {
             Ok(live) if is_check => {
                 addresses(live, &self.base, &mut wrong);
+                if let Err(why) = mates::find(live) {
+                    wrong += &(why + "\n");
+                }
                 let notes = login::notes(live, &self.base);
                 self.checked.notes.extend(notes.into_iter().map(|(at, text)| Problem::note(at, text)));
                 match Rights::find(&live.config) {
@@ -865,4 +876,24 @@ fn machine() -> String {
         std::env::consts::ARCH,
         report::count(net::usual_workers(), "core")
     )
+}
+
+/// 32 random bytes, as text that can be copied from one server to the next.
+fn cluster_key() -> String {
+    let mut key = [0; 32];
+    aws_lc_rs::rand::fill(&mut key).expect("the system gives random numbers");
+    key.map(|byte| format!("{byte:02x}")).concat() + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_cluster_gets_a_key_of_its_own() {
+        let [first, second] = [(); 2].map(|()| cluster_key());
+        assert!(first.len() == 65 && first.trim_end().bytes().all(|digit| digit.is_ascii_hexdigit()), "{first}");
+        assert_ne!(first, second);
+        assert!(cluster::Cluster::new(first.as_bytes(), 1, [0; 16], 0).is_ok());
+    }
 }

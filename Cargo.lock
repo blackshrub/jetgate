@@ -213,6 +213,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cluster"
+version = "0.0.1"
+dependencies = [
+ "aws-lc-rs",
+]
+
+[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -460,6 +467,7 @@ dependencies = [
  "brotli-decompressor",
  "cache",
  "certificates",
+ "cluster",
  "compress",
  "config",
  "fastcgi",

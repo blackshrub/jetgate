@@ -664,7 +664,7 @@ impl Loader {
     // The server.
 
     fn is_site(&self, line: &Line) -> bool {
-        line.block.is_some() && !matches!(line.name(), "group" | "map" | "except" | "app" | "fastcgi" | "if")
+        line.block.is_some() && !matches!(line.name(), "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "if")
     }
 
     fn top(&mut self, line: &Line, base: &mut Base) {
@@ -726,6 +726,7 @@ impl Loader {
                 self.config.caches.push(CacheStore { name: name.text.clone(), size, idle });
             }
             ("certificates", Some(_)) => self.certificates(line),
+            ("cluster", _) => self.cluster(line),
             (
                 "workers" | "user" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "dns" | "group" | "map" | "log-format"
                 | "cache-store" | "certificates",
@@ -850,6 +851,71 @@ impl Loader {
             }
         }
         Some(member)
+    }
+
+    fn cluster(&mut self, line: &Line) {
+        const MOST: usize = 64;
+        let mut members = Vec::new();
+        for word in &line.words[1..] {
+            let Ok(member) = word.text.trim_matches(['[', ']']).parse::<IpAddr>() else {
+                let text = format!("\"{}\" is not an address, and the servers of a cluster know each other only by address", word.text);
+                let fix = Fix::Do("Write its address, such as 10.0.0.2. The port stands in the block.".to_owned());
+                return self.wrong(word.at, text, fix);
+            };
+            if members.contains(&member) {
+                let fix = Fix::Do("Take one of them out, or write the address of the server that is missing.".to_owned());
+                return self.wrong(word.at, format!("{member} stands here twice"), fix);
+            }
+            members.push(member);
+        }
+        if members.len() < 2 {
+            let fix = Fix::Do("Write the addresses of all its servers: cluster 10.0.0.1 10.0.0.2 {".to_owned());
+            return self.wrong(line.at(), "a cluster has at least two servers, and this one is among them", fix);
+        }
+        if members.len() > MOST {
+            let text = format!("a cluster has at most {MOST} servers, and there are {} here", members.len());
+            let fix = Fix::Do("Make several clusters of them, each with a key of its own.".to_owned());
+            return self.wrong(line.words[MOST + 1].at, text, fix);
+        }
+        let (mut key, mut port) = (None, 7443);
+        for line in line.block.iter().flatten() {
+            match (line.name(), &line.words[1..]) {
+                ("key", [file]) => key = Some(PathBuf::from(&file.text)),
+                ("key", _) => {
+                    let text = "\"key\" names the file with the key, which is the same on every server";
+                    return self.wrong(line.at(), text, Fix::Line("key /etc/jetgate/cluster.key".to_owned()));
+                }
+                ("port", words) => match words.first().map(|word| word.text.parse()) {
+                    Some(Ok(number @ 1..)) if words.len() == 1 => port = number,
+                    _ => {
+                        let at = words.first().map_or(line.at(), |word| word.at);
+                        return self.wrong(at, "a port is a number from 1 to 65535", Fix::Line("port 7443".to_owned()));
+                    }
+                },
+                (name, _) => {
+                    let text = format!("\"{name}\" says nothing about a cluster: its block has a key and a port");
+                    let fix = match nearest(name, ["key", "port"]) {
+                        Some(near) => Fix::Here(near.to_owned()),
+                        None => Fix::Do("Take this line out. The addresses of the servers stand before the block.".to_owned()),
+                    };
+                    return self.wrong(line.at(), text, fix);
+                }
+            }
+        }
+        let Some(key) = key else {
+            let text = "a cluster needs a key, by which its servers know each other (\"jetgate cluster-key\" prints a new one)";
+            let own = "    key /etc/jetgate/cluster.key";
+            let fix = match line.block {
+                Some(_) => Fix::Add("into its block".to_owned(), own.to_owned()),
+                None => Fix::Line(format!("{} {{\n{own}\n}}", as_written(&line.words, false))),
+            };
+            return self.wrong(line.at(), text, fix);
+        };
+        if self.config.cluster.is_some() {
+            let fix = Fix::Do("Write the addresses of all its servers into one line.".to_owned());
+            return self.wrong(line.at(), "there is a cluster already, and a server belongs to one only", fix);
+        }
+        self.config.cluster = Some(Cluster { at: line.at(), members, key, port });
     }
 
     fn group(&mut self, line: &Line, name: &Word) {
@@ -3705,6 +3771,23 @@ mod tests {
                 panic!("{text}: {}", sources.show(&problems[0]));
             }
         }
+    }
+
+    #[test]
+    fn a_cluster_knows_its_servers() {
+        let read = |text: &str| {
+            let mut sources = crate::tree::Sources::default();
+            let file = sources.add(Path::new("x"), format!("{text}\nexample.com files /var/www"));
+            let lines = crate::tree::parse(&sources, file).unwrap();
+            let Ok((config, _)) = load(&lines, Path::new("/")) else { panic!("{text}") };
+            let Cluster { members, key, port, .. } = config.cluster.unwrap();
+            assert_eq!(key, Path::new("/etc/jetgate/cluster.key"));
+            (members.iter().map(IpAddr::to_string).collect::<Vec<_>>().join(" "), port)
+        };
+        let usual = read("cluster 10.0.0.2 10.0.0.1 { key /etc/jetgate/cluster.key }");
+        assert_eq!(usual, ("10.0.0.2 10.0.0.1".to_owned(), 7443));
+        let other = read("cluster 2001:db8::1 [2001:db8::2] {\n    port 7000\n    key /etc/jetgate/cluster.key\n}");
+        assert_eq!(other, ("2001:db8::1 2001:db8::2".to_owned(), 7000));
     }
 
     use super::*;

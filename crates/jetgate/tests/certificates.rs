@@ -14,7 +14,7 @@ use std::{
     env, fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
     sync::{
@@ -364,6 +364,9 @@ struct Lab {
     running: Vec<Child>,
     root: PathBuf,
     config: String,
+    /// Where the server listens that orders.
+    at: &'static str,
+    plain: u16,
     tls: u16,
 }
 
@@ -385,7 +388,7 @@ impl Lab {
         fs::write(folder.join("pebble.json"), settings).unwrap();
         let listen = format!("listen {HOME}:{plain}\n listen {HOME}:{tls} tls\n rules off");
         let config = format!("certificates https://{HOME}:{issuer}/dir\na.example.com {{\n {listen}\n files www\n}}\n");
-        let mut lab = Self { folder, running: Vec::new(), root: root.clone(), config, tls };
+        let mut lab = Self { folder, running: Vec::new(), root: root.clone(), config, at: HOME, plain, tls };
         let (questions, dns) = (format!("{HOME}:{questions}"), format!("{HOME}:{dns}"));
         let none = ["-defaultIPv4", HOME, "-defaultIPv6", "", "-doh", "", "-http01", "", "-https01", "", "-tlsalpn01", ""];
         lab.start(&programs.join("pebble-challtestsrv"), &[&none[..], &["-dnsserver", &questions, "-management", &dns]].concat());
@@ -425,7 +428,7 @@ impl Lab {
         let config = ClientConfig::builder_with_provider(default_provider().into()).with_safe_default_protocol_versions().unwrap();
         let config = Arc::new(config.with_root_certificates(roots).with_no_client_auth());
         let mut connection = ClientConnection::new(config, ServerName::try_from("a.example.com").unwrap()).unwrap();
-        let mut socket = TcpStream::connect((HOME, self.tls)).unwrap();
+        let mut socket = TcpStream::connect((self.at, self.tls)).unwrap();
         socket.set_read_timeout(Some(PATIENCE)).unwrap();
         while connection.is_handshaking() {
             connection.complete_io(&mut socket).ok()?;
@@ -482,6 +485,24 @@ fn a_certificate_comes_without_the_port_for_http() {
     let lab = Lab::new(false, 7_776_000);
     let _server = lab.server();
     assert_eq!(ask(&mut lab.wait(None, 90).0, "a.example.com").0, 200);
+}
+
+/// The names of a cluster lead to all of its servers. Here the issuer only ever asks the one that has not ordered.
+#[test]
+#[ignore = "needs Pebble"]
+fn a_certificate_comes_when_the_issuer_asks_another_server() {
+    let mut lab = Lab::new(true, 7_776_000);
+    let key = lab.folder.join("cluster.key");
+    fs::write(&key, "key".repeat(20)).unwrap();
+    fs::set_permissions(&key, PermissionsExt::from_mode(0o600)).unwrap();
+    lab.at = "127.0.0.2";
+    let cluster = format!("cluster {HOME} {} {{\n key {}\n port {}\n}}\n", lab.at, key.display(), port());
+    let site = format!("http://a.example.com {{\n listen {HOME}:{}\n rules off\n respond 200 other\n}}\n", lab.plain);
+    let _asked = Server::with(&format!("{cluster}{site}"), &[]);
+    lab.config = format!("{cluster}{}", lab.config.replace(&format!("listen {HOME}:"), &format!("listen {}:", lab.at)));
+    let server = lab.server();
+    assert_eq!(ask(&mut lab.wait(None, 30).0, "a.example.com"), (200, b"home".to_vec()));
+    assert!(!server.log.lock().unwrap().contains("Next try"), "the first order was good");
 }
 
 /// Those that are sent on have no page for an issuer: it only gets to see the certificate that is made for it.
