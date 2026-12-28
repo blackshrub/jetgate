@@ -11,7 +11,8 @@ example.com {
 ```
 
 Every script goes to PHP-FPM. A request that matches neither a file nor a script goes to `index.php`, together with its query. The front
-controllers of these applications expect this, so no `try` line is required.
+controllers of these applications expect this, so no `try` line is required. A folder is answered with its `index.php` or `index.html`, or
+with the files that an `index` line in the same block names.
 
 Everything that jetgate provides for other applications also applies to PHP: the firewall inspects each request before a script receives it,
 responses are [compressed](compression.md) and can be [cached](cache.md), and clients connect over HTTP/2 and HTTP/3.

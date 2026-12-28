@@ -691,7 +691,10 @@ impl Found {
                 if let Err(why) = mates::find(live) {
                     wrong += &(why + "\n");
                 }
-                let notes = login::notes(live, &self.base).into_iter().chain(live.rule_notes.clone());
+                let seen = seen.borrow();
+                let certificates = live.ports.notes.iter().map(|note| at_place(note, &seen, &|at| sources.place(at)));
+                let certificates = certificates.map(|(at, text)| (at, text.to_owned()));
+                let notes = login::notes(live, &self.base).into_iter().chain(live.rule_notes.clone()).chain(certificates);
                 self.checked.notes.extend(notes.map(|(at, text)| Problem::note(at, text)));
                 match Rights::find(&live.config) {
                     Ok(rights) => {
@@ -735,12 +738,17 @@ fn addresses(live: &Live, base: &Path, wrong: &mut String) {
     }
 }
 
+/// Takes a line apart that has its place first, if there is one.
+fn at_place<'a>(line: &'a str, seen: &[At], place: &dyn Fn(At) -> String) -> (At, &'a str) {
+    let found = seen.iter().find_map(|at| Some((*at, line.strip_prefix(&place(*at))?.strip_prefix(": ")?)));
+    found.unwrap_or((At::default(), line))
+}
+
 /// Takes a text with several problems apart. Each line has its place first, if there is one, and the cure after the cause.
 fn problems(text: &str, seen: &[At], place: &dyn Fn(At) -> String) -> Vec<Problem> {
     let mut all: Vec<Problem> = Vec::new();
     for line in text.lines() {
-        let found = seen.iter().find_map(|at| Some((*at, line.strip_prefix(&place(*at))?.strip_prefix(": ")?)));
-        let (at, text) = found.unwrap_or((At::default(), line));
+        let (at, text) = at_place(line, seen, place);
         let (cause, cure) = text.split_once(". ").unwrap_or((text, "Correct this, or take it out of the configuration."));
         let problem = Problem::new(at, cause, Fix::Do(cure.to_owned()));
         if !all.contains(&problem) {

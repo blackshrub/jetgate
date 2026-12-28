@@ -1,7 +1,7 @@
 //! Checks what the command line says, where it says it, and how it ends.
 mod common;
 
-use common::has;
+use common::{authority::signed_between, has};
 use std::{
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
@@ -140,6 +140,16 @@ fn a_check_finds_what_only_the_start_would() {
     let (end, out, _) = folder.run(&["check", "."]);
     assert_eq!(end, 1, "{out}");
     has(&out, &["own.conf", "1 mistake"]);
+}
+
+#[test]
+fn a_check_tells_about_a_certificate_that_has_ended() {
+    let (chain, key) = signed_between("example.org", -20, -10);
+    let text = "https://example.org {\n    rules off\n    certificate own.pem own.key\n    respond 200\n}\n";
+    let folder = Folder::with(&[("jetgate.conf", text), ("own.pem", &chain), ("own.key", &key)]);
+    let (end, out, _) = folder.run(&["check", "."]);
+    assert_eq!(end, 0, "{out}");
+    has(&out, &["jetgate.conf:3:", "The certificate expired 10 days ago", "Renew it"]);
 }
 
 #[test]

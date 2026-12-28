@@ -2124,7 +2124,8 @@ impl Loader {
                 );
                 self.wrong(line.at(), "\"php\" needs a block for its scripts, and a condition cannot hold one", Fix::Do(fix));
             } else {
-                scripts = self.php(line, &mut own.settings);
+                let has_index = lines.iter().any(|line| line.name() == "index");
+                scripts = self.php(line, has_index, &mut own.settings);
             }
             answer = Some(Answer::Files);
         }
@@ -2314,13 +2315,16 @@ impl Loader {
     }
 
     /// What people expect of a PHP application: its files, its scripts, and `index.php` for everything else.
-    fn php(&mut self, line: &Line, settings: &mut Settings) -> Option<(Head, Line, Vec<Line>)> {
+    fn php(&mut self, line: &Line, has_index: bool, settings: &mut Settings) -> Option<(Head, Line, Vec<Line>)> {
         if settings.root.is_none() {
             let fix = Fix::Add("to the site".to_owned(), "files /var/www".to_owned());
             self.wrong(line.at(), "nothing says in which folder the scripts are", fix);
             return None;
         }
-        settings.index = vec![Text::fixed("index.php"), Text::fixed("index.html")];
+        // Whoever writes a line "index" beside it wants other files.
+        if !has_index {
+            settings.index = vec![Text::fixed("index.php"), Text::fixed("index.html")];
+        }
         if settings.tries.is_none() {
             let to = Text(vec![fixed("/index.php"), piece(Value::MarkedQuery)]);
             settings.tries = Some((vec![Text::from(Value::Path), Text(vec![piece(Value::Path), fixed("/")])], Otherwise::Path(to)));
@@ -4339,6 +4343,18 @@ mod tests {
         assert!(find("/index.php").answer.fcgi().is_some_and(|fcgi| fcgi.is_checked && !fcgi.keeps));
         assert!(find("/blog/x.php/y").answer.fcgi().is_some());
         assert!(matches!(find("/").settings.tries, Some((_, Otherwise::Path(_)))));
+    }
+
+    #[test]
+    fn the_files_for_a_folder_beside_php() {
+        let index = |lines: &str| {
+            let config = good(&format!("localhost {{ files /var/www; {lines} }}"));
+            config.sites[0].find(b"/").settings.index.clone()
+        };
+        assert_eq!(index("php /run/php.sock"), [Text::fixed("index.php"), Text::fixed("index.html")]);
+        for lines in ["index start.php; php /run/php.sock", "php /run/php.sock; index start.php"] {
+            assert_eq!(index(lines), [Text::fixed("start.php")], "{lines}");
+        }
     }
 
     #[test]
