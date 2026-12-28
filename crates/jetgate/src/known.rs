@@ -609,6 +609,23 @@ impl<'s> Known<'s> {
         true
     }
 
+    /// Does something with what a pattern finds in a value, if it fits. What the pattern of the block has found counts again afterwards.
+    pub fn with_found<T>(&self, pattern: &Pattern, value: &[u8], then: impl FnOnce(&Self) -> T) -> Option<T> {
+        Some(self.with_groups(pattern, Groups::of(pattern, value, false)?, then))
+    }
+
+    fn with_groups<T>(&self, pattern: &Pattern, groups: Groups, then: impl FnOnce(&Self) -> T) -> T {
+        for (slot, text) in self.named(pattern, &groups) {
+            let mut found = self.by_maps.borrow_mut();
+            found.retain(|(known, _)| *known != slot);
+            found.push((slot, text));
+        }
+        let before = self.groups.replace(groups);
+        let result = then(self);
+        self.groups.replace(before);
+        result
+    }
+
     /// What the groups with a name have found, and where it belongs.
     fn named(&self, pattern: &Pattern, groups: &Groups) -> Vec<(usize, Slot)> {
         let slots = &self.setup.config().slots;
@@ -874,18 +891,9 @@ impl<'s> Known<'s> {
         let (value, is_path) = (self.filled(&map.from), self.is_path(&map.from));
         let (text, pattern) = map.find(&value);
         let pattern = pattern.filter(|pattern| !pattern.names().is_empty() || text.has_parts());
-        if let Some((pattern, groups)) = pattern.and_then(|pattern| Some((pattern, Groups::of(pattern, &value, is_path)?))) {
-            for (slot, text) in self.named(pattern, &groups) {
-                let mut found = self.by_maps.borrow_mut();
-                found.retain(|(known, _)| *known != slot);
-                found.push((slot, text));
-            }
-            // Those of the block count again once the value is written.
-            let before = self.groups.replace(groups);
-            fill(self, text, out);
-            self.groups.replace(before);
-        } else {
-            fill(self, text, out);
+        match pattern.and_then(|pattern| Some((pattern, Groups::of(pattern, &value, is_path)?))) {
+            Some((pattern, groups)) => self.with_groups(pattern, groups, |known| fill(known, text, out)),
+            None => fill(self, text, out),
         }
         self.depth.set(self.depth.get() - 1);
     }

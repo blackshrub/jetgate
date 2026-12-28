@@ -205,8 +205,15 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "app-redirect",
         Anywhere,
-        "app-redirect http://localhost:3000/ /\napp-redirect off",
-        "Rewrites the start of the application's redirects.",
+        "app-redirect http://localhost:3000/ /\napp-redirect ~ ^http://node[0-9]+(/.*) {1}\napp-redirect off",
+        "Rewrites the start of the application's redirects, or all of an address that a pattern fits.",
+    ),
+    (
+        "app-cookie",
+        Anywhere,
+        "app-cookie domain shop.internal shop.example.com\napp-cookie path /app/ /\napp-cookie flags session secure http-only same-site lax\n\
+         app-cookie flags * secure\napp-cookie path ~ ^/v[0-9]+/(.*) /{1}\napp-cookie off",
+        "Changes the domain, the start of the path, or the flags of the application's cookies. The first line that fits counts.",
     ),
     (
         "app-certificate",
@@ -377,6 +384,7 @@ pub fn most(name: &str, first: &str) -> usize {
         "header" | "app-header" if first.starts_with('-') => 1,
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
         "links" => 3,
+        "app-redirect" if matches!(first, "~" | "~*") => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" | "expires"
         | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
@@ -414,6 +422,9 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("add_header", "header"),
     ("proxy_set_header", "app-header"),
     ("grpc_set_header", "app-header"),
+    ("proxy_cookie_domain", "app-cookie domain"),
+    ("proxy_cookie_flags", "app-cookie flags"),
+    ("proxy_cookie_path", "app-cookie path"),
     ("header_up", "app-header"),
     ("client_max_body_size", "upload"),
     ("proxy_buffering", "buffer"),

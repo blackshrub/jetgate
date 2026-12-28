@@ -43,7 +43,7 @@ pub(super) fn redirect(line: &Line) -> Option<Redirect<'_>> {
 }
 
 /// A path as a pattern.
-fn quoted(path: &str) -> String {
+pub(super) fn quoted(path: &str) -> String {
     path.chars().flat_map(|sign| SPECIAL.contains(sign).then_some('\\').into_iter().chain([sign])).collect()
 }
 

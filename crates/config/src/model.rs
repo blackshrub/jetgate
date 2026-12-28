@@ -553,6 +553,33 @@ pub struct Branch {
     pub case: Option<usize>,
 }
 
+/// What becomes of the cookies of an application before visitors get them. Of each list the first one that fits counts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Cookies {
+    /// The domain that has to be there, and the one that comes instead.
+    pub domains: Vec<(Fits, Text)>,
+    /// The same for the start of a path.
+    pub paths: Vec<(Fits, Text)>,
+    /// The name of a cookie. An empty pattern fits all.
+    pub flags: Vec<(Fits, CookieFlags)>,
+}
+
+/// What a value has to be.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fits {
+    Text(Text),
+    Pattern(Pattern),
+}
+
+/// What a cookie says about itself. Nothing: as the application has written it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CookieFlags {
+    pub secure: Option<bool>,
+    pub http_only: Option<bool>,
+    /// An empty text takes it away.
+    pub same_site: Option<&'static str>,
+}
+
 #[derive(Debug, Clone)]
 pub enum Test {
     /// Neither empty nor `0`.
@@ -774,9 +801,10 @@ pub struct Settings {
     pub app_identity: Option<(PathBuf, PathBuf)>,
     pub hidden: Vec<String>,
     pub retry: Retry,
-    /// Rewrites the start of redirects.
-    pub redirects: Vec<(Text, Text)>,
+    /// Rewrites the start of redirects, or all of one if a pattern fits.
+    pub redirects: Vec<(Fits, Text)>,
     pub redirects_as_usual: bool,
+    pub cookies: Cookies,
     pub cache: Cache,
     pub copies: Vec<CopyTo>,
     /// It finishes what it has begun, also once the visitor has left.
@@ -1257,6 +1285,7 @@ impl Default for Settings {
             retry: Retry::default(),
             redirects: Vec::new(),
             redirects_as_usual: true,
+            cookies: Cookies::default(),
             cache: Cache::default(),
             times: Times::default(),
             logs: Vec::new(),

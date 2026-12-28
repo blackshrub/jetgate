@@ -3,7 +3,7 @@ use super::{
     Line, Sites, Word, all,
     groups::{balancer, split},
     is_in, last, name,
-    paths::{SPECIAL, block, redirect},
+    paths::{SPECIAL, block, quoted, redirect},
     values,
 };
 use crate::nginx::{make, word};
@@ -15,10 +15,8 @@ pub(super) const IN_SECTIONS: &str = " proxypass proxypassreverse proxypassrever
 /// How Apache keeps its connections to an application. jetgate does that by itself.
 const CONNECTIONS: &str = " retry keepalive min max smax ttl acquire upgrade flushpackets flushwait ";
 
-const COOKIES: (&str, &str) = (
-    "changes cookies in another way than ProxyPass changes addresses, and jetgate has no line for that",
-    "Take the line out. jetgate changes the path and the domain of cookies as ProxyPass changes addresses",
-);
+/// What changes the answers of applications: the section that it stands in, and the words of our line for it.
+type Change<'a> = (Option<&'a Word>, Vec<String>);
 
 /// An application as Apache names it.
 pub(super) struct Target {
@@ -199,7 +197,11 @@ impl<'a> Sites<'a> {
             }
             ways.push(way);
         }
-        let pairs = self.pairs(&places, &ways);
+        let (redirects, cookies) = self.changes(&places, &ways);
+        let cookies_of = |way: &Way| -> Vec<_> {
+            let is_for = |about: &Option<&Word>| about.is_none_or(|about| covers(&about.text, &way.from.text));
+            cookies.iter().filter(|(about, _)| is_for(about)).map(|(_, words)| words).collect()
+        };
         let mut blocks = Vec::new();
         for way in &ways {
             let Some((target, about)) = &way.target else { continue };
@@ -218,6 +220,8 @@ impl<'a> Sites<'a> {
                 self.once(way.line.at(), text, None);
             }
             let around = ways.iter().filter(|one| one.start() != way.start() && covers(&one.from.text, &way.from.text));
+            let own_cookies = cookies_of(way);
+            let has_more_cookies = around.clone().all(|one| cookies_of(one).len() < own_cookies.len());
             let around: Vec<_> = around.filter_map(|one| Some(&one.target.as_ref()?.1)).collect();
             if about.keeps_host && around.iter().any(|one| !one.keeps_host) {
                 let text = format!("\"{}\" keeps the name of the site, and the application around it does not", self.shown(way.line));
@@ -249,7 +253,11 @@ impl<'a> Sites<'a> {
                 beside.push(line(&["timeout", "answer", &about.answer]));
             }
             if around.is_empty() {
-                beside.extend(pairs.iter().map(|(from, to)| line(&["app-redirect", from, to])));
+                beside.extend(redirects.iter().map(|(from, to)| line(&["app-redirect", from, to])));
+            }
+            // The first of these lines in a block takes the place of all around it.
+            if has_more_cookies {
+                beside.extend(own_cookies.iter().map(|words| line(&words.iter().map(String::as_str).collect::<Vec<_>>())));
             }
             let (start, is_kept) = (way.start(), way.start() == target.start());
             let mut add = |head: String, path: &str| {
@@ -400,10 +408,11 @@ impl<'a> Sites<'a> {
         }
     }
 
-    /// Looks at the lines around `ProxyPass`. Gives back the pairs of `ProxyPassReverse` that jetgate does not know by itself.
-    fn pairs(&mut self, places: &[&'a [Line]], ways: &[Way<'a>]) -> Vec<(String, String)> {
+    /// Looks at the lines around `ProxyPass`. Gives back the pairs of `ProxyPassReverse` that jetgate does not know by itself, and what
+    /// changes cookies.
+    fn changes(&mut self, places: &[&'a [Line]], ways: &[Way<'a>]) -> (Vec<(String, String)>, Vec<Change<'a>>) {
         let apps: Vec<_> = ways.iter().filter_map(|way| Some((way.start(), &way.target.as_ref()?.0))).collect();
-        let mut pairs = Vec::new();
+        let (mut pairs, mut cookies) = (Vec::new(), Vec::new());
         for &lines in places {
             let inside =
                 all(lines, "location").flat_map(|section| section.block.iter().flatten().map(move |line| (section.words.get(1), line)));
@@ -446,16 +455,15 @@ impl<'a> Sites<'a> {
                         }
                         None
                     }
+                    // Apache looks at the start of the path, and puts the new one in the place of all of it.
                     ("proxypassreversecookiepath", _, [from, to, ..]) => {
-                        let pair = (from.text.trim_end_matches('/'), to.text.trim_end_matches('/'));
-                        let is_known = pair.0 == pair.1 || apps.iter().any(|(start, target)| (target.start(), *start) == pair);
-                        (!is_known).then_some(COOKIES)
+                        let words = ["app-cookie", "path", "~", &format!("^{}", quoted(&from.text)), &to.text].map(str::to_owned);
+                        cookies.push((about, words.to_vec()));
+                        None
                     }
                     ("proxypassreversecookiedomain", _, [from, to, ..]) => {
-                        let is_host =
-                            |target: &Target| target.host.split(':').next().is_some_and(|host| host.eq_ignore_ascii_case(&from.text));
-                        let is_known = from.text == to.text || apps.iter().any(|(_, target)| is_host(target));
-                        (!is_known).then_some(COOKIES)
+                        cookies.push((about, ["app-cookie", "domain", &from.text, &to.text].map(str::to_owned).to_vec()));
+                        None
                     }
                     _ => None,
                 };
@@ -464,7 +472,7 @@ impl<'a> Sites<'a> {
                 }
             }
         }
-        pairs
+        (pairs, cookies)
     }
 
     /// Apache asks `ProxyPass` before `Redirect` and `Alias`. Whether nothing is left for this line.

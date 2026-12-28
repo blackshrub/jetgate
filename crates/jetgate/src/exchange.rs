@@ -24,7 +24,7 @@ use crate::{
 };
 use cache::{Fill, Stale, Stored};
 use compress::{Codings, Then};
-use config::model::{App, Hosts, IN_MEMORY, NewPath, Settings, Target, To};
+use config::model::{App, Fits, Hosts, IN_MEMORY, NewPath, Settings, Target, To};
 use firewall::engine::{self, Inspection, Verdict};
 use std::{
     borrow::Cow,
@@ -46,6 +46,7 @@ use std::{
 mod ahead;
 mod beside;
 mod cached;
+mod cookies;
 pub mod fault;
 mod grpc;
 pub mod hints;
@@ -1307,6 +1308,7 @@ impl Shape {
         // An answer that is the page for an error says so.
         let shown = known.page_status.unwrap_or(status);
         r.write(dropped, is_good(shown), &mut head);
+        cookies::change(known, &mut head);
         tell_charset(&known.area.settings, &mut head);
         match status {
             // Whoever gets one knows that there is no body, and no length may be there.
@@ -1401,10 +1403,12 @@ fn without(head: &mut Vec<u8>, name: &[u8]) {
 /// Where a redirect of an application leads for somebody who only knows this server. Nothing if it is right as it is.
 fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
     let settings = &known.area.settings;
-    for (old, new) in &settings.redirects {
-        if let Some(rest) = to.strip_prefix(&known.filled(old)[..]) {
-            return Some([&known.address(new), rest].concat());
-        }
+    let other = settings.redirects.iter().find_map(|(old, new)| match old {
+        Fits::Text(old) => to.strip_prefix(&known.filled(old)[..]).map(|rest| [&known.address(new), rest].concat()),
+        Fits::Pattern(old) => known.with_found(old, to, |known| known.address(new)),
+    });
+    if other.is_some() {
+        return other;
     }
     if !settings.redirects_as_usual {
         return None;

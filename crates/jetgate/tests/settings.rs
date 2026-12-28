@@ -319,6 +319,63 @@ fn applications_share_the_work() {
 }
 
 #[test]
+fn cookies_of_an_application_fit_the_names_that_visitors_use() {
+    let application = Application::start();
+    let at = application.address;
+    let lines = format!(
+        "app {at}
+        app-cookie domain shop.internal {{host}}\napp-cookie domain gone.internal \"\"\napp-cookie path /app/ /\napp-cookie path ~* ^/u([0-9]+)(/.*) /user/{{1}}{{2}}
+        app-cookie flags session secure http-only same-site lax\napp-cookie flags ~ ^a -secure -same-site
+        header X-Seen {{answer.set-cookie}}
+        ~ ^/v(1)/says/ {{ rewrite ^/v1(.*) {{1}} stop; app {at}; header X-Group {{1}} }}
+        /raw/* {{ app http://{at}/; app-cookie off }}
+        /own/* {{ app http://{at}/; app-cookie path / \"/; Secure\" }}
+        /asked/* {{ files .; ask /check }}\n/check {{ app http://{at}/says/200?Set-Cookie:%20asked=1;%20Path=/app/ }}",
+    );
+    let server = Server::answering(&lines, None);
+    let cookie = |path: &str, cookie: &str| {
+        let answer = ask(&server, &format!("{path}/says/200?Set-Cookie:%20{}", cookie.replace(' ', "%20")), "");
+        let lines: Vec<_> = answer.lines().filter_map(|line| line.strip_prefix("Set-Cookie: ")).map(str::to_owned).collect();
+        assert_eq!(lines.len(), 1, "{answer}");
+        assert!(answer.contains(&format!("X-Seen: {}\r\n", lines[0])), "{answer}");
+        lines[0].clone()
+    };
+    for (sent, seen) in [
+        // Domains, with a dot or without, in any letters. One that is another name stays.
+        ("a=1; Domain=shop.internal", "a=1; Domain=example.org"),
+        ("b=1; domain=.SHOP.internal; Path=/", "b=1; domain=example.org; Path=/"),
+        ("b=1;Domain=my.shop.internal", "b=1;Domain=my.shop.internal"),
+        ("b=1; Domain=gone.internal; Max-Age=5", "b=1; Max-Age=5"),
+        // The start of a path, or a pattern with a part of it.
+        ("b=1; Path=/app/x/", "b=1; Path=/x/"),
+        ("b=1; Path=/app", "b=1; Path=/"),
+        ("b=1; Path=/U17/x", "b=1; Path=/user/17/x"),
+        ("b=1; Path=/apple", "b=1; Path=/apple"),
+        // Flags of one name, or of those that a pattern fits.
+        ("session=x=y; SameSite=None", "session=x=y; Secure; HttpOnly; SameSite=Lax"),
+        ("session=; secure; httponly; Path=/app/", "session=; Path=/; Secure; HttpOnly; SameSite=Lax"),
+        ("abc=1; Secure; SameSite=Strict; HttpOnly", "abc=1; HttpOnly"),
+        ("Session=1", "Session=1; Secure; HttpOnly; SameSite=Lax"),
+        ("sessions=1;Path=/x;Secure", "sessions=1;Path=/x;Secure"),
+        // What nobody has asked for stays as it is.
+        ("b=\"q; uoted\"; Expires=Wed, 21 Oct 2037 07:28:00 GMT", "b=\"q; uoted\"; Expires=Wed, 21 Oct 2037 07:28:00 GMT"),
+        ("session", "session"),
+        ("; Path=/app/", "; Path=/app/"),
+    ] {
+        assert_eq!(cookie("", sent), seen);
+    }
+    assert_eq!(cookie("/raw", "b=1; Path=/app/x"), "b=1; Path=/app/x");
+    // The lines of a block replace those around it, and what comes instead may bring more with it.
+    assert_eq!(cookie("/own", "session=1; Path=/; Domain=shop.internal"), "session=1; Path=/; Secure; Domain=shop.internal");
+    // What the pattern of a cookie has found is gone again for the lines behind it.
+    let answer = ask(&server, "/v1/says/200?Set-Cookie:%20b=1;%20Path=/u5/", "");
+    has(&answer, &["Set-Cookie: b=1; Path=/user/5/\r\n"]);
+    assert!(!answer.contains("X-Group: 5"), "{answer}");
+    // An application that is asked whether somebody may pass has cookies too.
+    has(&ask(&server, "/asked/none", ""), &["404 ", "Set-Cookie: asked=1; Path=/\r\n"]);
+}
+
+#[test]
 fn headers_and_paths_are_translated() {
     let application = Application::start();
     let at = application.address;
@@ -326,7 +383,8 @@ fn headers_and_paths_are_translated() {
         "header X-Frame-Options DENY\nheader X-Seen \"{{client}} {{status}}\"\nheader -X-Application
         /v1/* {{ app http://{at}/head/; app-header X-Real-IP {{client}}; app-header -Accept; app-header Host inner.example }}
         /as-it-is/* {{ app http://{at} }}\n/fixed {{ app http://{at}/head/fixed?a={{query.b}} }}
-        /to/* {{ app http://{at}/; app-redirect http://inner.example/ /outer/; hide X-Hidden }}\n/files/* {{ internal; files files }}
+        /to/* {{ app http://{at}/; app-redirect http://inner.example/ /outer/
+        app-redirect ~* ^http://INNER([0-9])[.]example(/.*) /by/{{1}}{{2}}; hide X-Hidden }}\n/files/* {{ internal; files files }}
         /shown/* {{ app http://{at}/; hide -Server -X-Powered-By }}",
     );
     let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
@@ -349,6 +407,7 @@ fn headers_and_paths_are_translated() {
     assert!(ask(&server, "/as-it-is/x", "").starts_with("HTTP/1.1 200") && application.saw("GET /as-it-is/x HTTP/1.1\r\n"));
     has(&ask(&server, &format!("/to/says/302?Location:%20http://{at}/next"), ""), &["302 ", "location: /to/next\r\n"]);
     has(&ask(&server, "/to/says/302?Location:%20http://inner.example/a", ""), &["location: /outer/a\r\n"]);
+    has(&ask(&server, "/to/says/302?Location:%20http://inner7.example/a%2Fb?c=%3F", ""), &["location: /by/7/a%2Fb?c=%3F\r\n"]);
     has(&ask(&server, "/to/says/302?Location:%20https://other.example/", ""), &["Location: https://other.example/\r\n"]);
     assert!(!ask(&server, "/to/says/200?X-Hidden:%201", "").contains("X-Hidden"));
     // What it says about itself and to the server in front of it is nothing for visitors, until a line says so.

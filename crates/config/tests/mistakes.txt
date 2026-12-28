@@ -2248,3 +2248,58 @@ jetgate.conf:11:5: with this condition, the block has more than 256 cases, becau
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== cookies of an application that nobody can read
+example.com {
+    app 127.0.0.1:3000
+    app-cookie
+    app-cookie domain shop.internal
+    app-cookie name /a/ /b/
+    app-cookie flags session
+    app-cookie flags session httponly
+    app-cookie flags session same-site off
+    app-cookie path ~ ^/(a /
+}
+---
+jetgate.conf:3:5: "app-cookie" says nothing about the cookies
+  3 |     app-cookie
+    |     ^^^^^^^^^^
+  Write for example: app-cookie domain shop.internal shop.example.com, app-cookie path /app/ /, or app-cookie flags * secure.
+
+jetgate.conf:4:5: "app-cookie" needs what is there, and what comes instead
+  4 |     app-cookie domain shop.internal
+    |     ^^^^^^^^^^
+  Write this instead:
+    |     app-cookie domain shop.internal shop.example.com
+
+jetgate.conf:5:16: "app-cookie" needs domain, path or flags, and what is to be changed
+  5 |     app-cookie name /a/ /b/
+    |                ^^^^
+  Write this instead:
+    |     app-cookie domain /a/ /b/
+
+jetgate.conf:6:5: "app-cookie" needs a name, and secure, http-only or same-site behind it
+  6 |     app-cookie flags session
+    |     ^^^^^^^^^^
+  Write this instead:
+    |     app-cookie flags session secure
+
+jetgate.conf:7:30: "app-cookie" needs secure, http-only or same-site, and a - before what has to go
+  7 |     app-cookie flags session httponly
+    |                              ^^^^^^^^
+  Write this instead:
+    |     app-cookie flags session http-only
+
+jetgate.conf:8:40: a cookie has no such rule for other sites
+  8 |     app-cookie flags session same-site off
+    |                                        ^^^
+  Write same-site strict, same-site lax or same-site none, and -same-site to take it away.
+
+jetgate.conf:9:23: this pattern cannot be read: unclosed group
+  9 |     app-cookie path ~ ^/(a /
+    |                       ^^^^
+  Write this instead:
+    |     app-cookie path ~ ^/(a) /
+
+7 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

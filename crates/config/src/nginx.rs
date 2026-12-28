@@ -660,9 +660,6 @@ const MISSING: &[(&str, &str)] = &[
 /// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
 const MISSING_THERE: &[(&str, &str)] = &[
     ("bind", "the address that connections go out from cannot be chosen"),
-    ("cookie_domain", "cookies of the application are not changed yet"),
-    ("cookie_flags", "cookies of the application are not changed yet"),
-    ("cookie_path", "cookies of the application are not changed yet"),
     ("method", "the method of a request is not changed"),
     ("modifier1", "the server does not speak uWSGI yet"),
     ("modifier2", "the server does not speak uWSGI yet"),
@@ -1647,6 +1644,9 @@ const TRANSLATED: &[&str] = &[
     "proxy_cache_path",
     "proxy_cache_valid",
     "proxy_connect_timeout",
+    "proxy_cookie_domain",
+    "proxy_cookie_flags",
+    "proxy_cookie_path",
     "proxy_pass",
     "proxy_read_timeout",
     "proxy_redirect",
@@ -1919,6 +1919,7 @@ impl Translator<'_> {
                                 out.push(make(line, "hide", words));
                             }
                         }
+                        "cookie_domain" | "cookie_path" | "cookie_flags" if once("app-cookie") => self.cookies(level, family, out),
                         "redirect" if once("app-redirect") => {
                             if level.has_above(&[name]) {
                                 out.push(make(line, "app-redirect", vec![own("none")]));
@@ -1928,14 +1929,10 @@ impl Translator<'_> {
                                 match &*words[0].text {
                                     "default" => {}
                                     "off" => out.push(make(line, "app-redirect", vec![own("off")])),
-                                    text if text.starts_with('~') => self.wrong(
-                                        line.at(),
-                                        "jetgate cannot use a pattern here yet, only the start of an address",
-                                        Fix::Skip,
-                                    ),
                                     _ => {
-                                        let words = self.fills(words);
-                                        out.push(make(line, "app-redirect", words));
+                                        let mut own = self.fitting(&words[0], true);
+                                        own.extend(self.fills(&words[1..]));
+                                        out.push(make(line, "app-redirect", own));
                                     }
                                 }
                             }
@@ -2699,6 +2696,9 @@ fn is_done_with(name: &str) -> bool {
         "hide_header",
         "pass_header",
         "redirect",
+        "cookie_domain",
+        "cookie_flags",
+        "cookie_path",
         "next_upstream",
         "next_upstream_tries",
         "next_upstream_timeout",
@@ -3051,6 +3051,66 @@ impl Translator<'_> {
             self.note(line.at(), "nobody gets here, because the server has a \"return\" for everything");
         }
         out.push(Line { words: names, block: Some(lines), remarks: line.remarks.clone() });
+    }
+
+    /// A text, or a pattern as in `~^/a` and `~*^/a`.
+    fn fitting(&mut self, from: &Word, tells_case: bool) -> Vec<Word> {
+        let Some(pattern) = from.text.strip_prefix('~') else { return vec![self.fill(from)] };
+        let (sign, pattern) = match pattern.strip_prefix('*') {
+            Some(pattern) => ("~*", pattern),
+            None => (if tells_case { "~" } else { "~*" }, pattern),
+        };
+        vec![word(from, sign), as_value(self.regex(&Word { text: pattern.to_owned(), ..from.clone() }))]
+    }
+
+    /// The cookies of an application. Each of the three lines replaces only its own kind of a level above, and here one replaces all.
+    fn cookies(&mut self, level: &Level, family: &str, out: &mut Vec<Line>) {
+        let start = out.len();
+        for (name, what) in [("cookie_domain", "domain"), ("cookie_path", "path"), ("cookie_flags", "flags")] {
+            for line in level.list(&[&format!("{family}{name}")]) {
+                let [first, rest @ ..] = &line.words[1..] else { continue };
+                if first.text == "off" && rest.is_empty() {
+                    // The first line of a block takes away what stands around it.
+                    if out.len() == start {
+                        out.push(make(line, "app-cookie", vec![word(first, "off")]));
+                    }
+                    continue;
+                }
+                let mut words = vec![word(first, what)];
+                match &*first.text {
+                    "~" if what == "flags" => words.push(word(first, "*")),
+                    // Only the one for a path tells large letters from small ones.
+                    _ => words.extend(self.fitting(first, what == "path")),
+                }
+                if what != "flags" {
+                    words.extend(self.fills(rest));
+                    out.push(make(line, "app-cookie", words));
+                    continue;
+                }
+                for flag in rest {
+                    let own = match &*flag.text.to_ascii_lowercase() {
+                        "secure" => &["secure"][..],
+                        "nosecure" => &["-secure"],
+                        "httponly" => &["http-only"],
+                        "nohttponly" => &["-http-only"],
+                        "samesite=strict" => &["same-site", "strict"],
+                        "samesite=lax" => &["same-site", "lax"],
+                        "samesite=none" => &["same-site", "none"],
+                        "nosamesite" => &["-same-site"],
+                        _ => {
+                            let fix = "Write the flags that every cookie of this name shall have: secure, httponly, samesite=lax.";
+                            return self.wrong(
+                                flag.at,
+                                "jetgate cannot choose the flags of a cookie with a variable",
+                                Fix::Do(fix.to_owned()),
+                            );
+                        }
+                    };
+                    words.extend(own.iter().map(|text| word(flag, *text)));
+                }
+                out.push(make(line, "app-cookie", words));
+            }
+        }
     }
 
     fn tls(&mut self, server: &Line, names: &[Word], level: &Level, out: &mut Vec<Line>) {
@@ -3878,6 +3938,26 @@ mod tests {
         assert!(new.contains("app-underscore on") && new.contains("app-underscore off"), "{new}");
         let new = good(&format!("underscores_in_headers off; ignore_invalid_headers on; {}", site(""))).0;
         assert!(!new.contains("app-underscore"), "{new}");
+    }
+
+    #[test]
+    fn cookies_of_an_application_are_changed() {
+        let file = r#"server { server_name x.test; proxy_cookie_domain inner.test x.test; proxy_cookie_flags ~ secure;
+            location / { proxy_pass http://127.0.0.1:1; proxy_cookie_path /app/ /; proxy_cookie_path ~^/Old(.*) "$1; HttpOnly"; }
+            location /b/ { proxy_pass http://127.0.0.1:2; proxy_cookie_domain off; proxy_cookie_flags one nosecure SameSite=Lax; }
+            location /c/ { proxy_pass http://127.0.0.1:3; proxy_cookie_flags off; }
+            location /d/ { proxy_pass http://127.0.0.1:4; } }"#;
+        let (new, checked) = good(file);
+        let lines: Vec<_> = new.lines().map(str::trim).filter(|line| line.starts_with("app-cookie")).collect();
+        let (domain, all) = ("app-cookie domain inner.test x.test", "app-cookie flags * secure");
+        let paths = ["app-cookie path /app/ /", "app-cookie path ~ ^/Old(.*) \"{1}; HttpOnly\""];
+        let of_b = ["app-cookie off", "app-cookie flags one -secure same-site lax"];
+        assert_eq!(lines, [&[domain, all, domain][..], &paths, &[all], &of_b, &[domain]].concat());
+        let cookies = |path: &str| checked.sites[0].find(path.as_bytes()).settings.cookies.clone();
+        let count = |path: &str| [cookies(path).domains.len(), cookies(path).paths.len(), cookies(path).flags.len()];
+        assert_eq!([count("/"), count("/b/"), count("/c/"), count("/d/")], [[1, 2, 1], [0, 0, 1], [1, 0, 0], [1, 0, 1]]);
+        let (_, problems, _) = say("server { proxy_cookie_flags one $flag; location / { proxy_pass http://127.0.0.1:1; } }");
+        assert!(problems[0].contains("jetgate cannot choose the flags of a cookie with a variable"), "{problems:?}");
     }
 
     #[test]

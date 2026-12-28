@@ -272,6 +272,37 @@ example.com {
   compresses the result.
 - A response that may be changed has no `ETag` and no `Last-Modified` header, and range requests are not available for it.
 
+## Redirects and cookies
+
+An application often does not know the host name and the path that visitors use. jetgate corrects its redirects without configuration: an
+address of the application server becomes the address of the site. `app-redirect` covers other addresses, and `app-cookie` adapts the
+cookies:
+
+```jetgate
+example.com {
+  /shop/* {
+    app http://10.0.0.5:8080/webshop/
+    app-redirect http://shop.internal/webshop/ /shop/
+    app-cookie path /webshop/ /shop/
+    app-cookie domain shop.internal example.com
+    app-cookie flags session secure http-only same-site lax
+    app-cookie flags * secure
+  }
+}
+```
+
+| Line | Effect |
+| --- | --- |
+| `app-cookie path /webshop/ /shop/` | Replaces the beginning of `Path`. `/webshop` and `/webshop/cart` match, `/webshops` does not |
+| `app-cookie domain shop.internal example.com` | Replaces `Domain`. The new text `""` removes it, and the cookie is only valid for the host name of the request |
+| `app-cookie flags session secure http-only same-site lax` | Adds `Secure`, `HttpOnly` and `SameSite` to the cookie `session`. A minus removes a flag, for example `-secure`. `*` selects all cookies |
+
+- Path, domain and flags are independent of each other. For each of them, the first matching line applies, so a line for one cookie stands
+  above the line for all of them.
+- `~` before the first text makes it a pattern, and `~*` a pattern that ignores case: `app-cookie path ~ ^/v[0-9]+(/.*) {1}`. The new text
+  then replaces the whole value. This also works in `app-redirect`.
+- The lines of a path block replace those of the site. `app-cookie off` disables them.
+
 ## Applications behind HTTPS
 
 An address with `https://` is reached over TLS 1.2 or 1.3:
@@ -371,7 +402,8 @@ For a site or a path:
 | `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
 | `app-certificate /etc/ssl/own-ca.pem` | The certificates that an application with `https://` may present: `checked`, `any` or a file with the certificate of the authority. With `as NAME`, the name in the certificate. | `checked` |
 | `app-client-certificate cert.pem key.pem` | The certificate that jetgate [presents to an application](#applications-behind-https) with `https://`, and its private key. Also `off`. | none |
-| `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in redirects from the application server. | its own address |
+| `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in [redirects from the application server](#redirects-and-cookies). | its own address |
+| `app-cookie path /webshop/ /shop/` | Changes path, domain or flags of the [cookies of the application server](#redirects-and-cookies). Also `off`. | |
 | `hide X-Cache-Status` | A response header that is [not sent to clients](headers.md). | |
 | `replace old new once` | Replaces text in responses. `off` disables the replacements of the site. | |
 
@@ -415,6 +447,10 @@ for 60 seconds, as in nginx.
 
 `least_time` is translated to `pick fastest`, and `slow_start` to `slow-start`. The response time counts up to the header of the response,
 also with `last_byte`.
+
+`proxy_redirect`, `proxy_cookie_domain`, `proxy_cookie_path` and `proxy_cookie_flags` are translated to
+[`app-redirect` and `app-cookie`](#redirects-and-cookies). A path is compared in whole segments: `proxy_cookie_path /app /` does not change
+the path `/apple`.
 
 `underscores_in_headers on;` is translated to `app-underscore on`.
 

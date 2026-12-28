@@ -408,8 +408,8 @@ fn many_changes_leave_nothing_behind() {
         line.trim().trim_end_matches(" kB").parse::<usize>().unwrap()
     };
     let files = || fs::read_dir(format!("/proc/{}/fd", server.number)).unwrap().count();
-    let change = |times: usize| {
-        for number in 0..times {
+    let round = || {
+        for number in 0..100 {
             assert!(server.change(&site(["one", "two"][number % 2], &application)).0);
             assert_eq!(server.get("/").0, 200);
         }
@@ -417,14 +417,14 @@ fn many_changes_leave_nothing_behind() {
         thread::sleep(Duration::from_millis(2500));
         (memory(), files())
     };
-    let (before, open) = change(20);
-    let (mut after, mut open_now) = change(100);
-    let start = Instant::now();
-    while (after >= before + 1000 || open_now > open + 2) && start.elapsed() < PATIENCE {
-        thread::sleep(Duration::from_millis(100));
-        (after, open_now) = (memory(), files());
+    // The first rounds take more: the more changes come at once, the more of the old ones are still there together, and what that needed
+    // is kept for the next time. What a change leaves behind would come on top in every round.
+    let mut seen = vec![round()];
+    let has_grown = |seen: &[(usize, usize)]| !seen.windows(2).any(|two| two[1].0 < two[0].0 + 100 && two[1].1 <= two[0].1 + 2);
+    while has_grown(&seen) {
+        assert!(seen.len() < 10, "kB of memory and open files after each hundred changes: {seen:?}");
+        seen.push(round());
     }
-    assert!(after < before + 1000 && open_now <= open + 2, "{before} kB and {open} files, then {after} kB and {open_now}");
 }
 
 /// How many threads a process has. None if it is gone.

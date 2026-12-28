@@ -2030,11 +2030,12 @@ impl Loader {
     /// Reads what holds in a block or in a condition, and who answers, for one case. PHP also gets a block for its scripts.
     fn settle(&mut self, lines: &[&Line], own: &mut Base, head: Option<&Head>, is_condition: bool) -> Option<(Head, Line, Vec<Line>)> {
         let (mut answer, mut php) = (None, None);
-        let (mut access, mut said_try, mut has_files, mut asked) = (None, false, false, None);
+        let (mut access, mut said_try, mut has_files, mut asked, mut said_cookie) = (None, false, false, None, false);
         for &line in lines {
             let problems = self.problems.len();
             match line.name() {
                 "allow" | "deny" if access.is_none() => access = Some(std::mem::take(&mut own.settings.access)),
+                "app-cookie" if !said_cookie => (said_cookie, own.settings.cookies) = (true, Cookies::default()),
                 "files" | "file" => has_files = true,
                 "try" => said_try = true,
                 _ => {}
@@ -2321,6 +2322,80 @@ fn version(text: &str) -> Option<Version> {
 impl Loader {
     // Lines.
 
+    /// What is there, as a text or as a pattern behind `~` or `~*`, and what comes instead.
+    fn instead(&mut self, line: &Line, words: &[Word]) -> Option<(Fits, Text)> {
+        match self.fits(words)? {
+            (from, [to]) => Some((from, self.text(to))),
+            (_, rest) => self.needs(line, rest.get(1), "what is there, and what comes instead"),
+        }
+    }
+
+    /// A text, or a pattern behind `~` or `~*`, and the words after it.
+    fn fits<'w>(&mut self, words: &'w [Word]) -> Option<(Fits, &'w [Word])> {
+        Some(match words {
+            [sign, pattern, rest @ ..] if matches!(&*sign.text, "~" | "~*") && !sign.quoted => {
+                (Fits::Pattern(self.pattern(pattern, sign.text == "~*")?), rest)
+            }
+            [text, rest @ ..] => (Fits::Text(self.text(text)), rest),
+            [] => (Fits::Text(Text::default()), words),
+        })
+    }
+
+    /// `domain FROM TO`, `path FROM TO`, or `flags NAME secure http-only same-site lax`.
+    fn cookie(&mut self, line: &Line, cookies: &mut Cookies) -> Option<()> {
+        let Some((what, rest)) = line.words[1..].split_first() else {
+            let fix = "Write for example: app-cookie domain shop.internal shop.example.com, app-cookie path /app/ /, or app-cookie flags * secure.";
+            self.wrong(line.at(), "\"app-cookie\" says nothing about the cookies", Fix::Do(fix.to_owned()));
+            return None;
+        };
+        match &*what.text {
+            "domain" => cookies.domains.push(self.instead(line, rest)?),
+            "path" => cookies.paths.push(self.instead(line, rest)?),
+            "flags" => {
+                let (name, rest) = match rest {
+                    [all, rest @ ..] if all.text == "*" => {
+                        (Fits::Pattern(self.pattern(&Word { text: String::new(), ..all.clone() }, false)?), rest)
+                    }
+                    _ => self.fits(rest)?,
+                };
+                if rest.is_empty() {
+                    return self.needs(line, None, "a name, and secure, http-only or same-site behind it");
+                }
+                let flags = self.cookie_flags(line, rest)?;
+                cookies.flags.push((name, flags));
+            }
+            _ => return self.needs(line, Some(what), "domain, path or flags, and what is to be changed"),
+        }
+        Some(())
+    }
+
+    fn cookie_flags(&mut self, line: &Line, mut words: &[Word]) -> Option<CookieFlags> {
+        let mut flags = CookieFlags::default();
+        while let [flag, rest @ ..] = words {
+            words = rest;
+            match &*flag.text {
+                "secure" => flags.secure = Some(true),
+                "-secure" => flags.secure = Some(false),
+                "http-only" => flags.http_only = Some(true),
+                "-http-only" => flags.http_only = Some(false),
+                "-same-site" => flags.same_site = Some(""),
+                "same-site" => {
+                    let kind = words
+                        .first()
+                        .and_then(|word| ["Strict", "Lax", "None"].into_iter().find(|kind| kind.eq_ignore_ascii_case(&word.text)));
+                    let Some(kind) = kind else {
+                        let fix = "Write same-site strict, same-site lax or same-site none, and -same-site to take it away.";
+                        self.wrong(words.first().unwrap_or(flag).at, "a cookie has no such rule for other sites", Fix::Do(fix.to_owned()));
+                        return None;
+                    };
+                    (flags.same_site, words) = (Some(kind), &words[1..]);
+                }
+                _ => return self.needs(line, Some(flag), "secure, http-only or same-site, and a - before what has to go"),
+            }
+        }
+        Some(flags)
+    }
+
     fn switch(&mut self, line: &Line) -> bool {
         match line.words.get(1).map(|word| &*word.text) {
             None | Some("on") => true,
@@ -2572,13 +2647,13 @@ impl Loader {
             }
             "app-redirect" if is_none => (settings.redirects, settings.redirects_as_usual) = (Vec::new(), true),
             "app-redirect" if is_off => (settings.redirects, settings.redirects_as_usual) = (Vec::new(), false),
-            "app-redirect" => match (first, words.get(1)) {
-                (Some(from), Some(to)) => {
-                    let pair = (self.text(from), self.text(to));
-                    settings.redirects.push(pair);
-                }
-                _ => self.needs(line, None, "what is there, and what comes instead").unwrap_or_default(),
-            },
+            "app-redirect" => {
+                settings.redirects.extend(self.instead(line, words));
+            }
+            "app-cookie" if is_off || is_none => settings.cookies = Cookies::default(),
+            "app-cookie" => {
+                self.cookie(line, &mut settings.cookies);
+            }
             "app-certificate" => {
                 settings.app_certificate = match first.map(|word| (word, &*word.text)) {
                     Some((_, "any")) => Some(Checked::No),

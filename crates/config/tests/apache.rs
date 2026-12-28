@@ -2145,6 +2145,44 @@ fn applications_get_what_proxypass_sends_them() {
             "",
         ),
         (
+            "proxy-cookies",
+            "ProxyPreserveHost On\nProxyPassReverseCookieDomain shop.internal shop.example.com\nProxyPass /old http://10.0.0.7/old\n\
+             <Location /shop>\nProxyPass http://10.0.0.5/web.app\nProxyPassReverseCookiePath /web.app /shop\n</Location>\n\
+             <Location /shop/api>\nProxyPass http://10.0.0.6/v1\nProxyPassReverseCookiePath /v1 /shop/api\n</Location>\n",
+            "    /shop {
+        app http://10.0.0.5/web.app
+        app-cookie domain shop.internal shop.example.com
+        app-cookie path ~ ^/web\\.app /shop
+    }
+    /shop/* {
+        app http://10.0.0.5/web.app/
+        app-cookie domain shop.internal shop.example.com
+        app-cookie path ~ ^/web\\.app /shop
+        /shop/api {
+            app http://10.0.0.6/v1
+            app-cookie domain shop.internal shop.example.com
+            app-cookie path ~ ^/web\\.app /shop
+            app-cookie path ~ ^/v1 /shop/api
+        }
+        /shop/api/* {
+            app http://10.0.0.6/v1/
+            app-cookie domain shop.internal shop.example.com
+            app-cookie path ~ ^/web\\.app /shop
+            app-cookie path ~ ^/v1 /shop/api
+        }
+    }
+    /old {
+        app http://10.0.0.7
+        app-cookie domain shop.internal shop.example.com
+    }
+    /old/* {
+        app http://10.0.0.7
+        app-cookie domain shop.internal shop.example.com
+    }
+",
+            "",
+        ),
+        (
             "proxy-socket",
             "ProxyPreserveHost On\nProxyPass /live ws://10.0.0.5:8080/live\nProxyPass /shop unix:/run/shop.sock|http://localhost/\n\
              ProxyPass / unix:/run/site.sock|http://localhost/\nProxyPassReverse / http://localhost:3000/\n",
@@ -2207,7 +2245,6 @@ fn what_proxypass_cannot_say_here_is_a_mistake() {
         ("proxy-redirect", "ProxyPass /a http://10.0.0.5/a\nRedirect / https://example.org/\n".to_owned(), "also fits addresses of"),
         ("proxy-nowhere", format!("ProxyPass /static !\n{app}"), "nothing says where their files are"),
         ("proxy-part", format!("{app}<Location /a>\nProxyPreserveHost On\n</Location>\n"), "only a part"),
-        ("proxy-cookie", format!("{app}ProxyPassReverseCookiePath /x /y\n"), "changes cookies"),
     ] {
         let (folder, checked) = folder(name, &[("httpd.conf", &one_site(&lines))]);
         let said = checked.report(&folder, true);
