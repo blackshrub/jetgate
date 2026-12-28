@@ -302,6 +302,9 @@ directives unchanged. Two differences apply:
 - **Rewriting:** `sub_filter` in nginx does not find text in a compressed response, so `Accept-Encoding` has to be removed in the
   configuration. jetgate requires no such line.
 
+`sticky cookie` is translated to [`sticky`](#sticky-sessions). `sticky route` and `sticky learn` recognize a session by the cookie of the
+application. jetgate uses its own cookie for both, which assigns the client with the first response.
+
 `max_conns` and `queue` are translated to [`limit` and `queue`](#connection-limits-and-request-queue). The limit applies to all workers
 together, also without `zone`. A request that finds no capacity receives status 503, where nginx sends 502. A `queue` without a time waits
 for 60 seconds, as in nginx.

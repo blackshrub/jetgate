@@ -654,7 +654,6 @@ const MISSING: &[(&str, &str)] = &[
     ("ssl_password_file", "a key with a password cannot be read. Take the password out: openssl pkey -in key.pem -out new.pem"),
     ("state", "the addresses of a group stand in the configuration"),
     ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
-    ("sticky", "visitors cannot be kept on one address of the application yet, except with \"pick by\""),
     ("stream", "it has to stand beside \"http\", not in it"),
     ("upstream_conf", "the addresses of a group stand in the configuration"),
     ("uwsgi_pass", "uWSGI is reached over HTTP: start it with --http-socket and use \"app\""),
@@ -1304,7 +1303,15 @@ impl<'a> Translator<'a> {
                                     self.note(option.at, text);
                                 }
                             }
-                            Some(("slow_start" | "service" | "sid", _)) => {
+                            // What the cookie of nginx says about this server. Ours needs no name for it.
+                            Some(("route" | "sid", _)) => {}
+                            None if option.text == "drain" => {
+                                let text =
+                                    "only visitors who are here already go to this address. That is not a setting here, but a command";
+                                let fix = format!("Take \"drain\" out, and write while jetgate runs: jetgate pause {}", words[0].text);
+                                self.wrong(option.at, text, Fix::Do(fix));
+                            }
+                            Some(("slow_start" | "service", _)) => {
                                 self.note(option.at, format!("\"{}\" has no meaning here yet", option.text));
                             }
                             // Names are looked up again by themselves.
@@ -1333,7 +1340,11 @@ impl<'a> Translator<'a> {
                 ("queue", _) => {
                     self.note(line.at(), "\"queue\" is not needed: no server here has \"max_conns\", so no request has to wait for one");
                 }
-                ("sticky" | "sticky_cookie" | "feedback" | "backup_switch", _) => {
+                ("sticky", Some(kind)) => lines.extend(self.sticky(line, kind, &name.text)),
+                // The cookie never tells the address.
+                ("sticky_secret", _) => {}
+                ("sticky_strict", Some(word)) if word.text == "off" => {}
+                ("sticky_strict" | "feedback" | "backup_switch", _) => {
                     self.wrong(line.at(), format!("jetgate cannot do \"{}\" yet", line.name()), Fix::Skip);
                 }
                 (
@@ -2280,6 +2291,36 @@ impl Translator<'_> {
             let test = vec![word(here, "{header.referer}"), word(here, "~*"), word(here, pattern)];
             out.push(Line { block: Some(vec![empty]), ..make(line, "if", test) });
         }
+    }
+
+    /// A visitor who stays with one address. nginx knows them by its own cookie, or by the session that the application gave them. Here
+    /// it is always a cookie of this server, which comes with the first answer, so that the session begins at the same address.
+    fn sticky(&mut self, line: &Line, kind: &Word, group: &str) -> Option<Line> {
+        let own = format!("{group}-server");
+        let name = match (&*kind.text, line.words.get(2)) {
+            ("cookie", Some(name)) => name.clone(),
+            ("route", Some(_)) => word(kind, &own),
+            ("learn", Some(_)) if option(line, "lookup").is_some_and(|from| from.starts_with("$cookie_")) => word(kind, &own),
+            _ => {
+                let text = "jetgate keeps a visitor at one address with a cookie, and with nothing else";
+                self.wrong(line.at(), text, Fix::Line(format!("sticky cookie {own} expires=1h;")));
+                return None;
+            }
+        };
+        if kind.text != "cookie" {
+            let text = format!("visitors stay at one address by a cookie of jetgate, \"{own}\", and not by what the application sends");
+            self.note(line.at(), text);
+        }
+        if let Some(domain) = option(line, "domain") {
+            let text =
+                format!("the cookie counts for one name of the site, not for all of {domain}. Another name may lead to another address");
+            self.note(line.at(), text);
+        }
+        if option(line, "samesite").is_some_and(|value| value.eq_ignore_ascii_case("none")) {
+            self.note(line.at(), "the cookie is not sent from a page of another site that shows this one within it");
+        }
+        let time = option(line, "expires").or_else(|| option(line, "max-age")).map(|time| if time == "max" { "10y" } else { time });
+        Some(make(line, "sticky", [name].into_iter().chain(time.map(|time| word(kind, time))).collect()))
     }
 
     // Steps.
@@ -3393,6 +3434,37 @@ mod tests {
         assert!(!good(&file).0.contains("queue"));
         let why = "\"queue\" is not needed: no server here has \"max_conns\", so no request has to wait for one";
         assert!(say(&file).2.iter().any(|text| text == why));
+    }
+
+    #[test]
+    fn visitors_stay_with_one_address() {
+        let shop = |lines: &str| {
+            let site = "server { listen 8080; server_name shop.test; location / { proxy_pass http://shop; } }";
+            format!("upstream shop {{ server 10.0.0.5:8080 route=a; server 10.0.0.6:8080 sid=b; {lines} }} {site}")
+        };
+        let sticky = |lines: &str| good(&shop(lines)).1.groups[0].sticky.clone().unwrap();
+        let hour = std::time::Duration::from_secs(3600);
+        let named = |name: &str, time| (name.to_owned(), time);
+        assert_eq!(sticky("sticky cookie srv_id;"), named("srv_id", None));
+        assert_eq!(sticky("sticky cookie srv_id expires=1h path=/ httponly secure samesite=strict;"), named("srv_id", Some(hour)));
+        assert_eq!(sticky("sticky cookie srv_id expires=max;"), named("srv_id", Some(hour * 24 * 3650)));
+        assert_eq!(sticky("sticky cookie srv_id max-age=3600; sticky_secret x; sticky_strict off;"), named("srv_id", Some(hour)));
+        assert!(say(&shop("sticky cookie srv_id expires=1h httponly;")).2.iter().all(|text| !text.contains("cookie")));
+
+        // What the application says about its sessions is not read. The visitor stays all the same.
+        for lines in
+            ["sticky learn create=$upstream_cookie_sid lookup=$cookie_sid zone=sessions:1m;", "sticky route $cookie_route $arg_route;"]
+        {
+            assert_eq!(sticky(lines), named("shop-server", None));
+            assert!(say(&shop(lines)).2.iter().any(|text| text.contains("by a cookie of jetgate, \"shop-server\"")), "{lines}");
+        }
+        let notes = say(&shop("sticky cookie srv_id domain=.shop.test samesite=none;")).2.join("\n");
+        assert!(notes.contains("not for all of .shop.test") && notes.contains("from a page of another site"), "{notes}");
+
+        let by_header = "sticky learn create=$upstream_http_x_session lookup=$http_x_session zone=sessions:1m;";
+        for lines in [by_header, "sticky cookie;", "sticky_strict on;", "server 10.0.0.7:8080 drain;"] {
+            assert_eq!(say(&shop(lines)).1.len(), 1, "{lines}");
+        }
     }
 
     #[test]

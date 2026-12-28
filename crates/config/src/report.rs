@@ -460,7 +460,7 @@ fn describe(config: &Config, area: &Area) -> String {
     let folder = area.settings.root.as_ref().map(|folder| folder.root.to_string());
     // The block for everything says more than the site around it.
     let whole = area.starts.iter().find(|(path, ..)| path == b"/").and_then(|(_, number, _)| area.below.get(*number));
-    if let Some(inner) = whole.filter(|inner| !matches!(inner.answer, Answer::Nobody | Answer::Files)) {
+    if let Some(inner) = whole.filter(|inner| !matches!(inner.answer, Answer::Nobody)) {
         return describe(config, inner);
     }
     match &area.answer {

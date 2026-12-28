@@ -427,10 +427,15 @@ impl Asked {
         let usual = match &*self.name {
             "nginx" => "/etc/nginx/nginx.conf",
             "angie" => "/etc/angie/angie.conf",
+            "openresty" => "/usr/local/openresty/nginx/conf/nginx.conf",
             _ => USUAL,
         };
-        let built = Path::new("/usr/local/nginx");
-        if self.name == "nginx" && file.is_none() && !Path::new(usual).exists() && built.join(INNER).exists() {
+        // OpenResty has everything in one folder, and so has an nginx that somebody built. Its paths start there.
+        let (is_built, built) = match &*self.name {
+            "nginx" => (!Path::new(usual).exists(), Path::new("/usr/local/nginx")),
+            name => (name == "openresty", Path::new("/usr/local/openresty/nginx")),
+        };
+        if is_built && file.is_none() && built.join(INNER).exists() {
             folder = folder.or(Some(built.to_path_buf()));
         }
         let path = match (file, &folder) {
