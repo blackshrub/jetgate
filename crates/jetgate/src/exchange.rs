@@ -24,7 +24,7 @@ use crate::{
     streams, tags,
 };
 use cache::{Fill, Stale, Stored};
-use compress::{Codings, Then};
+use compress::{Codings, Packing, Then};
 use config::model::{App, Fits, Hosts, IN_MEMORY, NewPath, Settings, Target, To};
 use firewall::engine::{self, Inspection, Verdict};
 use messages::Frames;
@@ -1111,6 +1111,8 @@ struct Answer {
     reading: Option<Reading>,
     /// The rules want to see the body before anybody gets it.
     is_watched: bool,
+    /// How its body is packed, if the rules read it and know how.
+    packing: Option<Packing>,
     /// It comes from a script.
     records: Option<Box<Records>>,
     /// So much of it does not wait for a slow visitor.
@@ -1224,20 +1226,27 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
         // Nobody can say which part of a changed page this is.
         return Read::Again(true);
     }
-    let mut is_watched = false;
+    let (mut is_watched, mut packing) = (false, None);
     if let Some((number, t)) = plan.inspection.as_mut().filter(|_| !plan.is_judged) {
+        let (firewall, watch) = setup.firewall(*number);
+        let mut headers = Cow::Borrowed(r.headers);
+        if firewall.program.settings.response_body {
+            packing = r.header(b"content-encoding").and_then(Packing::named);
+        }
+        if packing.is_some() {
+            headers.to_mut().retain(|(name, _)| is_for_rules(name, packing));
+        }
         let is_read = |t: &Inspection| t.wants_response_body() && r.body != Body::NONE && !upgrades;
         let judge = |firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection| match firewall.response_head(
             watch,
             t,
             b"HTTP/1.1",
             r.status,
-            r.headers,
+            &headers,
         ) {
             Verdict::Pass if !is_read(t) => firewall.response_body(watch, t, None),
             verdict => verdict,
         };
-        let (firewall, watch) = setup.firewall(*number);
         let verdict = judge(firewall, &mut watch.borrow_mut(), t);
         let verdict = plan.second_opinion(verdict, true, |_, firewall, watch, t| judge(firewall, watch, t));
         is_watched = verdict == Verdict::Pass && plan.inspection.as_ref().is_some_and(|(_, t)| is_read(t));
@@ -1273,7 +1282,20 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
             let speed = r.header(b"x-accel-limit-rate").and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
             let (used, body, reusable, learner) = (r.head_len, r.body, r.reusable, Learner::new(&plan.known, &r));
-            Read::Answer(Answer { sender, speed, used, body, reusable, upgrades, reading, is_watched, records: None, ahead, learner })
+            Read::Answer(Answer {
+                sender,
+                speed,
+                used,
+                body,
+                reusable,
+                upgrades,
+                reading,
+                is_watched,
+                packing,
+                records: None,
+                ahead,
+                learner,
+            })
         }
         Err(status) => {
             // Others ask for the page without the conditions of this visitor.
@@ -1924,7 +1946,7 @@ async fn deliver<'s>(
     mut part: Part,
 ) -> io::Result<Option<Next<'s>>> {
     let time = plan.settings().times.answer;
-    let Answer { speed, mut sender, body, reusable, upgrades, reading, is_watched, records, ahead, learner, .. } = answer;
+    let Answer { speed, mut sender, body, reusable, upgrades, reading, is_watched, packing, records, ahead, learner, .. } = answer;
     // The application may know better than the block.
     let speed = speed.unwrap_or(plan.settings().speed);
     client.pace(speed, plan.settings().speed_after);
@@ -1958,7 +1980,7 @@ async fn deliver<'s>(
         source.link.confirm();
     }
     if is_watched {
-        match Reused::new(inspect_answer(plan, app, &mut source, &mut part, last)).await? {
+        match Reused::new(inspect_answer(plan, app, &mut source, &mut part, packing, last)).await? {
             Ok(is_last) => last = is_last,
             Err(next) => return Ok(Some(next)),
         }
@@ -2094,12 +2116,18 @@ async fn deliver<'s>(
     }
 }
 
+/// Whether the rules hear of this line of an answer. They read the text of a packed one, and would leave it out if they knew.
+fn is_for_rules(name: &[u8], packing: Option<Packing>) -> bool {
+    packing.is_none() || !name.eq_ignore_ascii_case(b"content-encoding")
+}
+
 /// Holds an answer until the rules have seen as much of its body as they want to. Returns whether that was all of it.
 async fn inspect_answer<'s>(
     plan: &mut Plan<'s>,
     app: &'s App,
     source: &mut Source,
     part: &mut Part,
+    packing: Option<Packing>,
     mut last: bool,
 ) -> io::Result<Result<bool, Next<'s>>> {
     let setup = plan.known.setup;
@@ -2116,13 +2144,17 @@ async fn inspect_answer<'s>(
             Err(e) => return Ok(Err(broken(plan, app, &e))),
         }
     }
-    let verdict = firewall.response_body(&mut watch.borrow_mut(), t, Some(&whole));
+    // One byte more than the rules read tells them that there is more. What is not packed, whatever it says, is read as it is.
+    let text = packing.map(|packing| packing.unpack(&whole, limit.saturating_add(1))).filter(|text| !text.is_empty());
+    let seen = text.as_deref().unwrap_or(&whole);
+    let verdict = firewall.response_body(&mut watch.borrow_mut(), t, Some(seen));
     let verdict = plan.second_opinion(verdict, true, |known, firewall, watch, t| {
         let lines = known.reply.lines.split(|&byte| byte == b'\n');
         let colons = lines.filter_map(|line| Some((line, line.iter().position(|&byte| byte == b':')?)));
-        let headers: Vec<_> = colons.map(|(line, at)| (&line[..at], line[at + 1..].trim_ascii())).collect();
+        let headers = colons.map(|(line, at)| (&line[..at], line[at + 1..].trim_ascii()));
+        let headers: Vec<_> = headers.filter(|(name, _)| is_for_rules(name, packing)).collect();
         match firewall.response_head(watch, t, b"HTTP/1.1", known.reply.status, &headers) {
-            Verdict::Pass => firewall.response_body(watch, t, Some(&whole)),
+            Verdict::Pass => firewall.response_body(watch, t, Some(seen)),
             verdict => verdict,
         }
     });

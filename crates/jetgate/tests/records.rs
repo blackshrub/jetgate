@@ -3,7 +3,10 @@ mod common;
 use common::{
     Application, Server, ask, has,
     origin::{Origin, reply},
+    request,
 };
+use compress::{Coding, Encoder, Then};
+use miniz_oxide::deflate::compress_to_vec_zlib;
 use std::{
     fs,
     io::Write,
@@ -143,12 +146,14 @@ fn a_check_creates_no_log_and_tells_what_is_missing() {
     has(&said, &["the rules in own.conf: SecRuleEngine is Off or missing, so no rule runs", "nowhere/named.log cannot be written"]);
 }
 
+/// A page that shows the mistake of a database.
+const LEAK: &str = "<p>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right \
+                    syntax to use near '1' at line 1</p>";
+
 #[test]
 fn answers_are_checked_where_a_line_says_so() {
-    let leak = "<p>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right \
-                syntax to use near '1' at line 1</p>";
-    let origin = Origin::new(move |head, _, stream| {
-        let body = if head.contains("/long") { format!("<p>{}</p>", "word ".repeat(400_000)) } else { leak.to_owned() };
+    let origin = Origin::new(|head, _, stream| {
+        let body = if head.contains("/long") { format!("<p>{}</p>", "word ".repeat(400_000)) } else { LEAK.to_owned() };
         reply(stream, 200, "Content-Type: text/html\r\n", body.as_bytes());
     });
     let config = |lines: &str| format!("example.org {{\nlisten 127.0.0.1:0\napp {}\n{lines}\n}}\n", origin.address);
@@ -160,4 +165,66 @@ fn answers_are_checked_where_a_line_says_so() {
     // The rule that found it, and that which added up.
     let record = lines(&server.folder.join("firewall.log"), 1).remove(0);
     has(&record, &["\"uri\":\"/shop\"", "\"http_code\":403", "\"ruleId\":\"951230\""]);
+}
+
+/// What an application sends that compresses everything, whoever asks.
+fn packed(name: &str, text: &str) -> Vec<u8> {
+    let Some(coding) = Coding::ALL.into_iter().find(|coding| coding.name() == name) else {
+        return compress_to_vec_zlib(text.as_bytes(), 6);
+    };
+    let (mut encoder, mut out) = (Encoder::new(coding, 5), Vec::new());
+    encoder.begin(None);
+    encoder.add(text.as_bytes(), Then::Nothing, &mut out);
+    out
+}
+
+#[test]
+fn compressed_answers_are_checked_as_well() {
+    const CODINGS: [&str; 4] = ["gzip", "deflate", "br", "zstd"];
+    let text = |target: &str| match target {
+        "leak" => LEAK.to_owned(),
+        "fine" => "<p>Good morning</p>".to_owned(),
+        _ => format!("<p>{}</p>", "word ".repeat(400_000)),
+    };
+    let origin = Origin::new(move |head, _, stream| {
+        let mut parts = head.split([' ', '/']).skip(2);
+        let (coding, target) = (parts.next().unwrap(), parts.next().unwrap());
+        let lines = format!("Content-Type: text/html\r\nContent-Encoding: {coding}\r\n");
+        reply(stream, 200, &lines, &packed(coding, &text(target)));
+    });
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\napp {}\nrules responses on\n}}\n", origin.address), &[]);
+    assert_eq!(CODINGS.map(|coding| server.get(&format!("/{coding}/leak")).0), [403; 4]);
+    // The visitor gets the bytes of the application.
+    for (coding, target) in CODINGS.into_iter().flat_map(|coding| [(coding, "fine"), (coding, "long")]) {
+        let answer = server.send(&request(&format!("/{coding}/{target}"), "Connection: close\r\n"));
+        let bytes = packed(coding, &text(target));
+        assert!(answer.ends_with(&bytes), "{coding} {target}");
+        let head = String::from_utf8_lossy(&answer[..answer.len() - bytes.len()]).to_lowercase();
+        has(&head, &["http/1.1 200 ", &format!("content-encoding: {coding}\r\n")]);
+    }
+}
+
+#[test]
+fn whom_the_rules_refuse_is_locked_out() {
+    let origin = Origin::new(|head, _, stream| {
+        let body = if head.contains("leak") { LEAK } else { "<p>fine</p>" };
+        reply(stream, 200, "Content-Type: text/html\r\n", body.as_bytes());
+    });
+    let limits = ["head", "body", "answer"].map(|path| format!("/{path}/* {{ limit 2/m per client for 403 }}\n")).concat();
+    let lines = format!("app {}\nrules responses on\n{limits}", origin.address);
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\n{lines}}}\n"), &[]);
+    let status = |raw: &String| String::from_utf8_lossy(&server.send(raw)).split(' ').nth(1).unwrap_or_default().to_owned();
+    let form = "q=<script>alert(1)</script>";
+    let about = format!("Connection: close\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n", form.len());
+    let attacks = [
+        ("head", request("/head/?q=%3Cscript%3Ealert(1)%3C/script%3E", "Connection: close\r\n")),
+        ("body", request("/body/", &about).replacen("GET", "POST", 1) + form),
+        ("answer", request("/answer/leak", "Connection: close\r\n")),
+    ];
+    for (path, attack) in attacks {
+        let fine = request(&format!("/{path}/fine"), "Connection: close\r\n");
+        // What is let through costs nothing. After two attacks, nobody is asked any more.
+        let seen = [&fine, &fine, &fine, &attack, &attack, &fine].map(status);
+        assert_eq!(seen, ["200", "200", "200", "403", "403", "429"], "{path}");
+    }
 }

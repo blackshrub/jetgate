@@ -1,8 +1,8 @@
-//! Reads what somebody else has compressed with gzip.
+//! Reads what somebody else has compressed with gzip, or with the same method and another head.
 use zlib_rs::{Inflate, InflateFlush, Status};
 
 /// So much text comes out at a time.
-const ROOM: usize = 16 * 1024;
+pub const ROOM: usize = 16 * 1024;
 
 pub struct Unzip {
     engine: Inflate,
@@ -12,22 +12,28 @@ pub struct Unzip {
 impl Default for Unzip {
     fn default() -> Self {
         // The 16 stand for the head and the end that gzip has.
-        Self { engine: Inflate::new(true, 15 + 16), room: vec![0; ROOM] }
+        Self::new(true, 15 + 16)
     }
 }
 
 impl Unzip {
+    /// For a text with the head that these bits of the window stand for, or with none.
+    pub fn new(has_head: bool, window: u8) -> Self {
+        Self { engine: Inflate::new(has_head, window), room: vec![0; ROOM] }
+    }
+
     /// Hands over the text of these bytes, piece by piece, until `take` has enough. Returns whether it wants more bytes.
     pub fn read(&mut self, mut bytes: &[u8], mut take: impl FnMut(&[u8]) -> bool) -> bool {
         loop {
             let (read, written) = (self.engine.total_in(), self.engine.total_out());
-            let Ok(status) = self.engine.decompress(bytes, &mut self.room, InflateFlush::NoFlush) else { return false };
+            let status = self.engine.decompress(bytes, &mut self.room, InflateFlush::NoFlush);
             let length = (self.engine.total_out() - written) as usize;
             bytes = &bytes[(self.engine.total_in() - read) as usize..];
-            if length > 0 && take(&self.room[..length]) || status == Status::StreamEnd {
+            // What came out before a mistake is text as well.
+            if length > 0 && take(&self.room[..length]) || matches!(status, Ok(Status::StreamEnd) | Err(_)) {
                 return false;
             }
-            if length < self.room.len() && (bytes.is_empty() || status == Status::BufError) {
+            if length < self.room.len() && (bytes.is_empty() || matches!(status, Ok(Status::BufError))) {
                 return true;
             }
         }

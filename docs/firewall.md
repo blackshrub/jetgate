@@ -53,6 +53,9 @@ HTML pages and plain texts are checked, up to 512 KB of each. A longer page is d
 receives a page only after the check, so the line is best placed at paths that do not send their pages piece by piece. A rule file can set
 other limits with `SecResponseBodyLimit` and `SecResponseBodyMimeType`.
 
+A page that the application has already compressed with gzip, deflate, Brotli or Zstandard is unpacked for the check. The client receives it
+exactly as the application sent it.
+
 ### WebSocket messages
 
 A chat, a live table or a game keeps one connection open, and everything that a client enters arrives there as messages. One line has the

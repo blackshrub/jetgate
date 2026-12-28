@@ -12,6 +12,7 @@ mod gzip;
 mod huffman;
 mod learn;
 mod search;
+mod unpack;
 mod unzip;
 mod window;
 mod zstd;
@@ -20,6 +21,7 @@ pub use choice::{Codings, wanted};
 pub use common::Common;
 pub use learn::learn;
 use std::{mem, sync::Arc};
+pub use unpack::Packing;
 pub use unzip::Unzip;
 
 /// The one that takes the least time comes first.

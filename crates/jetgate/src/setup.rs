@@ -318,8 +318,8 @@ impl Lines {
         let has_records = settings.rule_log.is_some() || audit.is_some_and(|audit| audit.file.is_some() || audit.folder.is_some());
         ready.wants_answer = has_records && audit.is_some_and(|audit| audit.is_possible)
             || later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
-        // A page for everybody is asked for as it is, and gets smaller here. The rules cannot read an answer that is compressed either,
-        // and nothing can be replaced in it.
+        // A page for everybody is asked for as it is, and gets smaller here. The rules would have to unpack an answer that is
+        // compressed, and nothing can be replaced in it.
         let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
         if settings.cache.store.is_some() && gets_smaller || is_read || !settings.replace.is_empty() {
             ready.replaced.add(CODINGS);
