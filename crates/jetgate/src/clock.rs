@@ -78,7 +78,7 @@ fn local_time(second: u64) -> libc::tm {
     // SAFETY: both are kept until the call is over, and all zeros is a time.
     unsafe {
         let mut time: libc::tm = mem::zeroed();
-        libc::localtime_r(&(second as libc::time_t), &mut time);
+        libc::localtime_r(&(second as _), &mut time);
         time
     }
 }

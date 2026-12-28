@@ -1,0 +1,36 @@
+#!/sbin/openrc-run
+# The web server jetgate under OpenRC.
+
+description="jetgate web server"
+description_reload="Applies a changed configuration while visitors stay connected"
+extra_commands="checkconfig"
+extra_started_commands="reload"
+command=/usr/bin/jetgate
+command_args="/etc/jetgate"
+command_background=yes
+pidfile=/run/jetgate.pid
+output_log=/var/log/jetgate/messages.log
+error_log=/var/log/jetgate/messages.log
+rc_ulimit="-n 1048576"
+
+depend() {
+	need net
+	use dns logger
+	after firewall
+	provide http-server
+}
+
+checkconfig() {
+	"$command" check /etc/jetgate
+}
+
+start_pre() {
+	checkpath --directory --mode 0755 /var/lib/jetgate /var/log/jetgate
+	"$command" check /etc/jetgate >/dev/null || checkconfig
+}
+
+reload() {
+	ebegin "Reloading jetgate"
+	"$command" reload /etc/jetgate
+	eend $?
+}

@@ -27,7 +27,7 @@ pub fn shape() -> *const libc::msghdr {
     static SHAPE: Shape = {
         // SAFETY: these are numbers and pointers, for which zeros are valid.
         let mut shape: libc::msghdr = unsafe { mem::zeroed() };
-        (shape.msg_namelen, shape.msg_controllen) = (NAME as u32, NOTES);
+        (shape.msg_namelen, shape.msg_controllen) = (NAME as u32, NOTES as _);
         Shape(shape)
     };
     &raw const SHAPE.0
@@ -43,7 +43,7 @@ pub unsafe fn receive(from: RawFd, start: *mut u8, room: usize) -> isize {
         let mut place = libc::iovec { iov_base: start.add(START).cast(), iov_len: room - START };
         let mut message: libc::msghdr = mem::zeroed();
         (message.msg_name, message.msg_namelen) = (start.add(LENGTHS).cast(), NAME as u32);
-        (message.msg_control, message.msg_controllen) = (start.add(LENGTHS + NAME).cast(), NOTES);
+        (message.msg_control, message.msg_controllen) = (start.add(LENGTHS + NAME).cast(), NOTES as _);
         (message.msg_iov, message.msg_iovlen) = (&raw mut place, 1);
         let length = libc::recvmsg(from, &raw mut message, 0);
         if length < 0 {
@@ -77,7 +77,7 @@ pub fn pass_on(to: &impl AsRawFd, batch: &Batch, one: &[u8]) -> io::Result<()> {
     // SAFETY: all parts live until the call is over, and the kernel only reads them.
     let sent = unsafe {
         let mut message: libc::msghdr = mem::zeroed();
-        (message.msg_iov, message.msg_iovlen) = (parts.as_mut_ptr(), parts.len());
+        (message.msg_iov, message.msg_iovlen) = (parts.as_mut_ptr(), parts.len() as _);
         libc::sendmsg(to.as_raw_fd(), &raw const message, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
     };
     if sent < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -179,7 +179,7 @@ impl Message {
         if let Some(segment) = segment.filter(|&segment| segment < self.bytes.len()) {
             add(libc::SOL_UDP, libc::UDP_SEGMENT, &(segment as u16).to_ne_bytes());
         }
-        self.raw.msg_controllen = used;
+        self.raw.msg_controllen = used as _;
         self.to.set(to);
     }
 

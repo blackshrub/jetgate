@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex">
+<title>jetgate is running</title>
+<style>
+:root{--ink:#16181d;--quiet:#5a6170;--line:#e4e7ec;--paper:#fff}
+@media(prefers-color-scheme:dark){:root{--ink:#eceef2;--quiet:#9ba2af;--line:#2a2e36;--paper:#121417}}
+body{box-sizing:border-box;min-height:100vh;min-height:100svh;margin:0;padding:clamp(24px,6vw,5rem) max(clamp(24px,6vw,5rem),50vw - 36rem);display:grid;grid-template-rows:auto 1fr auto;gap:2.5rem;background:var(--paper);color:var(--ink);font:1.125rem/1.5 system-ui,sans-serif}
+svg{display:block;width:3rem;height:3rem}
+main{align-self:center;max-width:40rem;min-width:0}
+h1{margin:0 0 1.25rem;font-size:clamp(1.75rem,1.1rem + 4.5vw,3.5rem);font-weight:650;line-height:1.08;letter-spacing:-.025em;text-wrap:balance}
+p{margin:0;max-width:34rem;text-wrap:pretty}
+ol{margin:2.25rem 0 0;padding:0;list-style:none;display:grid;gap:1.75rem;counter-reset:step}
+li{display:grid;grid-template-columns:2rem minmax(0,1fr);gap:.6rem .5rem;counter-increment:step}
+li::before{content:counter(step);font-weight:650;color:var(--quiet);font-variant-numeric:tabular-nums}
+li>*{grid-column:2}
+li>:first-child{grid-row:1}
+pre{margin:0;padding:1rem 1.15rem;border:1px solid var(--line);border-radius:.5rem;overflow-x:auto}
+code{font:clamp(.8125rem,.7rem + .7vw,.9375rem)/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+p code{overflow-wrap:anywhere}
+a{color:inherit;font-weight:600;text-underline-offset:.25em}
+a:hover{text-decoration-thickness:.13em}
+footer{color:var(--quiet);font-size:1rem}
+footer a{display:inline-block;padding:.6rem 0;color:var(--ink)}
+</style>
+<svg viewBox="0 0 64 64" role="img" aria-label="jetgate"><rect width="64" height="64" rx="12" fill="#ffc800"/><path transform="translate(14 12)" d="M30.5 5.5L30.5 22C30.5 28.9 24.9 34.5 18 34.5L11.01 34.5C7.97 34.5 5.5 32.03 5.5 28.99L5.5 23.48" fill="none" stroke="#141414" stroke-width="11"/></svg>
+<main>
+<h1>jetgate is running</h1>
+<p>This page answers until your first site takes its place.</p>
+<ol>
+<li><p>Write your site into <code>/etc/jetgate/sites/<wbr>example.com.conf</code></p>
+<pre><code>example.com {
+  files /var/www/example
+  /api/* app 127.0.0.1:3000
+}</code></pre></li>
+<li><p>Check it and apply it. Visitors stay connected.</p>
+<pre><code>jetgate check &amp;&amp; jetgate reload</code></pre></li>
+</ol>
+</main>
+<footer><a href="https://jetgate.io/docs/">Documentation</a></footer>

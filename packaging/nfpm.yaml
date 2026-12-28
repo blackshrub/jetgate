@@ -1,0 +1,97 @@
+# What the packages contain. packaging/build.sh sets the variables.
+name: jetgate
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+release: ${RELEASE}
+section: web
+priority: optional
+maintainer: blackshrub <12421725+blackshrub@users.noreply.github.com>
+vendor: jetgate
+homepage: https://jetgate.io
+license: Apache-2.0
+description: |
+  Web server, load balancer, cache, firewall and TLS certificates in one program.
+  jetgate serves files and forwards requests to applications over HTTP/1.1,
+  HTTP/2 and HTTP/3. The web application firewall with the OWASP Core Rule Set
+  is active from the first request, and certificates are obtained and renewed
+  automatically. New versions and configurations take over while requests run.
+contents:
+  - src: ${PROGRAM}
+    dst: /usr/bin/jetgate
+    expand: true
+    file_info: { mode: 0755 }
+  - src: packaging/files/jetgate.conf
+    dst: /etc/jetgate/jetgate.conf
+    type: config|noreplace
+  - dst: /etc/jetgate/sites
+    type: dir
+  - src: packaging/welcome/index.html
+    dst: /usr/share/jetgate/welcome/index.html
+  - src: packaging/files/jetgate.logrotate
+    dst: /etc/logrotate.d/jetgate
+    type: config|noreplace
+  - src: LICENSE
+    dst: /usr/share/doc/jetgate/LICENSE
+  - src: crates/firewall/src/injection/LICENSE
+    dst: /usr/share/doc/jetgate/LICENSE.libinjection
+  - src: crates/firewall/crs/LICENSE
+    dst: /usr/share/doc/jetgate/LICENSE.coreruleset
+  - src: CHANGELOG.md
+    dst: /usr/share/doc/jetgate/CHANGELOG.md
+  - src: packaging/files/jetgate.service
+    dst: /usr/lib/systemd/system/jetgate.service
+    packager: deb
+  - src: packaging/files/jetgate.service
+    dst: /usr/lib/systemd/system/jetgate.service
+    packager: rpm
+  - src: packaging/files/jetgate.service
+    dst: /usr/lib/systemd/system/jetgate.service
+    packager: archlinux
+  - src: packaging/files/jetgate.openrc
+    dst: /etc/init.d/jetgate
+    packager: apk
+    file_info: { mode: 0755 }
+overrides:
+  deb:
+    depends: [ libc6 (>= 2.28), passwd ]
+    recommends: [ ca-certificates ]
+    provides: [ httpd ]
+    scripts:
+      preinstall: packaging/scripts/user.sh
+      postinstall: packaging/scripts/deb-installed.sh
+      preremove: packaging/scripts/deb-before-removal.sh
+      postremove: packaging/scripts/deb-removed.sh
+  rpm:
+    depends: [ glibc >= 2.28, /usr/sbin/useradd ]
+    scripts:
+      preinstall: packaging/scripts/user.sh
+      postinstall: packaging/scripts/rpm-installed.sh
+      preremove: packaging/scripts/rpm-before-removal.sh
+      postremove: packaging/scripts/systemd-reload.sh
+  archlinux:
+    depends: [ glibc ]
+    scripts:
+      preinstall: packaging/scripts/user.sh
+      postinstall: packaging/scripts/first-steps.sh
+      preremove: packaging/scripts/systemd-stop.sh
+      postremove: packaging/scripts/systemd-reload.sh
+  apk:
+    scripts:
+      preinstall: packaging/scripts/user.sh
+      postinstall: packaging/scripts/first-steps.sh
+archlinux:
+  packager: jetgate
+  scripts:
+    preupgrade: packaging/scripts/user.sh
+    postupgrade: packaging/scripts/take-over.sh
+apk:
+  scripts:
+    preupgrade: packaging/scripts/user.sh
+    postupgrade: packaging/scripts/take-over.sh
+  signature:
+    key_file: ${KEY_APK}
+    key_name: jetgate
+rpm:
+  signature:
+    key_file: ${KEY_RPM}
