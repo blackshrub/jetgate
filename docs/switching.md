@@ -99,8 +99,25 @@ Each page of this documentation names the directives that jetgate reads unchange
 jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, expiry times, error pages and `.htaccess` files. The
 `.htaccess` files are read together with the configuration, so a change to one of them takes effect with `jetgate reload`.
 
-`RewriteRule`, `ProxyPass` and the handlers for PHP are not translated yet, except for a redirect to HTTPS. `jetgate check` reports each of
-them with file and line. In the language of jetgate, a site with an application and PHP needs four lines:
+`ProxyPass` is read with the lines that belong to it, in a site and in `<Location>`:
+
+```apache
+<VirtualHost *:443>
+  ServerName shop.example.com
+  DocumentRoot /var/www/shop
+  ProxyPreserveHost On
+  ProxyPass /static !
+  ProxyPass / http://127.0.0.1:3000/ timeout=120
+  ProxyPassReverse / http://127.0.0.1:3000/
+</VirtualHost>
+```
+
+- **Order:** Apache uses the first `ProxyPass` that matches, and jetgate the longest address. If a line is never reached in Apache,
+  `jetgate check` names it.
+- **Applications with HTTPS:** Apache does not verify their certificates by default. jetgate keeps this and recommends `checked` instead.
+
+`RewriteRule`, balancers (`balancer://`) and the handlers for PHP are not translated yet, except for a redirect to HTTPS. `jetgate check`
+reports each of them with file and line. In the language of jetgate, a site with an application and PHP needs four lines:
 
 ```jetgate
 shop.example.com {

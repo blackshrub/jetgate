@@ -274,10 +274,16 @@ fn below<'t>(path: &'t str, start: &str) -> Option<&'t str> {
 /// Makes sure that this address has a block.
 fn add(nodes: &mut Vec<Node>, url: &str, folder: Option<String>, has_twin: bool) {
     let url = url.trim_end_matches('/');
+    let has_exact = nodes.iter().any(|node| node.is_exact && node.url == url);
     match nodes.iter_mut().find(|node| node.url == url) {
-        Some(node) => node.has_twin |= has_twin && !node.is_exact && node.way.is_none(),
+        Some(node) => node.has_twin |= has_twin && !has_exact && node.way.is_none(),
         None => nodes.push(Node { url: url.to_owned(), folder, lines: Vec::new(), is_exact: false, has_twin, way: None }),
     }
+}
+
+/// Whether an application answers here.
+fn is_app(lines: &[Line]) -> bool {
+    lines.first().is_some_and(|line| line.name() == "app")
 }
 
 /// A pattern for the name of a file, as a pattern for its address.
@@ -618,6 +624,7 @@ impl<'a> Sites<'a> {
                         section.lines.push(make(line, "try", words.map(|text| word(&line.words[0], text)).to_vec()));
                     }
                     "files" | "filesmatch" if is_folder => {}
+                    name if is_in(super::proxy::IN_SECTIONS, name) && matches!(section.place, Place::Address(_)) => {}
                     name if is_in(super::DONE, name) && !is_in(SETTINGS, name) => {
                         let (place, fix) = if around.iter().any(|one| one.name() == htaccess::FILE) {
                             ("a file .htaccess", "Write it into the site, with the whole address, and delete the line here")
@@ -687,6 +694,16 @@ impl<'a> Sites<'a> {
         let mut others = Vec::new();
         for alias in blocks {
             let inner = alias.block.clone().unwrap_or_default();
+            if is_app(&inner) {
+                let head = &alias.words[0].text;
+                let (url, is_exact) = (head.trim_end_matches("/*").to_owned(), !head.ends_with("/*"));
+                if url.is_empty() {
+                    nodes[0].lines = inner;
+                } else {
+                    nodes.push(Node { url, folder: None, lines: inner, is_exact, has_twin: false, way: None });
+                }
+                continue;
+            }
             let target = inner.iter().find(|line| is_in(" files file ", line.name())).map(|line| line.words[1].text.clone());
             match (&*alias.words[0].text, target) {
                 (url, Some(folder)) if url != "~" => {
@@ -697,6 +714,17 @@ impl<'a> Sites<'a> {
                 }
                 _ => others.push(alias),
             }
+        }
+        // `ProxyPass /api/` leaves `/api` to the site, and a rule may be about both.
+        for at in 1..nodes.len() {
+            let url = nodes[at].url.clone();
+            if nodes[at].is_exact || !is_app(&nodes[at].lines) || nodes.iter().any(|one| one.is_exact && one.url == url) {
+                continue;
+            }
+            let around = nodes.iter().filter(|node| !node.is_exact && node.url != url && below(&url, &node.url).is_some());
+            let near = around.max_by_key(|node| node.url.len());
+            let folder = near.and_then(|node| Some(format!("{}{}", node.folder.as_ref()?, below(&url, &node.url)?)));
+            nodes.push(Node { url, folder, lines: Vec::new(), is_exact: true, has_twin: false, way: None });
         }
         let known = nodes.len();
         for section in &all {
@@ -712,7 +740,10 @@ impl<'a> Sites<'a> {
                     found.iter().for_each(|url| add(&mut nodes, url, Some(folder.clone()), false));
                 }
                 Place::Address(url) if url.len() > 1 => {
-                    let near = nodes[..known].iter().filter(|node| below(url, &node.url).is_some()).max_by_key(|node| node.url.len());
+                    let near = nodes[..known]
+                        .iter()
+                        .filter(|node| !node.is_exact && below(url, &node.url).is_some())
+                        .max_by_key(|node| node.url.len());
                     let folder = near.and_then(|node| Some(format!("{}{}", node.folder.as_ref()?, below(url, &node.url)?)));
                     add(&mut nodes, url, folder.map(|folder| folder.trim_end_matches('/').to_owned()), !url.ends_with('/'));
                 }
@@ -764,6 +795,11 @@ impl<'a> Sites<'a> {
         }
         let mut state = State::default();
         held.iter().for_each(|(_, section)| state.add(section));
+        // Apache looks at no file for what an application answers.
+        let has_no_files = node.folder.is_none() && nodes.iter().any(|one| is_app(&one.lines));
+        if has_no_files {
+            state.list = outer.list;
+        }
         let mut out = node.lines.clone();
         out.extend(self.difference(&state, outer, false, from));
         // Of the blocks for names the first one counts. Those with a rule for visitors come first, the last word of Apache before.
@@ -771,6 +807,7 @@ impl<'a> Sites<'a> {
         for (number, section) in all.iter().enumerate() {
             let is_inside = |start: &String| node.folder.as_deref().is_some_and(|folder| below(folder, start).is_some());
             let mut head = match &section.place {
+                Place::Pattern(..) if has_no_files && section.line.name().starts_with("files") => continue,
                 Place::Pattern(head, within) if within.as_ref().is_none_or(is_inside) => head.clone(),
                 Place::Folders(_) if parts[number].is_some() => Vec::new(),
                 _ => continue,

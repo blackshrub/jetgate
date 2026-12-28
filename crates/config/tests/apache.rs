@@ -167,9 +167,9 @@ fn what_stays_out_is_said_once_for_each_name() {
              Take the line out if it is a slip. If you can do without it, write \"# jetgate: skip\" above it.\n\n1 mistake in 1 file",
         ),
         (
-            "ProxyPass /api http://127.0.0.1:3000/\n    ProxyPass /shop http://127.0.0.1:4000/",
-            "4:5: this version cannot translate \"ProxyPass /api http://127.0.0.1:3000/\" yet\n  \
-             4 |     ProxyPass /api http://127.0.0.1:3000/\n    |     ^^^^^^^^^\n  \
+            "ProxyPassMatch /api http://127.0.0.1:3000/\n    ProxyPassMatch /shop http://127.0.0.1:4000/",
+            "4:5: this version cannot translate \"ProxyPassMatch /api http://127.0.0.1:3000/\" yet\n  \
+             4 |     ProxyPassMatch /api http://127.0.0.1:3000/\n    |     ^^^^^^^^^^^^^^\n  \
              It decides who answers, so nothing goes on without it. Write the sites in our own language for now. \
              See all words with: jetgate words\n\n1 mistake in 1 file",
         ),
@@ -2032,4 +2032,188 @@ fn the_firewall_does_what_the_lines_of_modsecurity_say() {
     let files = debian("DetectionOnly", "SecRuleEngine On\n");
     let (folder, checked) = folder("rules-differ", &files.iter().map(|(path, text)| (*path, &**text)).collect::<Vec<_>>());
     assert!(checked.report(&folder, true).contains("they do not say \"SecRuleEngine On\""), "{}", checked.report(&folder, true));
+}
+
+/// A site of port 80 with these lines.
+fn one_site(lines: &str) -> String {
+    format!("Listen 80\n<VirtualHost *:80>\nServerName example.com\n{lines}</VirtualHost>\n")
+}
+
+#[test]
+fn applications_get_what_proxypass_sends_them() {
+    let mut wrong = String::new();
+    for (name, lines, expected, note) in [
+        (
+            "proxy-all",
+            "ProxyRequests Off\nProxyPreserveHost On\nProxyPass / http://10.0.0.5:8080/ retry=0 timeout=300 connectiontimeout=500ms\n\
+             ProxyPassReverse / http://10.0.0.5:8080/\n<Proxy *>\nOrder deny,allow\nAllow from all\n</Proxy>\n",
+            "    app http://10.0.0.5:8080\n    timeout connect 500ms\n    timeout answer 300s\n",
+            "by itself: retry",
+        ),
+        (
+            "proxy-paths",
+            "DocumentRoot /srv\nProxyPass /api/old/ http://10.0.0.6:80/\nProxyPass /api http://10.0.0.5:8080/v1 timeout=120\n",
+            "    files /srv
+    /api {
+        app http://10.0.0.5:8080/v1
+        app-header Host 10.0.0.5:8080
+        timeout answer 120s
+    }
+    /api/* {
+        app http://10.0.0.5:8080/v1/
+        app-header Host 10.0.0.5:8080
+        timeout answer 120s
+        /api/old/* {
+            app http://10.0.0.6:80/
+            app-header Host 10.0.0.6
+            timeout answer 60s
+        }
+    }
+",
+            "",
+        ),
+        (
+            "proxy-files",
+            "DocumentRoot /var/www\nAlias /media /var/media\nProxyPass /static !\nProxyPass /media/ !\nProxyPass /favicon.ico !\n\
+             ProxyPass / http://10.0.0.5:8080/\nRedirect /old /new\n",
+            "    app http://10.0.0.5:8080
+    app-header Host 10.0.0.5:8080
+    /static {
+        redirect /static/{?query}
+    }
+    /static/* {
+        files /var/www/static
+    }
+    /media/* {
+        files /var/media
+    }
+    /favicon.ico {
+        file /var/www/favicon.ico
+    }
+",
+            "\"Redirect /old /new\" never runs",
+        ),
+        (
+            "proxy-location",
+            "DocumentRoot /srv\n<Location /api>\nProxyPass http://10.0.0.5:8080/api\nProxyPassReverse http://10.0.0.5:8080/api\n\
+             Require ip 10.0.0.0/8\n</Location>\n<Location /api/open>\nRequire all granted\n</Location>\n",
+            "    files /srv
+    /api {
+        app http://10.0.0.5:8080
+        app-header Host 10.0.0.5:8080
+        allow 10.0.0.0/8
+    }
+    /api/* {
+        app http://10.0.0.5:8080
+        app-header Host 10.0.0.5:8080
+        allow 10.0.0.0/8
+        /api/open {
+            allow all
+        }
+        /api/open/* {
+            allow all
+        }
+    }
+",
+            "",
+        ),
+        (
+            "proxy-https",
+            "SSLProxyEngine on\nProxyPass / https://10.0.0.5:8443/\n",
+            "    app https://10.0.0.5:8443
+    app-header Host 10.0.0.5:8443
+    # Apache does not check the certificate of this application, so somebody in between could read everything.
+    # Write checked, or the file with the certificate of its authority, and jetgate checks it.
+    app-certificate any
+",
+            "",
+        ),
+        (
+            "proxy-checked",
+            "SSLProxyEngine on\nSSLProxyVerify require\nProxyPreserveHost On\nProxyPass / https://shop.internal/\n",
+            "    app https://shop.internal\n    app-certificate checked as example.com\n",
+            "",
+        ),
+        (
+            "proxy-unchecked",
+            "SSLProxyEngine on\nProxyPreserveHost On\nProxyPass / https://shop.internal/\n",
+            "    app https://shop.internal
+    # Apache does not check the certificate of this application, so somebody in between could read everything.
+    # Write checked, or the file with the certificate of its authority, and jetgate checks it.
+    app-certificate any as example.com
+",
+            "",
+        ),
+        (
+            "proxy-socket",
+            "ProxyPreserveHost On\nProxyPass /live ws://10.0.0.5:8080/live\nProxyPass /shop unix:/run/shop.sock|http://localhost/\n\
+             ProxyPass / unix:/run/site.sock|http://localhost/\nProxyPassReverse / http://localhost:3000/\n",
+            "    app unix:/run/site.sock
+    app-redirect http://localhost:3000/ /
+    /live {
+        app http://10.0.0.5:8080
+    }
+    /live/* {
+        app http://10.0.0.5:8080
+    }
+    /shop {
+        app unix:/run/shop.sock:/
+    }
+    /shop/* {
+        app unix:/run/shop.sock:/
+    }
+",
+            "one too many or too few",
+        ),
+    ] {
+        let (text, notes) = said(name, &one_site(lines));
+        // Empty lines are the matter of the writer.
+        let text = text.replace("\n\n", "\n");
+        if text != format!("http://example.com, http://* {{\n{expected}}}\n") || !notes.join("\n").contains(note) {
+            wrong += &format!("{name}:\n{text}{notes:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+
+    // Rules for files are not about what an application answers.
+    let lines = "DocumentRoot /srv\nProxyPass /static !\nProxyPass / http://10.0.0.5/\n<FilesMatch \"^\\.ht\">\nRequire all denied\n\
+        </FilesMatch>\n<Directory /srv>\nRequire ip 10.0.0.0/8\n</Directory>\n";
+    let (text, _) = said("proxy-rules", &one_site(lines));
+    let (before, files) = text.split_once("/static/* {").unwrap();
+    assert!(!before.contains("deny") && !before.contains("allow"), "{text}");
+    assert!(files.contains("deny all") && files.contains("allow 10.0.0.0/8"), "{text}");
+}
+
+#[test]
+fn what_proxypass_cannot_say_here_is_a_mistake() {
+    let app = "ProxyPass / http://10.0.0.5/\n";
+    let mut wrong = String::new();
+    for (name, lines, part) in [
+        ("proxy-late", format!("DocumentRoot /srv\n{app}ProxyPass /static !\n"), "is never reached"),
+        ("proxy-later", "ProxyPass /a http://10.0.0.5/a\nProxyPass /a/b http://10.0.0.6/b\n".to_owned(), "is never reached"),
+        (
+            "proxy-section",
+            "<Location /a/b>\nProxyPass http://10.0.0.6/\n</Location>\n<Location /a>\nProxyPass http://10.0.0.5/a\n</Location>\n"
+                .to_owned(),
+            "the last section that fits wins",
+        ),
+        ("proxy-key", "ProxyPass / http://10.0.0.5/ nocanon\n".to_owned(), "nothing like \"nocanon\""),
+        ("proxy-balancer", "ProxyPass / balancer://shop/\n".to_owned(), "cannot translate"),
+        ("proxy-ajp", "ProxyPass / ajp://10.0.0.5:8009/\n".to_owned(), "speak HTTP as well"),
+        ("proxy-slash", "ProxyPass /a/ http://10.0.0.5/b\n".to_owned(), "End both addresses with a slash"),
+        ("proxy-tls", "ProxyPass / https://10.0.0.5/\n".to_owned(), "SSLProxyEngine on"),
+        ("proxy-open", "DocumentRoot /srv\nProxyRequests On\n".to_owned(), "through this one"),
+        ("proxy-errors", format!("{app}ProxyErrorOverride On\n"), "error pages of an application"),
+        ("proxy-redirect", "ProxyPass /a http://10.0.0.5/a\nRedirect / https://example.org/\n".to_owned(), "also fits addresses of"),
+        ("proxy-nowhere", format!("ProxyPass /static !\n{app}"), "nothing says where their files are"),
+        ("proxy-part", format!("{app}<Location /a>\nProxyPreserveHost On\n</Location>\n"), "only a part"),
+        ("proxy-cookie", format!("{app}ProxyPassReverseCookiePath /x /y\n"), "changes cookies"),
+    ] {
+        let (folder, checked) = folder(name, &[("httpd.conf", &one_site(&lines))]);
+        let said = checked.report(&folder, true);
+        if checked.is_fine() || !said.contains(part) || said.matches("httpd.conf:").count() != 1 {
+            wrong += &format!("{name}:\n{said}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }

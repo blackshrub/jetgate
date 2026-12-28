@@ -1,5 +1,5 @@
 //! Sites of port 80 that only send everybody to HTTPS. jetgate does that by itself.
-use super::{Host, Line, Sites, is_in, is_plain, last, paths, values};
+use super::{Host, Line, Sites, is_in, is_plain, last, paths, proxy::is_before_redirects, values};
 use crate::pattern::Pattern;
 
 /// Two paths that stand for all of them. Who sends both to the same place with HTTPS sends everything there.
@@ -108,7 +108,7 @@ impl<'a> Sites<'a> {
             let names = std::mem::take(&mut hosts[place].names);
             let (needless, others): (Vec<_>, Vec<_>) = names.into_iter().partition(|name| {
                 let mut secure = hosts.iter().filter(|host| host.tls && host.is_usual());
-                secure.any(|host| host.has(name)) && is_plain(name, hosts) && is_sent(lines, &name.text)
+                secure.any(|host| host.has(name)) && is_plain(name, hosts) && is_sent(lines, &name.text) && !is_before_redirects(lines)
             });
             if needless.is_empty() {
                 hosts[place].names = others;

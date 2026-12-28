@@ -14,6 +14,7 @@ mod logins;
 mod logs;
 mod marks;
 mod paths;
+mod proxy;
 mod sections;
 mod smaller;
 
@@ -51,20 +52,9 @@ const LATER: &[(&str, &[&str])] = &[
         &[
             "Proxy",
             "ProxyMatch",
-            "ProxyPass",
             "ProxyPassMatch",
-            "ProxyPassReverse",
-            "ProxyPassReverseCookieDomain",
-            "ProxyPassReverseCookiePath",
-            "ProxyPreserveHost",
-            "ProxyRequests",
-            "ProxyTimeout",
             "ProxySet",
-            "ProxyErrorOverride",
-            "ProxyVia",
-            "ProxyAddHeaders",
             "BalancerMember",
-            "SSLProxyEngine",
             "SetHandler",
             "AddHandler",
             "RemoveHandler",
@@ -106,7 +96,11 @@ pub(super) const DONE: &str = " secruleengine accessfilename customlog transferl
     directory directorymatch files filesmatch location locationmatch require requireall requireany requirenone \
     order allow deny allowoverride allowoverridelist options \
     addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \
-    unsetenv passenv satisfy authtype authname authuserfile authgroupfile authbasicprovider ";
+    unsetenv passenv satisfy authtype authname authuserfile authgroupfile authbasicprovider \
+    proxypass proxypassreverse proxypassreversecookiedomain proxypassreversecookiepath proxypreservehost \
+    proxyrequests proxytimeout proxyerroroverride proxyvia proxyaddheaders sslproxyengine sslproxyverify \
+    sslproxycacertificatefile sslproxycacertificatepath sslproxymachinecertificatefile sslproxycheckpeername \
+    sslproxycheckpeercn sslproxycheckpeerexpire sslproxycarevocationcheck ";
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
@@ -385,7 +379,7 @@ impl<'a> Sites<'a> {
             return self.wrong(line.at(), text, "Write it into the <Directory> or <Location> that it is about");
         }
         // The reader makes names with a space itself.
-        if is_in(DONE, name) || name.contains(' ') {
+        if is_in(DONE, name) || name.contains(' ') || proxy::is_open(line) {
             return;
         }
         if is_in(BY_ITSELF, name) {
@@ -502,9 +496,13 @@ impl<'a> Sites<'a> {
             if !std::ptr::eq(host.lines, self.main) {
                 self.firewall(host.lines, &mut lines);
             }
+            let apps = self.apps(host.lines);
             // Nobody gets to the files of a site that sends everybody away.
-            if let Some(blocks) = self.ways(host.lines, &mut lines) {
-                let root = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot")).map(|root| self.path(root));
+            if let Some(mut blocks) = self.ways(host.lines, &apps, &mut lines) {
+                // An application for all addresses takes the place of the files.
+                let root = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot"));
+                let root = root.filter(|_| !apps.is_for_all()).map(|root| self.path(root));
+                blocks.extend(apps.blocks);
                 let folder = root.as_ref().map(|root| root.text.trim_end_matches('/').to_owned());
                 lines.extend(root.map(|root| make(host.line, "files", vec![root])));
                 self.kept(host.lines, &mut lines);

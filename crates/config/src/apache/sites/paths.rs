@@ -1,5 +1,5 @@
 //! Which address leads where: redirects, aliases, first pages and error pages.
-use super::{Line, Sites, Word, all, values};
+use super::{Line, Sites, Word, all, proxy::Apps, values};
 use crate::{
     nginx::{make, word},
     tree::At,
@@ -8,7 +8,7 @@ use crate::{
 use std::path::Path;
 
 /// Signs that mean something in a pattern.
-const SPECIAL: &str = r"\.+*?()|[]{}^$";
+pub(super) const SPECIAL: &str = r"\.+*?()|[]{}^$";
 
 /// A Redirect in any of its forms.
 pub(super) struct Redirect<'a> {
@@ -190,7 +190,7 @@ impl<'a> Sites<'a> {
     }
 
     /// The blocks of an Alias. `earlier` are patterns that Apache asks before it.
-    fn alias(&mut self, from: &Word, url: &str, to: &Word, earlier: Vec<Line>, out: &mut Vec<Line>) {
+    pub(super) fn alias(&mut self, from: &Word, url: &str, to: &Word, earlier: Vec<Line>, out: &mut Vec<Line>) {
         let mut to = self.path(to);
         let ending = |text: &str| Path::new(text).extension().and_then(|end| end.to_str()).map(str::to_ascii_lowercase);
         let is_name = |end: &String| end.starts_with(|sign: char| sign.is_ascii_alphabetic());
@@ -213,7 +213,7 @@ impl<'a> Sites<'a> {
 
     /// Redirects and aliases, those of the site before those above the sites, as Apache asks them. Redirects come first.
     /// Gives back the blocks, or nothing if nobody gets past the redirects.
-    pub(super) fn ways(&mut self, own: &'a [Line], out: &mut Vec<Line>) -> Option<Vec<Line>> {
+    pub(super) fn ways(&mut self, own: &'a [Line], apps: &Apps<'a>, out: &mut Vec<Line>) -> Option<Vec<Line>> {
         let lists = [own, self.main];
         let each = |start: &'static str| {
             let lists = lists.into_iter().enumerate();
@@ -228,7 +228,7 @@ impl<'a> Sites<'a> {
                 self.once(line.at(), format!("\"{}\" does not say where people go", self.shown(line)), Some(fix));
                 continue;
             };
-            if self.is_late(place, line, &redirect.from.text, &taken) {
+            if self.is_taken(place, line, &redirect.from.text, apps) || self.is_late(place, line, &redirect.from.text, &taken) {
                 continue;
             }
             out.push(self.send(line, &redirect));
@@ -247,7 +247,7 @@ impl<'a> Sites<'a> {
             let is_pattern = line.name() == "aliasmatch";
             let plain_form = if is_pattern { beginning(&from.text, &to.text) } else { Some((from.text.clone(), to.text.clone())) };
             let url = plain_form.as_ref().map_or(&*from.text, |(url, _)| url);
-            if self.is_late(place, line, url, &taken) {
+            if self.is_taken(place, line, &from.text, apps) || self.is_late(place, line, url, &taken) {
                 continue;
             }
             let Some((url, folder)) = plain_form else {
@@ -275,6 +275,7 @@ impl<'a> Sites<'a> {
             self.alias(from, &url, &word(to, folder), earlier, &mut blocks);
             taken.push((place, url, line));
         }
+        self.exceptions(own, apps, &mut blocks);
         blocks.extend(patterns.into_iter().filter(|(.., is_outside)| *is_outside).map(|(_, found, _)| found));
         let is_all = |(_, from, line): &(usize, String, &Line)| from == "/" && line.name().starts_with("redirect");
         (!taken.iter().any(is_all)).then_some(blocks)
