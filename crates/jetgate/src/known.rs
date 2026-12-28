@@ -15,7 +15,7 @@ use crate::{
     told::Told,
 };
 use config::{
-    model::{Answer, Area, Ask, CopyTo, Folder, Links, Map, Purge, Settings, Signed, Site, To, Token},
+    model::{Answer, Area, Ask, CopyTo, Folder, Links, Purge, Settings, Signed, Site, To, Token},
     pattern::Pattern,
     value::{Piece, Text, Value},
 };
@@ -69,6 +69,16 @@ impl Visitor {
 struct Groups {
     text: Vec<u8>,
     ends: Vec<usize>,
+    /// It has looked at the path, so all of it is decoded.
+    is_of_path: bool,
+}
+
+/// What a name stands for that the configuration has made.
+#[derive(Clone, Default)]
+struct Slot {
+    text: Vec<u8>,
+    /// It is the path of the visitor or a part of it, so it is decoded.
+    is_of_path: bool,
 }
 
 /// How an application has answered.
@@ -124,9 +134,9 @@ pub struct Known<'s> {
     pub client: SocketAddr,
     /// What the last pattern has found.
     groups: RefCell<Groups>,
-    slots: Vec<Vec<u8>>,
+    slots: Vec<Slot>,
     /// The same for names that only a table knows, which is asked while a text is written.
-    by_maps: RefCell<Vec<(usize, Vec<u8>)>>,
+    by_maps: RefCell<Vec<(usize, Slot)>>,
     pub user: Vec<u8>,
     /// Who has signed in at the provider of `login with`.
     pub signed_in: Option<::signin::Session>,
@@ -243,6 +253,27 @@ pub fn encode(path: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+/// The same for what a decoded path has written into an address from this place on. In a query, two more signs would mean something else.
+fn escape(out: &mut Vec<u8>, from: usize, is_query: bool) {
+    for c in out.split_off(from) {
+        match c {
+            b'&' if is_query => out.extend_from_slice(b"%26"),
+            b'+' if is_query => out.extend_from_slice(b"%2B"),
+            c => encode(&[c], out),
+        }
+    }
+}
+
+/// Takes care that nothing in an address can end its line. All else in it stays as it is.
+pub fn keep_in_line(address: &mut Vec<u8>, from: usize) {
+    let is_odd = |c: u8| c <= b' ' || c >= 0x7f;
+    if address[from..].iter().any(|&c| is_odd(c)) {
+        for c in address.split_off(from) {
+            if is_odd(c) { encode(&[c], address) } else { address.push(c) }
+        }
+    }
+}
+
 fn join<'a>(all: impl Iterator<Item = &'a [u8]>, between: &[u8], out: &mut Vec<u8>) {
     for (n, one) in all.enumerate() {
         if n > 0 {
@@ -283,7 +314,7 @@ pub struct Carried {
     client: SocketAddr,
     began: u64,
     id: u128,
-    slots: Vec<Vec<u8>>,
+    slots: Vec<Slot>,
     user: Vec<u8>,
     signed_in: Option<::signin::Session>,
     path: Option<Vec<u8>>,
@@ -351,7 +382,7 @@ impl<'s> Known<'s> {
             client: visitor.origin(&site.area.settings),
             groups: RefCell::default(),
             by_maps: RefCell::default(),
-            slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![Vec::new(); setup.config().slots.len()] },
+            slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![Slot::default(); setup.config().slots.len()] },
             user: Vec::new(),
             signed_in: None,
             id: Cell::new(0),
@@ -487,10 +518,6 @@ impl<'s> Known<'s> {
     /// a question mark in it belongs to a name and begins nothing. `own` is the pattern that has just found its parts in the path. In a link for the
     /// visitor, and in a query, such signs are escaped.
     pub fn way(&self, text: &Text, own: Option<&Pattern>, is_link: bool) -> (Vec<u8>, Option<Vec<u8>>) {
-        let is_own = |slot: usize| {
-            let name = self.setup.config().slots.get(slot);
-            own.is_some_and(|own| own.names().iter().any(|(_, own)| Some(own) == name))
-        };
         let (mut out, mut query) = (Vec::new(), None);
         for piece in &text.0 {
             let from = out.len();
@@ -502,19 +529,13 @@ impl<'s> Known<'s> {
                 Piece::Value(value) => {
                     self.value(value, &mut out);
                     let is_group = matches!(value, Value::Group(_));
-                    (is_group || *value == Value::Path || matches!(value, Value::Slot(slot) if is_own(*slot)), is_group)
+                    (is_group || self.is_of_path(value), is_group)
                 }
             };
             if !is_decoded {
                 query = query.or_else(|| Some(from + out[from..].iter().position(|&c| c == b'?')?));
             } else if is_link || query.is_some() && (own.is_some() && is_group || !self.area.settings.like_nginx) {
-                for c in out.split_off(from) {
-                    match c {
-                        b'&' if query.is_some() => out.extend_from_slice(b"%26"),
-                        b'+' if query.is_some() => out.extend_from_slice(b"%2B"),
-                        c => encode(&[c], &mut out),
-                    }
-                }
+                escape(&mut out, from, query.is_some());
             }
         }
         let query = query.map(|at| out.split_off(at).split_off(1));
@@ -534,30 +555,57 @@ impl<'s> Known<'s> {
         self.places.lines(&self.head).take_while(move |_| is_there).filter_map(move |line| http::value(line, name))
     }
 
-    pub fn set(&mut self, slot: usize, value: Vec<u8>) {
+    pub fn set(&mut self, slot: usize, text: Vec<u8>) {
+        self.put(slot, Slot { text, is_of_path: false });
+    }
+
+    /// The same with a text of the configuration.
+    pub fn set_to(&mut self, slot: usize, text: &Text) {
+        let is_of_path = self.is_path(text);
+        self.put(slot, Slot { text: self.filled(text), is_of_path });
+    }
+
+    fn put(&mut self, slot: usize, new: Slot) {
         if let Some(place) = self.slots.get_mut(slot) {
-            *place = value;
+            *place = new;
         }
     }
 
-    /// Whether a pattern fits. If it does, what it has found can be filled in from now on.
-    pub fn fits(&mut self, pattern: &Pattern, value: &[u8]) -> bool {
-        let Some(groups) = Groups::of(pattern, value) else { return false };
-        for (slot, text) in self.named(pattern, &groups) {
-            self.set(slot, text);
+    /// Whether a text is nothing but the path of the visitor, or a part of it.
+    pub fn is_path(&self, text: &Text) -> bool {
+        matches!(&text.0[..], [Piece::Value(value)] if self.is_of_path(value))
+    }
+
+    fn is_of_path(&self, value: &Value) -> bool {
+        match value {
+            Value::Path => true,
+            Value::Group(_) => self.groups.borrow().is_of_path,
+            Value::Slot(number) => match self.slots.get(*number) {
+                Some(slot) if !slot.text.is_empty() => slot.is_of_path,
+                _ => self.by_maps.borrow().iter().any(|(slot, found)| slot == number && found.is_of_path),
+            },
+            _ => false,
+        }
+    }
+
+    /// Whether a pattern fits. If it does, what it has found can be filled in from now on. `is_path`: the value is that of the path.
+    pub fn fits(&mut self, pattern: &Pattern, value: &[u8], is_path: bool) -> bool {
+        let Some(groups) = Groups::of(pattern, value, is_path) else { return false };
+        for (slot, found) in self.named(pattern, &groups) {
+            self.put(slot, found);
         }
         self.groups = groups.into();
         true
     }
 
     /// What the groups with a name have found, and where it belongs.
-    fn named(&self, pattern: &Pattern, groups: &Groups) -> Vec<(usize, Vec<u8>)> {
+    fn named(&self, pattern: &Pattern, groups: &Groups) -> Vec<(usize, Slot)> {
         let slots = &self.setup.config().slots;
         let found = pattern
             .names()
             .iter()
             .filter_map(|(number, name)| Some((slots.iter().position(|slot| slot == name)?, groups.get(*number)?.to_vec())));
-        found.collect()
+        found.map(|(slot, text)| (slot, Slot { text, is_of_path: groups.is_of_path })).collect()
     }
 
     pub fn fill(&self, text: &Text, out: &mut Vec<u8>) {
@@ -573,6 +621,31 @@ impl<'s> Known<'s> {
         let mut out = Vec::new();
         self.fill(text, &mut out);
         out
+    }
+
+    /// Fills in an address for a visitor or for an application. What comes out of the path is decoded, so its signs are escaped again:
+    /// otherwise a question mark in the name of a file would begin a query.
+    pub fn address(&self, text: &Text) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.fill_address(text, &mut out);
+        out
+    }
+
+    fn fill_address(&self, text: &Text, out: &mut Vec<u8>) {
+        for piece in &text.0 {
+            match piece {
+                Piece::Fixed(text) => out.extend_from_slice(text.as_bytes()),
+                Piece::Value(Value::Map(number)) => self.map(*number, out, Self::fill_address),
+                Piece::Value(value) => {
+                    let from = out.len();
+                    self.value(value, out);
+                    if self.is_of_path(value) {
+                        let is_query = out[..from].contains(&b'?');
+                        escape(out, from, is_query);
+                    }
+                }
+            }
+        }
     }
 
     /// Writes a header, or nothing if its value is empty. Nobody can end the line with what they have sent.
@@ -782,16 +855,15 @@ impl<'s> Known<'s> {
         says
     }
 
-    fn map(&self, map: &Map, out: &mut Vec<u8>) {
+    /// Writes what a table says, with `fill` for its text.
+    fn map(&self, number: usize, out: &mut Vec<u8>, fill: impl Fn(&Self, &Text, &mut Vec<u8>)) {
         // Maps that lead to each other in a circle say nothing.
-        if self.depth.get() > 8 {
-            return;
-        }
+        let Some(map) = self.setup.config().maps.get(number).filter(|_| self.depth.get() <= 8) else { return };
         self.depth.set(self.depth.get() + 1);
-        let value = self.filled(&map.from);
+        let (value, is_path) = (self.filled(&map.from), self.is_path(&map.from));
         let (text, pattern) = map.find(&value);
         let pattern = pattern.filter(|pattern| !pattern.names().is_empty() || text.has_parts());
-        if let Some((pattern, groups)) = pattern.and_then(|pattern| Some((pattern, Groups::of(pattern, &value)?))) {
+        if let Some((pattern, groups)) = pattern.and_then(|pattern| Some((pattern, Groups::of(pattern, &value, is_path)?))) {
             for (slot, text) in self.named(pattern, &groups) {
                 let mut found = self.by_maps.borrow_mut();
                 found.retain(|(known, _)| *known != slot);
@@ -799,10 +871,10 @@ impl<'s> Known<'s> {
             }
             // Those of the block count again once the value is written.
             let before = self.groups.replace(groups);
-            self.fill(text, out);
+            fill(self, text, out);
             self.groups.replace(before);
         } else {
-            self.fill(text, out);
+            fill(self, text, out);
         }
         self.depth.set(self.depth.get() - 1);
     }
@@ -920,19 +992,14 @@ impl<'s> Known<'s> {
             Value::Field(name) => self.field(name).unwrap_or_default(),
             Value::Group(number) => return out.extend_from_slice(self.groups.borrow().get(*number).unwrap_or_default()),
             Value::Slot(number) => match self.slots.get(*number) {
-                Some(text) if !text.is_empty() => text,
+                Some(slot) if !slot.text.is_empty() => &slot.text,
                 _ => {
                     let found = self.by_maps.borrow();
-                    let text = found.iter().find(|(slot, _)| slot == number).map_or(&b""[..], |(_, text)| text);
+                    let text = found.iter().find(|(slot, _)| slot == number).map_or(&b""[..], |(_, found)| &found.text);
                     return out.extend_from_slice(text);
                 }
             },
-            Value::Map(number) => {
-                if let Some(map) = self.setup.config().maps.get(*number) {
-                    self.map(map, out);
-                }
-                return;
-            }
+            Value::Map(number) => return self.map(*number, out, Self::fill),
             Value::Answer(name) => return join(values(&self.answer_lines, name.as_bytes()), between(name), out),
             Value::AppHeader(name) => return join(values(&self.reply.lines, name.as_bytes()), between(name), out),
             Value::Login(name) => {
@@ -1043,8 +1110,8 @@ impl Reply {
 
 impl Groups {
     /// What a pattern finds in a value, if it fits.
-    fn of(pattern: &Pattern, value: &[u8]) -> Option<Self> {
-        let mut groups = Self::default();
+    fn of(pattern: &Pattern, value: &[u8], is_of_path: bool) -> Option<Self> {
+        let mut groups = Self { is_of_path, ..Self::default() };
         let fits = pattern.captures(value, &mut |number, text| {
             if number < 10 {
                 groups.ends.resize(number, groups.text.len());

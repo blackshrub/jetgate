@@ -78,7 +78,7 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
     if !site.patterns.is_empty() {
         let mut host = Vec::new();
         known.value(&Value::Host, &mut host);
-        site.patterns.iter().any(|pattern| known.fits(pattern, &host));
+        site.patterns.iter().any(|pattern| known.fits(pattern, &host, false));
     }
     let moved = https.map(|port| {
         let mut to = b"https://".to_vec();
@@ -137,7 +137,7 @@ fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         known.area = site.find_by(known.path(), |pattern| patterns.push(pattern));
         if !patterns.is_empty() {
             let path = known.path().to_vec();
-            patterns.into_iter().for_each(|pattern| _ = known.fits(pattern, &path));
+            patterns.into_iter().for_each(|pattern| _ = known.fits(pattern, &path, true));
         }
         if let Some(instead) = known.instead.filter(|_| known.area.number == site.area.number) {
             known.area = instead;
@@ -170,13 +170,10 @@ fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
     let mut changed = false;
     for step in all {
         match step {
-            Step::Set(slot, text) => {
-                let value = known.filled(text);
-                known.set(*slot, value);
-            }
+            Step::Set(slot, text) => known.set_to(*slot, text),
             Step::Rewrite { pattern, to: text, then } => {
                 let path = known.path().to_vec();
-                if !known.fits(pattern, &path) {
+                if !known.fits(pattern, &path, true) {
                     continue;
                 }
                 let is_moved = matches!(then, Then::Redirect(_));
@@ -241,8 +238,8 @@ fn holds(known: &mut Known, test: &Test) -> bool {
             others.iter().any(|other| one == known.filled(other))
         }
         Test::Matches(text, pattern) => {
-            let value = known.filled(text);
-            known.fits(pattern, &value)
+            let (value, is_path) = (known.filled(text), known.is_path(text));
+            known.fits(pattern, &value, is_path)
         }
         Test::Exists(text, kind) => {
             let entry = known.look(known.area, &known.filled(text));
@@ -619,11 +616,10 @@ fn say<'s>(known: &Known<'s>, respond: &'s Respond) -> Next<'s> {
     let is_page =
         respond.text.as_ref().is_some_and(|text| matches!(text.0.first(), Some(Piece::Fixed(text)) if text.trim_start().starts_with('<')));
     let kind = if is_page { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" };
-    let text = respond.text.as_ref().map(|text| known.filled(text));
-    match (respond.status, text) {
+    match (respond.status, &respond.text) {
         (444, _) => Next::Drop,
-        (status @ (301 | 302 | 303 | 307 | 308), text) => Next::Move(status, text.unwrap_or_default()),
-        (status, Some(text)) => Next::Say(status, kind, text),
+        (status @ (301 | 302 | 303 | 307 | 308), to) => Next::Move(status, to.as_ref().map(|to| known.address(to)).unwrap_or_default()),
+        (status, Some(text)) => Next::Say(status, kind, known.filled(text)),
         (status @ 300.., None) => Next::Refuse(status),
         (status, None) => Next::Say(status, kind, Vec::new()),
     }
@@ -688,7 +684,7 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         }
         _ => {
             let status = known.page_status.take().filter(|status| matches!(status, 301 | 303 | 307 | 308)).unwrap_or(302);
-            Some(Next::Move(status, to))
+            Some(Next::Move(status, known.address(&page.to)))
         }
     }
 }

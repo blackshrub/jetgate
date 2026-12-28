@@ -6,7 +6,7 @@ use crate::{
     files::{self, Offer, Sent},
     http::{self, Body, Chunks, Head, write_field},
     http1,
-    known::{Known, Reply, Visitor, bare, encode, is_condition, port},
+    known::{Known, Reply, Visitor, bare, encode, is_condition, keep_in_line, port},
     limits::{self, Counter},
     list, login, net,
     numbers::{self, Counting, Reason},
@@ -501,7 +501,7 @@ fn write_path(known: &Known, app: &App, out: &mut Vec<u8>) {
     let from = out.len();
     if let To::Text(text) = &app.to {
         // An address may have a path behind it, which is then the whole of it.
-        let address = known.filled(text);
+        let address = known.address(text);
         out.extend_from_slice(application::split(&address).map_or(b"", |(_, rest)| rest));
         if out.get(from) == Some(&b'?') {
             out.insert(from, b'/');
@@ -511,7 +511,7 @@ fn write_path(known: &Known, app: &App, out: &mut Vec<u8>) {
     match &app.path {
         _ if out.len() > from => query = None,
         Some(NewPath::Whole(text)) => {
-            known.fill(text, out);
+            out.extend_from_slice(&known.address(text));
             query = None;
         }
         Some(NewPath::Start { skip, by }) if !known.is_final => {
@@ -525,12 +525,7 @@ fn write_path(known: &Known, app: &App, out: &mut Vec<u8>) {
         out.push(b'?');
         out.extend_from_slice(query);
     }
-    // Nothing in it can end the line.
-    if out[from..].iter().any(|&c| c <= b' ' || c >= 0x7f) {
-        for c in out.split_off(from) {
-            if c <= b' ' || c >= 0x7f { encode(&[c], out) } else { out.push(c) }
-        }
-    }
+    keep_in_line(out, from);
 }
 
 /// Whoever asked, in any protocol.
@@ -760,7 +755,10 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
                 route::inside(&mut plan.known, &to)
             }
             Next::Say(status, kind, text) => return say(client, &mut plan.known, status, None, (kind, text)).await,
-            Next::Move(status, to) => return say(client, &mut plan.known, status, Some(&to), ("", Vec::new())).await,
+            Next::Move(status, mut to) => {
+                keep_in_line(&mut to, 0);
+                return say(client, &mut plan.known, status, Some(&to), ("", Vec::new())).await;
+            }
             Next::Secure(status, to) => return lead_to_tls(client, &mut plan.known, status, &to).await,
             Next::Purge(what) => purge::take_out(&plan.known, what),
             Next::List(path, place) => match list::of(&plan.known, path, place).await {
@@ -1404,7 +1402,7 @@ fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
     let settings = &known.area.settings;
     for (old, new) in &settings.redirects {
         if let Some(rest) = to.strip_prefix(&known.filled(old)[..]) {
-            return Some([&known.filled(new), rest].concat());
+            return Some([&known.address(new), rest].concat());
         }
     }
     if !settings.redirects_as_usual {

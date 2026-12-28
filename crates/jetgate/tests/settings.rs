@@ -898,6 +898,55 @@ fn paths_and_folders_lead_where_nginx_leads() {
     let _ = fs::remove_dir_all(folder);
 }
 
+/// The configuration looks at a path that is decoded. In an address, all its signs have to mean what they meant before.
+#[test]
+fn a_path_in_an_address_keeps_its_meaning() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "", target(head).as_bytes()));
+    let application = origin.address.to_string();
+    let nginx = r#"events {}
+        http {
+            map $uri $new { ~^/table/(.*)$ /now/$1; ~^/named/(?<tail>.*)$ /now/$tail; default none; }
+            server {
+                listen 127.0.0.1:0; server_name example.org;
+                location /whole/ { return 302 https://new.example.com$uri; }
+                location /asked/ { return 302 https://new.example.com$request_uri; }
+                location ~ ^/part/(.*)$ { return 301 https://new.example.com/$1?from=$1; }
+                location ~ ^/name/(?<rest>.*)$ { set $to $rest; return 301 /now/$to; }
+                location /table/ { return 301 $new; }
+                location /named/ { return 301 $new; }
+                location /raw/ { if ($request_uri ~ ^/raw/(.*)$) { return 301 /now/$1; } }
+                location /text/ { return 200 $uri; }
+                location ~ ^/app/(.*)$ { proxy_pass http://ADDRESS/to/$1; }
+            }
+        }"#;
+    let own = "/whole/* { redirect 302 https://new.example.com{path} }\n/set/* { set {to} {path}\nredirect 302 https://new.example.com{to}?a={to} }\n\
+               /app/* { app http://ADDRESS/to{path} }\n/gone/* { errors 404 https://new.example.com/search?for={path}\nrespond 404 }";
+    let nginx = Server::with(&nginx.replace("ADDRESS", &application), &[]);
+    let own = site(&own.replace("ADDRESS", &application));
+    let odd = "a%20b/%C3%A9%25/c%3Fd%23e";
+    for (server, path, leads) in [
+        (&nginx, format!("/whole/{odd}?x=1"), format!("https://new.example.com/whole/{odd}")),
+        (&nginx, format!("/asked/{odd}?x=1"), format!("https://new.example.com/asked/{odd}?x=1")),
+        (&nginx, "/part/a&b+c%3F".to_owned(), "https://new.example.com/a&b+c%3F?from=a%26b%2Bc%3F".to_owned()),
+        (&nginx, "/name/a%0D%0ASet-Cookie:%20a=b%25".to_owned(), "/now/a%0D%0ASet-Cookie:%20a=b%25".to_owned()),
+        (&nginx, format!("/table/{odd}"), format!("/now/{odd}")),
+        (&nginx, format!("/named/{odd}"), format!("/now/{odd}")),
+        // What was sent is as it should be already.
+        (&nginx, format!("/raw/{odd}"), format!("/now/{odd}")),
+        (&own, format!("/whole/{odd}?x=1"), format!("https://new.example.com/whole/{odd}")),
+        (&own, format!("/set/{odd}&f"), format!("https://new.example.com/set/{odd}&f?a=/set/{odd}%26f")),
+        (&own, "/gone/a&b%20c".to_owned(), "https://new.example.com/search?for=/gone/a%26b%20c".to_owned()),
+    ] {
+        let answer = ask(server, &path, "");
+        assert!(answer.starts_with("HTTP/1.1 30"), "{path}: {answer}");
+        let lead = answer.lines().find_map(|line| line.strip_prefix("location: "));
+        assert_eq!(lead.map(|lead| lead.strip_prefix("http://example.org").unwrap_or(lead)), Some(&*leads), "{path}: {answer}");
+    }
+    has(&ask(&nginx, "/text/a%20b%25", ""), &["\r\n\r\n/text/a b%"]);
+    has(&ask(&nginx, &format!("/app/{odd}"), ""), &[&format!("\r\n\r\n/to/{odd}")]);
+    has(&ask(&own, &format!("/app/{odd}"), ""), &[&format!("\r\n\r\n/to/app/{odd}")]);
+}
+
 #[test]
 fn the_name_of_a_site_is_only_its_name() {
     let server = Server::with("http://Example.org {\nlisten 127.0.0.1:0\nrules off\nrespond 200 \"{site}\"\n}\n", &[]);
