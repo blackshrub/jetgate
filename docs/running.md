@@ -59,7 +59,11 @@ supervisor, the first process remains as a small placeholder that passes signals
 
 ## Operation with systemd
 
-Create the file `/etc/systemd/system/jetgate.service`:
+The packages install both files of this page: the unit for systemd as `/usr/lib/systemd/system/jetgate.service` and the rules for
+logrotate as `/etc/logrotate.d/jetgate`. Nothing has to be created. A unit of your own in `/etc/systemd/system` would replace the one from
+the package, and updates of the package would no longer reach it. To change single settings, use `systemctl edit jetgate`.
+
+If you have built jetgate from source, create the file `/etc/systemd/system/jetgate.service`:
 
 ```ini
 [Unit]
@@ -97,7 +101,8 @@ No setting is necessary.
 
 ## Log rotation
 
-A program that rotates the log files must inform the server. Example for logrotate:
+A program that rotates the log files must inform the server. The packages install the rules for logrotate. If you have built jetgate from
+source, create the file `/etc/logrotate.d/jetgate`:
 
 ```logrotate
 /var/log/jetgate/*.log {

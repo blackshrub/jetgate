@@ -4,6 +4,7 @@ use crate::{
     certificates, clock, faults,
     known::Known,
     later::Later,
+    log,
     rules::Told,
     runtime::{self, here},
     secure::Secure,
@@ -603,7 +604,7 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 49] = [
+const NUMBERS: [Number; 50] = [
     ("jetgate_info", GAUGE, "Version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
     ("jetgate_workers", GAUGE, "Worker threads that serve requests.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
@@ -624,6 +625,9 @@ const NUMBERS: [Number; 49] = [
         "Faults of jetgate itself since this server process started. Each one ended only the request, connection or job that met it, is described in the log, and is worth a report.",
         |page, _| page.line(&[], faults::seen()),
     ),
+    ("jetgate_log_lines_lost_total", COUNTER, "Log lines that could not be written, for example because the disk was full.", |page, _| {
+        page.line(&[], log::lost())
+    }),
     ("jetgate_connections", GAUGE, "Open client connections.", |page, sum| page.line(&[], sum.shared.clients())),
     ("jetgate_connections_total", COUNTER, "Client connections accepted.", |page, sum| page.line(&[], sum.connections)),
     (

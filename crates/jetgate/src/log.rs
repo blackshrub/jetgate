@@ -1,5 +1,5 @@
 //! Writes down who has asked for what.
-use crate::known::Known;
+use crate::{known::Known, say};
 use config::value::{Piece, Text};
 use std::{
     cell::RefCell,
@@ -11,7 +11,10 @@ use std::{
         unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+    },
 };
 
 /// Lines are written together once there is so much of them, and at least every second.
@@ -20,28 +23,46 @@ const TOGETHER: usize = 32 * 1024;
 /// Who may read a log: everybody, as far as the system lets new files be read.
 pub const USUAL: u32 = 0o666;
 
+/// Lines of all logs that could not be written.
+static ALL_LOST: AtomicU64 = AtomicU64::new(0);
+
+pub fn lost() -> u64 {
+    ALL_LOST.load(Relaxed)
+}
+
 pub struct Log {
     path: PathBuf,
     format: Text,
     /// Those who write to the same place share it, also from one configuration to the next.
     file: Arc<File>,
+    /// Shared like the file.
+    lost: Arc<Lost>,
     is_json: bool,
     /// Who may read a new file, and write there.
     mode: u32,
+}
+
+/// What a file has not taken, for all who write there.
+#[derive(Default)]
+struct Lost {
+    /// Lines since the last ones that were written. 0 while all goes well.
+    lines: AtomicU64,
+    /// Whether the file ends in the middle of a line.
+    is_cut: AtomicBool,
 }
 
 impl Log {
     /// Opens a log. Whoever writes to the same one already goes on in the new file with this name, if there is a new one.
     pub fn open(path: PathBuf, format: Text, mode: u32, before: &[Self]) -> io::Result<Self> {
         let is_json = matches!(format.0.first(), Some(Piece::Fixed(text)) if text.starts_with('{'));
-        let file = match before.iter().find(|log| log.path == path) {
+        let (file, lost) = match before.iter().find(|log| log.path == path) {
             Some(log) => {
                 log.reopen()?;
-                log.file.clone()
+                (log.file.clone(), log.lost.clone())
             }
-            None => Arc::new(open(&path, mode)?),
+            None => (Arc::new(open(&path, mode)?), Arc::default()),
         };
-        Ok(Self { path, format, file, is_json, mode })
+        Ok(Self { path, format, file, lost, is_json, mode })
     }
 
     /// Goes on in the file that has this name now. The old one was moved away, and somebody wants to pack it.
@@ -140,10 +161,53 @@ impl Lines {
     }
 }
 
+/// Writes these lines. What the file does not take is lost: a full disk must not stop the server.
 fn write(lines: &mut Vec<u8>, log: &Log) {
-    // A full disk must not stop the server.
-    let _ = (&*log.file).write_all(lines);
+    let Log { path, file, lost, .. } = log;
+    // Other workers write at the same time. Lines that are written end only the trouble that was there before them.
+    let (was_failing, was_cut) = (lost.lines.load(Relaxed) > 0, lost.is_cut.load(Relaxed));
+    // The line that was cut off gets its end first, unless somebody has emptied the file or begun a new one.
+    let is_empty = || file.metadata().is_ok_and(|about| about.is_file() && about.len() == 0);
+    let added = usize::from(was_cut && !is_empty());
+    if added > 0 {
+        lines.insert(0, b'\n');
+    }
+    match write_most(file, lines) {
+        (_, None) => {
+            if was_cut {
+                lost.is_cut.store(false, Relaxed);
+            }
+            let number = if was_failing { lost.lines.swap(0, Relaxed) } else { 0 };
+            if number > 0 {
+                say::info!("the log {} is written again. Lines lost: {number}", path.display());
+            }
+        }
+        (written, Some(why)) => {
+            if written > 0 {
+                lost.is_cut.store(lines[written - 1] != b'\n', Relaxed);
+            }
+            let number = lines[written.max(added)..].iter().filter(|&&c| c == b'\n').count() as u64;
+            ALL_LOST.fetch_add(number, Relaxed);
+            if lost.lines.fetch_add(number, Relaxed) == 0 {
+                say::error!("the log {} cannot be written, so its lines are lost: {why}", path.display());
+            }
+        }
+    }
     lines.clear();
+}
+
+/// Writes as much as the file takes. Says how many bytes that was, and what has stopped it.
+fn write_most(mut file: &File, lines: &[u8]) -> (usize, Option<io::Error>) {
+    let mut written = 0;
+    while written < lines.len() {
+        match file.write(&lines[written..]) {
+            Ok(0) => return (written, Some(io::ErrorKind::WriteZero.into())),
+            Ok(more) => written += more,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return (written, Some(e)),
+        }
+    }
+    (written, None)
 }
 
 fn is_odd(c: u8) -> bool {

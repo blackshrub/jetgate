@@ -1,6 +1,6 @@
 # Prometheus metrics
 
-One line provides 42 metrics: traffic and response times of every site, health of the application servers, cache, firewall and certificates.
+One line provides 50 metrics: traffic and response times of every site, health of the application servers, cache, firewall and certificates.
 
 ```jetgate
 status.example.com {
@@ -91,6 +91,7 @@ groups:
 | `jetgate_configuration_accepted` | gauge | | 1 if the configuration that was read last is in use, 0 if it contained a mistake and the previous one remains in use. |
 | `jetgate_configuration_timestamp_seconds` | gauge | | Time at which the current configuration took effect, in seconds since 1970. |
 | `jetgate_faults_total` | counter | | Faults of jetgate itself since this server process started. Each one ended only the request, connection or job that met it, is described in the log, and is worth a report. |
+| `jetgate_log_lines_lost_total` | counter | | Log lines that could not be written, for example because the disk was full. |
 | `jetgate_connections` | gauge | | Open client connections. |
 | `jetgate_connections_total` | counter | | Client connections accepted. |
 | `jetgate_tls_handshakes_total` | counter | `version`, `resumed` | Completed TLS handshakes, by version. A resumed handshake is that of a returning client. |

@@ -8,6 +8,7 @@ use std::{
     net::{SocketAddr, TcpStream},
     os::unix::net::UnixDatagram,
     process::Command,
+    ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     thread,
     time::{Duration, Instant},
@@ -258,6 +259,69 @@ fn logs_go_on_in_a_new_file() {
         fs::remove_file(server.folder.join("access.log")).unwrap();
         assert!(server.say("reopen").0);
     }
+}
+
+/// Waits until the metric says that this many lines are lost.
+fn wait_for_lost(server: &Server, number: usize) {
+    let (line, start) = (format!("\njetgate_log_lines_lost_total {number}\n"), Instant::now());
+    while !String::from_utf8(server.get("/numbers").1).unwrap().contains(&line) {
+        assert!(start.elapsed() < PATIENCE, "there are never {number} lost lines");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_full_disk_costs_lines_but_no_answers() {
+    // Each write there fails as on a full disk.
+    let server = Server::answering("log /dev/full\nrespond 200 hello\n/numbers {\nlog off\nmetrics\n}", None);
+    for lost in [5, 10] {
+        (0..5).for_each(|_| assert_eq!(server.get("/").0, 200));
+        wait_for_lost(&server, lost);
+    }
+    let said = server.log.lock().unwrap().clone();
+    let message = "the log /dev/full cannot be written, so its lines are lost: No space left on device (os error 28)\n";
+    assert!(said.contains(message) && said.matches("/dev/full").count() == 1, "{said}");
+}
+
+#[test]
+fn a_log_goes_on_with_a_new_line_when_there_is_room_again() {
+    // SAFETY: nobody else here waits for this signal. It comes with the limit below, and would end the server.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
+    let server = Server::answering("log access.log\nrespond 200 hello\n/numbers {\nlog off\nmetrics\n}", None);
+    // A limit for the size of files cuts off a line as a full disk does.
+    let room = |bytes| {
+        let limit = libc::rlimit { rlim_cur: bytes, rlim_max: libc::RLIM_INFINITY };
+        // SAFETY: the limit lives until the call is over.
+        assert_eq!(unsafe { libc::prlimit(server.first() as i32, libc::RLIMIT_FSIZE, &limit, ptr::null_mut()) }, 0);
+    };
+    let ask = |target: &str| assert_eq!(server.get(target).0, 200);
+    ask("/first");
+    let first = server.written("access.log", "/first");
+    room(first.len() as u64 + 20);
+    ask("/cut");
+    wait_for_lost(&server, 1);
+    (0..5).for_each(|_| ask("/lost"));
+    wait_for_lost(&server, 6);
+    room(libc::RLIM_INFINITY);
+    ask("/last");
+    let all = server.written("access.log", "/last");
+    let lines: Vec<_> = all.strip_prefix(&first).unwrap().split('\n').collect();
+    assert!(matches!(lines[..], [cut, last, ""] if cut.len() == 20 && last.starts_with("127.0.0.1 ")), "{all}");
+    assert!(server.logged("access.log is written again. Lines lost: 6\n"));
+
+    // Nothing has to be ended in a file that somebody has emptied.
+    room(all.len() as u64 + 20);
+    ask("/cut");
+    wait_for_lost(&server, 7);
+    fs::write(server.folder.join("access.log"), "").unwrap();
+    room(libc::RLIM_INFINITY);
+    ask("/new");
+    let new = server.written("access.log", "/new");
+    assert!(new.starts_with("127.0.0.1 ") && new.lines().count() == 1, "{new}");
+    assert!(server.logged("access.log is written again. Lines lost: 1\n"));
+    let said = server.log.lock().unwrap().clone();
+    let message = "access.log cannot be written, so its lines are lost: File too large (os error 27)\n";
+    assert!(said.matches(message).count() == 2 && said.matches("access.log").count() == 4, "{said}");
 }
 
 #[test]
