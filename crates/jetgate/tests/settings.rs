@@ -1237,6 +1237,57 @@ fn a_file_htaccess_closes_its_folder_and_is_never_sent() {
 }
 
 #[test]
+fn rules_of_apache_lead_to_the_same_files() {
+    let folder = format!("{}/apache-rewrite", env!("CARGO_TARGET_TMPDIR"));
+    let _ = fs::remove_dir_all(&folder);
+    for (name, text) in [
+        (
+            "www/.htaccess",
+            "RewriteEngine On\nRewriteCond %{QUERY_STRING} ^go=([a-z]+)$\nRewriteRule ^jump$ /landing/%1? [R=302,L]\n\
+             RewriteCond %{QUERY_STRING} ^to=([a-z]+)$\nRewriteRule ^both/(.*)$ /$1/%1? [R=301,L]\n\
+             RewriteRule ^secret/ - [F]\nRewriteRule ^other/(.*)$ secret/$1 [L]\nRewriteRule ^gone$ - [G]\n\
+             RewriteRule ^x-(.*)$ $1\nRewriteRule \\.old$ - [R=404]\nRewriteRule ^(.*)$ public/$1 [L]\n",
+        ),
+        (
+            "www/public/.htaccess",
+            "RewriteEngine On\nRewriteCond %{HTTP:Authorization} .\nRewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\n\
+             RewriteCond %{REQUEST_FILENAME} !-d\nRewriteCond %{REQUEST_URI} (.+)/$\nRewriteRule ^ %1 [L,R=301]\n\
+             RewriteCond %{REQUEST_FILENAME} !-d\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule ^ index.html [L]\n",
+        ),
+        ("www/secret/a.txt", "inside"),
+        ("www/public/a.txt", "a file"),
+        ("www/public/index.html", "the front"),
+        ("away/.htaccess", "RewriteEngine On\nRewriteCond %{REQUEST_FILENAME} !-f\nRewriteRule ^(.*)$ start.html [L]\n"),
+        ("away/start.html", "behind"),
+        ("away/a.txt", "a file away"),
+    ] {
+        let path = format!("{folder}/{name}");
+        fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let rule = format!(
+        "Alias /away/ {folder}/away/\nRedirect /moved /a.txt\n<Directory {folder}>\nAllowOverride FileInfo\nRequire all granted\n</Directory>"
+    );
+    let server = Server::with(&format!("Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}/www\n{rule}\n"), &[]);
+    for (target, said) in [
+        ("/jump?go=home", &["302 ", "/landing/home\r"][..]),
+        ("/both/x?to=y", &["301 ", "/x/y\r"]),
+        ("/secret/a.txt", &["403 "]),
+        ("/other/a.txt", &["403 "]),
+        ("/gone", &["410 "]),
+        ("/page.old", &["404 "]),
+        ("/x-a.txt", &["200 ", "a file"]),
+        ("/a.txt", &["200 ", "a file"]),
+        ("/shop/7", &["200 ", "the front"]),
+        ("/moved", &["302 ", "/a.txt\r"]),
+        ("/away/a.txt", &["200 ", "a file away"]),
+        ("/away/none", &["200 ", "behind"]),
+    ] {
+        has(&ask(&server, target, ""), said);
+    }
+}
+
+#[test]
 fn a_configuration_of_apache_refuses_attacks_when_it_says_so() {
     let start = |lines: &str, files: &[(&str, &str)]| {
         let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common");

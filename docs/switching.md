@@ -122,8 +122,9 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
   cannot start programs with `exec`, and `XBitHack` is not supported.
 - **Files that can be changed:** `Dav On` opens the folder as a [Shared Drive](drive.md#migrating-from-apache).
 
-Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. `RewriteRule` and the handlers for PHP are not translated
-yet, except for a redirect to HTTPS. `jetgate check` reports each of them with file and line. In the language of jetgate, a site with an
+Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. Rewrite rules (`RewriteRule`, `RewriteCond`) become steps
+at the beginning of the site, whether they stand in a `.htaccess` file, in `<Directory>` or in `<VirtualHost>`. `RewriteMap`, rules that hand
+a request to another server (`[P]`) and the handlers for PHP are not translated yet. `jetgate check` reports each of them with file and line. In the language of jetgate, a site with an
 application and PHP needs four lines:
 
 ```jetgate

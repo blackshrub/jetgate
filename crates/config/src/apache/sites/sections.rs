@@ -686,6 +686,7 @@ impl<'a> Sites<'a> {
                         section.lines.push(make(line, "try", words.map(|text| word(&line.words[0], text)).to_vec()));
                     }
                     "files" | "filesmatch" if is_folder => {}
+                    name if is_in(super::rewrite::NAMES, name) && matches!(section.place, Place::Folder(_)) => {}
                     name if is_in(super::proxy::IN_SECTIONS, name) && matches!(section.place, Place::Address(_)) => {}
                     name if is_in(super::DONE, name) && !is_in(SETTINGS, name) => {
                         let (place, fix) = if around.iter().any(|one| one.name() == htaccess::FILE) {
@@ -751,6 +752,53 @@ impl<'a> Sites<'a> {
     }
 
     /// Writes what the sections say into a site and its blocks.
+    /// The rules of mod_rewrite in the folders of a site, as steps for its beginning.
+    pub(super) fn rewrites(&mut self, all: &[&Section<'a>], root: Option<&str>, blocks: &[Line]) -> Vec<Line> {
+        let mut all = all.to_vec();
+        all.sort_by_key(|section| section.rank);
+        // The last section of a folder takes the place of those before it.
+        let mut found: Vec<(&str, &'a [Line])> = Vec::new();
+        for section in &all {
+            let Place::Folder(folder) = &section.place else { continue };
+            let lines = section.line.block.as_deref().unwrap_or_default();
+            if lines.iter().any(|line| is_in(super::rewrite::NAMES, line.name())) {
+                found.retain(|(one, _)| one != folder);
+                found.push((folder, lines));
+            }
+        }
+        if found.is_empty() {
+            return Vec::new();
+        }
+        let mut ways: Vec<(String, String)> = root.map(|root| (String::new(), root.to_owned())).into_iter().collect();
+        let mut taken = Vec::new();
+        for (head, inner) in blocks.iter().filter_map(|block| Some((&*block.words[0].text, block.block.as_deref()?))) {
+            if !head.starts_with('/') {
+                continue;
+            }
+            taken.push(head.trim_end_matches('*').to_owned());
+            if let Some(line) = inner.iter().find(|line| line.name() == "files").filter(|_| head.ends_with("/*") && !is_app(inner)) {
+                ways.push((head.trim_end_matches("/*").to_owned(), line.words[1].text.trim_end_matches('/').to_owned()));
+            }
+        }
+        let mut closed = Vec::new();
+        for section in &all {
+            let guards = || [&section.new, &section.old].into_iter().flatten().filter(|who| **who != Who::default());
+            match &section.place {
+                Place::Address(address) if guards().next().is_some() => {
+                    closed.push((address.trim_end_matches('/').to_owned(), true, section.line));
+                }
+                // Files that nobody may see stay closed: only an address without a file is led away.
+                Place::Folder(folder) if guards().any(|who| !who.is_nobody()) => {
+                    let addresses = ways.iter().filter_map(|(url, start)| Some(format!("{url}{}", below(folder, start)?)));
+                    closed.extend(addresses.map(|address| (address, false, section.line)));
+                }
+                _ => {}
+            }
+        }
+        closed.retain(|(address, ..)| !address.is_empty());
+        self.folder_rules(&found, &closed, &ways, &taken)
+    }
+
     pub(super) fn merge(&mut self, all: &[&Section<'a>], root: Option<String>, blocks: Vec<Line>, from: &'a Line, out: &mut Vec<Line>) {
         let mut all = all.to_vec();
         // The order in the files stays where the rank is the same.

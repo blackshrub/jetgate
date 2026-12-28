@@ -406,7 +406,7 @@ fn a_site_that_does_more_than_send_people_to_https_stays() {
     // A part that stays on port 80 is not lost: the rule has to be written by hand.
     let part = "RewriteEngine on\nRewriteCond %{REQUEST_URI} !^/api/\nRewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R,L]";
     let (folder, checked) = folder("way-part", &[("httpd.conf", &with_https(one, part))]);
-    assert!(checked.report(&folder, true).contains("cannot translate \"RewriteCond %{REQUEST_URI} !^/api/\" yet"));
+    assert!(checked.is_fine(), "{}", checked.report(&folder, true));
 }
 
 #[test]
@@ -1941,11 +1941,7 @@ fn a_line_that_may_not_stand_in_a_file_htaccess_is_named() {
         ("AllowOverride Options=Indexes", "Options +ExecCGI", "\"Options +ExecCGI\" needs \"AllowOverride Options\""),
         ("AllowOverrideList Require", "<Files a>\nRequire all denied\n</Files>", "\"Files a\" needs \"AllowOverride All\""),
         ("AllowOverride All", "Redirect /a /b", "\"Redirect /a /b\" stands in a file .htaccess"),
-        (
-            "AllowOverride All",
-            "RewriteEngine On\nRewriteRule ^old$ /new [R=301]",
-            "cannot translate \"RewriteRule ^old$ /new [R=301]\" yet",
-        ),
+        ("AllowOverride All", "RewriteEngine On\nRewriteRule ^old$ http://127.0.0.1:3000/ [P]", "hands requests to another server"),
     ];
     for (number, (allow, lines, said)) in cases.into_iter().enumerate() {
         let name = format!("htaccess-refused-{number}");

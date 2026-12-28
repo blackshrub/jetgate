@@ -17,6 +17,7 @@ mod marks;
 mod parts;
 mod paths;
 mod proxy;
+mod rewrite;
 mod sections;
 mod smaller;
 
@@ -51,11 +52,7 @@ const LATER: &[(&str, &[&str])] = &[
             "Action",
             "ScriptAlias",
             "ScriptAliasMatch",
-            "RewriteRule",
-            "RewriteCond",
             "RewriteMap",
-            "RewriteBase",
-            "RewriteOptions",
             "FallbackResource",
             "php_value",
             "php_flag",
@@ -72,7 +69,7 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
     serverlimit maxrequestworkers maxclients maxconnectionsperchild maxrequestsperchild maxmemfree asyncrequestworkerfactor \
     keepalive maxkeepaliverequests user group mutex pidfile scoreboardfile defaultruntimedir coredumpdirectory \
     listenbacklog acceptfilter enablesendfile enablemmap loadmodule loadfile serveradmin serversignature servertokens \
-    usecanonicalname usecanonicalphysicalport hostnamelookups traceenable extendedstatus rewriteengine \
+    usecanonicalname usecanonicalphysicalport hostnamelookups traceenable extendedstatus \
     typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote \
     deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
@@ -80,7 +77,7 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
     davlockdb davgenericlockdb davmintimeout davdepthinfinity davlockdiscovery davbasepath ";
 
 /// What `translate` looks at in its own places.
-pub(super) const DONE: &str = " secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
+pub(super) const DONE: &str = " rewriteengine rewritebase rewritecond rewriterule rewriteoptions secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
      virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
     sslcertificatekeyfile sslcertificatechainfile sslverifyclient sslcacertificatefile sslcacertificatepath \
     sslcarevocationcheck sslcarevocationfile sslcarevocationpath define undefine header requestheader \
@@ -558,8 +555,14 @@ impl<'a> Sites<'a> {
                 self.firewall(host.lines, &mut lines);
             }
             let apps = self.apps(host.lines);
+            let site = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot"));
+            let site = site.map(|root| self.path(root).text.trim_end_matches('/').to_owned()).unwrap_or_default();
+            // The lines of the main server stand outside of all blocks.
+            let rules = if host.line.name() == "virtualhost" { host.lines } else { self.main };
+            let first = self.server_rules(rules, &site);
             // Nobody gets to the files of a site that sends everybody away.
             if let Some(mut blocks) = self.ways(host.lines, &apps, &mut lines) {
+                let behind_ways = lines.len();
                 // An application for all addresses takes the place of the files.
                 let root = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot"));
                 let root = root.filter(|_| !apps.is_for_all()).map(|root| self.path(root));
@@ -575,9 +578,13 @@ impl<'a> Sites<'a> {
                     self.sections(host.lines, (host.lines, &[]), None, &mut own);
                 }
                 let all: Vec<_> = shared.iter().chain(&own).collect();
+                // Apache leads away with `Redirect` before it looks into a folder.
+                let steps = self.rewrites(&all, folder.as_deref(), &blocks);
+                lines.splice(behind_ways..behind_ways, steps);
                 self.merge(&all, folder, blocks, host.line, &mut lines);
                 self.unused(&own);
             }
+            lines.splice(start..start, first);
             if std::mem::take(&mut self.asks) || every_site_asks {
                 // `{path}` becomes the file that was found, or the page of an error, before the answer goes out.
                 let about = &host.line.words[0];
