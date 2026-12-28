@@ -2,7 +2,7 @@
 mod common;
 
 use common::{
-    authority::{authority, two_sites},
+    authority::{authority, list_of_revoked, two_sites},
     *,
 };
 use rustls::{
@@ -266,6 +266,26 @@ fn a_site_like_nginx_checks_a_certificate_when_a_line_says_so() {
     let mut visitor = visitor(&server);
     assert_eq!(ask(&mut visitor, "/").0, 200);
     assert_eq!(ask(&mut visitor, "/checked/").0, 502);
+}
+
+#[test]
+fn a_revoked_certificate_of_an_application_is_refused_without_a_reload() {
+    let address = application(Some(&authority().signed[0]));
+    let lines = format!("app https://{address}\napp-certificate middle.pem as site.test revoked revoked.pem");
+    let files = [("middle.pem", &*authority().middle.0), ("revoked.pem", &*list_of_revoked(&["other.test"]))];
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &files);
+    let put = |list: &str| {
+        fs::write(server.folder.join("revoked.pem"), list).unwrap();
+        server.say("certificates");
+    };
+    let mut visitor = visitor(&server);
+    assert_eq!(ask(&mut visitor, "/"), (200, "connection 0 for site.test, new, http/1.1".to_owned()));
+    put(&list_of_revoked(&["site.test"]));
+    // Neither the open connection nor its session is of use any more.
+    assert_eq!(ask(&mut visitor, "/").0, 502);
+    assert!(server.logged("its authority has revoked its certificate"));
+    put(&list_of_revoked(&[]));
+    assert_eq!(ask(&mut visitor, "/").0, 200);
 }
 
 #[test]

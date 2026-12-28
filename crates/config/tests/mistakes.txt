@@ -1534,6 +1534,35 @@ jetgate.conf:3:50: "client-certificates" needs a file, then perhaps the word opt
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== the list of revoked certificates of an application
+example.com {
+    app https://10.0.0.5:8443
+    app-certificate /etc/ssl/own-ca.pem revoke /etc/ssl/revoked.pem
+}
+api.example.com {
+    app https://10.0.0.6:8443
+    app-certificate checked revoked /etc/ssl/revoked.pem
+}
+shop.example.com {
+    app https://10.0.0.7:8443
+    app-certificate /etc/ssl/own-ca.pem as
+}
+---
+jetgate.conf:3:41: "app-certificate" needs a file, then perhaps as and a name, then perhaps revoked and a file
+  3 |     app-certificate /etc/ssl/own-ca.pem revoke /etc/ssl/revoked.pem
+    |                                         ^^^^^^
+  Write this instead:
+    |     app-certificate /etc/ssl/own-ca.pem revoked /etc/ssl/revoked.pem
+  1 more like this: jetgate.conf:11
+
+jetgate.conf:7:29: a list of revoked certificates needs the certificate of its authority
+  7 |     app-certificate checked revoked /etc/ssl/revoked.pem
+    |                             ^^^^^^^
+  Write the file of the authority first: app-certificate /etc/ssl/own-ca.pem revoked /etc/ssl/revoked.pem.
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a name both as a website and with tcp://
 tcp://example.com { app 127.0.0.1:5349 }
 example.com { files /var/www }

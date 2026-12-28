@@ -359,13 +359,7 @@ impl<'a> Sites<'a> {
         let mut words = vec![word(place, "app-certificate")];
         let mut remarks = Vec::new();
         if is("sslproxyverify", "require") || is("sslproxyverify", "optional") {
-            for (name, value) in [
-                ("sslproxycheckpeername", "off"),
-                ("sslproxycheckpeercn", "off"),
-                ("sslproxycheckpeerexpire", "off"),
-                ("sslproxycarevocationcheck", "leaf"),
-                ("sslproxycarevocationcheck", "chain"),
-            ] {
+            for (name, value) in [("sslproxycheckpeername", "off"), ("sslproxycheckpeercn", "off"), ("sslproxycheckpeerexpire", "off")] {
                 if let Some(about) = find(name).filter(|_| is(name, value)) {
                     let text = format!(
                         "jetgate checks the authority, the name and the time of a certificate, and \"{value}\" asks for something else"
@@ -404,6 +398,9 @@ impl<'a> Sites<'a> {
             self.once(line.at(), text, Some("Write the name in their certificates into the site: ServerName shop.example.com"));
         }
         words.extend(asked.into_iter().flat_map(|name| [word(place, "as"), name]));
+        if words[1].text != "any" {
+            words.extend(self.revoked(["SSLProxyCARevocationCheck", "SSLProxyCARevocationFile", "SSLProxyCARevocationPath"], places));
+        }
         out.push(Line { words, remarks, ..Line::default() });
         if let Some(file) = find("sslproxymachinecertificatefile") {
             let words = vec![word(place, "app-client-certificate"), self.path(file)];

@@ -19,7 +19,7 @@ mod locked;
 mod sites;
 mod tickets;
 
-pub use certificate::{Certificate, Problem, authorities, private_key, revoked};
+pub use certificate::{Certificate, Problem, authorities, private_key, revoked, time_of};
 pub use client::Client;
 pub use connection::{Connection, Error, Received, cipher_name};
 pub use identity::Identity;

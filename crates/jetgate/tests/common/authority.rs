@@ -121,19 +121,19 @@ pub fn signed_for(names: &[&str], from: i64, until: i64) -> (String, String) {
     (desk.read(name) + chain, desk.read(&format!("{name}.key")))
 }
 
-/// The list of revoked certificates of the authority in the middle. The one of `client` can be on it.
-pub fn list_of_revoked(has_client: bool) -> String {
+/// The list of revoked certificates of the authority in the middle, with the first one of each of these names.
+pub fn list_of_revoked(names: &[&str]) -> String {
     let desk = Desk::new();
-    let ((chain, key), (visitor, _)) = (&authority().middle, &authority().signed[2]);
+    let (chain, key) = &authority().middle;
     let settings =
         "[ca]\ndefault_ca=own\n[own]\ndatabase=index\ncertificate=middle\nprivate_key=middle.key\ncrlnumber=number\ndefault_md=sha256\n";
-    for (file, text) in
-        [("middle", &**chain), ("middle.key", key), ("visitor", visitor), ("conf", settings), ("index", ""), ("number", "01\n")]
-    {
+    for (file, text) in [("middle", &**chain), ("middle.key", key), ("conf", settings), ("index", ""), ("number", "01\n")] {
         fs::write(desk.0.join(file), text).unwrap();
     }
-    if has_client {
-        desk.openssl("ca -config conf -revoke visitor");
+    for name in names {
+        let (certificate, _) = &authority().signed[NAMES.iter().position(|known| known == name).unwrap()];
+        fs::write(desk.0.join(name), certificate).unwrap();
+        desk.openssl(&format!("ca -config conf -revoke {name}"));
     }
     desk.openssl("ca -config conf -gencrl -crldays 30 -out list");
     desk.read("list")

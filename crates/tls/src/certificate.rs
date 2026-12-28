@@ -96,13 +96,8 @@ pub fn authorities(path: &Path) -> Result<Vec<CertificateDer<'static>>, Problem>
     certificates(&read(path)?, &format!("the file {}", path.display()))
 }
 
-/// The lists of revoked certificates in a file, as PEM or DER, for a site that accepts these authorities. If one has ended, a sentence for
-/// the log comes with them.
-pub fn revoked(
-    path: &Path,
-    authorities: &[CertificateDer<'static>],
-    now: SystemTime,
-) -> Result<(Vec<CertificateRevocationListDer<'static>>, Option<String>), Problem> {
+/// The lists of revoked certificates in a file, as PEM or DER, for somebody who accepts these authorities.
+pub fn revoked(path: &Path, authorities: &[CertificateDer<'static>]) -> Result<Vec<CertificateRevocationListDer<'static>>, Problem> {
     let (bytes, from) = (read(path)?, format!("the file {}", path.display()));
     let found = CertificateRevocationListDer::pem_slice_iter(&bytes).collect::<Result<Vec<_>, _>>();
     let mut lists =
@@ -110,24 +105,23 @@ pub fn revoked(
     if lists.is_empty() {
         lists.push(bytes.into());
     }
-    let Some(parts) = lists.iter().map(|list| issuer_and_end(list)).collect::<Option<Vec<_>>>() else {
+    let Some(issuers) = lists.iter().map(|list| Some(about(list)?.issuer)).collect::<Option<Vec<_>>>() else {
         let cure = "It must have a part that begins with -----BEGIN X509 CRL-----";
         return Err(Problem::new(format!("There is no list of revoked certificates in {from}"), cure));
     };
     let mut store = RootCertStore::empty();
     store.add_parsable_certificates(authorities.iter().cloned());
     // An authority between these and the visitor has a list as well, so not every list has to be from one of these.
-    if !parts.iter().any(|(issuer, _)| store.roots.iter().any(|root| *root.subject == **issuer)) {
-        let cure = "Give the list of the authority whose certificate stands in the file of \"client-certificates\"";
+    if !issuers.iter().any(|issuer| store.roots.iter().any(|root| *root.subject == **issuer)) {
+        let cure = "Give the list of the authority whose certificate stands in the file before \"revoked\"";
         return Err(Problem::new(format!("The list of revoked certificates in {from} is from another authority"), cure));
     }
-    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let ended = parts.iter().filter_map(|(_, end)| now.checked_sub((*end)?)).max();
-    let warning = ended.map(|seconds| {
-        let days = seconds / 86_400;
-        format!("A list of revoked certificates in {from} ended {days} days ago, so its authority lets nobody in. Put its new list there and reload.")
-    });
-    Ok((lists, warning))
+    Ok(lists)
+}
+
+/// When the first of these lists begins and ends, in seconds since 1970.
+pub fn time_of(lists: &[CertificateRevocationListDer<'static>]) -> Option<(u64, u64)> {
+    lists.iter().filter_map(|list| about(list)?.time).min_by_key(|(_, end)| *end)
 }
 
 /// The private key in a file. If it is locked, the file `password` has the password, or several with a line for each.
@@ -198,8 +192,15 @@ fn expiry(certificate: &[u8]) -> Option<u64> {
     time(end)
 }
 
-/// The authority that wrote a list of revoked certificates, and the end of the list. None if this is no such list.
-pub(crate) fn issuer_and_end(list: &[u8]) -> Option<(&[u8], Option<u64>)> {
+/// What a list of revoked certificates says about itself.
+struct About<'a> {
+    issuer: &'a [u8],
+    /// Its beginning and its end. A list may leave out the end.
+    time: Option<(u64, u64)>,
+}
+
+/// None if this is no such list.
+fn about(list: &[u8]) -> Option<About<'_>> {
     let (_, list, _) = element(list)?;
     let (_, mut fields, _) = element(list)?;
     // An optional version, then the algorithm, the authority and the beginning come before the end.
@@ -209,7 +210,7 @@ pub(crate) fn issuer_and_end(list: &[u8]) -> Option<(&[u8], Option<u64>)> {
     let (0x30, _, fields) = element(fields)? else { return None };
     let (0x30, issuer, fields) = element(fields)? else { return None };
     let (0x17 | 0x18, _, end) = element(fields)? else { return None };
-    Some((issuer, time(end)))
+    Some(About { issuer, time: time(fields).zip(time(end)) })
 }
 
 /// A time in DER, in seconds since 1970.

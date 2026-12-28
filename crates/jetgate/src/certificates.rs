@@ -2,7 +2,7 @@
 mod files;
 mod list;
 
-pub use files::Files;
+pub use files::{Files, Stamp, stamp};
 pub use list::{list, numbers};
 
 use crate::{clock, faults, say, setup::Live};

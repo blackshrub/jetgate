@@ -130,10 +130,14 @@ intranet.example.com {
 ```
 
 The first file contains the certificates of the authorities that jetgate accepts, the second one their lists in PEM or DER format. A PEM file can
-contain several lists, because every authority between a visitor and the root needs its own. A new list takes effect after a reload. With
-`optional` after the first file, visitors without a certificate are admitted as well.
+contain several lists, because every authority between a visitor and the root needs its own. With `optional` after the first file, visitors
+without a certificate are admitted as well.
 
-When a list has expired, jetgate refuses every certificate of its authority until the next list is loaded, because later revocations are unknown.
+**A new list takes effect within one minute, without a reload.** It also ends the sessions that were opened before. If the new file is damaged,
+the previous list stays in use and the log states the reason.
+
+When a list has expired, jetgate refuses every certificate of its authority until the next list is there, because later revocations are unknown.
+The log announces this in advance: up to seven days before, or in the last tenth of the period of a shorter list.
 
 ## Certificates for other services
 

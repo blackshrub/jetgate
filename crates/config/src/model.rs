@@ -1062,7 +1062,8 @@ pub struct CopyTo {
 pub enum Checked {
     No,
     ByKnown,
-    ByFile(PathBuf),
+    /// The authorities, and the lists of those certificates that they have taken back.
+    ByFile(PathBuf, Option<PathBuf>),
 }
 
 /// The head of a request may be this long: its first line and all its headers. It is the same for every version of HTTP, so that a page

@@ -2747,14 +2747,34 @@ impl Loader {
                 settings.app_certificate = match first.map(|word| (word, &*word.text)) {
                     Some((_, "any")) => Some(Checked::No),
                     Some((_, "checked")) => Some(Checked::ByKnown),
-                    Some((file, _)) => Some(Checked::ByFile(self.file(file))),
+                    Some((file, _)) => Some(Checked::ByFile(self.file(file), None)),
                     None => return self.needs(line, None, "checked, any, or a file with the authority").unwrap_or(true),
                 };
-                settings.app_name = match words.get(1..).unwrap_or_default() {
-                    [] => None,
-                    [word, name] if word.text == "as" => Some(self.text(name)),
-                    rest => return self.needs(line, rest.first(), "nothing more, or as and the name in the certificate").unwrap_or(true),
-                };
+                settings.app_name = None;
+                for pair in words[1..].chunks(2) {
+                    match (pair, &mut settings.app_certificate) {
+                        ([word, name], _) if word.text == "as" => settings.app_name = Some(self.text(name)),
+                        ([word, file], Some(Checked::ByFile(_, lists))) if word.text == "revoked" => *lists = Some(self.file(file)),
+                        ([word, _], _) if word.text == "revoked" => {
+                            let fix =
+                                "Write the file of the authority first: app-certificate /etc/ssl/own-ca.pem revoked /etc/ssl/revoked.pem.";
+                            self.wrong(
+                                word.at,
+                                "a list of revoked certificates needs the certificate of its authority",
+                                Fix::Do(fix.to_owned()),
+                            );
+                            return true;
+                        }
+                        ([word, ..], how) => {
+                            let what = match how {
+                                Some(Checked::ByFile(..)) => "a file, then perhaps as and a name, then perhaps revoked and a file",
+                                _ => "nothing more, or as and the name in the certificate",
+                            };
+                            return self.needs(line, Some(word), what).unwrap_or(true);
+                        }
+                        _ => {}
+                    }
+                }
             }
             "app-client-certificate" if is_off => settings.app_identity = None,
             "app-client-certificate" => settings.app_identity = self.pair(line, words),

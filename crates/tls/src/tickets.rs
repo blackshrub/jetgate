@@ -3,7 +3,7 @@
 //! All workers and all sites have the same ones, so a visitor can resume anywhere. Every six hours a new key is made from the one
 //! before, and there is no way back: with all that a server holds now, nobody opens what it has sealed yesterday. A server that takes
 //! over from another one gets its seed, and both make the same keys from then on.
-use crate::certificate::issuer_and_end;
+use crate::certificate::time_of;
 use crate::sites::{Clients, Rules};
 use aws_lc_rs::{
     aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey},
@@ -173,12 +173,11 @@ pub(crate) fn ticketer(rules: &Rules) -> Option<impl ProducesTickets + use<>> {
     let mut all = digest::Context::new(&digest::SHA256);
     all.update(&[kind]);
     let lists = rules.revoked.iter();
-    for part in roots.iter().map(|root| &root[..]).chain(lists.clone().map(|list| &list[..])) {
+    for part in roots.iter().map(|root| &root[..]).chain(lists.map(|list| &list[..])) {
         all.update(&(part.len() as u64).to_le_bytes());
         all.update(part);
     }
-    let end = lists.filter_map(|list| issuer_and_end(list)?.1).min();
-    let until = end.map(|end| UNIX_EPOCH + Duration::from_secs(end));
+    let until = time_of(&rules.revoked).map(|(_, end)| UNIX_EPOCH + Duration::from_secs(end));
     Some(Tickets { whose: all.finish().as_ref().try_into().ok()?, until })
 }
 

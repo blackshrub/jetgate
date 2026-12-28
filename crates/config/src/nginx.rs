@@ -665,7 +665,6 @@ const MISSING_THERE: &[(&str, &str)] = &[
     ("set_body", "the body of a request is not changed"),
     ("ssl_certificate", "the certificate for an application cannot be chosen with a variable"),
     ("ssl_certificate_key", "the certificate for an application cannot be chosen with a variable"),
-    ("ssl_crl", "lists of revoked certificates are not read yet"),
     ("store", "answers are not written into files"),
     ("store_access", "answers are not written into files"),
     ("cache_methods", "only answers to GET and HEAD are kept"),
@@ -2052,13 +2051,16 @@ impl Translator<'_> {
                         // The question to `auth_request` never has the body with it.
                         "pass_request_body" if first.text == "on" || matches!(reach, Reach::Exact(_)) => {}
                         "pass_request_headers" if first.text == "on" => {}
-                        "ssl_verify" | "ssl_trusted_certificate" | "ssl_name" if once("app-certificate") => {
+                        "ssl_verify" | "ssl_trusted_certificate" | "ssl_name" | "ssl_crl" if once("app-certificate") => {
                             let file = level.word(&key("ssl_trusted_certificate"));
                             let checked = level.is_on(&key("ssl_verify"));
                             let mut words = vec![if checked { file.cloned().unwrap_or_else(|| own("checked")) } else { own("any") }];
                             // Without a name, that of the address counts.
                             if let Some(name) = level.word(&key("ssl_name")).filter(|name| name.text != "$proxy_host") {
                                 words.extend([own("as"), self.fill(name)]);
+                            }
+                            if let Some(lists) = level.word(&key("ssl_crl")).filter(|_| checked && file.is_some()) {
+                                words.extend([own("revoked"), lists.clone()]);
                             }
                             out.push(make(line, "app-certificate", words));
                         }
@@ -2739,6 +2741,7 @@ fn is_done_with(name: &str) -> bool {
         "ssl_verify",
         "ssl_trusted_certificate",
         "ssl_name",
+        "ssl_crl",
         "mirror",
         "mirror_request_body",
         "secure_link",
@@ -4237,6 +4240,23 @@ server {
         );
         assert!(new.contains(" certificate /etc/ssl/shop.pem /etc/ssl/shop.key password /etc/ssl/passwords\n"), "{new}");
         assert!(new.contains("app-client-certificate /etc/ssl/own.pem /etc/ssl/own.key password /etc/ssl/own.password\n"), "{new}");
+    }
+
+    #[test]
+    fn revoked_certificates_of_applications_are_refused_where_they_are_checked() {
+        let (new, _) = good(
+            "server {
+                proxy_ssl_trusted_certificate /etc/ssl/ca.pem;
+                proxy_ssl_crl /etc/ssl/revoked.pem;
+                proxy_ssl_name shop.internal;
+                location / { proxy_pass https://10.0.0.5:8443; proxy_ssl_verify on; }
+                location /open/ { proxy_pass https://10.0.0.5:8443; }
+                location /calls/ { grpc_pass grpcs://10.0.0.5:8443; grpc_ssl_verify on; grpc_ssl_crl /a.pem; grpc_ssl_trusted_certificate /b.pem; }
+            }",
+        );
+        assert!(new.contains("app-certificate /etc/ssl/ca.pem as shop.internal revoked /etc/ssl/revoked.pem\n"), "{new}");
+        assert!(new.contains("app-certificate any as shop.internal\n"), "{new}");
+        assert!(new.contains("app-certificate /b.pem revoked /a.pem\n"), "{new}");
     }
 
     #[test]

@@ -143,8 +143,8 @@ fn each_site_has_its_own_certificate_and_rules() {
 }
 
 #[test]
-fn a_new_list_of_revoked_certificates_counts_after_a_reload() {
-    let list = list_of_revoked(false);
+fn a_new_list_of_revoked_certificates_needs_no_reload() {
+    let list = list_of_revoked(&[]);
     let files = [("middle.pem", &*authority().middle.0), ("revoked.pem", &*list)];
     let server = start("respond 200 a", "client-certificates middle.pem revoked revoked.pem\n respond 200 b", &files);
     let own = client(false, true);
@@ -153,15 +153,22 @@ fn a_new_list_of_revoked_certificates_counts_after_a_reload() {
         let sent = stream.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
         sent.and_then(|()| stream.read_line(&mut String::new()))
     };
-    let reload = |list: &str| {
-        fs::write(server.folder.join("revoked.pem"), list).unwrap();
-        server.say("reload")
-    };
+    let put = |list: &str| fs::write(server.folder.join("revoked.pem"), list).unwrap();
     assert!(ask().is_ok_and(|length| length > 0));
-    assert!(reload(&list_of_revoked(true)).0);
+    put(&list_of_revoked(&["visitor"]));
+    // Otherwise the server looks once a minute.
+    server.say("certificates");
+    assert!(server.logged("revoked.pem is in use."));
     // The visitor has a ticket from before, which does not help.
     assert!(ask().is_err());
-    let (is_done, said) = reload("nothing");
+    put("nothing");
+    server.say("certificates");
+    // Somebody could still be writing.
+    assert!(!server.log.lock().unwrap().contains("revoked.pem cannot be used"));
+    server.say("certificates");
+    assert!(server.logged("revoked.pem cannot be used, so what was there before still counts"));
+    assert!(ask().is_err());
+    let (is_done, said) = server.say("reload");
     assert!(!is_done && said.contains("There is no list of revoked certificates in the file "), "{said}");
 }
 

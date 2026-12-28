@@ -327,6 +327,42 @@ fn with_https(names: &str, lines: &str) -> String {
 }
 
 #[test]
+fn visitors_need_a_certificate_if_the_whole_site_says_so() {
+    let site = |lines: &str| {
+        let own = "SSLEngine on\nSSLCertificateFile /etc/ssl/own.pem\nDocumentRoot /var/www/example";
+        format!("Listen 443\nSSLVerifyDepth 2\n<VirtualHost *:443>\nServerName example.com\n{own}\n{lines}</VirtualHost>\n")
+    };
+    let (ca, lost) = ("SSLCACertificateFile /etc/ssl/ca.pem\n", "SSLCARevocationFile /etc/ssl/lost.pem\n");
+    for (lines, expected) in [
+        (format!("SSLVerifyClient require\n{ca}"), "    client-certificates /etc/ssl/ca.pem\n"),
+        // Apache does not look at the lists until another line says so.
+        (format!("SSLVerifyClient optional\n{ca}{lost}"), "    client-certificates /etc/ssl/ca.pem optional\n"),
+        (
+            format!("SSLVerifyClient require\n{ca}{lost}SSLCARevocationCheck chain\n"),
+            "    client-certificates /etc/ssl/ca.pem revoked /etc/ssl/lost.pem\n",
+        ),
+    ] {
+        let (new, _) = said("visitors", &site(&lines));
+        assert!(new.contains(expected), "{lines}{new}");
+    }
+    for (lines, problem) in [
+        ("SSLVerifyClient require\n".to_owned(), "Put them into one file, and write SSLCACertificateFile with its path"),
+        (format!("SSLVerifyClient optional_no_ca\n{ca}"), "with a certificate that it could not check"),
+        (format!("SSLVerifyClient require\n{ca}SSLCARevocationCheck chain\n"), "Write SSLCARevocationFile with its path"),
+        (format!("SSLVerifyClient require\n{ca}{lost}SSLCARevocationCheck leaf\n"), "Write SSLCARevocationCheck chain"),
+        (
+            format!("SSLVerifyClient require\n{ca}SSLCARevocationPath /etc/ssl/lost\nSSLCARevocationCheck chain\n"),
+            "Put the lists into one file",
+        ),
+        (format!("<Location /admin>\nSSLVerifyClient require\n{ca}</Location>\n"), "stands in a section"),
+    ] {
+        let (folder, checked) = folder("visitors-wrong", &[("httpd.conf", &site(&lines))]);
+        let said = checked.report(&folder, true);
+        assert!(!checked.is_fine() && said.contains(problem), "{lines}{said}");
+    }
+}
+
+#[test]
 fn a_site_that_only_sends_people_to_https_stays_out() {
     let certbot = "RewriteEngine on\nRewriteCond %{SERVER_NAME} =www.example.com [OR]\nRewriteCond %{SERVER_NAME} =example.com\n\
          RewriteRule ^ https://%{SERVER_NAME}%{REQUEST_URI} [END,NE,R=permanent]";
@@ -2141,6 +2177,13 @@ fn applications_get_what_proxypass_sends_them() {
             "",
         ),
         (
+            "proxy-revoked",
+            "SSLProxyEngine on\nSSLProxyVerify require\nProxyPreserveHost On\nSSLProxyCACertificateFile /etc/ssl/ca.pem\n\
+             SSLProxyCARevocationCheck chain\nSSLProxyCARevocationFile /etc/ssl/lost.pem\nProxyPass / https://shop.internal/\n",
+            "    app https://shop.internal\n    app-certificate /etc/ssl/ca.pem as example.com revoked /etc/ssl/lost.pem\n",
+            "",
+        ),
+        (
             "proxy-unchecked",
             "SSLProxyEngine on\nProxyPreserveHost On\nProxyPass / https://shop.internal/\n",
             "    app https://shop.internal
@@ -2246,6 +2289,11 @@ fn what_proxypass_cannot_say_here_is_a_mistake() {
         ("proxy-ajp", "ProxyPass / ajp://10.0.0.5:8009/\n".to_owned(), "speak HTTP as well"),
         ("proxy-slash", "ProxyPass /a/ http://10.0.0.5/b\n".to_owned(), "End both addresses with a slash"),
         ("proxy-tls", "ProxyPass / https://10.0.0.5/\n".to_owned(), "SSLProxyEngine on"),
+        (
+            "proxy-revoked-leaf",
+            "SSLProxyEngine on\nSSLProxyVerify require\nSSLProxyCARevocationCheck leaf\nProxyPass / https://shop.internal/\n".to_owned(),
+            "Write SSLProxyCARevocationCheck chain, and put a list of each authority into the file",
+        ),
         ("proxy-open", "DocumentRoot /srv\nProxyRequests On\n".to_owned(), "through this one"),
         ("proxy-errors", format!("{app}ProxyErrorOverride On\n"), "error pages of an application"),
         ("proxy-redirect", "ProxyPass /a http://10.0.0.5/a\nRedirect / https://example.org/\n".to_owned(), "also fits addresses of"),

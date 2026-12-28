@@ -1,17 +1,18 @@
 //! The side that opens a connection: this server towards an application.
-use crate::{Certificate, Connection, Error, Problem};
+use crate::{Certificate, Connection, Error, Problem, time_of};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::{
-        ResolvesClientCert, Resumption, UnbufferedClientConnection,
+        ResolvesClientCert, Resumption, UnbufferedClientConnection, VerifierBuilderError, WebPkiServerVerifier,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
     crypto::{WebPkiSupportedAlgorithms, aws_lc_rs::default_provider},
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, CertificateRevocationListDer, ServerName, UnixTime},
     sign::SingleCertAndKey,
 };
 use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Which certificates the other side may show. There is one for each kind of check in the whole process, so that a new
 /// connection goes on with the session of an older one, and never with one that was checked less strictly.
@@ -20,11 +21,18 @@ pub struct Client {
     /// For applications that speak HTTP/1.1, and for those that speak HTTP/2.
     ways: Arc<[Arc<ClientConfig>; 2]>,
     is_http2: bool,
+    /// When the first list of revoked certificates ends. From then on every connection is checked anew.
+    until: Option<SystemTime>,
 }
 
 static ANY: LazyLock<Client> = LazyLock::new(|| Client::new(None));
-static KNOWN: LazyLock<Client> = LazyLock::new(|| Client::new(Some(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect())));
-type Own = (Vec<CertificateDer<'static>>, Weak<[Arc<ClientConfig>; 2]>);
+static KNOWN: LazyLock<Client> = LazyLock::new(|| {
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::new(default_provider())).build();
+    Client::new(Some(verifier.expect("there are authorities")))
+});
+type Lists = Vec<CertificateRevocationListDer<'static>>;
+type Own = (Vec<CertificateDer<'static>>, Lists, Weak<[Arc<ClientConfig>; 2]>);
 /// Those with authorities of their own, for as long as somebody has them.
 static OWN: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 type Showing = (Client, Vec<CertificateDer<'static>>, Weak<[Arc<ClientConfig>; 2]>);
@@ -43,12 +51,15 @@ impl Client {
         KNOWN.clone()
     }
 
-    /// Trusts these authorities and no others.
-    pub fn trusting(roots: Vec<CertificateDer<'static>>) -> Result<Self, Problem> {
+    /// Trusts these authorities and no others, and none of the certificates on these lists. With a list, each authority up to the root
+    /// needs one.
+    pub fn trusting(roots: Vec<CertificateDer<'static>>, revoked: Lists) -> Result<Self, Problem> {
+        let until = time_of(&revoked).map(|(_, end)| UNIX_EPOCH + Duration::from_secs(end));
         let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
-        own.retain(|(_, client)| client.strong_count() > 0);
-        if let Some(client) = own.iter().find(|(known, _)| *known == roots).and_then(|(_, client)| client.upgrade()) {
-            return Ok(Self { ways: client, is_http2: false });
+        own.retain(|(.., client)| client.strong_count() > 0);
+        let known = own.iter().find(|(known, lists, _)| *known == roots && *lists == revoked);
+        if let Some(ways) = known.and_then(|(.., client)| client.upgrade()) {
+            return Ok(Self { ways, is_http2: false, until });
         }
         let mut store = RootCertStore::empty();
         for root in &roots {
@@ -56,8 +67,15 @@ impl Client {
                 Problem::new(format!("The certificate of an authority cannot be used: {error}"), "Ask the authority for a new copy")
             })?;
         }
-        let client = Self::new(Some(store));
-        own.push((roots, Arc::downgrade(&client.ways)));
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(store), Arc::new(default_provider()));
+        // Nobody knows what has been taken back since a list ended, so its authority is not believed any more.
+        let verifier =
+            verifier.with_crls(revoked.iter().cloned()).enforce_revocation_expiration().build().map_err(|error| match error {
+                VerifierBuilderError::InvalidCrl(why) => unusable(&why),
+                _ => Problem::new("There is no authority for the certificate of an application", "Give the file with its certificate"),
+            })?;
+        let client = Self { until, ..Self::new(Some(verifier)) };
+        own.push((roots, revoked, Arc::downgrade(&client.ways)));
         Ok(client)
     }
 
@@ -81,20 +99,20 @@ impl Client {
         Self { ways, ..self.clone() }
     }
 
-    /// Without authorities nothing is checked.
-    fn new(roots: Option<RootCertStore>) -> Self {
+    /// Without somebody who checks, everything is good.
+    fn new(verifier: Option<Arc<WebPkiServerVerifier>>) -> Self {
         let provider = default_provider();
         let algorithms = provider.signature_verification_algorithms;
         let builder = ClientConfig::builder_with_provider(Arc::new(provider)).with_safe_default_protocol_versions();
         let builder = builder.expect("the ciphers of the provider fit both versions");
-        let mut config = match roots {
-            Some(roots) => builder.with_root_certificates(roots).with_no_client_auth(),
+        let mut config = match verifier {
+            Some(verifier) => builder.with_webpki_verifier(verifier).with_no_client_auth(),
             None => builder.dangerous().with_custom_certificate_verifier(Arc::new(Any(algorithms))).with_no_client_auth(),
         };
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         let mut other = config.clone();
         other.alpn_protocols = vec![b"h2".to_vec()];
-        Self { ways: Arc::new([Arc::new(config), Arc::new(other)]), is_http2: false }
+        Self { ways: Arc::new([Arc::new(config), Arc::new(other)]), is_http2: false, until: None }
     }
 
     /// Checks the same, and asks for HTTP/2. Whether the other side agrees is in `alpn`. A connection of one kind is never
@@ -111,7 +129,11 @@ impl Client {
     /// for it. This side speaks first: `receive` without input says what has to be sent.
     pub fn connect(&self, name: &str) -> Result<Connection, Error> {
         let server = ServerName::try_from(name).map_err(|_| Error::Name)?.to_owned();
-        let connection = UnbufferedClientConnection::new(self.ways[usize::from(self.is_http2)].clone(), server).map_err(Error::Tls)?;
+        let mut way = self.ways[usize::from(self.is_http2)].clone();
+        if self.until.is_some_and(|until| SystemTime::now() >= until) {
+            Arc::make_mut(&mut way).resumption = Resumption::disabled();
+        }
+        let connection = UnbufferedClientConnection::new(way, server).map_err(Error::Tls)?;
         Ok(Connection::begun(connection, self.clone(), name))
     }
 
@@ -119,6 +141,12 @@ impl Client {
     pub fn is_same(&self, other: &Self) -> bool {
         self.is_http2 == other.is_http2 && Arc::ptr_eq(&self.ways, &other.ways)
     }
+}
+
+/// A list of revoked certificates that nobody can use.
+pub(crate) fn unusable(why: &dyn fmt::Debug) -> Problem {
+    let cure = "Let the authority write a complete list of version 2, as \"openssl ca -gencrl\" does with \"crlnumber\"";
+    Problem::new(format!("A list of revoked certificates has a form that cannot be used ({why:?})"), cure)
 }
 
 impl fmt::Debug for Client {

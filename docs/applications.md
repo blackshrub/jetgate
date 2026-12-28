@@ -320,6 +320,7 @@ example.com {
 | --- | --- |
 | `app-certificate checked` | Valid certificates of the authorities that browsers trust. This is the default |
 | `app-certificate /etc/ssl/own-ca.pem` | Valid certificates of the authorities in this file |
+| `app-certificate /etc/ssl/own-ca.pem revoked /etc/ssl/revoked.pem` | The same, except those on the [list of revoked certificates](certificates.md#client-certificates) |
 | `app-certificate any` | All, including self-signed and expired ones: the connection is encrypted, but the identity of the application is not verified |
 
 If the application wants to know who connects (mutual TLS), jetgate presents a certificate of its own:
@@ -332,7 +333,8 @@ example.com {
 ```
 
 The first file contains the certificate, followed by those of the intermediate authorities, the second one its private key. If one file contains
-everything, it is enough to name that one. After a renewal, `jetgate reload` reads the files again.
+everything, it is enough to name that one. When one of the files is replaced, jetgate uses the new content within one minute, without a reload.
+The same applies to the files of `app-certificate`.
 
 - **Name:** the certificate must be issued for the host in the `app` line, or for the name of the group. If it is issued for another name,
   add that name with `as`. jetgate also sends the name to the application (SNI). An IP address is not sent, and the certificate must
@@ -434,7 +436,7 @@ For a site or a path:
 | `early-hints off` | `off`: browsers learn [which files a page needs](order.md#predictive-loading) only from the page itself. | `on` |
 | `app-header X-Real-IP {client}` | An additional request header, besides [the standard ones](behind.md#what-the-application-learns). | |
 | `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
-| `app-certificate /etc/ssl/own-ca.pem` | The certificates that an application with `https://` may present: `checked`, `any` or a file with the certificate of the authority. With `as NAME`, the name in the certificate. | `checked` |
+| `app-certificate /etc/ssl/own-ca.pem` | The certificates that an application with `https://` may present: `checked`, `any` or a file with the certificate of the authority. With `as NAME`, the name in the certificate. With `revoked FILE`, the list of revoked certificates. | `checked` |
 | `app-client-certificate cert.pem key.pem` | The certificate that jetgate [presents to an application](#applications-behind-https) with `https://`, and its private key. `password FILE` after them opens a key that is protected by a password. Also `off`. | none |
 | `app-from 10.0.0.9` | The address of this machine from which [connections to the application](#source-address-and-proxy-protocol) originate. Also `off`. | chosen by the operating system |
 | `app-proxy v2` | Sends the address of the client in the [PROXY protocol](#source-address-and-proxy-protocol), version `v1` or `v2`. Also `off`. | `off` |
@@ -490,7 +492,8 @@ the path `/apple`.
 
 `underscores_in_headers on;` is translated to `app-underscore on`.
 
-`proxy_ssl_verify`, `proxy_ssl_trusted_certificate` and `proxy_ssl_name` are translated to [`app-certificate`](#applications-behind-https),
+`proxy_ssl_verify`, `proxy_ssl_trusted_certificate`, `proxy_ssl_crl` and `proxy_ssl_name` are translated to
+[`app-certificate`](#applications-behind-https),
 `proxy_ssl_certificate`, `proxy_ssl_certificate_key` and `proxy_ssl_password_file` to `app-client-certificate`.
 Without `proxy_ssl_verify on`, an application with `https://` may present any certificate, as in nginx.
 

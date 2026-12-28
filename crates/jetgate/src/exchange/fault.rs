@@ -203,6 +203,17 @@ fn insecure(e: &io::Error) -> Option<Cow<'static, str>> {
             "its certificate comes from an authority that is not known here. Name the file of that authority with: app-certificate FILE"
                 .into()
         }
+        Broken::InvalidCertificate(Bad::Revoked) => {
+            "its authority has revoked its certificate. Order a new one for the application, and take this one out".into()
+        }
+        Broken::InvalidCertificate(Bad::UnknownRevocationStatus) => {
+            "no list of revoked certificates is from the authority of its certificate. Put the lists of all authorities of the chain into the \
+             file behind \"revoked\""
+                .into()
+        }
+        Broken::InvalidCertificate(Bad::ExpiredRevocationList | Bad::ExpiredRevocationListContext { .. }) => {
+            "the list of revoked certificates of its authority has ended. Put the next list into the file behind \"revoked\"".into()
+        }
         // rustls has no name of its own for what openssl makes with "req -x509".
         Broken::InvalidCertificate(other) if format!("{other:?}").contains("CaUsedAsEndEntity") => {
             "it has a self-signed certificate, made like one of an authority. Accept it with: app-certificate any".into()

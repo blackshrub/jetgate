@@ -1,12 +1,12 @@
 //! Certificates that somebody else renews. The server sees by itself when there is a new one, so nobody has to say it.
 use super::list::names;
-use crate::{clock, say, setup::Live};
+use crate::{clock, say, secure::List, setup::Live};
 use certificates::{Certificate, covers, day};
 use config::model;
 use std::{
     fs,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -14,11 +14,17 @@ use std::{
 const OFTEN: Duration = Duration::from_secs(60);
 
 /// What changes when a file is written, replaced or handed to somebody else.
-type Stamp = (u64, u64, u64, i64, i64);
+pub type Stamp = (u64, u64, u64, i64, i64);
 
 /// The files of all sites, by those who share them.
 pub struct Files {
     groups: Vec<Group>,
+    /// Those that hold for more than one site, as they were when they were read. The whole configuration is taken over again for them.
+    others: Vec<(PathBuf, Option<Stamp>)>,
+    /// What stood in the way of that, how the files were then, and whether the log has it.
+    failed: Option<(String, Vec<Option<Stamp>>, bool)>,
+    /// The lists of revoked certificates, and what the owner has heard about each.
+    lists: Vec<(List, Option<String>)>,
     next: Instant,
 }
 
@@ -47,17 +53,26 @@ impl Files {
                 None => groups.push(Group { sites: vec![number], pairs, seen: Vec::new(), wrong: None }),
             }
         }
-        Self { groups, next: Instant::now() + OFTEN }
+        let lists = live.ports.lists.iter().map(|list| (list.clone(), list.note())).collect();
+        Self { groups, others: live.ports.read.clone(), failed: None, lists, next: Instant::now() + OFTEN }
     }
 
     /// The time until the next look, if there is anything to look at.
     pub fn time(&self) -> Option<Duration> {
-        (!self.groups.is_empty()).then(|| self.next.saturating_duration_since(Instant::now()))
+        (!self.groups.is_empty() || !self.others.is_empty()).then(|| self.next.saturating_duration_since(Instant::now()))
     }
 
-    /// Has visitors get what is new in the files, also if it is too early for the usual look.
-    pub fn look(&mut self, live: &Live) {
+    /// Has visitors get what is new in the files, also if it is too early for the usual look. Gives back the names of new files that need
+    /// the whole configuration to be taken over again.
+    pub fn look(&mut self, live: &Live) -> Option<String> {
         self.next = Instant::now() + OFTEN;
+        for (list, said) in &mut self.lists {
+            let note = list.note();
+            if note != *said {
+                note.iter().for_each(|note| say::warning!("{note}"));
+                *said = note;
+            }
+        }
         for group in &mut self.groups {
             let files = group.pairs.iter().flat_map(|pair| [Some(&pair.chain), Some(&pair.key), pair.password.as_ref()]);
             let seen: Vec<_> = files.flatten().map(|path| stamp(path)).collect();
@@ -78,6 +93,22 @@ impl Files {
             }
             live.ports.troubles.note_files(&group.sites, group.wrong.as_ref().map(|(why, _)| &**why));
         }
+        let new: Vec<_> =
+            self.others.iter().filter(|(path, then)| stamp(path) != *then).map(|(path, _)| path.display().to_string()).collect();
+        (!new.is_empty()).then(|| new.join(" and "))
+    }
+
+    /// The configuration could not be taken over again with what is in the files now.
+    pub fn failed(&mut self, new: &str, why: String) {
+        let now: Vec<_> = self.others.iter().map(|(path, _)| stamp(path)).collect();
+        let before = self.failed.take().filter(|(known, ..)| *known == why);
+        let mut is_said = before.as_ref().is_some_and(|(.., is_said)| *is_said);
+        // The first time, somebody may still be writing.
+        if !is_said && before.is_some_and(|(_, then, _)| then == now) {
+            say::error!("What is new in {new} cannot be used, so what was there before still counts: {why}");
+            is_said = true;
+        }
+        self.failed = Some((why, now, is_said));
     }
 }
 
@@ -119,7 +150,7 @@ impl Group {
     }
 }
 
-fn stamp(path: &Path) -> Option<Stamp> {
+pub fn stamp(path: &Path) -> Option<Stamp> {
     let about = fs::metadata(path).ok()?;
     Some((about.dev(), about.ino(), about.size(), about.ctime(), about.ctime_nsec()))
 }

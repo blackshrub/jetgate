@@ -15,7 +15,7 @@ const ALONE: &str = " accept-proxy allow-0rtt defer-accept force-sslv3 force-tls
                      generate-certificates no-alpn no-ca-names no-sslv3 no-strict-sni no-tls-tickets no-tlsv10 no-tlsv11 no-tlsv12 \
                      no-tlsv13 prefer-client-ciphers quic-force-retry ssl strict-sni tfo transparent v4v6 v6only ";
 
-const FOR_TLS: &str = " allow-0rtt ca-file ca-ignore-err ca-verify-file ciphers ciphersuites client-sigalgs crl-file crt-ignore-err \
+const FOR_TLS: &str = " allow-0rtt ca-ignore-err ca-verify-file ciphers ciphersuites client-sigalgs crt-ignore-err \
                        curves ecdhe force-sslv3 force-tlsv10 force-tlsv11 ktls no-ca-names no-sslv3 no-strict-sni no-tls-tickets \
                        no-tlsv10 no-tlsv11 ocsp-update prefer-client-ciphers sigalgs strict-sni tls-ticket-keys ";
 
@@ -132,8 +132,8 @@ fn from_base64(text: &str) -> Vec<u8> {
 pub(super) struct Bind {
     pub listens: Vec<Line>,
     pub certificates: Vec<Certificate>,
-    /// The line "tls", when there is only one version.
-    pub version: Option<Line>,
+    /// The line "tls", when there is only one version, and which certificates visitors need.
+    pub rules: Vec<Line>,
 }
 
 impl Bind {
@@ -150,7 +150,7 @@ impl Bind {
             }
         }
         if self.certificates.is_empty() {
-            (self.certificates, self.version) = (other.certificates, other.version);
+            (self.certificates, self.rules) = (other.certificates, other.rules);
         }
     }
 }
@@ -211,6 +211,7 @@ impl<'a> Sites<'a> {
         let mut words = usual.iter().chain(&line.words[2..]);
         let (mut flags, mut certificates) = (Vec::new(), Vec::new());
         let (mut has_two, mut has_three) = (true, true);
+        let (mut asked, mut authorities, mut revoked) = (None, None, None);
         while let Some(option) = words.next() {
             let value = if is_in(ALONE, &option.text) { None } else { words.next() };
             let says = |text: &str| value.is_some_and(|value| value.text.eq_ignore_ascii_case(text));
@@ -223,7 +224,10 @@ impl<'a> Sites<'a> {
                 ("ssl-max-ver", _) => has_three &= says("TLSv1.3"),
                 ("force-tlsv13" | "no-tlsv12", _) => has_two = false,
                 ("force-tlsv12" | "no-tlsv13", _) => has_three = false,
-                ("verify", _) if says("none") => {}
+                ("verify", _) if says("none") => asked = None,
+                ("verify", _) if says("required") || says("optional") => asked = value,
+                ("ca-file", _) => authorities = value,
+                ("crl-file", _) => revoked = value,
                 ("alpn" | "no-alpn" | "npn" | "proto", _) => self.note(option.at, lists::PROTOCOLS, &option.text),
                 (name, _) if is_in(FOR_TLS, name) => self.note(option.at, lists::TLS, name),
                 (name, _) if is_in(FOR_PROGRAM, name) => self.note(option.at, lists::PROGRAM, name),
@@ -264,6 +268,22 @@ impl<'a> Sites<'a> {
             _ => None,
         };
         let version = version.filter(|_| !certificates.is_empty()).map(|version| make(line, "tls", vec![word(at, version)]));
-        (!listens.is_empty()).then_some(Bind { listens, certificates, version })
+        let mut rules = Vec::from_iter(version);
+        if let Some(asked) = asked {
+            let path = |file: &Word| word(file, self.based("ca-base", &file.text).display().to_string());
+            match authorities.filter(|file| !file.text.starts_with('@')) {
+                Some(file) => {
+                    let mut words = vec![path(file)];
+                    words.extend((asked.text == "optional").then(|| asked.clone()));
+                    words.extend(revoked.into_iter().flat_map(|lists| [word(lists, "revoked"), path(lists)]));
+                    rules.push(make(line, "client-certificates", words));
+                }
+                None => {
+                    let text = "nothing says whose certificates visitors may have";
+                    self.wrong(asked.at, text, "Name the file with the certificate of the authority: ca-file /etc/ssl/ca.pem");
+                }
+            }
+        }
+        (!listens.is_empty()).then_some(Bind { listens, certificates, rules })
     }
 }

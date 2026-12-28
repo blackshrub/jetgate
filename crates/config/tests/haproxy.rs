@@ -945,6 +945,29 @@ fn a_header_of_an_answer_that_cannot_be_the_same_is_a_problem() {
 }
 
 #[test]
+fn certificates_are_checked_with_the_lists_of_revoked_ones() {
+    let site = |bind: &str, server: &str| {
+        let lines = "global\nca-base /etc/ssl\ncrt-base /etc/ssl\ndefaults\nmode http\nfrontend web\nbind :443 ssl crt shop.pem";
+        file("revoked", &format!("{lines} {bind}\ndefault_backend shop\nbackend shop\nserver a 10.0.0.5:443 ssl {server}\n"))
+    };
+    let (bind, server) = ("verify required ca-file ca.pem crl-file lost.pem", "verify none");
+    let said = site(bind, server);
+    assert_eq!(said.problems, [""; 0], "{}", said.lines);
+    assert!(said.lines.contains("    client-certificates /etc/ssl/ca.pem revoked /etc/ssl/lost.pem\n"), "{}", said.lines);
+    let said = site("ca-file /own/ca.pem verify optional", "verify required ca-file ca.pem crl-file /own/lost.pem verifyhost a.internal");
+    assert_eq!(said.problems, [""; 0], "{}", said.lines);
+    assert!(said.lines.contains("    client-certificates /own/ca.pem optional\n"), "{}", said.lines);
+    assert!(said.lines.contains("    app-certificate /etc/ssl/ca.pem as a.internal revoked /own/lost.pem\n"), "{}", said.lines);
+    // Without a check, nobody looks at the files.
+    let said = site("verify none ca-file ca.pem crl-file lost.pem", "verify none ca-file ca.pem crl-file lost.pem");
+    assert!(said.problems.is_empty() && !said.lines.contains("revoked") && !said.lines.contains("client-certificates"), "{}", said.lines);
+    let problem = "7: nothing says whose certificates visitors may have";
+    assert_eq!(site("verify required crl-file lost.pem", "verify none").problems, [problem]);
+    let problem = "10: a list of revoked certificates needs the certificate of its authority";
+    assert_eq!(site("", "verify required crl-file lost.pem verifyhost a.internal").problems, [problem]);
+}
+
+#[test]
 fn servers_are_reached_as_before() {
     let text = "global\ncrt-base /etc/ssl\ndefaults\nmode http\ntimeout connect 5s\nfrontend web\nbind :80\nuse_backend calls if { path_beg /calls }\n\
                 use_backend api if { path_beg /api }\ndefault_backend shop\n\

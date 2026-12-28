@@ -34,19 +34,7 @@ const LATER: &[(&str, &[&str])] = &[
     ),
     (
         "It can decide who may see what, so nothing goes on without it",
-        &[
-            "If",
-            "ElseIf",
-            "Else",
-            "AllowMethods",
-            "SSLVerifyClient",
-            "SSLVerifyDepth",
-            "SSLCACertificateFile",
-            "SSLCACertificatePath",
-            "SSLRequireSSL",
-            "SSLRequire",
-            "SSLOptions",
-        ],
+        &["If", "ElseIf", "Else", "AllowMethods", "SSLRequireSSL", "SSLRequire", "SSLOptions"],
     ),
     (
         "It decides who answers, so nothing goes on without it",
@@ -92,7 +80,8 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
 /// What `translate` looks at in its own places.
 pub(super) const DONE: &str = " secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
      virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
-    sslcertificatekeyfile sslcertificatechainfile define undefine header requestheader \
+    sslcertificatekeyfile sslcertificatechainfile sslverifyclient sslcacertificatefile sslcacertificatepath \
+    sslcarevocationcheck sslcarevocationfile sslcarevocationpath define undefine header requestheader \
     expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset \
     directory directorymatch files filesmatch location locationmatch require requireall requireany requirenone \
     order allow deny allowoverride allowoverridelist options \
@@ -101,7 +90,7 @@ pub(super) const DONE: &str = " secruleengine accessfilename customlog transferl
     proxypass proxypassreverse proxypassreversecookiedomain proxypassreversecookiepath proxypreservehost \
     proxyrequests proxysourceaddress proxytimeout proxyerroroverride proxyvia proxyaddheaders sslproxyengine sslproxyverify \
     sslproxycacertificatefile sslproxycacertificatepath sslproxymachinecertificatefile sslproxycheckpeername \
-    sslproxycheckpeercn sslproxycheckpeerexpire sslproxycarevocationcheck ";
+    sslproxycheckpeercn sslproxycheckpeerexpire sslproxycarevocationcheck sslproxycarevocationfile sslproxycarevocationpath ";
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
@@ -359,6 +348,52 @@ impl<'a> Sites<'a> {
         }
     }
 
+    /// Which certificates visitors need, as far as the whole site needs them.
+    fn visitors(&mut self, host: &Host<'a>, out: &mut Vec<Line>) {
+        let places = [host.lines, self.main];
+        let of = |name| places.into_iter().find_map(|lines| last(lines, name));
+        let is = |asked: &Word, text: &str| asked.text.eq_ignore_ascii_case(text);
+        let Some(asked) = of("sslverifyclient").filter(|asked| !is(asked, "none")) else { return };
+        if !is(asked, "require") && !is(asked, "optional") {
+            let text = "jetgate lets in nobody with a certificate that it could not check";
+            return self.wrong(
+                asked.at,
+                text,
+                "Write SSLVerifyClient optional, with the certificate of the authority in SSLCACertificateFile",
+            );
+        }
+        let Some(file) = of("sslcacertificatefile") else {
+            let text = "jetgate reads the certificates of authorities from one file, and no line names it";
+            return self.wrong(asked.at, text, "Put them into one file, and write SSLCACertificateFile with its path");
+        };
+        let mut words = vec![self.path(file)];
+        words.extend(is(asked, "optional").then(|| word(asked, "optional")));
+        words.extend(self.revoked(["SSLCARevocationCheck", "SSLCARevocationFile", "SSLCARevocationPath"], places));
+        out.push(make(host.line, "client-certificates", words));
+    }
+
+    /// The words for lists of revoked certificates. Apache looks at them only if a line says so.
+    pub fn revoked(&mut self, names: [&'static str; 3], places: [&'a [Line]; 2]) -> Vec<Word> {
+        let of = |name: &str| places.into_iter().find_map(|lines| lines.iter().rfind(|line| line.name().eq_ignore_ascii_case(name)));
+        let [check, file, folder] = names;
+        let Some(asked) = of(check).filter(|line| line.words.get(1).is_some_and(|word| !word.text.eq_ignore_ascii_case("none"))) else {
+            return Vec::new();
+        };
+        let (text, fix) = if !values(asked).eq_ignore_ascii_case("chain") {
+            let text = format!("jetgate looks for each certificate of the chain in the lists, and \"{}\" asks for less", self.shown(asked));
+            (text, format!("Write {check} chain, and put a list of each authority into the file"))
+        } else if let Some(folder) = of(folder) {
+            let text = format!("jetgate reads lists of revoked certificates from one file, and \"{}\" names a folder", self.shown(folder));
+            (text, format!("Put the lists into one file, and write {file} with its path"))
+        } else if let Some(lists) = of(file).and_then(|line| line.words.get(1)) {
+            return vec![word(lists, "revoked"), self.path(lists)];
+        } else {
+            ("no line names the file with the lists of revoked certificates".to_owned(), format!("Write {file} with its path"))
+        };
+        self.once(asked.at(), text, Some(&fix));
+        Vec::new()
+    }
+
     /// A path without `/` at its start belongs below the folder of `ServerRoot`.
     pub fn path(&mut self, from: &Word) -> Word {
         if from.text.starts_with('/') {
@@ -500,6 +535,7 @@ impl<'a> Sites<'a> {
             }
             if host.tls {
                 self.certificate(host, &mut lines);
+                self.visitors(host, &mut lines);
             }
             let start = lines.len();
             self.settings(host.lines, &mut lines);

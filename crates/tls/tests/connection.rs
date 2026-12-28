@@ -53,6 +53,16 @@ fn made(kind: &str) -> (Vec<u8>, Vec<u8>) {
     files
 }
 
+/// The same as PEM. The kind is "x509" for a certificate, and "pkey" for a key.
+fn pem(kind: &str, bytes: &[u8]) -> Vec<u8> {
+    let file = folder().join("bytes");
+    fs::write(&file, bytes).unwrap();
+    let result = process::Command::new("openssl").args([kind, "-inform", "DER", "-in"]).arg(&file).output().unwrap();
+    assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    result.stdout
+}
+
 fn certificate(kind: &str) -> Certificate {
     let (chain, key) = made(kind);
     Certificate::from_pem(&chain, &key).unwrap()
@@ -501,15 +511,51 @@ fn a_revoked_certificate_is_refused() {
 }
 
 #[test]
+fn a_revoked_certificate_of_an_application_is_refused() {
+    let issuer = issuer("Own");
+    let application = |number: u64| {
+        let (key, mut params) = (KeyPair::generate().unwrap(), CertificateParams::new(vec!["example.com".to_owned()]).unwrap());
+        params.serial_number = Some(SerialNumber::from(number));
+        let shown = params.signed_by(&key, &issuer).unwrap();
+        let certificate = Certificate::from_pem(&pem("x509", shown.der()), &pem("pkey", key.serialized_der())).unwrap();
+        server(vec![site(&[], certificate, Rules::default())])
+    };
+    let with = |list: &CertificateRevocationListDer<'static>| Client::trusting(vec![issuer.der().clone()], vec![list.clone()]).unwrap();
+    let run = |client: &Client, tls: &Tls| {
+        let (mut client, mut server) = (client.connect("example.com").unwrap(), tls.connection(None));
+        let mut to_server = Vec::new();
+        client.receive(&mut [], &mut Vec::new(), &mut to_server)?;
+        while !to_server.is_empty() {
+            let mut to_client = Vec::new();
+            server.receive(&mut std::mem::take(&mut to_server), &mut Vec::new(), &mut to_client)?;
+            client.receive(&mut to_client, &mut Vec::new(), &mut to_server)?;
+        }
+        Ok::<_, Error>(client.handshake().unwrap())
+    };
+    let (kept, lost) = (application(1), application(2));
+    let list = list_by(&issuer, &[2], 2100);
+    let (before, after) = (with(&list_by(&issuer, &[], 2100)), with(&list));
+    assert_eq!(run(&before, &lost), Ok(HandshakeKind::Full));
+    assert_eq!(run(&before, &lost), Ok(HandshakeKind::Resumed));
+    // A session from before the new list does not help.
+    assert!(run(&after, &lost).is_err());
+    assert_eq!(run(&after, &kept), Ok(HandshakeKind::Full));
+    assert!(!before.is_same(&after) && after.is_same(&with(&list)));
+    // Nobody knows what has been taken back since this list ended.
+    assert!(run(&with(&list_by(&issuer, &[2], 2021)), &kept).is_err());
+}
+
+#[test]
 fn a_file_without_a_list_that_fits_is_a_mistake() {
     let (own, other, file) = (issuer("Own"), issuer("Other"), folder().join("revoked"));
     let read = |bytes: &[u8]| {
         fs::write(&file, bytes).unwrap();
-        tls::revoked(&file, &[own.der().clone()], SystemTime::now())
+        tls::revoked(&file, &[own.der().clone()])
     };
     let (good, ended, foreign) = (list_by(&own, &[2], 2100), list_by(&own, &[2], 2021), list_by(&other, &[2], 2100));
-    assert_eq!(read(&good[..]), Ok((vec![good.clone()], None)));
-    assert!(read(&ended[..]).unwrap().1.unwrap().contains(" ended "));
+    assert_eq!(read(&good[..]), Ok(vec![good.clone()]));
+    // Both begin on the first day of 2020. The one that ends first counts.
+    assert_eq!(tls::time_of(&[good, ended]), Some((1_577_836_800, 1_609_459_200)));
     let wrong = [(&own.der()[..], "There is no list"), (&b"text"[..], "There is no list"), (&foreign[..], "is from another authority")];
     for (bytes, cause) in wrong {
         let problem = read(bytes).unwrap_err();

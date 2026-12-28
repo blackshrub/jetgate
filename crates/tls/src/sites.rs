@@ -1,4 +1,5 @@
 use crate::certificate::{Certificate, Problem};
+use crate::client::unusable;
 use crate::connection::Connection;
 use crate::tickets::ticketer;
 use rustls::compress::CompressionCache;
@@ -213,10 +214,7 @@ fn build(rules: &Rules, resolver: Arc<dyn ResolvesServerCert>, compressed: &Arc<
                 builder = builder.allow_unauthenticated();
             }
             builder.build().map_err(|error| match error {
-                VerifierBuilderError::InvalidCrl(why) => {
-                    let cure = "Let the authority write a complete list of version 2, as \"openssl ca -gencrl\" does with \"crlnumber\"";
-                    Problem::new(format!("A list of revoked certificates has a form that cannot be used ({why:?})"), cure)
-                }
+                VerifierBuilderError::InvalidCrl(why) => unusable(&why),
                 _ => {
                     let cure = "Give the file with the certificates of the authorities that issue them";
                     Problem::new("No authority for the certificates of visitors can be read", cure)

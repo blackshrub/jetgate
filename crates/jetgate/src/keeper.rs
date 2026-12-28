@@ -402,7 +402,7 @@ impl Keeper {
             }
             self.look_at_trial();
             if self.files.time().is_some_and(|time| time.is_zero()) {
-                self.files.look(&self.live);
+                self.look_at_files();
             }
             if self.is_done() {
                 self.finish();
@@ -495,7 +495,7 @@ impl Keeper {
             "reopen" => self.reopen(),
             "status" => Ok(self.status()),
             "certificates" => {
-                self.files.look(&self.live);
+                self.look_at_files();
                 certificates::list(&self.live, clock::since_1970() / 1000)
             }
             "apps" => self.apps(),
@@ -594,22 +594,42 @@ impl Keeper {
         Ok(said)
     }
 
-    /// Other OWASP rules are to be used. The rest stays as it was when somebody last had it taken over: the files may be half written now.
+    /// Other OWASP rules are to be used.
     fn change_rules(&mut self) {
+        if let Some(Err(why)) = self.take_again() {
+            let text = format!("The server cannot change to other OWASP rules, and goes on with those it has: {why}");
+            text.lines().filter(|line| !line.is_empty()).for_each(|line| say::warning!("{line}"));
+        }
+    }
+
+    /// Has visitors and applications get what is new in the files with certificates.
+    fn look_at_files(&mut self) {
+        let Some(new) = self.files.look(&self.live) else { return };
+        match self.take_again() {
+            Some(Ok(())) => say::info!("What is new in {new} is in use."),
+            Some(Err(why)) => self.files.failed(&new, why),
+            None => {}
+        }
+    }
+
+    /// Takes over the same configuration again, because something that it names is new. Its text counts as it was when somebody last had it
+    /// taken over: the files may be half written now. Nothing happens while this server ends or another one starts.
+    fn take_again(&mut self) -> Option<Result<(), String>> {
         if self.ending.is_some() || self.heir.is_some() {
-            return;
+            return None;
         }
         self.settle();
         let (path, base) = (self.place.path.display().to_string(), self.base.clone());
+        let known: Vec<String> = self.live.notes().flat_map(|note| note.lines()).map(str::to_owned).collect();
         let live = Live::new(self.live.config.clone(), &base, &|_| path.clone(), Some(&self.live), false);
         let mut said = String::new();
-        match live.and_then(|live| self.take_over(live, base, &mut said)) {
-            Ok(_) => self.forget_paused(&mut said),
-            Err(why) => _ = writeln!(said, "The server cannot change to other OWASP rules, and goes on with those it has: {why}"),
-        }
-        said.lines().filter(|line| !line.is_empty()).for_each(|line| say::warning!("{line}"));
+        let result = live.and_then(|live| self.take_over(live, base, &mut said)).map(|_| self.forget_paused(&mut said));
+        // The log has the rest since the time before.
+        let new = said.lines().filter(|line| !line.is_empty() && !known.iter().any(|known| known == line));
+        new.for_each(|line| say::warning!("{line}"));
         memory::trim();
         net::forget_code();
+        Some(result)
     }
 
     /// From now on this holds. Returns what held until now, and whether all workers have heard of it. If something cannot be opened,

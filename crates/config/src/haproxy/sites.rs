@@ -425,7 +425,7 @@ impl<'a> Sites<'a> {
                 let name = |(at, name)| Word { comma: at + 1 < names.len(), ..word(&part.head.words[0], name) };
                 let words = names.iter().enumerate().map(name).collect();
                 let certificates = certificates.iter().map(Certificate::line);
-                let block = set.listens.iter().cloned().chain(certificates).chain(set.version.clone()).chain(common.iter().cloned());
+                let block = set.listens.iter().cloned().chain(certificates).chain(set.rules.clone()).chain(common.iter().cloned());
                 out.push(Line { words, block: Some(block.collect()), ..Line::default() });
             }
         }

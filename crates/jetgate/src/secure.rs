@@ -1,5 +1,9 @@
 //! Which certificate and which rules of TLS hold at which port.
-use crate::{certificates::Troubles, clock, setup::blocks};
+use crate::{
+    certificates::{Stamp, Troubles, stamp},
+    clock,
+    setup::blocks,
+};
 use certificates::Answers;
 use config::{
     model::{self, Config, Listener},
@@ -9,11 +13,14 @@ use protocols::http3::Handshake;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, PoisonError, RwLock},
     time::SystemTime,
 };
-use tls::rustls::{NamedGroup, pki_types::CertificateDer};
+use tls::rustls::{
+    NamedGroup,
+    pki_types::{CertificateDer, CertificateRevocationListDer},
+};
 use tls::{Certificate, Clients, Connection, Identity, Rules, Site, Sites, Tls, Version};
 
 /// A port that speaks TLS.
@@ -42,6 +49,42 @@ pub struct Ports {
     pub notes: Vec<String>,
     /// Those who ask applications with the help of files: for what is shown to them, one for each check. Nothing when a file was wrong.
     pub clients: HashMap<Option<model::Pair>, Checks>,
+    /// The files that were read, except those with the certificates of sites, and how each of them was just before.
+    pub read: Vec<(PathBuf, Option<Stamp>)>,
+    /// The lists of revoked certificates in these files.
+    pub lists: Vec<List>,
+}
+
+/// Lists of revoked certificates in a file, by the one that ends first.
+#[derive(Clone)]
+pub struct List {
+    path: PathBuf,
+    begin: u64,
+    end: u64,
+}
+
+impl List {
+    /// What the owner should know about the time that is left.
+    pub fn note(&self) -> Option<String> {
+        self.note_at(clock::since_1970() / 1000)
+    }
+
+    fn note_at(&self, now: u64) -> Option<String> {
+        let (path, date) = (self.path.display(), clock::date(self.end));
+        // Authorities write the next list long before this.
+        let last_part = (self.end.saturating_sub(self.begin) / 10).min(7 * 86_400);
+        if now >= self.end {
+            Some(format!(
+                "A list of revoked certificates in {path} ended on {date}, so no certificate of its authority is good. Put the next list there."
+            ))
+        } else if now >= self.end - last_part {
+            Some(format!(
+                "A list of revoked certificates in {path} ends on {date}. From then on, no certificate of its authority is good. Put the next list there before."
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 type Checks = HashMap<model::Checked, Option<tls::Client>>;
@@ -63,7 +106,8 @@ pub struct Secure {
 impl Ports {
     /// Reads all certificates. The problems come with the lines that name the files.
     pub fn new(config: &Config, base: &Path, place: &dyn Fn(At) -> String) -> Result<Self, String> {
-        let mut reader = Reader { base, files: HashMap::new(), problems: String::new(), notes: Vec::new() };
+        let mut reader =
+            Reader { base, files: HashMap::new(), read: Vec::new(), lists: Vec::new(), problems: String::new(), notes: Vec::new() };
         let mut found: HashMap<usize, Site> = HashMap::new();
         let mut kinds: Vec<Arc<Rules>> = Vec::new();
         let mut rules = HashMap::new();
@@ -88,19 +132,21 @@ impl Ports {
         let mut clients = HashMap::<_, Checks>::new();
         for (_, area) in blocks(config) {
             let (how, shown) = (area.settings.checked(), &area.settings.app_identity);
-            let has_file = shown.is_some() || matches!(how, model::Checked::ByFile(_));
+            let has_file = shown.is_some() || matches!(how, model::Checked::ByFile(..));
             if !has_file || clients.get(shown).is_some_and(|known| known.contains_key(how)) {
                 continue;
             }
             let mut client = match how {
                 model::Checked::No => Some(tls::Client::any()),
                 model::Checked::ByKnown => Some(tls::Client::known()),
-                model::Checked::ByFile(path) => {
-                    let client = tls::authorities(&base.join(path)).and_then(tls::Client::trusting);
+                model::Checked::ByFile(roots, lists) => {
+                    let read = reader.authorities(roots, lists.as_ref(), &|| place(area.at));
+                    let client = read.and_then(|(roots, lists)| tls::Client::trusting(roots, lists));
                     client.map_err(|problem| reader.say(place(area.at), &problem)).ok()
                 }
             };
             if let Some(pair) = shown {
+                [Some(&pair.chain), Some(&pair.key), pair.password.as_ref()].into_iter().flatten().for_each(|path| _ = reader.path(path));
                 let own = reader.certificate(pair, &|| place(area.at));
                 client = client.zip(own).map(|(client, own)| client.showing(&own));
             }
@@ -166,7 +212,8 @@ impl Ports {
         if !reader.problems.is_empty() {
             return Err(reader.problems);
         }
-        Ok(Self { clients, ports, rules, lacks, answers, troubles: Troubles::default(), notes: reader.notes })
+        let Reader { read, lists, notes, .. } = reader;
+        Ok(Self { clients, ports, rules, lacks, answers, troubles: Troubles::default(), notes, read, lists })
     }
 
     /// What a listener needs, if it speaks TLS.
@@ -238,13 +285,39 @@ fn finder(listener: Listener, websites: usize, places: HashMap<usize, usize>) ->
 struct Reader<'a> {
     base: &'a Path,
     files: HashMap<&'a model::Pair, Option<Certificate>>,
+    read: Vec<(PathBuf, Option<Stamp>)>,
+    lists: Vec<List>,
     problems: String,
     notes: Vec<String>,
 }
 
+type Authorities = (Vec<CertificateDer<'static>>, Vec<CertificateRevocationListDer<'static>>);
+
 impl<'a> Reader<'a> {
     fn say(&mut self, place: String, problem: &tls::Problem) {
         let _ = writeln!(self.problems, "{place}: {problem}");
+    }
+
+    /// The path of a file that is read next. When it is another one later, somebody notices.
+    fn path(&mut self, path: &Path) -> PathBuf {
+        let path = self.base.join(path);
+        if !self.read.iter().any(|(known, _)| *known == path) {
+            self.read.push((path.clone(), stamp(&path)));
+        }
+        path
+    }
+
+    /// The certificates of authorities, and the lists of those that they have taken back.
+    fn authorities(&mut self, roots: &Path, lists: Option<&PathBuf>, place: &dyn Fn() -> String) -> Result<Authorities, tls::Problem> {
+        let roots = tls::authorities(&self.path(roots))?;
+        let Some(path) = lists.map(|path| self.path(path)) else { return Ok((roots, Vec::new())) };
+        let lists = tls::revoked(&path, &roots)?;
+        if let Some((begin, end)) = tls::time_of(&lists).filter(|_| !self.lists.iter().any(|known| known.path == path)) {
+            let list = List { path, begin, end };
+            self.notes.extend(list.note().map(|note| format!("{}: {note}", place())));
+            self.lists.push(list);
+        }
+        Ok((roots, lists))
     }
 
     fn certificate(&mut self, pair: &'a model::Pair, place: &dyn Fn() -> String) -> Option<Certificate> {
@@ -271,16 +344,9 @@ impl<'a> Reader<'a> {
         let mut revoked = Vec::new();
         let clients = match &tls.clients {
             None => Clients::NotAsked,
-            Some((path, is_needed)) => match tls::authorities(&self.base.join(path)) {
-                Ok(roots) => {
-                    let lists = tls.revoked.as_ref().map(|path| tls::revoked(&self.base.join(path), &roots, SystemTime::now()));
-                    match lists.unwrap_or(Ok((Vec::new(), None))) {
-                        Ok((lists, warning)) => {
-                            revoked = lists;
-                            self.notes.extend(warning.map(|warning| format!("{}: {warning}", place(tls.at))));
-                        }
-                        Err(problem) => self.say(place(tls.at), &problem),
-                    }
+            Some((path, is_needed)) => match self.authorities(path, tls.revoked.as_ref(), &|| place(tls.at)) {
+                Ok((roots, lists)) => {
+                    revoked = lists;
                     if *is_needed { Clients::Required(roots) } else { Clients::Optional(roots) }
                 }
                 Err(problem) => {
@@ -331,6 +397,24 @@ impl Secure {
             group: connection.group(),
             is_resumed: connection.is_resumed(),
             identity: connection.client_certificate().map(|certificate| Box::new(Identity::of(certificate).unwrap_or_default())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_of_revoked_certificates_is_named_before_it_ends() {
+        const DAY: u64 = 86_400;
+        // A list for a year is named a week before its end, and one for a day some hours before.
+        for (length, left) in [(365 * DAY, 7 * DAY), (30 * DAY, 3 * DAY), (DAY, DAY / 10)] {
+            let list = List { path: "/etc/ssl/revoked.pem".into(), begin: DAY, end: DAY + length };
+            let said = |left| list.note_at(list.end - left);
+            assert_eq!(said(left + 1), None);
+            assert!(said(left).is_some_and(|note| note.contains("/etc/ssl/revoked.pem ends on ")));
+            assert!(said(0).is_some_and(|note| note.contains("/etc/ssl/revoked.pem ended on ")));
         }
     }
 }

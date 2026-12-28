@@ -232,7 +232,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "app-certificate",
         Anywhere,
-        "app-certificate checked\napp-certificate any\napp-certificate /etc/ssl/own-ca.pem",
+        "app-certificate checked\napp-certificate any\napp-certificate /etc/ssl/own-ca.pem as shop.internal\n\
+         app-certificate /etc/ssl/own-ca.pem revoked /etc/ssl/revoked.pem",
         "How the certificate of an application with https:// is checked: any, checked, or a file.",
     ),
     (
@@ -411,8 +412,9 @@ pub fn most(name: &str, first: &str) -> usize {
         | "tls"
         | "buffer"
         | "app-client-certificate" => 2,
-        "app-certificate" | "certificate" | "speed" => 3,
+        "certificate" | "speed" => 3,
         "cache-store" => 4,
+        "app-certificate" => 5,
         _ => usize::MAX,
     }
 }

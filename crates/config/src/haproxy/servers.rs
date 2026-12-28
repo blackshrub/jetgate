@@ -16,7 +16,7 @@ const ALONE: &str = " agent-check allow-0rtt backup check check-reuse-pool check
                      no-ssl-reuse no-sslv3 no-tfo no-tls-tickets no-tlsv10 no-tlsv11 no-tlsv12 no-tlsv13 no-verifyhost non-stick \
                      send-proxy send-proxy-v2 send-proxy-v2-ssl send-proxy-v2-ssl-cn ssl ssl-reuse stick strict-maxconn tfo tls-tickets ";
 
-const FOR_TLS: &str = " allow-0rtt ciphers ciphersuites client-sigalgs crl-file curves force-sslv3 force-tlsv10 force-tlsv11 force-tlsv12 \
+const FOR_TLS: &str = " allow-0rtt ciphers ciphersuites client-sigalgs curves force-sslv3 force-tlsv10 force-tlsv11 force-tlsv12 \
                        force-tlsv13 no-ssl-reuse no-sslv3 no-tls-tickets no-tlsv10 no-tlsv11 no-tlsv12 no-tlsv13 sigalgs ssl-max-ver \
                        ssl-min-ver ssl-reuse tls-tickets ";
 
@@ -63,6 +63,7 @@ struct Server<'a> {
     is_tls: bool,
     verify: Option<&'a Word>,
     authorities: Option<&'a Word>,
+    revoked: Option<&'a Word>,
     sni: Option<&'a Word>,
     host: Option<&'a Word>,
 }
@@ -144,6 +145,7 @@ impl<'a> Sites<'a> {
             is_tls: false,
             verify: None,
             authorities: None,
+            revoked: None,
             sni: None,
             host: None,
             slow: None,
@@ -173,6 +175,7 @@ impl<'a> Sites<'a> {
                 ("no-ssl", _) => new.is_tls = false,
                 ("verify", _) => new.verify = value,
                 ("ca-file", _) => new.authorities = value,
+                ("crl-file", _) => new.revoked = value,
                 ("sni", _) => new.sni = value,
                 ("verifyhost", _) => new.host = value,
                 // Our cookie knows the servers without names for them.
@@ -388,7 +391,8 @@ impl<'a> Sites<'a> {
         let from = &server.line.words[0];
         let usual = self.global("ssl-server-verify").and_then(|line| line.words.get(1));
         let is_off = server.verify.or(usual).is_some_and(|word| word.text == "none");
-        let mut words = vec![match server.authorities.filter(|file| !file.text.starts_with('@')) {
+        let authorities = server.authorities.filter(|file| !file.text.starts_with('@'));
+        let mut words = vec![match authorities {
             _ if is_off => word(from, "any"),
             Some(file) => word(file, self.based("ca-base", &file.text).display().to_string()),
             None => word(from, "checked"),
@@ -405,6 +409,16 @@ impl<'a> Sites<'a> {
                     self.wrong(server.line.at(), text, "Write the name in the certificate of the server: verifyhost shop.example.com");
                 }
             }
+        }
+        match server.revoked.filter(|_| !is_off) {
+            Some(lists) if authorities.is_some() => {
+                words.extend([word(lists, "revoked"), word(lists, self.based("ca-base", &lists.text).display().to_string())]);
+            }
+            Some(lists) => {
+                let what = "Name the file with the certificate of the authority that wrote the list: ca-file /etc/ssl/own-ca.pem";
+                self.wrong(lists.at, "a list of revoked certificates needs the certificate of its authority", what);
+            }
+            None => {}
         }
         words
     }
