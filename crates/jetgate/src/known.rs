@@ -818,14 +818,22 @@ impl<'s> Known<'s> {
         Some(out)
     }
 
+    /// The first of them, but an empty one hides no other: the application may read that one.
     pub fn cookie(&self, name: &str) -> Option<&[u8]> {
-        self.cookies(name).next()
+        let is_there = |value: &&[u8]| !matches!(value, [] | [b'0']);
+        self.cookies(name).find(is_there).or_else(|| self.cookies(name).next())
     }
 
-    /// All cookies with this name. A browser sends several if they were set for different paths.
+    /// All cookies with this name, or with a `*` at its end all whose names begin so. A browser sends several of the same name if they
+    /// were set for different paths.
     pub fn cookies<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a [u8]> {
+        let (name, any) = name.strip_suffix('*').map_or((name, false), |start| (start, true));
         let pairs = self.header(b"cookie").flat_map(|line| line.split(|&c| c == b';'));
-        pairs.filter_map(move |pair| pair.trim_ascii().strip_prefix(name.as_bytes())?.strip_prefix(b"="))
+        pairs.filter_map(move |pair| {
+            let rest = pair.trim_ascii().strip_prefix(name.as_bytes())?;
+            let end = if any { rest.iter().position(|&c| c == b'=')? } else { 0 };
+            rest[end..].strip_prefix(b"=")
+        })
     }
 
     /// All fields of the query with this name, also with signs written like `%74`: the application reads those all the same.

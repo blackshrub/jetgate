@@ -76,7 +76,9 @@ status 414 if the address is too long, and with status 431 in all other cases.
 
 ## Migrating from nginx
 
-jetgate reads `error_page` in all its forms, and `proxy_intercept_errors`. Two differences apply:
+jetgate reads `error_page` in all its forms, and `proxy_intercept_errors`. Three differences apply:
 
 - **Default page:** without a custom page, nginx responds with a page that shows the status code and the name nginx, also to programs.
 - **Size of the headers:** nginx accepts the same total size, but no single line of more than 8 KB.
+- **Client certificates:** jetgate refuses a client without a valid certificate during the handshake, so the pages for 495 and 496 are not
+  used.

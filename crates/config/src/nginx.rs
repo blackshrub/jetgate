@@ -1842,7 +1842,12 @@ impl Translator<'_> {
                 self.compress(level, line, out)
             }
             // Files that lie there compressed are always used.
-            "gzip_static" | "brotli_static" | "zstd_static" | "gunzip" => {}
+            "gzip_static" | "brotli_static" | "zstd_static" => {
+                if line.words.get(1).is_some_and(|word| word.text == "always") {
+                    self.note(line.at(), "a compressed file is sent only if the file itself lies beside it, so unpack those without one");
+                }
+            }
+            "gunzip" => {}
             "limit_rate" | "limit_rate_after" if once("speed") => {
                 let Some(rate) = level.word("limit_rate") else {
                     return self.note(line.at(), "it has an effect only together with limit_rate");
@@ -2171,7 +2176,13 @@ impl Translator<'_> {
                     Some("") => words.extend([word(number, "as"), word(number, "page")]),
                     Some(new) => words.extend([word(number, "as"), word(number, new)]),
                     // Numbers that only exist inside nginx.
-                    None if matches!(&*number.text, "494" | "495" | "496" | "497" | "499") => {}
+                    None if matches!(&*number.text, "495" | "496") => {
+                        self.note(
+                            number.at,
+                            "a client without a valid certificate is refused while it connects, so it does not see this page",
+                        );
+                    }
+                    None if matches!(&*number.text, "494" | "497" | "499") => {}
                     None => words.push(number.clone()),
                 }
             }
@@ -4124,6 +4135,14 @@ mod tests {
         assert!(notes.iter().any(|note| note.contains("no Last-Modified")), "{notes:?}");
         let (_, problems, _) = say("server { location / { secure_link_secret key; } }");
         assert!(problems[0].contains("secure_link_md5"), "{problems:?}");
+    }
+
+    #[test]
+    fn what_nobody_would_get_any_more_is_said() {
+        let (_, problems, notes) = say("server { gzip_static always; gunzip on; error_page 404 495 496 /none.html; root /srv; }");
+        let has = |text: &str| notes.iter().filter(|note| note.contains(text)).count();
+        assert_eq!((problems.len(), has("lies beside it"), has("while it connects")), (0, 1, 2), "{notes:?}");
+        assert!(say("server { gzip_static on; error_page 404 497 499 /none.html; root /srv; }").2.iter().all(|note| !note.contains("it")));
     }
 
     #[test]

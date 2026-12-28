@@ -487,7 +487,7 @@ http://10.0.0.1:2375 {
 | `{method} is GET HEAD` | the value equals one of the listed values |
 | `{path} ~ ^/shop/` | the value matches the regular expression; `~*` does not distinguish between upper and lower case |
 | `file {file} exists` | this file exists; `folder` and `program` look for a folder and for an executable file, `exists {file}` for any of them |
-| `{cookie.session}` | the value is neither empty nor `0` |
+| `{cookie.session}` | the value is neither empty nor `0`; `{cookie.wp_*}` stands for any cookie whose name begins so |
 
 `not` reverses a condition, for example `{method} is not POST` or `not file {file} exists`. `and` joins conditions that all have to be met.
 Paths are compared after their escapes and parts such as `..` have been resolved, so `/containers/json/../create` does not pass this filter.

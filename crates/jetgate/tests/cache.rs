@@ -274,8 +274,8 @@ fn what_is_for_one_visitor_goes_to_nobody_else() {
             false => reply(stream, 200, lines, format!("{count}!").as_bytes()),
         }
     });
-    let server =
-        server(&origin, "cache-skip {cookie.fresh}\ncache-leave-out {cookie.session}\ncache-private {cookie.login}\ncache-stale off", true);
+    let lines = "cache-skip {cookie.fresh}\ncache-leave-out {cookie.session}\ncache-private {cookie.login} {cookie.in_*}\ncache-stale off";
+    let server = server(&origin, lines, true);
     for path in ["/cookie", "/private", "/none"] {
         for number in 0..3 {
             let answer = ask(&server, path, "");
@@ -309,6 +309,13 @@ fn what_is_for_one_visitor_goes_to_nobody_else() {
     // Other methods have nothing to do with it.
     let post = "POST /session HTTP/1.1\r\nHost: example.org\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi";
     has(&String::from_utf8(server.send(post)).unwrap(), &["\r\n\r\n5!"]);
+    // Names that end differently on each site, several cookies of the same name with an empty one first, and what only looks like one.
+    for cookies in ["a=1; in_5f2c=me", "in_a=; in_b=0; in_c=me", "login=; login=1", "login=0; login=1"] {
+        assert_eq!(how(&ask(&server, "/session", &format!("Cookie: {cookies}\r\n"))), "BYPASS", "{cookies}");
+    }
+    for cookies in ["min_5f2c=me", "in_=", "in_a", "a=in_b=1", "login=", "logins=1", "in=1"] {
+        assert_eq!(how(&ask(&server, "/session", &format!("Cookie: {cookies}\r\n"))), "HIT", "{cookies}");
+    }
 }
 
 #[test]

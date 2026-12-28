@@ -76,17 +76,21 @@ example.com {
 
 ## Caching
 
-WordPress generates a page again for every client. `cache` stores the response, so that PHP does not have to run for each request:
+WordPress generates a page again for every client. `cache` stores the response, so that PHP does not have to run for each request.
+Visitors who are logged in, have written a comment, have opened a protected page or have something in the shopping cart continue to receive
+pages of their own:
 
 ```jetgate
 example.com {
   files /var/www/example
   php /run/php/php-fpm.sock
   cache 10m
+  cache-private {cookie.wordpress_logged_in_*} {cookie.comment_author_*} {cookie.wp-postpass_*} {cookie.woocommerce_items_in_cart}
 }
 ```
 
-A response that sets a cookie or is marked `private` is not stored. For details, see [Response cache](cache.md).
+A response that sets a cookie or is marked `private` is not stored. Other applications require the names of their own cookies. For details,
+see [Response cache](cache.md).
 
 ## Processes, timeouts and uploads
 

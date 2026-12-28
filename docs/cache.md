@@ -58,6 +58,8 @@ copies.
 
 **An application that identifies users by a cookie and does not declare this in its response headers requires the line
 `cache-private {cookie.session}`.** Clients with this cookie receive responses of their own, which are never delivered to other clients.
+A `*` at the end stands for any ending: `{cookie.wordpress_logged_in_*}` is the login cookie of WordPress, whose name ends differently on
+each site.
 
 ## Cache purge
 

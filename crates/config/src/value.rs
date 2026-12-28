@@ -136,7 +136,10 @@ impl Value {
 /// Those that go on with a name or are a number, each with an example.
 pub const NAMED_VALUES: &[(&str, &str)] = &[
     ("header.user-agent", "A header of the request."),
-    ("cookie.session", "A cookie. Its name is written exactly as it is."),
+    (
+        "cookie.session",
+        "A cookie. Its name is written exactly as it is. With * at its end, as in {cookie.wordpress_logged_in_*}, any that begins so.",
+    ),
     ("query.page", "A field of the query. Its name is written exactly as it is."),
     ("answer.content-type", "A header of the answer."),
     ("app.header.content-type", "A header of the application's answer."),
@@ -168,6 +171,10 @@ pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value>
     ];
     for (start, make) in starts {
         if let Some(rest) = name.strip_prefix(start).filter(|rest| !rest.is_empty()) {
+            // The star stands for any ending, so nothing follows it.
+            if start == "cookie." && rest.find('*').is_some_and(|at| at + 1 < rest.len()) {
+                return None;
+            }
             // Names of cookies, query fields and claims are exact.
             return Some(make(if matches!(start, "cookie." | "query." | "login." | "token." | "token-header.") {
                 rest.to_owned()
@@ -210,7 +217,8 @@ impl Text {
             }
             // Whoever makes the tokens names the claims, also with a space or like an address.
             let is_claim = ["token.", "token-header.", "login."].iter().any(|start| rest.starts_with(start));
-            let is_end = |byte| if is_claim { byte == b'}' } else { !is_name(byte) };
+            let is_cookie = rest.starts_with("cookie.");
+            let is_end = |byte| if is_claim { byte == b'}' } else { !(is_name(byte) || is_cookie && byte == b'*') };
             let end = rest.bytes().position(is_end).unwrap_or(rest.len());
             if end == 0 || rest.as_bytes().get(end) != Some(&b'}') {
                 fixed.push('{');
@@ -346,6 +354,12 @@ mod tests {
             read("{header.X-A}{cookie.Sid}").unwrap().values().cloned().collect::<Vec<_>>(),
             [Value::Header("x-a".to_owned()), Value::Cookie("Sid".to_owned())]
         );
+        assert_eq!(
+            read("{cookie.a_*}{cookie.*}").unwrap().values().cloned().collect::<Vec<_>>(),
+            [Value::Cookie("a_*".to_owned()), Value::Cookie("*".to_owned())]
+        );
+        assert_eq!(read("{cookie.a*b}"), Err((1, "cookie.a*b".to_owned())));
+        assert_eq!(read("{query.a*}").unwrap().as_fixed(), Some("{query.a*}"));
         // Braces that begin nothing are themselves.
         for text in ["{\"a\": {}}", "{ host }", "a\\d{2,3}", "{", "{host", "\\"] {
             assert_eq!(read(text).unwrap().as_fixed(), Some(text));

@@ -103,6 +103,7 @@ jetgate reads `gzip`, `gzip_types` and the lines of the Brotli and Zstandard mod
 - **Content types:** `gzip_types` can only add types. The types that jetgate knows need no line.
 - **Lines without effect:** `gzip_comp_level`, `gzip_min_length`, `gzip_vary`, `gzip_proxied`, `gzip_buffers` and `gzip_disable`. `Vary` is
   always present if a response exists in more than one form.
-- **Precompressed files:** `gzip_static` is always active.
+- **Precompressed files:** `gzip_static` is always active. The original has to be present beside the compressed file, also where nginx has
+  `gzip_static always`.
 - **ETag:** nginx [changes the value to a weak one](https://nginx.org/en/CHANGES) when it compresses a response. jetgate returns the
   original value to the application.
