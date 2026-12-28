@@ -741,6 +741,11 @@ pub fn start(live: &Live, before: Option<&Live>, rights: Option<&Rights>, coming
     }
 }
 
+/// What it gives back waits until each place knows what lies on its disk.
+pub fn known(live: &Live) -> impl FnOnce(Duration) -> bool + use<> {
+    all_of(live.depots.iter().flatten().map(|depot| depot.told()).collect())
+}
+
 /// Whether the disks know everything that was taken out.
 pub fn is_noted(live: &Live) -> bool {
     live.depots.iter().flatten().all(|depot| depot.is_idle())

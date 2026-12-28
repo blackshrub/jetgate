@@ -172,7 +172,7 @@ The cache remains filled when the server is replaced or started again. Applicati
 
 | Event | What happens to the cache |
 | --- | --- |
-| Upgrade with `jetgate restart` | The new process receives the pages and their compressed forms before it answers the first request. If a large cache takes more than two seconds, the remaining pages follow while it already works. |
+| Upgrade with `jetgate restart` | The new process receives the pages and their compressed forms, and knows which pages are on the disk, before it answers the first request. If a large cache takes more than two seconds, the remaining pages follow while it already works. |
 | Stop and start, for example when the machine restarts | The server writes the pages into a file when it ends, and reads them when it starts. |
 | Crash or power failure | A cache [on disk](#cache-on-disk) is available again at once. A cache in memory is empty and fills again. |
 

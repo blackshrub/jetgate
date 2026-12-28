@@ -193,6 +193,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     complain(rights.as_ref(), &live, &base).iter().for_each(|text| say::warning!("{text}"));
     net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
     let mut gift = line.as_ref().map(|line| Gift::receive(line).unwrap_or_else(|why| fail(why)));
+    let until = Instant::now() + pages::PATIENCE;
+    let left = || until.saturating_duration_since(Instant::now());
     let coming = line.as_ref().and_then(|line| Coming::ask(line, &live));
     let mut doors = gift.as_mut().map_or_else(Doors::default, |gift| mem::take(&mut gift.doors));
     doors.open(&mut live, &base, workers, &mut |text| say::warning!("{text}")).unwrap_or_else(|why| fail(why));
@@ -244,9 +246,11 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     // It ends with an error when all of them have what they need.
     let _ = all_ready.recv();
     if gift.is_some() {
-        let coming = coming.map(Coming::wait);
+        let coming = coming.map(|coming| coming.wait(left()));
         depot::start(&live, None, rights.as_ref(), coming.as_ref());
     }
+    // So that no application is asked for a page that is on the disk. Until then, visitors are answered by the server before, or they wait.
+    let _ = depot::known(&live)(left());
     if let (Some(line), Some(gift)) = (&line, &gift) {
         let mut words: String = taken.iter().map(|number| format!(" {number}")).collect();
         words.extend(udp::addresses(&live).iter().map(|address| format!(" udp://{address}")));

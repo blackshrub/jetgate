@@ -65,7 +65,7 @@ pub(super) const FORMAT: &str = "1";
 /// The file begins with this.
 const START: &[u8] = b"jetgate pages 1\n";
 /// A new server waits no longer than this for the pages, however many there are. The rest comes while it serves.
-const PATIENCE: Duration = Duration::from_secs(2);
+pub(super) const PATIENCE: Duration = Duration::from_secs(2);
 /// If the new server takes nothing for so long, it needs no more.
 const SILENCE: Duration = Duration::from_secs(10);
 /// So long a server that has let go still says what is taken out. Whatever could do that there is over by then.
@@ -456,10 +456,7 @@ impl Drop for Taking {
 }
 
 /// The pages that the server before sends to this one.
-pub(super) struct Coming {
-    all: mpsc::Receiver<()>,
-    until: Instant,
-}
+pub(super) struct Coming(mpsc::Receiver<()>);
 
 impl Coming {
     /// Asks for them.
@@ -471,13 +468,13 @@ impl Coming {
         let ((says, all), taking) = (mpsc::channel(), Taking::new(all_here, own.try_clone().ok()));
         let work = move || _ = faults::only(|| taking.all(own, Some(says)));
         thread::Builder::new().name("pages".to_owned()).spawn(work).ok()?;
-        Some(Self { all, until: Instant::now() + PATIENCE })
+        Some(Self(all))
     }
 
-    /// Waits a moment for them, while visitors still get their answers from the server before. What it gives back ends when all are here.
-    pub fn wait(self) -> Before {
-        let _ = self.all.recv_timeout(self.until.saturating_duration_since(Instant::now()));
-        Arc::new(Mutex::new(self.all))
+    /// Waits for them, but not longer than this. What it gives back ends when all are here.
+    pub fn wait(self, time: Duration) -> Before {
+        let _ = self.0.recv_timeout(time);
+        Arc::new(Mutex::new(self.0))
     }
 }
 
