@@ -17,7 +17,8 @@ use crate::{
     log::{self, Log},
     memory, net, numbers,
     rights::Rights,
-    rules, say,
+    rules::{self, Wish},
+    say,
     server::{self, MOST_WORKERS, Shared},
     setup::Live,
     spool, systemd,
@@ -343,7 +344,7 @@ fn name(live: &Live, door: &Door) -> String {
 }
 
 /// A time that somebody can remember.
-fn how_long(time: Duration) -> String {
+pub fn how_long(time: Duration) -> String {
     let seconds = time.as_secs();
     let (days, hours, minutes) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60);
     let two = |one: u64, name: &str, other: u64, small: &str| {
@@ -439,7 +440,10 @@ impl Keeper {
             libc::SIGHUP => _ = self.reload(),
             libc::SIGUSR1 => _ = self.reopen(),
             libc::SIGUSR2 => self.restart(None),
-            rules::NEWS => self.change_rules(),
+            rules::NEWS => {
+                self.change_rules();
+                rules::answer();
+            }
             // Whoever got it before this one has got it only once.
             _ if heard.is_passed_on && self.ending.as_ref().is_some_and(|ending| !ending.is_leaving) => {}
             libc::SIGQUIT => self.end(self.live.config.finish, false, &because),
@@ -471,6 +475,11 @@ impl Keeper {
             }
             "apps" => self.apps(),
             "apps json" => Ok(self.apps_json()),
+            word @ ("rules" | "rules json") => rules::list(&self.live, word == "rules json"),
+            "rules now" => return self.wish(Wish::Now, call),
+            "rules back" => return self.wish(Wish::Back, call),
+            "rules off" => return self.wish(Wish::Off, call),
+            "rules on" => return self.wish(Wish::On, call),
             "restart" => return self.restart(call),
             word @ ("stop" | "quit") => {
                 let is_soon = word == "stop";
@@ -490,6 +499,21 @@ impl Keeper {
             },
         };
         call.into_iter().for_each(|call| call.answer(&result));
+    }
+
+    /// Hands a command over to the thread that looks after the OWASP rules. Without that thread, the reason is the answer.
+    fn wish(&self, wish: Wish, call: Option<Call>) {
+        let Some(call) = call else { return };
+        let why = match &self.rules {
+            _ if self.ending.is_some() || self.heir.is_some() => "The server ends or starts anew right now. Try it again in a moment.",
+            _ if self.live.owasp.is_none() => rules::UNUSED,
+            _ if self.live.config.keeps_rules && matches!(wish, Wish::Now | Wish::On) => {
+                "The configuration says \"rules update off\". Remove this line first, and take that over with: jetgate reload"
+            }
+            Some(running) => return rules::wish(running, wish, call),
+            None => "This server cannot fetch OWASP rules. Its messages say why, at the last start or reload.",
+        };
+        call.answer(&Err(format!("{why}\n")));
     }
 
     /// Takes over the configuration as it is now. If something is wrong with it, everything stays as it was.

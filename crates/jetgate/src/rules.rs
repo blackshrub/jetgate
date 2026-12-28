@@ -1,27 +1,50 @@
-//! The thread that looks after the OWASP rules of the server: it fetches new ones and ends their trial.
+//! The thread that looks after the OWASP rules of the server: it fetches new ones, ends their trial, and does what `jetgate rules` wants.
 use crate::{
     certificates::{Running, roots, state},
     clock,
+    control::Call,
     exchange::DISAGREED,
+    keeper::how_long,
     say,
     setup::Live,
 };
 use certificates::{Client, Control};
+pub use rules::update::Wish;
 use rules::{
-    Source,
+    Source, Version,
+    state::in_program,
     update::{Now, Updates, first_wait},
 };
 use std::{
-    path,
-    sync::{Arc, OnceLock, atomic::Ordering},
+    mem, path,
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::Ordering,
+        mpsc::{self, Sender},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 /// With this signal the server hears that other rules are to be used from now on.
 pub const NEWS: i32 = libc::SIGURG;
+/// The reason why there is nothing to show and nothing to do.
+pub const UNUSED: &str = "No site of this server uses the OWASP rules that come with jetgate.";
 /// So often it looks whether something is due.
 const PAUSE: Duration = Duration::from_secs(10 * 60);
+/// So long somebody waits for the answer to a command at most.
+const LONGEST: Duration = Duration::from_secs(60);
+
+type Answer = Result<String, String>;
+
+/// What commands want from the thread, because nobody else writes to its folder.
+static WISHES: Mutex<Vec<(Wish, Sender<Answer>)>> = Mutex::new(Vec::new());
+/// The answers to them. They speak of rules that the server may have to load first.
+static DONE: Mutex<Vec<(Sender<Answer>, Answer)>> = Mutex::new(Vec::new());
+
+fn all<T>(list: &Mutex<Vec<T>>) -> MutexGuard<'_, Vec<T>> {
+    list.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Starts the thread, if a site uses these rules. The one from `before` has to end first, because both write to the same folder.
 pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
@@ -30,13 +53,15 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
     before.iter().for_each(Running::stop);
     let &(started, wait) = START.get_or_init(|| (Instant::now(), first_wait()));
     let loaded = live.owasp.clone()?;
-    // Then nobody is asked, but a trial that has begun still comes to its end.
+    // Then nobody is asked, but a trial that has begun still comes to its end, and commands are heard.
     let is_off = live.config.keeps_rules;
-    if is_off && loaded.state.trial.is_none() && loaded.failed.is_none() {
-        return None;
-    }
     let control = Arc::<Control>::default();
-    let client = Client::new(&roots(), control.clone()).map_err(|why| say::warning!("New OWASP rules cannot be fetched. {why}")).ok()?;
+    let warn = |why| {
+        if !is_off {
+            say::warning!("New OWASP rules cannot be fetched. {why}");
+        }
+    };
+    let client = Client::new(&roots(), control.clone()).map_err(warn).ok()?;
     let folder = state().join("rules");
     let folder = path::absolute(&folder).unwrap_or(folder);
     let wait = if is_off { u64::MAX } else { wait };
@@ -48,14 +73,91 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
         before.into_iter().for_each(|before| _ = before.thread.join());
         while !own.wait(pause) {
             let now = Now { since_1970: clock::since_1970() / 1000, since_start: started.elapsed().as_secs() };
+            // The list is free while the thread works, so that the server never waits for it.
+            let wishes = mem::take(&mut *all(&WISHES));
+            for (wish, sender) in wishes {
+                let answer = updates.obey(wish, now, &mut |text| say::info!("{text}"));
+                all(&DONE).push((sender, answer.map(|text| text + "\n").map_err(|text| text + "\n")));
+            }
             let is_new = updates.look(now, DISAGREED.swap(0, Ordering::Relaxed), &mut |text| say::info!("{text}"));
             if is_new {
                 // SAFETY: the server waits for this signal, and whoever does not know it ignores it.
                 unsafe { libc::kill(libc::getpid(), NEWS) };
+            } else {
+                answer();
             }
             // It is still this thread after an hour only if something was in the way.
             pause = if is_new { 6 * PAUSE } else { PAUSE };
         }
     });
     Some(Running { control, thread })
+}
+
+/// Has the thread do what a command wants. Somebody else waits for the answer, because the project may take its time.
+pub fn wish(running: &Running, wish: Wish, call: Call) {
+    let (sender, answer) = mpsc::channel();
+    all(&WISHES).push((wish, sender));
+    running.control.wake();
+    thread::spawn(move || {
+        let late = "This takes longer than a minute and goes on. See what comes of it with: jetgate rules\n";
+        call.answer(&answer.recv_timeout(LONGEST).unwrap_or_else(|_| Err(late.to_owned())));
+    });
+}
+
+/// Gives the answers that are ready, once the server has the rules that they speak of.
+pub fn answer() {
+    let done = mem::take(&mut *all(&DONE));
+    done.into_iter().for_each(|(sender, answer)| _ = sender.send(answer));
+}
+
+/// Says which OWASP rules are in use, which ones are on trial, and whether newer ones are asked for.
+pub fn list(live: &Live, is_json: bool) -> Answer {
+    let Some(loaded) = &live.owasp else {
+        return if is_json { Ok("null\n".to_owned()) } else { Err(format!("{UNUSED}\n")) };
+    };
+    let state = loaded.known(&state().join("rules")).map_err(|why| why + "\n")?;
+    let trial = state.used.zip(state.trial_until());
+    // On trial, the rules before have the last word.
+    let used = if trial.is_some() { state.before } else { state.used };
+    let count = state.disagreements + DISAGREED.load(Ordering::Relaxed);
+    if is_json {
+        let (none, quoted) = (|| "null".to_owned(), |version: Version| format!("\"{version}\""));
+        let trial = trial.map_or_else(none, |(version, until)| {
+            format!("{{\"version\":{},\"until\":{until},\"disagreements\":{count}}}", quoted(version))
+        });
+        let refused: Vec<_> = state.refused.iter().copied().map(quoted).collect();
+        return Ok(format!(
+            "{{\"used\":{},\"from\":\"{}\",\"trial\":{trial},\"refused\":[{}],\"asked\":{},\"asks\":{}}}\n",
+            used.or_else(in_program).map_or_else(none, quoted),
+            if used.is_some() { "github.com" } else { "program" },
+            refused.join(","),
+            state.asked.map_or_else(none, |asked| asked.to_string()),
+            !live.config.keeps_rules && !state.is_off,
+        ));
+    }
+    let mut text = match (used, in_program()) {
+        (Some(version), _) => format!("In use:     {version}, from github.com\n"),
+        (None, Some(version)) => format!("In use:     {version}, which came with jetgate\n"),
+        (None, None) => "In use:     the version that came with jetgate\n".to_owned(),
+    };
+    if let Some((version, until)) = trial {
+        let alone = match count {
+            0 => "So far it agrees with the rules in use on every request.".to_owned(),
+            1 => "It alone would have refused 1 request.".to_owned(),
+            _ => format!("It alone would have refused {count} requests."),
+        };
+        text += &format!("On trial:   {version}, from github.com, until {} at the latest. {alone}\n", clock::date(until));
+    }
+    if !state.refused.is_empty() {
+        let refused: Vec<_> = state.refused.iter().map(Version::to_string).collect();
+        text += &format!("Not taken:  {}\n", refused.join(", "));
+    }
+    text += match (live.config.keeps_rules, state.is_off) {
+        (true, _) => "Newer ones: not asked for, because of \"rules update off\" in the configuration\n",
+        (_, true) => "Newer ones: not asked for, because of \"jetgate rules off\"\n",
+        _ => "Newer ones: asked for once a day\n",
+    };
+    let since = |asked| Duration::from_secs((clock::since_1970() / 1000).saturating_sub(asked));
+    let asked = state.asked.map_or("not yet".to_owned(), |asked| how_long(since(asked)) + " ago");
+    Ok(text + &format!("Last asked: {asked}\n"))
 }

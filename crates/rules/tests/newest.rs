@@ -10,7 +10,7 @@ use firewall::source::{self, built_in};
 use rules::{
     Key, Source, Version,
     state::State,
-    update::{Loaded, Now, Updates},
+    update::{Loaded, Now, Updates, Wish},
 };
 use rustls::{ServerConfig, ServerConnection, StreamOwned, crypto::aws_lc_rs::default_provider, pki_types::PrivateKeyDer};
 use std::{
@@ -409,4 +409,36 @@ fn the_newest_release_is_as_the_project_has_signed_it() {
     println!("{newest}: {} files of rules, as those in the program: {}", new.len(), new == ours);
     assert!(Version::of(&built_in()) != Some(newest) || new == ours);
     fs::remove_dir_all(start.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn a_command_asks_at_once() {
+    let mut server = Server::new("now", Some(next(|_, _| ())));
+    let obey = |server: &mut Server, wish| {
+        let now = Now { since_1970: START, since_start: 0 };
+        server.updates.obey(wish, now, &mut |_| ())
+    };
+    // The project was asked today, and since then nobody is to ask it.
+    server.set(&State { asked: Some(START), is_off: true, ..State::default() });
+    assert!(!server.look(48, 0) && server.state().asked == Some(START), "{:?}", server.said);
+    let said = obey(&mut server, Wish::Now).unwrap();
+    assert!(said.contains("The OWASP rules 4.99.1 are on trial from now on"), "{said}");
+    assert!(server.look(0, 0) && server.has("4.99.1"));
+    // One trial comes after the other.
+    let why = obey(&mut server, Wish::Now).unwrap_err();
+    assert!(why.contains("4.99.1 are on trial, and nobody is asked"), "{why}");
+    let said = obey(&mut server, Wish::Back).unwrap();
+    assert!(said.contains("in the program are in use again, and the version 4.99.1 is not taken any more"), "{said}");
+    assert!(!server.has("4.99.1") && server.state().is_off);
+    let said = obey(&mut server, Wish::Now).unwrap();
+    assert_eq!(said, "There are no newer OWASP rules than those in use. These are not taken: 4.99.1.");
+}
+
+#[test]
+fn a_command_hears_why_nothing_comes() {
+    let mut server = Server::new("why", None);
+    // The log says so only once a week.
+    server.set(&State { said: Some(START), ..State::default() });
+    let why = server.updates.obey(Wish::Now, Now { since_1970: START, since_start: 0 }, &mut |_| ()).unwrap_err();
+    assert!(why.starts_with("New OWASP rules cannot be fetched, so those in use stay."), "{why}");
 }

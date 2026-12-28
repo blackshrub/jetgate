@@ -34,6 +34,8 @@ pub struct State {
     pub asked: Option<u64>,
     /// When it was last said that nothing can be fetched.
     pub said: Option<u64>,
+    /// Nobody asks for newer versions, because somebody has turned that off with a command.
+    pub is_off: bool,
 }
 
 impl State {
@@ -66,6 +68,12 @@ impl State {
     pub fn go_back(&mut self) {
         self.used = self.before.take();
         self.end_trial();
+    }
+
+    /// The rules before are in use again, and those in use now are not taken a second time.
+    pub fn refuse(&mut self) {
+        self.refused.extend(self.used);
+        self.go_back();
     }
 
     /// A newer version is in use, on trial at first.
@@ -103,6 +111,11 @@ impl State {
     }
 }
 
+/// The version of the rules in the program.
+pub fn in_program() -> Option<Version> {
+    Version::of(&source::built_in())
+}
+
 /// The file that the firewall loads for a version.
 pub fn start(folder: &Path, version: Option<Version>) -> PathBuf {
     version.map_or_else(source::built_in, |version| folder.join(version.to_string()).join(START))
@@ -121,7 +134,7 @@ impl fmt::Display for State {
         for (word, number) in times {
             number.map_or(Ok(()), |number| writeln!(out, "{word} {number}"))?;
         }
-        Ok(())
+        if self.is_off { out.write_str("asks off\n") } else { Ok(()) }
     }
 }
 
@@ -143,6 +156,7 @@ impl FromStr for State {
                 ("disagreements", _, Some(count)) => state.disagreements = count,
                 ("asked", _, Some(_)) => state.asked = time,
                 ("said", _, Some(_)) => state.said = time,
+                ("asks", ..) if value == "off" => state.is_off = true,
                 _ => return Err(format!("line {} is {line:?}", number + 1)),
             }
         }

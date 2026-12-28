@@ -318,7 +318,10 @@ fn a_wrong_command_gets_one_line_that_helps() {
         (&["-s", "relod"], "Did you mean: jetgate -s reload"),
         (&["reload", "good.conf", "other.conf"], "good.conf and other.conf"),
         (&["convert", "good.conf"], "jetgate check PATH"),
-        (&["words", "--json"], "\"jetgate words\" does not take --json. This belongs to \"jetgate check\" and \"jetgate apps\"."),
+        (
+            &["words", "--json"],
+            "\"jetgate words\" does not take --json. This belongs to \"jetgate check\", \"jetgate apps\" and \"jetgate rules\".",
+        ),
         (&["--force"], "A start does not take --force. This belongs to \"jetgate pause\"."),
         (&["pause", "8004", "--wait", "30"], "A time needs its unit: --wait 30s."),
         (&["pause"], "Which application? See all of them with \"jetgate apps\". For example: jetgate pause 10.0.0.5:8080"),

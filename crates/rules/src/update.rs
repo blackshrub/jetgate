@@ -7,7 +7,10 @@ use crate::{
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use certificates::Client;
 use firewall::source;
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const HOUR: u64 = 60 * 60;
 
@@ -24,6 +27,31 @@ pub struct Loaded {
     pub state: State,
     /// The version that was to be used and cannot be loaded. The state is then the one without it.
     pub failed: Option<Version>,
+}
+
+impl Loaded {
+    /// What is written down in the folder, without the version that cannot be loaded.
+    pub fn known(&self, folder: &Path) -> Result<State, String> {
+        let mut damage = Vec::new();
+        let mut state = State::read(folder, &mut damage);
+        if state.used.is_some() && state.used == self.failed {
+            state.refuse();
+        }
+        damage.pop().map_or(Ok(state), Err)
+    }
+}
+
+/// What somebody wants with a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wish {
+    /// To ask for newer rules at once.
+    Now,
+    /// To use the rules before again.
+    Back,
+    /// To ask no more.
+    Off,
+    /// To ask once a day again.
+    On,
 }
 
 /// Looks after the rules of a server.
@@ -58,8 +86,7 @@ impl Updates {
             return false;
         }
         if state.used.is_some() && state.used == self.loaded.failed {
-            state.refused.extend(state.used);
-            state.go_back();
+            state.refuse();
             if !self.keep(&state, now, say) {
                 return false;
             }
@@ -78,7 +105,57 @@ impl Updates {
         }
         // A time that is still to come was written down with a wrong clock.
         let is_due = state.asked.is_none_or(|asked| asked > now.since_1970 || asked + DAY <= now.since_1970);
-        now.since_start >= self.wait && is_due && self.ask(state, now, say)
+        now.since_start >= self.wait && !state.is_off && is_due && self.ask(state, now, say)
+    }
+
+    /// Does what somebody wants with a command, and says how that went. The next look finds what has changed.
+    pub fn obey(&mut self, wish: Wish, now: Now, say: &mut dyn FnMut(String)) -> Result<String, String> {
+        let mut state = self.loaded.known(&self.folder)?;
+        // Whoever asks hears the reason, also if it was said a short time ago.
+        (state.said, self.quiet) = (None, 0);
+        let mut said = String::new();
+        let mut say = |text: String| {
+            said.clone_from(&text);
+            say(text);
+        };
+        let (is_done, text) = match (wish, state.used) {
+            (Wish::Now, Some(version)) if state.trial.is_some() => {
+                return Err(format!(
+                    "The OWASP rules {version} are on trial, and nobody is asked for newer ones before that is over. To leave them, say: jetgate rules back"
+                ));
+            }
+            (Wish::Now, _) => {
+                let refused: Vec<_> = state.refused.iter().map(Version::to_string).collect();
+                let is_new = self.ask(state, now, &mut say);
+                if !said.is_empty() {
+                    return if is_new { Ok(said) } else { Err(said) };
+                }
+                let but = if refused.is_empty() { String::new() } else { format!(" These are not taken: {}.", refused.join(", ")) };
+                return Ok(format!("There are no newer OWASP rules than those in use.{but}"));
+            }
+            (Wish::Back, None) => return Err("The OWASP rules in the program are in use already, so nothing changes.".to_owned()),
+            (Wish::Back, Some(version)) => {
+                state.refuse();
+                let before = state.used.map_or("in the program".to_owned(), |before| before.to_string());
+                let text = format!("The OWASP rules {before} are in use again, and the version {version} is not taken any more.");
+                (self.keep(&state, now, &mut say), text)
+            }
+            (Wish::Off, _) => {
+                state.is_off = true;
+                let text = "Nobody is asked for newer OWASP rules any more. Those in use stay. To begin again, say: jetgate rules on";
+                (self.keep(&state, now, &mut say), text.to_owned())
+            }
+            (Wish::On, _) => {
+                state.is_off = false;
+                (self.keep(&state, now, &mut say), "Newer OWASP rules are asked for once a day from now on.".to_owned())
+            }
+        };
+        if is_done {
+            say(text);
+            Ok(said)
+        } else {
+            Err(said)
+        }
     }
 
     /// Goes on with the trial. True if it is over.
@@ -146,7 +223,8 @@ impl Updates {
                 if state.said.is_none_or(|said| said > today || said + 7 * DAY <= today) {
                     state.said = Some(today);
                     self.keep(&state, now, say);
-                    say(format!("New OWASP rules cannot be fetched, so those in use stay. The next try is in a day. {why}"));
+                    let next = if state.is_off { "" } else { " The next try is in a day." };
+                    say(format!("New OWASP rules cannot be fetched, so those in use stay.{next} {why}"));
                 }
                 false
             }

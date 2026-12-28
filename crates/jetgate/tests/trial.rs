@@ -113,3 +113,66 @@ fn without_rules_that_load_those_before_are_used() {
     check(&server, [403, 403, 503]);
     assert!(server.logged("The OWASP rules 4.99.1 cannot be loaded, so the rules before them are used: "));
 }
+
+#[test]
+fn commands_show_the_rules_and_go_back() {
+    let application = Application::start();
+    let server = newer_rules(application.address, &on_trial());
+    check(&server, [200, 200, 500]);
+    let (is_well, said) = server.say("rules");
+    assert!(is_well, "{said}");
+    has(
+        &said,
+        &["In use:     ", ", which came with jetgate\n", "On trial:   4.99.0, from github.com, until ", " at the latest. It alone would"],
+    );
+    has(&said, &["Newer ones: asked for once a day\n", "Last asked: not yet\n"]);
+    let trial = "\"from\":\"program\",\"trial\":{\"version\":\"4.99.0\",\"until\":";
+    has(&server.say("rules --json").1, &["{\"used\":\"", trial, "\"refused\":[],\"asked\":null,\"asks\":true}\n"]);
+    // Nobody is asked now, because of the trial.
+    let (is_well, said) = server.say("rules now");
+    assert!(!is_well && said.contains("The OWASP rules 4.99.0 are on trial"), "{said}");
+
+    let state = server.folder.join("state/rules/state");
+    fs::write(&state, "used 4.99.0\n").unwrap();
+    assert!(server.change(&guarded(application.address)).0);
+    check(&server, [403, 403, 503]);
+    let (is_well, said) = server.say("rules back");
+    assert!(is_well, "{said}");
+    has(&said, &["The OWASP rules in the program are in use again, and the version 4.99.0 is not taken any more.\n"]);
+    // With the answer the rules before are in use.
+    check(&server, [200, 200, 500]);
+    assert_eq!(fs::read_to_string(&state).unwrap(), "refused 4.99.0\n");
+    assert!(!server.folder.join("state/rules/4.99.0").exists());
+    let (is_well, said) = server.say("rules back");
+    assert!(!is_well && said.contains("The OWASP rules in the program are in use already"), "{said}");
+
+    assert!(server.say("rules off").0);
+    assert_eq!(fs::read_to_string(&state).unwrap(), "refused 4.99.0\nasks off\n");
+    has(&server.say("rules").1, &["Not taken:  4.99.0\n", "Newer ones: not asked for, because of \"jetgate rules off\"\n"]);
+    has(&server.say("rules --json").1, &["\"trial\":null,\"refused\":[\"4.99.0\"],\"asked\":null,\"asks\":false}\n"]);
+    assert!(server.say("rules on").0);
+    assert_eq!(fs::read_to_string(&state).unwrap(), "refused 4.99.0\n");
+}
+
+#[test]
+fn the_configuration_turns_the_updates_off() {
+    let application = Application::start();
+    let server = newer_rules(application.address, "used 4.99.0\n");
+    let (is_taken, said) = server.change(&format!("rules update off\n{}", guarded(application.address)));
+    assert!(is_taken, "{said}");
+    for word in ["rules now", "rules on"] {
+        let (is_well, said) = server.say(word);
+        assert!(!is_well && said.contains("The configuration says \"rules update off\". Remove this line first"), "{word}: {said}");
+    }
+    has(&server.say("rules").1, &["In use:     4.99.0, from github.com\n", "because of \"rules update off\" in the configuration\n"]);
+    // Going back is still possible.
+    assert!(server.say("rules back").0);
+    check(&server, [200, 200, 500]);
+    // Without these rules there is nothing to do.
+    assert!(server.change(&guarded(application.address).replace("rules on own.conf", "rules off")).0);
+    for word in ["rules", "rules now", "rules off"] {
+        let (is_well, said) = server.say(word);
+        assert!(!is_well && said.contains("No site of this server uses the OWASP rules"), "{word}: {said}");
+    }
+    assert_eq!(server.say("rules --json"), (true, "null\n".to_owned()));
+}

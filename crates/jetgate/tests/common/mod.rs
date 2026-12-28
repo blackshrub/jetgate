@@ -347,7 +347,7 @@ impl Server {
 
     /// Runs a command for this server.
     pub fn say(&self, word: &str) -> (bool, String) {
-        let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args([word, &self.number.to_string()]).output().unwrap();
+        let run = Command::new(env!("CARGO_BIN_EXE_jetgate")).args(word.split(' ')).arg(self.number.to_string()).output().unwrap();
         (run.status.success(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
     }
 

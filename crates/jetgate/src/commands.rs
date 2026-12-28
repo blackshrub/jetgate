@@ -166,9 +166,11 @@ The last one that can answer is only paused with --force. The port is enough for
     ),
     (
         "rules",
-        "[FILE]",
-        "Takes over new rules for the firewall, or goes back to those before.",
-        Later("Today, name your own rules in the configuration. See how with: jetgate words rules"),
+        "[now | back | off | on] [PATH] [--json]",
+        "Shows which version of the OWASP rules is in use, which one is on trial, and whether newer ones are asked for.
+now asks for newer ones at once. back uses the version before again, and the present one is not taken a second time.
+off ends the daily asking, and on begins it again. --json is for scripts.",
+        Now(rules),
     ),
 ];
 
@@ -248,7 +250,8 @@ pub fn run() -> Start {
     let mut given = given.iter().filter(|(is_there, _)| *is_there).map(|(_, option)| *option);
     let who = |option: &str| {
         let all = COMMANDS.iter().filter(|(_, takes, ..)| takes.contains(option)).map(|(name, ..)| format!("\"jetgate {name}\""));
-        all.collect::<Vec<_>>().join(" and ")
+        let all = all.collect::<Vec<_>>().join(", ");
+        all.rsplit_once(", ").map_or_else(|| all.clone(), |(rest, last)| format!("{rest} and {last}"))
     };
     if let Some((name, takes, _, run)) = asked.command() {
         if let Some(option) = given.find(|option| !takes.contains(option)) {
@@ -520,6 +523,13 @@ fn purge(asked: &mut Asked) -> bool {
     }
     let page = asked.free.remove(0);
     give(&asked.server("purge"), &format!("purge {}", page.to_string_lossy()))
+}
+
+fn rules(asked: &mut Asked) -> bool {
+    let wish = asked.free.first().and_then(|word| ["now", "back", "off", "on"].into_iter().find(|wish| word == wish));
+    let Some(wish) = wish else { return show(asked, "rules", if asked.json { "rules json" } else { "rules" }) };
+    asked.free.remove(0);
+    give(&asked.server("rules"), &format!("rules {wish}"))
 }
 
 /// Shows a list. It is the result, also if something is wrong with it.

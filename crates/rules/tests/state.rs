@@ -28,6 +28,7 @@ fn it_is_read_as_it_was_written() {
         refused,
         asked: Some(3_000),
         said: Some(4_000),
+        is_off: true,
     };
     all.write(&folder).unwrap();
     all.write(&folder).unwrap();

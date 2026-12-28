@@ -687,6 +687,10 @@ impl Loader {
                     }
                 }
             }
+            ("rules", Some(word)) if word.text == "update" && !word.quoted => match &words[1..] {
+                [word] if matches!(&*word.text, "on" | "off") => self.config.keeps_rules = word.text == "off",
+                _ => self.wrong(line.at(), "\"rules update\" needs on or off, and nothing more", Fix::Line("rules update off".to_owned())),
+            },
             ("group", Some(name)) => self.group(line, name),
             ("map", Some(_)) => self.map(line),
             ("log-format", Some(name)) => {
@@ -2212,6 +2216,10 @@ impl Loader {
                 Some(size) => (settings.upload, settings.is_upload_chosen) = (size, true),
                 None => self.needs(line, first, "a size, or the word unlimited").unwrap_or_default(),
             },
+            "rules" if first.is_some_and(|word| word.text == "update" && !word.quoted) => {
+                let text = "\"rules update\" holds for the whole server, so it does not belong to one site";
+                self.wrong(line.at(), text, Fix::Do("Move this line out of the block, to the beginning of the file.".to_owned()));
+            }
             "rules" if is_off => settings.rules = None,
             "rules" if words.is_empty() => self.needs(line, None, "on, watch, off, or files").unwrap_or_default(),
             "rules" => {
@@ -3525,7 +3533,8 @@ mod tests {
         for (text, place) in lines {
             let mut sources = crate::tree::Sources::default();
             let whole = match place {
-                Place::Top => format!("{text}\nexample.com files /var/www"),
+                // This one stands above the sites, although other lines with this word may stand in them.
+                _ if place == Place::Top || text.starts_with("rules update") => format!("{text}\nexample.com files /var/www"),
                 Place::Stream => format!("tcp://example.com {{\napp 1\n{text}\n}}"),
                 _ if text.starts_with("files") || text.starts_with("app grpc") => format!("example.com {{\n{text}\n}}"),
                 _ => format!("example.com {{\nfiles /var/www\n{text}\n}}"),

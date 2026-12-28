@@ -153,8 +153,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "rules",
         Anywhere,
-        "rules on\nrules on /etc/jetgate/own.conf\nrules watch\nrules off",
-        "The rules that every request has to pass: on, watch, off, or files.",
+        "rules on\nrules on /etc/jetgate/own.conf\nrules watch\nrules off\nrules update off",
+        "The rules that every request has to pass: on, watch, off, or files. With update off, above the sites, the OWASP rules stay as they are.",
     ),
     (
         "trust",
