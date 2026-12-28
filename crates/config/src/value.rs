@@ -122,7 +122,7 @@ pub const NAMED_VALUES: &[(&str, &str)] = &[
     ("login.email", "What the provider of a login says about the visitor, by the name of the claim."),
     ("token.sub", "A claim of the JSON Web Token. A dot leads into an object, as in {token.realm_access.roles}."),
     ("token-header.kid", "A parameter of the header of the JSON Web Token, such as the name of its key."),
-    ("1", "What the first group of the pattern has matched, and so on up to {9}."),
+    ("1", "What the first group of the last pattern with groups has matched, and so on up to {9}."),
 ];
 
 /// Finds the value that a name stands for. `known` gives those that the configuration has made itself.

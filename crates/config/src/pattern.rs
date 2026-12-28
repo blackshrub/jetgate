@@ -10,6 +10,7 @@ struct Inner {
     engine: Engine,
     /// The number of each group that has a name.
     names: Vec<(usize, String)>,
+    has_groups: bool,
 }
 
 enum Engine {
@@ -28,7 +29,8 @@ impl Pattern {
                 Err(_) => return Err(why),
             },
         };
-        Ok(Self(Arc::new(Inner { text: whole, engine, names: names(text) })))
+        let (names, groups) = names(text);
+        Ok(Self(Arc::new(Inner { text: whole, engine, names, has_groups: groups > 0 })))
     }
 
     pub fn text(&self) -> &str {
@@ -37,6 +39,11 @@ impl Pattern {
 
     pub fn names(&self) -> &[(usize, String)] {
         &self.0.names
+    }
+
+    /// Whether a part of what it matches can be filled in elsewhere.
+    pub fn has_groups(&self) -> bool {
+        self.0.has_groups
     }
 
     pub fn is_match(&self, value: &[u8]) -> bool {
@@ -85,8 +92,8 @@ impl fmt::Debug for Pattern {
     }
 }
 
-/// The names of the groups in a pattern, with their numbers.
-fn names(pattern: &str) -> Vec<(usize, String)> {
+/// The names of the groups in a pattern, with their numbers, and how many groups there are.
+fn names(pattern: &str) -> (Vec<(usize, String)>, usize) {
     let bytes = pattern.as_bytes();
     let (mut names, mut number, mut at, mut in_class) = (Vec::new(), 0, 0, false);
     while at < bytes.len() {
@@ -110,7 +117,7 @@ fn names(pattern: &str) -> Vec<(usize, String)> {
         }
         at += 1;
     }
-    names
+    (names, number)
 }
 
 #[cfg(test)]
@@ -132,6 +139,6 @@ mod tests {
         assert_eq!(groups("^/(?!api/)(.+)/$", "/api/x/"), None);
         assert!(Pattern::new("\\.PNG$", true).unwrap().is_match(b"/a.png"));
         assert!(Pattern::new("(", false).is_err());
-        assert_eq!(names("^(www\\.)?(?P<host>[(a]+)\\((?<b>.)(?:x)(?=y)"), [(2, "host".to_owned()), (3, "b".to_owned())]);
+        assert_eq!(names("^(www\\.)?(?P<host>[(a]+)\\((?<b>.)(?:x)(?=y)"), (vec![(2, "host".to_owned()), (3, "b".to_owned())], 3));
     }
 }

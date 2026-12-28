@@ -442,8 +442,42 @@ http://10.0.0.1:2375 {
 | `file {file} exists` | this file exists; `folder` and `program` look for a folder and for an executable file, `exists {file}` for any of them |
 | `{cookie.session}` | the value is neither empty nor `0` |
 
-`not` reverses a condition, for example `{method} is not POST` or `not file {file} exists`. Paths are compared after their escapes and
-parts such as `..` have been resolved, so `/containers/json/../create` does not pass this filter.
+`not` reverses a condition, for example `{method} is not POST` or `not file {file} exists`. `and` joins conditions that all have to be met.
+Paths are compared after their escapes and parts such as `..` have been resolved, so `/containers/json/../create` does not pass this filter.
+
+`else if` and `else` continue a condition, and only the first part that is met applies. Here, some visitors get the next version of a shop,
+search engines are slowed down, and everybody else gets pages from the cache:
+
+```jetgate
+shop.example.com {
+  app 127.0.0.1:3000
+
+  if {cookie.beta} is 1 and {method} is GET HEAD {
+    app 127.0.0.1:3001
+    header X-Version beta
+  } else if {header.user-agent} ~* bot {
+    limit 2/s per client
+  } else {
+    cache 1m
+  }
+}
+```
+
+An `if` accepts the same lines as a block for a path. It cannot contain such a block itself: write the `if` into the block instead.
+
+### Several conditions
+
+- Everything around an `if` continues to apply inside it, whether it stands before or after the `if`.
+- A condition of a website also applies in its path blocks. A line of the path block has precedence over the same line of the condition.
+- All conditions that are met apply together. If two of them contain the same line, the later one has precedence.
+- `respond`, `redirect`, `rewrite` and `set` are carried out in the order of the file, before the block answers.
+- A path block with `allow` or `deny` lines of its own replaces the access rules of the website, also those in its conditions. A refusal
+  for the entire website is therefore written as `respond 403`, which comes before every block.
+- One block can have up to 256 combinations of conditions, which is enough for eight independent ones. The parts of an `else if` chain
+  exclude each other and need fewer.
+
+`jetgate explain https://shop.example.com/` names every condition that can change the response to an address. Configuration files of nginx
+keep the rules of nginx: of the conditions in a `location` that are met, only the last one applies.
 
 ## Signed links
 

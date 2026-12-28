@@ -300,14 +300,15 @@ pub struct Issuer {
 }
 
 /// A part of a site: the site itself, or a block for some paths.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Area {
     pub at: At,
     /// No other block of the configuration has the same.
     pub number: usize,
     /// Its first words, for people.
     pub title: String,
-    pub settings: Settings,
+    /// Blocks that say nothing else than the one around them share its settings.
+    pub settings: Arc<Settings>,
     pub steps: Vec<Step>,
     pub answer: Answer,
     pub below: Vec<Arc<Area>>,
@@ -318,10 +319,14 @@ pub struct Area {
     pub patterns: Vec<(Pattern, usize)>,
     /// It fills in parts that a pattern has found, or a block below does.
     pub keeps_parts: bool,
+    /// The same block in each case in which a condition is met, one in it or one around it.
+    pub cases: Vec<Arc<Area>>,
+    /// The number of the block that this is a case of, or its own.
+    pub block: usize,
 }
 
 /// Who answers.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub enum Answer {
     #[default]
     Nobody,
@@ -354,7 +359,7 @@ pub struct Folder {
     pub is_file: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct App {
     pub to: To,
     pub tls: bool,
@@ -364,7 +369,7 @@ pub struct App {
 }
 
 /// The language of an application.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Speaks {
     /// HTTP/1.1.
     Http,
@@ -401,7 +406,7 @@ pub enum NewPath {
     Whole(Text),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fcgi {
     /// What stands for a folder.
     pub index: Option<Text>,
@@ -422,6 +427,12 @@ impl Answer {
     /// The application, if it speaks FastCGI.
     pub fn fcgi(&self) -> Option<&Fcgi> {
         if let Self::App(app) = self { app.fcgi() } else { None }
+    }
+}
+
+impl PartialEq for Area {
+    fn eq(&self, other: &Self) -> bool {
+        self.number == other.number
     }
 }
 
@@ -513,7 +524,8 @@ pub enum Step {
         to: Text,
         then: Then,
     },
-    If(Box<If>),
+    /// Only the first of them that is met counts.
+    If(Vec<Branch>),
     Respond(Respond),
     /// Leaves out the steps that follow.
     Break,
@@ -529,12 +541,16 @@ pub enum Then {
     Redirect(u16),
 }
 
+/// What is done if a condition is met.
 #[derive(Debug, Clone)]
-pub struct If {
-    pub test: Test,
+pub struct Branch {
+    pub at: At,
+    /// Without one it is for all requests that are left.
+    pub test: Option<Test>,
     pub steps: Vec<Step>,
-    /// Takes the place of the block, if there is more in it than steps.
-    pub area: Option<Arc<Area>>,
+    /// If there is more in it than steps, the block has cases for it. This is added to the number of the case, so all conditions that are met
+    /// count together. With `match like nginx` it is the number itself, because only the last one counts there.
+    pub case: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -544,8 +560,26 @@ pub enum Test {
     /// Is one of these.
     Is(Text, Vec<Text>),
     Matches(Text, Pattern),
+    /// The same, but what the groups of another pattern have found stays.
+    Fits(Text, Pattern),
     Exists(Text, Kind),
     Not(Box<Test>),
+    /// Each of these holds.
+    All(Vec<Test>),
+}
+
+impl Test {
+    /// Whether nothing in it depends on a request.
+    pub fn is_always_the_same(&self) -> bool {
+        let is_fixed = |text: &Text| text.as_fixed().is_some();
+        match self {
+            Self::Holds(text) | Self::Matches(text, _) | Self::Fits(text, _) => is_fixed(text),
+            Self::Is(one, others) => is_fixed(one) && others.iter().all(is_fixed),
+            Self::Exists(..) => false,
+            Self::Not(test) => test.is_always_the_same(),
+            Self::All(tests) => tests.iter().all(Self::is_always_the_same),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -622,7 +656,7 @@ fn share(value: &[u8]) -> u32 {
 }
 
 /// A range of addresses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Net {
     pub address: IpAddr,
     pub bits: u8,
@@ -670,7 +704,7 @@ pub struct CacheStore {
 }
 
 /// Everything that holds for a block, also what it has from the site and from those around it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
     // What is sent to clients.
     pub headers: Vec<HeaderLine>,
@@ -829,7 +863,7 @@ pub enum NewStatus {
     OfThePage,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Otherwise {
     Status(u16),
     Path(Text),
@@ -883,7 +917,7 @@ impl PartialEq for RuleSet {
 }
 
 /// Somebody who gets a request beside the one who answers it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Beside {
     /// Whoever answers this path of the site.
     Path(Text),
@@ -892,7 +926,7 @@ pub enum Beside {
 }
 
 /// The tokens (JSON Web Tokens, RFC 7519) that let a visitor in.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Token {
     pub at: At,
     pub keys: TokenKeys,
@@ -915,8 +949,18 @@ pub enum TokenKeys {
     Issuer(tokens::issuer::Place),
 }
 
+impl PartialEq for TokenKeys {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::File(one), Self::File(other)) => Arc::ptr_eq(one, other),
+            (Self::Issuer(one), Self::Issuer(other)) => one == other,
+            _ => false,
+        }
+    }
+}
+
 /// Where a token stands in a request.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Carrier {
     /// `Authorization: Bearer ...`
     Bearer,
@@ -929,7 +973,7 @@ pub enum Carrier {
 }
 
 /// Who is asked whether a request may pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Ask {
     pub who: Beside,
     /// What is kept from the answer.
@@ -939,7 +983,7 @@ pub struct Ask {
 }
 
 /// Who gets a copy of each request.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CopyTo {
     pub who: Beside,
     pub with_body: bool,
@@ -1274,6 +1318,7 @@ impl Site {
         while at < all.len() {
             let area: &Arc<Area> = all[at];
             all.extend(&area.below);
+            all.extend(&area.cases);
             all.extend(area.settings.beside());
             at += 1;
         }
@@ -1282,6 +1327,11 @@ impl Site {
 }
 
 impl Area {
+    /// The block as it is in one of its cases. In the first one no condition is met.
+    pub fn in_case(&self, case: usize) -> &Self {
+        case.checked_sub(1).and_then(|number| self.cases.get(number)).map_or(self, |area| area)
+    }
+
     /// The block below this one that answers a path, if there is one, and its pattern if it has one.
     fn find(&self, path: &[u8]) -> Option<(&Arc<Self>, Option<&Pattern>)> {
         if let Some(&number) = self.exact.get(path) {

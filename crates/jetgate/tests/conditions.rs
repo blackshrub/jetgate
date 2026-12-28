@@ -1,0 +1,455 @@
+//! Checks what holds for a request: the lines of conditions, of the blocks inside them, and of what stands around them.
+mod common;
+
+use common::*;
+use std::{fmt::Write as _, io::BufReader, io::Write as _};
+
+/// The values of a header, in their order.
+fn all<'a>(answer: &'a str, name: &str) -> Vec<&'a str> {
+    let lines = answer.split("\r\n\r\n").next().unwrap().lines().filter_map(|line| line.split_once(": "));
+    lines.filter(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, value)| value).collect()
+}
+
+#[test]
+fn every_condition_that_is_met_counts_also_in_blocks() {
+    let application = Application::start();
+    let to = application.address;
+    let lines = format!(
+        "app http://{to}/head/site{{uri}}\n\
+         if {{query.out}} {{ deny all }}\n\
+         if {{query.a}} {{ header +X-If a }}\n\
+         if {{query.b}} {{\nheader +X-If b\nif {{query.c}} and not {{query.a}} {{ header +X-If c }}\n}}\n\
+         /api/* {{\napp http://{to}/head/api{{uri}}\nif {{query.b}} {{ header +X-If in }}\n/api/v2/* {{ app http://{to}/head/new{{uri}} }}\n}}\n\
+         /own/* {{ allow all }}"
+    );
+    let server = Server::answering(&lines, None);
+    for (target, who, inner) in
+        [("/x", "site", &[][..]), ("/api/x", "api", &["in"]), ("/api/v2/x", "new", &["in"]), ("/own/x", "site", &[])]
+    {
+        let say = |query: &str| ask(&server, &format!("{target}?{query}"), "");
+        for (query, wanted) in [("", &[][..]), ("a=1", &["a"]), ("b=1", &["b"]), ("b=1&c=1", &["b", "c"]), ("a=1&b=1&c=1", &["a", "b"])] {
+            let answer = say(query);
+            has(&answer, &["HTTP/1.1 200 ", &format!("\r\n\r\nGET /head/{who}{target}?{query} HTTP/1.1\r\n")]);
+            let inner = if query.contains("b=1") { inner } else { &[] };
+            assert_eq!(all(&answer, "x-if"), [wanted, inner].concat(), "{target} {query}");
+        }
+        // A block with rules of its own has nothing of those around it.
+        has(&say("out=1"), &[if target.starts_with("/own/") { "HTTP/1.1 200 " } else { "HTTP/1.1 403 " }]);
+    }
+}
+
+#[test]
+fn only_the_first_of_a_chain_that_is_met_counts() {
+    let application = Application::start();
+    let to = application.address;
+    let lines = format!(
+        "respond 200 none\n\
+         if {{query.a}} is 1 {{ app http://{to}/head/one{{uri}} }} else if {{query.a}} is 2 {{\nheader X-Two 2\nset {{who}} two\n}}\n\
+         else if {{query.a}} is \"and\" \"not\" {{ respond 201 \"words {{who}}\" }}\n\
+         else {{ set {{who}} \"somebody else\" }}\n\
+         /in/* {{\nrespond 200 \"in for {{who}}\"\nif {{query.a}} is 1 {{ respond 202 }} else {{ header X-Else 1 }}\n}}\n\
+         /old/* {{\nif {{query.b}} {{ header X-Old 1 }}\nrewrite ^/old/(.*)$ /in/{{1}} again\n}}"
+    );
+    let server = Server::answering(&lines, None);
+    let say = |target: &str| ask(&server, target, "");
+    has(&say("/x?a=1"), &["HTTP/1.1 200 ", "\r\n\r\nGET /head/one/x?a=1 "]);
+    has(&say("/x?a=2"), &["HTTP/1.1 200 ", "\r\nX-Two: 2\r\n", "\r\n\r\nnone"]);
+    has(&say("/x?a=and"), &["HTTP/1.1 201 ", "\r\n\r\nwords "]);
+    has(&say("/in/x?a=1"), &["HTTP/1.1 202 "]);
+    has(&say("/in/x?a=2"), &["HTTP/1.1 200 ", "\r\nX-Two: 2\r\n", "\r\nX-Else: 1\r\n", "\r\n\r\nin for two"]);
+    has(&say("/in/x?a=3"), &["HTTP/1.1 200 ", "\r\nX-Else: 1\r\n", "\r\n\r\nin for somebody else"]);
+    // What holds for the site still does behind another path, and what holds for the first block does not.
+    let old = say("/old/x?a=2&b=1");
+    has(&old, &["HTTP/1.1 200 ", "\r\nX-Two: 2\r\n", "\r\nX-Else: 1\r\n", "\r\n\r\nin for two"]);
+    assert_eq!(all(&old, "x-old"), [""; 0]);
+}
+
+#[test]
+fn a_limit_in_several_cases_is_one_limit() {
+    let lines = "respond 200 ok\nlimit 3/h per client burst 2\nif {query.a} { header X-A 1 }\nif {query.b} {\nheader X-B 1\n}\n\
+                 /b/* {\nlimit none\nif {query.few} {\nlimit 3/h per client burst 1\nif {query.a} { header X-In 1 }\n}\n}";
+    let server = Server::answering(lines, None);
+    let say = |target: &str| ask(&server, target, "")[9..12].parse::<u16>().unwrap();
+    assert_eq!(["/", "/?a=1", "/?a=1&b=1", "/?b=1", "/?a=1"].map(say), [200, 200, 200, 429, 429]);
+    assert_eq!(["/b/?few=1", "/b/?a=1", "/b/?few=1&a=1", "/b/?few=1&b=1", "/b/"].map(say), [200, 200, 200, 429, 200]);
+}
+
+#[test]
+fn a_condition_says_whom_to_believe_about_the_visitor() {
+    let lines = "respond 200 {client}\nif {header.x-front} is known { trust 127.0.0.0/8 from X-Forwarded-For }\n\
+                 if {client} is 192.0.2.7 { header X-Late 1 }\n\
+                 /in/* {\nallow 192.0.2.0/24\n}\n/own/* {\ntrust 10.0.0.0/8 from X-Forwarded-For\n}";
+    let server = Server::answering(lines, None);
+    let say = |target: &str, front: &str| ask(&server, target, &format!("X-Forwarded-For: 192.0.2.7\r\nX-Front: {front}\r\n"));
+    has(&say("/", "known"), &["HTTP/1.1 200 ", "\r\nX-Late: 1\r\n", "\r\n\r\n192.0.2.7"]);
+    has(&say("/", "other"), &["HTTP/1.1 200 ", "\r\n\r\n127.0.0.1"]);
+    has(&say("/in/x", "known"), &["HTTP/1.1 200 ", "\r\nX-Late: 1\r\n", "\r\n\r\n192.0.2.7"]);
+    has(&say("/in/x", "other"), &["HTTP/1.1 403 "]);
+    // The block believes others, and those do not hold for its neighbours.
+    has(&say("/own/x", "known"), &["HTTP/1.1 200 ", "\r\n\r\n127.0.0.1"]);
+}
+
+#[test]
+fn whoever_is_asked_beside_a_request_is_in_the_same_case() {
+    let application = Application::start();
+    let to = application.address;
+    let lines = format!(
+        "app http://{to}\nif {{query.a}} {{ app-header X-Case a }}\n\
+         /x/* {{\nask /check\ncopy /copy\n}}\n/check {{ app http://{to}/status/200 }}\n/copy {{ app http://{to}/status/204 }}"
+    );
+    let server = Server::answering(&lines, None);
+    has(&ask(&server, "/x/1?a=1", ""), &["HTTP/1.1 200 "]);
+    has(&ask(&server, "/x/2", ""), &["HTTP/1.1 200 "]);
+    for path in ["/status/200", "/status/204"] {
+        let heads = || application.seen.lock().unwrap().iter().filter(|head| head.contains(path)).cloned().collect::<Vec<_>>();
+        while heads().len() < 2 {
+            std::thread::yield_now();
+        }
+        assert_eq!(heads().iter().filter(|head| head.contains("\r\nX-Case: a\r\n")).count(), 1, "{:?}", heads());
+    }
+}
+
+/// In a file of nginx, the last condition of a location that is met takes the place of the location, also one that only has steps.
+#[test]
+fn files_of_nginx_keep_the_rules_of_nginx() {
+    let application = Application::start();
+    let to = application.address;
+    let config = format!(
+        "events {{}}\nhttp {{ server {{\nlisten 127.0.0.1:0;\nproxy_set_header Host $host;\n\
+         if ($arg_s) {{ set $s \"of the server\"; }}\n\
+         location / {{ add_header X-Out 1; if ($arg_a) {{ add_header X-A 1; }} if ($arg_b) {{ set $x 1; }} proxy_pass http://{to}/head/out/; }}\n\
+         location /in/ {{ if ($arg_a) {{ add_header X-A 1; }} if ($arg_b) {{ add_header X-B 1; }} proxy_pass http://{to}/head/in/; }}\n\
+         location /two/ {{ add_header X-Out 1; if ($arg_a) {{ add_header X-A 1; }} location /two/in/ {{ return 200 \"$s\"; }} return 200 two; }}\n\
+         location ~ ^/part/(.*)$ {{ if ($uri ~ part) {{ add_header X-A 1; }} return 200 \"<$1>\"; }}\n}} }}"
+    );
+    let server = Server::with(&config, &[]);
+    let seen = |target: &str| {
+        let answer = ask(&server, target, "");
+        let there = ["X-Out", "X-A", "X-B"].map(|name| if all(&answer, name).is_empty() { "" } else { name });
+        (there.join(" "), answer.split("\r\n\r\n").nth(1).unwrap().to_owned())
+    };
+    assert_eq!(["/x", "/x?a=1", "/x?a=1&b=1", "/x?b=1"].map(|target| seen(target).0), ["X-Out  ", " X-A ", "X-Out  ", "X-Out  "]);
+    assert!(seen("/x?a=1&b=1").1.starts_with("GET /head/out/x?a=1&b=1 HTTP/1.1\r\n"));
+    assert_eq!(["/in/x", "/in/x?a=1", "/in/x?a=1&b=1"].map(|target| seen(target).0), ["  ", " X-A ", "  X-B"]);
+    assert!(seen("/in/x?a=1&b=1").1.starts_with("GET /head/in/x?a=1&b=1 HTTP/1.1\r\n"));
+    assert_eq!(seen("/two/in/x?a=1&s=1"), ("X-Out  ".to_owned(), "of the server".to_owned()));
+    // The pattern of the condition was the last one, and it has found no parts.
+    assert_eq!(seen("/part/x").1, "<>");
+}
+
+#[test]
+fn a_pattern_without_groups_leaves_those_of_the_path() {
+    let lines = "~ ^/u/(.*)$ {\nif {path} ~ x and {method} is GET { header X-X \"{1}\" }\nif {path} ~ (y) { set {found} \"{1}\" }\n\
+                 respond 200 \"<{1}><{found}>\"\n}";
+    let server = Server::answering(lines, None);
+    has(&ask(&server, "/u/ax", ""), &["\r\nX-X: ax\r\n", "\r\n\r\n<ax><>"]);
+    has(&ask(&server, "/u/ay", ""), &["\r\n\r\n<y><y>"]);
+}
+
+/// Pictures that only some pages may show.
+#[test]
+fn a_page_shows_pictures_only_where_it_may() {
+    let server = Server::with(
+        "events {}\nhttp { server {\nlisten 127.0.0.1:0;\nserver_name example.org;\n\
+         location ~ ^/pic/(.*)$ {\n\
+         valid_referers none blocked server_names *.friend.test shop.test/show/ ~search\\. ~^www\\.exact\\.test/(a|b)$|^other\\.test;\n\
+         if ($invalid_referer) { return 403; }\nreturn 200 \"$1\";\n}\n\
+         location /strict/ { valid_referers server_names; if ($invalid_referer) { return 403; } return 200 strict; }\n} }",
+        &[],
+    );
+    let say = |target: &str, page: &str| ask(&server, target, page).split("\r\n\r\n").nth(1).unwrap().to_owned();
+    assert_eq!(say("/pic/a.png", ""), "a.png");
+    assert_eq!(say("/strict/", "Referer: https://example.org/\r\n"), "strict");
+    assert!(say("/strict/", "").contains("403"));
+    let may = [
+        "XXXXXXXX",
+        "https://example.org/a",
+        "HTTP://Example.org:8080",
+        "https://a.friend.test:8443/x?y",
+        "http://shop.test:81/show/7",
+        "https://www.search.example/?q=1",
+        "https://www.exact.test/b",
+        "https://other.test.example/",
+    ];
+    for page in may {
+        assert_eq!(say("/pic/a.png", &format!("Referer: {page}\r\n")), "a.png", "{page}");
+    }
+    let may_not = [
+        "https://example.org.evil.test/",
+        "https://evil.test/https://example.org/",
+        "https://friend.test/",
+        "https://a.friend.test.evil.test/",
+        "http://shop.test/other/",
+        "https://www.exact.test/ab",
+        "https://evil.test/www.exact.test/b",
+        "https://not.other.test/",
+    ];
+    for page in may_not {
+        assert!(say("/pic/a.png", &format!("Referer: {page}\r\n")).contains("403"), "{page}");
+    }
+}
+
+/// What the lines of a site say, of a block, or of a condition.
+#[derive(Clone, Copy)]
+enum Said {
+    /// Takes the place of an older line for the same header.
+    Header(usize, usize),
+    More(usize),
+    App(usize),
+    /// Whether it lets in or keeps out, and whether it means this visitor.
+    Access(bool, bool),
+    Set(usize, usize),
+}
+
+enum Asked {
+    Query(usize),
+    Is(usize, usize),
+}
+
+/// The conditions that are asked together, each with whether it has to hold. The last branch may have none.
+type Branch = (Vec<(bool, Asked)>, Lines);
+
+enum Part {
+    Said(Said),
+    Chain(Vec<Branch>),
+    /// It may stand behind the block around it as well, because its path is longer.
+    Block(bool, Lines),
+}
+
+#[derive(Default)]
+struct Lines(Vec<Part>);
+
+/// What holds for a request.
+#[derive(Clone, Default)]
+struct Holds {
+    headers: [usize; 2],
+    more: Vec<usize>,
+    app: usize,
+    access: Vec<(bool, bool)>,
+    values: [usize; 2],
+}
+
+const QUERIES: usize = 5;
+
+impl Lines {
+    fn new(random: &mut Random, depth: usize, is_condition: bool) -> Self {
+        let mut lines = Self::default();
+        for _ in 0..1 + random.below(4) {
+            let part = match random.below(if depth < 3 { 13 } else { 9 }) {
+                0 | 1 => Part::Said(Said::Header(random.below(2), 1 + random.below(99))),
+                2 | 3 => Part::Said(Said::More(random.below(99))),
+                4 => Part::Said(Said::App(random.below(99))),
+                5 => Part::Said(Said::Access(random.below(2) == 0, random.below(3) == 0)),
+                6..9 => Part::Said(Said::Set(random.below(2), random.below(3))),
+                9 | 10 if !is_condition => Part::Block(random.below(2) == 0, Self::new(random, depth + 1, false)),
+                _ => {
+                    let mut branches: Vec<Branch> = Vec::new();
+                    for _ in 0..1 + random.below(3) {
+                        let tests = (0..1 + random.below(2)).map(|_| {
+                            let asked = match random.below(2) {
+                                0 => Asked::Query(random.below(QUERIES)),
+                                _ => Asked::Is(random.below(2), random.below(3)),
+                            };
+                            (random.below(3) > 0, asked)
+                        });
+                        branches.push((tests.collect(), Self::new(random, depth + 1, true)));
+                    }
+                    if random.below(2) == 0 {
+                        branches.push((Vec::new(), Self::new(random, depth + 1, true)));
+                    }
+                    Part::Chain(branches)
+                }
+            };
+            // Only one can answer.
+            if !matches!(part, Part::Said(Said::App(_))) || !lines.has_app() {
+                lines.0.push(part);
+            }
+        }
+        lines
+    }
+
+    fn has_app(&self) -> bool {
+        self.0.iter().any(|part| matches!(part, Part::Said(Said::App(_))))
+    }
+
+    fn write(&self, path: &str, to: &str, out: &mut String) {
+        let mut behind = String::new();
+        for (number, part) in self.0.iter().enumerate() {
+            match part {
+                Part::Said(Said::Header(name, value)) => writeln!(out, "header X-{name} {value}"),
+                Part::Said(Said::More(value)) => writeln!(out, "header +X-More {value}"),
+                Part::Said(Said::App(number)) => writeln!(out, "app {to}/head/{number}{{uri}}"),
+                Part::Said(Said::Access(lets_in, is_visitor)) => {
+                    let nets = if *is_visitor { "127.0.0.0/8" } else { "10.0.0.0/8" };
+                    writeln!(out, "{} {nets}", if *lets_in { "allow" } else { "deny" })
+                }
+                Part::Said(Said::Set(name, value)) => writeln!(out, "set {{v{name}}} {value}"),
+                Part::Chain(branches) => {
+                    for (at, (tests, lines)) in branches.iter().enumerate() {
+                        let tests = tests.iter().map(|(is_so, asked)| match asked {
+                            Asked::Query(name) => format!("{}{{query.q{name}}}", if *is_so { "" } else { "not " }),
+                            Asked::Is(name, value) => format!("{{v{name}}} is {}{value}", if *is_so { "" } else { "not " }),
+                        });
+                        let tests = tests.collect::<Vec<_>>().join(" and ");
+                        let word = if at > 0 { "else " } else { "" };
+                        let _ = writeln!(out, "{word}{}{tests} {{", if tests.is_empty() { "" } else { "if " });
+                        lines.write(path, to, out);
+                        out.push_str("}\n");
+                    }
+                    Ok(())
+                }
+                Part::Block(is_behind, lines) => {
+                    let path = format!("{path}/{number}");
+                    let mut block = format!("{path}/* {{\n");
+                    lines.write(&path, to, &mut block);
+                    block.push_str("}\n");
+                    if *is_behind {
+                        behind.push_str(&block)
+                    } else {
+                        out.push_str(&block)
+                    }
+                    Ok(())
+                }
+            }
+            .unwrap();
+        }
+        out.push_str(&behind);
+    }
+
+    /// The paths of all blocks, with the numbers of the parts that lead to them.
+    fn paths(&self, from: &[usize], all: &mut Vec<Vec<usize>>) {
+        all.push(from.to_vec());
+        for (number, part) in self.0.iter().enumerate() {
+            if let Part::Block(_, lines) = part {
+                lines.paths(&[from, &[number]].concat(), all);
+            }
+        }
+    }
+
+    /// What holds after these lines: first what they say, then what is done and asked in its order, then what the block for the path says.
+    fn hold(&self, holds: &mut Holds, queries: usize, is_condition: bool, path: &[usize]) {
+        let mut own = Vec::new();
+        for part in &self.0 {
+            match part {
+                Part::Said(Said::Header(name, value)) => holds.headers[*name] = *value,
+                Part::Said(Said::More(value)) => holds.more.push(*value),
+                Part::Said(Said::App(number)) => holds.app = *number,
+                Part::Said(Said::Access(lets_in, is_visitor)) => own.push((*lets_in, *is_visitor)),
+                _ => {}
+            }
+        }
+        if !own.is_empty() {
+            if is_condition {
+                own.append(&mut holds.access);
+            }
+            // Where some are let in, nobody else is.
+            if own.iter().any(|(lets_in, _)| *lets_in) {
+                own.push((false, true));
+            }
+            holds.access = own;
+        }
+        for part in &self.0 {
+            match part {
+                Part::Said(Said::Set(name, value)) => holds.values[*name] = *value,
+                Part::Chain(branches) => {
+                    let is_met = |(is_so, asked): &(bool, Asked)| match asked {
+                        Asked::Query(name) => (queries >> name & 1 == 1) == *is_so,
+                        Asked::Is(name, value) => (holds.values[*name] == *value) == *is_so,
+                    };
+                    if let Some((_, lines)) = branches.iter().find(|(tests, _)| tests.iter().all(is_met)) {
+                        lines.hold(holds, queries, true, &[]);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((first, rest)) = path.split_first()
+            && let Part::Block(_, lines) = &self.0[*first]
+        {
+            lines.hold(holds, queries, false, rest);
+        }
+    }
+
+    /// How many cases a block has behind these lines, if it had so many before.
+    fn cases(&self, before: usize, most: &mut usize) -> usize {
+        let mut cases = before;
+        for part in &self.0 {
+            if let Part::Chain(branches) = part {
+                let around = cases;
+                for (_, lines) in branches {
+                    let inner = lines.cases(around, most);
+                    let says = |part: &Part| matches!(part, Part::Said(said) if !matches!(said, Said::Set(..)));
+                    cases += if inner > around || lines.0.iter().any(says) { inner } else { 0 };
+                }
+            }
+        }
+        *most = cases.max(*most);
+        for part in &self.0 {
+            if let Part::Block(_, lines) = part {
+                lines.cases(cases, most);
+            }
+        }
+        cases
+    }
+}
+
+/// Any lines in each other, against a model of the rule in a few lines.
+#[test]
+fn conditions_and_blocks_in_each_other_hold_as_the_rule_says() {
+    let application = Application::start();
+    let to = format!("http://{}", application.address);
+    let random = &mut Random(20_261_228);
+    let mut sites = Vec::new();
+    let mut config = String::new();
+    while sites.len() < 150 {
+        let lines = Lines::new(random, 0, false);
+        let mut most = 0;
+        lines.cases(1, &mut most);
+        if most > 256 {
+            continue;
+        }
+        let mut site = format!("s{}.test {{\nlisten 127.0.0.1:0\nrules off\nlog off\nset {{v0}} 0\nset {{v1}} 0\n", sites.len());
+        if !lines.has_app() {
+            writeln!(site, "app {to}/head/0{{uri}}").unwrap();
+        }
+        lines.write("", &to, &mut site);
+        site.push_str("}\n");
+        config.push_str(&site);
+        sites.push((lines, site, most));
+    }
+    let start = std::time::Instant::now();
+    let server = Server::with(&config, &[]);
+    println!("{} cases at most in a block, ready after {:?}", sites.iter().map(|(.., most)| most).max().unwrap(), start.elapsed());
+    let (mut stream, mut asked, mut refused) = (server.connect(), 0, 0);
+    let mut answers = BufReader::new(stream.try_clone().unwrap());
+    for (number, (lines, site, _)) in sites.iter().enumerate() {
+        let mut paths = Vec::new();
+        lines.paths(&[], &mut paths);
+        for path in paths {
+            let target: String = path.iter().map(|number| format!("/{number}")).collect::<String>() + "/x";
+            for queries in 0..1 << QUERIES {
+                let query: Vec<String> = (0..QUERIES).filter(|name| queries >> name & 1 == 1).map(|name| format!("q{name}=1")).collect();
+                let target = format!("{target}?{}", query.join("&"));
+                stream.write_all(format!("GET {target} HTTP/1.1\r\nHost: s{number}.test\r\n\r\n").as_bytes()).unwrap();
+                let (head, body) = next_head(&mut answers);
+                let mut holds = Holds::default();
+                lines.hold(&mut holds, queries, false, &path);
+                let is_in = holds.access.iter().find(|(_, is_visitor)| *is_visitor).is_none_or(|(lets_in, _)| *lets_in);
+                asked += 1;
+                if !is_in {
+                    refused += 1;
+                    assert!(head.starts_with("HTTP/1.1 403 "), "{target} is not for this visitor: {head}\n{site}");
+                    continue;
+                }
+                let one = |number: usize| if holds.headers[number] == 0 { Vec::new() } else { vec![holds.headers[number].to_string()] };
+                let more: Vec<String> = holds.more.iter().map(usize::to_string).collect();
+                let found = ["X-0", "X-1", "X-More"].map(|name| all(&head, name));
+                assert!(head.starts_with("HTTP/1.1 200 "), "{target}: {head}\n{site}");
+                assert_eq!(found, [&one(0)[..], &one(1), &more], "{target}\n{site}");
+                let first = format!("GET /head/{}{target} HTTP/1.1\r\n", holds.app);
+                assert!(body.starts_with(first.as_bytes()), "{target}: {}\n{site}", String::from_utf8_lossy(&body));
+            }
+        }
+    }
+    println!("{asked} requests, {refused} of them refused, after {:?}", start.elapsed());
+}

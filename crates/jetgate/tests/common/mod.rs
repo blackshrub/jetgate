@@ -41,6 +41,22 @@ pub fn body(size: usize) -> Vec<u8> {
     (0..size).map(|i| (i * 31 + (i >> 8) * 7 + (i >> 16) * 13 + size) as u8).collect()
 }
 
+/// Numbers that are the same in every run.
+pub struct Random(pub u64);
+
+impl Random {
+    pub fn below(&mut self, most: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 33) as usize % most
+    }
+
+    pub fn one<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.below(of.len())]
+    }
+}
+
 /// An application that keeps its connections open. The path says what it answers.
 pub struct Application {
     pub address: SocketAddr,

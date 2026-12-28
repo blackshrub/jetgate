@@ -2178,3 +2178,73 @@ jetgate.conf:34:1: there is a cluster already, and a server belongs to one only
 10 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== conditions that do not say what somebody has meant
+example.com {
+    files /var/www
+    else { respond 403 }
+    if {method} is POST or {method} is PUT { respond 403 }
+    if {method} is GET and POST { header X-A 1 }
+    if {cookie.a} is 1 {
+        /api/* app 127.0.0.1:3000
+        php unix:/run/php.sock
+    } else {cookie.b} is 1 {
+        header X-B 1
+    }
+}
+---
+jetgate.conf:3:5: there is no "if" right before this "else"
+  3 |     else { respond 403 }
+    |     ^^^^
+  Write it right behind the block of an "if": if {method} is POST { ... } else { ... }
+
+jetgate.conf:4:25: there is no "or" in a condition
+  4 |     if {method} is POST or {method} is PUT { respond 403 }
+    |                         ^^
+  Values stand behind each other, without a word between them: {method} is GET POST. For two conditions, write the second one behind the first: if ... { } else if ... { }
+
+jetgate.conf:5:28: "POST" is the same for all requests, so nothing is asked here
+  5 |     if {method} is GET and POST { header X-A 1 }
+    |                            ^^^^
+  Values stand behind each other, without a word between them: {method} is GET POST. What is asked for stands in braces, such as {path} or {header.x-name}.
+
+jetgate.conf:7:9: a condition cannot hold a block for a path
+  7 |         /api/* app 127.0.0.1:3000
+    |         ^^^^^^
+  Write the condition into the block of the path: /api/* { if {cookie.a} is 1 { ... } }
+
+jetgate.conf:8:9: "php" needs a block for its scripts, and a condition cannot hold one
+  8 |         php unix:/run/php.sock
+    |         ^^^
+  Write the condition into a block for the scripts: ~ \.php$ { php /run/php/php-fpm.sock  if ... { php unix:/run/php.sock } }
+
+jetgate.conf:9:12: only "if" and a condition may follow "else"
+  9 |     } else {cookie.b} is 1 {
+    |            ^^^^^^^^^^
+  Write this instead:
+    |     else if {cookie.b} is 1 {
+
+6 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== more conditions than a block can have
+example.com {
+    files /var/www
+    if {cookie.a} { header X-A 1 }
+    if {cookie.b} { header X-B 1 }
+    if {cookie.c} { header X-C 1 }
+    if {cookie.d} { header X-D 1 }
+    if {cookie.e} { header X-E 1 }
+    if {cookie.f} { header X-F 1 }
+    if {cookie.g} { header X-G 1 }
+    if {cookie.h} { header X-H 1 }
+    if {cookie.i} { header X-I 1 }
+}
+---
+jetgate.conf:11:5: with this condition, the block has more than 256 cases, because all that are met count together
+  11 |     if {cookie.i} { header X-I 1 }
+     |     ^^
+  Put conditions that exclude each other into one chain: if ... { } else if ... { } else { }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

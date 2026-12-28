@@ -1,9 +1,9 @@
 //! Reads whatever configuration somebody has, and tells them how it is.
 use crate::{
     apache, caddy, haproxy, load,
-    model::{Answer, App, Area, Config, Site, Speaks, To},
+    model::{Answer, App, Area, Config, Site, Speaks, Step, To},
     nginx,
-    tree::{self, Fix, Line, Problem, Sources},
+    tree::{self, At, Fix, Line, Problem, Sources},
     value::{NAMED_VALUES, VALUES},
 };
 use std::{
@@ -545,10 +545,16 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
     if !Arc::ptr_eq(area, &site.area) {
         line("block", format!("{}  ({})", area.title, checked.sources.place(area.at)));
     }
-    if !site.steps.is_empty() || !area.steps.is_empty() {
-        line("steps", format!("{} before that", count(site.steps.len() + area.steps.len(), "step")));
+    let steps = || site.steps.iter().chain(&area.steps);
+    let always = steps().filter(|step| !matches!(step, Step::If(_))).count();
+    if always > 0 {
+        line("steps", format!("{} before that", count(always, "step")));
     }
     line("answer", describe(config, area));
+    // Whoever meets one of these may get something else.
+    for (word, text) in steps().flat_map(conditions).map(|at| condition(&checked.sources, at)) {
+        line(word, text);
+    }
     let settings = &area.settings;
     let set = settings.rules.and_then(|number| config.rules.get(number));
     let rules = match set {
@@ -578,6 +584,21 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
         line("cache", config.caches.get(store).map_or(String::new(), |store| store.name.clone()));
     }
     Ok(out)
+}
+
+/// Where the conditions of a step stand, also those in others.
+fn conditions(step: &Step) -> Vec<At> {
+    let Step::If(branches) = step else { return Vec::new() };
+    branches.iter().flat_map(|branch| std::iter::once(branch.at).chain(branch.steps.iter().flat_map(conditions))).collect()
+}
+
+/// A condition as somebody has written it: its first word, and the rest with its place.
+fn condition(sources: &Sources, at: At) -> (&'static str, String) {
+    let line = sources.text(at.file).lines().nth((at.line as usize).saturating_sub(1)).unwrap_or_default();
+    let line = line.trim().trim_start_matches(['}', ' ']).trim_end_matches(['{', ' ']);
+    let (word, rest) = ["if", "else"].iter().find_map(|word| Some((*word, line.strip_prefix(word)?))).unwrap_or(("if", line));
+    let text: String = rest.trim().chars().take(100).collect();
+    (word, format!("{text}  ({})", sources.place(at)).trim_start().to_owned())
 }
 
 /// What happens to a connection that is sent on.

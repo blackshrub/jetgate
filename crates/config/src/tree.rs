@@ -419,14 +419,21 @@ fn write_lines(lines: &[Line], depth: usize, out: &mut String) {
     for (number, line) in lines.iter().enumerate() {
         // Air around blocks, and before a remark.
         let before = number.checked_sub(1).map(|n| &lines[n]);
-        if before.is_some_and(|before| before.block.is_some() || line.block.is_some() || !line.remarks.is_empty()) {
+        let indent = "    ".repeat(depth);
+        // `else` stands behind the brace that ends the block before it.
+        let goes_on = line.name() == "else" && line.remarks.is_empty() && before.is_some_and(|before| before.block.is_some());
+        if goes_on {
+            out.pop();
+            out.push(' ');
+        } else if before.is_some_and(|before| before.block.is_some() || line.block.is_some() || !line.remarks.is_empty()) {
             out.push('\n');
         }
-        let indent = "    ".repeat(depth);
         for remark in &line.remarks {
             let _ = writeln!(out, "{}", format!("{indent}# {remark}").trim_end());
         }
-        out.push_str(&indent);
+        if !goes_on {
+            out.push_str(&indent);
+        }
         for (n, word) in line.words.iter().enumerate() {
             if n > 0 {
                 out.push(' ');
@@ -448,9 +455,14 @@ fn write_lines(lines: &[Line], depth: usize, out: &mut String) {
     }
 }
 
+/// A value in a condition. One that would be a word of the condition itself gets quotes.
+pub(crate) fn as_value(word: Word) -> Word {
+    Word { quoted: word.quoted || matches!(&*word.text, "and" | "not" | "or"), ..word }
+}
+
 /// Whether this is a value that would be a word of the language, or a pattern, without its quotes.
 pub(crate) fn is_told_apart(word: &Word) -> bool {
-    let words = ["default", "else", "none", "off", "ok", "on", "renew", "update", "watch", "with"];
+    let words = ["and", "default", "else", "none", "not", "off", "ok", "on", "or", "renew", "update", "watch", "with"];
     word.quoted && (words.contains(&&*word.text) || word.text.starts_with(['~', '=']))
 }
 

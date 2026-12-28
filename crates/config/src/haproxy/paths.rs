@@ -2,7 +2,7 @@
 //! frontend, so that all that follows sees the new path, then those of the backend that was chosen.
 use super::{
     answers::text,
-    conditions::{Reader, UNREACHED, nested},
+    conditions::{Reader, UNREACHED, under},
     is_in,
     sites::Part,
 };
@@ -25,9 +25,6 @@ pub(super) const FIRST: &str = "Put this line before the one that changes the pa
 const ALL: &str = "HAProxy leaves requests over HTTP/2 as they are here, because their address begins with https://, and jetgate \
                    changes them as well";
 const SLASH: &str = "An application gets / in place of %2F, because the signs of a path are read before it changes";
-/// The value that says which backend was chosen.
-pub(super) const BACKEND: &str = "{backend}";
-
 /// What the backends of a frontend change in the path.
 pub(super) struct Moves {
     /// The backend that gets what no condition takes.
@@ -49,11 +46,6 @@ pub(super) fn asks_for_path(fetch: &str) -> bool {
 /// Does a text of ours have something in it that such a line changes? {uri} always is what the visitor sent.
 pub(super) fn has_path(text: &str) -> bool {
     text.contains("{path}") || text.contains("{query")
-}
-
-/// The line that says which backend was chosen.
-pub(super) fn chosen_is(from: &Word, name: &str) -> Line {
-    Line { words: ["set", BACKEND, name].map(|text| word(from, text)).to_vec(), ..Line::default() }
 }
 
 /// A text for "replace-path" with our names for the parts that the pattern finds, if no other sign has a backslash.
@@ -104,7 +96,7 @@ impl<'s, 'a> Reader<'s, 'a> {
                 if count == 4 || has_path(&new[1].text) {
                     self.sites.note(line.at(), SLASH, &text(line));
                 }
-                self.sets.extend(nested(&words[0], &tests, vec![make(line, "rewrite", new)]));
+                self.sets.extend(under(&words[0], &tests, vec![make(line, "rewrite", new)]));
                 self.forget();
                 self.is_moved = true;
             }

@@ -3,14 +3,14 @@ use super::{
     answers::Answer,
     headers::{Change, Values, header_of},
     is_in,
-    paths::{BACKEND, FIRST, Moves, asks_for_path, chosen_is, has_path},
+    paths::{FIRST, Moves, asks_for_path, has_path},
     sites::{Part, Sites},
 };
 use crate::{
     load,
     nginx::word,
     pattern::Pattern,
-    tree::{At, Line, Word},
+    tree::{At, Line, Word, as_value},
 };
 use std::{fs, iter, mem, path::Path};
 
@@ -37,8 +37,6 @@ const CRITERIA: &str = "A condition can ask for path, hdr, method, ssl_fc, url_p
 const EACH: &str = "Write one line for each name: use_backend shop if { hdr(host) -i shop.example.com }";
 pub(super) const UNREACHED: &str = "No request comes as far as these lines";
 const UNASKED: &str = "No line asks for these conditions";
-const ORDER: &str = "The last condition that holds decides. In HAProxy the first one did, so their order is reversed.";
-
 /// One question about a request.
 #[derive(Clone, PartialEq)]
 pub(super) struct Test {
@@ -107,21 +105,31 @@ impl Test {
     }
 
     fn words(&self, from: &Word) -> Vec<Word> {
-        let mut out = vec![self.value.clone()];
+        let own = |text: &str| word(from, text);
+        let mut out = vec![own(&self.value)];
         match &self.asks {
-            Asks::Anything | Asks::From(_) if self.is_not => out.insert(0, "not".to_owned()),
+            Asks::Anything | Asks::From(_) if self.is_not => out.insert(0, own("not")),
             Asks::Anything | Asks::From(_) => {}
             Asks::Is(texts) => {
-                out.push("is".to_owned());
-                out.extend(self.is_not.then(|| "not".to_owned()));
-                out.extend(texts.iter().cloned());
+                out.push(own("is"));
+                out.extend(self.is_not.then(|| own("not")));
+                out.extend(texts.iter().map(|text| as_value(own(text))));
             }
             Asks::Fits(patterns, any_case) => {
-                out.push(format!("{}~{}", if self.is_not { "!" } else { "" }, if *any_case { "*" } else { "" }));
-                out.push(patterns.join("|"));
+                out.push(own(&format!("{}~{}", if self.is_not { "!" } else { "" }, if *any_case { "*" } else { "" })));
+                out.push(as_value(own(&patterns.join("|"))));
             }
         }
-        out.into_iter().map(|text| word(from, text)).collect()
+        out
+    }
+
+    /// The words of a line that asks for all of these.
+    fn all(from: &Word, first: &str, tests: &[Self]) -> Vec<Word> {
+        let each = tests.iter().enumerate().flat_map(|(at, test)| {
+            let and = (at > 0).then(|| word(from, "and"));
+            and.into_iter().chain(test.words(from))
+        });
+        first.split(' ').map(|text| word(from, text)).chain(each).collect()
     }
 }
 
@@ -184,12 +192,12 @@ fn merge(groups: Groups) -> Groups {
     out
 }
 
-/// "And" is a condition inside another one.
-pub(super) fn nested(from: &Word, tests: &[Test], lines: Vec<Line>) -> Vec<Line> {
-    tests.iter().rev().fold(lines, |lines, test| {
-        let words = iter::once(word(from, "if")).chain(test.words(from)).collect();
-        vec![Line { words, block: Some(lines), ..Line::default() }]
-    })
+/// Lines that count only if all of these hold.
+pub(super) fn under(from: &Word, tests: &[Test], lines: Vec<Line>) -> Vec<Line> {
+    if tests.is_empty() {
+        return lines;
+    }
+    vec![Line { words: Test::all(from, "if", tests), block: Some(lines), ..Line::default() }]
 }
 
 /// The first name of this kind that is still free, with only those signs that our language allows.
@@ -408,7 +416,7 @@ impl Reader<'_, '_> {
         }
         let value = self.free(kind, name);
         let set = Line { words: ["set", &value, "1"].map(|text| word(from, text)).to_vec(), ..Line::default() };
-        self.sets.extend(groups.iter().flat_map(|tests| nested(from, tests, vec![set.clone()])));
+        self.sets.extend(groups.iter().flat_map(|tests| under(from, tests, vec![set.clone()])));
         self.made.push((groups.to_vec(), value.clone()));
         Test::new(value, Asks::Anything)
     }
@@ -647,15 +655,17 @@ impl<'a> Sites<'a> {
         answers: Vec<Answer>,
         moves: Moves,
     ) -> Vec<Line> {
-        let is_asked = !moves.steps.is_empty() && !choices.is_empty();
         let mut lines = lines.into_iter();
         let mut site = if alone.is_none() { lines.next() } else { lines.as_slice().first().cloned() }.unwrap_or_default();
         if let Some(line) = alone {
             site.retain(|line| !line.name().starts_with("app") && line.name() != "header");
             site.insert(0, line);
         }
+        let steps_of =
+            |name: &str| moves.steps.iter().filter(|(to, _)| to == name).flat_map(|(_, steps)| steps.clone()).collect::<Vec<_>>();
+        // The first condition that is met decides, here as in HAProxy.
         let mut ifs = Vec::new();
-        for (choice, lines) in choices.iter().zip(lines).rev() {
+        for (choice, lines) in choices.iter().zip(lines) {
             let trust = |lines: &[Line]| lines.iter().filter(|line| line.name() == "trust").map(text).collect::<Vec<_>>();
             if trust(&lines) != trust(&site) {
                 let what = "Write the same line into the frontend, and take it out of the backends.";
@@ -678,9 +688,6 @@ impl<'a> Sites<'a> {
                 let words = ["header", "none"].map(|text| word(&choice.line.words[0], text)).to_vec();
                 own.insert(at, Line { words, ..Line::default() });
             }
-            if is_asked {
-                own.insert(0, chosen_is(&choice.line.words[0], choice.to.name()));
-            }
             if is_anew {
                 let at = own.iter().position(|line| line.name() == "app-header").unwrap_or(own.len());
                 let words = ["app-header", "default"].map(|text| word(&choice.line.words[0], text)).to_vec();
@@ -701,26 +708,28 @@ impl<'a> Sites<'a> {
                     own.push(Line { words, ..Line::default() });
                 }
             }
-            ifs.extend(nested(&choice.line.words[0], &choice.tests, own));
+            own.extend(steps_of(choice.to.name()));
+            let from = &choice.line.words[0];
+            match (&choice.tests[..], ifs.is_empty()) {
+                ([], true) => ifs = own,
+                ([], false) => ifs.push(Line { words: vec![word(from, "else")], block: Some(own), ..Line::default() }),
+                (tests, true) => ifs = under(from, tests, own),
+                (tests, false) => ifs.push(Line { words: Test::all(from, "else if", tests), block: Some(own), ..Line::default() }),
+            }
         }
-        if let [first, _, ..] = &mut ifs[..] {
-            first.remarks.push(ORDER.to_owned());
+        // What no condition takes. Without one, all of it.
+        if let Some(steps) = moves.usual.map(|name| steps_of(&name)).filter(|steps| !steps.is_empty()) {
+            match ifs.is_empty() {
+                true => ifs = steps,
+                false => ifs.push(Line { words: vec![word(&steps[0].words[0], "else")], block: Some(steps), ..Line::default() }),
+            }
         }
         site.extend(sets);
         // The first answer that holds ends the steps, here as in HAProxy, before a backend is chosen.
         for Answer { tests, line } in answers {
-            site.extend(nested(&line.words[0].clone(), &tests, vec![line]));
-        }
-        if let (true, Some(name), [first, ..]) = (is_asked, moves.usual, choices) {
-            site.push(chosen_is(&first.line.words[0], &name));
+            site.extend(under(&line.words[0].clone(), &tests, vec![line]));
         }
         site.extend(ifs);
-        // Another choice may still win, so the path changes behind all of them.
-        for (name, steps) in moves.steps {
-            let from = steps[0].words[0].clone();
-            let tests = if is_asked { vec![Test::new(BACKEND, Asks::Is(vec![name]))] } else { Vec::new() };
-            site.extend(nested(&from, &tests, steps));
-        }
         site
     }
 }

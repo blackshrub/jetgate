@@ -104,8 +104,12 @@ pub struct Known<'s> {
     pub visitor: &'s Visitor,
     pub site: &'s Site,
     pub area: &'s Area,
-    /// Takes the place of the block once a condition holds.
-    pub instead: Option<&'s Area>,
+    /// Which case of the block holds, by the conditions that were met so far.
+    pub case: usize,
+    /// The same for the site, whose conditions count in all its blocks.
+    pub site_case: usize,
+    /// Whom `client` was believed from, as a number of `Ready`.
+    pub trust: usize,
     /// The head as it came, with the empty line at its end, and where its lines are.
     pub head: Bytes,
     places: Places,
@@ -312,6 +316,8 @@ pub fn host(name: &[u8]) -> Vec<u8> {
 /// What a request that goes out beside another one knows from it.
 pub struct Carried {
     client: SocketAddr,
+    trust: usize,
+    site_case: usize,
     began: u64,
     id: u128,
     slots: Vec<Slot>,
@@ -328,6 +334,8 @@ impl<'s> Known<'s> {
     pub fn carried(&self) -> Carried {
         Carried {
             client: self.client,
+            trust: self.trust,
+            site_case: self.site_case,
             began: self.began,
             id: self.id(),
             slots: self.slots.clone(),
@@ -343,6 +351,7 @@ impl<'s> Known<'s> {
     /// Makes this the request that goes out beside another one.
     pub fn carry_on(&mut self, from: Carried) {
         (self.is_beside, self.is_inside) = (true, true);
+        (self.trust, self.site_case) = (from.trust, from.site_case);
         (self.client, self.began, self.slots, self.user) = (from.client, from.began, from.slots, from.user);
         (self.path, self.query, self.is_rewritten, self.is_final) = (from.path, from.query, from.is_rewritten, from.is_final);
         self.signed_in = from.signed_in;
@@ -363,7 +372,9 @@ impl<'s> Known<'s> {
             visitor,
             site,
             area: &site.area,
-            instead: None,
+            case: 0,
+            site_case: 0,
+            trust: setup.ready(&site.area).trust,
             head,
             places: Places::nothing(4),
             names: 0,
@@ -716,7 +727,7 @@ impl<'s> Known<'s> {
 
     /// The first part of every path of this block, for which its rule about links does not count.
     pub fn links_from(&self, area: &Area) -> Vec<u8> {
-        let Settings { links_from, root, .. } = &area.settings;
+        let Settings { links_from, root, .. } = &*area.settings;
         let mut from = Vec::new();
         match (links_from, root) {
             (Some(text), _) => self.fill(text, &mut from),

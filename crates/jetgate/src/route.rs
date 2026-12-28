@@ -76,7 +76,7 @@ enum Turn<'s> {
 /// `https` is the port to which everybody is sent.
 pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> {
     let site = known.site;
-    believe(known, &site.area.settings);
+    believe(known, &site.area);
     if !site.patterns.is_empty() {
         let mut host = Vec::new();
         known.value(&Value::Host, &mut host);
@@ -101,14 +101,17 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
     if moved.is_none() && signin::is_leaving(known) {
         return Some(Next::Out);
     }
-    let found = if let Turn::Done(next) = steps(known, &site.steps) { Some(next) } else { find(known) };
+    let turn = steps(known, &site.area, &site.steps);
+    known.site_case = known.case;
+    let found = if let Turn::Done(next) = turn { Some(next) } else { find(known) };
     // Whoever may take pages out needs no TLS for it.
     if known.purge.is_some() { found } else { moved.or(found) }
 }
 
 /// Believes those in front of this server about the address of the visitor. The nearest one that is not trusted is the visitor.
-fn believe(known: &mut Known, settings: &Settings) {
-    known.client = known.visitor.origin(settings);
+fn believe(known: &mut Known, area: &Area) {
+    let settings = &area.settings;
+    (known.client, known.trust) = (known.visitor.origin(settings), known.setup.ready(area).trust);
     let Some(name) = settings.trust_header.as_deref().filter(|_| !settings.trust.is_empty()) else { return };
     let is_trusted = |address: IpAddr| settings.trust.iter().any(|net| net.holds(address));
     let lines: Vec<&[u8]> = known.header(name.as_bytes()).collect();
@@ -144,9 +147,6 @@ fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             let path = known.path().to_vec();
             patterns.into_iter().for_each(|pattern| _ = known.fits(pattern, &path, true));
         }
-        if let Some(instead) = known.instead.filter(|_| known.area.number == site.area.number) {
-            known.area = instead;
-        }
         match enter(known) {
             Turn::Again => {}
             Turn::Done(next) => return Some(next),
@@ -155,33 +155,35 @@ fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     }
 }
 
-/// Does the steps of a block.
+/// Does the steps of the block that was found.
 fn enter<'s>(known: &mut Known<'s>) -> Turn<'s> {
-    let area = known.area;
-    if known.setup.ready(area).trusts_others {
-        believe(known, &area.settings);
+    let block = known.area;
+    // With nginx, nothing in a condition of the site reaches a block.
+    let is_apart = block.settings.like_nginx && block.number != known.site.area.number;
+    stand(known, block, if is_apart { 0 } else { known.site_case });
+    steps(known, block, &block.steps)
+}
+
+/// Has a block answer as it is in one of its cases.
+fn stand<'s>(known: &mut Known<'s>, block: &'s Area, case: usize) {
+    (known.area, known.case) = (block.in_case(case), case);
+    // It may trust others than the one before.
+    if known.setup.ready(known.area).trust != known.trust {
+        believe(known, known.area);
     }
-    if area.steps.is_empty() {
-        return Turn::GoOn;
-    }
-    let turn = steps(known, &area.steps);
-    if let Some(instead) = known.instead.take() {
-        known.area = instead;
-    }
-    turn
 }
 
 /// Does the steps in their order. A change of the path counts behind all of them.
-fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
+fn steps<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step]) -> Turn<'s> {
     let mut changed = false;
-    match in_order(known, all, &mut changed) {
+    match in_order(known, block, all, &mut changed) {
         Turn::GoOn if changed => Turn::Again,
         turn => turn,
     }
 }
 
 /// The same, also for those inside a condition, behind which the others go on.
-fn in_order<'s>(known: &mut Known<'s>, all: &'s [Step], changed: &mut bool) -> Turn<'s> {
+fn in_order<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step], changed: &mut bool) -> Turn<'s> {
     for step in all {
         match step {
             Step::Set(slot, text) => known.set_to(*slot, text),
@@ -225,14 +227,14 @@ fn in_order<'s>(known: &mut Known<'s>, all: &'s [Step], changed: &mut bool) -> T
                     _ => *changed = true,
                 }
             }
-            Step::If(condition) => {
-                if !holds(known, &condition.test) {
+            Step::If(branches) => {
+                let Some(branch) = branches.iter().find(|branch| branch.test.as_ref().is_none_or(|test| holds(known, test))) else {
                     continue;
+                };
+                if let Some(case) = branch.case {
+                    stand(known, block, if block.settings.like_nginx { case } else { known.case + case });
                 }
-                if let Some(area) = &condition.area {
-                    known.instead = Some(area);
-                }
-                match in_order(known, &condition.steps, changed) {
+                match in_order(known, block, &branch.steps, changed) {
                     Turn::GoOn => {}
                     turn => return turn,
                 }
@@ -255,6 +257,7 @@ fn holds(known: &mut Known, test: &Test) -> bool {
             let (value, is_path) = (known.filled(text), known.is_path(text));
             known.fits(pattern, &value, is_path)
         }
+        Test::Fits(text, pattern) => pattern.is_match(&known.filled(text)),
         Test::Exists(text, kind) => {
             let entry = known.look(known.area, &known.filled(text));
             match (&entry.what, kind) {
@@ -265,6 +268,7 @@ fn holds(known: &mut Known, test: &Test) -> bool {
             }
         }
         Test::Not(test) => !holds(known, test),
+        Test::All(tests) => tests.iter().all(|test| holds(known, test)),
     }
 }
 
@@ -598,7 +602,7 @@ fn folder<'s>(known: &mut Known<'s>, mut path: Vec<u8>) -> Option<Next<'s>> {
         let place = known.file(&path)?;
         return Some(Next::List(path, place));
     };
-    if known.site.find(&new).number == known.area.number || file.is_none() && known.turns == TURNS {
+    if known.site.find(&new).number == known.area.block || file.is_none() && known.turns == TURNS {
         known.find_at(new);
         return file.map(Next::File);
     }
@@ -671,7 +675,7 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
     let Some(page) = settings.errors.iter().find(|page| page.statuses.contains(&status)) else {
         // A folder may have a page of its own for it, as `404.html`.
         let path = format!("/{status}.html");
-        let file = [known.area, &known.site.area].into_iter().find_map(|area| {
+        let file = [known.area, known.site.area.in_case(known.site_case)].into_iter().find_map(|area| {
             let found = known.look(area, &known.inside(area, path.as_bytes())?);
             found.file().is_some().then_some(found)
         })?;

@@ -16,7 +16,7 @@ use std::slice;
 const LONGEST: usize = 16 * 1024;
 
 /// What a token has to say besides being signed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Wanted {
     /// Seconds by which the clock of whoever made the token may differ from ours.
     pub leeway: u64,

@@ -60,7 +60,8 @@ pub async fn of(known: &Known<'_>, path: Vec<u8>, place: Vec<u8>) -> Result<Made
     };
     let is_json = settings.list == List::Json || wants_json();
     let (links, from) = (settings.links, known.links_from(known.area));
-    let (number, given, client, is_like_nginx) = (known.area.number, demands(settings), known.client.ip(), settings.like_nginx);
+    let (number, given, client, is_like_nginx) = (known.area.block, demands(settings), known.client.ip(), settings.like_nginx);
+    let case = known.site_case;
     let held = known.setup.live.clone();
     let site = held.config.sites.iter().position(|site| ptr::eq(site, known.site)).ok_or(500_u16)?;
     let shown = String::from_utf8_lossy(&place).into_owned();
@@ -73,7 +74,7 @@ pub async fn of(known: &Known<'_>, path: Vec<u8>, place: Vec<u8>) -> Result<Made
         let is_open = |name: &[u8], is_folder: bool| {
             let end: &[u8] = if is_folder { b"/" } else { b"" };
             let block = held.config.sites[site].find(&[&path[..], name, end].concat());
-            is_like_nginx || block.number == number || lets_in(&block.settings, client, given)
+            is_like_nginx || block.number == number || lets_in(&block.in_case(case).settings, client, given)
         };
         let answer = read(&place, rule, is_open).map(|(things, is_cut)| match is_json {
             true => Made { kind: b"application/json", text: json(&things), is_cut },

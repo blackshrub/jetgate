@@ -25,7 +25,7 @@ use crate::{
 };
 use cache::{Near, Store};
 use config::{
-    model::{self, Address, Answer, Area, Change, Config, Expires, Hosts, IN_MEMORY, Otherwise, RuleSet, Settings, Site, Step, Times},
+    model::{self, Address, Answer, Area, Change, Config, Expires, Fcgi, Hosts, IN_MEMORY, Otherwise, RuleSet, Settings, Site, Times},
     tree::At,
     value::{Piece, Text, Value},
 };
@@ -44,6 +44,7 @@ use std::{
     fmt::Write,
     fs::File,
     net::SocketAddr,
+    ops::Deref,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, LazyLock},
@@ -101,6 +102,29 @@ struct Judge {
 /// What can be worked out once for a block.
 #[derive(Default)]
 pub struct Ready {
+    /// Blocks with the same settings share this.
+    lines: Arc<Lines>,
+    /// Who is believed about the address of a visitor. Blocks with the same number believe the same.
+    pub trust: usize,
+    /// The configuration names a path whose name begins with a dot, so it is there to be seen.
+    pub shows_hidden: bool,
+    /// How answers get smaller.
+    pub smaller: Option<Smaller>,
+    /// Which of the names in the numbers belongs to the site whose main block this is.
+    counted: Option<usize>,
+}
+
+impl Deref for Ready {
+    type Target = Lines;
+
+    fn deref(&self) -> &Lines {
+        &self.lines
+    }
+}
+
+/// What the settings of a block say about the heads of requests and answers.
+#[derive(Default)]
+pub struct Lines {
     /// Lines for all answers, and lines for good ones only.
     pub every: Vec<u8>,
     pub good: Vec<u8>,
@@ -117,10 +141,6 @@ pub struct Ready {
     /// Somebody wants to know the header lines of the answer afterwards, or those of the application's.
     pub wants_answer: bool,
     pub wants_reply: bool,
-    /// Others are believed about the address of a visitor than in the rest of the site.
-    pub trusts_others: bool,
-    /// The configuration names a path whose name begins with a dot, so it is there to be seen.
-    pub shows_hidden: bool,
     /// What is dropped from an answer if the visitor has it already.
     pub dropped_if_known: Dropped,
     /// The number of the store for the answers of the application, and how they are kept there.
@@ -129,10 +149,9 @@ pub struct Ready {
     pub replaced_for_all: Names,
     /// One of these says before anybody is asked that the answer will not be kept.
     pub left_out: Vec<Text>,
-    /// How answers get smaller, and what is dropped from the head of one that does.
-    pub smaller: Option<Smaller>,
     /// The pages that are kept may be different for each visitor.
     pub keeps_personal: bool,
+    /// What is dropped from the head of an answer that gets smaller.
     pub dropped_if_smaller: Dropped,
     /// The same for an answer in which texts are replaced: nothing that was said about its bytes is true any more.
     pub dropped_if_changed: Dropped,
@@ -140,8 +159,6 @@ pub struct Ready {
     pub tells_vary: [bool; 2],
     /// What a script is told, if there is one.
     pub params: Vec<Param>,
-    /// Which of the names in the numbers belongs to the site whose main block this is.
-    counted: Option<usize>,
 }
 
 const CODINGS: &str = "accept-encoding";
@@ -210,14 +227,11 @@ fn keeping(cache: &model::Cache, one_coding: bool) -> Option<(usize, Arc<cache::
     Some((cache.store?, Arc::new(settings)))
 }
 
-impl Ready {
-    fn new(area: &Area, site: &Site, config: &Config, firewalls: &[Arc<Judge>], smaller: Option<Smaller>) -> Self {
-        let mut ready = Self { smaller, ..Self::default() };
+impl Lines {
+    /// `of_logins` are the headers of the site that say who is logged in, and `gets_smaller` says whether any answer does.
+    fn new(area: &Area, site: &Site, of_logins: &[&str], config: &Config, firewalls: &[Arc<Judge>], gets_smaller: bool) -> Self {
+        let mut ready = Self::default();
         let settings = &area.settings;
-        let of_site = &site.area.settings;
-        let trusted = |settings: &'_ Settings| (settings.trust.clone(), settings.trust_header.clone(), settings.trust_front.clone());
-        ready.trusts_others = trusted(settings) != trusted(of_site);
-        ready.shows_hidden = area.title.contains("/.") || area.title.contains("/\\.");
         for line in &settings.headers {
             match &line.change {
                 Change::Add(text) => _ = text.as_fixed().map(|value| ready.dropped.add_same(&line.name, value, line.always)),
@@ -274,18 +288,14 @@ impl Ready {
             }
         }
         // An application believes these headers, so nobody brings one along, also where no login stands in front of it.
-        for (name, text) in site.areas().into_iter().flat_map(|area| &area.settings.app_headers) {
-            if text.iter().flat_map(Text::values).any(|value| is_of_login(value, &config.maps, 4)) {
-                ready.replaced.add(name);
-            }
-        }
+        of_logins.iter().for_each(|name| ready.replaced.add(name));
         let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
         let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
         ready.wants_answer = later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
         // A page for everybody is asked for as it is, and gets smaller here. The rules cannot read an answer that is compressed either,
         // and nothing can be replaced in it.
         let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
-        if settings.cache.store.is_some() && ready.smaller.is_some() || is_read || !settings.replace.is_empty() {
+        if settings.cache.store.is_some() && gets_smaller || is_read || !settings.replace.is_empty() {
             ready.replaced.add(CODINGS);
         }
         let is_told = |(name, _): &(String, Text)| name.eq_ignore_ascii_case(CODINGS);
@@ -301,6 +311,17 @@ impl Ready {
         CONDITIONS.iter().chain(&MISLEADING).for_each(|name| ready.replaced_for_all.add(name));
         ready
     }
+}
+
+/// The headers that say to an application who is logged in, wherever they are in a site.
+fn of_logins<'c>(site: &'c Site, config: &Config) -> Vec<&'c str> {
+    let mut names = Vec::new();
+    for (name, text) in site.areas().into_iter().flat_map(|area| &area.settings.app_headers) {
+        if !names.contains(&&**name) && text.iter().flat_map(Text::values).any(|value| is_of_login(value, &config.maps, 4)) {
+            names.push(name);
+        }
+    }
+    names
 }
 
 /// What a block answers, and what it does if a file is not there.
@@ -430,24 +451,7 @@ fn judges(sets: &[RuleSet], base: &Path, place: &dyn Fn(At) -> String, known: &[
 
 /// All blocks of a configuration, with their sites.
 pub fn blocks(config: &Config) -> Vec<(&Site, &Area)> {
-    // Those that take the place of a block are in no list.
-    fn inner<'c>(steps: &'c [Step], site: &'c Site, all: &mut Vec<(&'c Site, &'c Area)>) {
-        for step in steps {
-            if let Step::If(condition) = step {
-                all.extend(condition.area.iter().map(|area| (site, &**area)));
-                inner(&condition.steps, site, all);
-            }
-        }
-    }
-    let mut all = Vec::new();
-    for site in &config.sites {
-        inner(&site.steps, site, &mut all);
-        for area in site.areas() {
-            all.push((site, area));
-            inner(&area.steps, site, &mut all);
-        }
-    }
-    all
+    config.sites.iter().flat_map(|site| site.areas().into_iter().map(move |area| (site, &**area))).collect()
 }
 
 /// What is said about a block in the configuration, and how often that was so before it.
@@ -489,11 +493,30 @@ impl Live {
         let known: HashMap<Title, &Area> =
             before.iter().flat_map(|before| titled(&before.config)).map(|(title, _, area)| (title, area)).collect();
         let mut ready: Vec<Ready> = (0..config.areas).map(|_| Ready::default()).collect();
+        let mut trusted = HashMap::new();
+        let mut by_site: HashMap<usize, Vec<&str>> = HashMap::new();
+        let mut shared: HashMap<_, Vec<(Option<&Fcgi>, Arc<Lines>)>> = HashMap::new();
         for (title, site, area) in titled(&config) {
             let same = known.get(&title).filter(|old| old.settings.compress == area.settings.compress);
             let same = before.zip(same).and_then(|(before, old)| before.ready[old.number].smaller.as_ref());
+            // The pages of a block are alike in all its cases, and it comes before them.
+            let same = if area.block == area.number { same } else { ready[area.block].smaller.as_ref() };
             let smaller = Smaller::new(&area.settings.compress, &learner, same);
-            ready[area.number] = Ready::new(area, site, &config, &firewalls, smaller);
+            let Settings { trust, trust_header, trust_front, .. } = &*area.settings;
+            let next = trusted.len();
+            let trust = *trusted.entry((trust, trust_header, trust_front)).or_insert(next);
+            let of_logins = by_site.entry(site.area.number).or_insert_with(|| of_logins(site, &config));
+            let alike = shared.entry((site.area.number, Arc::as_ptr(&area.settings))).or_default();
+            let lines = match alike.iter().find(|(fcgi, _)| *fcgi == area.fcgi()) {
+                Some((_, lines)) => lines.clone(),
+                None => {
+                    let lines = Arc::new(Lines::new(area, site, of_logins, &config, &firewalls, smaller.is_some()));
+                    alike.push((area.fcgi(), lines.clone()));
+                    lines
+                }
+            };
+            let shows_hidden = area.title.contains("/.") || area.title.contains("/\\.");
+            ready[area.number] = Ready { lines, trust, shows_hidden, smaller, counted: None };
         }
         let mut names = Vec::new();
         if blocks(&config).iter().flat_map(|(_, area)| answers(area)).any(|answer| matches!(answer, Answer::Metrics { .. })) {

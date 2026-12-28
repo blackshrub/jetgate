@@ -2,7 +2,7 @@
 //! those of the backend, each in their order.
 use super::{
     answers::text,
-    conditions::{Reader, Test, UNREACHED, is_name, nested},
+    conditions::{Reader, Test, UNREACHED, is_name, under},
     is_in,
     lists::CONNECTIONS,
     paths::{has_path, is_move},
@@ -228,7 +228,7 @@ impl<'s, 'a> Reader<'s, 'a> {
         }
         let value = self.free("to", name);
         let set = |text: &str| Line { words: ["set", &value, text].map(|text| word(from, text)).to_vec(), ..Line::default() };
-        self.sets.extend(values.iter().flat_map(|(tests, text)| nested(from, tests, vec![set(text)])));
+        self.sets.extend(values.iter().flat_map(|(tests, text)| under(from, tests, vec![set(text)])));
         self.values.push((values, value.clone()));
         value
     }

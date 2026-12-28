@@ -1,7 +1,7 @@
 //! What a frontend of HAProxy answers by itself. HAProxy asks for it before it chooses a backend, in this order:
 //! "monitor-uri", all lines "http-request", all lines "redirect".
 use super::{
-    conditions::{Reader, Test, UNREACHED, nested, ours, parted},
+    conditions::{Reader, Test, UNREACHED, ours, parted, under},
     is_in,
     lists::LINES,
     paths::{FIRST, asks_for_path, is_move},
@@ -128,7 +128,7 @@ impl Reader<'_, '_> {
         let (asked, always): (Vec<_>, _) = mem::take(answers).into_iter().partition(|answer| !answer.tests.is_empty());
         *answers = always;
         for Answer { tests, line } in asked {
-            self.sets.extend(nested(&line.words[0].clone(), &tests, vec![line]));
+            self.sets.extend(under(&line.words[0].clone(), &tests, vec![line]));
         }
     }
 

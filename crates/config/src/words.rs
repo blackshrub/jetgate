@@ -267,7 +267,18 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     // Steps.
     ("set", Anywhere, "set {name} {header.x-name}", "Gives a name to a value."),
     ("rewrite", Anywhere, "rewrite ^/old/(.*)$ /new/{1}", "Changes the path."),
-    ("if", Anywhere, "if {method} is POST { respond 405 }", "Does this only for some requests."),
+    (
+        "if",
+        Anywhere,
+        "if {method} is POST { respond 405 }\nif {host} is a.example.com and {scheme} is http { header X-Old 1 }",
+        "Does this only for some requests.",
+    ),
+    (
+        "else",
+        Anywhere,
+        "else { respond 405 }\nelse if {cookie.beta} is 1 { app 127.0.0.1:3001 }",
+        "Does this if the condition of the \"if\" before it was not met.",
+    ),
     ("break", Anywhere, "break", "Leaves out the steps that follow."),
     // A site.
     (

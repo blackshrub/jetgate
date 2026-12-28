@@ -3,7 +3,7 @@ use crate::{
     glob,
     load::{self, is_public},
     model::REQUEST_HEAD,
-    tree::{At, Ends, Fix, Line, Problem, Sources, Word, nearest, sorted},
+    tree::{At, Ends, Fix, Line, Problem, Sources, Word, as_value, nearest, sorted},
     types,
     value::VALUES,
 };
@@ -886,6 +886,45 @@ const SET_HEADERS: [&str; 2] = ["proxy_set_header", "grpc_set_header"];
 /// What `daemon on` asks for, and what happens instead.
 pub const STAYS: &str = "\"daemon on\" counts only if jetgate is called by the name nginx, angie or openresty. Otherwise it stays in the foreground: \
 in a service of systemd, write Type=notify";
+
+/// A pattern whose groups keep nothing. One that repeats what a group has found stays as it is.
+fn without_groups(pattern: &str) -> String {
+    let is_group = |at: usize| pattern[at..].starts_with('(') && !pattern[at + 1..].starts_with('?');
+    let repeats = |at: usize| pattern[at..].starts_with('\\') && pattern[at + 1..].starts_with(|sign: char| matches!(sign, '1'..='9'));
+    let open: Vec<usize> = signs(pattern).collect();
+    if open.iter().any(|&at| repeats(at)) {
+        return pattern.to_owned();
+    }
+    let mut out = pattern.to_owned();
+    open.into_iter().rev().filter(|&at| is_group(at)).for_each(|at| out.insert_str(at + 1, "?:"));
+    out
+}
+
+/// The parts of a pattern of which one has to fit.
+fn alternatives(pattern: &str) -> impl Iterator<Item = &str> {
+    let (mut depth, mut cuts) = (0, Vec::new());
+    for at in signs(pattern) {
+        match pattern.as_bytes()[at] {
+            b'(' => depth += 1,
+            b')' => depth -= 1,
+            b'|' if depth == 0 => cuts.push(at),
+            _ => {}
+        }
+    }
+    let ends = cuts.clone().into_iter().chain([pattern.len()]);
+    [0].into_iter().chain(cuts.into_iter().map(|at| at + 1)).zip(ends).map(|(from, to)| &pattern[from..to])
+}
+
+/// Where the signs of a pattern stand that are not a part of a list in brackets, nor behind a backslash.
+fn signs(pattern: &str) -> impl Iterator<Item = usize> {
+    let (mut is_class, mut is_escaped) = (false, false);
+    pattern.char_indices().filter_map(move |(at, sign)| {
+        let was = (is_class, is_escaped);
+        is_escaped = !is_escaped && sign == '\\';
+        is_class = if was.1 { was.0 } else { sign == '[' || was.0 && sign != ']' };
+        (!was.0 && !was.1).then_some(at)
+    })
+}
 
 /// Whether these lines tell nginx to stay in the foreground.
 pub fn stays_in_front(lines: &[Line]) -> bool {
@@ -2331,8 +2370,7 @@ impl Translator<'_> {
     fn referers(&mut self, line: &Line, out: &mut Vec<Line>) {
         let here = &line.words[0];
         let host = |name: &str| {
-            let name: String =
-                name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '/' { c.to_string() } else { format!("\\{c}") }).collect();
+            let name: String = name.chars().map(|c| if c.is_ascii_punctuation() { format!("\\{c}") } else { c.to_string() }).collect();
             name.replace("\\*", "[^/]*")
         };
         let mut patterns = Vec::new();
@@ -2340,20 +2378,25 @@ impl Translator<'_> {
             match &*word.text {
                 "none" => patterns.push("^$".to_owned()),
                 "blocked" => patterns.push("^(?!https?://).+".to_owned()),
-                "server_names" => patterns.extend(self.names.clone().iter().map(|name| format!("^https?://{}(:[0-9]+)?(/|$)", host(name)))),
-                text => patterns.push(match text.strip_prefix('~') {
-                    Some(pattern) => format!("^https?://.*{pattern}"),
-                    None if text.contains('/') => format!("^https?://{}", host(text)),
-                    None => format!("^https?://{}(:[0-9]+)?(/|$)", host(text)),
-                }),
+                "server_names" => patterns.extend(self.names.iter().map(|name| format!("^https?://{}(?::[0-9]+)?(?:/|$)", host(name)))),
+                text => match text.strip_prefix('~') {
+                    // It is held against what comes behind the scheme.
+                    Some(pattern) => patterns.extend(alternatives(&without_groups(pattern)).map(|one| match one.strip_prefix('^') {
+                        Some(rest) => format!("^https?://{rest}"),
+                        None => format!("^https?://.*{one}"),
+                    })),
+                    None => patterns.push(match text.split_once('/') {
+                        Some((name, path)) => format!("^https?://{}(?::[0-9]+)?/{}", host(name), host(path)),
+                        None => format!("^https?://{}(?::[0-9]+)?(?:/|$)", host(text)),
+                    }),
+                },
             }
         }
-        out.push(make(line, "set", vec![word(here, "{invalid_referer}"), word(here, "1")]));
-        for pattern in patterns {
-            let empty = make(line, "set", vec![word(here, "{invalid_referer}"), Word { quoted: true, ..word(here, "") }]);
-            let test = vec![word(here, "{header.referer}"), word(here, "~*"), word(here, pattern)];
-            out.push(Line { block: Some(vec![empty]), ..make(line, "if", test) });
-        }
+        // It has no groups, so those of the path stay.
+        let test = vec![word(here, "{header.referer}"), word(here, "~*"), word(here, patterns.join("|"))];
+        let set = |text: Word| Some(vec![make(line, "set", vec![word(here, "{invalid_referer}"), text])]);
+        out.push(Line { block: set(Word { quoted: true, ..word(here, "") }), ..make(line, "if", test) });
+        out.push(Line { block: set(word(here, "1")), ..make(line, "else", Vec::new()) });
     }
 
     /// A visitor who stays with one address. nginx knows them by its own cookie, or by the session that the application gave them. Here
@@ -2538,7 +2581,8 @@ impl Translator<'_> {
             }
             [value] => vec![self.fill(value)],
             [value, sign, other] => {
-                let (value, other) = (self.fill(value), if sign.text.contains('~') { self.regex(other) } else { other.clone() });
+                let other = as_value(if sign.text.contains('~') { self.regex(other) } else { other.clone() });
+                let value = self.fill(value);
                 match &*sign.text {
                     "=" => vec![value, word(sign, "is"), other],
                     "!=" => vec![value, word(sign, "is"), word(sign, "not"), other],

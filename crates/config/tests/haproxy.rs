@@ -235,20 +235,16 @@ fn unread(name: &str) -> String {
     format!("jetgate does not read \"{name}\" of HAProxy yet, and visitors may get something else without it")
 }
 
-const ORDER: &str = "# The last condition that holds decides. In HAProxy the first one did, so their order is reversed.";
-
 #[test]
-fn the_first_backend_that_fits_comes_last() {
+fn the_first_backend_that_fits_decides() {
     let text = "acl is_api path_beg /api /v2\nacl image path_end -i .png .jpg\nuse_backend api if is_api\nuse_backend static if image\n\
                 default_backend shop\n";
     let said = front("order", text).0;
     assert_eq!(
         said.lines,
-        format!(
-            "group shop {{\n    10.0.0.5:80\n}}\n\ngroup api {{\n    10.0.0.6:80\n}}\n\ngroup static {{\n    10.0.0.7:80\n}}\n\n\
-             * {{\n    listen 80\n    app shop\n\n    {ORDER}\n    if {{path}} ~* \\.png$|\\.jpg$ {{\n        app static\n    }}\n\n\
-             \x20   if {{path}} ~ ^/api|^/v2 {{\n        app api\n    }}\n}}\n"
-        )
+        "group shop {\n    10.0.0.5:80\n}\n\ngroup api {\n    10.0.0.6:80\n}\n\ngroup static {\n    10.0.0.7:80\n}\n\n\
+         * {\n    listen 80\n    app shop\n\n    if {path} ~ ^/api|^/v2 {\n        app api\n    \
+         } else if {path} ~* \\.png$|\\.jpg$ {\n        app static\n    }\n}\n"
     );
     assert_eq!(said.notes, [""; 0]);
 }
@@ -259,12 +255,10 @@ fn names_choose_a_backend() {
                 use_backend api if { req.hdr(host) -i API.example.com api.example.org:80 }\nuse_backend static if static\ndefault_backend shop\n";
     let site = [
         "app shop",
-        ORDER,
-        r"if {host} ~ ^static\.example\.com$|\.static\.example\.com$ {",
-        "app static",
-        "}",
         "if {host} is api.example.com api.example.org {",
         "app api",
+        r"} else if {host} ~ ^static\.example\.com$|\.static\.example\.com$ {",
+        "app static",
         "}",
     ];
     assert_eq!(front("names", text).1, site);
@@ -275,21 +269,13 @@ fn unless_is_the_opposite() {
     let text = "acl shop path_dir shop\nuse_backend api unless shop { method GET }\nuse_backend static unless shop || !{ ssl_fc } or { cook(a) b }\n";
     let site = [
         "respond 503",
-        "if {path} ~ (^|[/?])shop([/?]|$) {",
-        "if {method} is GET {",
+        "if {path} ~ (^|[/?])shop([/?]|$) and {method} is GET {",
         "set {except-api} 1",
-        "}",
-        "}",
-        ORDER,
-        "if {path} !~ (^|[/?])shop([/?]|$) {",
-        "if {scheme} is https {",
-        "if {cookie.a} !~ ^b$ {",
-        "app static",
-        "}",
-        "}",
         "}",
         "if not {except-api} {",
         "app api",
+        "} else if {path} !~ (^|[/?])shop([/?]|$) and {scheme} is https and {cookie.a} !~ ^b$ {",
+        "app static",
         "}",
     ];
     assert_eq!(front("unless", text).1, site);
@@ -311,10 +297,8 @@ fn what_no_condition_can_say_gets_a_name() {
         "if {is-api} {",
         "set {to-api} 1",
         "}",
-        "if {method} is PUT {",
-        "if {path} ~ up {",
+        "if {method} is PUT and {path} ~ up {",
         "set {to-api} 1",
-        "}",
         "}",
         "if {path} ~ ^/v[0-9]+/ {",
         "set {is-api-2} 1",
@@ -322,19 +306,12 @@ fn what_no_condition_can_say_gets_a_name() {
         "if {query.v} ~ . {",
         "set {is-api-2} 1",
         "}",
-        ORDER,
-        "if {is-api} {",
-        "app shop",
-        "}",
-        "if {path} !~ ^/api {",
-        r"if {header.upgrade} !~* (^|,)\s*websocket\s*(,|$) {",
-        "if {is-api-2} {",
-        "app static",
-        "}",
-        "}",
-        "}",
         "if {to-api} {",
         "app api",
+        r"} else if {path} !~ ^/api and {header.upgrade} !~* (^|,)\s*websocket\s*(,|$) and {is-api-2} {",
+        "app static",
+        "} else if {is-api} {",
+        "app shop",
         "}",
     ];
     assert_eq!(front("values", text).1, site);
@@ -348,9 +325,9 @@ fn networks_get_a_map() {
     let maps = "map {from-network} from {peer} by address {\n    10.0.0.0/8 1\n    192.0.2.7 1\n    2001:db8::/32 1\n}\n\n\
                 map {from-localhost} from {peer} by address {\n    127.0.0.0/8 1\n    ::1 1\n}\n\n* {";
     assert!(said.lines.contains(maps), "{}", said.lines);
-    let last = ["if not {from-network} {", "if {method} is POST {", "app api", "}", "}"];
-    let first = ["app shop", ORDER, "if {from-network} {", "if not {from-localhost} {", "app static", "}", "}"];
-    assert_eq!(site, [&first[..], &last].concat());
+    let first = ["app shop", "if not {from-network} and {method} is POST {", "app api"];
+    let last = ["} else if {from-network} and not {from-localhost} {", "app static", "}"];
+    assert_eq!(site, [first, last].concat());
 }
 
 #[test]
@@ -379,14 +356,12 @@ fn each_backend_keeps_its_own_times() {
     let lines: Vec<&str> = site.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
     let first = ["listen 80", "app shop", "timeout connect 3s", "timeout answer 30s", "timeout body 30s", "timeout send 30s", "retry off"];
     let ifs = [
-        ORDER,
-        "if {path} ~ ^/img/|^/css/ {",
-        "app static",
-        "}",
         r"if {header.x-role} ~ (^|,)\s*admin\s*(,|$) {",
         "app api",
         "timeout answer 5m",
         "retry failure timeout",
+        "} else if {path} ~ ^/img/|^/css/ {",
+        "app static",
         "}",
         "}",
     ];
@@ -436,12 +411,10 @@ fn everybody_goes_to_https_before_a_backend_is_chosen() {
         "if {scheme} is not https {",
         "redirect 302 https://{host}{uri}",
         "}",
-        ORDER,
-        "if {path} ~ ^/static {",
-        "app static",
-        "}",
         "if {path} ~ ^/api {",
         "app api",
+        "} else if {path} ~ ^/static {",
+        "app static",
         "}",
     ];
     assert_eq!(front("to-https", text).1, site);
@@ -491,12 +464,10 @@ fn the_first_answer_that_fits_decides() {
         "if {path} ~ ^/a/b {",
         "redirect 302 /c",
         "}",
-        ORDER,
-        "if {path} ~ ^/api/old {",
-        "app static",
-        "}",
         "if {path} ~ ^/api {",
         "app api",
+        "} else if {path} ~ ^/api/old {",
+        "app static",
         "}",
     ];
     assert_eq!(front("answers", text).1, site);
@@ -598,12 +569,10 @@ fn headers_of_a_frontend_hold_for_every_backend() {
         "app-header X-Real-IP {peer}",
         "app-header -X-Debug",
         "app-header X-Way \"port {front.port}\"",
-        ORDER,
-        "if {path} ~ ^/static {",
-        "app static",
-        "}",
         "if {path} ~ ^/api {",
         "app api",
+        "} else if {path} ~ ^/static {",
+        "app static",
         "}",
     ];
     assert_eq!(site, lines);
@@ -664,15 +633,13 @@ fn headers_of_a_backend_hold_only_there() {
         r"if {path} ~ \.php$ {",
         "set {to-x-b-2} \"\"",
         "}",
-        ORDER,
-        "if {path} ~ ^/api {",
-        "app api",
-        "}",
         "if {path} ~ ^/own {",
         "app own",
         "app-header X-A back",
         "app-header X-B {to-x-b-2}",
         "app-header Host own.example.com",
+        "} else if {path} ~ ^/api {",
+        "app api",
         "}",
     ];
     assert_eq!(front("header-own", text).1, site);
@@ -683,15 +650,13 @@ fn headers_of_a_backend_hold_only_there() {
     let site = [
         "app own",
         "app-header X-A back",
-        ORDER,
-        "if {path} ~ ^/other {",
-        "app other",
-        "app-header default",
-        "app-header X-B other",
-        "}",
         "if {path} ~ ^/api {",
         "app api",
         "app-header default",
+        "} else if {path} ~ ^/other {",
+        "app other",
+        "app-header default",
+        "app-header X-B other",
         "}",
     ];
     assert_eq!(front("header-anew", text).1, site);
@@ -842,12 +807,13 @@ fn a_backend_changes_the_path_only_of_its_own_requests() {
         "http-request deny if {{ path /api/x }}\nuse_backend strip if {{ path_beg /api }}\nuse_backend static if {{ path_beg /static }}\n\
          default_backend shop\n{strip}"
     );
-    let site = format!(
-        "app shop|if {{path}} ~ ^/api/x$ {{|respond 403|}}|set {{backend}} shop|{ORDER}|\
-         if {{path}} ~ ^/static {{|set {{backend}} static|app static|}}|if {{path}} ~ ^/api {{|set {{backend}} strip|app strip|}}|\
-         if {{backend}} is strip {{|rewrite /api(/)?(.*) /{{2}} go-on|}}"
-    );
+    let site = "app shop|if {path} ~ ^/api/x$ {|respond 403|}|if {path} ~ ^/api {|app strip|rewrite /api(/)?(.*) /{2} go-on|\
+                } else if {path} ~ ^/static {|app static|}";
     assert_eq!(front("path-back", &text).1.join("|"), site);
+    // Here it is only the one that gets what is left.
+    let text = format!("use_backend static if {{ path_beg /static }}\ndefault_backend strip\n{strip}");
+    let site = "app strip|if {path} ~ ^/static {|app static|} else {|rewrite /api(/)?(.*) /{2} go-on|}";
+    assert_eq!(front("path-usual", &text).1.join("|"), site);
     // A header above the change has the path from before.
     let text = "default_backend own\nbackend own\nserver a 10.0.0.8:80\nhttp-request set-header X-Path %[path]\nhttp-request set-path /x\n";
     let site = ["app own", "app-header X-Path {to-x-path}", "set {to-x-path} {path}", "rewrite ^ /x go-on"];

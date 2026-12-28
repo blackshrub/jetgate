@@ -148,16 +148,41 @@ pub(crate) fn is_public(name: &str) -> bool {
 
 /// What a block has from the one around it.
 #[derive(Clone, Default)]
+struct Around {
+    /// What holds there in each case, first in the one in which no condition is met.
+    cases: Vec<Base>,
+    steps: Vec<Step>,
+    /// It fills in parts that a pattern has found.
+    keeps_parts: bool,
+}
+
+/// What holds in one case, and who answers.
+#[derive(Clone, Default)]
 struct Base {
     settings: Settings,
     answer: Answer,
-    steps: Vec<Step>,
     /// Who is asked, and what is kept from the answer.
     ask: Option<(Second, Vec<(usize, Text)>)>,
     /// Who gets a copy, and whether the body goes along.
     copies: Vec<(Second, bool)>,
-    /// It fills in parts that a pattern has found.
-    keeps_parts: bool,
+    /// What the settings of the block around have become. Most blocks only say who answers, so theirs are the same.
+    made: Option<Arc<Settings>>,
+}
+
+/// The lines of a block, by what they are.
+#[derive(Default)]
+struct Level<'l> {
+    /// What holds there, and who answers.
+    rest: Vec<&'l Line>,
+    moves: Vec<Move<'l>>,
+    blocks: Vec<(Head, Line, Vec<Line>)>,
+}
+
+/// What is done before anybody answers.
+enum Move<'l> {
+    Step(&'l Line),
+    /// `if`, and each `else` that belongs to it.
+    Choice(Vec<&'l Line>),
 }
 
 /// Somebody who gets a request too. How it is asked is only known once the whole block is read.
@@ -202,6 +227,8 @@ struct Loader {
     questions: Vec<(usize, Line)>,
     /// Every set of rules that has been named. Those that no block uses are never loaded.
     sets: Vec<RuleSet>,
+    /// A line is read once for each case of its block, and is the same sign-in in all of them.
+    sign_ins: Vec<Arc<SignIn>>,
     /// Chosen like nginx does, in the site that is being read.
     alone: bool,
     /// The blocks that are called, to see whether they exist.
@@ -218,6 +245,9 @@ struct Loader {
     /// How many texts so far fill in a part that a pattern has found.
     parts: usize,
 }
+
+/// A block has at most so many cases. Every condition that can be met together with the others makes twice as many.
+const MOST_CASES: usize = 256;
 
 /// The place of something in a list that holds everything once.
 fn number_of<T: PartialEq>(all: &mut Vec<T>, wanted: T) -> usize {
@@ -309,7 +339,7 @@ impl Loader {
             loader.top(line, &mut base);
         }
         close(&mut base.settings.access);
-        base.keeps_parts = loader.parts > 0;
+        let around = Around { cases: vec![base], steps: Vec::new(), keeps_parts: loader.parts > 0 };
         if loader.config.issuers.is_empty() {
             let url = "https://acme-v02.api.letsencrypt.org/directory".to_owned();
             loader.config.issuers.push(Issuer { url, email: None, account: None });
@@ -317,11 +347,11 @@ impl Loader {
         let (streams, sites): (Vec<&Line>, Vec<&Line>) =
             sites.into_iter().partition(|line| line.words.iter().any(|word| opens(&word.text).is_some()));
         for line in &sites {
-            loader.site(line, &base);
+            loader.site(line, &around);
         }
         // They come last, because they have to know which ports have websites.
         for line in &streams {
-            loader.stream(line, &base);
+            loader.stream(line, &around.cases[0]);
         }
         if sites.is_empty() && streams.is_empty() && loader.problems.is_empty() {
             let at = lines.first().map(Line::at).unwrap_or_default();
@@ -672,7 +702,7 @@ impl Loader {
     // The server.
 
     fn is_site(&self, line: &Line) -> bool {
-        line.block.is_some() && !matches!(line.name(), "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "if")
+        line.block.is_some() && !matches!(line.name(), "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "if" | "else")
     }
 
     fn top(&mut self, line: &Line, base: &mut Base) {
@@ -1239,7 +1269,7 @@ impl Loader {
         Some(host)
     }
 
-    fn site(&mut self, line: &Line, base: &Base) {
+    fn site(&mut self, line: &Line, around: &Around) {
         let hosts: Vec<Host> = line.words.iter().filter_map(|word| self.host(word)).collect();
         let lines = line.block.as_deref().unwrap_or_default();
         self.alone = false;
@@ -1281,7 +1311,9 @@ impl Loader {
         }
         let names: Vec<String> = line.words.iter().map(|word| word.text.clone()).collect();
         self.called.clear();
-        let (mut area, _) = self.area(&own, base, line, None, &mut draft);
+        let (mut area, _) = self.area(&own, around, line, None, &mut draft);
+        self.called.sort();
+        self.called.dedup();
         for (at, name) in std::mem::take(&mut self.called) {
             if !draft.named.contains_key(&name) {
                 let near = nearest(&name, sorted(&draft.named));
@@ -1905,30 +1937,105 @@ impl Loader {
     }
 
     /// Reads the lines of a site or of a block. Also returns what others have from it.
-    fn area(&mut self, lines: &[Line], from: &Base, title: &Line, head: Option<&Head>, draft: &mut Draft) -> (Area, Base) {
-        let (mut own, parts) = (from.clone(), self.parts);
+    fn area(&mut self, lines: &[Line], around: &Around, title: &Line, head: Option<&Head>, draft: &mut Draft) -> (Area, Around) {
+        let (mut own, parts) = (around.clone(), self.parts);
         if self.alone && head.is_some() {
             own.steps.clear();
         }
-        let mut answer = None;
-        let (mut blocks, mut php) = (Vec::new(), None);
-        let (mut said_access, mut said_try, mut has_files, mut asked) = (false, false, None, None);
-        let mut conditions = Vec::new();
+        let Level { rest, moves, mut blocks } = self.level(lines, title, false);
+        let mut php = None;
+        for (number, base) in own.cases.iter_mut().enumerate() {
+            php = self.once(number, |loader| loader.settle(&rest, base, head, false));
+        }
+        blocks.extend(php);
+        let steps = self.steps(moves, &mut own.cases, 0, head);
+        own.steps.extend(steps);
+        let at = title.at();
+        let title = title.words.iter().take_while(|word| word.text != "{").map(|word| &*word.text).collect::<Vec<_>>().join(" ");
+        let finish = |base: &mut Base| {
+            let area = self.finish(base, at, &title);
+            base.made = Some(area.settings.clone());
+            area
+        };
+        let mut all = own.cases.iter_mut().map(finish).collect::<Vec<_>>().into_iter();
+        let mut area = all.next().unwrap_or_default();
+        area.steps.clone_from(&own.steps);
+        area.cases = all.map(|case| Arc::new(Area { block: area.number, ..case })).collect();
+        if head.is_none() {
+            // Those of a site come before anybody looks for a block.
+            own.steps.clear();
+        }
+        own.keeps_parts |= self.parts > parts;
+        // Only longer paths have this too, and no block inside.
+        let internal: Vec<bool> = own.cases.iter_mut().map(|base| std::mem::take(&mut base.settings.internal)).collect();
+        self.blocks(blocks, &own, head, &mut area, draft);
+        own.cases.iter_mut().zip(internal).for_each(|(base, internal)| base.settings.internal = internal);
+        area.keeps_parts = own.keeps_parts || self.parts > parts;
+        (area, own)
+    }
+
+    /// Reads something for one more case. What is wrong with it has been said for the first one.
+    fn once<T>(&mut self, case: usize, read: impl FnOnce(&mut Self) -> T) -> T {
+        let before = [self.problems.len(), self.notes.len()];
+        let result = read(self);
+        for (all, before) in [&mut self.problems, &mut self.notes].into_iter().zip(before).filter(|_| case > 0) {
+            for problem in all.split_off(before) {
+                if !all.iter().any(|known| (known.at, &known.text) == (problem.at, &problem.text)) {
+                    all.push(problem);
+                }
+            }
+        }
+        result
+    }
+
+    /// Sorts the lines of a block, or of a condition.
+    fn level<'l>(&mut self, lines: &'l [Line], title: &Line, is_condition: bool) -> Level<'l> {
+        let mut level = Level::default();
+        let mut goes_on = false;
         for line in lines {
+            let is_next = std::mem::take(&mut goes_on);
             if let Some((heads, inner)) = self.heads(line) {
-                blocks.extend(heads.into_iter().map(|head| (head, line.clone(), inner.clone())));
+                if is_condition {
+                    let (head, test) = (line.words[0].text.clone(), as_written(&title.words, true));
+                    let fix = Fix::Do(format!("Write the condition into the block of the path: {head} {{ {test} ... }} }}"));
+                    self.wrong(line.at(), "a condition cannot hold a block for a path", fix);
+                }
+                level.blocks.extend(heads.into_iter().map(|head| (head, line.clone(), inner.clone())));
                 continue;
             }
             if self.has_too_many(line) || self.has_lost_block(line, title) {
                 continue;
             }
+            match (line.name(), level.moves.last_mut()) {
+                ("if", _) => {
+                    level.moves.push(Move::Choice(vec![line]));
+                    goes_on = true;
+                }
+                ("else", Some(Move::Choice(all))) if is_next => {
+                    all.push(line);
+                    goes_on = line.words.len() > 1;
+                }
+                ("else", _) => {
+                    let fix = Fix::Do("Write it right behind the block of an \"if\": if {method} is POST { ... } else { ... }".to_owned());
+                    self.wrong(line.at(), "there is no \"if\" right before this \"else\"", fix);
+                }
+                ("set" | "rewrite" | "break", _) => level.moves.push(Move::Step(line)),
+                ("redirect" | "respond", _) if is_condition => level.moves.push(Move::Step(line)),
+                _ => level.rest.push(line),
+            }
+        }
+        level
+    }
+
+    /// Reads what holds in a block or in a condition, and who answers, for one case. PHP also gets a block for its scripts.
+    fn settle(&mut self, lines: &[&Line], own: &mut Base, head: Option<&Head>, is_condition: bool) -> Option<(Head, Line, Vec<Line>)> {
+        let (mut answer, mut php) = (None, None);
+        let (mut access, mut said_try, mut has_files, mut asked) = (None, false, false, None);
+        for &line in lines {
             let problems = self.problems.len();
             match line.name() {
-                "allow" | "deny" if !said_access => {
-                    said_access = true;
-                    own.settings.access.clear();
-                }
-                "files" | "file" => has_files = Some(line),
+                "allow" | "deny" if access.is_none() => access = Some(std::mem::take(&mut own.settings.access)),
+                "files" | "file" => has_files = true,
                 "try" => said_try = true,
                 _ => {}
             }
@@ -1937,17 +2044,7 @@ impl Loader {
                 php = Some(line);
                 continue;
             }
-            if self.second(line, &mut own, head) || self.setting(line, &mut own.settings) || self.problems.len() > problems {
-                continue;
-            }
-            if line.name() == "if" {
-                // What stands behind it holds in its block as well, so it is read last. Its place is kept.
-                conditions.push((own.steps.len(), line));
-                own.steps.push(Step::Break);
-                continue;
-            }
-            if let Some(step) = self.step(line, &own, title, draft) {
-                own.steps.push(step);
+            if self.second(line, own, head) || self.setting(line, &mut own.settings) || self.problems.len() > problems {
                 continue;
             }
             if let Some(found) = self.answer(line, &mut own.settings, head) {
@@ -1974,15 +2071,28 @@ impl Loader {
                 self.unknown(line, LINES.iter().filter(|(_, place, ..)| *place != Place::Top).map(|(name, ..)| *name));
             }
         }
-        if said_access {
+        if let Some(around) = access {
+            if is_condition {
+                // A block has rules of its own instead of those around it. A condition only comes before those of its block.
+                own.settings.access.extend(around);
+            }
             close(&mut own.settings.access);
         }
         self.beside_grpc(lines);
-        if has_files.is_some() && !matches!(answer, Some(Answer::Files)) && answer.is_none() {
+        if has_files && answer.is_none() {
             answer = Some(Answer::Files);
         }
+        let mut scripts = None;
         if let Some(line) = php {
-            self.php(line, &mut own.settings, &mut blocks);
+            if is_condition {
+                let own = as_written(&line.words, false);
+                let fix = format!(
+                    "Write the condition into a block for the scripts: ~ \\.php$ {{ php /run/php/php-fpm.sock  if ... {{ {own} }} }}"
+                );
+                self.wrong(line.at(), "\"php\" needs a block for its scripts, and a condition cannot hold one", Fix::Do(fix));
+            } else {
+                scripts = self.php(line, &mut own.settings);
+            }
             answer = Some(Answer::Files);
         }
         if let Some(answer) = answer {
@@ -1992,18 +2102,74 @@ impl Loader {
             }
             own.answer = answer;
         }
-        // Without one that has a mistake, which is a problem already.
-        let mut lost = 0;
-        for (at, line) in conditions {
-            match self.step(line, &own, title, draft) {
-                Some(step) => own.steps[at - lost] = step,
-                None => {
-                    own.steps.remove(at - lost);
-                    lost += 1;
+        scripts
+    }
+
+    /// Reads the steps of a block. `cases` holds what is said around them, and gets a case more for every one that a condition brings.
+    fn steps(&mut self, moves: Vec<Move<'_>>, cases: &mut Vec<Base>, before: usize, head: Option<&Head>) -> Vec<Step> {
+        let read = |one| match one {
+            Move::Step(line) => self.step(line),
+            Move::Choice(lines) => self.choice(&lines, cases, before, head),
+        };
+        moves.into_iter().filter_map(read).collect()
+    }
+
+    /// Reads conditions of which only the first that is met counts. There may be `before` cases of the block that are not in the list.
+    fn choice(&mut self, lines: &[&Line], cases: &mut Vec<Base>, before: usize, head: Option<&Head>) -> Option<Step> {
+        // With nginx the last condition that is met takes the place of the block, whatever the others say.
+        let around = cases[..if self.alone { 1 } else { cases.len() }].to_vec();
+        let nowhere = Head::Named(String::new());
+        let place_of_files = if self.alone { Some(&nowhere) } else { head };
+        // nginx has no "else", so what it does with its conditions says nothing about these.
+        let is_of_nginx = self.alone && lines.len() == 1;
+        let mut branches = Vec::new();
+        for line in lines {
+            let words = match (line.name(), &line.words[1..]) {
+                ("else", []) => None,
+                ("else", [first, words @ ..]) if first.text == "if" => Some(words),
+                ("else", [first, ..]) => {
+                    let fix = Fix::Line(format!("else if {}", as_written(&line.words[1..], true)));
+                    self.wrong(first.at, "only \"if\" and a condition may follow \"else\"", fix);
+                    return None;
                 }
+                (_, words) => Some(words),
+            };
+            let test = match words {
+                Some(words) => Some(self.tests(line, words, is_of_nginx)?),
+                None => None,
+            };
+            let Level { rest, moves, .. } = self.level(line.block.as_deref().unwrap_or_default(), line, true);
+            let mut inner = around.clone();
+            for (number, base) in inner.iter_mut().enumerate() {
+                self.once(number, |loader| loader.settle(&rest, base, place_of_files, true));
             }
+            let place = before + cases.len();
+            let steps = self.steps(moves, &mut inner, place, head);
+            let has_only_steps = rest.is_empty() && inner.len() == around.len();
+            if !has_only_steps && !self.alone && cases.len() + inner.len() > MOST_CASES {
+                let text =
+                    format!("with this condition, the block has more than {MOST_CASES} cases, because all that are met count together");
+                let fix = "Put conditions that exclude each other into one chain: if ... { } else if ... { } else { }";
+                self.wrong(line.at(), text, Fix::Do(fix.to_owned()));
+                return None;
+            }
+            let case = match (has_only_steps, self.alone) {
+                // Of the conditions that are met, only the last one counts there, also if it says nothing. Those of a site never do.
+                (true, true) if is_of_nginx => head.map(|_| before),
+                (true, _) => None,
+                (false, true) => Some(place),
+                (false, false) => Some(cases.len()),
+            };
+            if !has_only_steps {
+                cases.append(&mut inner);
+            }
+            branches.push(Branch { at: line.at(), test, steps, case });
         }
-        let title = title.words.iter().take_while(|word| word.text != "{").map(|word| &*word.text).collect::<Vec<_>>().join(" ");
+        Some(Step::If(branches))
+    }
+
+    /// Makes a block of what holds in one case.
+    fn finish(&mut self, own: &Base, at: At, title: &str) -> Area {
         let mut settings = own.settings.clone();
         settings.rules = settings.rules.map(|number| number_of(&mut self.config.rules, self.sets[number].clone()));
         settings.like_nginx = self.alone;
@@ -2025,14 +2191,14 @@ impl Loader {
                 self.notes.push(Problem::new(at, text, Fix::Nothing));
             }
         }
-        let copies = own.copies.iter().map(|(who, with_body)| CopyTo { who: self.beside(who, &settings, &title), with_body: *with_body });
+        let copies = own.copies.iter().map(|(who, with_body)| CopyTo { who: self.beside(who, &settings, title), with_body: *with_body });
         settings.copies = copies.collect();
         if let Some((who, sets)) = &own.ask {
             let mut asked = settings.clone();
             // Whoever is asked does not get what only its answer says.
             let is_of_answer = |text: &Text| sets.iter().any(|(slot, _)| *text == Value::Slot(*slot).into());
             asked.app_headers.iter_mut().for_each(|(_, text)| _ = text.take_if(|text| is_of_answer(text)));
-            settings.ask = Some(Ask { who: self.beside(who, &asked, &title), sets: sets.clone(), is_short: self.alone });
+            settings.ask = Some(Ask { who: self.beside(who, &asked, title), sets: sets.clone(), is_short: self.alone });
         }
         // A line says that these answers are compressed already.
         if settings.headers.iter().any(|line| line.name.eq_ignore_ascii_case("content-encoding") && line.change != Change::Remove) {
@@ -2040,36 +2206,17 @@ impl Loader {
             (compress.gzip, compress.brotli, compress.zstd, compress.ready_made) = (None, None, None, false);
         }
         self.config.areas += 1;
-        let mut area = Area {
-            at: lines.first().map(Line::at).unwrap_or_default(),
-            number: self.config.areas - 1,
-            title,
-            settings,
-            steps: own.steps.clone(),
-            answer: own.answer.clone(),
-            below: Vec::new(),
-            exact: HashMap::new(),
-            starts: Vec::new(),
-            patterns: Vec::new(),
-            keeps_parts: false,
-        };
-        own.settings.internal = false;
-        if head.is_none() {
-            // Those of a site come before anybody looks for a block.
-            own.steps.clear();
-        }
-        own.keeps_parts |= self.parts > parts;
-        self.blocks(blocks, &own, head, &mut area, draft);
-        area.keeps_parts = own.keeps_parts || self.parts > parts;
-        (area, own)
+        let number = self.config.areas - 1;
+        let settings = own.made.as_ref().filter(|made| ***made == settings).cloned().unwrap_or_else(|| Arc::new(settings));
+        Area { at, number, block: number, title: title.to_owned(), settings, answer: own.answer.clone(), ..Area::default() }
     }
 
     /// Reads the blocks of a level. A block has what those around it have, and that of shorter paths.
-    fn blocks(&mut self, blocks: Vec<(Head, Line, Vec<Line>)>, own: &Base, around: Option<&Head>, area: &mut Area, draft: &mut Draft) {
+    fn blocks(&mut self, blocks: Vec<(Head, Line, Vec<Line>)>, own: &Around, around: Option<&Head>, area: &mut Area, draft: &mut Draft) {
         let mut order: Vec<usize> = (0..blocks.len()).collect();
         order.sort_by_key(|&n| blocks[n].0.path().map_or(usize::MAX, str::len));
         // What the starts of paths have given, the longest last.
-        let mut starts: Vec<(String, Base)> = Vec::new();
+        let mut starts: Vec<(String, Around)> = Vec::new();
         let mut found: Vec<Option<Arc<Area>>> = blocks.iter().map(|_| None).collect();
         for n in order {
             let (head, line, inner) = &blocks[n];
@@ -2087,13 +2234,16 @@ impl Loader {
             }
             let from =
                 head.path().filter(|_| !self.alone).and_then(|path| starts.iter().rev().find(|(start, _)| path.starts_with(&**start)));
-            let from = from.map_or(own, |(_, base)| base).clone();
-            let (below, base) = self.area(inner, &from, line, Some(head), draft);
-            if let Head::Start(path, _) = head {
-                let settings = Settings { internal: below.settings.internal, ..base.settings };
-                starts.push((path.clone(), Base { settings, steps: below.steps.clone(), ..base }));
+            let mut from = from.map_or(own, |(_, around)| around).clone();
+            if self.alone {
+                // With nginx, nothing in a condition reaches another block.
+                from.cases.truncate(1);
             }
-            found[n] = Some(Arc::new(Area { at: line.at(), ..below }));
+            let (below, from) = self.area(inner, &from, line, Some(head), draft);
+            if let Head::Start(path, _) = head {
+                starts.push((path.clone(), from));
+            }
+            found[n] = Some(Arc::new(below));
         }
         for ((head, line, _), below) in blocks.into_iter().zip(found) {
             let Some(below) = below else { continue };
@@ -2128,19 +2278,19 @@ impl Loader {
     }
 
     /// What people expect of a PHP application: its files, its scripts, and `index.php` for everything else.
-    fn php(&mut self, line: &Line, settings: &mut Settings, blocks: &mut Vec<(Head, Line, Vec<Line>)>) {
+    fn php(&mut self, line: &Line, settings: &mut Settings) -> Option<(Head, Line, Vec<Line>)> {
         if settings.root.is_none() {
             let fix = Fix::Add("to the site".to_owned(), "files /var/www".to_owned());
-            return self.wrong(line.at(), "nothing says in which folder the scripts are", fix);
+            self.wrong(line.at(), "nothing says in which folder the scripts are", fix);
+            return None;
         }
         settings.index = vec![Text::fixed("index.php"), Text::fixed("index.html")];
         if settings.tries.is_none() {
             let to = Text(vec![fixed("/index.php"), piece(Value::MarkedQuery)]);
             settings.tries = Some((vec![Text::from(Value::Path), Text(vec![piece(Value::Path), fixed("/")])], Otherwise::Path(to)));
         }
-        let Ok(scripts) = Pattern::new("\\.php(?:/|$)", false) else { return };
         // The line itself says what is done there.
-        blocks.push((Head::Pattern(scripts), line.clone(), vec![line.clone()]));
+        Pattern::new("\\.php(?:/|$)", false).ok().map(|scripts| (Head::Pattern(scripts), line.clone(), vec![line.clone()]))
     }
 }
 
@@ -2306,7 +2456,12 @@ impl Loader {
             "login" if is_off => (settings.login, settings.sign_in) = (None, None),
             "login" if is_sign_in(line) => {
                 if let Some(sign_in) = self.sign_in(line) {
-                    (settings.login, settings.sign_in) = (None, Some(Arc::new(sign_in)));
+                    let known = self.sign_ins.iter().find(|known| ***known == sign_in).cloned();
+                    let sign_in = known.unwrap_or_else(|| {
+                        self.sign_ins.push(Arc::new(sign_in));
+                        self.sign_ins[self.sign_ins.len() - 1].clone()
+                    });
+                    (settings.login, settings.sign_in) = (None, Some(sign_in));
                 }
             }
             "login" => match first {
@@ -2763,7 +2918,8 @@ impl Loader {
             return self.wrong(at, text, Fix::Line(as_written(&right, false)));
         }
         limit.waiting = limit.waiting.min(limit.burst);
-        let name = name.unwrap_or_else(|| format!("line {}:{}", line.at().file, line.at().line));
+        let At { file, line: number, column, .. } = line.at();
+        let name = name.unwrap_or_else(|| format!("line {file}:{number}:{column}"));
         let counter = Counter { name, key, rate };
         let next = self.config.counters.len();
         limit.counter = self.config.counters.iter().position(|known| known.name == counter.name).unwrap_or(next);
@@ -2989,7 +3145,7 @@ impl Loader {
     }
 
     /// Finds the lines of a block that mean nothing to an application that speaks gRPC.
-    fn beside_grpc(&mut self, lines: &[Line]) {
+    fn beside_grpc(&mut self, lines: &[&Line]) {
         if !lines.iter().any(|line| line.name() == "app" && line.words.iter().any(|word| is_grpc(&word.text))) {
             return;
         }
@@ -3345,19 +3501,8 @@ impl Loader {
             ..settings.clone()
         };
         self.config.areas += 1;
-        Beside::App(Arc::new(Area {
-            at: At::default(),
-            number: self.config.areas - 1,
-            title: format!("{title} beside"),
-            settings,
-            steps: Vec::new(),
-            answer: Answer::App(app),
-            below: Vec::new(),
-            exact: HashMap::new(),
-            starts: Vec::new(),
-            patterns: Vec::new(),
-            keeps_parts: false,
-        }))
+        let (number, title, settings) = (self.config.areas - 1, format!("{title} beside"), Arc::new(settings));
+        Beside::App(Arc::new(Area { number, block: number, title, settings, answer: Answer::App(app), ..Area::default() }))
     }
 
     fn answer(&mut self, line: &Line, settings: &mut Settings, head: Option<&Head>) -> Option<Answer> {
@@ -3463,7 +3608,7 @@ impl Loader {
     }
 
     /// Reads a line that is done before anybody answers.
-    fn step(&mut self, line: &Line, own: &Base, title: &Line, draft: &mut Draft) -> Option<Step> {
+    fn step(&mut self, line: &Line) -> Option<Step> {
         let words = &line.words[1..];
         match line.name() {
             "set" => {
@@ -3487,41 +3632,41 @@ impl Loader {
                     self.pattern(&Word { text: pattern.text.trim_start_matches("(?i)").to_owned(), ..pattern.clone() }, any_case)?;
                 Some(Step::Rewrite { pattern, to: self.text(to), then })
             }
-            "break" => Some(Step::Break),
-            "if" => {
-                let test = self.test(line, words)?;
-                let lines = line.block.as_deref().unwrap_or_default();
-                let mut steps = Vec::new();
-                let mut others = Vec::new();
-                for line in lines {
-                    if self.has_too_many(line) || self.has_lost_block(line, title) {
-                        continue;
-                    }
-                    if matches!(line.name(), "redirect" | "respond") {
-                        steps.extend(self.respond(line).map(Step::Respond));
-                    } else if let Some(step) = self.step(line, own, title, draft) {
-                        steps.push(step);
-                    } else {
-                        others.push(line.clone());
-                    }
-                }
-                let area = (!others.is_empty()).then(|| {
-                    let base = Base { steps: Vec::new(), ..own.clone() };
-                    let head = Head::Named(String::new());
-                    Arc::new(Area { at: line.at(), ..self.area(&others, &base, title, Some(&head), draft).0 })
-                });
-                Some(Step::If(Box::new(If { test, steps, area })))
-            }
-            _ => None,
+            "redirect" | "respond" => self.respond(line).map(Step::Respond),
+            _ => Some(Step::Break),
         }
     }
 
+    /// One condition, or several with `and` between them.
+    fn tests(&mut self, line: &Line, words: &[Word], is_of_nginx: bool) -> Option<Test> {
+        let is_joint = |word: &&Word| !word.quoted && matches!(&*word.text, "and" | "or");
+        if let Some(word) = words.iter().find(|word| is_joint(word) && word.text == "or") {
+            let fix = "Values stand behind each other, without a word between them: {method} is GET POST. \
+                       For two conditions, write the second one behind the first: if ... { } else if ... { }";
+            self.wrong(word.at, "there is no \"or\" in a condition", Fix::Do(fix.to_owned()));
+            return None;
+        }
+        let mut all = Vec::new();
+        for part in words.split(|word| is_joint(&word)) {
+            let test = self.test(line, part, is_of_nginx)?;
+            if !self.alone && test.is_always_the_same() {
+                let text = format!("\"{}\" is the same for all requests, so nothing is asked here", as_written(part, false));
+                let fix = "Values stand behind each other, without a word between them: {method} is GET POST. \
+                           What is asked for stands in braces, such as {path} or {header.x-name}.";
+                self.wrong(part[0].at, text, Fix::Do(fix.to_owned()));
+                return None;
+            }
+            all.push(test);
+        }
+        if all.len() > 1 { Some(Test::All(all)) } else { all.pop() }
+    }
+
     /// `{method} is GET HEAD`, `{path} ~ ^/a`, `file {file} exists`, `{cookie.x}`, each with `not` in it or before it.
-    fn test(&mut self, line: &Line, words: &[Word]) -> Option<Test> {
+    fn test(&mut self, line: &Line, words: &[Word], is_of_nginx: bool) -> Option<Test> {
         let what = "a condition";
         let Some((first, rest)) = words.split_first() else { return self.needs(line, None, what) };
-        if first.text == "not" {
-            return self.test(line, rest).map(|test| Test::Not(Box::new(test)));
+        if first.text == "not" && !first.quoted {
+            return self.test(line, rest, is_of_nginx).map(|test| Test::Not(Box::new(test)));
         }
         let kind = match &*first.text {
             "exists" => Some(Kind::Anything),
@@ -3537,8 +3682,8 @@ impl Loader {
         }
         let value = self.text(first);
         let sign = rest.first().map_or("", |word| &word.text);
-        let (sign, rest) = match (sign, rest.get(1).map(|word| &*word.text)) {
-            ("is", Some("not")) => ("!=", &rest[1..]),
+        let (sign, rest) = match (sign, rest.get(1)) {
+            ("is", Some(word)) if word.text == "not" && !word.quoted => ("!=", &rest[1..]),
             _ => (sign, rest),
         };
         let (is_not, sign) = sign.strip_prefix('!').filter(|sign| !sign.is_empty()).map_or((false, sign), |sign| (true, sign));
@@ -3550,7 +3695,9 @@ impl Loader {
                 if !self.is_last(pattern, rest.get(2), advice) {
                     return None;
                 }
-                Test::Matches(value, self.pattern(pattern, sign == "~*")?)
+                let pattern = self.pattern(pattern, sign == "~*")?;
+                // With nginx, even a pattern without groups makes those of another one go away.
+                if pattern.has_groups() || is_of_nginx { Test::Matches(value, pattern) } else { Test::Fits(value, pattern) }
             }
             _ => return self.needs(line, words.get(1), what),
         };
@@ -3796,6 +3943,9 @@ mod tests {
                 _ if place == Place::Top || text.starts_with("rules update") => format!("{text}\nexample.com files /var/www"),
                 Place::Stream => format!("tcp://example.com {{\napp 1\n{text}\n}}"),
                 _ if text.starts_with("files") || text.starts_with("app grpc") => format!("example.com {{\n{text}\n}}"),
+                _ if text.starts_with("else") => {
+                    format!("example.com {{\nfiles /var/www\nif {{method}} is GET {{ header X-Get 1 }}\n{text}\n}}")
+                }
                 _ => format!("example.com {{\nfiles /var/www\n{text}\n}}"),
             };
             let file = sources.add(Path::new("x"), whole);
