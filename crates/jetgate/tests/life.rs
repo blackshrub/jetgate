@@ -7,6 +7,7 @@ use std::{
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
     os::unix::net::UnixDatagram,
+    process::Command,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
     thread,
     time::{Duration, Instant},
@@ -598,8 +599,11 @@ impl Copy {
 
     /// Puts another program into its place, as the package managers do it.
     fn put(&self, program: &[u8]) {
-        let new = self.0.with_extension("new");
-        fs::write(&new, program).unwrap();
+        let (new, data) = (self.0.with_extension("new"), self.0.with_extension("data"));
+        // Another test may begin a process at this moment. It would hold a file that is written here, and Linux starts no program that
+        // somebody writes to. So another process writes it.
+        fs::write(&data, program).unwrap();
+        assert!(Command::new("cp").args([&data, &new]).status().unwrap().success());
         fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         fs::rename(new, &self.0).unwrap();
     }

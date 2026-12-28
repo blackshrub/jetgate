@@ -215,6 +215,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "How the certificate of an application with https:// is checked: any, checked, or a file.",
     ),
     (
+        "app-client-certificate",
+        Anywhere,
+        "app-client-certificate /etc/ssl/jetgate.pem /etc/ssl/jetgate.key\napp-client-certificate off",
+        "The certificate that jetgate itself shows to an application with https:// that asks for one, and its key.",
+    ),
+    (
         "retry",
         Anywhere,
         "retry failure timeout 502 503\nretry failure tries 2 within 10s\nretry off",
@@ -357,7 +363,16 @@ pub fn most(name: &str, first: &str) -> usize {
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" | "expires"
         | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
         | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
-        "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
+        "login"
+        | "app-redirect"
+        | "timeout"
+        | "client-certificates"
+        | "user"
+        | "log-format"
+        | "match"
+        | "tls"
+        | "buffer"
+        | "app-client-certificate" => 2,
         "app-certificate" | "certificate" | "speed" => 3,
         "cache-store" => 4,
         _ => usize::MAX,

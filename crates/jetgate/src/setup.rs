@@ -697,7 +697,7 @@ impl Setup {
             return None;
         }
         let (settings, _) = uses.first()?;
-        let mut by = self.client(settings.checked());
+        let mut by = self.client(settings);
         let check = about.check.as_ref()?;
         // Some that speak gRPC do not let anybody in who does not say so at once.
         if check.grpc.is_some() || check.path.is_none() && uses.iter().all(|(_, app)| app.is_grpc()) {
@@ -712,13 +712,16 @@ impl Setup {
         Some(Secured::new(by, name, &about.name, group))
     }
 
-    /// Checks the certificates of applications in this way.
-    pub fn client(&self, how: &model::Checked) -> tls::Client {
-        match how {
-            model::Checked::No => tls::Client::any(),
-            model::Checked::ByKnown => tls::Client::known(),
-            // The file was read before this configuration was taken.
-            model::Checked::ByFile(path) => self.live.ports.trusted.get(path).cloned().flatten().unwrap_or_else(tls::Client::known),
+    /// How the certificate of an application is checked, and what is shown to it.
+    pub fn client(&self, settings: &Settings) -> tls::Client {
+        match (settings.checked(), &settings.app_identity) {
+            (model::Checked::No, None) => tls::Client::any(),
+            (model::Checked::ByKnown, None) => tls::Client::known(),
+            // The files were read before this configuration was taken.
+            (how, shown) => {
+                let known = self.live.ports.clients.get(shown).and_then(|known| known.get(how)?.clone());
+                known.unwrap_or_else(tls::Client::known)
+            }
         }
     }
 

@@ -1924,3 +1924,27 @@ jetgate.conf:9:5: gRPC passes every message on at once, so nothing is held back 
 5 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a certificate for an application without a file, and with one too many
+example.com {
+    app https://10.0.0.5:8443
+    app-client-certificate
+    /api/* {
+        app-client-certificate own.pem own.key other.pem
+    }
+}
+---
+jetgate.conf:3:5: "app-client-certificate" needs a file with the certificate, and one with its key
+  3 |     app-client-certificate
+    |     ^^^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     app-client-certificate /etc/ssl/jetgate.pem
+
+jetgate.conf:5:48: nothing may follow "own.key" here
+  5 |         app-client-certificate own.pem own.key other.pem
+    |                                                ^^^^^^^^^
+  Write this instead:
+    |         app-client-certificate own.pem own.key
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

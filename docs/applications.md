@@ -291,6 +291,18 @@ example.com {
 | `app-certificate /etc/ssl/own-ca.pem` | Valid certificates of the authorities in this file |
 | `app-certificate any` | All, including self-signed and expired ones: the connection is encrypted, but the identity of the application is not verified |
 
+If the application wants to know who connects (mutual TLS), jetgate presents a certificate of its own:
+
+```jetgate
+example.com {
+  app https://10.0.0.5:8443
+  app-client-certificate /etc/ssl/jetgate.pem /etc/ssl/jetgate.key
+}
+```
+
+The first file contains the certificate, followed by those of the intermediate authorities, the second one its private key. If one file contains
+everything, it is enough to name that one. After a renewal, `jetgate reload` reads the files again.
+
 - **Name:** the certificate must be issued for the host in the `app` line, or for the name of the group. If it is issued for another name,
   add that name with `as`. jetgate also sends the name to the application (SNI). An IP address is not sent, and the certificate must
   contain the address.
@@ -298,7 +310,6 @@ example.com {
 - **Errors:** if the TLS connection fails, the next server in the group receives the request. If no server is left, the client receives the
   status 502, and the log states the reason.
 - **Protocol:** HTTP/1.1. Applications that speak [gRPC](#grpc) are reached over HTTP/2.
-- **Not supported:** a client certificate for jetgate itself.
 
 ## gRPC
 
@@ -359,6 +370,7 @@ For a site or a path:
 | `app-header X-Real-IP {client}` | An additional request header, besides [the standard ones](behind.md#what-the-application-learns). | |
 | `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
 | `app-certificate /etc/ssl/own-ca.pem` | The certificates that an application with `https://` may present: `checked`, `any` or a file with the certificate of the authority. With `as NAME`, the name in the certificate. | `checked` |
+| `app-client-certificate cert.pem key.pem` | The certificate that jetgate [presents to an application](#applications-behind-https) with `https://`, and its private key. Also `off`. | none |
 | `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in redirects from the application server. | its own address |
 | `hide X-Cache-Status` | A response header that is [not sent to clients](headers.md). | |
 | `replace old new once` | Replaces text in responses. `off` disables the replacements of the site. | |
@@ -406,7 +418,8 @@ also with `last_byte`.
 
 `underscores_in_headers on;` is translated to `app-underscore on`.
 
-`proxy_ssl_verify`, `proxy_ssl_trusted_certificate` and `proxy_ssl_name` are translated to [`app-certificate`](#applications-behind-https).
+`proxy_ssl_verify`, `proxy_ssl_trusted_certificate` and `proxy_ssl_name` are translated to [`app-certificate`](#applications-behind-https),
+`proxy_ssl_certificate` and `proxy_ssl_certificate_key` to `app-client-certificate`.
 Without `proxy_ssl_verify on`, an application with `https://` may present any certificate, as in nginx.
 
 `grpc_pass` is translated to an `app` line with [`grpc://`](#grpc), and the related directives such as `grpc_set_header` and

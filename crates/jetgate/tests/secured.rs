@@ -1,7 +1,10 @@
 //! Checks applications behind https, against a TLS server of the test's own.
 mod common;
 
-use common::{authority::authority, *};
+use common::{
+    authority::{authority, two_sites},
+    *,
+};
 use rustls::{
     HandshakeKind, ServerConfig, ServerConnection, StreamOwned,
     crypto::aws_lc_rs::{default_provider, sign::any_supported_type},
@@ -332,4 +335,52 @@ fn time_of_a_request() {
         times.sort();
         println!("{target}: half of all requests within {:?}, 99 of 100 within {:?}", times[2500], times[4950]);
     }
+}
+
+/// Two applications behind one address. The second lets nobody in without a certificate of our authority, and says who came.
+fn strict() -> Server {
+    let lines = "client-certificates root.pem\n respond 200 \"{tls.client} {tls.client.name}\"";
+    two_sites("respond 200 open", lines, &[], false)
+}
+
+#[test]
+fn an_application_learns_who_jetgate_is() {
+    let (application, authority) = (strict(), authority());
+    let (chain, key) = &authority.signed[2];
+    let app = format!("app https://{}/", application.address);
+    let config = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\napp-header host other.test\napp-certificate root.pem as other.test\n\
+         app-client-certificate visitor.pem visitor.key\n/known/* {app}\n/one-file/* {{\n{app}\napp-client-certificate both.pem\n}}\n\
+         /nobody/* {{\n{app}\napp-client-certificate off\n}}\n}}\n"
+    );
+    let both = format!("{key}{chain}");
+    let files = [("root.pem", &*authority.root), ("visitor.pem", chain), ("visitor.key", key), ("both.pem", &both)];
+    let server = Server::with(&config, &files);
+    let mut visitor = visitor(&server);
+    for _ in 0..2 {
+        let (status, body) = ask(&mut visitor, "/known/");
+        assert!(status == 200 && body.starts_with("SUCCESS ") && body.contains("visitor"), "{status} {body}");
+        // Neither the open connection nor the session of the others lets anybody in who shows nothing.
+        assert_eq!(ask(&mut visitor, "/nobody/").0, 502);
+        assert_eq!(ask(&mut visitor, "/one-file/").0, 200);
+    }
+}
+
+#[test]
+fn a_site_like_nginx_shows_its_certificate_to_an_application() {
+    let (application, authority) = (strict(), authority());
+    let (chain, key) = &authority.signed[2];
+    let to = format!(
+        "proxy_pass https://{}/; proxy_set_header Host other.test; proxy_ssl_name other.test; proxy_ssl_server_name on;",
+        application.address
+    );
+    let config = format!(
+        "http {{ server {{\nlisten 127.0.0.1:0; server_name example.org;
+        proxy_ssl_certificate visitor.pem; proxy_ssl_certificate_key visitor.key;
+        location / {{ {to} }}
+        location /nobody/ {{ {to} proxy_ssl_certificate \"\"; }}\n}}\n}}\n"
+    );
+    let server = Server::with(&config, &[("visitor.pem", chain), ("visitor.key", key)]);
+    let mut visitor = visitor(&server);
+    assert_eq!((ask(&mut visitor, "/").0, ask(&mut visitor, "/nobody/").0), (200, 502));
 }

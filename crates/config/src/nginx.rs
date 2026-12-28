@@ -668,8 +668,8 @@ const MISSING_THERE: &[(&str, &str)] = &[
     ("modifier2", "the server does not speak uWSGI yet"),
     ("pass_trailers", "nothing can be sent behind an answer yet"),
     ("set_body", "the body of a request is not changed"),
-    ("ssl_certificate", "the server does not show a certificate to an application yet"),
-    ("ssl_certificate_key", "the server does not show a certificate to an application yet"),
+    ("ssl_certificate", "the certificate for an application cannot be chosen with a variable"),
+    ("ssl_certificate_key", "the certificate for an application cannot be chosen with a variable"),
     ("ssl_crl", "lists of revoked certificates are not read yet"),
     ("ssl_password_file", "a key with a password cannot be read"),
     ("store", "answers are not written into files"),
@@ -1994,6 +1994,17 @@ impl Translator<'_> {
                                 words.extend([own("as"), self.fill(name)]);
                             }
                             out.push(make(line, "app-certificate", words));
+                        }
+                        "ssl_certificate" | "ssl_certificate_key" if !first.text.contains('$') => {
+                            let (chain, own_key) = (level.word(&key("ssl_certificate")), level.word(&key("ssl_certificate_key")));
+                            if once("app-client-certificate")
+                                && let Some(chain) = chain
+                            {
+                                // Without a file nothing is shown.
+                                let files = [Some(chain), own_key].into_iter().flatten().cloned();
+                                let words = if chain.text.is_empty() { vec![own("off")] } else { files.collect() };
+                                out.push(make(line, "app-client-certificate", words));
+                            }
                         }
                         // These belong to "uwsgi_pass" and "scgi_pass", which cannot be done yet.
                         "param" => {}

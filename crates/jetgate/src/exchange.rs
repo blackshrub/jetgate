@@ -1438,7 +1438,7 @@ fn group_for(known: &Known, app: &App) -> Option<(Rc<Group>, Option<Secured>)> {
     };
     let settings = &known.area.settings;
     let name = settings.app_name.as_ref().map(|name| String::from_utf8_lossy(&known.filled(name)).into_owned());
-    let client = known.setup.client(settings.checked());
+    let client = known.setup.client(settings);
     let client = if app.is_grpc() { client.for_http2() } else { client };
     let secured = Secured::new(client, name, &address, &group);
     Some((group, Some(secured)))

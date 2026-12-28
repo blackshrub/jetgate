@@ -2287,6 +2287,13 @@ impl Loader {
                     rest => return self.needs(line, rest.first(), "nothing more, or as and the name in the certificate").unwrap_or(true),
                 };
             }
+            "app-client-certificate" if is_off => settings.app_identity = None,
+            "app-client-certificate" => match words {
+                // One file may hold both.
+                [file] => settings.app_identity = Some((PathBuf::from(&file.text), PathBuf::from(&file.text))),
+                [file, key] => settings.app_identity = Some((PathBuf::from(&file.text), PathBuf::from(&key.text))),
+                _ => self.needs(line, words.get(2), "a file with the certificate, and one with its key").unwrap_or_default(),
+            },
             "retry" => self.retry(line, settings),
             "app-finishes" => settings.app_finishes = self.switch(line),
             "early-hints" => settings.early_hints = self.switch(line),

@@ -1,13 +1,14 @@
 //! The side that opens a connection: this server towards an application.
-use crate::{Connection, Error, Problem};
+use crate::{Certificate, Connection, Error, Problem};
 use rustls::{
     ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
     client::{
-        UnbufferedClientConnection,
+        ResolvesClientCert, Resumption, UnbufferedClientConnection,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
     crypto::{WebPkiSupportedAlgorithms, aws_lc_rs::default_provider},
     pki_types::{CertificateDer, ServerName, UnixTime},
+    sign::SingleCertAndKey,
 };
 use std::fmt;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
@@ -26,6 +27,9 @@ static KNOWN: LazyLock<Client> = LazyLock::new(|| Client::new(Some(webpki_roots:
 type Own = (Vec<CertificateDer<'static>>, Weak<[Arc<ClientConfig>; 2]>);
 /// Those with authorities of their own, for as long as somebody has them.
 static OWN: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+type Showing = (Client, Vec<CertificateDer<'static>>, Weak<[Arc<ClientConfig>; 2]>);
+/// Those that show a certificate of this server, for as long as somebody has them.
+static SHOWING: Mutex<Vec<Showing>> = Mutex::new(Vec::new());
 
 impl Client {
     /// Takes every certificate, also one that has expired or that the other side has made itself. The other side still has
@@ -55,6 +59,26 @@ impl Client {
         let client = Self::new(Some(store));
         own.push((roots, Arc::downgrade(&client.ways)));
         Ok(client)
+    }
+
+    /// Checks the same, and shows this certificate to an application that asks for one. It shares neither connections nor sessions with those
+    /// that show another one or none: a session goes on as the one it was begun by.
+    pub fn showing(&self, certificate: &Certificate) -> Self {
+        let chain = &certificate.key.cert;
+        let mut showing = SHOWING.lock().unwrap_or_else(PoisonError::into_inner);
+        showing.retain(|(.., ways)| ways.strong_count() > 0);
+        let known = showing.iter().find(|(checks, shown, _)| Arc::ptr_eq(&checks.ways, &self.ways) && shown == chain);
+        if let Some(ways) = known.and_then(|(.., ways)| ways.upgrade()) {
+            return Self { ways, ..self.clone() };
+        }
+        let resolver: Arc<dyn ResolvesClientCert> = Arc::new(SingleCertAndKey::from(certificate.key.clone()));
+        let ways = Arc::new(self.ways.each_ref().map(|way| {
+            let mut way = ClientConfig::clone(way);
+            (way.client_auth_cert_resolver, way.resumption) = (resolver.clone(), Resumption::default());
+            Arc::new(way)
+        }));
+        showing.push((self.clone(), chain.clone(), Arc::downgrade(&ways)));
+        Self { ways, ..self.clone() }
     }
 
     /// Without authorities nothing is checked.

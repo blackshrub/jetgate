@@ -715,6 +715,8 @@ pub struct Settings {
     pub app_certificate: Option<Checked>,
     /// The name that is asked for and checked with TLS. Without it, that of the address.
     pub app_name: Option<Text>,
+    /// What this server shows to an application that asks for a certificate: the file with it, and the one with its key.
+    pub app_identity: Option<(PathBuf, PathBuf)>,
     pub hidden: Vec<String>,
     pub retry: Retry,
     /// Rewrites the start of redirects.
@@ -923,7 +925,7 @@ pub struct CopyTo {
 }
 
 /// How the certificate of an application is checked.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Checked {
     No,
     ByKnown,
@@ -1163,6 +1165,7 @@ impl Default for Settings {
             app_headers: usual_app_headers(),
             app_certificate: None,
             app_name: None,
+            app_identity: None,
             hidden: usually_hidden(),
             retry: Retry::default(),
             redirects: Vec::new(),

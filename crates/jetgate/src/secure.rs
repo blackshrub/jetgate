@@ -40,9 +40,11 @@ pub struct Ports {
     pub troubles: Troubles,
     /// What the owner should know.
     pub notes: Vec<String>,
-    /// Those who check applications by a file, as the configuration names it.
-    pub trusted: HashMap<PathBuf, Option<tls::Client>>,
+    /// Those who ask applications with the help of files: for what is shown to them, one for each check. Nothing when a file was wrong.
+    pub clients: HashMap<Option<(PathBuf, PathBuf)>, Checks>,
 }
+
+type Checks = HashMap<model::Checked, Option<tls::Client>>;
 
 /// What is known about an encrypted connection.
 #[derive(Clone)]
@@ -83,14 +85,26 @@ impl Ports {
                 site
             });
         }
-        let mut trusted = HashMap::new();
+        let mut clients = HashMap::<_, Checks>::new();
         for (_, area) in blocks(config) {
-            if let model::Checked::ByFile(path) = area.settings.checked() {
-                trusted.entry(path.clone()).or_insert_with(|| {
+            let (how, shown) = (area.settings.checked(), &area.settings.app_identity);
+            let has_file = shown.is_some() || matches!(how, model::Checked::ByFile(_));
+            if !has_file || clients.get(shown).is_some_and(|known| known.contains_key(how)) {
+                continue;
+            }
+            let mut client = match how {
+                model::Checked::No => Some(tls::Client::any()),
+                model::Checked::ByKnown => Some(tls::Client::known()),
+                model::Checked::ByFile(path) => {
                     let client = tls::authorities(&base.join(path)).and_then(tls::Client::trusting);
                     client.map_err(|problem| reader.say(place(area.at), &problem)).ok()
-                });
+                }
+            };
+            if let Some((chain, key)) = shown {
+                let own = reader.certificate(chain, key, &|| place(area.at));
+                client = client.zip(own).map(|(client, own)| client.showing(&own));
             }
+            clients.entry(shown.clone()).or_default().insert(how.clone(), client);
         }
         let mut ports: Vec<Option<Arc<Port>>> = Vec::new();
         let answers = Arc::<Answers>::default();
@@ -151,7 +165,7 @@ impl Ports {
         if !reader.problems.is_empty() {
             return Err(reader.problems);
         }
-        Ok(Self { trusted, ports, rules, lacks, answers, troubles: Troubles::default(), notes: reader.notes })
+        Ok(Self { clients, ports, rules, lacks, answers, troubles: Troubles::default(), notes: reader.notes })
     }
 
     /// What a listener needs, if it speaks TLS.
@@ -232,23 +246,24 @@ impl<'a> Reader<'a> {
         let _ = writeln!(self.problems, "{place}: {problem}");
     }
 
+    fn certificate(&mut self, chain: &'a PathBuf, key: &'a PathBuf, place: &dyn Fn() -> String) -> Option<Certificate> {
+        if let Some(known) = self.files.get(&(chain, key)) {
+            return known.clone();
+        }
+        let read = Certificate::from_files(&self.base.join(chain), &self.base.join(key));
+        let read = read.map_err(|problem| self.say(place(), &problem)).ok();
+        if let Some(warning) = read.as_ref().and_then(|read| read.warning(SystemTime::now())) {
+            self.notes.push(format!("{}: {warning}", place()));
+        }
+        self.files.insert((chain, key), read.clone());
+        read
+    }
+
     fn site(&mut self, tls: &'a model::Tls, place: &dyn Fn(At) -> String) -> Site {
         let mut certificates = Vec::new();
         if let model::Certificate::Files(files) = &tls.certificate {
             for (chain, key) in files {
-                let known = match self.files.get(&(chain, key)) {
-                    Some(known) => known.clone(),
-                    None => {
-                        let read = Certificate::from_files(&self.base.join(chain), &self.base.join(key));
-                        let read = read.map_err(|problem| self.say(place(tls.at), &problem)).ok();
-                        if let Some(warning) = read.as_ref().and_then(|read| read.warning(SystemTime::now())) {
-                            self.notes.push(format!("{}: {warning}", place(tls.at)));
-                        }
-                        self.files.insert((chain, key), read.clone());
-                        read
-                    }
-                };
-                certificates.extend(known);
+                certificates.extend(self.certificate(chain, key, &|| place(tls.at)));
             }
         }
         let clients = match &tls.clients {
