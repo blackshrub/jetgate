@@ -157,8 +157,9 @@ fn on_disk(folder: &str) -> &Path {
     Path::new(if folder.is_empty() { "/" } else { folder })
 }
 
-fn left_out(at: At, text: String) -> Line {
-    Line::new(at, [ENDED.to_owned(), text])
+/// For folders that nobody looked into. A file there can close them, so nothing goes on without an answer.
+fn left_out(at: At, text: String, fix: &str) -> Line {
+    Line::new(at, [ENDED.to_owned(), text, fix.to_owned()])
 }
 
 /// WordPress writes these lines itself: everything that is no file goes to one page. They become one line.
@@ -227,6 +228,10 @@ impl Reader<'_> {
         let base = all("serverroot").next_back().and_then(|line| line.words.get(1)).map_or("", |word| word.text.trim_end_matches('/'));
         let root = all("documentroot").next_back().and_then(|line| line.words.get(1));
         let mut seen = HashSet::new();
+        let is_searched = |folder: &str| {
+            let opens_later = |rule: &Rule| rule.is_open() && rule.folder.starts_with(on_disk(folder));
+            Allowed::at(&rules, folder).is_open() || rules.iter().any(opens_later)
+        };
         for start in root.into_iter().chain(all("alias").filter_map(|line| line.words.get(2))) {
             let at = start.at;
             let path = if start.text.starts_with('/') { start.text.clone() } else { format!("{base}/{}", start.text) };
@@ -242,18 +247,19 @@ impl Reader<'_> {
             let Ok(real) = fs::canonicalize(on_disk(start)) else { continue };
             // Each folder comes with the links that led to it.
             let mut open = vec![(start.to_owned(), Vec::<PathBuf>::new())];
-            let mut count = 0;
+            let (mut count, mut rounds) = (0, Vec::new());
             while let Some((folder, links)) = open.pop() {
                 self.access_file(&folder, &names, &rules, &mut seen, &mut out)?;
-                let opens_later = |rule: &Rule| rule.is_open() && rule.folder.starts_with(on_disk(&folder));
-                if !Allowed::at(&rules, &folder).is_open() && !rules.iter().any(opens_later) {
+                if !is_searched(&folder) {
                     continue;
                 }
                 count += 1;
                 if count > MOST {
-                    let text =
-                        format!("the search for .htaccess files ended after {MOST} folders, at {folder}, so rules in the rest are missing");
-                    out.push(left_out(at, text));
+                    let text = format!(
+                        "the search for .htaccess files ended after {MOST} folders, at {folder}, and rules in the rest would be missing"
+                    );
+                    let fix = "Write \"AllowOverride None\" in a <Directory> section for the folder that holds so many folders";
+                    out.push(left_out(at, text, fix));
                     break;
                 }
                 let entries = match fs::read_dir(on_disk(&folder)) {
@@ -262,7 +268,8 @@ impl Reader<'_> {
                     Err(why) => {
                         out.push(left_out(
                             at,
-                            format!("{folder} cannot be searched for .htaccess files, so rules below it are missing: {why}"),
+                            format!("{folder} cannot be searched for .htaccess files, and rules below it would be missing: {why}"),
+                            "Allow jetgate to list this folder, or write \"AllowOverride None\" in a <Directory> section for it",
                         ));
                         continue;
                     }
@@ -274,25 +281,42 @@ impl Reader<'_> {
                     if !kind.is_dir() && !(kind.is_symlink() && entry.path().is_dir()) {
                         continue;
                     }
+                    if entry.file_name().to_str().is_none() {
+                        let text = format!("the name of {path} is not UTF-8, and rules in .htaccess files there would be missing");
+                        let fix = "Rename the folder, or write \"AllowOverride None\" in a <Directory> section for the folder around it";
+                        out.push(left_out(at, text, fix));
+                        continue;
+                    }
                     let mut links = links.clone();
                     if kind.is_symlink() {
                         let to = fs::canonicalize(entry.path()).unwrap_or_default();
-                        let is_around = fs::canonicalize(on_disk(&folder)).is_ok_and(|here| here.starts_with(&to));
-                        if !to.starts_with(&real) || is_around || links.contains(&to) {
-                            let text =
-                                format!("the search for .htaccess files does not follow the link {path}, so rules behind it are missing");
-                            out.push(left_out(at, text));
+                        let is_around = || fs::canonicalize(on_disk(&folder)).is_ok_and(|here| here.starts_with(&to));
+                        if links.contains(&to) || to.starts_with(&real) && is_around() {
+                            rounds.push((path, to));
                             continue;
                         }
                         links.push(to);
-                    } else if entry.file_name().to_str().is_none() {
-                        out.push(left_out(at, format!("the name of {path} is not UTF-8, so rules in .htaccess files there are missing")));
-                        continue;
                     }
                     inner.push((path, links));
                 }
                 inner.sort_unstable_by(|one, other| other.cmp(one));
                 open.extend(inner);
+            }
+            // Behind these links the same folders come again and again, each time with a longer address.
+            rounds.retain(|(path, _)| is_searched(path));
+            if rounds.is_empty() {
+                continue;
+            }
+            let files = out.iter().filter(|line| line.name() == FILE).map(|line| on_disk(&line.words[1].text));
+            let files: Vec<_> = files.filter_map(|folder| Some((folder.to_owned(), fs::canonicalize(folder).ok()?))).collect();
+            for (path, to) in rounds {
+                // The file of a folder around the link holds behind it anyway.
+                if files.iter().any(|(folder, real)| real.starts_with(&to) && !Path::new(&path).starts_with(folder)) {
+                    let text = format!(
+                        "the link {path} leads back to a folder around it, and rules in .htaccess files behind it would be missing"
+                    );
+                    out.push(left_out(at, text, "Delete the link, or write \"AllowOverride None\" in a <Directory> section for it"));
+                }
             }
         }
         // Without a rule for them, a section for a folder like /.well-known would show the files themselves.

@@ -2,6 +2,7 @@
 //!
 //! Apache adds up all sections that fit. jetgate picks one block. So every block with a path holds the result for its
 //! addresses, and the blocks for file names stand in each of them: no file gets past a rule because another block won.
+use super::folders::{Folders, Reach};
 use super::{
     Line, Sites, Word, is_in,
     logins::{self, How, Login},
@@ -184,6 +185,8 @@ enum Place {
     Address(String),
     /// A pattern for addresses, in our words. It may only hold in a folder.
     Pattern(Vec<Word>, Option<String>),
+    /// A pattern for folders on the disk.
+    Folders(Folders),
 }
 
 pub(super) struct Section<'a> {
@@ -529,7 +532,7 @@ impl<'a> Sites<'a> {
                 all.push(Section { list, ..Section::new(line, place, (0, 0)) });
             }
             if within.is_none() && line.name() == htaccess::ENDED {
-                self.once(line.at(), line.words[1].text.clone(), None);
+                self.once(line.at(), line.words[1].text.clone(), Some(&line.words[2].text));
             }
             let is_access = line.name() == htaccess::FILE;
             let is_folder = (is_access || line.name().starts_with("directory")) && line.block.is_some();
@@ -558,24 +561,26 @@ impl<'a> Sites<'a> {
                     (_, Some(pattern)) => Some(Place::Pattern(vec![word(about, "~"), word(about, pattern)], within.map(str::to_owned))),
                     _ => None,
                 }
+            } else if is_folder && is_pattern {
+                // For names of files inside, both patterns would have to fit.
+                let has_names = line.block.iter().flatten().any(|line| is_in(" files filesmatch ", line.name()));
+                Folders::of(&about.text).filter(|_| !has_names).map(Place::Folders)
             } else if is_folder {
-                (!is_pattern && !is_wild).then(|| Place::Folder(about.text.trim_end_matches('/').to_owned()))
+                (!is_wild).then(|| Place::Folder(about.text.trim_end_matches('/').to_owned()))
             } else if is_pattern {
                 Some(Place::Pattern(vec![word(about, "~"), word(about, &*about.text)], None))
             } else {
                 (about.text.starts_with('/') && !is_wild).then(|| Place::Address(about.text.clone()))
             };
             let Some(place) = place else {
-                let text =
-                    format!("this version cannot tell which addresses <{}> is about, and its rules would be missing", self.shown(line));
-                let fix = "Write one section for each folder, or <LocationMatch> with a pattern for the address";
-                self.once(line.at(), text, Some(fix));
+                self.unclear(line);
                 continue;
             };
             // A file `.htaccess` comes right after the section of its folder. For names of files the deepest folder comes last too.
             let depth = |folder: &str, is_access: bool| 2 * folder.matches('/').count() + usize::from(is_access);
             let rank = match &place {
                 Place::Folder(folder) => (0, depth(folder, is_access)),
+                Place::Folders(_) => (1, 0),
                 _ if is_file => {
                     let is_inside = around.last().is_some_and(|one| one.name() == htaccess::FILE);
                     (2, within.map_or(0, |folder| 1 + depth(folder, is_inside)))
@@ -667,6 +672,12 @@ impl<'a> Sites<'a> {
         }
     }
 
+    fn unclear(&mut self, line: &Line) {
+        let text = format!("this version cannot tell which addresses <{}> is about, and its rules would be missing", self.shown(line));
+        let fix = "Write one section for each folder, or <LocationMatch> with a pattern for the address";
+        self.once(line.at(), text, Some(fix));
+    }
+
     /// Writes what the sections say into a site and its blocks.
     pub(super) fn merge(&mut self, all: &[&Section<'a>], root: Option<String>, blocks: Vec<Line>, from: &'a Line, out: &mut Vec<Line>) {
         let mut all = all.to_vec();
@@ -724,27 +735,50 @@ impl<'a> Sites<'a> {
     /// The inside of a block, and the text of the blocks for names in it.
     fn node(&mut self, nodes: &[Node], at: usize, all: &[&Section<'a>], outer: &State<'a>, from: &'a Line) -> (String, Vec<Line>) {
         let node = &nodes[at];
-        let holds = |section: &Section| match &section.place {
-            Place::Folder(start) => node.folder.as_deref().is_some_and(|folder| below(folder, start).is_some()),
-            Place::Address(url) => below(&node.url, url).is_some(),
-            Place::Pattern(..) => false,
-        };
+        // The sections for all of it, and what each pattern for folders is about if that is only a part.
+        let (mut held, mut parts) = (Vec::new(), Vec::new());
+        for (number, &section) in all.iter().enumerate() {
+            let mut part = None;
+            let holds = match (&section.place, node.folder.as_deref()) {
+                (Place::Folder(start), Some(folder)) => below(folder, start).is_some(),
+                (Place::Address(url), _) => below(&node.url, url).is_some(),
+                (Place::Folders(folders), Some(folder)) => {
+                    let reach = if node.is_exact { folders.file(folder) } else { folders.reach(&node.url, folder) };
+                    let is_all = matches!(reach, Some(Reach::All));
+                    match reach {
+                        Some(Reach::Part(wide, narrow)) => part = Some((wide, narrow)),
+                        Some(_) => {}
+                        None => {
+                            section.is_used.set(true);
+                            self.unclear(section.line);
+                        }
+                    }
+                    is_all
+                }
+                _ => false,
+            };
+            if holds {
+                held.push((number, section));
+            }
+            parts.push(part);
+        }
         let mut state = State::default();
-        all.iter().filter(|section| holds(section)).for_each(|section| state.add(section));
+        held.iter().for_each(|(_, section)| state.add(section));
         let mut out = node.lines.clone();
         out.extend(self.difference(&state, outer, false, from));
         // Of the blocks for names the first one counts. Those with a rule for visitors come first, the last word of Apache before.
         let mut patterns = Vec::new();
         for (number, section) in all.iter().enumerate() {
-            let Place::Pattern(head, within) = &section.place else { continue };
             let is_inside = |start: &String| node.folder.as_deref().is_some_and(|folder| below(folder, start).is_some());
-            if !within.as_ref().is_none_or(is_inside) {
-                continue;
-            }
+            let mut head = match &section.place {
+                Place::Pattern(head, within) if within.as_ref().is_none_or(is_inside) => head.clone(),
+                Place::Folders(_) if parts[number].is_some() => Vec::new(),
+                _ => continue,
+            };
             let mut inner = State::default();
-            all.iter().filter(|one| holds(one) && one.rank <= section.rank).for_each(|one| inner.add(one));
+            held.iter().filter(|(_, one)| one.rank <= section.rank).for_each(|(_, one)| inner.add(one));
             inner.add(section);
-            all[number + 1..].iter().filter(|one| holds(one) && one.rank >= section.rank).for_each(|one| inner.add(one));
+            held.iter().filter(|(later, _)| *later > number).for_each(|(_, one)| inner.add(one));
             let is_closed = [&section.new, &section.old].into_iter().flatten().any(Who::is_nobody);
             if is_closed && !inner.who().is_nobody() {
                 let text = format!("a later section opens again what <{}> closes. These files stay closed here", self.shown(section.line));
@@ -752,13 +786,34 @@ impl<'a> Sites<'a> {
                 inner.new = Some(Who::nobody());
             }
             let has_rule = section.new.is_some() || section.old.is_some();
+            let mut is_first = false;
+            if let Some((wide, narrow)) = &parts[number] {
+                let (who, around, everybody) = (inner.who(), state.who(), Who::default());
+                // It is not known whether Apache means names of files too. So a rule that closes does, and one that opens does not.
+                let closes = who == around || who.is_nobody() || around == everybody;
+                if wide != narrow && !closes && !around.is_nobody() && who != everybody {
+                    let text =
+                        format!("<{}> also fits names of files, and this version cannot tell who may see those", self.shown(section.line));
+                    self.once(section.line.at(), text, Some("End the pattern with a slash, so that it is about folders only"));
+                }
+                let place = &section.line.words[0];
+                head = vec![word(place, "~"), word(place, if closes { &**wide } else { &**narrow })];
+                // A later pattern takes the place of this one. `Require` does not lift `Deny`, so this one has to come first then.
+                is_first = all[number + 1..].iter().any(|one| {
+                    let has_place = matches!(one.place, Place::Pattern(..) | Place::Folders(_)) && (one.new.is_some() || one.old.is_some());
+                    has_place && (section.new.is_some() && one.new.is_none() || section.old.is_some() && one.old.is_none())
+                });
+                if is_first && !who.is_nobody() {
+                    self.unclear(section.line);
+                }
+            }
             let lines = self.difference(&inner, &state, has_rule, section.line);
             if !lines.is_empty() {
-                patterns.push((has_rule, number, block(head.clone(), lines)));
+                patterns.push(((!is_first, !has_rule, usize::MAX - number), block(head, lines)));
             }
         }
-        patterns.sort_by_key(|(has_rule, number, _)| (!has_rule, usize::MAX - number));
-        let patterns: Vec<_> = patterns.into_iter().map(|(.., block)| block).collect();
+        patterns.sort_by_key(|(order, _)| *order);
+        let patterns: Vec<_> = patterns.into_iter().map(|(_, block)| block).collect();
         let own_names = text(&patterns);
         let parent = |url: &str| {
             let around = nodes.iter().enumerate().filter(|(_, one)| !one.is_exact && one.url != url && below(url, &one.url).is_some());

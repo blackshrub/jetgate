@@ -988,7 +988,6 @@ example.org {{
     has(&ask(&server, "/x", ""), &["X-Size: one x \r\n", "\r\n\r\n<>"]);
 }
 
-/// The server has no `login` yet, so these files go by addresses.
 #[test]
 fn a_file_htaccess_closes_its_folder_and_is_never_sent() {
     let folder = format!("{}/apache-htaccess", env!("CARGO_TARGET_TMPDIR"));
@@ -999,12 +998,23 @@ fn a_file_htaccess_closes_its_folder_and_is_never_sent() {
         ("www/club/.htaccess", "Require ip 192.0.2.7\n"),
         ("www/club/open/a.txt", "open"),
         ("www/club/open/.htaccess", "Require all granted\n"),
+        ("www/staff/a.txt", "inside"),
+        ("www/staff/.htaccess", &format!("AuthType Basic\nAuthName Staff\nAuthUserFile {folder}/users\nRequire valid-user\n")),
+        ("users", "anna:$apr1$jetgate1$piw/zx7Fdix8Jjwl2D217/\n"),
+        ("www/x/.git/config", "inside"),
+        ("www/x/private/a.txt", "inside"),
+        ("www/x/private/open/a.txt", "open"),
     ] {
         let path = format!("{folder}/{name}");
         fs::create_dir_all(std::path::Path::new(&path).parent().unwrap()).unwrap();
         fs::write(path, text).unwrap();
     }
-    let rule = format!("<Directory {folder}/www>\nAllowOverride AuthConfig\nRequire all granted\n</Directory>");
+    let rule = format!(
+        "<Directory {folder}/www>\nAllowOverride AuthConfig\nRequire all granted\n</Directory>\n\
+         <DirectoryMatch \"/\\.git\">\nRequire all denied\n</DirectoryMatch>\n\
+         <Directory ~ \"^{folder}/www/.*/private/\">\nRequire all denied\n</Directory>\n\
+         <DirectoryMatch \"/private/open/\">\nRequire all granted\n</DirectoryMatch>"
+    );
     let server = Server::with(&format!("Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}/www\n{rule}\n"), &[]);
     for (target, status) in [
         ("/a.txt", "200 "),
@@ -1013,7 +1023,16 @@ fn a_file_htaccess_closes_its_folder_and_is_never_sent() {
         ("/club/.htaccess", "403 "),
         ("/club/open/.htaccess", "403 "),
         ("/.htaccess", "403 "),
+        ("/staff/a.txt", "401 "),
+        ("/staff/.htaccess", "403 "),
+        ("/x/.git/config", "403 "),
+        ("/x/private/a.txt", "403 "),
+        ("/x/private/open/a.txt", "200 "),
     ] {
         has(&ask(&server, target, ""), &[status]);
+    }
+    // anna:secret and anna:wrong
+    for (login, status) in [("YW5uYTpzZWNyZXQ=", "200 "), ("YW5uYTp3cm9uZw==", "401 ")] {
+        has(&ask(&server, "/staff/a.txt", &format!("Authorization: Basic {login}\r\n")), &[status]);
     }
 }

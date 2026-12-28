@@ -736,9 +736,9 @@ fn rules_that_would_leave_a_folder_open_are_refused() {
              6 | Require host example.org\n    | ^^^^^^^\n  Write the addresses, such as Require ip 192.0.2.7\n",
         ),
         (
-            "<DirectoryMatch \"/private/\">\nRequire all denied\n</DirectoryMatch>",
-            ":5:2: this version cannot tell which addresses <DirectoryMatch /private/> is about, and its rules would be missing\n  \
-             5 | <DirectoryMatch \"/private/\">\n    |  ^^^^^^^^^^^^^^\n  \
+            "<DirectoryMatch \"/private$\">\nRequire all denied\n</DirectoryMatch>",
+            ":5:2: this version cannot tell which addresses <DirectoryMatch /private$> is about, and its rules would be missing\n  \
+             5 | <DirectoryMatch \"/private$\">\n    |  ^^^^^^^^^^^^^^\n  \
              Write one section for each folder, or <LocationMatch> with a pattern for the address\n",
         ),
     ];
@@ -1858,28 +1858,96 @@ fn a_line_that_may_not_stand_in_a_file_htaccess_is_named() {
     assert!(!text.contains("X-A") && text.contains("/a/* {"), "{text}");
 }
 
-#[test]
-fn the_search_for_files_htaccess_follows_links_inside_the_site_only() {
-    let folder = place("htaccess-links");
-    let main = in_www("htaccess-links", "AllowOverride All");
-    for (path, text) in
-        [("httpd.conf", &*main), ("www/a/.htaccess", "Require ip 10.0.0.0/8\n"), ("other/.htaccess", "Require all denied\n")]
-    {
-        fs::create_dir_all(folder.join(path).parent().unwrap()).unwrap();
-        fs::write(folder.join(path), text).unwrap();
-    }
-    for (to, link) in [("a", "www/also"), (".", "www/again"), ("../other", "www/out")] {
-        std::os::unix::fs::symlink(to, folder.join(link)).unwrap();
-    }
+/// A site with links, each with where it leads and where it is. A report comes only with a problem.
+fn with_links(name: &str, main: &str, files: &[(&str, &str)], links: &[(&str, &str)]) -> (String, Option<String>) {
+    let folder = place(name);
+    let place = |path: &str| {
+        let path = folder.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        path
+    };
+    [("httpd.conf", main)].iter().chain(files).for_each(|(path, text)| fs::write(place(path), text).unwrap());
+    links.iter().for_each(|(to, link)| std::os::unix::fs::symlink(to, place(link)).unwrap());
     let mut sources = Sources::default();
     let lines = apache::read(&mut sources, &folder.join("httpd.conf")).ok().unwrap();
-    let said = apache::translate(&sources, &lines);
+    let text = write(&apache::translate(&sources, &lines).lines);
+    let checked = check(&folder);
     fs::remove_dir_all(&folder).unwrap();
-    let text = write(&said.lines);
-    assert!(text.contains("/a/* {") && text.contains("/also/* {") && !text.contains("/out"), "{text}");
-    let notes = said.notes.iter().map(|note| &*note.text).collect::<Vec<_>>().join("\n");
-    for link in ["www/again", "www/out"] {
-        assert!(notes.contains(&format!("does not follow the link {}/{link}, ", folder.display())), "{notes}");
+    (text, (!checked.is_fine()).then(|| checked.report(&folder, true)))
+}
+
+#[test]
+fn the_search_for_files_htaccess_follows_links() {
+    let main = in_www("htaccess-links", "AllowOverride All");
+    let files = [("www/a/.htaccess", "Require ip 10.0.0.0/8\n"), ("other/.htaccess", "Require all denied\n")];
+    let (text, report) = with_links("htaccess-links", &main, &files, &[("a", "www/also"), ("../other", "www/out"), ("out", "www/twice")]);
+    assert_eq!(report, None);
+    for part in ["/a/* {", "/also/* {", "/out/* {", "/twice/* {"] {
+        assert!(text.contains(part), "{part} is missing:\n{text}");
+    }
+}
+
+#[test]
+fn a_link_back_is_named_when_rules_are_behind_it() {
+    let name = "htaccess-back";
+    let main = in_www(name, "AllowOverride All");
+    let again = format!("{}/www/again", place(name).display());
+    let none = format!("{main}<Directory {again}>\nAllowOverride None\n</Directory>\n");
+    let (inside, outside) = (("www/a/.htaccess", "Require all denied\n"), ("beside/.htaccess", "Require all denied\n"));
+    for (main, file, link, is_fine) in [
+        (&main, inside, ".", false),
+        (&main, ("www/.htaccess", "Require all granted\n"), ".", true),
+        (&main, outside, "..", false),
+        (&none, inside, ".", true),
+    ] {
+        let (_, report) = with_links(name, main, &[file], &[(link, "www/again")]);
+        let is_named = report.as_ref().is_some_and(|report| report.contains("again leads back to a folder around it, and rules"));
+        assert_eq!((report.is_none(), is_named), (is_fine, !is_fine), "{link} {report:?}");
+    }
+}
+
+#[test]
+fn too_many_folders_for_the_search_are_a_problem() {
+    let name = "htaccess-many";
+    let main = in_www(name, "AllowOverride All");
+    let (files, links): (Vec<_>, Vec<_>) = (0..150).map(|one| (format!("www/many/{one}/a.txt"), format!("www/links/{one}"))).unzip();
+    let files: Vec<_> = files.iter().map(|path| (&**path, "")).collect();
+    let links: Vec<_> = links.iter().map(|path| ("../many", &**path)).collect();
+    let report = with_links(name, &main, &files, &links).1.unwrap();
+    assert!(
+        report.contains("ended after 20000 folders, at ") && report.contains("Write \"AllowOverride None\" in a <Directory>"),
+        "{report}"
+    );
+    let main = format!("{main}<Directory {}/www/links>\nAllowOverride None\n</Directory>\n", place(name).display());
+    assert_eq!(with_links(name, &main, &files, &links).1, None);
+}
+
+#[test]
+fn a_pattern_for_folders_becomes_one_for_addresses() {
+    let site = |sections: &str| {
+        format!(
+            "Listen 80\n<Directory /var/www>\nRequire all granted\n</Directory>\n{sections}\n\
+             <VirtualHost *:80>\nServerName example.com\nDocumentRoot /var/www/html\nAlias /old /var/www/old\n</VirtualHost>\n"
+        )
+    };
+    let section = |pattern: &str, lines: &str| format!("<DirectoryMatch \"{pattern}\">\n{lines}\n</DirectoryMatch>\n");
+    let closed = "Require all denied";
+    let git = section(r"/\.git", "Deny from all") + "<FilesMatch \"a$\">\nRequire all granted\n</FilesMatch>";
+    for (number, (sections, parts)) in [
+        (section(r"/\.git", closed), &[r"/\.git"][..]),
+        (format!("<Directory ~ \"^/var/www/.*/private/\">\n{closed}\n</Directory>"), &["/private/"]),
+        (section("^/var/www/old/x/", closed), &["^/old/x/"]),
+        (section("^/var/www/html", closed) + &section("/open", "Require all granted"), &["deny all", "/open.*/"]),
+        (git, &[r"/\.git", "allow all"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (text, _) = said(&format!("folders-{number}"), &site(&sections));
+        let mut rest = &*text;
+        for part in parts {
+            rest = rest.split_once(part).unwrap_or_else(|| panic!("{part} is missing:\n{text}")).1;
+        }
     }
 }
 

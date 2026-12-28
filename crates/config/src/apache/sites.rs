@@ -7,6 +7,7 @@ use crate::{
 };
 use std::collections::HashSet;
 
+mod folders;
 mod headers;
 mod https;
 mod logins;
