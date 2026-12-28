@@ -22,6 +22,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// How long a test waits for something that comes in milliseconds. On a busy machine a server may get no processor for seconds, and only a
+/// test that fails waits this long.
+const PATIENCE: Duration = Duration::from_secs(20);
+
 pub const RULES: &str = r#"
 SecRuleEngine On
 SecRule ARGS "@contains attack" "id:1,phase:2,deny,status:403,log,msg:'An attack'"
@@ -369,7 +373,7 @@ impl Server {
         let start = Instant::now();
         loop {
             let all = fs::read_to_string(self.folder.join(name)).unwrap_or_default();
-            if all.contains(text) || start.elapsed() > Duration::from_secs(5) {
+            if all.contains(text) || start.elapsed() > PATIENCE {
                 return all;
             }
             thread::sleep(Duration::from_millis(5));
@@ -400,7 +404,7 @@ impl Server {
 
     pub fn logged(&self, text: &str) -> bool {
         let start = Instant::now();
-        while start.elapsed() < Duration::from_secs(5) {
+        while start.elapsed() < PATIENCE {
             if self.log.lock().unwrap().contains(text) {
                 return true;
             }
@@ -504,7 +508,7 @@ pub fn check_counts(protocol: &str, get: &mut dyn FnMut(&str) -> Answer) -> Stri
         if page.contains(&format!(",protocol=\"{protocol}\",code=\"204\"}} 3\n")) {
             return page;
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "{page}");
+        assert!(start.elapsed() < PATIENCE, "{page}");
         thread::sleep(Duration::from_millis(5));
     }
 }

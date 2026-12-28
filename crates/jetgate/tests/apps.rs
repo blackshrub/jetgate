@@ -409,7 +409,7 @@ fn nobody_stays_with_a_server_that_has_ended() {
 fn the_last_one_is_not_paused_by_mistake() {
     let (first, second) = (Backend::new(), Backend::new());
     let state = State::new();
-    let server = state.launch(&site(&format!("{}\n{}\ncheck /health every 60ms", first.address(), second.address())), true);
+    let server = state.launch(&site(&format!("{}\n{}\ncheck /health every 60ms within 5s", first.address(), second.address())), true);
     second.health.store(500, SeqCst);
     until("it still counts as well", || run(&server, &["apps"]).1.contains("left out"));
     let (code, said) = run(&server, &["pause", &first.address()]);

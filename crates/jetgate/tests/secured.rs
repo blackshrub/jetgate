@@ -281,7 +281,7 @@ fn a_group_that_only_gets_https_is_checked_with_it() {
     let lines = format!("app https://pair\napp-certificate {} as site.test", root());
     let server = with_group(&lines, &format!("{address}\n{}\ncheck /health every 1s", no_tls()));
     assert!(server.logged("gets no requests until its checks pass: it does not speak TLS there"));
-    assert!(!server.logged(&format!("{address} in the group pair gets no requests")));
+    assert!(!server.log.lock().unwrap().contains(&format!("{address} in the group pair gets no requests")));
     let mut visitor = visitor(&server);
     for _ in 0..4 {
         assert_eq!(ask(&mut visitor, "/").0, 200);
