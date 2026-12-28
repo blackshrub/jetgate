@@ -8,8 +8,12 @@ use config::{
 use std::{env, fs, path::PathBuf};
 
 /// Writes files into a folder of their own, and reads the first one.
+fn place(name: &str) -> PathBuf {
+    env::temp_dir().join(format!("jetgate-apache-{name}-{}", std::process::id()))
+}
+
 fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Checked) {
-    let folder = env::temp_dir().join(format!("jetgate-apache-{name}-{}", std::process::id()));
+    let folder = place(name);
     for (path, text) in files {
         let path = folder.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -95,16 +99,21 @@ fn mistakes_name_the_line_and_what_to_write() {
 
 /// What a configuration says in our language, and what there is to know about it.
 fn said(name: &str, text: &str) -> (String, Vec<String>) {
-    let (folder, checked) = folder(name, &[("httpd.conf", text)]);
+    said_with(name, &[("httpd.conf", text)])
+}
+
+/// The folder of these files is called /etc/apache2 in the answer.
+fn said_with(name: &str, files: &[(&str, &str)]) -> (String, Vec<String>) {
+    let (folder, checked) = folder(name, files);
     assert!(checked.is_fine(), "{}", checked.report(&folder, true));
     // The folder was only there for the check.
     fs::create_dir_all(&folder).unwrap();
-    fs::write(folder.join("httpd.conf"), text).unwrap();
+    files.iter().for_each(|(path, text)| fs::write(folder.join(path), text).unwrap());
     let mut sources = Sources::default();
     let lines = apache::read(&mut sources, &folder.join("httpd.conf")).ok().unwrap();
-    fs::remove_dir_all(&folder).unwrap();
     let said = apache::translate(&sources, &lines);
-    (write(&said.lines), said.notes.into_iter().map(|note| note.text).collect())
+    fs::remove_dir_all(&folder).unwrap();
+    (write(&said.lines).replace(folder.to_str().unwrap(), "/etc/apache2"), said.notes.into_iter().map(|note| note.text).collect())
 }
 
 #[test]
@@ -530,10 +539,15 @@ fn a_folder_beside_an_answer_is_never_sent() {
 
 /// The rules for visitors that hold for an address, as the server reads them.
 fn rules(text: &str, path: &str) -> String {
+    at(text, path, |settings| format!("{:?}", settings.access))
+}
+
+/// What the server gets for an address.
+fn at<T>(text: &str, path: &str, look: impl Fn(&config::model::Settings) -> T) -> T {
     let mut sources = Sources::default();
     let file = sources.add("jetgate.conf".as_ref(), text.to_owned());
     let (config, _) = load(&config::tree::parse(&sources, file).ok().unwrap(), std::path::Path::new("")).ok().unwrap();
-    format!("{:?}", config.sites[0].find(path.as_bytes()).settings.access)
+    look(&config.sites[0].find(path.as_bytes()).settings)
 }
 
 const CLOSED: &str = "[(false, None)]";
@@ -709,9 +723,9 @@ fn rules_that_would_leave_a_folder_open_are_refused() {
         ),
         (
             "<Directory /var/www/team>\nRequire valid-user\n</Directory>",
-            ":6:1: \"Require valid-user\" needs a login, which comes with a later step. Without it the folder would be open\n  \
+            ":6:1: somebody has to log in here, but no line AuthType says how, and then Apache lets in nobody\n  \
              6 | Require valid-user\n    | ^^^^^^^\n  \
-             Write this site in our own language with \"login\" for now. See: jetgate words login\n",
+             Write beside it: AuthType Basic, AuthName \"Staff\" and AuthUserFile /etc/apache2/users\n",
         ),
         (
             "<Location /status>\nRequire host example.org\n</Location>",
@@ -1586,4 +1600,195 @@ httpd.conf:23:1: "SetEnvIf Origin b TEXT" decides about a header, and this versi
      | ^^^^^^^^
   Give the variable another name in one of these sections, so that each goes by its own."##
     );
+}
+
+const USERS: (&str, &str) = ("users", "alice:{SHA}W6ph5Mm5Pz8GgiULbPgzG37mj9g=\n");
+const GROUPS: (&str, &str) = ("groups", "# who does what\nadmins: alice bob\nguests: carol\nadmins: dave alice\n");
+/// A site whose `ServerRoot` is the folder with this name.
+fn rooted(name: &str, lines: &str) -> String {
+    format!("ServerRoot {}\n{}", place(name).display(), site(lines))
+}
+
+const STAFF: &str = "AuthType Basic\nAuthName \"Staff only\"\nAuthUserFile users";
+
+#[test]
+fn a_login_is_inherited_line_by_line() {
+    let lines = format!(
+        "<Directory /var/www/staff>\n{STAFF}\nAuthGroupFile groups\nRequire valid-user\n</Directory>\n\
+         <Directory /var/www/staff/admin>\nAuthName Admins\nRequire user erin\nRequire group admins\n</Directory>\n\
+         <Directory /var/www/staff/open>\nRequire all granted\n</Directory>"
+    );
+    let name = "inherited-login";
+    let (text, notes) = said_with(name, &[("httpd.conf", &rooted(name, &lines)), USERS, GROUPS]);
+    let expected = r#"http://example.com, http://* {
+    files /var/www
+
+    /staff/* {
+        login /etc/apache2/users "Staff only"
+
+        /staff/admin/* {
+            login /etc/apache2/users Admins for erin alice bob dave
+        }
+
+        /staff/open/* {
+            login off
+        }
+    }
+}
+"#;
+    assert_eq!((&*text, &notes[..]), (expected, &[][..]));
+    let names = |path| at(&text, path, |settings| settings.login.as_ref().map(|login| login.names.join(" ")));
+    assert_eq!(["/", "/staff/a", "/staff/open/a"].map(names), [None, Some(String::new()), None]);
+    assert_eq!(names("/staff/admin/a").unwrap(), "erin alice bob dave");
+}
+
+#[test]
+fn an_address_and_a_login_are_both_needed_or_one_is_enough() {
+    let old = "Order deny,allow\nDeny from all\nAllow from 10.0.0.0/8\n";
+    let (all, any) = ("allow 10.0.0.0/8; LOGIN", "allow 10.0.0.0/8; LOGIN for alice; need any");
+    let open = "one of the lines here lets in everybody, so nobody is asked for a password, as in Apache";
+    let mut wrong = String::new();
+    for (number, (lines, expected, note)) in [
+        ("<RequireAll>\nRequire ip 10.0.0.0/8\nRequire valid-user\n</RequireAll>".to_owned(), all, None),
+        (format!("{old}Require valid-user"), all, None),
+        (format!("{old}Require valid-user\nSatisfy All"), all, None),
+        ("Require ip 10.0.0.0/8\nRequire user alice".to_owned(), any, None),
+        ("<RequireAny>\nRequire user alice\nRequire ip 10.0.0.0/8\n</RequireAny>".to_owned(), any, None),
+        (format!("{old}Require user alice\nSatisfy Any"), any, None),
+        (
+            "Order allow,deny\nAllow from all\nDeny from 192.0.2.7\nRequire user alice\nSatisfy Any".to_owned(),
+            "deny 192.0.2.7; allow all; LOGIN for alice; need any",
+            None,
+        ),
+        ("<RequireAll>\nRequire valid-user\nRequire user alice bob\n</RequireAll>".to_owned(), "LOGIN for alice bob", None),
+        ("Require valid-user\nRequire user alice".to_owned(), "LOGIN", None),
+        ("Require all denied\nRequire valid-user".to_owned(), "LOGIN", None),
+        ("<RequireAll>\nRequire all denied\nRequire valid-user\n</RequireAll>".to_owned(), "deny all", None),
+        ("Allow from all\nRequire valid-user\nSatisfy Any".to_owned(), "", None),
+        ("Require all granted\nRequire valid-user".to_owned(), "", Some(open)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("both-{number}");
+        let text = rooted(&name, &format!("<Directory /var/www/staff>\n{STAFF}\n{lines}\n</Directory>"));
+        let (text, notes) = said_with(&name, &[("httpd.conf", &text), USERS]);
+        let inner = text.split_once("/staff/* {\n").map_or("", |(_, rest)| rest.split('}').next().unwrap());
+        let inner = inner.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("; ");
+        let expected = expected.replace("LOGIN", "login /etc/apache2/users \"Staff only\"");
+        if inner != expected || notes != Vec::from_iter(note.map(str::to_owned)) {
+            wrong += &format!("{lines}\n=> {inner}\n{notes:?}\n\n");
+        }
+        assert_eq!(at(&text, "/staff/a", |settings| settings.any), expected.ends_with("need any"), "{text}");
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn a_login_that_cannot_be_checked_says_what_to_write() {
+    let mut wrong = String::new();
+    let mixed =
+        "Put the addresses and the login into one <RequireAll> if both have to be right, or into one <RequireAny> if one of them is enough";
+    for (number, (lines, source, text, fix)) in [
+        (
+            "AuthType Digest\nAuthUserFile users\nRequire valid-user",
+            "AuthType Digest",
+            "\"AuthType Digest\" is another way to log in, and jetgate only asks with Basic",
+            "Write AuthType Basic, and make a new file for it with: htpasswd -c /etc/apache2/users alice",
+        ),
+        (
+            "AuthType Basic\nAuthBasicProvider ldap\nRequire valid-user",
+            "AuthBasicProvider ldap",
+            "\"AuthBasicProvider ldap\" does not take the passwords from a file, and jetgate only does that",
+            "Write AuthBasicProvider file, and make the file with: htpasswd -c /etc/apache2/users alice",
+        ),
+        (
+            "AuthType Basic\nRequire user alice",
+            "Require user alice",
+            "somebody has to log in here, but no line AuthUserFile names the file with the passwords",
+            "Write it beside AuthType, such as: AuthUserFile /etc/apache2/users",
+        ),
+        (
+            "AuthType Basic\nAuthUserFile staff\nRequire valid-user",
+            "AuthUserFile staff",
+            "there is no file /etc/apache2/staff",
+            "Make it with: htpasswd -c /etc/apache2/staff alice",
+        ),
+        (
+            "AuthType Basic\nAuthUserFile users\nRequire group admins",
+            "Require group admins",
+            "no line AuthGroupFile names the file that says who is in the group admins",
+            "Write it beside AuthUserFile, such as: AuthGroupFile /etc/apache2/groups",
+        ),
+        (
+            "AuthType Basic\nAuthUserFile users\nAuthGroupFile teams\nRequire group admins",
+            "AuthGroupFile teams",
+            "/etc/apache2/teams cannot be read: No such file or directory (os error 2)",
+            "Write a line into it for each group, such as: admins: alice bob",
+        ),
+        (
+            "AuthType Basic\nAuthUserFile users\nAuthGroupFile groups\nRequire group cooks",
+            "Require group cooks",
+            "/etc/apache2/groups has no names for the group cooks that can be read",
+            "Write a line into it such as: cooks: alice bob",
+        ),
+        (
+            "AuthType Basic\nAuthUserFile users\n<RequireAll>\nRequire valid-user\nRequire not user bob\n</RequireAll>",
+            "Require not user bob",
+            "\"Require not user bob\" keeps out some of those who log in, and jetgate only has a list of those who get in",
+            "Write who gets in instead, such as: Require user alice bob",
+        ),
+        (
+            "AuthType Basic\nAuthUserFile users\nRequire ip 192.0.2.7\n<RequireAll>\nRequire ip 10.0.0.0/8\nRequire valid-user\n</RequireAll>",
+            "<RequireAll>",
+            "\"RequireAll\" mixes logins with addresses or variables in a way that this version cannot write",
+            mixed,
+        ),
+        (
+            "AuthType Basic\nAuthUserFile users\nRequire valid-user\nSatisfy Any",
+            "Satisfy Any",
+            "\"Satisfy Any\" lets in everybody, because no line like \"Deny from all\" goes with it",
+            "Write \"Allow from all\" beside it if that is right, or take it out",
+        ),
+        (
+            "</Directory>\nAuthType Basic\n<Directory /var/www/other>",
+            "AuthType Basic",
+            "\"AuthType Basic\" stands outside of a section, where Apache does not know it",
+            "Write it into the <Directory> or <Location> that it is about",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("no-login-{number}");
+        let all = rooted(&name, &format!("<Directory /var/www/staff>\n{lines}\n</Directory>"));
+        let (folder, checked) = folder(&name, &[("httpd.conf", &all), USERS, GROUPS]);
+        let report = checked.report(&folder, true).replace(folder.to_str().unwrap(), "/etc/apache2");
+        let line = all.lines().position(|line| line == source).unwrap() + 1;
+        let before = usize::from(source.starts_with('<'));
+        let name = source.split(' ').next().unwrap().trim_matches(['<', '>']);
+        let (gap, space, marks) = (" ".repeat(line.to_string().len()), " ".repeat(before), "^".repeat(name.len()));
+        let expected = format!(":{line}:{}: {text}\n  {line} | {source}\n  {gap} | {space}{marks}\n  {fix}\n", before + 1);
+        if checked.is_fine() || !report.contains(&expected) {
+            wrong += &format!("--- expected {expected}--- got\n{report}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn a_login_can_be_for_some_names_only() {
+    for (line, title, names) in [
+        ("login users", "Login", &[][..]),
+        ("login users Staff", "Staff", &[]),
+        ("login users for alice bob", "Login", &["alice", "bob"]),
+        ("login users \"Staff only\" for alice", "Staff only", &["alice"]),
+    ] {
+        let text = format!("http://example.com {{\n    {line}\n    respond 200 fine\n}}\n");
+        let login = at(&text, "/", |settings| settings.login.clone()).unwrap();
+        assert_eq!(
+            (login.realm.as_fixed(), &login.names[..]),
+            (Some(title), &names.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>()[..])
+        );
+    }
 }

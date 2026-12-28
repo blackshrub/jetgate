@@ -906,6 +906,8 @@ pub fn usual_app_headers() -> Vec<(String, Option<Text>)> {
 pub struct Login {
     pub realm: Text,
     pub file: PathBuf,
+    /// The only names that get in, each with its own password. Without any it is everybody in the file.
+    pub names: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

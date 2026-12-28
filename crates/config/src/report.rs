@@ -538,8 +538,9 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
     if !settings.access.is_empty() {
         line("access", format!("{} for addresses", count(settings.access.len(), "rule")));
     }
-    if settings.login.is_some() {
-        line("login", "asks for a name and a password".to_owned());
+    if let Some(login) = &settings.login {
+        let only = if login.names.is_empty() { String::new() } else { format!(", and lets in only {}", login.names.join(", ")) };
+        line("login", format!("asks for a name and a password{only}"));
     }
     for limit in &settings.limits {
         line("limit", format!("per {}", limit_text(limit)));

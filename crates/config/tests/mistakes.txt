@@ -1616,3 +1616,23 @@ jetgate.conf:4:24: nothing may follow "{file}" here
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a login for some names needs the names
+example.com {
+    files /var/www
+    /a login /etc/jetgate/users for
+    /b login /etc/jetgate/users Members only for alice
+}
+---
+jetgate.conf:3:33: "login" needs a name after "for"
+  3 |     /a login /etc/jetgate/users for
+    |                                 ^^^
+  Write the names of those who may come in after "for", as in: for alice bob. Without "for", everybody in the file may.
+
+jetgate.conf:4:41: a title of several words needs quotation marks
+  4 |     /b login /etc/jetgate/users Members only for alice
+    |                                         ^^^^
+  Write the title as one: "Members only"
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

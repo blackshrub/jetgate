@@ -367,8 +367,18 @@ impl Loader {
 
     /// A word that is left out without a sound would be a trap.
     fn has_too_many(&mut self, line: &Line) -> bool {
+        // A login has a file and a title, and after `for` as many names as there are.
+        if line.name() == "login" && line.words.iter().skip(2).take(2).any(|word| word.text == "for") {
+            return false;
+        }
         let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text));
         let Some(word) = most.checked_add(1).and_then(|first| line.words.get(first)) else { return false };
+        if line.name() == "login" {
+            let title: Vec<&str> = line.words[most..].iter().map(|word| &*word.text).take_while(|word| *word != "for").collect();
+            let fix = Fix::Do(format!("Write the title as one: \"{}\"", title.join(" ")));
+            self.wrong(word.at, "a title of several words needs quotation marks", fix);
+            return true;
+        }
         let (_, fix) = if self.trial { (None, Fix::Nothing) } else { self.right(line, Some(word), "") };
         let before = &line.words[most].text;
         let text = match before.starts_with('/') {
@@ -2104,8 +2114,16 @@ impl Loader {
             "login" if is_off => settings.login = None,
             "login" => match first {
                 Some(file) => {
-                    let realm = words.get(1).map_or_else(|| Text::fixed("Login"), |word| self.text(word));
-                    settings.login = Some(Login { realm, file: PathBuf::from(&file.text) });
+                    let at = words.iter().skip(1).take(2).position(|word| word.text == "for").map(|at| at + 1);
+                    let names: Vec<_> = words.iter().skip(at.map_or(words.len(), |at| at + 1)).map(|word| word.text.clone()).collect();
+                    // Without a name it would be everybody.
+                    if let Some(word) = words.last().filter(|_| at.is_some() && names.is_empty()) {
+                        let fix = "Write the names of those who may come in after \"for\", as in: for alice bob. Without \"for\", everybody in the file may.";
+                        self.wrong(word.at, "\"login\" needs a name after \"for\"", Fix::Do(fix.to_owned()));
+                    }
+                    let title = words.get(1).filter(|_| at != Some(1));
+                    let realm = title.map_or_else(|| Text::fixed("Login"), |word| self.text(word));
+                    settings.login = Some(Login { realm, file: PathBuf::from(&file.text), names });
                 }
                 None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
             },
