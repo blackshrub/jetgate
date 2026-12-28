@@ -2,7 +2,9 @@
 #![forbid(unsafe_code)]
 
 pub mod apache;
+pub mod caddy;
 pub mod glob;
+pub mod haproxy;
 pub mod load;
 pub mod model;
 pub mod nginx;

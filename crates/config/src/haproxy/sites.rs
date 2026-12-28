@@ -1,0 +1,396 @@
+//! The frontends of HAProxy, as sites.
+use super::{
+    binds::{Bind, Certificate},
+    is_in, lists,
+    servers::Group,
+};
+use crate::{
+    nginx::{Translated, make, word},
+    tree::{At, Fix, Line, Problem, Word},
+};
+
+/// Where the log goes that HAProxy sends to another program.
+const LOG: &str = "/var/log/jetgate/access.log";
+
+/// One part of the file, with what its defaults say.
+pub(super) struct Part<'a> {
+    pub head: &'a Line,
+    pub own: &'a [Line],
+    defaults: Vec<&'a Line>,
+}
+
+impl<'a> Part<'a> {
+    pub fn name(&self) -> &'a str {
+        self.head.words.get(1).map_or("", |word| &word.text)
+    }
+
+    /// The part itself counts before its defaults, and the last line before the first.
+    fn find(&self, is_it: impl Fn(&Line) -> bool) -> Option<&'a Line> {
+        self.own.iter().rfind(|line| is_it(line)).or_else(|| self.defaults.iter().copied().rfind(|line| is_it(line)))
+    }
+
+    pub fn last(&self, name: &str) -> Option<&'a Line> {
+        self.find(|line| line.name() == name)
+    }
+
+    /// Every line that holds here, those of the defaults first.
+    pub fn lines(&self) -> impl Iterator<Item = &'a Line> {
+        self.defaults.iter().copied().chain(self.own)
+    }
+
+    /// The line "option NAME", unless "no option NAME" takes it back.
+    pub fn option(&self, name: &str) -> Option<&'a Line> {
+        let says = |words: &[Word]| matches!(words, [option, which, ..] if option.text == "option" && which.text == name);
+        self.find(|line| says(&line.words) || line.name() == "no" && says(&line.words[1..])).filter(|line| line.name() == "option")
+    }
+
+    pub fn timeout(&self, name: &str) -> Option<Word> {
+        let line = self.find(|line| line.name() == "timeout" && line.words.get(1).is_some_and(|word| word.text == name))?;
+        line.words.get(2).and_then(time)
+    }
+
+    fn has_log(&self) -> bool {
+        let is_off = |line: &Line| line.name() == "no" && line.words.get(1).is_some_and(|word| word.text == "log");
+        self.find(|line| line.name() == "log" || is_off(line)).is_some_and(|line| line.name() == "log")
+    }
+}
+
+/// A time in our words. Without a unit, HAProxy counts milliseconds, and 0 is no limit.
+pub(super) fn time(from: &Word) -> Option<Word> {
+    let digits = from.text.find(|c: char| !c.is_ascii_digit()).unwrap_or(from.text.len());
+    let number = from.text[..digits].parse::<u64>().ok().filter(|&number| number > 0)?;
+    let text = match &from.text[digits..] {
+        "" | "ms" if number % 1000 == 0 => format!("{}s", number / 1000),
+        "" | "ms" => format!("{number}ms"),
+        "us" => format!("{}ms", number.div_ceil(1000)),
+        unit @ ("s" | "m" | "h" | "d") => format!("{number}{unit}"),
+        _ => return None,
+    };
+    Some(word(from, text))
+}
+
+fn own(part: &Line) -> &[Line] {
+    part.block.as_deref().unwrap_or_default()
+}
+
+#[derive(Default)]
+pub(super) struct Sites<'a> {
+    pub global: Vec<&'a Line>,
+    pub problems: Vec<Problem>,
+    /// What is said once, with the names of all the lines it holds for.
+    notes: Vec<(&'static str, At, Vec<String>)>,
+}
+
+pub(super) fn translate(lines: &[Line]) -> Translated {
+    let global = lines.iter().filter(|line| line.name() == "global").flat_map(own).collect();
+    let mut new = Sites { global, ..Sites::default() };
+    let mut parts = Vec::new();
+    for (number, head) in lines.iter().enumerate() {
+        parts.push(Part { head, own: own(head), defaults: new.defaults(lines, number) });
+    }
+    for part in &parts {
+        new.look(part);
+    }
+    // Requests were not checked before. The first step shows what would be refused, and refuses nothing.
+    let at = Word { at: lines.first().map(Line::at).unwrap_or_default(), ..Word::default() };
+    let remarks = vec![
+        "HAProxy did not check requests here. Now everything is checked, and what looks like an attack is".to_owned(),
+        "written to the log but still let through. When the log is clean, take this line out.".to_owned(),
+    ];
+    let mut out = vec![Line { words: vec![word(&at, "rules"), word(&at, "watch")], block: None, remarks }];
+    let remarks = vec!["HAProxy takes uploads of any size. A limit such as 100MB protects the applications.".to_owned()];
+    out.push(Line { words: vec![word(&at, "upload"), word(&at, "unlimited")], block: None, remarks });
+    let is_front = |part: &&Part| matches!(part.head.name(), "frontend" | "listen") && part.last("disabled").is_none();
+    let has_log = parts.iter().filter(is_front).any(Part::has_log);
+    if has_log {
+        out.push(Line { words: vec![word(&at, "log"), word(&at, LOG)], ..Line::default() });
+    }
+    let (mut groups, mut sites) = (Vec::<Group>::new(), Vec::new());
+    for part in parts.iter().filter(is_front) {
+        if !new.is_http(part) {
+            continue;
+        }
+        let Some(to) = new.leads_to(part, &parts) else { continue };
+        let at = match groups.iter().position(|group| group.part == to.name()) {
+            Some(at) => at,
+            None if std::ptr::eq(to, part) || new.is_http(to) => {
+                let group = new.group(to, &groups);
+                groups.push(group);
+                groups.len() - 1
+            }
+            None => continue,
+        };
+        let mut common = new.common(part, to, &groups[at]);
+        if has_log && !part.has_log() {
+            common.push(make(part.head, "log", vec![word(&part.head.words[0], "off")]));
+        }
+        sites.extend(new.sites(part, &common));
+    }
+    for part in parts.iter().filter(|part| part.head.name() == "backend" && !groups.iter().any(|group| group.part == part.name())) {
+        let leads = |line: &Line| line.name() == "use_backend" && line.words.get(1).is_some_and(|word| word.text == part.name());
+        if !parts.iter().flat_map(|part| part.own).any(leads) {
+            new.note(part.head.at(), "Nothing leads to these parts", &format!("backend {}", part.name()));
+        }
+    }
+    out.extend(groups.into_iter().map(|group| group.line));
+    out.extend(sites);
+    let notes = new.notes.into_iter().map(|(text, at, names)| Problem::note(at, format!("{text}: {}", names.join(", ")))).collect();
+    Translated { lines: out, problems: new.problems, notes, ..Translated::default() }
+}
+
+impl<'a> Sites<'a> {
+    pub fn wrong(&mut self, at: At, text: impl Into<String>, what: impl Into<String>) {
+        self.problems.push(Problem::new(at, text, Fix::Do(what.into())));
+    }
+
+    /// A line or a word of a line that nobody has said anything about yet.
+    pub fn not_read(&mut self, at: At, name: &str, what: Option<&str>) {
+        let text = format!("jetgate does not read \"{name}\" of HAProxy yet, and visitors may get something else without it");
+        self.wrong(at, text, what.unwrap_or("Can visitors do without it? Then write \"# jetgate: skip\" above the line."));
+    }
+
+    pub fn note(&mut self, at: At, text: &'static str, name: &str) {
+        match self.notes.iter_mut().find(|(other, ..)| *other == text) {
+            Some((_, _, names)) if names.iter().any(|one| one == name) => {}
+            Some((_, _, names)) => names.push(name.to_owned()),
+            None => self.notes.push((text, at, vec![name.to_owned()])),
+        }
+    }
+
+    pub fn global(&self, name: &str) -> Option<&'a Line> {
+        self.global.iter().copied().rfind(|line| line.name() == name)
+    }
+
+    /// The lines of the defaults that a part names, or of those above it.
+    fn defaults(&mut self, lines: &'a [Line], number: usize) -> Vec<&'a Line> {
+        let (above, part) = (&lines[..number], &lines[number]);
+        let mut behind = part.words.iter().skip_while(|word| word.text != "from").skip(1);
+        let found = match behind.next() {
+            Some(name) => {
+                let is_it = |line: &Line| line.name() == "defaults" && line.words.get(1).is_some_and(|word| word.text == name.text);
+                let found = above.iter().rposition(is_it);
+                if found.is_none() {
+                    let what = format!("Write them above this part: defaults {}", name.text);
+                    self.wrong(name.at, format!("there are no defaults with the name \"{}\" above", name.text), what);
+                }
+                found
+            }
+            None if matches!(part.name(), "frontend" | "backend" | "listen") => above.iter().rposition(|line| line.name() == "defaults"),
+            None => None,
+        };
+        let Some(found) = found else { return Vec::new() };
+        let mut all = self.defaults(lines, found);
+        all.extend(own(&lines[found]));
+        all
+    }
+
+    /// Says what there is to say about the lines of a part that have no word of ours.
+    fn look(&mut self, part: &Part<'a>) {
+        let (at, name) = (part.head.at(), part.head.name());
+        if let Some((.., text)) = lists::PARTS.iter().find(|(_, names, _)| is_in(names, name)) {
+            return self.note(at, text, &format!("{name} {}", part.name()));
+        }
+        match name {
+            "global" => part.own.iter().for_each(|line| self.look_at_global(line)),
+            "defaults" | "frontend" | "backend" | "listen" => part.own.iter().for_each(|line| self.look_at(line)),
+            _ => {
+                let what = lists::LATER.iter().find(|(_, names, _)| is_in(names, name));
+                self.not_read(at, name, what.map(|(.., what)| *what));
+            }
+        }
+    }
+
+    fn look_at_global(&mut self, line: &'a Line) {
+        let (at, name) = (line.at(), line.name());
+        match name {
+            "ca-base" | "crt-base" | "log" | "presetenv" | "setenv" | "ssl-default-bind-options" | "ssl-server-verify" => {}
+            "maxconn" => self.note(at, lists::CONNECTIONS, name),
+            "stats" => self.note(at, lists::NUMBERS, name),
+            "log-send-hostname" | "log-tag" => self.note(at, lists::LOG, name),
+            _ if name.starts_with("ssl-") || name.starts_with("tune.ssl.") => self.note(at, lists::TLS, name),
+            _ if name.starts_with("lua-") => self.not_read(at, name, None),
+            _ => self.note(at, lists::PROGRAM, name),
+        }
+    }
+
+    fn look_at(&mut self, line: &'a Line) {
+        let is_no = matches!(line.name(), "no" | "default");
+        let mut words = line.words.iter().skip(usize::from(is_no)).map(|word| &*word.text);
+        let (first, second) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        let has_kind = matches!(first, "option" | "timeout" | "http-check");
+        let (kind, name) = if has_kind { (first, second) } else { ("", first) };
+        let is_it = |of: &str, names: &str| of == kind && is_in(names, name);
+        // What is switched off is off here as well.
+        if is_no || lists::DONE.iter().any(|(of, names)| is_it(of, names)) || first == "retries" && second == "0" {
+            return;
+        }
+        let whole = if has_kind { format!("{kind} {name}") } else { name.to_owned() };
+        if let Some((.., text)) = lists::NOTES.iter().find(|(of, names, _)| is_it(of, names)) {
+            return self.note(line.at(), text, &whole);
+        }
+        // Debian names the pages that HAProxy brings along.
+        if name == "errorfile" && line.words.last().is_some_and(|word| word.text.starts_with("/etc/haproxy/errors/")) {
+            return self.note(line.at(), lists::ERRORS, name);
+        }
+        let what = lists::LATER.iter().find(|(of, names, _)| is_it(of, names));
+        self.not_read(line.at(), &whole, what.map(|(.., what)| *what));
+    }
+
+    fn is_http(&mut self, part: &Part<'a>) -> bool {
+        let mode = part.last("mode");
+        let is_http = mode.and_then(|line| line.words.get(1)).is_some_and(|word| word.text == "http");
+        if !is_http {
+            let own = mode.filter(|line| part.own.iter().any(|own| std::ptr::eq(own, *line)));
+            let text = "this part passes on connections of any kind, and jetgate reads only \"mode http\" of HAProxy yet";
+            let what =
+                "Is it for a web site? Then write \"mode http\" into it. For the rest jetgate has sites with tcp:// in its language.";
+            self.wrong(own.unwrap_or(part.head).at(), text, what);
+        }
+        is_http
+    }
+
+    /// The part with the servers that requests go to.
+    fn leads_to<'p>(&mut self, part: &'p Part<'a>, parts: &'p [Part<'a>]) -> Option<&'p Part<'a>> {
+        let Some(line) = part.last("default_backend") else {
+            if part.own.iter().any(|line| line.name() == "server") {
+                return Some(part);
+            }
+            // Other lines may answer. They are a problem already, or the page with the numbers of HAProxy.
+            let answers = " http-request monitor-uri redirect stats use_backend ";
+            if !part.lines().any(|line| is_in(answers, line.name())) {
+                let what = "Name the part with the servers: default_backend shop";
+                self.wrong(part.head.at(), "nobody answers the requests that come here", what);
+            }
+            return None;
+        };
+        let name = line.words.get(1)?;
+        let found = parts.iter().find(|part| matches!(part.head.name(), "backend" | "listen") && part.name() == name.text);
+        if found.is_none() {
+            let what = format!("Write this part, with the servers in it: backend {}", name.text);
+            self.wrong(name.at, format!("there is no part \"backend {}\"", name.text), what);
+        }
+        found
+    }
+
+    /// What holds for every name of a frontend.
+    fn common(&mut self, part: &Part<'a>, to: &Part<'a>, group: &Group) -> Vec<Line> {
+        let from = part.last("default_backend").unwrap_or(part.head);
+        let app = if group.trust.is_some() { format!("https://{}", group.name) } else { group.name.clone() };
+        let mut out = vec![make(from, "app", vec![word(&from.words[0], app)])];
+        out.extend(group.trust.iter().map(|words| make(from, "app-certificate", words.clone())));
+        let times = [
+            (to, "connect", "connect"),
+            (to, "server", "answer"),
+            (part, "http-request", "head"),
+            (part, "client", "body"),
+            (part, "client", "send"),
+            (part, "http-keep-alive", "idle"),
+        ];
+        for (part, theirs, ours) in times {
+            if let Some(time) = part.timeout(theirs) {
+                out.push(Line { words: vec![word(&time, "timeout"), word(&time, ours), time], ..Line::default() });
+            }
+        }
+        out.extend(retry(to));
+        let Some(line) = to.option("forwardfor").or_else(|| part.option("forwardfor")) else { return out };
+        let mut words = line.words.iter().skip(2);
+        while let Some(option) = words.next() {
+            match (&*option.text, words.clone().next()) {
+                ("except", Some(net)) => {
+                    let from = ["from", "X-Forwarded-For"].map(|text| word(net, text));
+                    out.push(make(line, "trust", [net.clone()].into_iter().chain(from).collect()));
+                }
+                ("header", Some(name)) if !name.text.eq_ignore_ascii_case("x-forwarded-for") => {
+                    out.push(make(line, "app-header", vec![name.clone(), word(name, "{client}")]));
+                }
+                ("if-none", _) => {
+                    let text = "with \"if-none\" everybody can say which address they come from";
+                    let what = "Name the servers in front that may say it: option forwardfor except 10.0.0.0/8";
+                    self.wrong(option.at, text, what);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// One site for all names, and one for the names of each further certificate.
+    fn sites(&mut self, part: &Part<'a>, common: &[Line]) -> Vec<Line> {
+        let binds: Vec<Bind> = part.lines().filter(|line| line.name() == "bind").filter_map(|line| self.bind(line)).collect();
+        if !part.lines().any(|line| line.name() == "bind") {
+            self.wrong(part.head.at(), "this part hears on no address", "Write one into it, such as bind :80");
+        }
+        let mut sets = Vec::<Bind>::new();
+        for bind in binds {
+            // Addresses with the same certificates share their sites, and one without any joins the first.
+            let is_same = |set: &&mut Bind| set.files().is_empty() || bind.files().is_empty() || set.files() == bind.files();
+            match sets.iter_mut().find(is_same) {
+                Some(set) => set.join(bind),
+                None => sets.push(bind),
+            }
+        }
+        let mut out = Vec::new();
+        for set in sets {
+            // The first certificate is also for those who ask for a name that no other one has.
+            let mut sites = Vec::<(Vec<String>, Vec<Certificate>)>::new();
+            for certificate in set.certificates {
+                if let Some((_, same)) = sites.iter_mut().find(|(names, _)| !names.is_empty() && *names == certificate.names) {
+                    same.push(certificate);
+                    continue;
+                }
+                if certificate.names.is_empty() && !sites.is_empty() {
+                    let text = format!("nobody can see here for which names {} is", certificate.file.text);
+                    let what =
+                        "Check the file on the machine that has it, as somebody who may read it, or write the names into a crt-list.";
+                    self.wrong(certificate.file.at, text, what);
+                    continue;
+                }
+                let is_new = |name: &&String| !sites.iter().any(|(names, _)| names.contains(name));
+                let names: Vec<String> = certificate.names.iter().filter(is_new).cloned().collect();
+                if !names.is_empty() || sites.is_empty() {
+                    sites.push((names, vec![certificate]));
+                }
+            }
+            if sites.is_empty() {
+                sites.push(Default::default());
+            }
+            for (number, (names, certificates)) in sites.into_iter().enumerate() {
+                let names = if number == 0 { vec!["*".to_owned()] } else { names };
+                let name = |(at, name)| Word { comma: at + 1 < names.len(), ..word(&part.head.words[0], name) };
+                let words = names.iter().enumerate().map(name).collect();
+                let certificates = certificates.iter().map(Certificate::line);
+                let block = set.listens.iter().cloned().chain(certificates).chain(set.version.clone()).chain(common.iter().cloned());
+                out.push(Line { words, block: Some(block.collect()), ..Line::default() });
+            }
+        }
+        out
+    }
+}
+
+/// When a request goes to another server.
+fn retry(to: &Part) -> Option<Line> {
+    let retries = to.last("retries").filter(|line| line.words.len() > 1);
+    let off = |line: &Line| Some(make(line, "retry", vec![word(&line.words[1], "off")]));
+    let Some(line) = to.last("retry-on").filter(|line| line.words.len() > 1) else {
+        return retries.filter(|line| line.words[1].text == "0").and_then(off);
+    };
+    let mut words = Vec::<Word>::new();
+    for reason in &line.words[1..] {
+        let ours: &[&str] = match &*reason.text {
+            "none" => return off(line),
+            "conn-failure" | "empty-response" | "junk-response" => &["failure"],
+            "response-timeout" => &["timeout"],
+            "all-retryable-errors" => &["failure", "timeout", "500", "502", "503", "504"],
+            "0rtt-rejected" => &[],
+            other => &[other],
+        };
+        for text in ours {
+            if !words.iter().any(|word| word.text == *text) {
+                words.push(word(reason, *text));
+            }
+        }
+    }
+    let tries = retries.map(|line| &line.words[1]).and_then(|word| Some((word, word.text.parse::<u32>().ok()? + 1)));
+    words.extend(tries.into_iter().flat_map(|(from, tries)| [word(from, "tries"), word(from, tries.to_string())]));
+    Some(make(line, "retry", words))
+}

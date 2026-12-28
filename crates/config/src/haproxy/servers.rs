@@ -1,0 +1,366 @@
+//! The servers of a backend, as a group.
+use super::{
+    binds::{Address, address},
+    is_in, lists,
+    sites::{Part, Sites, time},
+};
+use crate::{
+    nginx::{make, word},
+    tree::{Line, Word},
+};
+
+/// Words of a line "server" that have no value behind them.
+const ALONE: &str = " agent-check allow-0rtt backup check check-reuse-pool check-send-proxy check-ssl check-via-socks4 disabled enabled \
+                     force-sslv3 force-tlsv10 force-tlsv11 force-tlsv12 force-tlsv13 no-agent-check no-backup no-check no-check-reuse-pool \
+                     no-check-send-proxy no-check-ssl no-send-proxy no-send-proxy-v2 no-send-proxy-v2-ssl no-send-proxy-v2-ssl-cn no-ssl \
+                     no-ssl-reuse no-sslv3 no-tfo no-tls-tickets no-tlsv10 no-tlsv11 no-tlsv12 no-tlsv13 no-verifyhost non-stick \
+                     send-proxy send-proxy-v2 send-proxy-v2-ssl send-proxy-v2-ssl-cn ssl ssl-reuse stick strict-maxconn tfo tls-tickets ";
+
+const FOR_TLS: &str = " allow-0rtt ciphers ciphersuites client-sigalgs crl-file curves force-sslv3 force-tlsv10 force-tlsv11 force-tlsv12 \
+                       force-tlsv13 no-ssl-reuse no-sslv3 no-tls-tickets no-tlsv10 no-tlsv11 no-tlsv12 no-tlsv13 sigalgs ssl-max-ver \
+                       ssl-min-ver ssl-reuse tls-tickets ";
+
+const FOR_CONNECTIONS: &str = " check-reuse-pool guid hash-key id idle-ping idle-timeout init-addr log-bufsize log-proto max-reuse maxqueue \
+                               minconn no-check-reuse-pool no-tfo pool-conn-name pool-low-conn pool-max-conn pool-purge-delay \
+                               resolve-net resolve-opts resolve-prefer resolvers shard strict-maxconn tcp-md5sig tcp-ut tfo ws ";
+
+const FOR_FAILURES: &str = " downinter error-limit fastinter init-state observe on-error on-marked-down on-marked-up ";
+
+/// How many requests may wait. HAProxy has no limit there.
+const WAITING: &str = "10000";
+
+/// A backend in our words.
+pub(super) struct Group {
+    /// Its name in HAProxy.
+    pub part: String,
+    pub name: String,
+    pub line: Line,
+    /// With TLS to the servers, the words behind "app-certificate".
+    pub trust: Option<Vec<Word>>,
+}
+
+/// One server, with what "default-server" says about it.
+struct Server<'a> {
+    line: &'a Line,
+    address: Word,
+    weight: Option<&'a Word>,
+    limit: Option<&'a Word>,
+    backup: Option<&'a Word>,
+    off: Option<&'a Word>,
+    is_checked: bool,
+    every: Option<Word>,
+    fails: Option<&'a Word>,
+    passes: Option<&'a Word>,
+    is_tls: bool,
+    verify: Option<&'a Word>,
+    authorities: Option<&'a Word>,
+    sni: Option<&'a Word>,
+    host: Option<&'a Word>,
+}
+
+fn texts(words: &[Word]) -> Vec<&str> {
+    words.iter().map(|word| &*word.text).collect()
+}
+
+impl<'a> Sites<'a> {
+    pub fn group(&mut self, part: &Part<'a>, others: &[Group]) -> Group {
+        let (mut servers, mut usual) = (Vec::new(), Vec::<&'a Word>::new());
+        for line in part.lines() {
+            match line.name() {
+                "default-server" => usual.extend(&line.words[1..]),
+                "server" => servers.extend(self.server(line, &usual)),
+                _ => {}
+            }
+        }
+        let head = part.head;
+        if servers.is_empty() && !part.own.iter().any(|line| line.name() == "server") {
+            self.wrong(head.at(), "this part has no server", "Write one into it, such as server shop1 10.0.0.5:8080 check");
+        }
+        let mut block: Vec<Line> = servers.iter().map(Server::line).collect();
+        block.extend(self.pick(part));
+        block.extend(self.check(part, &servers));
+        block.extend(self.sticky(part));
+        if let Some(limit) = servers.iter().find_map(|server| server.limit) {
+            let time = part.timeout("queue").or_else(|| part.timeout("connect"));
+            block.push(Line { words: [word(limit, "queue"), word(limit, WAITING)].into_iter().chain(time).collect(), ..Line::default() });
+        }
+        let mut trust = None;
+        for (number, server) in servers.iter().enumerate() {
+            let own = server.is_tls.then(|| self.trust(server));
+            if number == 0 {
+                trust = own;
+            } else if own.as_deref().map(texts) != trust.as_deref().map(texts) {
+                let text = "the servers of a group are all reached in the same way, and this one has other words about TLS";
+                self.wrong(server.line.at(), text, "Write the same words behind each server, or give this one a backend of its own.");
+            }
+        }
+        let name = own_name(part.name(), others);
+        let line = make(head, "group", vec![word(head.words.get(1).unwrap_or(&head.words[0]), &name)]).with_block(block);
+        Group { part: part.name().to_owned(), name, line, trust }
+    }
+
+    fn server(&mut self, line: &'a Line, usual: &[&'a Word]) -> Option<Server<'a>> {
+        let [_, _, at, own @ ..] = &line.words[..] else {
+            self.wrong(line.at(), "a server has a name and an address", "Write both: server shop1 10.0.0.5:8080 check");
+            return None;
+        };
+        let address = match address(&at.text) {
+            Address::Socket(path) => format!("unix:{path}"),
+            Address::Port(host, port) if !matches!(&*host, "" | "*" | "0.0.0.0") && port.parse::<u16>().is_ok_and(|port| port > 0) => {
+                format!("{host}:{port}")
+            }
+            _ => {
+                let text = format!("\"{}\" does not say where the server is, with its address and its port", at.text);
+                self.wrong(at.at, text, "Write both, such as 10.0.0.5:8080");
+                return None;
+            }
+        };
+        let mut new = Server {
+            line,
+            address: word(at, address),
+            weight: None,
+            limit: None,
+            backup: None,
+            off: None,
+            is_checked: false,
+            every: None,
+            fails: None,
+            passes: None,
+            is_tls: false,
+            verify: None,
+            authorities: None,
+            sni: None,
+            host: None,
+        };
+        let mut words = usual.iter().copied().chain(own);
+        while let Some(option) = words.next() {
+            let value = if is_in(ALONE, &option.text) { None } else { words.next() };
+            match (&*option.text, value) {
+                ("check", _) => new.is_checked = true,
+                ("no-check", _) => new.is_checked = false,
+                ("inter", Some(value)) => new.every = time(value),
+                ("fall", _) => new.fails = value,
+                ("rise", _) => new.passes = value,
+                ("weight", Some(value)) if value.text == "0" => new.off = Some(value),
+                ("weight", _) => new.weight = value,
+                ("maxconn", _) => new.limit = value.filter(|value| value.text != "0"),
+                ("backup", _) => new.backup = Some(option),
+                ("no-backup", _) => new.backup = None,
+                ("disabled", _) => new.off = Some(option),
+                ("enabled", _) => new.off = None,
+                ("ssl", _) => new.is_tls = true,
+                ("no-ssl", _) => new.is_tls = false,
+                ("verify", _) => new.verify = value,
+                ("ca-file", _) => new.authorities = value,
+                ("sni", _) => new.sni = value,
+                ("verifyhost", _) => new.host = value,
+                // Our cookie knows the servers without names for them.
+                ("cookie" | "check-ssl" | "check-sni" | "check-alpn", _) => {}
+                ("slowstart", _) => {
+                    let text = "a server that has returned gets its full share of the requests at once";
+                    self.wrong(option.at, text, "Can the application take that from the start? Then take \"slowstart\" out.");
+                }
+                ("send-proxy" | "send-proxy-v2" | "send-proxy-v2-ssl" | "send-proxy-v2-ssl-cn", _) => {
+                    let text = "a web application learns the address of the visitor from X-Forwarded-For, and not from the PROXY protocol";
+                    let what = format!(
+                        "Switch the PROXY protocol off in the application, let it read X-Forwarded-For, and take \"{}\" out.",
+                        option.text
+                    );
+                    self.wrong(option.at, text, what);
+                }
+                ("alpn", Some(value)) if value.text.contains("http/1.1") => self.note(option.at, lists::CONNECTIONS, "alpn"),
+                ("alpn" | "proto" | "check-proto", _) => {
+                    let what = "Let the application speak HTTP/1.1 too, and take this out.";
+                    self.wrong(option.at, "jetgate asks applications over HTTP/1.1, and not over HTTP/2", what);
+                }
+                ("port" | "addr", _) => {
+                    let text = "a server is checked at the address where it answers requests";
+                    self.wrong(option.at, text, format!("Does it answer the check there too? Then take \"{}\" out.", option.text));
+                }
+                (name, _) if name.starts_with("no-") && !is_in(FOR_TLS, name) => {}
+                (name, _) if is_in(FOR_TLS, name) => self.note(option.at, lists::TLS, name),
+                (name, _) if is_in(FOR_CONNECTIONS, name) => self.note(option.at, lists::CONNECTIONS, name),
+                (name, _) if is_in(FOR_FAILURES, name) => self.note(option.at, lists::FAILURES, name),
+                (name, _) => self.not_read(option.at, name, None),
+            }
+        }
+        Some(new)
+    }
+
+    /// Who gets the next request.
+    fn pick(&mut self, part: &Part<'a>) -> Option<Line> {
+        let line = part.last("balance")?;
+        let how = line.words.get(1)?;
+        let (name, inner) = how.text.split_once('(').map_or((&*how.text, ""), |(name, rest)| (name, rest.trim_end_matches(')')));
+        let behind = line.words.get(2).map_or("", |word| &word.text);
+        let by = match name {
+            "roundrobin" | "static-rr" => return None,
+            "leastconn" => return Some(make(line, "pick", vec![word(how, "least-busy")])),
+            "random" => return Some(make(line, "pick", vec![word(how, "random")])),
+            "source" => "{client}".to_owned(),
+            "uri" if line.words.iter().any(|word| word.text == "whole") => "{uri}".to_owned(),
+            "uri" => "{path}".to_owned(),
+            "hdr" if !inner.is_empty() => format!("{{header.{}}}", inner.to_ascii_lowercase()),
+            "url_param" if !behind.is_empty() => format!("{{query.{behind}}}"),
+            "hash" if behind == "src" => "{client}".to_owned(),
+            "hash" if behind == "path" => "{path}".to_owned(),
+            _ => {
+                let what = "Take the nearest of these: roundrobin, leastconn, random, source, uri, url_param or hdr(NAME).";
+                self.wrong(how.at, format!("jetgate has no way to choose a server like \"{}\"", how.text), what);
+                return None;
+            }
+        };
+        Some(make(line, "pick", vec![word(how, "by"), word(how, by)]))
+    }
+
+    /// How to find out which servers are well.
+    fn check(&mut self, part: &Part<'a>, servers: &[Server<'a>]) -> Option<Line> {
+        let first = servers.iter().find(|server| server.is_checked)?;
+        let from = &first.line.words[0];
+        let every = first.every.clone().unwrap_or_else(|| word(from, "2s"));
+        let (fails, passes) = (first.fails.map_or("3", |word| &word.text), first.passes.map_or("2", |word| &word.text));
+        for server in servers {
+            let is_same = server.is_checked
+                && server.every.as_ref().map_or("2s", |word| &word.text) == every.text
+                && server.fails.map_or("3", |word| &word.text) == fails
+                && server.passes.map_or("2", |word| &word.text) == passes;
+            if !is_same {
+                self.note(server.line.at(), lists::CHECKS, &format!("server {}", server.line.words[1].text));
+            }
+        }
+        let mut words = part.option("httpchk").map(|line| self.asks(part, line)).unwrap_or_default();
+        words.extend([word(from, "every"), every]);
+        if let Some(time) = part.timeout("check") {
+            words.extend([word(&time, "within"), time]);
+        }
+        words.extend(["fails", fails, "passes", passes].map(|text| word(from, text)));
+        Some(make(first.line, "check", words))
+    }
+
+    /// What a check asks for, and which answers are good.
+    fn asks(&mut self, part: &Part<'a>, line: &'a Line) -> Vec<Word> {
+        let said = &line.words[2..];
+        let (mut method, mut path) = match said {
+            [] => ("OPTIONS", word(&line.words[1], "/")),
+            [path] => ("OPTIONS", path.clone()),
+            [method, path, ..] => (&*method.text, path.clone()),
+        };
+        // In older files the headers stand behind the version: HTTP/1.1\r\nHost:\ example.com
+        let headers = said.get(2).into_iter().flat_map(|word| word.text.split("\r\n").skip(1).map(move |header| (word, header)));
+        let mut headers: Vec<(&Word, &str, &str)> =
+            headers.filter_map(|(word, header)| header.split_once(':').map(|(name, value)| (word, name, value.trim()))).collect();
+        let checks = |what: &str| {
+            part.lines().filter(|line| line.name() == "http-check" && line.words.get(1).is_some_and(|word| word.text == what)).last()
+        };
+        let mut words = checks("send").map_or(&[][..], |line| &line.words[2..]).iter();
+        while let Some(option) = words.next() {
+            match (&*option.text, words.next()) {
+                ("meth", Some(value)) => method = &value.text,
+                ("uri", Some(value)) => path = value.clone(),
+                ("ver", _) => {}
+                ("hdr", Some(name)) => headers.extend(words.next().map(|value| (name, &*name.text, &*value.text))),
+                (name, _) => self.not_read(option.at, &format!("http-check send {name}"), None),
+            }
+        }
+        if method != "GET" {
+            self.note(line.at(), "A check asks with GET here, and with something else in HAProxy", &format!("option httpchk {method}"));
+        }
+        let mut out = vec![path];
+        let is_host = |name: &str| name.eq_ignore_ascii_case("host");
+        for (at, name, _) in headers.iter().filter(|(_, name, _)| !is_host(name)) {
+            self.not_read(at.at, &format!("http-check send hdr {name}"), Some("Let the application answer the check without this header."));
+        }
+        if let Some((at, _, host)) = headers.iter().rfind(|(_, name, _)| is_host(name)) {
+            out.extend([word(at, "host"), word(at, *host)]);
+        }
+        out.push(word(&line.words[1], "status"));
+        let expect = checks("expect").map_or(&[][..], |line| &line.words[2..]);
+        let kinds = " ! status rstatus string rstring hdr fhdr ";
+        match &expect[expect.iter().position(|word| is_in(kinds, &word.text)).unwrap_or(expect.len())..] {
+            [] => out.push(word(&line.words[1], "200-399")),
+            [kind, value, ..] if kind.text == "status" => out.extend(value.text.split(',').map(|status| word(value, status))),
+            [kind, value, ..]
+                if kind.text == "rstatus" && matches!(&*value.text, "^2" | "^2.." | "2.." | "^2[0-9][0-9]" | "2[0-9][0-9]") =>
+            {
+                out.push(word(value, "200-299"));
+            }
+            [kind, value, ..] if kind.text == "rstatus" && matches!(&*value.text, "^[23]" | "(2|3)[0-9][0-9]" | "^(2|3)") => {
+                out.push(word(value, "200-399"));
+            }
+            [kind, ..] => {
+                let what = "Say which numbers are good: http-check expect status 200-399";
+                self.wrong(kind.at, "a check looks at the number of the answer here, and at nothing else in it", what);
+                out.push(word(kind, "200-399"));
+            }
+        }
+        out
+    }
+
+    /// The cookie with which a visitor stays with a server.
+    fn sticky(&mut self, part: &Part<'a>) -> Option<Line> {
+        let line = part.last("cookie")?;
+        let name = line.words.get(1)?;
+        let options = &line.words[2..];
+        if !options.iter().any(|word| word.text == "insert") {
+            let what = format!("Let jetgate give the cookie: cookie {} insert indirect nocache", name.text);
+            self.wrong(line.at(), "this cookie comes from the application, and jetgate only knows cookies of its own", what);
+            return None;
+        }
+        let life = options.iter().skip_while(|word| word.text != "maxlife").nth(1).and_then(time);
+        Some(make(line, "sticky", [name.clone()].into_iter().chain(life).collect()))
+    }
+
+    /// How the certificate of a server is checked.
+    fn trust(&mut self, server: &Server<'a>) -> Vec<Word> {
+        let from = &server.line.words[0];
+        let usual = self.global("ssl-server-verify").and_then(|line| line.words.get(1));
+        let is_off = server.verify.or(usual).is_some_and(|word| word.text == "none");
+        let mut words = vec![match server.authorities.filter(|file| !file.text.starts_with('@')) {
+            _ if is_off => word(from, "any"),
+            Some(file) => word(file, self.based("ca-base", &file.text).display().to_string()),
+            None => word(from, "checked"),
+        }];
+        let fixed = server.sni.and_then(|sni| Some((sni, sni.text.strip_prefix("str(")?.strip_suffix(')')?.trim_matches(['"', '\'']))));
+        match fixed.or_else(|| server.host.map(|host| (host, &*host.text))) {
+            Some((at, name)) => words.extend([word(at, "as"), word(at, name)]),
+            None => {
+                if let Some(sni) = server.sni {
+                    let what = "Write the name that the application expects: sni str(shop.example.com)";
+                    self.wrong(sni.at, "jetgate tells an application one name for all visitors", what);
+                } else if !is_off {
+                    let text = "HAProxy takes a certificate for any name here, and jetgate looks at the name";
+                    self.wrong(server.line.at(), text, "Write the name in the certificate of the server: verifyhost shop.example.com");
+                }
+            }
+        }
+        words
+    }
+}
+
+impl Server<'_> {
+    fn line(&self) -> Line {
+        let mut words = vec![self.address.clone()];
+        for (name, value) in [("weight", self.weight), ("limit", self.limit)] {
+            words.extend(value.into_iter().flat_map(|value| [word(value, name), value.clone()]));
+        }
+        words.extend(self.backup.map(|at| word(at, "backup")));
+        words.extend(self.off.map(|at| word(at, "down")));
+        Line { words, ..Line::default() }
+    }
+}
+
+/// A name for a group that no other one has.
+fn own_name(name: &str, others: &[Group]) -> String {
+    let mut own: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' }).collect();
+    if !own.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        own.insert_str(0, "app-");
+    }
+    let is_taken = |own: &str| others.iter().any(|other| other.name == own);
+    let base = own.clone();
+    let mut number = 2;
+    while is_taken(&own) {
+        own = format!("{base}-{number}");
+        number += 1;
+    }
+    own
+}

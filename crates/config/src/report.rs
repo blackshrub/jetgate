@@ -1,6 +1,6 @@
 //! Reads whatever configuration somebody has, and tells them how it is.
 use crate::{
-    apache, load,
+    apache, caddy, haproxy, load,
     model::{Answer, App, Area, Config, Site, Speaks, To},
     nginx,
     tree::{self, Fix, Line, Problem, Sources},
@@ -19,6 +19,8 @@ pub enum Kind {
     Own,
     Nginx,
     Apache,
+    Haproxy,
+    Caddy,
 }
 
 /// A configuration that was read, and everything there is to say about it.
@@ -45,7 +47,13 @@ const SHOWN: usize = 12;
 /// The file that a folder begins with.
 fn first_file(path: &Path) -> PathBuf {
     let names = ["jetgate.conf", "nginx.conf", "angie.conf"];
-    names.iter().chain(&apache::MAINS).map(|name| path.join(name)).find(|file| file.is_file()).unwrap_or_else(|| path.to_path_buf())
+    names
+        .iter()
+        .chain(&apache::MAINS)
+        .chain(&[haproxy::MAIN, caddy::MAIN])
+        .map(|name| path.join(name))
+        .find(|file| file.is_file())
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// Apache has sections in angle brackets, and names that no other server has.
@@ -100,7 +108,7 @@ pub fn check(path: &Path) -> Checked {
     check_with(path, "")
 }
 
-/// The same, with lines that count before the first one of the file. They are in its language, beside a file of Apache in ours.
+/// The same, with lines that count before the first one of the file. They are in its language, beside one of Apache or HAProxy in ours.
 pub fn check_with(path: &Path, given: &str) -> Checked {
     let mut new = Checked::new();
     let start = if path.is_dir() { first_file(path) } else { path.to_path_buf() };
@@ -112,19 +120,29 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
     }
     // One look at the first file is enough: nobody mixes two languages in a folder.
     let text = std::fs::read(&files[0]).map(|text| String::from_utf8_lossy(&text).into_owned()).unwrap_or_default();
-    if is_apache(&text) || is_nginx(&text) {
-        new.kind = if is_apache(&text) { Kind::Apache } else { Kind::Nginx };
-        let is_apache = new.kind == Kind::Apache;
-        match if is_apache { apache::read(&mut new.sources, &start) } else { nginx::read(&mut new.sources, &start) } {
-            Ok(lines) => {
-                let said = if is_apache {
-                    apache::translate(&new.sources, &lines)
-                } else {
-                    (new.is_in_front, new.messages) = (nginx::stays_in_front(&lines), nginx::messages_to(&lines));
-                    nginx::translate(&lines)
-                };
-                (new.lines, new.problems, new.notes) = (said.lines, said.problems, said.notes);
-            }
+    new.kind = if haproxy::is_haproxy(&files[0], &text) {
+        Kind::Haproxy
+    } else if caddy::is_caddyfile(&files[0]) {
+        Kind::Caddy
+    } else if is_apache(&text) {
+        Kind::Apache
+    } else if is_nginx(&text) {
+        Kind::Nginx
+    } else {
+        Kind::Own
+    };
+    if new.kind != Kind::Own {
+        let said = match new.kind {
+            Kind::Haproxy => haproxy::read(&mut new.sources, &files[0]).map(|lines| haproxy::translate(&lines)),
+            Kind::Caddy => caddy::read(&mut new.sources, &start),
+            Kind::Apache => apache::read(&mut new.sources, &start).map(|lines| apache::translate(&new.sources, &lines)),
+            _ => nginx::read(&mut new.sources, &start).map(|lines| {
+                (new.is_in_front, new.messages) = (nginx::stays_in_front(&lines), nginx::messages_to(&lines));
+                nginx::translate(&lines)
+            }),
+        };
+        match said {
+            Ok(said) => (new.lines, new.problems, new.notes) = (said.lines, said.problems, said.notes),
             Err(problem) => new.problems.push(problem),
         }
     } else {
@@ -149,11 +167,11 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
     new
 }
 
-/// Who has a file of Apache open cannot write a line of ours there.
-fn for_apache(problem: Problem) -> Problem {
+/// Who has a file of another server open cannot write a line of ours there.
+fn for_other(problem: Problem, server: &str) -> Problem {
     let fix = match problem.fix {
         Fix::Add(..) | Fix::Line(_) | Fix::Here(_) => {
-            Fix::Do("Does Apache take this line? Then tell us: https://github.com/blackshrub/jetgate/issues".to_owned())
+            Fix::Do(format!("Does {server} take this line? Then tell us: https://github.com/blackshrub/jetgate/issues"))
         }
         fix => fix,
     };
@@ -214,7 +232,7 @@ impl Checked {
         }
         let number = self.sources.add(Path::new(GIVEN), given.to_owned());
         let lines = match self.kind {
-            Kind::Own | Kind::Apache => {
+            Kind::Own | Kind::Apache | Kind::Haproxy | Kind::Caddy => {
                 tree::parse(&self.sources, number).and_then(|lines| load::include(&mut self.sources, lines, base, 0))
             }
             Kind::Nginx => nginx::parse(&self.sources, number).and_then(|lines| {
@@ -261,10 +279,16 @@ impl Checked {
             }
             Ok((_, notes)) => self.problems.extend(notes.into_iter().filter(is_mistake)),
             Err(problems) if self.kind == Kind::Nginx => self.problems.extend(problems.into_iter().map(for_nginx)),
-            Err(problems) if self.kind == Kind::Apache => {
+            Err(problems) if matches!(self.kind, Kind::Apache | Kind::Haproxy | Kind::Caddy) => {
+                let server = match self.kind {
+                    Kind::Haproxy => "HAProxy",
+                    Kind::Caddy => "Caddy",
+                    _ => "Apache",
+                };
                 let given = self.sources.paths().position(|path| path == Path::new(GIVEN));
                 let is_given = |problem: &Problem| given == Some(problem.at.file as usize);
-                self.problems.extend(problems.into_iter().map(|problem| if is_given(&problem) { problem } else { for_apache(problem) }));
+                self.problems
+                    .extend(problems.into_iter().map(|problem| if is_given(&problem) { problem } else { for_other(problem, server) }));
             }
             Err(problems) => self.problems.extend(problems),
         }
