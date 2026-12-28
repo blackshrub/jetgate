@@ -232,6 +232,7 @@ the server changes.
 | Compatibility | [What stays the same within version 1](docs/compatibility.md) and which versions receive fixes |
 | Known limits | [What version 1 does not do](docs/limits.md), and what to use instead |
 | Support | [Issue tracker](https://github.com/blackshrub/jetgate/issues) |
+| Contributing | [How to take part](CONTRIBUTING.md), and [issues for a first contribution](https://github.com/blackshrub/jetgate/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) |
 
 In development:
 

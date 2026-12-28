@@ -1,4 +1,6 @@
 //! The newest OWASP Core Rule Set: found, fetched, checked, unpacked and tried out. What its project has not signed never reaches the disk.
+#![forbid(unsafe_code)]
+
 mod archive;
 mod key;
 mod signature;

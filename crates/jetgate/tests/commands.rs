@@ -176,9 +176,10 @@ fn lines_from_the_command_line_count_first() {
         ("logs/other.log", ""),
         ("own/jetgate.conf", GOOD),
     ]);
+    let pid = folder.0.join("nginx.pid");
+    let lines = format!("daemon off; worker_processes 2; user www-data; pid {}; error_log /dev/stderr info;", pid.display());
     for file in ["nginx.conf", "site.conf"] {
-        let lines = "daemon off; worker_processes 2; user www-data; pid /run/nginx.pid; error_log /dev/stderr info;";
-        let (end, _, errors) = folder.run(&["-t", "-g", lines, "-c", file]);
+        let (end, _, errors) = folder.run(&["-t", "-g", &lines, "-c", file]);
         assert_eq!(end, 0, "{file}: {errors}");
         assert!(!errors.contains("foreground"), "{errors}");
         let (end, _, errors) = folder.run(&["-t", "-g", "worker_proceses 2;", "-c", file]);

@@ -387,7 +387,8 @@ impl Server {
 
     pub fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(self.address).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        // Longer than the server waits for anybody.
+        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         stream
     }
 

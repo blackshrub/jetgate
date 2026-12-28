@@ -1,0 +1,101 @@
+# Contributing to jetgate
+
+Contributions of every size are welcome: a corrected sentence, a guide for an application, a benchmark on your hardware, or a new function.
+
+## Find something to do
+
+- [Issues for a first contribution](https://github.com/blackshrub/jetgate/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) are
+  small and need no knowledge of the whole project. Some of them need no programming.
+- [Issues where we need help](https://github.com/blackshrub/jetgate/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22) are larger, or
+  need hardware or experience that we do not have.
+
+Every issue states what is missing, in which files to begin, and when it counts as finished. Please leave a comment when you begin, so that
+nobody does the same work twice.
+
+If there is no issue for your idea, open one before you write the code. This also applies to the points under "In development" in the
+[README](README.md#project-status), because work on them has already begun.
+
+Vulnerabilities are the exception. Please report them confidentially, as the [security policy](SECURITY.md) describes, and never in an issue.
+
+Out of scope are systems other than Linux, modules that are loaded at run time, application code inside the server, and mail.
+
+## Build and test
+
+You need Linux, Cargo 1.88 or later, a C compiler, `openssl` and `curl`.
+
+```sh
+git clone https://github.com/blackshrub/jetgate
+cd jetgate
+cargo test --profile quick
+```
+
+The tests start real servers on free ports of your computer. They do not need root. Tests for one area are quicker:
+
+```sh
+cargo test --profile quick -p config
+cargo test --profile quick -p jetgate --test cache
+```
+
+A few tests are marked as ignored, because they need something else or take minutes. The mark states the reason, for example
+[Pebble](https://github.com/letsencrypt/pebble), the test server for certificates of Let's Encrypt.
+
+To try your change by hand, write a configuration, check it, and start the server with it:
+
+```sh
+cargo build --profile quick
+target/quick/jetgate check example.conf
+target/quick/jetgate example.conf
+```
+
+## Where things are
+
+| Folder | Content |
+| --- | --- |
+| `crates/jetgate` | The server: connections, routing, load balancing, limits, logs and commands |
+| `crates/config` | The configuration language, and the readers for the files of other servers |
+| `crates/firewall` | The firewall, which runs rules in the language of ModSecurity |
+| `crates/http` | HTTP/2 and HTTP/3 |
+| `crates/tls` | TLS |
+| `crates/certificates` | Ordering and renewing certificates |
+| `crates/cache` | The cache |
+| `crates/compress` | Compression |
+| `crates/fastcgi` | FastCGI, SCGI and uwsgi |
+| `crates/tokens`, `crates/passwords`, `crates/signin` | JSON Web Tokens, password files and OpenID Connect |
+| `crates/rules` | Updates of the OWASP Core Rule Set |
+| `docs` | The documentation, which [jetgate.io](https://jetgate.io/docs/) shows as well |
+| `packaging` | Packages for the Linux distributions |
+| `bench` | The benchmarks |
+
+Only `crates/jetgate` contains `unsafe` code. All other crates forbid it.
+
+## Pull requests
+
+- **One subject for each pull request.** Two small ones are reviewed sooner than a large one.
+- **A test that fails without your change.** For a corrected error, this is the request or the configuration that showed it.
+- **Documentation in the same pull request.** A test checks every configuration example in `docs`, so an example that does not work is
+  noticed.
+- **Error messages that help.** A message names the file and the line, states in everyday words what is wrong, and says what to write
+  instead. `WRITE=1 cargo test -p config --test mistakes` renews the list of all messages. The difference in
+  `crates/config/tests/mistakes.txt` then shows what users will read.
+- **No new dependency without a reason.** Distributions have to package and maintain each one.
+- **Bounded work.** The time and memory that a request costs must not grow faster than the request itself. Anybody on the internet can send
+  the worst one.
+
+Before you send it:
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets
+cargo test --profile quick
+```
+
+Clippy should not print a single warning.
+
+GitHub runs no automatic checks for this project. A maintainer reads your change and runs the whole set of tests before merging it, together
+with the official test suites of the OWASP Core Rule Set and of ModSecurity.
+[Running the tests](docs/firewall.md#running-the-tests) explains how to run these suites yourself.
+
+## License
+
+jetgate is available under the [Apache License 2.0](LICENSE). Your contribution is published under the same license, as its section 5 states.
+You keep the copyright. There is no agreement to sign.
