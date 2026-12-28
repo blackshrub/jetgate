@@ -405,7 +405,10 @@ impl Loader {
         if line.name() == "login" && (is_sign_in(line) || line.words.iter().skip(2).take(2).any(|word| word.text == "for")) {
             return false;
         }
-        let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text));
+        // For a key that is locked, "password" and a file may follow.
+        let may_be_locked = matches!(line.name(), "certificate" | "app-client-certificate");
+        let more = if may_be_locked && line.words.iter().any(|word| word.text == "password") { 2 } else { 0 };
+        let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text)) + more;
         let Some(word) = most.checked_add(1).and_then(|first| line.words.get(first)) else { return false };
         if line.name() == "login" {
             let title: Vec<&str> = line.words[most..].iter().map(|word| &*word.text).take_while(|word| *word != "for").collect();
@@ -1382,17 +1385,37 @@ impl Loader {
         }
         match files {
             [off] if off.text == "off" => draft.tls.certificate = Certificate::None,
-            [chain, key] => {
-                let pair = (self.file(chain), self.file(key));
+            _ => {
+                let Some(pair) = self.pair(line, files) else { return };
                 match &mut draft.tls.certificate {
                     Certificate::Files(files) => files.push(pair),
                     other => *other = Certificate::Files(vec![pair]),
                 }
             }
-            // Many tools write both into one file.
-            [both] => draft.tls.certificate = Certificate::Files(vec![(self.file(both), PathBuf::from(&both.text))]),
-            _ => self.needs(line, None, "the file of the certificate and that of its key").unwrap_or_default(),
         }
+    }
+
+    /// The files of a certificate, of its key, and of the password if the key is locked.
+    fn pair(&mut self, line: &Line, words: &[Word]) -> Option<Pair> {
+        let is_password = |word: &Word| word.text == "password" && !word.quoted;
+        let (files, password) = match words {
+            [files @ .., word, file] if is_password(word) => (files, Some(file)),
+            [_, .., word] if is_password(word) => {
+                let mut whole: Vec<_> = line.words.iter().map(|word| &*word.text).collect();
+                whole.insert(words.len() + 1, "/etc/ssl/key.password");
+                let text = format!("\"{}\" needs the file with the password of the key", line.name());
+                self.wrong(word.at, text, Fix::Line(whole.join(" ")));
+                return None;
+            }
+            files => (files, None),
+        };
+        let (chain, key) = match files {
+            // Many tools write both into one file.
+            [both] => (self.file(both), PathBuf::from(&both.text)),
+            [chain, key] => (self.file(chain), self.file(key)),
+            _ => return self.needs(line, files.get(2), "the file of the certificate and that of its key"),
+        };
+        Some(Pair { chain, key, password: password.map(|file| self.file(file)) })
     }
 
     /// Finds out where a site listens, and tells each port about its names.
@@ -2668,12 +2691,7 @@ impl Loader {
                 };
             }
             "app-client-certificate" if is_off => settings.app_identity = None,
-            "app-client-certificate" => match words {
-                // One file may hold both.
-                [file] => settings.app_identity = Some((self.file(file), PathBuf::from(&file.text))),
-                [file, key] => settings.app_identity = Some((self.file(file), self.file(key))),
-                _ => self.needs(line, words.get(2), "a file with the certificate, and one with its key").unwrap_or_default(),
-            },
+            "app-client-certificate" => settings.app_identity = self.pair(line, words),
             "retry" => self.retry(line, settings),
             "app-finishes" => settings.app_finishes = self.switch(line),
             "early-hints" => settings.early_hints = self.switch(line),

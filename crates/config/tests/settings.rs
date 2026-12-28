@@ -1,6 +1,7 @@
 //! Lines that hold for the whole server, as the server reads them.
 use config::{
     load::load,
+    model::{Certificate, Pair},
     report::{check_text, explain},
     tree::{Sources, parse},
 };
@@ -24,6 +25,32 @@ fn newer_rules_are_asked_for_unless_a_line_says_no() {
     assert_eq!(rules("rules update off\nrules off"), (true, false, false));
     // In quotes it is the name of a file.
     assert_eq!(rules("rules \"update\""), (false, true, false));
+}
+
+#[test]
+fn a_locked_key_has_a_file_with_its_password() {
+    let read = |line: &str| {
+        let mut sources = Sources::default();
+        let file = sources.add("jetgate.conf".as_ref(), format!("example.com {{\n{line}\napp https://10.0.0.5\n}}\n"));
+        load(&parse(&sources, file).ok().unwrap(), Path::new("")).ok().unwrap().0
+    };
+    let pair =
+        |chain: &str, key: &str, password: Option<&str>| Pair { chain: chain.into(), key: key.into(), password: password.map(Into::into) };
+    let files = |line: &str| match &read(line).sites[0].tls.certificate {
+        Certificate::Files(files) | Certificate::Automatic { files, .. } => files.clone(),
+        Certificate::None => Vec::new(),
+    };
+    let locked = pair("/a.pem", "/a.key", Some("/a.txt"));
+    assert_eq!(files("certificate /a.pem /a.key password /a.txt"), std::slice::from_ref(&locked));
+    assert_eq!(files("certificate /a.pem /a.key password /a.txt renew"), std::slice::from_ref(&locked));
+    // A second line adds another one, also if both parts are in one file.
+    let both = pair("/both.pem", "/both.pem", Some("/a.txt"));
+    assert_eq!(files("certificate /b.pem /b.key\ncertificate /both.pem password /a.txt"), [pair("/b.pem", "/b.key", None), both.clone()]);
+    // In quotes it is the name of a file.
+    assert_eq!(files("certificate /a.pem \"password\""), [pair("/a.pem", "password", None)]);
+    let shown = |line: &str| read(line).sites[0].find(b"/").settings.app_identity.clone();
+    assert_eq!(shown("app-client-certificate /a.pem /a.key password /a.txt"), Some(locked));
+    assert_eq!(shown("app-client-certificate /both.pem password /a.txt"), Some(both));
 }
 
 #[test]

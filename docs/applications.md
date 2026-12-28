@@ -401,7 +401,7 @@ For a site or a path:
 | `app-header X-Real-IP {client}` | An additional request header, besides [the standard ones](behind.md#what-the-application-learns). | |
 | `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
 | `app-certificate /etc/ssl/own-ca.pem` | The certificates that an application with `https://` may present: `checked`, `any` or a file with the certificate of the authority. With `as NAME`, the name in the certificate. | `checked` |
-| `app-client-certificate cert.pem key.pem` | The certificate that jetgate [presents to an application](#applications-behind-https) with `https://`, and its private key. Also `off`. | none |
+| `app-client-certificate cert.pem key.pem` | The certificate that jetgate [presents to an application](#applications-behind-https) with `https://`, and its private key. `password FILE` after them opens a key that is protected by a password. Also `off`. | none |
 | `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in [redirects from the application server](#redirects-and-cookies). | its own address |
 | `app-cookie path /webshop/ /shop/` | Changes path, domain or flags of the [cookies of the application server](#redirects-and-cookies). Also `off`. | |
 | `hide X-Cache-Status` | A response header that is [not sent to clients](headers.md). | |
@@ -455,7 +455,7 @@ the path `/apple`.
 `underscores_in_headers on;` is translated to `app-underscore on`.
 
 `proxy_ssl_verify`, `proxy_ssl_trusted_certificate` and `proxy_ssl_name` are translated to [`app-certificate`](#applications-behind-https),
-`proxy_ssl_certificate` and `proxy_ssl_certificate_key` to `app-client-certificate`.
+`proxy_ssl_certificate`, `proxy_ssl_certificate_key` and `proxy_ssl_password_file` to `app-client-certificate`.
 Without `proxy_ssl_verify on`, an application with `https://` may present any certificate, as in nginx.
 
 `grpc_pass` is translated to an `app` line with [`grpc://`](#grpc), and the related directives such as `grpc_set_header` and

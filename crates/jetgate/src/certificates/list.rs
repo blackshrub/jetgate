@@ -51,7 +51,7 @@ fn rows(live: &Live, now: u64) -> BTreeSet<Row> {
         match &tls.certificate {
             model::Certificate::None => continue,
             model::Certificate::Files(pairs) => {
-                paths = pairs.iter().map(|(chain, _)| chain.display().to_string()).collect();
+                paths = pairs.iter().map(|pair| pair.chain.display().to_string()).collect();
                 if names.is_empty() {
                     names.extend(shown.iter().flatten().flat_map(|one| one.names.clone()));
                 }

@@ -366,7 +366,7 @@ fn what_another_program_got_is_renewed_here_and_no_name_is_lost() {
     said(make.arg("-keyout").arg(&key).arg("-out").arg(&chain));
     let mut wanted = lab.wanted(&["a.example", "b.example"]);
     wanted.profile = Some("default".into());
-    wanted.files = vec![(chain.clone(), key)];
+    wanted.files = vec![(chain.clone(), key, None)];
     let server = lab.run(wanted, start);
     let Event::Ready { chain: used, .. } = server.next() else { panic!("the certificate that is there is not used") };
     assert_eq!(used[0], CertificateDer::from_pem_file(chain).unwrap());

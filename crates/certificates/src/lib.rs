@@ -207,12 +207,15 @@ pub struct Wanted {
     pub profile: Option<String>,
     /// Chains and keys that another program got for these names. The best of them is used at once, also when that program renews it
     /// later, and one is ordered only when it is due.
-    pub files: Vec<(PathBuf, PathBuf)>,
+    pub files: Vec<Files>,
 }
 
+/// A chain, its key, and a file with the password of the key if it is locked.
+pub type Files = (PathBuf, PathBuf, Option<PathBuf>);
+
 /// Whether one of the certificates in these files, each with its key, can be used at once for all of these names. If not, it says why.
-pub fn check(files: &[(PathBuf, PathBuf)], names: &[String], now: u64) -> Result<(), String> {
-    let (best, _) = store::look(files, names, now)?;
+pub fn check(files: &[Files], names: &[String], now: u64) -> Result<(), String> {
+    let (best, ..) = store::look(files, names, now)?;
     let lacks: Vec<_> = names.iter().filter(|name| !covers(&best.names, name)).map(String::as_str).collect();
     if lacks.is_empty() { Ok(()) } else { Err(format!("The certificate that is there is not for {}.", lacks.join(", "))) }
 }
@@ -308,6 +311,8 @@ struct Task<'a> {
     held: Option<Certificate>,
     /// What came from the files of another program, until it is in the store too.
     brought: Option<Issued>,
+    /// The key in use is locked, in the files of another program. It is not written into the store, where it would lie open.
+    is_locked: bool,
     /// When to renew it.
     renew: u64,
     /// `next` is also the time of the next work if nothing has failed.
@@ -321,7 +326,7 @@ impl<'a> Task<'a> {
         let mut seen = std::collections::HashSet::new();
         names.retain(|name| seen.insert(name.clone()));
         let entry = store::entry(&names, &wanted.issuer.directory, wanted.profile.as_deref());
-        Self { wanted, names, entry, held: None, brought: None, renew: 0, tries: Tries::default() }
+        Self { wanted, names, entry, held: None, brought: None, is_locked: false, renew: 0, tries: Tries::default() }
     }
 
     /// Goes on where the last run ended, so that a restart asks the issuer nothing, however often it happens.
@@ -363,11 +368,11 @@ impl<'a> Task<'a> {
         let is_better = |found: &Certificate, held: &Certificate| {
             (found.lasts(now) || found.until > held.until) && found.rank(&self.names) > held.rank(&self.names)
         };
-        let (found, issued) = store::look(&self.wanted.files, &self.names, now)?;
+        let (found, issued, is_locked) = store::look(&self.wanted.files, &self.names, now)?;
         if self.held.as_ref().is_none_or(|held| is_better(&found, held)) {
             tell(ready(&found, &issued));
             self.renew = found.renewal();
-            (self.held, self.brought) = (Some(found), Some(issued));
+            (self.held, self.brought, self.is_locked) = (Some(found), (!is_locked).then_some(issued), is_locked);
             if self.is_good_for(&self.names, now) {
                 // Whatever went wrong before, nothing has to be ordered now.
                 self.tries = Tries { next: now, ask: self.tries.ask, ..Tries::default() };
@@ -435,7 +440,7 @@ impl<'a> Task<'a> {
                     // Not at once again, also when the clock is wrong and the new one looks old already.
                     self.tries.ask = now + (life / 4).clamp(60, 86400);
                     self.renew = (certificate.from + life / 3 * 2).max(self.tries.ask);
-                    self.held = Some(certificate);
+                    (self.held, self.is_locked) = (Some(certificate), false);
                     self.show(settings);
                     is_saved = saved.is_ok();
                     if let Err(why) = saved {
@@ -485,7 +490,7 @@ impl<'a> Task<'a> {
 
     /// Lets other programs find the certificate by its name.
     fn show(&self, settings: &Settings) {
-        if self.held.is_some() {
+        if self.held.is_some() && !self.is_locked {
             let _ = store::link(&settings.folder, &self.entry, &self.names);
         }
     }
@@ -627,13 +632,37 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_key_of_another_program_is_used_and_stays_where_it_is() {
+        const START: u64 = 1_800_000_000;
+        const DAY: u64 = 86400;
+        let (folder, others) = (store::tests::Folder::new("unlocked"), store::tests::Folder::new("locked"));
+        let (time, (place, asked)) = (Arc::new(AtomicU64::new(START)), rude_issuer());
+        store::save(&others.0, "other", &store::tests::issued("a.example", START - DAY)).unwrap();
+        let file = |name: &str| others.0.join("other").join(name);
+        let password = store::tests::lock(&file("key.pem"), &file("locked.pem"));
+        let mut wanted = wanted("a.example", &place);
+        wanted.files = vec![(file("chain.pem"), file("locked.pem"), Some(password))];
+        let entry = Task::new(&wanted).entry;
+        let run = Run::start(&folder.0, &time, false, vec![wanted]);
+        assert_eq!(run.ready(), START + 5 * DAY);
+        // By the time that a new one is due, all is written that would be.
+        time.store(START + 4 * DAY, Ordering::SeqCst);
+        run.control.wake();
+        assert_eq!((run.failure().2, asked()), (START + 4 * DAY + 60, 1));
+        run.stop();
+        let written: Vec<_> = std::fs::read_dir(folder.0.join(entry)).unwrap().map(|file| file.unwrap().file_name()).collect();
+        assert_eq!(written, ["tries.json"]);
+        assert!(!folder.0.join("live").exists());
+    }
+
+    #[test]
     fn what_another_program_got_is_used_at_once_and_again_after_it_renews() {
         const START: u64 = 1_800_000_000;
         const DAY: u64 = 86400;
         let (folder, others) = (store::tests::Folder::new("own"), store::tests::Folder::new("others"));
         let (time, (place, asked)) = (Arc::new(AtomicU64::new(START)), rude_issuer());
         let mut wanted = wanted("a.example", &place);
-        wanted.files = vec![(others.0.join("other/chain.pem"), others.0.join("other/key.pem"))];
+        wanted.files = vec![(others.0.join("other/chain.pem"), others.0.join("other/key.pem"), None)];
         // The other program gets certificates for six days.
         let renew = |at: u64| store::save(&others.0, "other", &store::tests::issued("a.example", at)).unwrap();
         let start = || Run::start(&folder.0, &time, false, vec![wanted.clone()]);
@@ -679,8 +708,8 @@ mod tests {
             store::save(&others.0, entry, &store::tests::issued(name, at)).unwrap();
         }
         let file = |entry: &str, name: &str| others.0.join(entry).join(name);
-        let pair = |entry: &str| (file(entry, "chain.pem"), file(entry, "key.pem"));
-        let check = |files: &[(PathBuf, PathBuf)], names: &str| {
+        let pair = |entry: &str| (file(entry, "chain.pem"), file(entry, "key.pem"), None);
+        let check = |files: &[Files], names: &str| {
             let names: Vec<_> = names.split(' ').map(str::to_owned).collect();
             check(files, &names, START).map_err(|why| why.replace(&format!("{}/", others.0.display()), ""))
         };
@@ -692,9 +721,16 @@ mod tests {
         assert_eq!(check(&[pair("star")], "a.example"), say("The certificate in star/chain.pem is not for a.example."));
         let gone = "none/chain.pem cannot be read: No such file or directory (os error 2).";
         assert_eq!(check(&[pair("none")], "a.example"), say(gone));
-        let mixed = (file("other", "chain.pem"), file("old", "key.pem"));
+        let mixed = (file("other", "chain.pem"), file("old", "key.pem"), None);
         let why = "The certificate in other/chain.pem and the key in old/key.pem do not belong together, or one of them is broken.";
         assert_eq!(check(&[mixed], "b.example"), say(why));
+        // A key that is locked needs its password.
+        let locked = file("other", "locked.pem");
+        let password = store::tests::lock(&file("other", "key.pem"), &locked);
+        let files = |password| [(file("other", "chain.pem"), locked.clone(), password)];
+        assert_eq!(check(&files(Some(password)), "b.example"), Ok(()));
+        let why = check(&files(None), "b.example").unwrap_err();
+        assert!(why.starts_with("The private key in the file other/locked.pem is locked with a password."), "{why}");
 
         let (time, (place, asked)) = (Arc::new(AtomicU64::new(START)), rude_issuer());
         let mut wanted = wanted("a.example", &place);

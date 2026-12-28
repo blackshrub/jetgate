@@ -15,10 +15,11 @@ mod certificate;
 mod client;
 mod connection;
 mod identity;
+mod locked;
 mod sites;
 mod tickets;
 
-pub use certificate::{Certificate, Problem, authorities};
+pub use certificate::{Certificate, Problem, authorities, private_key};
 pub use client::Client;
 pub use connection::{Connection, Error, Received, cipher_name};
 pub use identity::Identity;

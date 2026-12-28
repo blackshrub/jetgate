@@ -9,7 +9,7 @@ use protocols::http3::Handshake;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Write,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, PoisonError, RwLock},
     time::SystemTime,
 };
@@ -41,7 +41,7 @@ pub struct Ports {
     /// What the owner should know.
     pub notes: Vec<String>,
     /// Those who ask applications with the help of files: for what is shown to them, one for each check. Nothing when a file was wrong.
-    pub clients: HashMap<Option<(PathBuf, PathBuf)>, Checks>,
+    pub clients: HashMap<Option<model::Pair>, Checks>,
 }
 
 type Checks = HashMap<model::Checked, Option<tls::Client>>;
@@ -100,8 +100,8 @@ impl Ports {
                     client.map_err(|problem| reader.say(place(area.at), &problem)).ok()
                 }
             };
-            if let Some((chain, key)) = shown {
-                let own = reader.certificate(chain, key, &|| place(area.at));
+            if let Some(pair) = shown {
+                let own = reader.certificate(pair, &|| place(area.at));
                 client = client.zip(own).map(|(client, own)| client.showing(&own));
             }
             clients.entry(shown.clone()).or_default().insert(how.clone(), client);
@@ -146,7 +146,8 @@ impl Ports {
                 let fix = format!("Write a line \"http://{} respond 404\" beside this site, and jetgate opens port 80", names[0]);
                 reader.notes.push(format!("{}: {why}. {fix}.", place(stream.at)));
             }
-            let files: Vec<_> = files.iter().map(|(chain, key)| (base.join(chain), base.join(key))).collect();
+            let files = files.iter().map(|pair| pair.below(base)).map(|pair| (pair.chain, pair.key, pair.password));
+            let files: Vec<_> = files.collect();
             if files.is_empty() {
                 continue;
             }
@@ -236,7 +237,7 @@ fn finder(listener: Listener, websites: usize, places: HashMap<usize, usize>) ->
 /// Reads files. Each is read once, however many sites use it.
 struct Reader<'a> {
     base: &'a Path,
-    files: HashMap<(&'a PathBuf, &'a PathBuf), Option<Certificate>>,
+    files: HashMap<&'a model::Pair, Option<Certificate>>,
     problems: String,
     notes: Vec<String>,
 }
@@ -246,24 +247,25 @@ impl<'a> Reader<'a> {
         let _ = writeln!(self.problems, "{place}: {problem}");
     }
 
-    fn certificate(&mut self, chain: &'a PathBuf, key: &'a PathBuf, place: &dyn Fn() -> String) -> Option<Certificate> {
-        if let Some(known) = self.files.get(&(chain, key)) {
+    fn certificate(&mut self, pair: &'a model::Pair, place: &dyn Fn() -> String) -> Option<Certificate> {
+        if let Some(known) = self.files.get(pair) {
             return known.clone();
         }
-        let read = Certificate::from_files(&self.base.join(chain), &self.base.join(key));
+        let files = pair.below(self.base);
+        let read = Certificate::from_files(&files.chain, &files.key, files.password.as_deref());
         let read = read.map_err(|problem| self.say(place(), &problem)).ok();
         if let Some(warning) = read.as_ref().and_then(|read| read.warning(SystemTime::now())) {
             self.notes.push(format!("{}: {warning}", place()));
         }
-        self.files.insert((chain, key), read.clone());
+        self.files.insert(pair, read.clone());
         read
     }
 
     fn site(&mut self, tls: &'a model::Tls, place: &dyn Fn(At) -> String) -> Site {
         let mut certificates = Vec::new();
         if let model::Certificate::Files(files) = &tls.certificate {
-            for (chain, key) in files {
-                certificates.extend(self.certificate(chain, key, &|| place(tls.at)));
+            for pair in files {
+                certificates.extend(self.certificate(pair, &|| place(tls.at)));
             }
         }
         let clients = match &tls.clients {

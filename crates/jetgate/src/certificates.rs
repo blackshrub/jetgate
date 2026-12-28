@@ -156,8 +156,9 @@ impl Keeper {
                 orders.push(Order { wanted, sites: Vec::new(), shown: None, said: String::new() });
             }
             orders[place].sites.push(number);
-            for (chain, key) in files {
-                let pair = (base.join(chain), base.join(key));
+            for pair in files {
+                let pair = pair.below(base);
+                let pair = (pair.chain, pair.key, pair.password);
                 let known = &mut orders[place].wanted.files;
                 if !known.contains(&pair) {
                     known.push(pair);

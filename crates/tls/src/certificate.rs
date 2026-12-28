@@ -1,3 +1,4 @@
+use crate::locked::{Refusal, unlock};
 use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -37,30 +38,19 @@ pub struct Certificate {
 }
 
 impl Certificate {
-    pub fn from_files(chain: &Path, key: &Path) -> Result<Self, Problem> {
+    /// `password` is for a key that is locked: a file with one password in each line.
+    pub fn from_files(chain: &Path, key: &Path, password: Option<&Path>) -> Result<Self, Problem> {
         let from = (format!("the file {}", chain.display()), format!("the file {}", key.display()));
-        Self::build(&read(chain)?, &read(key)?, &from.0, &from.1)
+        Self::check(certificates(&read(chain)?, &from.0)?, &private_key(key, password)?, &from.0, &from.1)
     }
 
     pub fn from_pem(chain: &[u8], key: &[u8]) -> Result<Self, Problem> {
-        Self::build(chain, key, "the certificate text", "the key text")
+        let from = ("the certificate text", "the key text");
+        Self::check(certificates(chain, from.0)?, &open(key, None, from.1)?, from.0, from.1)
     }
 
     pub fn from_der(chain: Vec<CertificateDer<'static>>, key: &PrivateKeyDer<'_>) -> Result<Self, Problem> {
         Self::check(chain, key, "the certificate data", "the key data")
-    }
-
-    fn build(chain: &[u8], key: &[u8], chain_from: &str, key_from: &str) -> Result<Self, Problem> {
-        let chain = certificates(chain, chain_from)?;
-        let der = PrivateKeyDer::from_pem_slice(key).map_err(|_| {
-            if String::from_utf8_lossy(key).contains("ENCRYPTED") {
-                let cure = "Write it without the password with: openssl pkey -in old.pem -out new.pem";
-                return Problem::new(format!("The private key in {key_from} is locked with a password"), cure);
-            }
-            let cure = "It must have a part that begins with -----BEGIN PRIVATE KEY----- and is not cut off";
-            Problem::new(format!("There is no private key in {key_from}"), cure)
-        })?;
-        Self::check(chain, &der, chain_from, key_from)
     }
 
     fn check(chain: Vec<CertificateDer<'static>>, key: &PrivateKeyDer<'_>, chain_from: &str, key_from: &str) -> Result<Self, Problem> {
@@ -104,6 +94,37 @@ impl Certificate {
 /// The certificates of the authorities whose visitors a site accepts.
 pub fn authorities(path: &Path) -> Result<Vec<CertificateDer<'static>>, Problem> {
     certificates(&read(path)?, &format!("the file {}", path.display()))
+}
+
+/// The private key in a file. If it is locked, the file `password` has the password, or several with a line for each.
+pub fn private_key(path: &Path, password: Option<&Path>) -> Result<PrivateKeyDer<'static>, Problem> {
+    open(&read(path)?, password, &format!("the file {}", path.display()))
+}
+
+fn open(pem: &[u8], password: Option<&Path>, from: &str) -> Result<PrivateKeyDer<'static>, Problem> {
+    if let Ok(key) = PrivateKeyDer::from_pem_slice(pem) {
+        return Ok(key);
+    }
+    if !String::from_utf8_lossy(pem).contains("ENCRYPTED") {
+        let cure = "It must have a part that begins with -----BEGIN PRIVATE KEY----- and is not cut off";
+        return Err(Problem::new(format!("There is no private key in {from}"), cure));
+    }
+    let passwords = password.map(read).transpose()?.unwrap_or_default();
+    unlock(pem, &passwords).map_err(|refusal| match (refusal, password) {
+        (Refusal::Password, None) => Problem::new(
+            format!("The private key in {from} is locked with a password"),
+            "Write the password into a file, and name it after the key, such as: password /etc/ssl/key.password",
+        ),
+        (Refusal::Password, Some(file)) => Problem::new(
+            format!("The private key in {from} is locked, and no password in the file {} opens it", file.display()),
+            "Write the right password into that file, in a line of its own",
+        ),
+        (Refusal::Method(how), _) => Problem::new(
+            format!("The private key in {from} is locked {how}, which is not supported"),
+            "Write it without the password with: openssl pkey -in old.pem -out new.pem",
+        ),
+        (Refusal::Damaged, _) => Problem::new(format!("The locked private key in {from} is damaged"), "Copy the whole file again"),
+    })
 }
 
 fn certificates(pem: &[u8], from: &str) -> Result<Vec<CertificateDer<'static>>, Problem> {

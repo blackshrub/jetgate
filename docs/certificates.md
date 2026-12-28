@@ -100,6 +100,19 @@ example.com, *.example.com {
 The first file contains the certificate of the site, followed by the intermediate certificates. The second file contains the private key. A
 second `certificate` line adds another certificate to the site, for example an RSA certificate for very old clients.
 
+If the private key is protected by a password, name a file that contains the password. The file can contain several passwords, one on
+each line, and jetgate uses the first one that opens the key:
+
+```jetgate
+shop.example.com {
+  certificate /etc/ssl/shop.pem /etc/ssl/shop.key password /etc/ssl/shop.password
+  files /var/www/shop
+}
+```
+
+With `renew` at the end of the line, jetgate uses this key until the next certificate is due and does not store a copy of it. The keys that
+jetgate creates itself have no password. They are in a folder that only its own user can read.
+
 **When the files are replaced, clients receive the new certificate within one minute, without a reload.** jetgate verifies
 the new files first. If the key does not belong to the certificate, the certificate has expired, or it lacks a name that the current one
 contains, the current certificate stays in use. The log and `jetgate certificates` state the reason.

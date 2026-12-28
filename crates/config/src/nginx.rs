@@ -648,7 +648,6 @@ const MISSING: &[(&str, &str)] = &[
     ("slice", "large answers are not fetched in slices"),
     ("source_charset", "texts are not changed from one encoding into another"),
     ("ssl_crl", "lists of revoked certificates are not read yet"),
-    ("ssl_password_file", "a key with a password cannot be read. Take the password out: openssl pkey -in key.pem -out new.pem"),
     ("state", "the addresses of a group stand in the configuration"),
     ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
     ("stream", "it has to stand beside \"http\", not in it"),
@@ -668,7 +667,6 @@ const MISSING_THERE: &[(&str, &str)] = &[
     ("ssl_certificate", "the certificate for an application cannot be chosen with a variable"),
     ("ssl_certificate_key", "the certificate for an application cannot be chosen with a variable"),
     ("ssl_crl", "lists of revoked certificates are not read yet"),
-    ("ssl_password_file", "a key with a password cannot be read"),
     ("store", "answers are not written into files"),
     ("store_access", "answers are not written into files"),
     ("cache_methods", "only answers to GET and HEAD are kept"),
@@ -984,6 +982,11 @@ pub fn translate(lines: &[Line]) -> Translated {
 
 pub(crate) fn word(from: &Word, text: impl Into<String>) -> Word {
     Word { text: text.into(), at: from.at, ..Word::default() }
+}
+
+/// The end of a line whose key is locked.
+fn password(file: Option<&Word>) -> impl Iterator<Item = Word> {
+    file.into_iter().flat_map(|file| [word(file, "password"), file.clone()])
 }
 
 pub(crate) fn make(from: &Line, name: &str, words: Vec<Word>) -> Line {
@@ -1663,6 +1666,7 @@ const TRANSLATED: &[&str] = &[
     "ssl_certificate",
     "ssl_certificate_key",
     "ssl_ecdh_curve",
+    "ssl_password_file",
     "ssl_protocols",
     "try_files",
     "types",
@@ -1732,6 +1736,7 @@ impl Translator<'_> {
             "ssl_certificate"
             | "ssl_certificate_key"
             | "ssl_ecdh_curve"
+            | "ssl_password_file"
             | "ssl_protocols"
             | "ssl_client_certificate"
             | "ssl_verify_client"
@@ -2031,13 +2036,14 @@ impl Translator<'_> {
                             }
                             out.push(make(line, "app-certificate", words));
                         }
-                        "ssl_certificate" | "ssl_certificate_key" if !first.text.contains('$') => {
+                        "ssl_certificate" | "ssl_certificate_key" | "ssl_password_file" if !first.text.contains('$') => {
                             let (chain, own_key) = (level.word(&key("ssl_certificate")), level.word(&key("ssl_certificate_key")));
                             if once("app-client-certificate")
-                                && let Some(chain) = chain
+                                && let Some(chain) = chain.filter(|chain| !chain.text.contains('$'))
                             {
-                                // Without a file nothing is shown.
                                 let files = [Some(chain), own_key].into_iter().flatten().cloned();
+                                let files = files.chain(password(level.word(&key("ssl_password_file"))));
+                                // Without a file nothing is shown.
                                 let words = if chain.text.is_empty() { vec![own("off")] } else { files.collect() };
                                 out.push(make(line, "app-client-certificate", words));
                             }
@@ -3117,6 +3123,7 @@ impl Translator<'_> {
         let chains = level.list(&["ssl_certificate"]);
         let keys = level.list(&["ssl_certificate_key"]);
         let can_get = can_get(names);
+        let password: Vec<_> = password(level.word("ssl_password_file")).collect();
         for (chain, key) in chains.iter().zip(&keys) {
             let (Some(chain), Some(key)) = (chain.words.get(1), key.words.get(1)) else { continue };
             let is_fetched = is_fetched(&chain.text);
@@ -3131,7 +3138,8 @@ impl Translator<'_> {
                 // It is used from the first moment on, and nothing is ordered before it is due. nginx knows some of them only by a variable.
                 if !chain_.text.contains('$') && !key.text.contains('$') {
                     let renew = word(&chain_, "renew");
-                    out.push(make(server, "certificate", vec![chain_, key, renew]));
+                    let words = [chain_, key].into_iter().chain(password.clone()).chain([renew]);
+                    out.push(make(server, "certificate", words.collect()));
                 }
                 continue;
             }
@@ -3144,7 +3152,7 @@ impl Translator<'_> {
                 self.wrong(chain.at, "jetgate has to know the file of the certificate when it starts", fix);
                 continue;
             }
-            out.push(make(server, "certificate", vec![chain_, key]));
+            out.push(make(server, "certificate", [chain_, key].into_iter().chain(password.clone()).collect()));
         }
         // Such a list replaces the one of OpenSSL, and most lists are older than the key exchange for quantum computers.
         let mut quantum_safe = false;
@@ -4158,6 +4166,27 @@ server {
         assert!(new.contains("certificate /etc/letsencrypt/live/example.com/fullchain.pem"), "{new}");
         assert!(new.contains("example.com, *.example.com"), "{new}");
         assert!(notes.iter().any(|text| text.contains("still renewed")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_locked_key_keeps_the_file_with_its_password() {
+        let (new, _) = good(
+            "ssl_password_file /etc/ssl/passwords;
+            server {
+                listen 443 ssl;
+                server_name shop.example.com;
+                ssl_certificate /etc/ssl/shop.pem;
+                ssl_certificate_key /etc/ssl/shop.key;
+                location / {
+                    proxy_pass https://10.0.0.5:8443;
+                    proxy_ssl_certificate /etc/ssl/own.pem;
+                    proxy_ssl_certificate_key /etc/ssl/own.key;
+                    proxy_ssl_password_file /etc/ssl/own.password;
+                }
+            }",
+        );
+        assert!(new.contains(" certificate /etc/ssl/shop.pem /etc/ssl/shop.key password /etc/ssl/passwords\n"), "{new}");
+        assert!(new.contains("app-client-certificate /etc/ssl/own.pem /etc/ssl/own.key password /etc/ssl/own.password\n"), "{new}");
     }
 
     #[test]

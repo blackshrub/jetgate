@@ -224,8 +224,9 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "app-client-certificate",
         Anywhere,
-        "app-client-certificate /etc/ssl/jetgate.pem /etc/ssl/jetgate.key\napp-client-certificate off",
-        "The certificate that jetgate itself shows to an application with https:// that asks for one, and its key.",
+        "app-client-certificate /etc/ssl/jetgate.pem /etc/ssl/jetgate.key\napp-client-certificate /etc/ssl/jetgate.pem /etc/ssl/jetgate.key password /etc/ssl/jetgate.password\napp-client-certificate off",
+        "The certificate that jetgate itself shows to an application with https:// that asks for one, and its key. \
+         If the key is locked, name the file with its password after password.",
     ),
     (
         "retry",
@@ -297,9 +298,10 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "certificate",
         Site,
-        "certificate /etc/ssl/chain.pem /etc/ssl/key.pem\ncertificate /etc/letsencrypt/live/example.com/fullchain.pem /etc/letsencrypt/live/example.com/privkey.pem renew",
+        "certificate /etc/ssl/chain.pem /etc/ssl/key.pem\ncertificate /etc/ssl/shop.pem /etc/ssl/shop.key password /etc/ssl/shop.password\ncertificate /etc/letsencrypt/live/example.com/fullchain.pem /etc/letsencrypt/live/example.com/privkey.pem renew",
         "The certificate and its key. Without this line, jetgate gets one by itself. With renew, it uses this one now and gets the next one. \
-         Without renew, put a new one into the same files, and it is in use within a minute.",
+         Without renew, put a new one into the same files, and it is in use within a minute. \
+         If the key is locked, name the file with its password after password.",
     ),
     (
         "tls",

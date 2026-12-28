@@ -40,7 +40,6 @@ Linux container or in a virtual machine.
 
 ## TLS
 
-- A private key that is protected by a password cannot be loaded. The error message states the command that removes the password.
 - Revocation lists and OCSP are not evaluated for client certificates. Issue client certificates with a short lifetime.
 
 ## Cache

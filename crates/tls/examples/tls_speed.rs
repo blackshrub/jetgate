@@ -228,7 +228,7 @@ fn certificate(kind: &[&str]) -> Certificate {
     command.args(["-addext", "subjectAltName=DNS:example.com", "-newkey"]).args(kind);
     command.arg("-out").arg(&chain).arg("-keyout").arg(&key).stderr(Stdio::null());
     assert!(command.status().expect("openssl is needed for the certificates").success());
-    let certificate = Certificate::from_files(&chain, &key).unwrap();
+    let certificate = Certificate::from_files(&chain, &key, None).unwrap();
     fs::remove_dir_all(folder).unwrap();
     certificate
 }

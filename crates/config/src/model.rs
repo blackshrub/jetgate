@@ -285,9 +285,29 @@ pub enum Certificate {
     #[default]
     None,
     /// Ordered from this issuer, for these names. Pairs of chain and key that are there already are used until a new one is due.
-    Automatic { issuer: usize, names: Vec<String>, files: Vec<(PathBuf, PathBuf)> },
-    /// Pairs of chain and key.
-    Files(Vec<(PathBuf, PathBuf)>),
+    Automatic {
+        issuer: usize,
+        names: Vec<String>,
+        files: Vec<Pair>,
+    },
+    Files(Vec<Pair>),
+}
+
+/// The files of a certificate.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Pair {
+    pub chain: PathBuf,
+    pub key: PathBuf,
+    /// For a key that is locked: a file with one password in each line.
+    pub password: Option<PathBuf>,
+}
+
+impl Pair {
+    /// The same files, those with a relative path in this folder.
+    pub fn below(&self, base: &std::path::Path) -> Self {
+        let password = self.password.as_ref().map(|file| base.join(file));
+        Self { chain: base.join(&self.chain), key: base.join(&self.key), password }
+    }
 }
 
 /// Someone who gives certificates.
@@ -798,7 +818,7 @@ pub struct Settings {
     /// The name that is asked for and checked with TLS. Without it, that of the address.
     pub app_name: Option<Text>,
     /// What this server shows to an application that asks for a certificate: the file with it, and the one with its key.
-    pub app_identity: Option<(PathBuf, PathBuf)>,
+    pub app_identity: Option<Pair>,
     pub hidden: Vec<String>,
     pub retry: Retry,
     /// Rewrites the start of redirects, or all of one if a pattern fits.

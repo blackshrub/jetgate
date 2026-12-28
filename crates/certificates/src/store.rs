@@ -146,26 +146,26 @@ pub fn link(folder: &Path, entry: &str, names: &[String]) -> io::Result<()> {
 }
 
 /// Reads a chain and its key, and makes sure that they belong together.
-fn read(chain: &Path, key: &Path) -> Result<(Certificate, Issued), String> {
-    let text = |path: &Path| fs::read(path).map_err(|error| format!("{} cannot be read: {error}.", path.display()));
-    let texts = (text(chain)?, text(key)?);
+fn read(chain: &Path, key: &Path, password: Option<&Path>) -> Result<(Certificate, Issued), String> {
+    let text = fs::read(chain).map_err(|error| format!("{} cannot be read: {error}.", chain.display()))?;
+    let private = tls::private_key(key, password).map_err(|problem| problem.to_string())?;
     let read = || {
-        let chain = CertificateDer::pem_slice_iter(&texts.0).collect::<Result<Vec<_>, _>>().ok()?;
-        let key = PrivateKeyDer::from_pem_slice(&texts.1).ok()?;
+        let chain = CertificateDer::pem_slice_iter(&text).collect::<Result<Vec<_>, _>>().ok()?;
         let certificate = Certificate::read(chain.first()?)?;
-        let issued = Issued { chain: chain.iter().map(|one| one.to_vec()).collect(), key: key.clone_key() };
-        CertifiedKey::from_der(chain, key, &default_provider()).ok()?;
+        let issued = Issued { chain: chain.iter().map(|one| one.to_vec()).collect(), key: private.clone_key() };
+        CertifiedKey::from_der(chain, private, &default_provider()).ok()?;
         Some((certificate, issued))
     };
     let (chain, key) = (chain.display(), key.display());
     read().ok_or_else(|| format!("The certificate in {chain} and the key in {key} do not belong together, or one of them is broken."))
 }
 
-/// The best certificate that another program keeps in these files, each with its key. If there is none for today, it says why.
-pub fn look(files: &[(PathBuf, PathBuf)], names: &[String], now: u64) -> Result<(Certificate, Issued), String> {
-    let (mut best, mut wrong) = (None::<(Certificate, Issued)>, Vec::new());
-    for (path, key) in files {
-        match read(path, key) {
+/// The best certificate that another program keeps in these files, each with its key, and whether that is locked. If there is none for
+/// today, it says why.
+pub fn look(files: &[crate::Files], names: &[String], now: u64) -> Result<(Certificate, Issued, bool), String> {
+    let (mut best, mut wrong) = (None::<(Certificate, Issued, bool)>, Vec::new());
+    for (path, key, password) in files {
+        match read(path, key, password.as_deref()) {
             Err(why) => wrong.push(why),
             Ok((found, _)) if found.until <= now => {
                 wrong.push(format!("The certificate in {} ended on {}.", path.display(), day(found.until)));
@@ -173,7 +173,9 @@ pub fn look(files: &[(PathBuf, PathBuf)], names: &[String], now: u64) -> Result<
             Ok((found, _)) if found.rank(names).0 == 0 => {
                 wrong.push(format!("The certificate in {} is not for {}.", path.display(), names.join(", ")));
             }
-            Ok(found) if best.as_ref().is_none_or(|best| found.0.rank(names) > best.0.rank(names)) => best = Some(found),
+            Ok((found, issued)) if best.as_ref().is_none_or(|best| found.rank(names) > best.0.rank(names)) => {
+                best = Some((found, issued, password.is_some()));
+            }
             Ok(_) => {}
         }
     }
@@ -187,7 +189,7 @@ pub fn load(folder: &Path, entry: &str) -> Result<Option<(Certificate, Issued)>,
         return Ok(None);
     }
     // If the machine stopped between the two files, the new key is in place and its chain is not yet.
-    let found = ["chain.pem", "chain.pem.new"].iter().find_map(|chain| read(&folder.join(chain), &folder.join("key.pem")).ok());
+    let found = ["chain.pem", "chain.pem.new"].iter().find_map(|chain| read(&folder.join(chain), &folder.join("key.pem"), None).ok());
     found.map(Some).ok_or_else(|| format!("The certificate in {} is broken. A new one is ordered.", folder.display()))
 }
 
@@ -211,6 +213,16 @@ pub mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    /// Locks a key with a password. Returns the file with that.
+    pub fn lock(key: &Path, locked: &Path) -> PathBuf {
+        let mut openssl = std::process::Command::new("openssl");
+        openssl.args(["pkcs8", "-topk8", "-v2", "aes-256-cbc", "-passout", "pass:secret", "-in"]).arg(key).arg("-out").arg(locked);
+        assert!(openssl.status().expect("openssl is needed for this test").success());
+        let password = locked.with_extension("password");
+        fs::write(&password, "secret\n").unwrap();
+        password
     }
 
     pub fn issued(name: &str, now: u64) -> Issued {

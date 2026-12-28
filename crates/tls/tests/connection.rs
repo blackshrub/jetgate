@@ -467,7 +467,7 @@ fn faults_in_the_settings_are_explained() {
     assert_eq!(cause(&own.0, &other.1), "The private key in the key text does not belong to the certificate in the certificate text");
     assert_eq!(cause(&own.1, &own.1), "There is no certificate in the certificate text");
     assert_eq!(cause(&own.0, &own.0), "There is no private key in the key text");
-    let missing = Certificate::from_files("missing.pem".as_ref(), "missing.key".as_ref()).unwrap_err();
+    let missing = Certificate::from_files("missing.pem".as_ref(), "missing.key".as_ref(), None).unwrap_err();
     assert_eq!(missing.to_string(), "The file missing.pem does not exist. Correct the path or put the file there.");
     let good = Certificate::from_pem(&own.0, &own.1).unwrap();
     let (now, day) = (SystemTime::now(), Duration::from_secs(86_400));
@@ -570,4 +570,59 @@ fn a_certificate_says_who_it_belongs_to() {
     let print = said.lines().find(|line| line.contains("ingerprint=")).unwrap().split_once('=').unwrap().1.replace(':', "");
     assert_eq!(found.fingerprint, print.to_ascii_lowercase());
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_locked_key_opens_with_a_password_from_a_file() {
+    let folder = folder();
+    let file = |name: &str| folder.join(name);
+    let lock = |arguments: &[&str]| {
+        let mut command = process::Command::new("openssl");
+        command.current_dir(&folder).args(arguments).args(["-in", "open", "-out", "key", "-passout", "pass:right one"]);
+        let result = command.output().expect("openssl is needed for this test");
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    };
+    let load = |password: Option<&str>| Certificate::from_files(&file("chain"), &file("key"), password.map(file).as_deref());
+    let say = |password: Option<&str>| load(password).unwrap_err().to_string().replace(&format!("{}/", folder.display()), "");
+    fs::write(file("passwords"), "wrong one\r\n\r\nright one\r\n").unwrap();
+    fs::write(file("wrong"), "wrong one\nright one \n").unwrap();
+    for kind in ["P-256", "rsa:2048"] {
+        let (chain, key) = made(kind);
+        fs::write(file("chain"), chain).unwrap();
+        fs::write(file("open"), key).unwrap();
+        for (cipher, hash) in [
+            ("aes-256-cbc", "hmacWithSHA1"),
+            ("aes-128-cbc", "hmacWithSHA256"),
+            ("aes-256-cbc", "hmacWithSHA384"),
+            ("aes-256-cbc", "hmacWithSHA512"),
+        ] {
+            lock(&["pkcs8", "-topk8", "-v2", cipher, "-v2prf", hash]);
+            let own = load(Some("passwords")).unwrap();
+            let ready = server(vec![site(&[], own, Rules::default())]);
+            let mut link = Link::new(&Arc::new(client(&[], None, &["h2"])), "example.com", &ready);
+            link.client.writer().write_all(b"question").unwrap();
+            link.run().unwrap();
+            let mut output = Vec::new();
+            link.server.send(&[b"answer"], &mut output).unwrap();
+            link.deliver(&output);
+            assert!(link.received == b"question" && link.answer == b"answer", "{kind} {cipher} {hash}");
+        }
+    }
+    let cure = "Write the password into a file, and name it after the key, such as: password /etc/ssl/key.password.";
+    assert_eq!(say(None), format!("The private key in the file key is locked with a password. {cure}"));
+    let cure = "Write the right password into that file, in a line of its own.";
+    assert_eq!(
+        say(Some("wrong")),
+        format!("The private key in the file key is locked, and no password in the file wrong opens it. {cure}")
+    );
+    assert!(say(Some("gone")).starts_with("The file gone does not exist."));
+    let cure = "which is not supported. Write it without the password with: openssl pkey -in old.pem -out new.pem.";
+    lock(&["pkcs8", "-topk8", "-scrypt"]);
+    assert_eq!(say(Some("passwords")), format!("The private key in the file key is locked with scrypt, {cure}"));
+    lock(&["rsa", "-aes256", "-traditional"]);
+    assert_eq!(say(None), format!("The private key in the file key is locked in the older form of OpenSSL, {cure}"));
+    // A key that is open needs no password, and the file is not even read.
+    fs::copy(file("open"), file("key")).unwrap();
+    assert!(load(None).is_ok() && load(Some("gone")).is_ok());
+    fs::remove_dir_all(&folder).unwrap();
 }
