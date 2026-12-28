@@ -1,6 +1,17 @@
 //! What the tests of several languages have in common.
 use config::report::Checked;
-use std::path::Path;
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process, thread,
+};
+
+/// The folder of a test for this name. Another test with the same name gets another folder, because each has a thread of its own.
+pub fn place(name: &str) -> PathBuf {
+    let thread = thread::current();
+    let test = thread.name().unwrap_or_default().replace("::", "-");
+    env::temp_dir().join(format!("jetgate-{}-{test}-{name}", process::id()))
+}
 
 /// Whatever jetgate understands can be converted, and the new file says the same. What has a cure has to be cured before.
 pub fn there_and_back(checked: &Checked, base: &Path) {

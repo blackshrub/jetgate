@@ -126,7 +126,7 @@ impl Test {
 }
 
 /// A text as a pattern that fits only this text.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for sign in text.chars() {
         if "\\.+*?()|[]{}^$".contains(sign) {

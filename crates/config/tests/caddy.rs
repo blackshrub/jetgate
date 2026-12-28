@@ -1,17 +1,17 @@
 //! Configurations of Caddy, and what they become.
 mod common;
 
-use common::there_and_back;
+use common::{place, there_and_back};
 use config::{
     caddy::sites::LATER,
     report::{Checked, Kind, check, check_text},
     tree::write,
 };
-use std::{env, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 /// Writes files into a folder of their own, and reads that folder.
 fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Checked) {
-    let folder = env::temp_dir().join(format!("jetgate-caddy-{name}-{}", std::process::id()));
+    let folder = place(name);
     for (path, text) in files {
         let path = folder.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -160,8 +160,138 @@ fn nothing_is_left_out_in_silence() {
     assert_eq!(mistakes, Vec::<String>::new());
     let all = problems(
         "others",
-        ":80 {\n\t@api path /api/*\n\trespond @api 404\n\troot /a /var/www\n\tcrowdsec\n\ttemplates\n\tfile_server {\n\t\thide .git\n\t}\n}\n",
+        ":80 {\n\t@api method POST\n\trespond @api 404\n\trespond @other 404\n\tcrowdsec\n\ttemplates\n\tfile_server {\n\t\thide .git\n\t}\n}\n",
     );
-    assert_eq!(all.len(), 6, "{all:#?}");
+    assert_eq!(all.len(), 5, "{all:#?}");
     assert_eq!(problems("setting", "{\n\tacme_dns cloudflare\n}\n:80 {\n}\n").len(), 1);
+}
+
+const FOR: &str = "app-header X-Forwarded-For {client}";
+const INDEX: &str = "index index.html index.txt";
+
+/// The lines inside a site, without the space in front of them.
+fn inside(name: &str, text: &str) -> Vec<String> {
+    let all = sites(name, &format!("example.com {{\n{text}}}\n"));
+    let lines: Vec<_> = all.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    lines[1..lines.len() - 1].iter().map(|&line| line.to_owned()).collect()
+}
+
+#[test]
+fn paths_become_blocks() {
+    let text = "\troot * /var/www\n\tfile_server\n\treverse_proxy /api/* 127.0.0.1:3000\n\trespond /health OK\n\
+        \t@old {\n\t\tpath /old\n\t\tpath /older/*\n\t}\n\trespond @old 410\n";
+    let old = ["~* ^/older/ {", "respond 410", "}", "~* ^/old$ {", "respond 410", "}"];
+    let others = ["/health {", "respond 200 OK", "}", "/api/* {", "app 127.0.0.1:3000", FOR, "}"];
+    assert_eq!(inside("paths", text), [&["files /var/www", INDEX][..], &old, &others].concat());
+    // The folder of a block is the one for its path.
+    let text = "\troot * /var/www/\n\t@some path /docs/* /a/b.txt /img*\n\tfile_server @some\n";
+    let docs = ["/docs/* {", "files /var/www/docs", INDEX, "}"];
+    let others = ["/a/b.txt {", "files /var/www/a", INDEX, "}", "/img* {", "~ ^/ {", "files /var/www/", INDEX, "}", "}"];
+    assert_eq!(inside("folders", text), [&["respond 200"][..], &docs, &others].concat());
+}
+
+#[test]
+fn a_block_can_take_the_start_of_the_path_away() {
+    let text = "\thandle_path /api/* {\n\t\treverse_proxy /v1/* 127.0.0.1:3000\n\t\treverse_proxy unix//run/api.sock\n\t}\n\
+        \thandle_path /static* {\n\t\troot * /var/www/files\n\t\tfile_server\n\t}\n\
+        \thandle {\n\t\troot * /var/www\n\t\tfile_server browse\n\t}\n";
+    let site = ["files /var/www", INDEX, "list on"];
+    let files = ["/static/* {", "files /var/www/files", INDEX, "list off", "}", "/static {", "redirect 308 /static/", "}"];
+    let api = ["/api/* {", "app unix:/run/api.sock:/", FOR, "}", "/api/v1/* {", "app 127.0.0.1:3000/v1/", FOR, "}"];
+    assert_eq!(inside("cut", text), [&site[..], &files, &api].concat());
+}
+
+#[test]
+fn the_first_line_that_fits_in_the_order_of_caddy_answers() {
+    let text = ":8080 {
+        @style path *.css *.min.css
+        respond @style 203
+        respond /admin/* 403
+        respond /admin/open/* 200
+        handle /shop/* {
+            respond /shop/old/* 404
+            reverse_proxy 10.0.0.5:3000 10.0.0.6:3000
+        }
+        handle /shop* {
+            respond 201
+        }
+        handle_path /files/* {
+            root * /var/www/files
+            respond /secret 401
+            file_server
+        }
+        route /way/* {
+            respond /way/* 202
+            respond /way/closed 403
+        }
+        reverse_proxy 127.0.0.1:3000
+        file_server
+    }";
+    let (_, checked) = folder("order", &[("Caddyfile", text)]);
+    let all = write(&checked.lines);
+    assert!(checked.problems.is_empty(), "{:#?}\n{all}", checked.problems);
+    // Nobody gets to these.
+    let never: Vec<_> = checked.notes.iter().filter(|note| note.text.starts_with("nobody")).map(|note| note.at.line).collect();
+    assert_eq!(never, [20, 23]);
+    let config = checked.config.unwrap();
+    // What is written in other letters may be refused where Caddy lets it in, and never the other way round.
+    let expected = [
+        ("/a.css /a.min.css /A.CSS /admin/a.css /ADMIN/a.css /admin/open/a.css", 3),
+        ("/admin/ /admin/a /ADMIN/a /Admin/Open/a", 4),
+        ("/admin/open/a", 5),
+        ("/shop/old/a /SHOP/old/a /shop/OLD/a.css", 7),
+        ("/shop/ /shop/a /shop/a.css", 8),
+        ("/shop /shopping", 11),
+        ("/files/secret /FILES/Secret /files/SECRET", 15),
+        ("/files/ /files/a /files/a.css /files/secret/a", 16),
+        ("/way/a /way/closed", 19),
+        ("/ /admin /other /files /way", 1),
+    ];
+    for (paths, line) in expected {
+        for path in paths.split(' ') {
+            let found = config.sites[0].find(path.as_bytes());
+            let is_site = std::ptr::eq(&**found, &*config.sites[0].area);
+            assert_eq!(if is_site { 1 } else { found.at.line }, line, "{path}\n{all}");
+        }
+    }
+}
+
+#[test]
+fn applications_are_reached_as_caddy_does_it() {
+    let one = |name: &str, words: &str| inside(name, &format!("\treverse_proxy {words}\n"));
+    assert_eq!(one("this-machine", ":3000"), ["app 127.0.0.1:3000", FOR]);
+    assert_eq!(one("no-port", "* http://shop.internal"), ["app shop.internal:80", FOR]);
+    assert_eq!(one("socket", "unix//run/app.sock"), ["app unix:/run/app.sock", FOR]);
+    assert_eq!(one("several", "10.0.0.5:8080 [fd00::2]:8080"), ["app 10.0.0.5:8080, [fd00::2]:8080", FOR]);
+    assert_eq!(one("h2c", "h2c://10.0.0.5:50051"), ["app grpc://10.0.0.5:50051", FOR]);
+    let https = ["app-certificate checked", FOR];
+    assert_eq!(one("two-https", "https://10.0.0.5 https://10.0.0.6")[1..], https);
+    // A block has the headers of the site around it.
+    let api = ["/api/* {", "app 127.0.0.1:3000", FOR, "app-header Host {header.host}", "}"];
+    let all = [&["app https://shop.internal:8443"][..], &https, &["app-header Host shop.internal:8443"], &api].concat();
+    assert_eq!(one("https", "https://shop.internal:8443\n\treverse_proxy /api/* :3000"), all);
+}
+
+#[test]
+fn what_is_not_read_of_paths_and_applications() {
+    let one = |name: &str, text: &str| {
+        let all = problems(name, &format!(":8080 {{\n\t{text}\n\trespond 204\n}}\n"));
+        assert_eq!(all.len(), 1, "{all:#?}");
+        all[0].clone()
+    };
+    let nested = "handle /a/* {\n\t\troute {\n\t\t\trespond 201\n\t\t}\n\t}";
+    assert_eq!(one("nested", nested), "3 jetgate does not read \"route\" inside another block");
+    assert_eq!(one("middle", "respond /a/*/b 201"), "2 jetgate does not read this form of a path of Caddy: /a/*/b");
+    assert_eq!(one("no-name", "respond @a 201"), "2 there is no matcher @a");
+    assert_eq!(one("no-path", "handle_path {\n\t\trespond 201\n\t}"), "2 \"handle_path\" needs a path and a block");
+    let open = "2 the lines in this \"handle_path\" do not answer every request";
+    assert_eq!(one("open", "handle_path /a/* {\n\t\trespond /b 201\n\t}"), open);
+    let ends = "@css path *.css\n\thandle_path /a/* {\n\t\treverse_proxy @css :3000\n\t\treverse_proxy :3001\n\t}";
+    assert_eq!(one("ends", ends), "4 jetgate cannot leave out the start of a path for a matcher such as *.css or /img*");
+    assert!(one("option", "reverse_proxy :3000 {\n\t\tlb_policy first\n\t\tflush_interval -1\n\t}").contains("lb_policy"));
+    assert_eq!(one("no-address", "reverse_proxy /a/*"), "2 \"reverse_proxy\" needs an address");
+    assert_eq!(one("range", "reverse_proxy :8001-8003"), "2 \"8001-8003\" is not a port");
+    assert_eq!(one("behind", "reverse_proxy http://10.0.0.5/a"), "2 only a host and a port can stand here, and not 10.0.0.5/a");
+    let other = "2 all addresses of a \"reverse_proxy\" are reached in the same way, and this one has another scheme";
+    assert_eq!(one("schemes", "reverse_proxy 10.0.0.5:80 https://10.0.0.6"), other);
 }

@@ -1,13 +1,13 @@
 //! Configurations of HAProxy, and what they become.
 mod common;
 
-use common::there_and_back;
+use common::{place, there_and_back};
 use config::{
     haproxy::{self, is_haproxy},
     report::{Kind, check},
     tree::{Problem, Sources, write},
 };
-use std::{env, fs};
+use std::fs;
 
 /// What became of a file: our lines, the problems and the notes, each with the number of its line.
 struct Said {
@@ -18,7 +18,7 @@ struct Said {
 
 /// Writes files into a folder of their own, and reads them. FOLDER stands for its path.
 fn folder(name: &str, files: &[(&str, &str)]) -> Said {
-    let folder = env::temp_dir().join(format!("jetgate-haproxy-{name}-{}", std::process::id()));
+    let folder = place(name);
     let path = folder.to_str().unwrap();
     for (name, text) in files {
         let file = folder.join(name);
@@ -221,7 +221,7 @@ fn what_would_change_something_is_a_problem_with_its_line() {
 fn front(name: &str, lines: &str) -> (Said, Vec<String>) {
     let backends = "backend shop\nserver a 10.0.0.5:80\nbackend api\nserver a 10.0.0.6:80\nbackend static\nserver a 10.0.0.7:80\n";
     let said = file(name, &format!("defaults\nmode http\nfrontend web\nbind :80\n{lines}{backends}"));
-    let path = env::temp_dir().join(format!("jetgate-haproxy-{name}-{}.conf", std::process::id()));
+    let path = place(&format!("{name}.conf"));
     fs::write(&path, &said.lines).unwrap();
     let problems: Vec<String> = check(&path).problems.iter().map(|problem| problem.text.clone()).collect();
     fs::remove_file(&path).unwrap();

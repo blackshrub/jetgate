@@ -8,7 +8,7 @@ use std::{collections::HashMap, env, path::Path};
 
 mod answers;
 mod binds;
-mod conditions;
+pub(crate) mod conditions;
 mod headers;
 mod lists;
 mod paths;

@@ -1,20 +1,16 @@
 //! Configurations of Apache, and what they become.
 mod common;
 
-use common::there_and_back;
+use common::{place, there_and_back};
 use config::{
     apache,
     load::load,
     report::{Checked, Kind, check, check_with},
     tree::{Line, Sources, write},
 };
-use std::{env, fs, path::PathBuf};
+use std::{fs, path::PathBuf};
 
 /// Writes files into a folder of their own, and reads the first one.
-fn place(name: &str) -> PathBuf {
-    env::temp_dir().join(format!("jetgate-apache-{name}-{}", std::process::id()))
-}
-
 fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Checked) {
     let folder = place(name);
     for (path, text) in files {
@@ -509,7 +505,7 @@ fn headers_that_cannot_be_translated_say_what_to_write() {
 /// Apache has no "-g", so what stands behind it is in our language, and a mistake there is answered in it.
 #[test]
 fn lines_of_the_command_line_beside_a_file_of_apache_are_ours() {
-    let path = env::temp_dir().join(format!("jetgate-apache-given-{}.conf", std::process::id()));
+    let path = place("given.conf");
     fs::write(&path, site("")).unwrap();
     let (good, wrong) = (check_with(&path, "workers 2"), check_with(&path, "worker 2"));
     fs::remove_file(&path).unwrap();

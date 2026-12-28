@@ -6,11 +6,12 @@ use crate::{
 };
 use std::{collections::HashSet, net::IpAddr, path::Path};
 
+mod answers;
+mod proxy;
+
 /// Directives that are not read yet, and a line of ours that does the same.
 pub const LATER: &[(&[&str], &str)] = &[
-    (&["reverse_proxy"], "app 127.0.0.1:3000"),
     (&["php_fastcgi"], "php /run/php/php-fpm.sock"),
-    (&["handle", "handle_path", "route"], "/api/* { app 127.0.0.1:3000 }"),
     (&["try_files"], "try {path} {path}/ /index.html"),
     (&["rewrite", "uri"], "rewrite ^/old/(.*)$ /new/{1}"),
     (&["redir"], "redirect https://example.com{uri}"),
@@ -33,7 +34,7 @@ pub const LATER: &[(&[&str], &str)] = &[
 /// Directives that jetgate has no line for.
 const WITHOUT: &[&str] = &["acme_server", "fs", "invoke", "method", "push", "templates", "tracing"];
 
-const DONE: &[&str] = &["root", "file_server", "respond", "tls"];
+const DONE: &[&str] = &["root", "file_server", "respond", "reverse_proxy", "handle", "handle_path", "route", "tls"];
 
 /// Settings that change nothing for visitors.
 const BY_ITSELF: &[&str] = &[
@@ -332,135 +333,5 @@ impl<'a> Sites<'a> {
             }
         }
         (has_files, inside)
-    }
-
-    /// Leaves out a matcher for all requests. One for some of them is not read yet.
-    fn everybody<'b>(&mut self, line: &'b Line, words: &'b [Word]) -> Option<&'b [Word]> {
-        match words {
-            [all, rest @ ..] if all.text == "*" => Some(rest),
-            [some, ..] if some.text.starts_with(['/', '@']) => {
-                let text = format!("jetgate does not read a matcher in front of \"{}\" yet: {}", line.name(), some.text);
-                self.wrong(some.at, text, "jetgate has a block for that: /api/* { respond 404 }");
-                None
-            }
-            _ => Some(words),
-        }
-    }
-
-    /// What visitors get. Caddy sorts these lines itself, and "respond" stands before the files.
-    fn answers(&mut self, site: &Line, lines: &[Line], out: &mut Vec<Line>) {
-        let before = self.said.problems.len();
-        let (mut root, mut files, mut answer) = (None, None, None);
-        for line in lines {
-            let name = line.name();
-            match name {
-                "tls" => {}
-                "root" => match &line.words[1..] {
-                    [path] => root = Some(self.path(path)),
-                    [_, path] if self.everybody(line, &line.words[1..]).is_some() => root = Some(self.path(path)),
-                    [_, _] => {}
-                    _ => self.wrong(line.at(), "\"root\" needs one folder", "Write root * /var/www"),
-                },
-                "file_server" => {
-                    let new = self.files(line, &mut root);
-                    files = files.or(new);
-                }
-                "respond" => {
-                    let new = self.respond(line);
-                    if answer.is_some() {
-                        self.note(line.at(), "nobody gets to this line, because the one before answers every request");
-                    }
-                    answer = answer.or(new);
-                }
-                _ if name.starts_with('@') => {
-                    let text = format!("jetgate does not read matchers such as {name} yet");
-                    self.wrong(line.at(), text, "jetgate has a line for that: if {method} is POST { respond 405 }");
-                }
-                _ => {
-                    if let Some((_, instead)) = LATER.iter().find(|(names, _)| names.contains(&name)) {
-                        let text = format!("jetgate does not read \"{name}\" of Caddy yet");
-                        self.wrong(line.at(), text, format!("jetgate has a line for that: {instead}"));
-                    } else if WITHOUT.contains(&name) {
-                        let text = format!("jetgate has nothing like \"{name}\" of Caddy");
-                        self.wrong(line.at(), text, "Take it out if the site can do without it, or let an application do this");
-                    } else {
-                        let text = format!("Caddy itself has no directive \"{name}\", so it belongs to a plugin");
-                        let fix =
-                            "Take it out if the site can do without it. If it is the address of another site, put braces around each site";
-                        self.wrong(line.at(), text, fix);
-                    }
-                }
-            }
-        }
-        let is_read = self.said.problems.len() == before;
-        match (answer, files, root) {
-            (Some(answer), _, _) => out.push(answer),
-            (None, Some(files), Some(root)) => {
-                out.push(make(&files[0], "files", vec![root]));
-                out.extend(files);
-            }
-            (None, Some(files), None) if is_read => {
-                self.wrong(files[0].at(), "\"file_server\" has no folder to send files from", "Write root * /var/www in the line above");
-            }
-            (None, None, _) if is_read => {
-                self.note(site.at(), "this site has no line that answers, so everybody gets an empty page, as from Caddy");
-                out.push(Line::new(site.at(), ["respond", "200"]));
-            }
-            _ => {}
-        }
-    }
-
-    fn respond(&mut self, line: &Line) -> Option<Line> {
-        let words = self.everybody(line, &line.words[1..])?;
-        let is_status = |word: &Word| word.text.len() == 3 && word.text.parse::<u16>().is_ok_and(|status| status > 0);
-        let (mut status, mut body) = match words {
-            [] => (None, None),
-            [status] if is_status(status) => (Some(status), None),
-            [body] => (None, Some(body)),
-            [body, status] if is_status(status) => (Some(status), Some(body)),
-            _ => {
-                self.wrong(line.at(), "\"respond\" takes a text and a status", "Write respond \"Not found\" 404");
-                return None;
-            }
-        };
-        for option in line.block.iter().flatten() {
-            match (option.name(), &option.words[1..]) {
-                ("body", [text]) => body = Some(text),
-                ("status", [number]) if is_status(number) => status = Some(number),
-                ("close", []) => self.note(option.at(), "jetgate closes connections when it has to, and no line is needed for that"),
-                _ => self.unread(option, "\"respond\""),
-            }
-        }
-        if let Some(body) = body.filter(|body| has_placeholder(&body.text)) {
-            self.placeholder(body);
-        }
-        let mut words = vec![status.cloned().unwrap_or_else(|| word(&line.words[0], "200"))];
-        words.extend(body.map(|body| Word { quoted: true, ..body.clone() }));
-        Some(make(line, "respond", words))
-    }
-
-    /// The lines beside the folder. The folder may stand in here as well.
-    fn files(&mut self, line: &Line, root: &mut Option<Word>) -> Option<Vec<Line>> {
-        let words = self.everybody(line, &line.words[1..])?;
-        let mut index = vec![word(&line.words[0], "index.html"), word(&line.words[0], "index.txt")];
-        let mut lists = matches!(words, [browse] if browse.text == "browse");
-        if !words.is_empty() && !lists {
-            self.wrong(
-                words[0].at,
-                format!("\"file_server\" does not take \"{}\"", words[0].text),
-                "Write file_server, or file_server browse",
-            );
-        }
-        for option in line.block.iter().flatten() {
-            match (option.name(), &option.words[1..]) {
-                ("root", [folder]) => *root = Some(self.path(folder)),
-                ("index", names @ [_, ..]) => index = names.to_vec(),
-                ("browse", []) if option.block.is_none() => lists = true,
-                _ => self.unread(option, "\"file_server\""),
-            }
-        }
-        let mut lines = vec![make(line, "index", index)];
-        lines.extend(lists.then(|| make(line, "list", vec![word(&line.words[0], "on")])));
-        Some(lines)
     }
 }
