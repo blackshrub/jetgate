@@ -7,6 +7,7 @@ use crate::{
 use std::{collections::HashSet, net::IpAddr, path::Path};
 
 mod answers;
+mod options;
 mod proxy;
 
 /// Directives that are not read yet, and a line of ours that does the same.

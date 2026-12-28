@@ -87,6 +87,14 @@ impl Application {
     }
 }
 
+/// Adds the next line, also one with bytes that are no text, and returns how long it was.
+pub fn read_line(from: &mut impl BufRead, to: &mut String) -> usize {
+    let mut line = Vec::new();
+    let length = from.read_until(b'\n', &mut line).unwrap_or(0);
+    to.push_str(&String::from_utf8_lossy(&line));
+    length
+}
+
 /// The body that follows this head.
 pub fn content(head: &str, from: &mut impl BufRead) -> std::io::Result<Vec<u8>> {
     let small = head.to_ascii_lowercase();
@@ -130,7 +138,7 @@ fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>, free: &Mutex<Vec<Stri
     loop {
         let mut head = String::new();
         while !head.ends_with("\r\n\r\n") {
-            if !matches!(reader.read_line(&mut head), Ok(1..)) {
+            if read_line(&mut reader, &mut head) == 0 {
                 return;
             }
         }

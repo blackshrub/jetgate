@@ -1,6 +1,6 @@
 //! Who answers in a site of Caddy. Caddy goes through the lines in an order of its own, and the first one that fits answers. In our
 //! files the longest path wins. So every path of a site gets a block with the answer that Caddy finds for it.
-use super::{LATER, Sites, WITHOUT, has_placeholder, proxy::App};
+use super::{LATER, Sites, WITHOUT, has_placeholder, options::begin_anew, proxy::App};
 use crate::{
     haproxy::conditions::escape,
     nginx::{make, word},
@@ -316,9 +316,13 @@ impl Sites<'_> {
             let is_loose = is_files && !is_exact && !text.ends_with('/');
             let own = (path > 0).then_some((text, *is_exact));
             let mut block = if is_loose { Vec::new() } else { self.lines(&answers, &parts.found[path][0], own) };
+            if path > 0 {
+                begin_anew(out.iter(), &mut block);
+            }
             let mut add = |words: &[&str], found: &Found| {
-                let inner = self.lines(&answers, found, None);
+                let mut inner = self.lines(&answers, found, None);
                 if !inner.is_empty() {
+                    begin_anew(out.iter().chain(&block), &mut inner);
                     block.push(Line::new(from(found), words.iter().copied()).with_block(inner));
                 }
             };

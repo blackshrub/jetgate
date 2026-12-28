@@ -167,6 +167,7 @@ fn nothing_is_left_out_in_silence() {
 }
 
 const FOR: &str = "app-header X-Forwarded-For {client}";
+const LONG: &str = "timeout answer 1h";
 const INDEX: &str = "index index.html index.txt";
 
 /// The lines inside a site, without the space in front of them.
@@ -181,7 +182,7 @@ fn paths_become_blocks() {
     let text = "\troot * /var/www\n\tfile_server\n\treverse_proxy /api/* 127.0.0.1:3000\n\trespond /health OK\n\
         \t@old {\n\t\tpath /old\n\t\tpath /older/*\n\t}\n\trespond @old 410\n";
     let old = ["~* ^/older/ {", "respond 410", "}", "~* ^/old$ {", "respond 410", "}"];
-    let others = ["/health {", "respond 200 OK", "}", "/api/* {", "app 127.0.0.1:3000", FOR, "}"];
+    let others = ["/health {", "respond 200 OK", "}", "/api/* {", "app 127.0.0.1:3000", FOR, LONG, "}"];
     assert_eq!(inside("paths", text), [&["files /var/www", INDEX][..], &old, &others].concat());
     // The folder of a block is the one for its path.
     let text = "\troot * /var/www/\n\t@some path /docs/* /a/b.txt /img*\n\tfile_server @some\n";
@@ -197,7 +198,7 @@ fn a_block_can_take_the_start_of_the_path_away() {
         \thandle {\n\t\troot * /var/www\n\t\tfile_server browse\n\t}\n";
     let site = ["files /var/www", INDEX, "list on"];
     let files = ["/static/* {", "files /var/www/files", INDEX, "list off", "}", "/static {", "redirect 308 /static/", "}"];
-    let api = ["/api/* {", "app unix:/run/api.sock:/", FOR, "}", "/api/v1/* {", "app 127.0.0.1:3000/v1/", FOR, "}"];
+    let api = ["/api/* {", "app unix:/run/api.sock:/", FOR, LONG, "}", "/api/v1/* {", "app 127.0.0.1:3000/v1/", FOR, LONG, "}"];
     assert_eq!(inside("cut", text), [&site[..], &files, &api].concat());
 }
 
@@ -259,16 +260,16 @@ fn the_first_line_that_fits_in_the_order_of_caddy_answers() {
 #[test]
 fn applications_are_reached_as_caddy_does_it() {
     let one = |name: &str, words: &str| inside(name, &format!("\treverse_proxy {words}\n"));
-    assert_eq!(one("this-machine", ":3000"), ["app 127.0.0.1:3000", FOR]);
-    assert_eq!(one("no-port", "* http://shop.internal"), ["app shop.internal:80", FOR]);
-    assert_eq!(one("socket", "unix//run/app.sock"), ["app unix:/run/app.sock", FOR]);
-    assert_eq!(one("several", "10.0.0.5:8080 [fd00::2]:8080"), ["app 10.0.0.5:8080, [fd00::2]:8080", FOR]);
-    assert_eq!(one("h2c", "h2c://10.0.0.5:50051"), ["app grpc://10.0.0.5:50051", FOR]);
-    let https = ["app-certificate checked", FOR];
+    assert_eq!(one("this-machine", ":3000"), ["app 127.0.0.1:3000", FOR, LONG]);
+    assert_eq!(one("no-port", "* http://shop.internal"), ["app shop.internal:80", FOR, LONG]);
+    assert_eq!(one("socket", "unix//run/app.sock"), ["app unix:/run/app.sock", FOR, LONG]);
+    assert_eq!(one("several", "10.0.0.5:8080 [fd00::2]:8080"), ["app 10.0.0.5:8080, [fd00::2]:8080", FOR, LONG]);
+    assert_eq!(one("h2c", "h2c://10.0.0.5:50051"), ["app grpc://10.0.0.5:50051", FOR, LONG]);
+    let https = ["app-certificate checked", FOR, LONG];
     assert_eq!(one("two-https", "https://10.0.0.5 https://10.0.0.6")[1..], https);
     // A block has the headers of the site around it.
-    let api = ["/api/* {", "app 127.0.0.1:3000", FOR, "app-header Host {header.host}", "}"];
-    let all = [&["app https://shop.internal:8443"][..], &https, &["app-header Host shop.internal:8443"], &api].concat();
+    let api = ["/api/* {", "app 127.0.0.1:3000", FOR, "app-header Host {header.host}", LONG, "}"];
+    let all = [&["app https://shop.internal:8443"][..], &https[..2], &["app-header Host shop.internal:8443", LONG], &api].concat();
     assert_eq!(one("https", "https://shop.internal:8443\n\treverse_proxy /api/* :3000"), all);
 }
 
@@ -288,10 +289,186 @@ fn what_is_not_read_of_paths_and_applications() {
     assert_eq!(one("open", "handle_path /a/* {\n\t\trespond /b 201\n\t}"), open);
     let ends = "@css path *.css\n\thandle_path /a/* {\n\t\treverse_proxy @css :3000\n\t\treverse_proxy :3001\n\t}";
     assert_eq!(one("ends", ends), "4 jetgate cannot leave out the start of a path for a matcher such as *.css or /img*");
-    assert!(one("option", "reverse_proxy :3000 {\n\t\tlb_policy first\n\t\tflush_interval -1\n\t}").contains("lb_policy"));
     assert_eq!(one("no-address", "reverse_proxy /a/*"), "2 \"reverse_proxy\" needs an address");
     assert_eq!(one("range", "reverse_proxy :8001-8003"), "2 \"8001-8003\" is not a port");
     assert_eq!(one("behind", "reverse_proxy http://10.0.0.5/a"), "2 only a host and a port can stand here, and not 10.0.0.5/a");
     let other = "2 all addresses of a \"reverse_proxy\" are reached in the same way, and this one has another scheme";
     assert_eq!(one("schemes", "reverse_proxy 10.0.0.5:80 https://10.0.0.6"), other);
+}
+
+/// The group for an application with two addresses and these options, in one line.
+fn group(name: &str, options: &str) -> String {
+    let all = sites(name, &format!(":8080 {{\n\treverse_proxy 10.0.0.5:80 10.0.0.6:80 {{\n\t\t{options}\n\t}}\n}}\n"));
+    let (group, site) = all.split_once("\n}").unwrap();
+    assert!(group.starts_with("group apps {") && site.contains("app apps\n"), "{all}");
+    group.lines().skip(1).map(str::trim).collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn several_addresses_share_the_work_as_caddy_does_it() {
+    let policies = [
+        ("random", "pick random"),
+        ("least_conn", "pick least-busy"),
+        ("ip_hash", "pick by {peer}"),
+        ("client_ip_hash", "pick by {client}"),
+        ("uri_hash", "pick by {uri}"),
+        ("header X-Shop", "pick by {header.x-shop}"),
+        ("query shop", "pick by {query.shop}"),
+        ("cookie", "sticky lb"),
+        ("cookie stay secret", "sticky stay"),
+    ];
+    for (number, (policy, line)) in policies.into_iter().enumerate() {
+        let found = group(&format!("policy-{number}"), &format!("lb_policy {policy}"));
+        assert_eq!(found, format!("10.0.0.5:80, 10.0.0.6:80, {line}"));
+    }
+    assert_eq!(group("first", "lb_policy first"), "10.0.0.5:80, 10.0.0.6:80 backup");
+    let weights = "10.0.0.5:80 weight 3, 10.0.0.6:80 weight 1";
+    assert_eq!(group("weights", "lb_policy weighted_round_robin 3 1"), weights);
+    let failures = "10.0.0.5:80 failures 3 pause 30s, 10.0.0.6:80 failures 3 pause 30s";
+    assert_eq!(group("failures", "fail_duration 30s\n\t\tmax_fails 3"), failures);
+    let check = "10.0.0.5:80, 10.0.0.6:80, check /up every 30s within 5s fails 1 passes 1 status 200-299";
+    assert_eq!(group("check", "health_uri /up"), check);
+    let times = "health_path /up\n\t\thealth_interval 10s\n\t\thealth_timeout 2s";
+    let own = format!("{times}\n\t\thealth_fails 3\n\t\thealth_passes 2\n\t\thealth_status 204");
+    let check = "10.0.0.5:80, 10.0.0.6:80, check /up every 10s within 2s fails 3 passes 2 status 204";
+    assert_eq!(group("own-check", &own), check);
+}
+
+#[test]
+fn equal_applications_share_a_group() {
+    let app = "reverse_proxy https://10.0.0.5 {\n\t\tto https://10.0.0.6\n\t\tlb_policy least_conn\n\t\ttransport http {\n\t\t\ttls_server_name shop.internal\n\t\t}\n\t}";
+    let other = app.replace("least_conn", "random");
+    let site = |name: &str, app: &str| format!("{name}.example.com {{\n\t{app}\n}}\n");
+    let all = sites("shared", &[site("a", app), site("b", app), site("c", &other)].concat());
+    let count = |wanted: &str| all.lines().filter(|line| line.trim() == wanted).count();
+    let found = ["group apps {", "group apps-2 {", "10.0.0.5:443", "app https://apps", "app https://apps-2"].map(count);
+    assert_eq!(found, [1, 1, 2, 2, 1], "{all}");
+}
+
+#[test]
+fn the_options_of_an_application_become_lines() {
+    let one = |name: &str, options: &[&str], lines: &[&str]| {
+        let found = inside(name, &format!("\treverse_proxy 10.0.0.5:8443 {{\n\t\t{}\n\t}}\n", options.join("\n\t\t")));
+        assert_eq!(found, lines, "{name}");
+    };
+    let app = "app 10.0.0.5:8443";
+    let turns = ["lb_policy round_robin", "lb_retries 3", "lb_try_duration 5s", "lb_try_interval 250ms"];
+    let others = ["flush_interval -1", "verbose_logs", "stream_buffer_size 4KB", "max_fails 3", "health_interval 5s"];
+    one("nothing", &[&turns[..], &others].concat(), &[app, FOR, LONG]);
+    let buffers = ["buffer requests 1MB", "buffer answers unlimited"];
+    one("buffers", &["request_buffers 1MB", "response_buffers unlimited"], &[app, FOR, buffers[0], buffers[1], LONG]);
+    let headers = [
+        "header_up X-Real-IP {remote_host}",
+        "header_up -X-A",
+        "header_up X-All {client_ip},{header.X-A},{http.request.header.X-B},{host}{uri}",
+        "header_down X-A {method}",
+        "header_down +X-A b",
+        "header_down -Server",
+    ];
+    let own = [
+        "app-header X-Real-IP {peer}",
+        "app-header -X-A",
+        "app-header X-All {client},{header.x-a},{header.x-b},{host}{uri}",
+        "header X-A {method}",
+        "header +X-A b",
+        "header -Server",
+    ];
+    one("headers", &headers, &[&[app, FOR][..], &own, &[LONG]].concat());
+    one("own-name", &["header_up Host {upstream_hostport}"], &[app, FOR, "app-header Host 10.0.0.5:8443", LONG]);
+    one("same-name", &["header_up Host {host}"], &[app, FOR, "app-header Host {header.host}", LONG]);
+    one("forwarded", &["header_up X-Forwarded-For {remote_host}"], &[app, "app-header X-Forwarded-For {peer}", LONG]);
+    let trust = "trust 192.168.0.0/16 172.16.0.0/12 10.0.0.0/8 127.0.0.1/8 fd00::/8 ::1 203.0.113.0/24";
+    one("trust", &["trusted_proxies private_ranges 203.0.113.0/24"], &[app, trust, FOR, LONG]);
+}
+
+#[test]
+fn transports_say_how_an_application_is_reached() {
+    let one = |name: &str, options: &[&str], lines: &[&str]| {
+        let options = options.join("\n\t\t\t");
+        let app = format!("\treverse_proxy 10.0.0.5:8443 {{\n\t\ttransport http {{\n\t\t\t{options}\n\t\t}}\n\t}}\n");
+        assert_eq!(inside(name, &app), lines, "{name}");
+    };
+    let (app, host) = ("app https://10.0.0.5:8443", "app-header Host 10.0.0.5:8443");
+    one("tls", &["tls"], &[app, "app-certificate checked", FOR, host, LONG]);
+    let any = ["tls_insecure_skip_verify", "tls_server_name shop.internal"];
+    one("any", &any, &[app, "app-certificate any as shop.internal", FOR, host, LONG]);
+    let files = ["tls_trust_pool file /etc/ssl/ca.pem", "tls_client_auth /etc/ssl/app.pem /etc/ssl/app.key"];
+    let own = ["app-certificate /etc/ssl/ca.pem", "app-client-certificate /etc/ssl/app.pem /etc/ssl/app.key"];
+    one("files", &files, &[app, own[0], own[1], FOR, host, LONG]);
+    let times = ["dial_timeout 5s", "response_header_timeout 2m", "read_timeout 90s", "write_timeout 10s"];
+    let others = ["versions 1.1 2", "keepalive 2m", "keepalive_idle_conns 10", "compression off", "max_conns_per_host 9"];
+    let own = ["app 10.0.0.5:8443", FOR, "timeout connect 5s", "timeout answer 2m"];
+    one("times", &[&times[..], &others].concat(), &own);
+    one("grpc", &["versions h2c 2"], &["app grpc://10.0.0.5:8443", FOR, LONG]);
+}
+
+#[test]
+fn options_hold_for_their_own_application_only() {
+    let options = "header_up X-A b\n\t\theader_down X-B c\n\t\trequest_buffers 1MB\n\t\ttrusted_proxies 10.0.0.0/8";
+    let app = format!("\treverse_proxy :3002 {{\n\t\t{options}\n\t\ttransport http {{\n\t\t\tdial_timeout 9s\n\t\t}}\n\t}}\n");
+    let site = ["app 127.0.0.1:3002", "trust 10.0.0.0/8", FOR, "app-header X-A b", "header X-B c", "buffer requests 1MB"];
+    let health = ["timeout connect 9s", LONG, "/health {", "header none", "respond 200 OK", "}"];
+    let api = ["/api/* {", "header none", "app-header default", "trust", "buffer requests off", "timeout connect 3s"];
+    let end = ["app 127.0.0.1:3000", FOR, LONG, "}"];
+    let found = inside("own-options", &format!("{app}\treverse_proxy /api/* :3000\n\trespond /health OK\n"));
+    assert_eq!(found, [&site[..], &health, &api, &end].concat());
+}
+
+#[test]
+fn options_that_are_not_read() {
+    let one = |name: &str, option: &str| {
+        let app = format!("reverse_proxy 10.0.0.5:80 10.0.0.6:80 {{\n\t\t{option}\n\t}}");
+        let all = problems(name, &format!(":8080 {{\n\t{app}\n}}\n"));
+        assert_eq!(all.len(), 1, "{option}: {all:#?}");
+        all[0].clone()
+    };
+    let checks = ["health_body ok", "health_headers {\n\t\t\tX-A b\n\t\t}", "health_method HEAD", "health_request_body a"];
+    let places = ["health_port 81", "health_upstream 10.0.0.7:80", "dynamic a shop.internal 80", "stream_timeout 1h"];
+    let faults = ["unhealthy_latency 5s", "unhealthy_status 5xx", "unhealthy_request_count 10"];
+    let answers = ["handle_response {\n\t\t\trespond 404\n\t\t}", "replace_status 404", "@bad status 5xx", "method GET", "rewrite /a"];
+    for (number, option) in [&checks[..], &places, &faults, &answers].concat().into_iter().enumerate() {
+        let name = option.split(' ').next().unwrap();
+        let text = format!("3 jetgate does not read \"{name}\" of \"reverse_proxy\"");
+        assert_eq!(one(&format!("refused-{number}"), option), text);
+    }
+    let version = "{http.request.tls.version}";
+    let names = "3 Caddy asks each of these applications for its own name, and jetgate asks all of them for the same one";
+    let others = [
+        ("lb_policy random_choose 3", "3 jetgate does not read this form of the policy \"random_choose\""),
+        ("lb_policy header X-A {\n\t\t\tfallback first\n\t\t}", "4 jetgate does not read \"fallback\" of \"lb_policy\""),
+        ("lb_policy weighted_round_robin 3 0", "3 \"weighted_round_robin\" needs a number above 0 for each address"),
+        ("lb_policy weighted_round_robin 3 1 1", "3 \"weighted_round_robin\" has 3 numbers for 2 addresses"),
+        ("header_up +X-A b", "3 jetgate gives an application each header once"),
+        ("header_up X-A a b", "3 \"header_up\" changes a part of a value here, and jetgate writes whole values"),
+        ("header_down -X-*", "3 \"header_down\" needs the name of a header and a value, or - and a name"),
+        (&format!("header_up X-A {version}"), &format!("3 jetgate does not read what Caddy puts in for each request here: {version}")),
+        ("header_up Host {upstream_hostport}", names),
+        ("health_interval 1.5s", "3 \"health_interval\" needs a time in whole numbers"),
+        (
+            "request_buffers 1MB\n\t\ttransport http {\n\t\t\tversions h2c\n\t\t}",
+            "3 gRPC passes every message on at once, so nothing is held back here",
+        ),
+        ("health_status ok", "3 \"health_status\" needs a status"),
+        ("transport fastcgi", "3 jetgate does not read \"transport fastcgi\" of \"reverse_proxy\""),
+        ("transport http {\n\t\t\tproxy_protocol v2\n\t\t}", "4 jetgate does not read \"proxy_protocol\" of \"transport http\""),
+    ];
+    for (number, (option, text)) in others.into_iter().enumerate() {
+        assert_eq!(one(&format!("wrong-{number}"), option), text);
+    }
+}
+
+#[test]
+fn a_group_over_https_has_one_name_in_its_certificates() {
+    let one = |name: &str, addresses: &str, options: &str| {
+        let app = format!("reverse_proxy {addresses} {{\n\t\thealth_uri /up\n{options}\t}}");
+        let all = sites(name, &format!("example.com {{\n\t{app}\n}}\n"));
+        assert!(all.contains("app https://apps\n"), "{all}");
+        all.lines().find(|line| line.contains("app-certificate")).unwrap().trim().to_owned()
+    };
+    assert_eq!(one("one-name", "https://shop.internal", ""), "app-certificate checked as shop.internal");
+    let any = "\t\ttransport http {\n\t\t\ttls_insecure_skip_verify\n\t\t}\n";
+    assert_eq!(one("no-name", "https://10.0.0.5:8006 https://10.0.0.6:8006", any), "app-certificate any as 10.0.0.5");
+    let two = ":8080 {\n\treverse_proxy https://a.internal https://b.internal {\n\t\thealth_uri /up\n\t}\n}\n";
+    let text = "2 Caddy looks for the host of each address in its certificate, and jetgate for one name in all certificates of a group";
+    assert_eq!(problems("two-names", two), [text]);
 }
