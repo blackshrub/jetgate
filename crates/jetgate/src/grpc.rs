@@ -1,7 +1,7 @@
 //! Connections for calls with gRPC. They speak HTTP/2, so many calls share one: each worker has one for each member of a group, and a
 //! second one only when the first takes no more calls.
 use crate::{
-    application::{Member, Secured},
+    application::{Contact, Member},
     part::{Part, Text},
     runtime::{Bell, here},
     socket::Socket,
@@ -28,6 +28,8 @@ const WINDOW: u32 = 256 << 10;
 const MOST_WAITING: usize = 1 << 20;
 /// A connection without calls is closed after so many milliseconds.
 const IDLE: u64 = 60_000;
+/// One that serves a single visitor is closed earlier, because they may be gone.
+const IDLE_FOR_ONE: u64 = 5_000;
 /// An application with open calls that is silent for so long is asked whether it is still there.
 const SILENCE: u64 = 20_000;
 /// If that is all it says, it is asked again after this time. Common servers end a connection that asks them more often than every five
@@ -101,7 +103,7 @@ pub struct Link {
     client: RefCell<Client>,
     /// In the order of their streams.
     lines: RefCell<Vec<Rc<Line>>>,
-    secured: Option<Rc<Secured>>,
+    contact: Rc<Contact>,
     /// Calls whoever owns the socket.
     bell: Bell,
     is_up: Cell<bool>,
@@ -152,20 +154,20 @@ impl Answers for Ears<'_> {
 
 impl Link {
     /// Calls can start here at once. They leave as soon as there is a connection.
-    fn start(member: &Rc<Member>, time: Duration, secured: Option<Rc<Secured>>) -> Rc<Self> {
+    fn start(member: &Rc<Member>, time: Duration, contact: Rc<Contact>) -> Rc<Self> {
         let limits =
             Limits { streams: CALLS, stream_window: WINDOW, connection_window: CALLS * WINDOW, fields: 64 << 10, extended_connect: false };
         let link = Rc::new(Self {
             client: RefCell::new(Client::new(limits)),
             lines: RefCell::default(),
-            secured,
+            contact,
             bell: Bell::default(),
             is_up: Cell::new(false),
             is_over: Cell::new(false),
         });
         let (own, member) = (link.clone(), member.clone());
         here().spawn(async move {
-            let opened = member.open(time, own.secured.as_deref()).await;
+            let opened = member.open(time, &own.contact).await;
             drop(member);
             let end = match opened {
                 Ok((socket, came)) => {
@@ -214,7 +216,8 @@ impl Link {
                 }
                 let (is_idle, is_leaving) = (self.client.borrow().is_idle(), self.client.borrow().is_leaving());
                 let due = match asked {
-                    _ if is_idle => heard + if is_leaving { 0 } else { IDLE },
+                    _ if is_idle && is_leaving => heard,
+                    _ if is_idle => heard + if self.contact.told.is_some() { IDLE_FOR_ONE } else { IDLE },
                     Some(asked) => asked + PATIENCE,
                     None => heard + pause,
                 };
@@ -256,14 +259,13 @@ pub struct Call {
 }
 
 /// Starts a call at a member of a group. `is_whole` says that the request has no body.
-pub fn call(member: &Rc<Member>, time: Duration, secured: Option<&Rc<Secured>>, fields: &[(&[u8], &[u8])], is_whole: bool) -> Option<Call> {
+pub fn call(member: &Rc<Member>, time: Duration, contact: &Rc<Contact>, fields: &[(&[u8], &[u8])], is_whole: bool) -> Option<Call> {
     let mut links = member.links.borrow_mut();
     links.retain(|link| !link.is_over.get() && !link.client.borrow().is_leaving());
-    let has_place =
-        |link: &&Rc<Link>| Secured::is_same(link.secured.as_deref(), secured.map(|own| &**own)) && link.client.borrow().room() > 0;
+    let has_place = |link: &&Rc<Link>| link.contact.is_same(contact) && link.client.borrow().room() > 0;
     let found = links.iter().find(has_place).cloned();
     let link = found.unwrap_or_else(|| {
-        let link = Link::start(member, time, secured.cloned());
+        let link = Link::start(member, time, contact.clone());
         links.push(link.clone());
         link
     });

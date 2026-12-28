@@ -65,8 +65,8 @@ example.com {
 ## What the application learns
 
 Every application receives `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` without configuration. The address in them is that
-of the client. An application that does not use HTTP receives the address in the PROXY protocol, with
-[`app-proxy`](tcp.md#telling-the-application-who-comes).
+of the client. An application that expects the PROXY protocol receives it with
+[`app-proxy`](applications.md#source-address-and-proxy-protocol), also [without HTTP](tcp.md#telling-the-application-who-comes).
 
 The following values can be used in every line, including those for logs:
 

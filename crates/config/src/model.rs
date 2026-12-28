@@ -209,6 +209,8 @@ pub struct Stream {
     pub tls: Option<Tls>,
     /// The number of the group that it goes to.
     pub app: usize,
+    /// The address of this machine that its connections to the application come from.
+    pub app_from: Option<IpAddr>,
     /// Tells the application who the visitor is.
     pub app_proxy: Option<ProxyProtocol>,
     /// How long the application may take to accept a connection.
@@ -817,6 +819,10 @@ pub struct Settings {
     pub app_certificate: Option<Checked>,
     /// The name that is asked for and checked with TLS. Without it, that of the address.
     pub app_name: Option<Text>,
+    /// The address of this machine that connections to an application come from.
+    pub app_from: Option<Text>,
+    /// Tells an application who the visitor is, before the request.
+    pub app_proxy: Option<ProxyProtocol>,
     /// What this server shows to an application that asks for a certificate: the file with it, and the one with its key.
     pub app_identity: Option<Pair>,
     pub hidden: Vec<String>,
@@ -1300,6 +1306,8 @@ impl Default for Settings {
             app_headers: usual_app_headers(),
             app_certificate: None,
             app_name: None,
+            app_from: None,
+            app_proxy: None,
             app_identity: None,
             hidden: usually_hidden(),
             retry: Retry::default(),

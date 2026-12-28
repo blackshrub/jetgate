@@ -1,6 +1,6 @@
 //! The configuration, made ready for the workers.
 use crate::{
-    application::{self, Found, Group, Member, Names as Lookup, Secured},
+    application::{self, Contact, Found, Group, Member, Names as Lookup, Secured},
     clock,
     doors::Door,
     exchange::{Made, Param, hints::Hints, params},
@@ -816,11 +816,11 @@ impl Setup {
         Some(group)
     }
 
-    /// How the applications of a group are checked: encrypted if all requests to them are, and with the certificate that those want.
-    pub fn checked_with(&self, about: &model::Group, group: &Group) -> Option<Secured> {
+    /// How the applications of a group are contacted for a check: as for the requests that go there.
+    pub fn checked_with(&self, about: &model::Group, group: &Group) -> Contact {
         let config = self.config();
-        let number = config.groups.iter().position(|one| std::ptr::eq(one, about))?;
-        let mut uses = Vec::new();
+        let Some(number) = config.groups.iter().position(|one| std::ptr::eq(one, about)) else { return Contact::default() };
+        let mut uses: Vec<(&Settings, &model::App)> = Vec::new();
         for (_, area) in blocks(config) {
             for answer in answers(area) {
                 if let Answer::App(app) = answer
@@ -830,9 +830,20 @@ impl Setup {
                 }
             }
         }
-        if config.streams.iter().any(|stream| stream.app == number) || uses.iter().any(|(_, app)| !app.tls) {
-            return None;
-        }
+        let streams: Vec<_> = config.streams.iter().filter(|stream| stream.app == number).collect();
+        // An address that comes with the request is not known here.
+        let fixed = uses.first().and_then(|(settings, _)| settings.app_from.as_ref()?.as_fixed()?.parse().ok());
+        let from = fixed.or_else(|| streams.first()?.app_from);
+        let versions = uses.iter().map(|(settings, _)| settings.app_proxy).chain(streams.iter().map(|stream| stream.app_proxy));
+        let versions: Option<Vec<_>> = versions.collect();
+        let told = versions.and_then(|versions| Some((*versions.first()?, None)));
+        let is_open = !streams.is_empty() || uses.iter().any(|(_, app)| !app.tls);
+        let secured = if is_open { None } else { self.secured_for(about, group, &uses) };
+        Contact { secured, from, told }
+    }
+
+    /// The encryption for a check, with the certificate that the requests want.
+    fn secured_for(&self, about: &model::Group, group: &Group, uses: &[(&Settings, &model::App)]) -> Option<Secured> {
         let (settings, _) = uses.first()?;
         let mut by = self.client(settings);
         let check = about.check.as_ref()?;

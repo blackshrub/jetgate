@@ -376,7 +376,7 @@ fn opens(name: &str) -> Option<bool> {
 }
 
 /// The lines that hold in a site with `tcp://` or `tls://`.
-const STREAM: [&str; 10] = ["listen", "app", "app-proxy", "allow", "deny", "timeout", "idle", "log", "tls", "certificate"];
+const STREAM: [&str; 11] = ["listen", "app", "app-from", "app-proxy", "allow", "deny", "timeout", "idle", "log", "tls", "certificate"];
 
 /// The words of a line between its commas.
 fn items(words: &[Word]) -> impl Iterator<Item = &[Word]> {
@@ -778,7 +778,7 @@ impl Loader {
                 let fix = Fix::Line(format!("example.com {{\n    {own}\n    files /var/www\n}}"));
                 self.wrong(line.at(), format!("\"{name}\" says something about one site, so it belongs into its block"), fix);
             }
-            ("app-proxy" | "idle", _) => {
+            ("idle", _) => {
                 let own = as_written(&line.words, false);
                 let fix = Fix::Line(format!("tcp://turn.example.com {{\n    app 127.0.0.1:5349\n    {own}\n}}"));
                 self.wrong(line.at(), format!("\"{}\" says something about one site, so it belongs into its block", line.name()), fix);
@@ -1590,6 +1590,7 @@ impl Loader {
             names: Vec::new(),
             tls: None,
             app: 0,
+            app_from: None,
             app_proxy: None,
             connect: base.settings.times.connect,
             idle: Duration::from_secs(3600),
@@ -1620,11 +1621,8 @@ impl Loader {
                 }
                 "app" => app = self.passed_to(own),
                 "allow" | "deny" => self.access(own, own.name() == "allow", &mut stream.access),
-                "app-proxy" => match first.map(|word| &*word.text) {
-                    Some("v1") => stream.app_proxy = Some(ProxyProtocol::V1),
-                    Some("v2") => stream.app_proxy = Some(ProxyProtocol::V2),
-                    _ => self.needs(own, first, "v2 or v1").unwrap_or_default(),
-                },
+                "app-from" => stream.app_from = self.own_address(own).and_then(|text| text.as_fixed()?.parse().ok()),
+                "app-proxy" => stream.app_proxy = self.proxy_version(own),
                 "idle" => match first.and_then(|word| time(&word.text)).filter(|time| !time.is_zero()) {
                     Some(time) => stream.idle = time,
                     None => self.needs(own, first, "a time, such as 1h").unwrap_or_default(),
@@ -2102,7 +2100,7 @@ impl Loader {
             }
             close(&mut own.settings.access);
         }
-        self.beside_grpc(lines);
+        self.beside_app(lines);
         if has_files && answer.is_none() {
             answer = Some(Answer::Files);
         }
@@ -2419,6 +2417,30 @@ impl Loader {
         Some(flags)
     }
 
+    /// An address of this machine. In a site with HTTP it can come from a value.
+    fn own_address(&mut self, line: &Line) -> Option<Text> {
+        const WANTED: &str = "an address of this machine, such as 10.0.0.9";
+        let Some(word) = line.words.get(1) else { return self.needs(line, None, WANTED) };
+        if word.text == "off" && !word.quoted {
+            return None;
+        }
+        let text = self.text(word);
+        match text.as_fixed().map(|fixed| fixed.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>()) {
+            None if !self.passes_on => Some(text),
+            Some(Ok(ip)) => Some(Text(vec![fixed(&ip.to_canonical().to_string())])),
+            _ => self.needs(line, Some(word), WANTED),
+        }
+    }
+
+    fn proxy_version(&mut self, line: &Line) -> Option<ProxyProtocol> {
+        match line.words.get(1).map(|word| &*word.text) {
+            Some("v1") => Some(ProxyProtocol::V1),
+            Some("v2") => Some(ProxyProtocol::V2),
+            Some("off") => None,
+            _ => self.needs(line, line.words.get(1), "v2 or v1"),
+        }
+    }
+
     fn switch(&mut self, line: &Line) -> bool {
         match line.words.get(1).map(|word| &*word.text) {
             None | Some("on") => true,
@@ -2677,6 +2699,8 @@ impl Loader {
             "app-cookie" => {
                 self.cookie(line, &mut settings.cookies);
             }
+            "app-from" => settings.app_from = self.own_address(line),
+            "app-proxy" => settings.app_proxy = self.proxy_version(line),
             "app-certificate" => {
                 settings.app_certificate = match first.map(|word| (word, &*word.text)) {
                     Some((_, "any")) => Some(Checked::No),
@@ -3237,8 +3261,15 @@ impl Loader {
         Some(App { to, tls, path: None, speaks: Speaks::Grpc })
     }
 
-    /// Finds the lines of a block that mean nothing to an application that speaks gRPC.
-    fn beside_grpc(&mut self, lines: &[&Line]) {
+    /// Finds the lines of a block that mean nothing to its application, because it speaks FastCGI or gRPC.
+    fn beside_app(&mut self, lines: &[&Line]) {
+        let has = |names: &[&str]| lines.iter().any(|line| names.contains(&line.name()));
+        if has(&["php", "fastcgi"]) && !has(&["app"]) {
+            for line in lines.iter().filter(|line| line.name() == "app-proxy" && line.words.iter().all(|word| word.text != "off")) {
+                let text = "a program behind FastCGI gets the address of the visitor as REMOTE_ADDR, and does not know the PROXY protocol";
+                self.wrong(line.at(), text, Fix::Do("Take this line out.".to_owned()));
+            }
+        }
         if !lines.iter().any(|line| line.name() == "app" && line.words.iter().any(|word| is_grpc(&word.text))) {
             return;
         }

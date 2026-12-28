@@ -33,9 +33,6 @@ Linux container or in a virtual machine.
 
 ## Connections to applications
 
-- The source address of these connections cannot be chosen.
-- The PROXY protocol is sent to [TCP services](tcp.md#telling-the-application-who-comes). Web applications receive the client address in
-  the header field `X-Forwarded-For`.
 - Large responses are not fetched in parts for the cache.
 
 ## TLS

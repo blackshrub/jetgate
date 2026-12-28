@@ -1,4 +1,5 @@
 //! The PROXY protocol: what a server in front says about a connection, before anything else comes on it.
+use config::model::ProxyProtocol;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// The first bytes of the second version. No other protocol begins like this.
@@ -116,8 +117,15 @@ fn checksum(bytes: impl Iterator<Item = u8>) -> u32 {
     !bytes.fold(!0, |sum, c| (0..8).fold(sum ^ u32::from(c), |sum, _| sum >> 1 ^ if sum & 1 == 1 { 0x82f6_3b78 } else { 0 }))
 }
 
-/// Says between whom a connection is, in the first or the second version of the protocol.
-pub fn write(told: &Told, version: u8, out: &mut Vec<u8>) {
+/// Says between whom a connection is. Without that, it is one of this server itself, such as a check.
+pub fn write(told: Option<&Told>, version: ProxyProtocol, out: &mut Vec<u8>) {
+    let Some(told) = told else {
+        match version {
+            ProxyProtocol::V1 => out.extend_from_slice(b"PROXY UNKNOWN\r\n"),
+            ProxyProtocol::V2 => [SIGN, &[0x20, 0, 0, 0]].iter().for_each(|part| out.extend_from_slice(part)),
+        }
+        return;
+    };
     let (from, to) = (told.from.ip().to_canonical(), told.to.ip().to_canonical());
     // Both have to be of the same kind.
     let (from, to) = match (from, to) {
@@ -125,7 +133,7 @@ pub fn write(told: &Told, version: u8, out: &mut Vec<u8>) {
         (IpAddr::V4(from), to) => (from.to_ipv6_mapped().into(), to),
         (from, IpAddr::V4(to)) => (from, to.to_ipv6_mapped().into()),
     };
-    if version == 1 {
+    if version == ProxyProtocol::V1 {
         let kind = if from.is_ipv4() { "TCP4" } else { "TCP6" };
         out.extend_from_slice(format!("PROXY {kind} {from} {to} {} {}\r\n", told.from.port(), told.to.port()).as_bytes());
         return;
@@ -156,7 +164,7 @@ mod tests {
     /// The second version with these fields behind its addresses.
     fn with(fields: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        write(&sample()[0], 2, &mut out);
+        write(Some(&sample()[0]), ProxyProtocol::V2, &mut out);
         out.extend_from_slice(fields);
         let length = (out.len() - 16) as u16;
         out[14..16].copy_from_slice(&length.to_be_bytes());
@@ -165,14 +173,14 @@ mod tests {
 
     #[test]
     fn reads_what_it_writes_however_it_comes() {
-        for (told, version) in sample().into_iter().flat_map(|told| [(told, 1), (told, 2)]) {
+        for (told, version) in sample().into_iter().flat_map(|told| [(told, ProxyProtocol::V1), (told, ProxyProtocol::V2)]) {
             let mut out = Vec::new();
-            write(&told, version, &mut out);
+            write(Some(&told), version, &mut out);
             let length = out.len();
             out.extend_from_slice(b"GET / HTTP/1.1\r\n\r\n");
             assert_eq!(read(&out), Read::Told(length, Some(told)));
             for end in 0..length {
-                assert_eq!(read(&out[..end]), Read::Partial, "{version} {end}");
+                assert_eq!(read(&out[..end]), Read::Partial, "{version:?} {end}");
             }
         }
     }
@@ -180,13 +188,13 @@ mod tests {
     #[test]
     fn mixed_addresses_become_long_ones() {
         let mixed = told("192.0.2.1:1", "[2001:db8::2]:2");
-        for version in [1, 2] {
+        for version in [ProxyProtocol::V1, ProxyProtocol::V2] {
             let mut out = Vec::new();
-            write(&mixed, version, &mut out);
+            write(Some(&mixed), version, &mut out);
             assert_eq!(read(&out), Read::Told(out.len(), Some(told("[::ffff:192.0.2.1]:1", "[2001:db8::2]:2"))));
         }
         let mut out = Vec::new();
-        write(&told("[::ffff:192.0.2.1]:1", "192.0.2.2:2"), 1, &mut out);
+        write(Some(&told("[::ffff:192.0.2.1]:1", "192.0.2.2:2")), ProxyProtocol::V1, &mut out);
         assert_eq!(out, b"PROXY TCP4 192.0.2.1 192.0.2.2 1 2\r\n");
     }
 

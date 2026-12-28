@@ -10,12 +10,13 @@ use crate::{
     known::Known,
     net::Address,
     numbers::{OfMember, Reason},
-    part::Part,
+    part::{Part, Text},
     runtime::{here, sleep},
     server,
     socket::{Either, Socket, first_of},
+    told::{self, Told},
 };
-use config::model::{self, Config, Pick};
+use config::model::{self, Config, Pick, ProxyProtocol};
 use health::Health;
 use queue::{Front, Queue};
 use std::{
@@ -24,7 +25,8 @@ use std::{
     future::poll_fn,
     hash::{DefaultHasher, Hash, Hasher},
     io::{self, ErrorKind},
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    ops::Deref,
     pin::{Pin, pin},
     rc::Rc,
     sync::{
@@ -152,7 +154,7 @@ pub struct Member {
     /// Requests of this worker that it is working on. Others may read it.
     busy: Arc<AtomicU32>,
     /// Connections that wait for a request, and since when.
-    idle: RefCell<Vec<(Socket, u64)>>,
+    idle: RefCell<Vec<(Connected, u64)>>,
     /// The connections of this worker that carry calls with gRPC.
     pub links: RefCell<Vec<Rc<Link>>>,
     keep: usize,
@@ -202,7 +204,46 @@ fn no_http2() -> io::Error {
     io::Error::new(ErrorKind::Unsupported, "it does not speak HTTP/2 there, and gRPC needs it")
 }
 
-/// What the way to an application has to be: encrypted, and to somebody whose certificate was checked like this and for this name.
+/// How an application is contacted. A connection that was made in another way does not do.
+#[derive(Clone, Default)]
+pub struct Contact {
+    /// Without it, nothing is encrypted.
+    pub secured: Option<Secured>,
+    /// The address of this machine that it comes from. Without it, the kernel chooses one.
+    pub from: Option<IpAddr>,
+    /// What it hears first: who the visitor is, or that this is only a check. Such a connection serves nobody else.
+    pub told: Option<(ProxyProtocol, Option<Told>)>,
+}
+
+impl Contact {
+    /// A connection made for one of them may serve the other.
+    pub fn is_same(&self, other: &Self) -> bool {
+        let is_secured = match (&self.secured, &other.secured) {
+            (Some(one), Some(other)) => one.by.is_same(&other.by) && one.name == other.name,
+            (None, None) => true,
+            _ => false,
+        };
+        is_secured && self.from == other.from && self.told == other.told
+    }
+}
+
+/// A connection to an application. It remembers how it was made, because not every request may use it.
+pub struct Connected {
+    socket: Socket,
+    from: Option<IpAddr>,
+    /// The application knows it as the connection of one visitor.
+    is_for_one: bool,
+}
+
+impl Deref for Connected {
+    type Target = Socket;
+
+    fn deref(&self) -> &Socket {
+        &self.socket
+    }
+}
+
+/// Encrypted, and to somebody whose certificate was checked like this and for this name.
 #[derive(Clone)]
 pub struct Secured {
     pub by: tls::Client,
@@ -211,15 +252,6 @@ pub struct Secured {
 }
 
 impl Secured {
-    /// A connection made for one of them may serve the other.
-    pub fn is_same(one: Option<&Self>, other: Option<&Self>) -> bool {
-        match (one, other) {
-            (Some(one), Some(other)) => one.by.is_same(&other.by) && one.name == other.name,
-            (None, None) => true,
-            _ => false,
-        }
-    }
-
     /// Requests may name a host with its port. `address` is where the configuration sends them: a group with a name of its own is asked
     /// for by that.
     pub fn new(by: tls::Client, name: Option<String>, address: &str, group: &Group) -> Self {
@@ -384,35 +416,47 @@ impl Member {
 
     /// A connection that is still open, and that has carried requests before. One that is encrypted belongs to its name and its kind of
     /// check.
-    pub fn used(&self, secured: Option<&Secured>) -> Option<Socket> {
-        let fits = |socket: &Socket| match secured {
-            Some(secured) => socket.with_tls(|tls| tls.is_by(&secured.by, secured.name(self))) == Some(true),
-            None => !socket.is_secure(),
+    pub fn used(&self, contact: &Contact) -> Option<Connected> {
+        if contact.told.is_some() {
+            return None;
+        }
+        let fits = |link: &Connected| {
+            link.from == contact.from
+                && match &contact.secured {
+                    Some(secured) => link.with_tls(|tls| tls.is_by(&secured.by, secured.name(self))) == Some(true),
+                    None => !link.is_secure(),
+                }
         };
         let mut idle = self.idle.borrow_mut();
-        while let Some(place) = idle.iter().rposition(|(socket, _)| fits(socket)) {
-            let (socket, _) = idle.remove(place);
-            if !socket.is_disturbed() {
-                return Some(socket);
+        while let Some(place) = idle.iter().rposition(|(link, _)| fits(link)) {
+            let (link, _) = idle.remove(place);
+            if !link.is_disturbed() {
+                return Some(link);
             }
         }
         None
     }
 
     /// A new connection, with the handshake of TLS if it is to be encrypted, all within this time.
-    pub async fn connect(&self, time: Duration, secured: Option<&Secured>) -> io::Result<Socket> {
-        let (socket, came) = self.open(time, secured).await?;
-        if came.is_empty() { Ok(socket) } else { Err(io::Error::new(ErrorKind::InvalidData, "it sends something before it is asked")) }
+    pub async fn connect(&self, time: Duration, contact: &Contact) -> io::Result<Connected> {
+        let (link, came) = self.open(time, contact).await?;
+        if came.is_empty() { Ok(link) } else { Err(io::Error::new(ErrorKind::InvalidData, "it sends something before it is asked")) }
     }
 
     /// Makes a connection. With HTTP/2 both sides may speak first, so what came with the handshake is returned too.
-    pub async fn open(&self, time: Duration, secured: Option<&Secured>) -> io::Result<(Socket, Part)> {
+    pub async fn open(&self, time: Duration, contact: &Contact) -> io::Result<(Connected, Part)> {
         here().limit(time);
+        let secured = contact.secured.as_ref();
         let is_http2 = secured.is_some_and(|secured| secured.by.is_for_http2());
         let secured = secured.map(|secured| secured.by.connect(secured.name(self))).transpose();
         let secured = secured.map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
-        let mut socket = self.reach().await?;
+        let mut socket = self.reach(contact.from).await?;
         let mut came = Part::EMPTY;
+        if let Some((version, told)) = &contact.told {
+            let mut head = Vec::new();
+            told::write(told.as_ref(), *version, &mut head);
+            socket.send(Text::from(head).into(), false).await?;
+        }
         if let Some(connection) = secured {
             came = socket.encrypt(connection, Part::EMPTY).await.map_err(|e| match e.kind() {
                 ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => ErrorKind::UnexpectedEof.into(),
@@ -423,41 +467,47 @@ impl Member {
                 return Err(no_http2());
             }
         }
-        Ok((socket, came))
+        Ok((Connected { socket, from: contact.from, is_for_one: contact.told.is_some() }, came))
     }
 
-    async fn reach(&self) -> io::Result<Socket> {
+    async fn reach(&self, from: Option<IpAddr>) -> io::Result<Socket> {
         let found = match &self.place {
-            Place::Fixed(address) => return Socket::connect(address).await,
+            Place::Fixed(address) => return Socket::connect(address, from).await,
             Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).clone(),
         };
-        let mut last = io::Error::from(io::ErrorKind::HostUnreachable);
-        for _ in 0..found.len().min(3) {
+        let (mut last, mut tries) = (io::Error::from(io::ErrorKind::HostUnreachable), 0);
+        for _ in 0..found.len() {
             self.turn.set(self.turn.get().wrapping_add(1));
-            match Socket::connect(&found[self.turn.get() % found.len()].into()).await {
+            let address = found[self.turn.get() % found.len()];
+            match Socket::connect(&address.into(), from).await {
                 Ok(socket) => return Ok(socket),
                 Err(e) => last = e,
+            }
+            // An address of the other kind costs no time.
+            tries += usize::from(from.is_none_or(|from| from.is_ipv4() == address.is_ipv4()));
+            if tries == 3 {
+                break;
             }
         }
         Err(last)
     }
 
     /// Keeps a connection for the next request.
-    pub fn keep(self: &Rc<Self>, socket: Socket) {
+    pub fn keep(self: &Rc<Self>, link: Connected) {
         let is_wanted = self.waiting.get().is_some_and(|waiting| waiting.load(Relaxed) > 0);
         // One that is paused may be about to end, and would wait for them.
-        if is_wanted || socket.is_cut() || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
+        if is_wanted || link.is_for_one || link.is_cut() || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
             return;
         }
         // Shows at once if the application closes it.
-        socket.receive_later();
+        link.receive_later();
         let sweeper = self.sweeper.get().unwrap_or_else(|| {
             let member = Rc::downgrade(self);
             let sweeper = here().spawn(async move {
                 poll_fn::<(), _>(|_| {
                     let Some(member) = member.upgrade() else { return Poll::Ready(()) };
                     let now = clock::now();
-                    member.idle.borrow_mut().retain(|(socket, since)| !socket.is_disturbed() && now < since + member.keep_time);
+                    member.idle.borrow_mut().retain(|(link, since)| !link.is_disturbed() && now < since + member.keep_time);
                     Poll::Pending
                 })
                 .await;
@@ -465,8 +515,8 @@ impl Member {
             self.sweeper.set(Some(sweeper));
             sweeper
         });
-        socket.call(sweeper);
-        self.idle.borrow_mut().push((socket, clock::now()));
+        link.call(sweeper);
+        self.idle.borrow_mut().push((link, clock::now()));
     }
 
     /// Has connections closed that have waited too long. Returns whether there are any that wait.
@@ -751,8 +801,12 @@ mod tests {
 
     /// A group with these members, and how to choose one of them.
     fn group(name: &str, pick: Pick, members: &[(u32, u64)]) -> Group {
+        // A pause is for an address in all groups, also in those of tests that run at the same time.
+        let mut own = DefaultHasher::new();
+        name.hash(&mut own);
+        let [.., a, b, c] = own.finish().to_be_bytes();
         let member = |(n, &(weight, slow)): (usize, &(u32, u64))| model::Member {
-            address: model::Address::Ip([127, 0, 0, 1].into(), n as u16 + 1),
+            address: model::Address::Ip([127, a, b, c].into(), n as u16 + 1),
             weight,
             backup: false,
             down: false,

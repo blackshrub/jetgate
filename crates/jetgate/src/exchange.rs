@@ -1,6 +1,6 @@
 //! What happens to a request, whichever protocol brought it.
 use crate::{
-    application::{self, Busy, Group, Member, Refused, Secured, sticky},
+    application::{self, Busy, Connected, Contact, Group, Member, Refused, Secured, sticky},
     buffers::Kind,
     clock, errors,
     files::{self, Offer, Sent},
@@ -1499,10 +1499,15 @@ enum Asked<'s> {
     Stop(Next<'s>, bool),
 }
 
-/// The applications that may answer, and what the way to them has to be. Nothing if it is not encrypted.
-fn group_for(known: &Known, app: &App) -> Option<(Rc<Group>, Option<Secured>)> {
+/// The applications that may answer, and how they are contacted.
+fn group_for(known: &Known, app: &App) -> Option<(Rc<Group>, Contact)> {
+    let settings = &known.area.settings;
+    let from = settings.app_from.as_ref().and_then(|text| known.ip(text));
+    // Scripts would take it for a part of the request.
+    let told = settings.app_proxy.filter(|_| app.fcgi().is_none()).map(|version| (version, Some(known.told())));
+    let contact = Contact { secured: None, from, told };
     let (group, address) = match &app.to {
-        To::Group(number) if !app.tls => return Some((known.setup.groups[*number].clone(), None)),
+        To::Group(number) if !app.tls => return Some((known.setup.groups[*number].clone(), contact)),
         To::Group(number) => (known.setup.groups[*number].clone(), known.setup.config().groups[*number].name.clone()),
         To::Text(text) => {
             let filled = known.filled(text);
@@ -1510,17 +1515,16 @@ fn group_for(known: &Known, app: &App) -> Option<(Rc<Group>, Option<Secured>)> {
             let (address, _) = application::split(&filled)?;
             let group = known.setup.other(address.clone(), is_tls)?;
             if !is_tls {
-                return Some((group, None));
+                return Some((group, contact));
             }
             (group, address)
         }
     };
-    let settings = &known.area.settings;
     let name = settings.app_name.as_ref().map(|name| String::from_utf8_lossy(&known.filled(name)).into_owned());
     let client = known.setup.client(settings);
     let client = if app.is_grpc() { client.for_http2() } else { client };
-    let secured = Secured::new(client, name, &address, &group);
-    Some((group, Some(secured)))
+    let secured = Some(Secured::new(client, name, &address, &group));
+    Some((group, Contact { secured, ..contact }))
 }
 
 /// Has a request answered by an application. Returns what is to be done instead if that does not work.
@@ -1530,7 +1534,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     }
     let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
-    let Some((group, secured)) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
+    let Some((group, contact)) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
     hints::tell(client, plan);
     // Others get what goes into the store.
     client.hold(settings.app_finishes || plan.fill.is_some());
@@ -1582,11 +1586,11 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         plan.known.place = group.cookie(&plan.known, own, number, tried);
         let since = (plan.known.setup.counts() || member.is_timed()).then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
-        let used = if is_again { None } else { member.used(secured.as_ref()) };
+        let used = if is_again { None } else { member.used(&contact) };
         let is_fresh = used.is_none();
         let link = match used {
             Some(link) => Ok(link),
-            None => member.connect(times.connect, secured.as_ref()).await,
+            None => member.connect(times.connect, &contact).await,
         };
         let has_left = link.is_ok() && !busy.is_over();
         let now_tried = tried | 1u64.checked_shl(number as u32).unwrap_or(0);
@@ -1778,7 +1782,7 @@ async fn ask<'s>(
 /// The rest of an answer, which is still coming from its application.
 struct Source {
     busy: Busy,
-    link: Socket,
+    link: Connected,
     rest: Rest,
     reusable: bool,
     /// Of the whole answer with its head, as far as it says what kind of buffer the next one needs.
@@ -1886,7 +1890,7 @@ async fn deliver<'s>(
     plan: &mut Plan<'s>,
     app: &'s App,
     busy: Busy,
-    link: Socket,
+    link: Connected,
     answer: Answer,
     mut part: Part,
 ) -> io::Result<Option<Next<'s>>> {
@@ -2099,7 +2103,7 @@ async fn inspect_answer<'s>(
 }
 
 /// Keeps a connection for the next request. The next answer will probably be as long as this one.
-fn give_back(member: &Rc<Member>, link: Socket, reusable: bool, length: Option<u64>) {
+fn give_back(member: &Rc<Member>, link: Connected, reusable: bool, length: Option<u64>) {
     if reusable {
         link.kind.set(length.map_or(Kind::Short, |length| Kind::fitting(Some(length))));
         member.keep(link);

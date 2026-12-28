@@ -89,7 +89,7 @@ impl Sites<'_> {
             words.extend(name.into_iter().flat_map(|name| [word(&name, "as"), name]));
             first.push(make(&line, "app-certificate", words));
         }
-        first.extend(options.identity.take());
+        first.append(&mut options.shown);
         let is_said = |line: &Line| line.name() == "app-header" && line.words[1].text.eq_ignore_ascii_case("X-Forwarded-For");
         if !options.trust.is_empty() {
             first.push(make(&line, "trust", std::mem::take(&mut options.trust)));

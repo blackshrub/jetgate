@@ -275,6 +275,11 @@ impl Caller {
         Self { stream, client: Client::new(LIMITS), ears: Ears::default() }
     }
 
+    /// Where it comes from, as the server sees it.
+    pub fn address(&self) -> SocketAddr {
+        self.stream.local_addr().unwrap()
+    }
+
     pub fn call(&mut self, path: &str, more: &[(&str, &str)]) -> u32 {
         self.call_of(path, "application/grpc", more)
     }

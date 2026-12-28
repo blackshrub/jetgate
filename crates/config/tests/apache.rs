@@ -2044,6 +2044,12 @@ fn applications_get_what_proxypass_sends_them() {
     let mut wrong = String::new();
     for (name, lines, expected, note) in [
         (
+            "proxy-source",
+            "ProxySourceAddress 10.0.0.9\nProxyPreserveHost On\nProxyPass /api/ http://10.0.0.5:8080/ timeout=60\n",
+            "    /api/* {\n        app http://10.0.0.5:8080/\n        app-from 10.0.0.9\n    }\n",
+            "",
+        ),
+        (
             "proxy-all",
             "ProxyRequests Off\nProxyPreserveHost On\nProxyPass / http://10.0.0.5:8080/ retry=0 timeout=300 connectiontimeout=500ms\n\
              ProxyPassReverse / http://10.0.0.5:8080/\n<Proxy *>\nOrder deny,allow\nAllow from all\n</Proxy>\n",

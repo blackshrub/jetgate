@@ -700,6 +700,8 @@ impl<'a> Sites<'a> {
                 ("timeout websocket", "5m"),
                 ("retry", "failure timeout"),
                 ("app-client-certificate", "off"),
+                ("app-from", "off"),
+                ("app-proxy", "off"),
             ];
             for (name, usual) in usual {
                 let says = |lines: &[Line]| lines.iter().any(|line| text(line).starts_with(name));

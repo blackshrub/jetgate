@@ -1,5 +1,5 @@
 //! Asks applications again and again whether they are well, as the line "check" of their group says it.
-use super::{Group, Member};
+use super::{Connected, Contact, Group, Member};
 use crate::{
     clock,
     exchange::fault::{Fault, said},
@@ -10,7 +10,6 @@ use crate::{
     say::{self, Level},
     server,
     setup::Setup,
-    socket::Socket,
 };
 use config::model::Check;
 use protocols::{
@@ -35,16 +34,16 @@ pub fn start(setup: &Rc<Setup>, worker: usize, workers: usize) {
         wanted.map(move |member| (about, check, group, member))
     });
     for (about, check, group, member) in members.skip(worker).step_by(workers) {
-        let secured = setup.checked_with(about, group);
+        let contact = setup.checked_with(about, group);
         let (setup, group, member) = (Rc::downgrade(setup), group.clone(), member.clone());
         let (name, check) = (about.name.clone(), check.clone());
-        let begin = move || look_after(setup.clone(), group.clone(), member.clone(), name.clone(), check.clone(), secured.clone());
+        let begin = move || look_after(setup.clone(), group.clone(), member.clone(), name.clone(), check.clone(), contact.clone());
         here().spawn(faults::ever(begin));
     }
 }
 
 /// Looks after one of them until another configuration holds.
-async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, name: String, check: Check, secured: Option<super::Secured>) {
+async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, name: String, check: Check, contact: Contact) {
     let is_current = || server::current().is_some_and(|current| Weak::as_ptr(&setup) == Rc::as_ptr(&current));
     let health = &member.health;
     // As long as something is unsure, it is asked more often.
@@ -56,7 +55,7 @@ async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, na
         // Once another server is there, that one asks.
         if is_unsure || now >= due && !server::is_leaving() {
             due = now + check.every.saturating_sub(step / 2).as_millis() as u64;
-            let result = ask(&member, &check, secured.as_ref()).await;
+            let result = ask(&member, &check, &contact).await;
             if !is_current() {
                 return;
             }
@@ -96,18 +95,18 @@ fn say(member: &Member, level: Level, what: impl FnOnce() -> String) {
 }
 
 /// Asks once, and says what is wrong.
-async fn ask(member: &Member, check: &Check, secured: Option<&super::Secured>) -> Result<(), String> {
-    let result = answer(member, check, secured).await;
+async fn ask(member: &Member, check: &Check, contact: &Contact) -> Result<(), String> {
+    let result = answer(member, check, contact).await;
     here().unlimited();
     result
 }
 
-async fn answer(member: &Member, check: &Check, secured: Option<&super::Secured>) -> Result<(), String> {
+async fn answer(member: &Member, check: &Check, contact: &Contact) -> Result<(), String> {
     if let Some(service) = &check.grpc {
-        return serves(member, check, service, secured).await;
+        return serves(member, check, service, contact).await;
     }
     // The time counts until the end of the answer.
-    let link = member.connect(check.within, secured).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;
+    let link = member.connect(check.within, contact).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;
     let Some(path) = &check.path else { return Ok(()) };
     let host = host_for(member, check);
     let mut request = Text::new();
@@ -197,9 +196,9 @@ impl Answers for Health {
 
 /// Asks an application how it is, as the service `grpc.health.v1.Health` of the gRPC project wants to be asked: a message with the name of
 /// a service goes there, and a number comes back.
-async fn serves(member: &Member, check: &Check, service: &str, secured: Option<&super::Secured>) -> Result<(), String> {
+async fn serves(member: &Member, check: &Check, service: &str, contact: &Contact) -> Result<(), String> {
     const QUESTION: &str = "the question about its health";
-    let (link, mut came) = member.open(check.within, secured).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;
+    let (link, mut came) = member.open(check.within, contact).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;
     let silent = |e: io::Error| match e.kind() {
         ErrorKind::TimedOut => format!("{QUESTION} was not answered within {}", said(check.within)),
         _ => format!("it closed the connection without an answer to {QUESTION}"),
@@ -207,7 +206,7 @@ async fn serves(member: &Member, check: &Check, service: &str, secured: Option<&
     let window = MOST as u32;
     let limits = Limits { streams: 1, stream_window: window, connection_window: window, fields: window, extended_connect: false };
     let (mut client, mut health) = (Client::new(limits), Health::default());
-    let scheme: &[u8] = if secured.is_some() { b"https" } else { b"http" };
+    let scheme: &[u8] = if contact.secured.is_some() { b"https" } else { b"http" };
     let fields: [(&[u8], &[u8]); 7] = [
         (b":method", b"POST"),
         (b":scheme", scheme),
@@ -261,7 +260,7 @@ fn question(service: &str) -> Vec<u8> {
 }
 
 /// Takes the rest of an answer, so that the application does not see a broken connection each time.
-async fn finish(link: Socket) {
+async fn finish(link: Connected) {
     here().limit(Duration::from_secs(1));
     let mut left = MOST;
     while let Ok(part) = link.receive().await {

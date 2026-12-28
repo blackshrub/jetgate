@@ -184,6 +184,19 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
          left. What is larger is passed on as it comes.",
     ),
     (
+        "app-from",
+        Anywhere,
+        "app-from 10.0.0.9\napp-from {server.address}\napp-from off",
+        "The address of this machine that connections to applications come from. Without this line, the system chooses it.",
+    ),
+    (
+        "app-proxy",
+        Anywhere,
+        "app-proxy v2\napp-proxy v1\napp-proxy off",
+        "Tells the application who the visitor is with the PROXY protocol, before anything else. With HTTP, each request then has a \
+         connection of its own.",
+    ),
+    (
         "app-underscore",
         Anywhere,
         "app-underscore on",
@@ -353,12 +366,6 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ),
     ("dns", Top, "dns 1.1.1.1", "Where names are looked up."),
     // Connections that are sent on without looking into them.
-    (
-        "app-proxy",
-        Stream,
-        "app-proxy v2\napp-proxy v1",
-        "Tells the application who the visitor is, with the PROXY protocol. Only for sites with tcp:// or tls://.",
-    ),
     ("idle", Stream, "idle 1h", "Ends a connection on which nothing moves for so long. Only for sites with tcp:// or tls://."),
     (
         "group",
@@ -390,7 +397,8 @@ pub fn most(name: &str, first: &str) -> usize {
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" | "expires"
         | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
+        | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "app-from"
+        | "idle" => 1,
         "login"
         | "app-redirect"
         | "timeout"

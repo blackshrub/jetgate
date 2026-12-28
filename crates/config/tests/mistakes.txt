@@ -1570,12 +1570,7 @@ jetgate.conf:4:5: "idle" is only for sites with tcp:// or tls://, which send con
   Write this instead:
     |     timeout idle 10m
 
-jetgate.conf:5:5: "app-proxy" is only for sites with tcp:// or tls://, which send connections on as they are
-  5 |     app-proxy v2
-    |     ^^^^^^^^^
-  Take this line out. The application of a website finds the visitor in the header X-Forwarded-For.
-
-3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
 === what idle, app-proxy and log can say
@@ -2324,4 +2319,74 @@ jetgate.conf:9:23: this pattern cannot be read: unclosed group
 
 7 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== addresses to go out from, and the PROXY protocol
+example.com {
+    app 10.0.0.5:8080
+    app-from
+    /a/* { app-from shop }
+    /b/* { app-from 10.0.0.9:80 }
+    /c/* { app-from {header.x-from} }
+    /d/* { app-proxy v3 }
+    /e/* {
+        app-proxy v2
+        files /var/www
+        php 127.0.0.1:9000
+    }
+}
+tcp://:3306 {
+    app 10.0.0.5:3306
+    app-from {server.address}
+    app-proxy
+}
+---
+jetgate.conf:3:5: "app-from" needs an address of this machine, such as 10.0.0.9
+  3 |     app-from
+    |     ^^^^^^^^
+  Write this instead:
+    |     app-from 10.0.0.9
+  3 more like this: jetgate.conf:4, jetgate.conf:5, jetgate.conf:16
+
+jetgate.conf:7:22: "app-proxy" needs v2 or v1
+  7 |     /d/* { app-proxy v3 }
+    |                      ^^
+  Write this instead:
+    |     /d/* { app-proxy v2 }
+  1 more like this: jetgate.conf:17
+
+jetgate.conf:9:9: a program behind FastCGI gets the address of the visitor as REMOTE_ADDR, and does not know the PROXY protocol
+  9 |         app-proxy v2
+    |         ^^^^^^^^^
+  Take this line out.
+
+7 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== nginx goes out from an address that jetgate cannot use
+server {
+    listen 80;
+    server_name example.com;
+    location / {
+        proxy_pass http://10.0.0.5:8080;
+        proxy_bind 10.0.0.9:5000;
+    }
+    location /visitor/ {
+        proxy_pass http://10.0.0.5:8080;
+        proxy_bind $remote_addr transparent;
+    }
+}
+---
+nginx.conf:6:20: with a port of its own, only one connection at a time can go to an application, so jetgate leaves the port to the system
+  6 |         proxy_bind 10.0.0.9:5000;
+    |                    ^^^^^^^^^^^^^
+  Write this instead:
+    |         proxy_bind 10.0.0.9;
+
+nginx.conf:10:33: nginx uses the address of the visitor here, and the network has to lead each answer back to this machine. jetgate goes out with addresses of its own
+  10 |         proxy_bind $remote_addr transparent;
+     |                                 ^^^^^^^^^^^
+  Take "transparent" out and name an address of this machine. The application learns who the visitor is from X-Forwarded-For.
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check nginx.conf
 

@@ -99,7 +99,7 @@ pub(super) const DONE: &str = " secruleengine accessfilename customlog transferl
     addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \
     unsetenv passenv satisfy authtype authname authuserfile authgroupfile authbasicprovider \
     proxypass proxypassreverse proxypassreversecookiedomain proxypassreversecookiepath proxypreservehost \
-    proxyrequests proxytimeout proxyerroroverride proxyvia proxyaddheaders sslproxyengine sslproxyverify \
+    proxyrequests proxysourceaddress proxytimeout proxyerroroverride proxyvia proxyaddheaders sslproxyengine sslproxyverify \
     sslproxycacertificatefile sslproxycacertificatepath sslproxymachinecertificatefile sslproxycheckpeername \
     sslproxycheckpeercn sslproxycheckpeerexpire sslproxycarevocationcheck ";
 

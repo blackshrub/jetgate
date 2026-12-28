@@ -342,6 +342,40 @@ everything, it is enough to name that one. After a renewal, `jetgate reload` rea
   status 502, and the log states the reason.
 - **Protocol:** HTTP/1.1. Applications that speak [gRPC](#grpc) are reached over HTTP/2.
 
+## Source address and PROXY protocol
+
+On a machine with several addresses, the operating system chooses the address from which connections to an application originate.
+`app-from` sets it, for example because a firewall between the machines admits only this address:
+
+```jetgate
+example.com {
+  app 10.0.0.5:8080
+  app-from 10.0.0.9
+}
+```
+
+The address must belong to this machine. It can also come from a value: with `app-from {server.address}`, jetgate uses the address that the
+client has reached. If the value is not an address, the operating system chooses.
+
+An application usually learns the address of the client from `X-Forwarded-For`. If it expects the PROXY protocol instead, as other proxies
+often do, `app-proxy` provides it:
+
+```jetgate
+example.com {
+  app 10.0.0.5:8080
+  app-proxy v2
+}
+```
+
+`v1` is the older version in plain text. Configure the application for the same version, and let it accept this information only from the
+address of jetgate.
+
+- **Connections:** the information applies to a whole connection. Each HTTP request therefore uses a connection of its own, which takes more
+  time than a header field. The gRPC calls of a client share one connection.
+- **HTTPS:** the information precedes the TLS handshake, as other servers expect it.
+- **Health checks:** they state that no client is behind the connection (`PROXY UNKNOWN` or `LOCAL`).
+- **PHP:** scripts receive the address of the client as `REMOTE_ADDR` and do not need this line.
+
 ## gRPC
 
 An application with `grpc://` receives gRPC calls over HTTP/2, one with `grpcs://` over HTTP/2 and TLS. Calls and web pages can share a host
@@ -402,6 +436,8 @@ For a site or a path:
 | `app-underscore on` | Request headers with an underscore in their name are forwarded, see below. | `off` |
 | `app-certificate /etc/ssl/own-ca.pem` | The certificates that an application with `https://` may present: `checked`, `any` or a file with the certificate of the authority. With `as NAME`, the name in the certificate. | `checked` |
 | `app-client-certificate cert.pem key.pem` | The certificate that jetgate [presents to an application](#applications-behind-https) with `https://`, and its private key. `password FILE` after them opens a key that is protected by a password. Also `off`. | none |
+| `app-from 10.0.0.9` | The address of this machine from which [connections to the application](#source-address-and-proxy-protocol) originate. Also `off`. | chosen by the operating system |
+| `app-proxy v2` | Sends the address of the client in the [PROXY protocol](#source-address-and-proxy-protocol), version `v1` or `v2`. Also `off`. | `off` |
 | `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in [redirects from the application server](#redirects-and-cookies). | its own address |
 | `app-cookie path /webshop/ /shop/` | Changes path, domain or flags of the [cookies of the application server](#redirects-and-cookies). Also `off`. | |
 | `hide X-Cache-Status` | A response header that is [not sent to clients](headers.md). | |
@@ -458,6 +494,9 @@ the path `/apple`.
 `proxy_ssl_certificate`, `proxy_ssl_certificate_key` and `proxy_ssl_password_file` to `app-client-certificate`.
 Without `proxy_ssl_verify on`, an application with `https://` may present any certificate, as in nginx.
 
+`proxy_bind`, `fastcgi_bind` and `grpc_bind` are translated to [`app-from`](#source-address-and-proxy-protocol). A fixed port and
+`transparent` are not supported, and `jetgate check` reports them.
+
 `grpc_pass` is translated to an `app` line with [`grpc://`](#grpc), and the related directives such as `grpc_set_header` and
 `grpc_read_timeout` are supported. As in nginx, `client_max_body_size` limits a call to 1 MB unless the configuration sets another value.
 
@@ -479,6 +518,8 @@ the response. `jetgate check` reports the lines that require more.
 | `server a 10.0.0.5:8080 maxconn 100` with `timeout queue 30s` | `10.0.0.5:8080 limit 100`, and for the group `queue 10000 30s` |
 | `server a 10.0.0.5:50051 proto h2`, also with `ssl` | `app grpc://10.0.0.5:50051`, `app grpcs://10.0.0.5:50051`, for [gRPC calls](#grpc) only |
 | `server a 10.0.0.5:8443 ssl crt /etc/ssl/jetgate.pem` | `app https://10.0.0.5:8443` and `app-client-certificate /etc/ssl/jetgate.pem` |
+| `source 10.0.0.9` in a backend or behind a server | `app-from 10.0.0.9` |
+| `send-proxy-v2`, `send-proxy` | [`app-proxy v2`, `app-proxy v1`](#source-address-and-proxy-protocol) |
 | `cookie SHOP insert indirect nocache` | `sticky SHOP` |
 | `timeout connect 5s`, `timeout server 60s`, `timeout tunnel 1h` | `timeout connect 5s`, `timeout answer 60s`, `timeout websocket 1h` |
 | `http-request set-header X-Shop 1` | `app-header X-Shop 1` |

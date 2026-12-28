@@ -340,7 +340,7 @@ impl<'a> Sites<'a> {
         if let Some((_, group)) = to {
             let app = format!("{}{}", group.scheme, group.name);
             out.push(make(from, "app", vec![word(&from.words[0], app)]));
-            out.extend(group.tls.iter().cloned());
+            out.extend(group.way.iter().cloned());
         }
         let to = to.map(|(to, _)| to);
         let times = [

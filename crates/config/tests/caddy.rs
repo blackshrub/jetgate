@@ -400,6 +400,10 @@ fn transports_say_how_an_application_is_reached() {
     let own = ["app 10.0.0.5:8443", FOR, "timeout connect 5s", "timeout answer 2m"];
     one("times", &[&times[..], &others].concat(), &own);
     one("grpc", &["versions h2c 2"], &["app grpc://10.0.0.5:8443", FOR, LONG]);
+    let own = ["app 10.0.0.5:8443", "app-proxy v2", "app-from 10.0.0.9", FOR, LONG];
+    for (number, address) in ["10.0.0.9", "10.0.0.9:0", "tcp4/10.0.0.9"].iter().enumerate() {
+        one(&format!("told-{number}"), &["proxy_protocol v2", &format!("local_address {address}")], &own);
+    }
 }
 
 #[test]
@@ -450,7 +454,9 @@ fn options_that_are_not_read() {
         ),
         ("health_status ok", "3 \"health_status\" needs a status"),
         ("transport fastcgi", "3 jetgate does not read \"transport fastcgi\" of \"reverse_proxy\""),
-        ("transport http {\n\t\t\tproxy_protocol v2\n\t\t}", "4 jetgate does not read \"proxy_protocol\" of \"transport http\""),
+        ("transport http {\n\t\t\tresolvers 10.0.0.53\n\t\t}", "4 jetgate does not read \"resolvers\" of \"transport http\""),
+        ("transport http {\n\t\t\tproxy_protocol v3\n\t\t}", "4 \"proxy_protocol\" needs v1 or v2"),
+        ("transport http {\n\t\t\tlocal_address 10.0.0.9:80\n\t\t}", "4 \"local_address\" needs an address of this machine without a port"),
     ];
     for (number, (option, text)) in others.into_iter().enumerate() {
         assert_eq!(one(&format!("wrong-{number}"), option), text);

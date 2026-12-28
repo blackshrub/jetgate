@@ -3,7 +3,7 @@ use crate::datagram;
 use std::{
     fs::Permissions,
     io::{self, PipeReader, PipeWriter, Read},
-    net::{SocketAddr, TcpStream},
+    net::{IpAddr, SocketAddr, TcpStream},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::{
@@ -185,6 +185,27 @@ fn bound(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
     // SAFETY: the address is as long as it is said to be.
     checked(unsafe { libc::bind(socket.as_raw_fd(), address, length) })?;
     Ok(socket)
+}
+
+/// Has a connection come from this address of the machine. The kernel chooses the port when it knows the other side: before that, each
+/// port could be used only once.
+pub fn come_from(socket: &impl AsRawFd, from: IpAddr, to: &Address) -> io::Result<()> {
+    let own = Address::from(SocketAddr::new(from, 0));
+    if own.family() != to.family() {
+        let (own, other) = if from.is_ipv4() { (4, 6) } else { (6, 4) };
+        let why = format!("it has an IPv{other} address, and \"app-from\" names an IPv{own} address");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    let _ = set(socket, libc::IPPROTO_IP, libc::IP_BIND_ADDRESS_NO_PORT, 1);
+    let (address, length) = own.raw();
+    // SAFETY: the address is as long as it is said to be.
+    let bound = checked(unsafe { libc::bind(socket.as_raw_fd(), address, length) });
+    bound.map(|_| ()).map_err(|e| match e.kind() {
+        kind @ io::ErrorKind::AddrNotAvailable => {
+            io::Error::new(kind, format!("this machine does not have the address {from}, which \"app-from\" names"))
+        }
+        _ => e,
+    })
 }
 
 /// From now on, others can connect to it.

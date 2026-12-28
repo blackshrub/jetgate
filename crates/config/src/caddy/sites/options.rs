@@ -5,7 +5,7 @@ use crate::{
     nginx::{make, word},
     tree::{Line, Word},
 };
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::SocketAddr};
 
 /// Options that jetgate has no line for, and what helps instead.
 const NOT_READ: &[(&[&str], &str)] = &[
@@ -58,6 +58,8 @@ pub(super) const ITSELF: &str = "{upstream_hostport}";
 /// Lines that a block has from those around it, and what Caddy does where nothing is said.
 const USUAL: &[(&[&str], &[&str])] = &[
     (&["app-client-certificate"], &["off"]),
+    (&["app-from"], &["off"]),
+    (&["app-proxy"], &["off"]),
     (&["trust"], &[]),
     (&["buffer", "requests"], &["off"]),
     (&["buffer", "answers"], &["off"]),
@@ -76,8 +78,8 @@ pub(super) struct Options {
     /// Who vouches for the certificate of the application, and the name in it.
     pub(super) authority: Option<Word>,
     pub(super) name: Option<Word>,
-    /// The certificate that jetgate shows.
-    pub(super) identity: Option<Line>,
+    /// The certificate that jetgate shows, the address that it comes from, and the PROXY protocol.
+    pub(super) shown: Vec<Line>,
     pub(super) trust: Vec<Word>,
     /// The name that the application is asked for.
     pub(super) host: Option<Word>,
@@ -236,14 +238,31 @@ impl Sites<'_> {
             ("tls_server_name", [name]) => all.name = self.value(name),
             ("tls_client_auth", [certificate, key]) => {
                 let files = vec![self.path(certificate), self.path(key)];
-                all.identity = Some(make(option, "app-client-certificate", files));
+                all.shown.push(make(option, "app-client-certificate", files));
             }
+            ("proxy_protocol", values) => match values {
+                [version] if matches!(&*version.text, "v1" | "v2") => all.shown.push(make(option, "app-proxy", vec![version.clone()])),
+                _ => self.wrong(option.at(), "\"proxy_protocol\" needs v1 or v2", "Write proxy_protocol v2"),
+            },
+            ("local_address", [address]) => all.shown.extend(self.local(option, address)),
             ("versions", [_, ..]) if values.iter().all(|version| matches!(&*version.text, "1.1" | "2" | "h2c")) => {
                 all.is_h2c |= values.iter().any(|version| version.text == "h2c");
             }
             ("keepalive" | "keepalive_idle_conns" | "compression" | "write_timeout" | "max_conns_per_host", _) => {}
             _ => self.one_value(option, "\"transport http\"", all),
         }
+    }
+
+    /// The address of this machine that connections come from: `10.0.0.9`, `10.0.0.9:0` or `tcp/10.0.0.9`.
+    fn local(&mut self, option: &Line, at: &Word) -> Option<Line> {
+        let text = ["tcp/", "tcp4/", "tcp6/"].iter().find_map(|kind| at.text.strip_prefix(kind)).unwrap_or(&at.text);
+        let with_port = text.parse::<SocketAddr>().ok().filter(|address| address.port() == 0).map(|address| address.ip());
+        let Some(ip) = with_port.or_else(|| text.trim_matches(['[', ']']).parse().ok()) else {
+            let text = "\"local_address\" needs an address of this machine without a port";
+            self.wrong(at.at, text, "Write local_address 10.0.0.9");
+            return None;
+        };
+        Some(make(option, "app-from", vec![word(at, ip.to_string())]))
     }
 
     fn one_value(&mut self, option: &Line, of: &str, all: &mut Options) {

@@ -95,6 +95,7 @@ behind `check` asks in HTTP, so it is a mistake here.
 | --- | --- | --- |
 | `allow 10.0.0.0/8` | Only these addresses get in. `deny` keeps single ones out. | everybody |
 | `app-proxy v2` | Tells the application who the visitor is. | it sees jetgate |
+| `app-from 10.0.0.9` | Connections to the application come from this address of the machine. | the system chooses |
 | `listen 10.0.0.1:3306` | Takes only those who come to this address of the machine. | every address |
 | `timeout connect 5s` | So long may a server take before the next one gets the connection. | 5 seconds |
 | `idle 1h` | Ends a connection on which nothing has moved for so long. | 1 hour |
@@ -173,6 +174,7 @@ changes count for connections that come afterwards. After a restart, the old pro
 | `bind :1936 ssl crt /etc/ssl/live.pem` | `tls://live.example.com:1936`, and in it `certificate /etc/ssl/live.pem /etc/ssl/live.pem` |
 | `server a 10.0.0.5:3306 check inter 5s fall 3 rise 2` | `10.0.0.5:3306` in a group with `check every 5s fails 3 passes 2` |
 | `send-proxy-v2`, `send-proxy` | `app-proxy v2`, `app-proxy v1` |
+| `source 10.0.0.9` | `app-from 10.0.0.9` |
 | `timeout client 1h` and `timeout server 1h` | `idle 1h` |
 | `tcp-request connection reject if !{ src 10.0.0.0/8 }` | `allow 10.0.0.0/8` |
 | `option tcplog` | `log /var/log/jetgate/db.log` |

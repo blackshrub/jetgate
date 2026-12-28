@@ -1,7 +1,7 @@
 //! Connections that go on to an application, whatever is spoken in them. The name in their TLS greeting says to which one. With `tcp://`
 //! they go on as they came, with `tls://` jetgate takes the encryption off.
 use crate::{
-    application::{Busy, Refused},
+    application::{Busy, Connected, Contact, Refused},
     clock,
     exchange::fault::Fault,
     known::Visitor,
@@ -17,10 +17,7 @@ use crate::{
     socket::{Either, Socket, first_of},
     told::{self, Told},
 };
-use config::{
-    model::{ProxyProtocol, Stream},
-    value::Piece,
-};
+use config::{model::Stream, value::Piece};
 use std::{
     cell::Cell,
     io::{self, ErrorKind},
@@ -280,7 +277,7 @@ async fn send_on(
 }
 
 /// Connects to the server of an application whose turn it is, or to the next one if it does not answer.
-async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Socket, Busy)> {
+async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Connected, Busy)> {
     let group = &setup.groups[stream.app];
     let mut key = Vec::new();
     for piece in group.key().into_iter().flat_map(|text| &text.0) {
@@ -290,6 +287,8 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Sock
             _ => key.extend_from_slice(client.to_string().as_bytes()),
         }
     }
+    // What the application learns goes together with the first bytes of the visitor.
+    let contact = Contact { from: stream.app_from, ..Contact::default() };
     let mut tried = 0;
     for _ in 0..group.members().len() {
         let mut chosen = group.choose(&key, tried, None);
@@ -302,7 +301,7 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Sock
         let (number, busy) = chosen.ok()?;
         let member = &busy.0;
         let since = Instant::now();
-        match member.connect(stream.connect, None).await {
+        match member.connect(stream.connect, &contact).await {
             Ok(link) => {
                 member.health.has_answered();
                 member.took(200, since.elapsed());
@@ -343,7 +342,7 @@ async fn join(socket: &Socket, link: &Socket, stream: &Stream, told: &Told, came
     count(0, came.len() as u64);
     let mut head = Vec::new();
     if let Some(version) = stream.app_proxy {
-        told::write(told, if version == ProxyProtocol::V1 { 1 } else { 2 }, &mut head);
+        told::write(Some(told), version, &mut head);
     }
     // Nothing is on its way yet that could have failed.
     let _ = match (head.is_empty(), came.is_empty()) {

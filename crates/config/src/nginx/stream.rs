@@ -8,6 +8,7 @@ const READ: &[&str] = &[
     "allow",
     "deny",
     "listen",
+    "proxy_bind",
     "proxy_connect_timeout",
     "proxy_pass",
     "proxy_protocol",
@@ -492,6 +493,14 @@ impl Translator<'_> {
         if let Some((line, word_)) = said("proxy_protocol").filter(|(_, is)| is.text == "on") {
             common.push(make(line, "app-proxy", vec![word(word_, "v1")]));
         }
+        if let Some((line, address)) = said("proxy_bind") {
+            if address.text.contains('$') && line.words.len() == 2 {
+                let what = Fix::Line("proxy_bind 10.0.0.9;".to_owned());
+                self.wrong(address.at, "connections have no variables, so this has to be an address of this machine", what);
+            } else {
+                common.extend(self.bind(line));
+            }
+        }
         if let Some((line, time)) = said("proxy_connect_timeout") {
             common.push(make(line, "timeout", vec![word(time, "connect"), time.clone()]));
         }
@@ -693,6 +702,17 @@ mod tests {
             }",
         );
         assert_eq!(new, include_str!("../../tests/nginx-stream-tls.conf"));
+    }
+
+    #[test]
+    fn connections_go_out_from_a_fixed_address() {
+        let file = |bind: &str| format!("stream {{ server {{ listen 3306; proxy_bind {bind}; proxy_pass 10.0.0.5:3306; }} }}");
+        let (new, config) = good(&file("10.0.0.9"));
+        assert!(new.contains("    app-from 10.0.0.9\n"), "{new}");
+        assert_eq!(config.streams[0].app_from, Some([10, 0, 0, 9].into()));
+        assert_eq!(good(&file("off")).1.streams[0].app_from, None);
+        let problems = say(&file("$server_addr")).1.concat();
+        assert!(problems.contains("connections have no variables"), "{problems}");
     }
 
     #[test]

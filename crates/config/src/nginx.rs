@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    net::SocketAddr,
     path::{Path, PathBuf},
 };
 
@@ -658,7 +659,6 @@ const MISSING: &[(&str, &str)] = &[
 
 /// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
 const MISSING_THERE: &[(&str, &str)] = &[
-    ("bind", "the address that connections go out from cannot be chosen"),
     ("method", "the method of a request is not changed"),
     ("modifier1", "the server does not speak uWSGI yet"),
     ("modifier2", "the server does not speak uWSGI yet"),
@@ -1206,6 +1206,30 @@ impl<'a> Translator<'a> {
     }
 
     /// A line that has no translation: is it needed?
+    /// The address that connections to an application come from.
+    fn bind(&mut self, line: &Line) -> Option<Line> {
+        let first = line.words.get(1)?;
+        if let Some(more) = line.words.get(2) {
+            let text = "nginx uses the address of the visitor here, and the network has to lead each answer back to this machine. jetgate \
+                        goes out with addresses of its own";
+            let what = format!(
+                "Take \"{}\" out and name an address of this machine. The application learns who the visitor is from X-Forwarded-For.",
+                more.text
+            );
+            self.wrong(more.at, text, Fix::Do(what));
+            return None;
+        }
+        let port = first.text.parse::<SocketAddr>().map(|address| address.ip().to_string()).ok();
+        let port = port.or_else(|| first.text.rsplit_once(':').filter(|(_, port)| port.starts_with('$')).map(|(ip, _)| ip.to_owned()));
+        if let Some(ip) = port {
+            let text =
+                "with a port of its own, only one connection at a time can go to an application, so jetgate leaves the port to the system";
+            self.wrong(first.at, text, Fix::Line(format!("{} {ip};", line.name())));
+            return None;
+        }
+        Some(make(line, "app-from", vec![self.fill(first)]))
+    }
+
     fn other(&mut self, line: &Line) {
         let name = line.name();
         match fate(name) {
@@ -1969,6 +1993,7 @@ impl Translator<'_> {
                             }
                             out.push(make(line, "retry", words));
                         }
+                        "bind" => out.extend(self.bind(line)),
                         "connect_timeout" => out.push(make(line, "timeout", vec![own("connect"), first.clone()])),
                         "send_timeout" => out.push(make(line, "timeout", vec![own("app-send"), first.clone()])),
                         "read_timeout" => out.push(make(line, "timeout", vec![own("answer"), first.clone()])),
@@ -3966,6 +3991,27 @@ mod tests {
         assert_eq!([count("/"), count("/b/"), count("/c/"), count("/d/")], [[1, 2, 1], [0, 0, 1], [1, 0, 0], [1, 0, 1]]);
         let (_, problems, _) = say("server { proxy_cookie_flags one $flag; location / { proxy_pass http://127.0.0.1:1; } }");
         assert!(problems[0].contains("jetgate cannot choose the flags of a cookie with a variable"), "{problems:?}");
+    }
+
+    #[test]
+    fn connections_go_out_from_the_address_that_nginx_uses() {
+        let file = r"server { server_name x.test; proxy_bind 10.0.0.9; location / { proxy_pass http://127.0.0.1:1; }
+            location /b/ { proxy_pass http://127.0.0.1:2; proxy_bind $server_addr; }
+            location /c/ { proxy_pass http://127.0.0.1:3; proxy_bind off; }
+            location /d/ { grpc_pass grpc://127.0.0.1:4; grpc_bind ::1; }
+            location ~ \.php$ { fastcgi_pass 127.0.0.1:5; fastcgi_bind 127.0.0.2; } }";
+        let (new, checked) = good(file);
+        let from = |path: &str| checked.sites[0].find(path.as_bytes()).settings.app_from.clone();
+        let fixed = |path: &str| from(path).and_then(|text| text.as_fixed().map(str::to_owned));
+        assert_eq!(["/", "/d/", "/x.php"].map(fixed), ["10.0.0.9", "::1", "127.0.0.2"].map(|ip| Some(ip.to_owned())));
+        assert!(from("/c/").is_none() && new.contains("app-from {server.address}\n"), "{new}");
+        let problem = |line: &str| say(&format!("server {{ location / {{ proxy_pass http://127.0.0.1:1; {line} }} }}")).1.concat();
+        let visitor = problem("proxy_bind $remote_addr transparent;");
+        assert!(visitor.contains("nginx uses the address of the visitor here"), "{visitor}");
+        for address in ["[::1]:5000", "10.0.0.9:$x"] {
+            let problem = problem(&format!("proxy_bind {address};"));
+            assert!(problem.contains("only one connection at a time"), "{problem}");
+        }
     }
 
     #[test]

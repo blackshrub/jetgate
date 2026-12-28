@@ -651,6 +651,17 @@ impl<'s> Known<'s> {
         out
     }
 
+    /// The address of a machine that this text says, if it says one.
+    pub fn ip(&self, text: &Text) -> Option<IpAddr> {
+        let filled = self.filled(text);
+        Some(str::from_utf8(&filled).ok()?.parse::<IpAddr>().ok()?.to_canonical())
+    }
+
+    /// Between whom the connection of the visitor is, for an application that learns it with the PROXY protocol.
+    pub fn told(&self) -> Told {
+        Told { from: self.client, to: self.visitor.reached() }
+    }
+
     /// Fills in an address for a visitor or for an application. What comes out of the path is decoded, so its signs are escaped again:
     /// otherwise a question mark in the name of a file would begin a query.
     pub fn address(&self, text: &Text) -> Vec<u8> {

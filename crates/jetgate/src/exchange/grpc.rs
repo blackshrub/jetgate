@@ -90,12 +90,12 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
             return say(client, &mut plan.known, 505, None, ("text/plain", text)).await.map(|()| None);
         }
     };
-    let Some((group, secured)) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
-    let secured = secured.map(Rc::new);
+    let Some((group, contact)) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
+    let contact = Rc::new(contact);
     let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
     let text = complete(plan, app, false);
-    let fields = fields_of(&text, secured.is_some());
+    let fields = fields_of(&text, contact.secured.is_some());
     let given = |name: &[u8]| fields.iter().find(|field| field.0.eq_ignore_ascii_case(name)).map(|field| field.1);
     let is_call = given(b"content-type").is_some_and(|kind| kind.starts_with(b"application/grpc"));
     let started = here().now();
@@ -138,7 +138,7 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
         let since = plan.known.setup.counts().then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
         let marks = Marks::default();
-        let end = match grpc::call(&member, times.connect, secured.as_ref(), &fields, upload.is_absent) {
+        let end = match grpc::call(&member, times.connect, &contact, &fields, upload.is_absent) {
             Some(call) => {
                 let talk = talk(visitor, plan, app, (&busy, &call), &mut upload, &marks, (started, due));
                 Reused::new(talk).await?

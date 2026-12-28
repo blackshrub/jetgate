@@ -196,7 +196,7 @@ fn each_certificate_is_for_its_own_names() {
 fn what_would_change_something_is_a_problem_with_its_line() {
     let text = "defaults\nmode http\nfrontend web\nbind :80\nacl api path_beg /api\nuse_backend api if api\nhttp-request normalize-uri /b\n\
                 redirect scheme https if !{ ssl_fc }\ndefault_backend shop\n\
-                backend shop\nserver a 10.0.0.5:80 check slowstart 30s send-proxy\nserver b 10.0.0.6 weight 2\nstick on src\n\
+                backend shop\nserver a 10.0.0.5:80 check slowstart 30s send-proxy-v2-ssl\nserver b 10.0.0.6 weight 2\nstick on src\n\
                 frontend mail\nmode tcp\nbind :25\ndefault_backend shop\n\
                 frontend old\nbind :81\ndefault_backend gone\nlisten stats\nbind :8404\nstats enable\nbackend api\nserver a 10.0.0.7:80\ntimeout tunnel 1h\n";
     let said = file("problems", text);
@@ -208,7 +208,8 @@ fn what_would_change_something_is_a_problem_with_its_line() {
     );
     assert_eq!(said.notes, ["23: \"jetgate apps\" and the metrics say how the servers are, in place of these lines: stats"]);
     // Whoever knows better leaves a line or a whole part to HAProxy.
-    let mut skipped = text.replace("mode tcp\n", "").replace("server b 10.0.0.6 weight 2\n", "").replace(" slowstart 30s send-proxy", "");
+    let mut skipped =
+        text.replace("mode tcp\n", "").replace("server b 10.0.0.6 weight 2\n", "").replace(" slowstart 30s send-proxy-v2-ssl", "");
     for line in ["acl", "use_backend", "http-request", "redirect", "stick", "timeout", "frontend mail", "frontend old"] {
         skipped = skipped
             .replace(&format!("\n{line} "), &format!("\n# jetgate: skip\n{line} "))
@@ -972,5 +973,38 @@ fn servers_are_reached_as_before() {
     let off = off.replace("backend calls\n", "backend calls\nno option httpchk\n");
     assert_eq!(file("reached-off", &off).problems, [""; 0]);
     let mixed = text.replace("proto h2 check\n", "proto h2 check\nserver b 10.0.0.8:50051\n");
-    assert!(file("reached-mixed", &mixed).problems[0].ends_with("this one has other words about TLS or HTTP/2"));
+    assert!(file("reached-mixed", &mixed).problems[0].ends_with("this one has other words about that"));
+}
+
+#[test]
+fn servers_learn_who_comes_and_from_where() {
+    let head = "defaults\nmode http\nfrontend web\nbind :80\nuse_backend api if { path_beg /api }\ndefault_backend shop\n";
+    let text = format!(
+        "{head}backend shop\nsource 10.0.0.9\ndefault-server send-proxy-v2\nserver a 10.0.0.5:80 check check-send-proxy\nserver b 10.0.0.6:80\n\
+         backend api\nsource 10.0.0.8:0\nserver a 10.0.0.7:80 source 0.0.0.0\n"
+    );
+    let said = file("told", &text);
+    assert_eq!(said.problems, [""; 0], "{}", said.lines);
+    for line in ["app shop\n    app-from 10.0.0.9\n    app-proxy v2\n", "app-from off\n", "app-proxy off\n"] {
+        assert!(said.lines.contains(line), "{line}{}", said.lines);
+    }
+    let one = |name: &str, server: &str| {
+        file(name, &format!("{head}backend shop\n{server}\nbackend api\nserver a 10.0.0.7:80\n")).problems.concat()
+    };
+    let cases = [
+        ("told-port", "source 10.0.0.9:5000\nserver a 10.0.0.5:80", "8: with a port of its own, only one connection"),
+        ("told-visitor", "source 0.0.0.0 usesrc clientip\nserver a 10.0.0.5:80", "8: jetgate goes out with an address of this machine"),
+        ("told-card", "server a 10.0.0.5:80 source 10.0.0.9 interface eth1", "8: jetgate goes out with an address of this machine"),
+        ("told-tls", "server a 10.0.0.5:80 send-proxy-v2-ssl-cn", "8: jetgate says with the PROXY protocol who the visitor is"),
+        ("told-check", "server a 10.0.0.5:80 check check-send-proxy", "8: a check goes to a server in the same way as the requests"),
+        (
+            "told-mixed",
+            "server a 10.0.0.5:80 send-proxy\nserver b 10.0.0.6:80",
+            "9: the servers of a group are all reached in the same way",
+        ),
+    ];
+    for (name, server, problem) in cases {
+        let said = one(name, server);
+        assert!(said.starts_with(problem), "{name}: {said}");
+    }
 }

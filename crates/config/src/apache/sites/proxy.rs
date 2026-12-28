@@ -242,6 +242,9 @@ impl<'a> Sites<'a> {
                 };
                 beside.push(line(&["app-header", "Host", host.strip_suffix(":80").unwrap_or(host)]));
             }
+            if let Some(from) = [own, self.main].into_iter().find_map(|lines| last(lines, "proxysourceaddress")) {
+                beside.push(Line { words: vec![word(from, "app-from"), from.clone()], ..Line::default() });
+            }
             if target.is_tls {
                 self.certificates(way.line, own, target, about.keeps_host, &mut beside);
             }

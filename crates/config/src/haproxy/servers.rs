@@ -35,15 +35,19 @@ pub(super) struct Group {
     pub part: String,
     pub name: String,
     pub line: Line,
-    /// What stands in front of its name, and the lines about TLS.
+    /// What stands in front of its name, and the lines about the way to it.
     pub scheme: &'static str,
-    pub tls: Vec<Line>,
+    pub way: Vec<Line>,
 }
 
 /// One server, with what "default-server" says about it.
 struct Server<'a> {
     slow: Option<Word>,
     is_h2: bool,
+    /// The version of the PROXY protocol that it hears.
+    told: Option<(&'a Word, &'static str)>,
+    /// The address that connections to it come from.
+    from: Option<Word>,
     /// The certificate that jetgate shows to it.
     identity: Option<&'a Word>,
     line: &'a Line,
@@ -69,7 +73,9 @@ fn said(lines: &[Line]) -> Vec<&str> {
 
 impl<'a> Sites<'a> {
     pub fn group(&mut self, part: &Part<'a>, others: &[Group]) -> Group {
-        let (mut servers, mut usual) = (Vec::new(), Vec::<&'a Word>::new());
+        // This line has the words that a server can have, too.
+        let mut usual: Vec<&'a Word> = part.last("source").into_iter().flat_map(|line| &line.words).collect();
+        let mut servers = Vec::new();
         for line in part.lines() {
             match line.name() {
                 "default-server" => usual.extend(&line.words[1..]),
@@ -93,19 +99,19 @@ impl<'a> Sites<'a> {
             let what = "Write \"no option httpchk\" into this backend, and the check only connects.";
             self.wrong(line.at(), "a server for gRPC calls has no page that a check can ask for", what);
         }
-        let (mut scheme, mut tls) = ("", Vec::new());
+        let (mut scheme, mut way) = ("", Vec::new());
         for (number, server) in servers.iter().enumerate() {
             let own = self.way_to(server);
             if number == 0 {
-                (scheme, tls) = own;
-            } else if own.0 != scheme || said(&own.1) != said(&tls) {
-                let text = "the servers of a group are all reached in the same way, and this one has other words about TLS or HTTP/2";
+                (scheme, way) = own;
+            } else if own.0 != scheme || said(&own.1) != said(&way) {
+                let text = "the servers of a group are all reached in the same way, and this one has other words about that";
                 self.wrong(server.line.at(), text, "Write the same words behind each server, or give this one a backend of its own.");
             }
         }
         let name = own_name(part.name(), others);
         let line = make(head, "group", vec![word(head.words.get(1).unwrap_or(&head.words[0]), &name)]).with_block(block);
-        Group { part: part.name().to_owned(), name, line, scheme, tls }
+        Group { part: part.name().to_owned(), name, line, scheme, way }
     }
 
     fn server(&mut self, line: &'a Line, usual: &[&'a Word]) -> Option<Server<'a>> {
@@ -142,9 +148,11 @@ impl<'a> Sites<'a> {
             host: None,
             slow: None,
             is_h2: false,
+            told: None,
+            from: None,
             identity: None,
         };
-        let (mut proto, mut alpn) = (None, None);
+        let (mut proto, mut alpn, mut told_check) = (None, None, None);
         let mut words = usual.iter().copied().chain(own);
         while let Some(option) = words.next() {
             let value = if is_in(ALONE, &option.text) { None } else { words.next() };
@@ -173,14 +181,17 @@ impl<'a> Sites<'a> {
                 ("crt", _) => new.identity = value,
                 ("proto", Some(value)) if matches!(&*value.text, "h1" | "h2") => proto = (value.text == "h2").then_some(option),
                 ("alpn", Some(value)) if value.text == "h2" => alpn = Some(option),
-                ("send-proxy" | "send-proxy-v2" | "send-proxy-v2-ssl" | "send-proxy-v2-ssl-cn", _) => {
-                    let text = "a web application learns the address of the visitor from X-Forwarded-For, and not from the PROXY protocol";
-                    let what = format!(
-                        "Switch the PROXY protocol off in the application, let it read X-Forwarded-For, and take \"{}\" out.",
-                        option.text
-                    );
-                    self.wrong(option.at, text, what);
+                ("send-proxy", _) => new.told = Some((option, "v1")),
+                ("send-proxy-v2", _) => new.told = Some((option, "v2")),
+                ("no-send-proxy" | "no-send-proxy-v2", _) => new.told = None,
+                ("check-send-proxy", _) => told_check = Some(option),
+                ("no-check-send-proxy", _) => told_check = None,
+                ("send-proxy-v2-ssl" | "send-proxy-v2-ssl-cn", _) => {
+                    let text = "jetgate says with the PROXY protocol who the visitor is, and nothing about their TLS";
+                    self.wrong(option.at, text, "Write send-proxy-v2, and let the application read the rest from a header.");
                 }
+                ("source", _) => new.from = value.and_then(|value| self.source(value)),
+                ("interface" | "usesrc", Some(value)) => self.wrong_source(value),
                 ("alpn", Some(value)) if value.text.contains("http/1.1") => self.note(option.at, lists::CONNECTIONS, "alpn"),
                 ("alpn" | "proto" | "check-proto", _) => {
                     let what = format!("Let the application speak one of them, and take \"{}\" out.", option.text);
@@ -196,6 +207,10 @@ impl<'a> Sites<'a> {
                 (name, _) if is_in(FOR_FAILURES, name) => self.note(option.at, lists::FAILURES, name),
                 (name, _) => self.not_read(option.at, name, None),
             }
+        }
+        if let Some(option) = told_check.filter(|_| new.told.is_none()) {
+            let text = "a check goes to a server in the same way as the requests, so both hear the PROXY protocol, or none of them";
+            self.wrong(option.at, text, "Write send-proxy as well, or take this word out.");
         }
         // Without TLS nobody is asked about the protocol.
         if let Some(option) = proto.or(alpn.filter(|_| new.is_tls)) {
@@ -330,16 +345,42 @@ impl<'a> Sites<'a> {
 
     /// What stands in front of the name of a server, and the lines about its TLS.
     fn way_to(&mut self, server: &Server<'a>) -> (&'static str, Vec<Line>) {
+        let mut lines = Vec::new();
+        lines.extend(server.from.clone().map(|from| make(server.line, "app-from", vec![from])));
+        lines.extend(server.told.map(|(at, version)| make(server.line, "app-proxy", vec![word(at, version)])));
         if !server.is_tls {
-            return (if server.is_h2 { "grpc://" } else { "" }, Vec::new());
+            return (if server.is_h2 { "grpc://" } else { "" }, lines);
         }
-        let mut lines = vec![make(server.line, "app-certificate", self.trust(server))];
+        lines.push(make(server.line, "app-certificate", self.trust(server)));
         if let Some(file) = server.identity {
             let mut line = Certificate::new(file, &self.based("crt-base", &file.text)).line();
             line.words[0] = word(file, "app-client-certificate");
             lines.push(line);
         }
         (if server.is_h2 { "grpcs://" } else { "https://" }, lines)
+    }
+
+    /// The address of this machine that connections come from. Nothing means any.
+    fn source(&mut self, at: &Word) -> Option<Word> {
+        match address(&at.text) {
+            Address::Port(host, _) if matches!(&*host, "" | "*" | "0.0.0.0" | "::") => None,
+            Address::Port(host, port) if port.is_empty() || port == "0" => Some(word(at, host)),
+            _ => {
+                let text =
+                    "with a port of its own, only one connection at a time can go to a server, so jetgate leaves the port to the system";
+                self.wrong(at.at, text, "Name only an address of this machine, such as source 10.0.0.9");
+                None
+            }
+        }
+    }
+
+    fn wrong_source(&mut self, at: &Word) {
+        let text = "jetgate goes out with an address of this machine, and not with that of the visitor or of a network card";
+        self.wrong(
+            at.at,
+            text,
+            "Name only the address, such as source 10.0.0.9, and the server learns who the visitor is from X-Forwarded-For.",
+        );
     }
 
     /// How the certificate of a server is checked.

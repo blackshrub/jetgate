@@ -13,6 +13,7 @@ use std::{
     future::{Future, poll_fn},
     io::{self, ErrorKind},
     mem,
+    net::IpAddr,
     ops::Range,
     os::fd::{AsRawFd, IntoRawFd, RawFd},
     pin::{Pin, pin},
@@ -211,9 +212,13 @@ impl Socket {
         self.say_waiting();
     }
 
-    pub async fn connect(address: &Address) -> io::Result<Self> {
+    /// Connects to an address, from this one of the machine if it is given.
+    pub async fn connect(address: &Address, from: Option<IpAddr>) -> io::Result<Self> {
         let mut socket = Self::new(net::socket(address)?.into_raw_fd(), false);
         socket.over_tcp = address.family() != libc::AF_UNIX;
+        if let Some(from) = from.filter(|_| socket.over_tcp) {
+            net::come_from(&socket.descriptor, from, address)?;
+        }
         let copy = address.copy();
         let ask = Ask::Connect { socket: socket.descriptor, address: (&raw const *copy).cast(), length: address.raw().1 };
         here().ask(ask, Keep::Address(copy)).once().await?;
