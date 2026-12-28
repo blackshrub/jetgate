@@ -217,6 +217,7 @@ the server changes.
 3. **Switch.** jetgate uses the same files and ports, and its command line knows `-t`, `-T`, `-c`, `-g` and `-s reload`.
 4. **Return at any time.** The previous server starts again with its unchanged files.
 
+[Switching from nginx or Apache](docs/switching.md) explains each step and lists the directives.
 [`bench/compare`](bench/compare) requests the same pages from both servers and reports response times and differing answers.
 
 ## Project status

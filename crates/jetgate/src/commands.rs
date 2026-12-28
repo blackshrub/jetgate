@@ -44,7 +44,7 @@ const COMMANDS: &[(&str, &str, &str, Run)] = &[
         "[PATH] [--all] [--json]",
         "Says whether a configuration is right, and what to change if it is not.
 It does all that a start does, except opening ports, and changes nothing. The answer 0 means that jetgate starts with it.
-PATH is a file or a folder, in the language of jetgate, nginx or Angie.
+PATH is a file or a folder, in the language of jetgate, nginx, Angie, OpenResty or Apache.
 --all shortens nothing, and --json is for editors and scripts.",
         Now(check),
     ),
@@ -810,7 +810,7 @@ fn help(asked: &mut Asked) -> bool {
 }
 
 const START: &str = "jetgate [FILE|FOLDER]
-  Starts the server with this configuration. It may be one of nginx or Angie.
+  Starts the server with this configuration. It may be one of nginx, Angie, OpenResty or Apache.
   Without a name it is the one in /etc/jetgate, and a folder without a configuration is shown on http://localhost:8080.
 
 jetgate COMMAND";

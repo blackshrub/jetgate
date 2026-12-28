@@ -1,0 +1,109 @@
+# Switching from nginx or Apache
+
+jetgate reads the configuration files of nginx, Angie, OpenResty and Apache. Nothing has to be converted first, and the previous server
+can return at any time, because its files stay as they are.
+
+## Check the existing configuration
+
+```text
+$ jetgate check /etc/nginx/nginx.conf
+/etc/nginx/nginx.conf is valid: 2 sites in 3 files.
+
+  api.example.com, *  https  app 10.0.0.7:8080
+  shop.example.com    https  app shop
+
+Notes:
+  /etc/nginx/nginx.conf:8: the cache "shop" is in memory here, with 256MB
+  /etc/nginx/conf.d/shop.conf:9: "server" is not needed: visitors of port 80 are sent to HTTPS without it
+
+Not needed here, because the server does it by itself: events, http2, proxy_http_version, sendfile
+
+Start it with: jetgate /etc/nginx/nginx.conf
+```
+
+The command changes nothing. It lists every site that it finds and names each difference with file and line. A line that jetgate cannot
+follow is reported as a mistake and is never skipped, so a site cannot lose a rule without notice.
+
+| Previous server | Command |
+| --- | --- |
+| nginx | `jetgate check /etc/nginx/nginx.conf` |
+| Angie | `jetgate check /etc/angie/angie.conf` |
+| OpenResty | `jetgate check /usr/local/openresty/nginx/conf/nginx.conf` |
+| Apache on Debian and Ubuntu | `jetgate check /etc/apache2/apache2.conf` |
+| Apache on Red Hat, Rocky Linux and AlmaLinux | `jetgate check /etc/httpd/conf/httpd.conf` |
+
+## Change over
+
+1. Correct the lines that `jetgate check` reports as mistakes.
+2. Stop the previous server. Both use ports 80 and 443, so only one of them can run.
+3. Start jetgate with the same file: `jetgate /etc/nginx/nginx.conf`.
+4. If something is wrong, stop jetgate and start the previous server again.
+
+## Switch the firewall on
+
+With a configuration of nginx, the firewall starts in detection mode. It checks every request with the OWASP Core Rule Set, writes what it
+would reject to the log, and lets it pass. This way, a site cannot be interrupted by a rule on the day of the change.
+
+When the log shows only real attacks, add one line to the `http` block. From then on, the firewall rejects them:
+
+```nginx
+http {
+    modsecurity on;
+
+    server {
+        server_name shop.example.com;
+        location / { proxy_pass http://127.0.0.1:3000; }
+    }
+}
+```
+
+If a rule matches a request that belongs to an application, exclude it with [a rule file](firewall.md#custom-rules-and-exceptions).
+`modsecurity_rules_file` is read as well, and rules written in SecRule need no change.
+
+With a configuration of Apache, the firewall rejects from the first request. Try the forms, uploads and logins of a site after the change.
+
+## Directives of nginx
+
+Each page of this documentation names the directives that jetgate reads unchanged, and the points that differ.
+
+| Subject | Directives | Details |
+| --- | --- | --- |
+| Reverse proxy and load balancing | `proxy_pass`, `upstream`, `proxy_next_upstream`, `sub_filter` | [Applications](applications.md#migrating-from-nginx) |
+| PHP | `fastcgi_pass`, `fastcgi_param`, `fastcgi_cache` | [PHP](php.md#migrating-from-nginx) |
+| Cache | `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_purge` | [Cache](cache.md#migrating-from-nginx) |
+| Access | `allow`, `deny`, `auth_request`, `satisfy`, `secure_link` | [Access control](access.md#migrating-from-nginx) |
+| Compression | `gzip`, `gzip_types`, the lines of the Brotli and Zstandard modules | [Compression](compression.md#migrating-from-nginx) |
+| Headers | `add_header`, `expires`, `proxy_hide_header` | [Headers](headers.md#migrating-from-nginx) |
+| Error pages | `error_page`, `proxy_intercept_errors` | [Error pages](errors.md#migrating-from-nginx) |
+| Client addresses | `set_real_ip_from`, `real_ip_header`, `listen ... proxy_protocol` | [Client addresses](behind.md#migrating-from-nginx) |
+| Copies of requests | `mirror`, `mirror_request_body` | [Shadow Traffic](copy.md#migrating-from-nginx) |
+| Metrics | `stub_status`, Angie's `prometheus` and `api` | [Metrics](metrics.md#coming-from-nginx) |
+| TCP and TLS by server name | `stream`, `ssl_preread` | [TCP](tcp.md#coming-from-nginx) |
+| Signals and command line | `-t`, `-T`, `-c`, `-g`, `-s reload` | [Operation](running.md#migrating-from-nginx) |
+
+## Apache
+
+jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, expiry times, error pages and `.htaccess` files. The
+`.htaccess` files are read together with the configuration, so a change to one of them takes effect with `jetgate reload`.
+
+`RewriteRule`, `ProxyPass` and the handlers for PHP are not translated yet, except for a redirect to HTTPS. `jetgate check` reports each of
+them with file and line. In the language of jetgate, a site with an application and PHP needs four lines:
+
+```jetgate
+shop.example.com {
+  files /var/www/shop
+  php /run/php/php-fpm.sock
+  /api/* app 127.0.0.1:3000
+}
+```
+
+## Without a counterpart
+
+These functions do not exist in jetgate, and `jetgate check` reports every line that asks for one of them:
+
+- programs inside the server: Lua, JavaScript and Perl
+- server side includes, and changes to pictures and XML
+- memcached, SCGI and the uwsgi protocol. uWSGI is reached over HTTP with its option `--http-socket`
+- file changes over WebDAV
+- the country of an address
+- mail proxying

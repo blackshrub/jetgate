@@ -10,7 +10,7 @@ The `rules` line changes the firewall for all sites, for one site or for a path:
 
 ```jetgate
 rules on exceptions.conf   # the OWASP rules, followed by the file
-rules watch                # logs requests that would be refused, and permits them
+rules watch                # detection mode: logs requests that would be refused, and permits them
 rules own.conf             # only the rules of the file
 rules off
 ```
