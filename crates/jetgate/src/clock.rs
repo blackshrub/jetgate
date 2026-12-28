@@ -1,6 +1,12 @@
 //! What time it is, and how dates are written.
 use crate::runtime::here;
-use std::{cell::RefCell, io::Write, mem, time::Duration};
+use std::{
+    cell::RefCell,
+    io::Write,
+    mem,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Duration,
+};
 
 const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
 const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -174,6 +180,12 @@ pub fn local(iso: bool, out: &mut Vec<u8>) {
         }
         out.extend_from_slice(text);
     });
+}
+
+/// Whether nobody has asked with this mark in the current minute, for what need not be said more often.
+pub fn is_first_in_minute(mark: &AtomicU64) -> bool {
+    let (now, last) = (now() / 60_000 + 1, mark.load(Relaxed));
+    now != last && mark.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
 }
 
 #[cfg(test)]

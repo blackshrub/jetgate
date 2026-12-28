@@ -1,7 +1,8 @@
 # Connections that do not speak HTTP
 
 A database, a mail server or a TURN server does not speak HTTP. With `tcp://` or `tls://` in the head of a site, its connections go on to
-your application, whatever is spoken in them, and a name can share port 443 with your websites.
+your application, whatever is spoken in them, and a name can share port 443 with your websites. DNS and others that use UDP have
+[a page of their own](udp.md).
 
 | In the head of the site | What happens |
 | --- | --- |
@@ -212,5 +213,4 @@ websites. So there is no need to move the websites to another port and send them
 - a `map` that chooses by something else than the name, such as `$remote_addr`;
 - a second server on the port of one that chooses by a `map`. Write its names into the map;
 - `allow` and `deny` in a server with `listen ... proxy_protocol`. nginx compares them with the server in front, and jetgate with the
-  visitor;
-- UDP. jetgate sends TCP on.
+  visitor.

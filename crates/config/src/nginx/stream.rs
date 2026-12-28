@@ -12,6 +12,7 @@ const READ: &[&str] = &[
     "proxy_connect_timeout",
     "proxy_pass",
     "proxy_protocol",
+    "proxy_responses",
     "proxy_timeout",
     "server_name",
     "ssl_certificate",
@@ -31,7 +32,7 @@ const NOT_NEEDED: &[(&[&str], &str)] = &[
     (&["log_format"], "a log of connections has lines of its own form"),
     (&["preread_buffer_size", "preread_timeout"], "the greeting of TLS has a limit for its size and its time here"),
     (&["proxy_next_upstream", "proxy_next_upstream_timeout", "proxy_next_upstream_tries"], "a group tries its other addresses by itself"),
-    (&["proxy_requests", "proxy_responses"], "it is about UDP"),
+    (&["proxy_requests"], "a visitor keeps one way to the application until that is over"),
     (&["ssl_handshake_timeout"], "opening TLS has a time limit of its own here"),
 ];
 
@@ -68,6 +69,7 @@ const LISTEN: &[&str] = &[
     "multipath",
     "rcvbuf",
     "reuseport",
+    "udp",
     "setfib",
     "sndbuf",
     "so_keepalive",
@@ -104,6 +106,15 @@ fn join(all: &[Listen]) -> Vec<Listen> {
         }
     }
     joined
+}
+
+/// A line for connections as it stands in a site with `udp://`, if it says something about datagrams.
+fn for_datagrams(line: &Line) -> Option<Line> {
+    match line.name() {
+        "app-proxy" | "timeout" => None,
+        "idle" => Some(make(line, "timeout", vec![word(&line.words[1], "idle"), line.words[1].clone()])),
+        _ => Some(line.clone()),
+    }
 }
 
 fn has_port(address: &str) -> bool {
@@ -249,13 +260,13 @@ impl Translator<'_> {
         let mut listens: Vec<Listen> = Vec::new();
         for line in lines.iter().filter(|line| line.name() == "listen") {
             let Some(place) = line.words.get(1) else { continue };
-            if let Some(udp) = line.words.iter().find(|word| word.text == "udp") {
-                let fix = "Leave this server to nginx, and take it out of the file for jetgate.";
-                self.wrong(udp.at, "jetgate sends TCP on, and not UDP yet", Fix::Do(fix.to_owned()));
-                continue;
-            }
+            let is_udp = line.words[2..].iter().any(|word| word.text == "udp");
             for flag in &line.words[2..] {
                 let name = flag.text.split('=').next().unwrap_or_default();
+                if is_udp && matches!(name, "ssl" | "proxy_protocol") {
+                    let fix = format!("Take \"{name}\" out. Or take \"udp\" out, if this port is for TCP.");
+                    self.wrong(flag.at, format!("nginx does not take \"{name}\" together with \"udp\""), Fix::Do(fix));
+                }
                 if !LISTEN.contains(&name) {
                     let near = nearest(name, LISTEN.iter().copied()).unwrap_or_default();
                     self.wrong(flag.at, format!("nginx has nothing like \"{}\" for a port", flag.text), Fix::Here(near.to_owned()));
@@ -267,11 +278,14 @@ impl Translator<'_> {
                 self.wrong(place.at, "jetgate cannot open a range of ports with one line yet", fix);
                 continue;
             }
-            let Some(mut new) = Listen::read(line, false).filter(|_| port.parse::<u16>().is_ok_and(|port| port > 0)) else {
+            let mut bare = line.clone();
+            bare.words.retain(|word| word.text != "udp");
+            let Some(mut new) = Listen::read(&bare, false).filter(|_| port.parse::<u16>().is_ok_and(|port| port > 0)) else {
                 let text = format!("\"{}\" is not a port. Only an address may stand before it", place.text);
                 self.wrong(place.at, text, Fix::Here("3306".to_owned()));
                 continue;
             };
+            new.udp = is_udp;
             // nginx opens a port for IPv4 alone, and with `[::]` for IPv6 alone. A database must not become open to more than that.
             let is_six = place.text.starts_with("[::]:");
             let mut addresses = vec![new.address.take().unwrap_or_else(|| if is_six { "[::]" } else { "0.0.0.0" }.to_owned())];
@@ -318,6 +332,9 @@ impl Translator<'_> {
 
     /// A website on this port. Those of `http` are open for every address, unless they name one.
     fn website(&self, listen: &Listen) -> Option<At> {
+        if listen.udp {
+            return None;
+        }
         let is_wide = |listen: &Listen| matches!(listen.address.as_deref(), None | Some("0.0.0.0" | "[::]"));
         let is_beside =
             |other: &Listen| other.port == listen.port && (other.address == listen.address || is_wide(other) && is_wide(listen));
@@ -484,14 +501,20 @@ impl Translator<'_> {
                 return self.problems.push(see(at, text, fix, website));
             }
         }
-        let is_asked = server.listens.iter().any(|listen| listen.default && !listen.tls);
+        let is_asked = server.listens.iter().any(|listen| listen.default && !listen.tls && !listen.udp);
         if (has_map || shares) && is_asked && !level.is_on("ssl_preread") {
             let fix = Fix::Add("to the server".to_owned(), "    ssl_preread on;".to_owned());
             return self.wrong(line.at(), "names choose here where connections go, and nginx only reads them with \"ssl_preread on\"", fix);
         }
         let mut common = Vec::new();
         let said = |name: &str| level.one(name).and_then(|line| Some((line, line.words.get(1)?)));
+        let has_udp = server.listens.iter().any(|listen| listen.udp);
+        let answers = said("proxy_responses").filter(|_| has_udp).map(|(line, count)| make(line, "answers", vec![count.clone()]));
         if let Some((line, word_)) = said("proxy_protocol").filter(|(_, is)| is.text == "on") {
+            if has_udp {
+                let fix = "Take this line out, or give the port with \"udp\" a server of its own without it.";
+                self.wrong(line.at(), "jetgate cannot name the visitor to an application behind UDP yet", Fix::Do(fix.to_owned()));
+            }
             common.push(make(line, "app-proxy", vec![word(word_, "v1")]));
         }
         if let Some((line, address)) = said("proxy_bind") {
@@ -527,10 +550,11 @@ impl Translator<'_> {
         }
         self.stream_logs(&level, line, around.has_logs, &mut common);
         let written = out.len();
-        for (tls, way) in [false, true].iter().flat_map(|tls| ways.iter().map(move |way| (*tls, way))) {
-            // Where one server has the whole port, names only decide which certificate can be renewed.
-            let names = if tls || has_map || shares { &way.names[..] } else { &[] };
-            let mut listens: Vec<Listen> = server.listens.iter().filter(|listen| listen.tls == tls).cloned().collect();
+        for (scheme, way) in ["tcp", "tls", "udp"].iter().flat_map(|scheme| ways.iter().map(move |way| (*scheme, way))) {
+            let (tls, udp) = (scheme == "tls", scheme == "udp");
+            // Where one server has the whole port, names only decide which certificate can be renewed. Datagrams have none.
+            let names = if tls || (has_map || shares) && !udp { &way.names[..] } else { &[] };
+            let mut listens: Vec<Listen> = server.listens.iter().filter(|listen| (listen.tls, listen.udp) == (tls, udp)).cloned().collect();
             for listen in &mut listens {
                 (listen.default, listen.by_chance) = (listen.default && way.rest.is_some() && self.website(listen).is_none(), false);
             }
@@ -539,17 +563,17 @@ impl Translator<'_> {
             if listens.is_empty() {
                 continue;
             }
-            let scheme = if tls { "tls" } else { "tcp" };
             let is_open = listens.iter().all(|listen| listen.address.is_none() && !listen.proxy);
             let (mut heads, mut lines) = (Vec::new(), Vec::new());
-            // With lines of their own for the ports, one of them in the head is enough.
-            for listen in if is_open { &listens[..] } else { &listens[..1] } {
+            // With lines of their own for the ports, one of them in the head is enough. With udp://, their addresses stand there.
+            for listen in if is_open || udp { &listens[..] } else { &listens[..1] } {
                 heads.extend(names.iter().map(|name| word(name, format!("{scheme}://{}:{}", name.text, listen.port))));
                 if names.is_empty() || (is_open && listen.default) {
-                    heads.push(Word { at: way.rest.unwrap_or(here.at), ..word(here, format!("{scheme}://:{}", listen.port)) });
+                    let address = listen.address.as_deref().filter(|_| udp).unwrap_or_default();
+                    heads.push(Word { at: way.rest.unwrap_or(here.at), ..word(here, format!("{scheme}://{address}:{}", listen.port)) });
                 }
             }
-            for listen in listens.iter().filter(|_| !is_open) {
+            for listen in listens.iter().filter(|_| !is_open && !udp) {
                 let address =
                     listen.address.as_ref().map_or_else(|| listen.port.to_string(), |address| format!("{address}:{}", listen.port));
                 let mut words = vec![word(here, address)];
@@ -565,7 +589,14 @@ impl Translator<'_> {
                 continue;
             }
             lines.push(make(line, "app", vec![way.app.clone()]));
-            lines.extend(common.iter().cloned());
+            if udp {
+                lines.extend(answers.iter().cloned().chain(common.iter().filter_map(for_datagrams)));
+                // nginx keeps the way back open for ten minutes, and jetgate for one.
+                let is_long = said("proxy_timeout").is_none();
+                lines.extend(is_long.then(|| make(line, "timeout", vec![word(here, "idle"), word(here, "10m")])));
+            } else {
+                lines.extend(common.iter().cloned());
+            }
             let last = heads.len() - 1;
             heads.iter_mut().take(last).for_each(|head| head.comma = true);
             let first = if out.len() == written || !has_map { &line.remarks[..] } else { &[] };
@@ -576,8 +607,10 @@ impl Translator<'_> {
         }
         // Whoever comes over IPv6 asks for a name of this server, and gets a website that does not have it.
         let only_ipv4 = server.listens.iter().find(|listen| {
-            let has_ipv6 = |other: &Listen| other.port == listen.port && matches!(other.address.as_deref(), None | Some("[::]"));
-            listen.address.as_deref() == Some("0.0.0.0")
+            let has_ipv6 =
+                |other: &Listen| other.port == listen.port && !other.udp && matches!(other.address.as_deref(), None | Some("[::]"));
+            !listen.udp
+                && listen.address.as_deref() == Some("0.0.0.0")
                 && !server.listens.iter().any(has_ipv6)
                 && self.websites.iter().any(|(other, _)| has_ipv6(other))
         });

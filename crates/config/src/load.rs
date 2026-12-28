@@ -9,7 +9,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -372,7 +372,7 @@ impl Loader {
             loader.config.issuers.push(Issuer { url, email: None, account: None });
         }
         let (streams, sites): (Vec<&Line>, Vec<&Line>) =
-            sites.into_iter().partition(|line| line.words.iter().any(|word| opens(&word.text).is_some()));
+            sites.into_iter().partition(|line| line.words.iter().any(|word| sends_on(&word.text).is_some()));
         for line in &sites {
             loader.site(line, &around);
         }
@@ -394,17 +394,15 @@ impl Loader {
     }
 }
 
-/// Whether the connections to this name are sent on, and if so, whether jetgate opens their TLS.
-fn opens(name: &str) -> Option<bool> {
-    match &*name.split_once("://")?.0.to_ascii_lowercase() {
-        "tcp" => Some(false),
-        "tls" => Some(true),
-        _ => None,
-    }
+/// The scheme of a name in the head of a site that sends connections or datagrams on as they are.
+fn sends_on(name: &str) -> Option<&'static str> {
+    let (scheme, _) = name.split_once("://")?;
+    ["tcp", "tls", "udp"].into_iter().find(|known| scheme.eq_ignore_ascii_case(known))
 }
 
-/// The lines that hold in a site with `tcp://` or `tls://`.
-const STREAM: [&str; 11] = ["listen", "app", "app-from", "app-proxy", "allow", "deny", "timeout", "idle", "log", "tls", "certificate"];
+/// The lines that hold in a site with `tcp://`, `tls://` or `udp://`.
+const STREAM: [&str; 12] =
+    ["listen", "app", "app-from", "app-proxy", "answers", "allow", "deny", "timeout", "idle", "log", "tls", "certificate"];
 
 /// The words of a line between its commas.
 fn items(words: &[Word]) -> impl Iterator<Item = &[Word]> {
@@ -553,10 +551,12 @@ impl Loader {
         let at = line.at();
         let is_for_streams = |name: &str| LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Stream);
         if !self.passes_on && is_for_streams(name) {
-            let text = format!("\"{name}\" is only for sites with tcp:// or tls://, which send connections on as they are");
+            let sites = if name == "answers" { "udp://, which send datagrams on" } else { "tcp:// or tls://, which send connections on" };
+            let text = format!("\"{name}\" is only for sites with {sites} as they are");
             let time = line.words.get(1).filter(|word| time(&word.text).is_some()).map_or("60s", |word| &word.text);
             let fix = match name {
                 "idle" => Fix::Line(format!("timeout idle {time}")),
+                "answers" => Fix::Do("Take this line out. Every request of a website has one answer.".to_owned()),
                 _ => {
                     Fix::Do("Take this line out. The application of a website finds the visitor in the header X-Forwarded-For.".to_owned())
                 }
@@ -860,6 +860,11 @@ impl Loader {
             ("idle", _) => {
                 let own = as_written(&line.words, false);
                 let fix = Fix::Line(format!("tcp://turn.example.com {{\n    app 127.0.0.1:5349\n    {own}\n}}"));
+                self.wrong(line.at(), format!("\"{}\" says something about one site, so it belongs into its block", line.name()), fix);
+            }
+            ("answers", _) => {
+                let own = as_written(&line.words, false);
+                let fix = Fix::Line(format!("udp://:53 {{\n    app 127.0.0.1:53\n    {own}\n}}"));
                 self.wrong(line.at(), format!("\"{}\" says something about one site, so it belongs into its block", line.name()), fix);
             }
             _ if self.second(line, base, None) || self.setting(line, &mut base.settings) => {}
@@ -1318,7 +1323,7 @@ impl Loader {
             host.tls = Some(false);
             rest
         } else {
-            &text
+            text.strip_prefix("udp://").unwrap_or(&text)
         };
         let rest = rest.trim_end_matches('/');
         let (name, port) = match rest.rsplit_once(':') {
@@ -1649,7 +1654,7 @@ impl Loader {
 
     /// A name in the head of a site with `tcp://` or `tls://`. It is compared with the one in the greeting of TLS.
     fn greeted(&mut self, word: &Word) -> Option<Host> {
-        if opens(&word.text).is_none() {
+        if sends_on(&word.text).is_none() {
             let text = format!("\"{}\" is a website, and other names of this block send connections on as they are", word.text);
             self.wrong(word.at, text, Fix::Do("Give the website a block of its own. The two have different lines.".to_owned()));
             return None;
@@ -1676,16 +1681,60 @@ impl Loader {
         Some(host)
     }
 
-    /// Reads a site with `tcp://` or `tls://`. Nobody looks into its connections, so only a few lines hold there.
+    /// The addresses that a name in the head of a site with `udp://` opens.
+    fn datagram_ports(&mut self, word: &Word) -> Vec<SocketAddr> {
+        let bare = word.text.split_once("://").map_or("", |(_, bare)| bare);
+        if bare.is_empty() || bare.parse::<u16>().is_ok() {
+            let text = if bare.is_empty() { "a port has to follow here" } else { "a port has a colon before it" };
+            self.wrong(word.at, text, Fix::Here(format!("udp://:{}", if bare.is_empty() { "53" } else { bare })));
+            return Vec::new();
+        }
+        let Some(host) = self.host(word) else { return Vec::new() };
+        let ip = host.name.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>().ok();
+        if ip.is_none() && !host.name.is_empty() {
+            let text = "a datagram does not say which name was asked for, so all that come to a port go to one site";
+            let place = if host.name == "localhost" { "127.0.0.1" } else { "" };
+            self.wrong(word.at, text, Fix::Here(format!("udp://{place}:{}", host.port.unwrap_or(53))));
+            return Vec::new();
+        }
+        let every = [IpAddr::from([0; 4]), IpAddr::from([0u16; 8])];
+        let Some(port) = host.port else {
+            let right = ip.map_or("udp://:53".to_owned(), |ip| format!("udp://{}", SocketAddr::new(ip, 53)));
+            self.wrong(word.at, "a port has to stand behind the address", Fix::Here(right));
+            return Vec::new();
+        };
+        ip.as_ref().map_or(&every[..], std::slice::from_ref).iter().map(|ip| SocketAddr::new(*ip, port)).collect()
+    }
+
+    /// How long nothing may move before a connection ends, or the way back of a visitor's datagrams.
+    fn idle_time(&mut self, line: &Line, word: Option<&Word>) -> Option<Duration> {
+        let said = word.and_then(|word| time(&word.text)).filter(|time| !time.is_zero());
+        if said.is_some() || line.name() == "idle" {
+            return said.or_else(|| self.needs(line, word, "a time, such as 1h"));
+        }
+        let at = word.map_or(line.at(), |word| word.at);
+        self.wrong(at, "\"timeout idle\" needs a time, such as 10s", Fix::Line("timeout idle 10s".to_owned()));
+        None
+    }
+
+    /// Reads a site with `tcp://`, `tls://` or `udp://`. Nobody looks into what it sends on, so only a few lines hold there.
     fn stream(&mut self, line: &Line, base: &Base) {
         let before = self.problems.len();
-        let hosts: Vec<Host> = line.words.iter().filter_map(|word| self.greeted(word)).collect();
-        let has_tls = line.words.iter().any(|word| opens(&word.text) == Some(true));
+        let named = |scheme: &'static str| line.words.iter().filter(move |word| sends_on(&word.text) == Some(scheme));
+        let others = line.words.iter().filter(|word| sends_on(&word.text) != Some("udp"));
+        let hosts: Vec<Host> = others.filter_map(|word| self.greeted(word)).collect();
+        let ports: Vec<(At, Vec<SocketAddr>)> = named("udp").map(|word| (word.at, self.datagram_ports(word))).collect();
+        let (has_tls, has_udp) = (named("tls").next().is_some(), named("udp").next().is_some());
+        let only_udp = has_udp && !has_tls && named("tcp").next().is_none();
+        // Such a port is open to everybody, also when "listen" names an address for tcp://.
+        let is_open = named("udp").any(|word| word.text[6..].starts_with([':', '*']));
         let (mut draft, mut app, mut has_log) = (Draft::default(), None, false);
+        let (mut idle, mut answers) = (None, None);
         let mut stream = Stream {
             at: line.at(),
             names: Vec::new(),
             tls: None,
+            udp: None,
             app: 0,
             app_from: None,
             app_proxy: None,
@@ -1702,6 +1751,13 @@ impl Loader {
             let words = &own.words[1..];
             let first = words.first();
             match own.name() {
+                "listen" if only_udp || is_open => {
+                    let place = first.map_or("10.0.0.1:53", |word| &word.text);
+                    let colon = if place.bytes().all(|byte| byte.is_ascii_digit()) { ":" } else { "" };
+                    let rest = if only_udp { ", and take this line out" } else { "" };
+                    let fix = Fix::Do(format!("Write udp://{colon}{place} in the head{rest}."));
+                    self.wrong(own.at(), "with udp://, the address stands in the head of the site", fix);
+                }
                 "listen" | "tls" | "certificate" if !has_tls && self.wants_tls(own, line) => {}
                 "listen" => self.listen(own, &mut draft),
                 "tls" => self.tls(own, &mut draft),
@@ -1716,14 +1772,44 @@ impl Loader {
                     let fix = "Write all addresses behind one \"app\", with a comma between them.";
                     self.wrong(own.at(), text, Fix::Do(fix.to_owned()));
                 }
-                "app" => app = self.passed_to(own),
+                "app" => {
+                    app = self.passed_to(own);
+                    let has_socket =
+                        |group: usize| self.config.groups[group].members.iter().any(|member| matches!(member.address, Address::Unix(_)));
+                    if has_udp && app.is_some_and(has_socket) {
+                        let fix = "Write an address with a port behind \"app\", such as 127.0.0.1:53.";
+                        self.wrong(
+                            own.at(),
+                            "udp:// sends datagrams to addresses with a port, and not to a socket",
+                            Fix::Do(fix.to_owned()),
+                        );
+                    }
+                }
                 "allow" | "deny" => self.access(own, own.name() == "allow", &mut stream.access),
                 "app-from" => stream.app_from = self.own_address(own).and_then(|text| text.as_fixed()?.parse().ok()),
+                "app-proxy" if has_udp => {
+                    let fix = match only_udp {
+                        true => "Take this line out. A log of this site names the visitors.",
+                        false => "Give udp:// a block of its own, without this line.",
+                    };
+                    self.wrong(own.at(), "\"app-proxy\" does not work with udp:// yet", Fix::Do(fix.to_owned()));
+                }
                 "app-proxy" => stream.app_proxy = self.proxy_version(own),
-                "idle" => match first.and_then(|word| time(&word.text)).filter(|time| !time.is_zero()) {
-                    Some(time) => stream.idle = time,
-                    None => self.needs(own, first, "a time, such as 1h").unwrap_or_default(),
+                "answers" if !has_udp => {
+                    let fix = "Take this line out. A connection is over when one of its sides ends it.";
+                    self.wrong(own.at(), "\"answers\" counts datagrams, and only sites with udp:// have them", Fix::Do(fix.to_owned()));
+                }
+                "answers" => match first.and_then(|word| word.text.parse().ok()) {
+                    Some(count) => answers = Some(count),
+                    None => self.needs(own, first, "a number, such as 1").unwrap_or_default(),
                 },
+                "idle" => idle = self.idle_time(own, first).or(idle),
+                "timeout" if has_udp && first.is_some_and(|word| word.text == "idle") => idle = self.idle_time(own, words.get(1)).or(idle),
+                "timeout" if only_udp && first.is_some_and(|word| word.text == "connect") => {
+                    let text = "\"timeout connect\" is about connections, and with udp:// there are none";
+                    let fix = "Take this line out. How long the application has for an answer is said with \"timeout idle 10s\".";
+                    self.wrong(own.at(), text, Fix::Do(fix.to_owned()));
+                }
                 "timeout" if first.is_some_and(|word| word.text == "connect") => stream.connect = self.time_of(own, words.get(1)),
                 "log" => {
                     has_log = true;
@@ -1741,18 +1827,23 @@ impl Loader {
             }
         }
         if app.is_none() && self.problems.len() == before {
-            let fix = Fix::Add("to the site".to_owned(), "    app 127.0.0.1:5349".to_owned());
-            self.wrong(line.at(), "nobody knows where the connections of this site go", fix);
+            let (what, port) = if only_udp { ("datagrams", 53) } else { ("connections", 5349) };
+            let fix = Fix::Add("to the site".to_owned(), format!("    app 127.0.0.1:{port}"));
+            self.wrong(line.at(), format!("nobody knows where the {what} of this site go"), fix);
         }
         if !has_log && !base.settings.logs.is_empty() {
-            let text = "the log above the sites has a line for every request, and there are none with tcp:// or tls://. Give this site a log \
-                        of its own if you want one";
+            let schemes = if only_udp { "udp://" } else { "tcp:// or tls://" };
+            let text = format!(
+                "the log above the sites has a line for every request, and there are none with {schemes}. Give this site a log of its own if \
+                 you want one"
+            );
             self.notes.push(Problem::note(line.at(), text));
         }
         match stream.access.is_empty() {
             true => stream.access = base.settings.access.clone(),
             false => close(&mut stream.access),
         }
+        stream.idle = idle.unwrap_or(stream.idle);
         // A block may have both kinds of names, such as the port of an application with TLS and the one without.
         for tls in [false, true] {
             let own: Vec<&Host> = hosts.iter().filter(|host| host.tls == Some(tls)).collect();
@@ -1762,8 +1853,17 @@ impl Loader {
                 self.automatic(line, &own, star, &mut draft);
             }
             self.open_streams(&own, tls, &draft, self.config.streams.len());
-            let names = line.words.iter().filter(|word| opens(&word.text) == Some(tls)).map(|word| word.text.clone()).collect();
+            let names = named(if tls { "tls" } else { "tcp" }).map(|word| word.text.clone()).collect();
             self.config.streams.push(Stream { names, app, tls: tls.then(|| draft.tls.clone()), ..stream.clone() });
+        }
+        if let Some(app) = app.filter(|_| has_udp) {
+            let number = self.config.streams.len();
+            for (at, addresses) in &ports {
+                self.open_datagrams(*at, addresses, number);
+            }
+            let names = named("udp").map(|word| word.text.clone()).collect();
+            let idle = idle.unwrap_or(Duration::from_secs(60));
+            self.config.streams.push(Stream { names, app, idle, udp: Some(Datagrams { answers }), ..stream });
         }
         self.passes_on = false;
     }
@@ -1772,8 +1872,13 @@ impl Loader {
     fn wants_tls(&mut self, line: &Line, title: &Line) -> bool {
         let word = line.words.iter().find(|word| matches!(&*word.text, "tls" | "certificate"));
         let Some(word) = word else { return false };
+        let Some(tcp) = title.words.iter().find(|word| sends_on(&word.text) == Some("tcp")) else {
+            let text = "with udp:// the datagrams go on as they came, so the application has the certificate";
+            self.wrong(word.at, text, Fix::Do(format!("Take \"{}\" out.", word.text)));
+            return true;
+        };
         let text = "with tcp:// the connections go on as they came, so the application opens TLS and has the certificate";
-        let head = title.name().replacen("tcp", "tls", 1);
+        let head = tcp.text.replacen("tcp", "tls", 1);
         let fix = format!("Take \"{}\" out. Or write {head} in the head of the site, and jetgate opens TLS.", word.text);
         self.wrong(word.at, text, Fix::Do(fix));
         true
@@ -1839,6 +1944,9 @@ impl Loader {
         }
         let missing = match name {
             "limit" => Some("Take this line out. Who may come at all is said with \"allow\" and \"deny\"."),
+            "tls-ciphers" | "client-certificates" if scheme == "udp" => {
+                Some("Take this line out. With udp://, encryption is up to the application.")
+            }
             "tls-ciphers" | "client-certificates" => {
                 Some("Take this line out. Or write tcp:// in the head, and let the application open TLS and see to this.")
             }
@@ -1851,6 +1959,7 @@ impl Loader {
         let what = line.words.get(1).map_or("", |word| &word.text);
         let time = line.words.get(2).filter(|word| time(&word.text).is_some()).map_or("1h", |word| &word.text);
         let fix = match (name, what) {
+            _ if scheme == "udp" => Fix::Do("Take this line out.".to_owned()),
             ("timeout", "idle") => Fix::Line(format!("idle {time}")),
             ("app-header", _) => Fix::Line("app-proxy v2".to_owned()),
             _ => {
@@ -1863,7 +1972,37 @@ impl Loader {
             "timeout" => format!("\"timeout {what}\" needs"),
             _ => format!("\"{name}\" needs"),
         };
-        self.wrong(at, format!("{shown} HTTP, and with {scheme}:// nobody looks into the connections"), fix);
+        let inside = if scheme == "udp" { "datagrams" } else { "connections" };
+        self.wrong(at, format!("{shown} HTTP, and with {scheme}:// nobody looks into the {inside}"), fix);
+    }
+
+    /// Opens ports for datagrams. HTTP/3 comes in datagrams too, so a website may have the port already.
+    fn open_datagrams(&mut self, at: At, addresses: &[SocketAddr], stream: usize) {
+        for &address in addresses {
+            let (same, port) = (Address::Ip(address.ip(), address.port()), address.port());
+            let websites = self.config.listeners.iter().filter(|listener| listener.address == same && listener.tls && !listener.proxy);
+            let mut sites = websites.flat_map(|listener| listener.hosts.all()).map(|target| &self.config.sites[target.site]);
+            let website = sites.find(|site| site.tls.http3).map(|site| site.at);
+            let taken = self.config.datagrams.iter().find(|other| other.address == address).map(|other| other.stream);
+            let (text, fix, see) = match (website, taken) {
+                (Some(see), _) => {
+                    let fix = "Give this site another port. Or write \"http3 off\" in each website on this port, and their visitors come with \
+                               HTTP/2.";
+                    (format!("the websites on port {port} use it for HTTP/3, which comes in datagrams too"), fix, see)
+                }
+                (None, Some(other)) if other != stream => {
+                    let fix = "Write the addresses of both behind one \"app\", or give this one another port.";
+                    (format!("another site gets all datagrams on port {port} already"), fix, self.config.streams[other].at)
+                }
+                (None, Some(_)) => continue,
+                (None, None) => {
+                    self.config.datagrams.push(DatagramPort { address, stream });
+                    continue;
+                }
+            };
+            self.problems.push(Problem { see: Some(see), ..Problem::new(at, text, Fix::Do(fix.to_owned())) });
+            return;
+        }
     }
 
     /// Tells the ports which connections go on to a site. Their websites are known by now.
@@ -4514,6 +4653,7 @@ mod tests {
             let mut sources = crate::tree::Sources::default();
             let whole = match place {
                 Place::Top => format!("{text} nonsense\nexample.com files /var/www"),
+                Place::Stream if text.starts_with("answers") => format!("udp://:53 {{\napp 1\n{text} nonsense\n}}"),
                 Place::Stream => format!("tcp://example.com {{\napp 1\n{text} nonsense\n}}"),
                 _ => format!("example.com {{\nfiles /var/www\n{text} nonsense\n}}"),
             };
@@ -4594,6 +4734,7 @@ mod tests {
             let whole = match place {
                 // This one stands above the sites, although other lines with this word may stand in them.
                 _ if place == Place::Top || text.starts_with("rules update") => format!("{text}\nexample.com files /var/www"),
+                Place::Stream if text.starts_with("answers") => format!("udp://:53 {{\napp 1\n{text}\n}}"),
                 Place::Stream => format!("tcp://example.com {{\napp 1\n{text}\n}}"),
                 _ if text.starts_with("files") || text.starts_with("app grpc") => format!("example.com {{\n{text}\n}}"),
                 _ if text.starts_with("else") => {

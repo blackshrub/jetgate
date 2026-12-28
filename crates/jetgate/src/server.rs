@@ -15,7 +15,7 @@ use crate::{
     secure::{Port, Secure},
     setup::{Live, Setup},
     socket::Socket,
-    tcp, told,
+    tcp, told, udp,
 };
 use protocols::http3::{Arrival, Home};
 use std::{
@@ -115,6 +115,7 @@ pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Opti
 
 /// Lets visitors in who come from now on.
 fn listen(ears: Vec<Ear>) {
+    read_datagrams();
     for Ear { door, place, connections, datagrams, ways } in ears {
         if let Some(socket) = connections {
             here().spawn(look_again(Arc::downgrade(&socket), door));
@@ -130,6 +131,13 @@ fn listen(ears: Vec<Ear>) {
 fn look_after_applications() {
     if let Some((setup, number, workers)) = with_worker(|worker| (worker.setup.clone(), worker.number, worker.shared.loads.len())) {
         check::start(&setup, number, workers);
+    }
+}
+
+/// Reads at the ports for UDP services, for the configuration that holds now.
+fn read_datagrams() {
+    if let Some((setup, number, workers)) = with_worker(|worker| (worker.setup.clone(), worker.number, worker.shared.loads.len())) {
+        udp::follow(&setup, number, workers);
     }
 }
 
@@ -332,6 +340,7 @@ fn leave(ways: Vec<(usize, usize, Arc<OwnedFd>)>) {
             endpoint.leave(way.map(|(_, _, way)| way.clone()));
         }
     });
+    read_datagrams();
     here().wake_all();
 }
 
@@ -404,6 +413,13 @@ impl Drop for Counted {
 }
 
 impl Worker {
+    /// One more client is served here, without another worker having a say in it.
+    fn count(&self) -> Counted {
+        let load = &self.shared.loads[self.number];
+        load.clients.fetch_add(1, Relaxed);
+        Counted(load)
+    }
+
     /// Chooses who serves a new client. The kernel spreads few connections unevenly, and the slowest answers come from the worker
     /// with the most.
     fn place(&self, descriptor: RawFd, door: usize) {
@@ -510,18 +526,22 @@ pub struct Guest {
     _counted: Counted,
 }
 
+/// Counts a client of a UDP service.
+pub fn count() -> Option<Counted> {
+    with_worker(Worker::count)
+}
+
 /// Lets somebody in who speaks HTTP/3. Such clients stay with the worker that got their first datagram.
 pub fn guest(door: usize, arrival: Arrival) -> Guest {
     let found = with_worker(|worker| {
-        let (load, live) = (&worker.shared.loads[worker.number], &worker.setup.live);
-        load.clients.fetch_add(1, Relaxed);
+        let live = &worker.setup.live;
         let known = live.door_at(door);
         let mut server = known.and_then(|door| door.address).unwrap_or(arrival.from);
         arrival.to.into_iter().for_each(|ip| server.set_ip(ip));
         let port = known.and_then(|door| live.ports.at(door.listener));
         let secure = port.map(|port| Box::new(Secure::with_quic(arrival.handshake, port)));
         secure.iter().for_each(|secure| worker.handshakes.borrow_mut().add(secure));
-        Guest { visitor: Rc::new(worker.visitor(door, arrival.from, server, secure)), _counted: Counted(load) }
+        Guest { visitor: Rc::new(worker.visitor(door, arrival.from, server, secure)), _counted: worker.count() }
     });
     found.expect("only a worker has visitors")
 }

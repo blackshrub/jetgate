@@ -780,6 +780,8 @@ struct Listen {
     /// None for every address of the machine.
     address: Option<String>,
     port: u16,
+    /// It gets datagrams.
+    udp: bool,
     tls: bool,
     proxy: bool,
     default: bool,
@@ -803,11 +805,11 @@ impl Listen {
         };
         let address = Some(address.to_owned()).filter(|address| !matches!(&**address, "*" | "0.0.0.0" | "[::]"));
         let default = has("default_server") || has("default");
-        Some(Self { address, port, tls: has("ssl") || all_tls, proxy: has("proxy_protocol"), default, by_chance: false })
+        Some(Self { address, port, udp: false, tls: has("ssl") || all_tls, proxy: has("proxy_protocol"), default, by_chance: false })
     }
 
     fn is_same_port(&self, other: &Self) -> bool {
-        (&self.address, self.port) == (&other.address, other.port)
+        (&self.address, self.port, self.udp) == (&other.address, other.port, other.udp)
     }
 
     fn is(&self, port: u16, tls: bool) -> bool {
@@ -3124,7 +3126,7 @@ impl Translator<'_> {
                 }
             }
             if !said {
-                listens.push(Listen { address: None, port: 80, tls: all_tls, proxy: false, default: false, by_chance: false });
+                listens.push(Listen { udp: false, address: None, port: 80, tls: all_tls, proxy: false, default: false, by_chance: false });
             }
             let mut names = Vec::new();
             for word in lines.iter().filter(|line| line.name() == "server_name").flat_map(|line| &line.words[1..]) {

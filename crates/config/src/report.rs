@@ -460,6 +460,12 @@ fn stream_row(config: &Config, number: usize, stream: &crate::model::Stream) -> 
             ports.push(port);
         }
     }
+    for port in config.datagrams.iter().filter(|port| port.stream == number) {
+        let port = format!("udp:{}", port.address.port());
+        if !ports.contains(&port) {
+            ports.push(port);
+        }
+    }
     [shown(&stream.names), ports.join(" "), goes_on(config, stream)]
 }
 

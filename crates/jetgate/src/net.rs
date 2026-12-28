@@ -263,19 +263,44 @@ pub fn one_more_listener(address: SocketAddr) -> io::Result<OwnedFd> {
 pub fn datagrams(address: SocketAddr, count: usize, is_ours: bool) -> io::Result<Vec<OwnedFd>> {
     if !is_ours {
         // As with the listeners, nobody else may have the port.
-        drop(datagram_socket(address, false)?);
+        drop(datagram_socket(address, false, true)?);
     }
-    let sockets = (0..count).map(|_| datagram_socket(address, true)).collect::<io::Result<Vec<_>>>()?;
+    let sockets = (0..count).map(|_| datagram_socket(address, true, true)).collect::<io::Result<Vec<_>>>()?;
     if count > 1 {
         steer(&sockets[0], count as u32)?;
     }
     Ok(sockets)
 }
 
+/// The same for all that is not QUIC: the kernel finds the worker by the address of the client.
+pub fn plain_datagrams(address: SocketAddr, count: usize) -> io::Result<Vec<OwnedFd>> {
+    drop(datagram_socket(address, false, false)?);
+    (0..count).map(|_| one_more_plain(address)).collect()
+}
+
+/// One of those, also at an address that has some.
+pub fn one_more_plain(address: SocketAddr) -> io::Result<OwnedFd> {
+    datagram_socket(address, true, false)
+}
+
+/// A socket for the datagrams of one client, which all go to this address.
+pub fn link(address: &Address, from: Option<IpAddr>) -> io::Result<OwnedFd> {
+    let socket = open(address.family(), libc::SOCK_DGRAM)?;
+    if let Some(from) = from {
+        come_from(&socket, from, address)?;
+    }
+    let _ = set(&socket, libc::SOL_UDP, libc::UDP_GRO, 1);
+    widen(&socket);
+    let (address, length) = address.raw();
+    // SAFETY: the address is as long as it is said to be.
+    checked(unsafe { libc::connect(socket.as_raw_fd(), address, length) })?;
+    Ok(socket)
+}
+
 /// Opens more of them at an address that has some, so that there are this many. Each connection stays where it is: the places of those
 /// from before do not change, and the kernel finds them by the same numbers.
 pub fn more_datagrams(address: SocketAddr, before: usize, count: usize) -> io::Result<Vec<OwnedFd>> {
-    let more = (before..count).map(|_| datagram_socket(address, true)).collect::<io::Result<Vec<_>>>()?;
+    let more = (before..count).map(|_| datagram_socket(address, true, true)).collect::<io::Result<Vec<_>>>()?;
     more.first().map_or(Ok(()), |one| steer(one, count as u32))?;
     Ok(more)
 }
@@ -298,29 +323,33 @@ pub fn way() -> io::Result<(OwnedFd, OwnedFd)> {
     Ok((one, other))
 }
 
-fn datagram_socket(address: SocketAddr, is_shared: bool) -> io::Result<OwnedFd> {
+fn datagram_socket(address: SocketAddr, is_shared: bool, is_quic: bool) -> io::Result<OwnedFd> {
     let raw = Address::from(address);
     let socket = open(raw.family(), libc::SOCK_DGRAM)?;
     set(&socket, libc::SOL_SOCKET, libc::SO_REUSEPORT, is_shared.into())?;
-    // Paths that cannot take a datagram should lose it: QUIC finds out by itself how long one may be, and marks all it sends.
     let is_any = address.ip().is_unspecified();
     let options: &[(i32, i32, i32)] = if address.is_ipv4() {
+        &[(libc::IPPROTO_IP, libc::IP_PKTINFO, is_any as i32)]
+    } else {
+        &[(libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1), (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, is_any as i32)]
+    };
+    // Paths that cannot take a datagram should lose it: QUIC finds out by itself how long one may be, and marks all it sends.
+    let of_quic: &[(i32, i32, i32)] = if !is_quic {
+        &[]
+    } else if address.is_ipv4() {
         &[
             (libc::IPPROTO_IP, libc::IP_MTU_DISCOVER, libc::IP_PMTUDISC_PROBE),
             (libc::IPPROTO_IP, libc::IP_TOS, datagram::USUAL_MARK as i32),
             (libc::IPPROTO_IP, libc::IP_RECVTOS, 1),
-            (libc::IPPROTO_IP, libc::IP_PKTINFO, is_any as i32),
         ]
     } else {
         &[
-            (libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, 1),
             (libc::IPPROTO_IPV6, libc::IPV6_MTU_DISCOVER, libc::IPV6_PMTUDISC_PROBE),
             (libc::IPPROTO_IPV6, libc::IPV6_TCLASS, datagram::USUAL_MARK as i32),
             (libc::IPPROTO_IPV6, libc::IPV6_RECVTCLASS, 1),
-            (libc::IPPROTO_IPV6, libc::IPV6_RECVPKTINFO, is_any as i32),
         ]
     };
-    options.iter().try_for_each(|&(level, name, value)| set(&socket, level, name, value))?;
+    options.iter().chain(of_quic).try_for_each(|&(level, name, value)| set(&socket, level, name, value))?;
     // Saves work where the kernel can do it.
     let _ = set(&socket, libc::SOL_UDP, libc::UDP_GRO, 1);
     widen(&socket);

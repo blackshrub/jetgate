@@ -50,6 +50,8 @@ pub(super) struct Heir {
     /// Those who want to know how it goes, and what they hear once commands find it.
     calls: Vec<Call>,
     news: String,
+    /// It takes over the ports for UDP services.
+    knows_udp: bool,
     /// The logs were moved away while it started, and it may have opened the old ones.
     pub has_to_reopen: bool,
     /// How many visitors it knows to be left here.
@@ -119,6 +121,7 @@ impl Keeper {
                     said: Some(said),
                     calls: call.into_iter().collect(),
                     news: String::new(),
+                    knows_udp: false,
                     has_to_reopen: false,
                     told: 0,
                     told_busy: BTreeMap::new(),
@@ -171,6 +174,7 @@ impl Keeper {
         let Some(heir) = &mut self.heir else { return };
         let (word, rest) = message.text.split_once(' ').unwrap_or((&message.text, ""));
         match (word, heir.stage) {
+            ("udp", Stage::Starting) => heir.knows_udp = true,
             ("hello", Stage::Starting) => {
                 let (language, version) = rest.split_once(' ').unwrap_or_default();
                 heir.version = version.to_owned();
@@ -179,7 +183,7 @@ impl Keeper {
                     let cure = "End this one with \"jetgate stop\", and start the new one.";
                     return self.lose_heir(Some(format!("jetgate {version} cannot take over from jetgate {own}. {cure}\n")));
                 }
-                if let Err(e) = Gift::send(&heir.line, self.shared, &mut self.doors, &self.older) {
+                if let Err(e) = Gift::send(&heir.line, self.shared, &mut self.doors, &self.older, heir.knows_udp) {
                     self.lose_heir(Some(format!("The open ports cannot be handed over: {e}.\n")));
                 }
             }
@@ -188,8 +192,7 @@ impl Keeper {
                 self.moving = message.sockets.into_iter().next().and_then(|way| Moving::begin(&self.live, way));
             }
             ("ready", Stage::Starting) => {
-                let taken: Vec<_> = rest.split(' ').filter_map(|number| number.parse().ok()).collect();
-                self.hand_over(&taken, rest.split(' ').any(|word| word == "locks"));
+                self.hand_over(&rest.split(' ').collect::<Vec<_>>());
             }
             ("well", Stage::Trying) => self.let_go(),
             // It hears commands from now on, or another one has taken over from it.
@@ -215,11 +218,14 @@ impl Keeper {
         }
     }
 
-    /// From now on, everybody goes to the new server. It looks after the datagrams of the doors in `taken` too.
-    fn hand_over(&mut self, taken: &[usize], knows_locks: bool) {
+    /// From now on, everybody goes to the new server. It says which doors it looks after for datagrams too, by their numbers, which ports
+    /// it has for UDP services, and whether it knows `locks`.
+    fn hand_over(&mut self, words: &[&str]) {
         let Some(heir) = &mut self.heir else { return };
         (heir.stage, heir.since) = (Stage::Trying, Instant::now());
-        self.shared.leave(self.doors.ways(taken, self.shared.loads.len()));
+        self.doors.close_ports(&self.live, |address| words.contains(&&*format!("udp://{address}")));
+        let taken: Vec<_> = words.iter().filter_map(|number| number.parse().ok()).collect();
+        self.shared.leave(self.doors.ways(&taken, self.shared.loads.len()));
         let due = self.live.config.finish.map(|limit| Instant::now() + limit);
         self.ending = Some(Ending { due, is_soon: false, is_leaving: true, calls: Vec::new() });
         self.certificates.iter().chain(&self.issuers).chain(&self.rules).for_each(certificates::Running::stop);
@@ -228,7 +234,7 @@ impl Keeper {
         // Commands and scripts find the new one from now on.
         (self.control, self.pid_file) = (None, None);
         // Whoever works on a file of a drive finds it locked there as well, with the first request.
-        if knows_locks {
+        if words.contains(&"locks") {
             drive::tell_locks(|text| heir.line.say(text).is_ok());
         }
         // If it has gone in the meantime, this one hears that next, and goes on.
@@ -299,6 +305,9 @@ impl Keeper {
             self.live.stores.iter().for_each(|store| _ = store.purge_all());
         }
         depot::go_on(&self.live, true);
+        if let Err(why) = self.doors.open_ports(&self.live, self.shared.loads.len()) {
+            say::error!("{why}");
+        }
         self.shared.come_back(self.doors.ears(self.shared.loads.len()));
         self.certificates = certificates::start(self.live.clone(), &self.base, self.certificates.take());
         self.issuers = issuers::start(&self.live, self.issuers.take());

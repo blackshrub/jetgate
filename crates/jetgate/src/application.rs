@@ -8,7 +8,7 @@ use crate::{
     clock, faults,
     grpc::Link,
     known::Known,
-    net::Address,
+    net::{self, Address},
     numbers::{OfMember, Reason},
     part::{Part, Text},
     runtime::{here, sleep},
@@ -28,6 +28,7 @@ use std::{
     io::{self, ErrorKind},
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     ops::Deref,
+    os::fd::OwnedFd,
     pin::{Pin, pin},
     rc::{Rc, Weak},
     sync::{
@@ -507,6 +508,16 @@ impl Member {
             }
         }
         Ok((Connected { socket, from: contact.from, is_for_one: Cell::new(contact.told.is_some()), seat: RefCell::default() }, came))
+    }
+
+    /// A socket for datagrams to one of its addresses. None if there are no more of them.
+    pub fn link(&self, place: usize, from: Option<IpAddr>) -> Option<io::Result<OwnedFd>> {
+        let found = match &self.place {
+            Place::Fixed(address) => return (place == 0).then(|| net::link(address, from)),
+            Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).get(place).copied(),
+        };
+        let nobody = || Err(io::Error::new(ErrorKind::NotFound, "its name has no address"));
+        found.map(|address| net::link(&address.into(), from)).or_else(|| (place == 0).then(nobody))
     }
 
     async fn reach(&self, from: Option<IpAddr>) -> io::Result<Socket> {

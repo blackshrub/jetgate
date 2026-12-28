@@ -35,6 +35,8 @@ pub struct Health {
     is_checked: AtomicBool,
     /// It has been checked before.
     is_known: AtomicBool,
+    /// When a datagram came from it last.
+    spoken: AtomicU64,
     /// When it came back, by the clock of the machine. Zero: it was never away.
     back: AtomicU64,
     /// Since when it is as it is, in seconds since 1970, and why.
@@ -205,6 +207,17 @@ impl Health {
         } else {
             self.set(until, why);
         }
+    }
+
+    /// Something has come from it in a datagram.
+    pub fn has_spoken(&self, now: u64) {
+        self.spoken.store(now, Relaxed);
+        self.has_answered();
+    }
+
+    /// Whether nobody has got a datagram from it since then.
+    pub fn is_silent_since(&self, time: u64) -> bool {
+        self.spoken.load(Relaxed) < time
     }
 
     pub fn has_answered(&self) {

@@ -36,8 +36,10 @@ pub struct Config {
     pub messages_json: bool,
     pub listeners: Vec<Listener>,
     pub sites: Vec<Site>,
-    /// Sites with `tcp://` or `tls://` in their head.
+    /// Sites with `tcp://`, `tls://` or `udp://` in their head.
     pub streams: Vec<Stream>,
+    /// The ports for datagrams. One for connections with the same number stands in `listeners`, and the two do not meet.
+    pub datagrams: Vec<DatagramPort>,
     pub groups: Vec<Group>,
     /// Counters that limits use.
     pub counters: Vec<Counter>,
@@ -205,7 +207,22 @@ pub enum Address {
     Unix(PathBuf),
 }
 
-/// A site with `tcp://` or `tls://`: its connections go on to an application, whatever is spoken in them.
+/// An address of this machine that gets datagrams. They carry no name, so all of them go to one site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DatagramPort {
+    pub address: SocketAddr,
+    /// The place in `Config::streams`.
+    pub stream: usize,
+}
+
+/// What holds for the datagrams of a site with `udp://`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Datagrams {
+    /// After so many answers to one datagram, the way back to its visitor is over. None: only when nothing has moved for `Stream::idle`.
+    pub answers: Option<u32>,
+}
+
+/// A site with `tcp://`, `tls://` or `udp://`: its connections or datagrams go on to an application, whatever is spoken in them.
 #[derive(Debug, Clone)]
 pub struct Stream {
     pub at: At,
@@ -213,6 +230,8 @@ pub struct Stream {
     pub names: Vec<String>,
     /// With it, jetgate opens TLS and sends on what is inside. Without it, a connection goes on as it came.
     pub tls: Option<Tls>,
+    /// With it, datagrams are sent on, and no connections: a site with `udp://`.
+    pub udp: Option<Datagrams>,
     /// The number of the group that it goes to.
     pub app: usize,
     /// The address of this machine that its connections to the application come from.
@@ -221,7 +240,7 @@ pub struct Stream {
     pub app_proxy: Option<ProxyProtocol>,
     /// How long the application may take to accept a connection.
     pub connect: Duration,
-    /// A connection on which nothing has moved for so long is ended.
+    /// A connection on which nothing has moved for so long is ended, and so is the way back of a visitor's datagrams.
     pub idle: Duration,
     pub access: Access,
     /// The files that get a line for every connection.

@@ -23,7 +23,7 @@ use crate::{
     say,
     server::{self, MOST_WORKERS, Shared},
     setup::Live,
-    spool, systemd,
+    spool, systemd, udp,
 };
 use config::{model::Address, report::count};
 use heir::{Heir, PASSED_ON, Stage, TRIAL};
@@ -248,8 +248,9 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         depot::start(&live, None, rights.as_ref(), coming.as_ref());
     }
     if let (Some(line), Some(gift)) = (&line, &gift) {
-        let taken: String = taken.iter().map(|number| format!(" {number}")).collect();
-        let mut answer = line.say(&format!("ready{taken} locks")).and_then(|()| line.hear());
+        let mut words: String = taken.iter().map(|number| format!(" {number}")).collect();
+        words.extend(udp::addresses(&live).iter().map(|address| format!(" udp://{address}")));
+        let mut answer = line.say(&format!("ready{words} locks")).and_then(|()| line.hear());
         while let Ok(Some(message)) = &answer
             && let Some(list) = message.text.strip_prefix("locks\n")
         {
@@ -260,7 +261,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
             fail("the server that was here before has not let this one take over");
         }
         handover::write_errors_to(&gift.errors);
-        doors.grow(workers);
+        doors.grow(&live, workers);
     }
     // After a server that writes them into this file, or as one that begins to.
     let messages = messages.filter(|path| caller.is_some() || handover::writes_errors_to(path));
@@ -330,6 +331,9 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     }
     for door in keeper.live.doors.iter().flatten() {
         say::info!("listening on {}", name(&keeper.live, door));
+    }
+    for address in udp::addresses(&keeper.live) {
+        say::info!("listening on udp://{address}");
     }
     keeper.notify(&format!("READY=1\nSTATUS={}", keeper.about()));
     if let Some(caller) = caller {
@@ -686,6 +690,13 @@ impl Keeper {
 
     /// Says what is different, as far as somebody would look for it.
     fn compare(&self, old: &Live, said: &mut String) {
+        let (before, now) = (udp::addresses(old), udp::addresses(&self.live));
+        for address in now.iter().filter(|address| !before.contains(address)) {
+            _ = writeln!(said, "listening on udp://{address}");
+        }
+        for address in before.iter().filter(|address| !now.contains(address)) {
+            _ = writeln!(said, "no longer listening on udp://{address}");
+        }
         for (number, door) in self.live.doors.iter().enumerate() {
             match (old.door_at(number), door) {
                 (None, Some(door)) => _ = writeln!(said, "listening on {}", name(&self.live, door)),
@@ -736,7 +747,7 @@ impl Keeper {
     }
 
     fn about(&self) -> String {
-        let doors = self.live.doors.iter().flatten().count();
+        let doors = self.live.doors.iter().flatten().count() + udp::addresses(&self.live).len();
         let addresses = if doors == 1 { "1 address".to_owned() } else { format!("{doors} addresses") };
         format!("{} on {addresses}", count(self.sites(), "site"))
     }
@@ -753,7 +764,14 @@ impl Keeper {
             process::id(),
             how_long(self.since.elapsed())
         );
-        let doors: Vec<String> = self.live.doors.iter().flatten().map(|door| name(&self.live, door)).collect();
+        let doors: Vec<String> = self
+            .live
+            .doors
+            .iter()
+            .flatten()
+            .map(|door| name(&self.live, door))
+            .chain(udp::addresses(&self.live).iter().map(|address| format!("udp://{address}")))
+            .collect();
         let user = self.rights.as_ref().map_or(String::new(), |rights| format!(", as the user {}", rights.name));
         let ways = if epoll::why().is_some() { "epoll" } else { "io_uring" };
         let rows = [

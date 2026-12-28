@@ -188,3 +188,40 @@ tcp://:3306 app 10.0.0.5:3306, 10.0.0.6:3306",
     let nobody = "No site on port 1936 has the name www.example.com. The connection is closed.";
     assert_eq!(explain(&checked, "tls://www.example.com:1936").unwrap_err(), nobody);
 }
+
+#[test]
+fn datagrams_have_ports_of_their_own() {
+    let text = "tcp://:53, udp://:53, udp://127.0.0.1:5353, udp://[::1]:5353 {
+            app 10.0.0.1:53, 10.0.0.2:53 weight 2
+            answers 1
+            timeout idle 10s
+        }
+        udp://0.0.0.0:514 app 10.0.0.3:514";
+    let config = good(text);
+    let [tcp, dns, syslog] = &config.streams[..] else { panic!("{}", config.streams.len()) };
+    assert!(tcp.udp.is_none() && tcp.names == ["tcp://:53"]);
+    assert_eq!(dns.names, ["udp://:53", "udp://127.0.0.1:5353", "udp://[::1]:5353"]);
+    assert_eq!(addresses(&config, dns), ["10.0.0.1:53", "10.0.0.2:53"]);
+    let ways = [dns, syslog].map(|site| (site.udp.unwrap().answers, site.idle.as_secs()));
+    assert_eq!(ways, [(Some(1), 10), (None, 60)], "without a line, an answer may come for a minute");
+    let ports: Vec<_> = config.datagrams.iter().map(|port| (port.address.to_string(), port.stream)).collect();
+    let wanted = [("0.0.0.0:53", 1), ("[::]:53", 1), ("127.0.0.1:5353", 1), ("[::1]:5353", 1), ("0.0.0.0:514", 2)];
+    assert_eq!(ports, wanted.map(|(address, number)| (address.to_owned(), number)));
+    assert_eq!(config.listeners.len(), 2, "only tcp:// opens ports for connections");
+    let shown = read(text).report(Path::new("jetgate.conf"), true);
+    assert!(shown.contains("udp:53 udp:5353") && shown.contains("udp:514"), "{shown}");
+}
+
+/// HTTP/3 comes in datagrams too. What happens when both want a port stands in mistakes.txt.
+#[test]
+fn datagrams_get_a_port_that_has_no_http3() {
+    let all = [
+        "example.com {\nfiles /var/www\nhttp3 off\n}\nudp://:443 app 10.0.0.1:51820",
+        "http://example.com files /var/www\nudp://:80 app 10.0.0.1:51820",
+        "tcp://:443, udp://:443 {\napp 10.0.0.1:443\n}",
+        "tls://dns.example.com:853, udp://127.0.0.1:53, udp://[::1]:53 {\nlisten 10.0.0.9:853\napp 10.0.0.1:53\nidle 5s\nanswers 0\n}",
+    ];
+    for text in all {
+        assert_eq!(good(text).datagrams.len(), 2, "{text}");
+    }
+}

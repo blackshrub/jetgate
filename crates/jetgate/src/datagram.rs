@@ -124,6 +124,34 @@ fn address(raw: &[u8]) -> Option<SocketAddr> {
     }
 }
 
+/// Sends datagrams at once, from where they lie. All are as long as `segment`, only the last one may be shorter. A socket that is
+/// connected knows where `to` send them, and they leave from the address `from`.
+pub fn send(through: &impl AsRawFd, to: Option<SocketAddr>, from: Option<IpAddr>, bytes: &[u8], segment: usize) -> io::Result<()> {
+    let is_one = segment >= bytes.len();
+    let mut message = Message::default();
+    message.note(from, (!is_one).then_some(segment), None);
+    let mut place = libc::iovec { iov_base: bytes.as_ptr().cast_mut().cast(), iov_len: bytes.len() };
+    if let Some(to) = to {
+        message.to.set(to);
+        let (address, length) = message.to.raw();
+        (message.raw.msg_name, message.raw.msg_namelen) = (address.cast_mut().cast(), length);
+    }
+    (message.raw.msg_iov, message.raw.msg_iovlen) = (&raw mut place, 1);
+    if message.raw.msg_controllen > 0 {
+        message.raw.msg_control = message.notes.0.as_mut_ptr().cast();
+    }
+    // SAFETY: all parts live until the call is over, and the kernel only reads them.
+    if unsafe { libc::sendmsg(through.as_raw_fd(), &raw const message.raw, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) } >= 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    // The way out may take only shorter ones, or no more than one at a time.
+    if !is_one && matches!(error.raw_os_error(), Some(libc::EINVAL | libc::EMSGSIZE | libc::EIO)) {
+        return bytes.chunks(segment.max(1)).try_for_each(|one| send(through, to, from, one, one.len()));
+    }
+    Err(error)
+}
+
 /// Memory for notes, which have to begin at even places.
 #[repr(align(8))]
 struct Notes([u8; 96]);
@@ -148,6 +176,13 @@ impl Default for Message {
 impl Message {
     /// Writes on it where the bytes go. They are cut into pieces of this size. The answer leaves from the address `from`.
     pub fn direct(&mut self, to: SocketAddr, from: Option<IpAddr>, segment: Option<usize>, mark: Option<u8>) {
+        let segment = segment.filter(|&segment| segment < self.bytes.len());
+        self.note(from, segment, (mark != Some(USUAL_MARK)).then(|| (to.is_ipv4(), mark.unwrap_or(0))));
+        self.to.set(to);
+    }
+
+    /// What the kernel should know besides the bytes. A mark comes with whether it is for IPv4.
+    fn note(&mut self, from: Option<IpAddr>, segment: Option<usize>, mark: Option<(bool, u8)>) {
         let mut used = 0;
         let mut add = |level: i32, about: i32, data: &[u8]| {
             let length = NOTE + data.len();
@@ -171,16 +206,15 @@ impl Message {
             }
             None => {}
         }
-        if mark != Some(USUAL_MARK) {
-            let mark = i32::from(mark.unwrap_or(0)).to_ne_bytes();
-            let (level, about) = if to.is_ipv4() { (libc::IPPROTO_IP, libc::IP_TOS) } else { (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) };
+        if let Some((is_ipv4, mark)) = mark {
+            let mark = i32::from(mark).to_ne_bytes();
+            let (level, about) = if is_ipv4 { (libc::IPPROTO_IP, libc::IP_TOS) } else { (libc::IPPROTO_IPV6, libc::IPV6_TCLASS) };
             add(level, about, &mark);
         }
-        if let Some(segment) = segment.filter(|&segment| segment < self.bytes.len()) {
+        if let Some(segment) = segment {
             add(libc::SOL_UDP, libc::UDP_SEGMENT, &(segment as u16).to_ne_bytes());
         }
         self.raw.msg_controllen = used as _;
-        self.to.set(to);
     }
 
     /// The pointers in it hold for as long as it does not move or change.

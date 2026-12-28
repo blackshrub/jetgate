@@ -54,7 +54,11 @@ fn a_whole_file_with_a_website_and_a_database() {
 #[test]
 fn what_cannot_be_read_is_a_mistake() {
     let all = [
-        ("server { listen 53 udp; proxy_pass 10.0.0.5:53; }", "jetgate sends TCP on, and not UDP yet".to_owned()),
+        ("server { listen 53 udp ssl; proxy_pass 10.0.0.5:53; }", "nginx does not take \"ssl\" together with \"udp\"".to_owned()),
+        (
+            "server { listen 53 udp; proxy_protocol on; proxy_pass 10.0.0.5:53; }",
+            "jetgate cannot name the visitor to an application behind UDP yet".to_owned(),
+        ),
         ("server { listen 5000-5010; proxy_pass 10.0.0.5:53; }", "jetgate cannot open a range of ports with one line yet".to_owned()),
         ("server { listen unix:/run/a.sock; proxy_pass 10.0.0.5:53; }", "\"unix:/run/a.sock\" is not a port. Only an address may stand before it".to_owned()),
         ("server { listen 25 reuseprt; proxy_pass 10.0.0.5:25; }", "nginx has nothing like \"reuseprt\" for a port".to_owned()),
@@ -334,4 +338,32 @@ fn a_website_refuses_revoked_certificates_where_it_asks_for_one() {
     let authority = Some(("/etc/ssl/ca.pem".into(), false));
     assert_eq!(site("asks", "ssl_verify_client optional;"), (authority, Some("/etc/ssl/revoked.pem".into())));
     assert_eq!(site("does-not-ask", ""), (None, None));
+}
+
+#[test]
+fn datagrams_are_sent_on_beside_connections() {
+    let checked = read(
+        "datagrams",
+        "stream {
+            upstream dns { server 10.0.0.1:53; server 10.0.0.2:53; }
+            proxy_responses 1;
+            server { listen 53 udp reuseport; listen 53; proxy_pass dns; proxy_connect_timeout 1s; proxy_timeout 20s; }
+            server { listen 127.0.0.1:514 udp; proxy_pass 10.0.0.3:514; proxy_responses 0; }
+            server { listen [::]:1812 udp ipv6only=off; proxy_pass 10.0.0.4:1812; }
+        }",
+    );
+    assert!(checked.config.is_some(), "{}", checked.report(Path::new("nginx.conf"), true));
+    let config = checked.config.unwrap();
+    let sites = config.streams.iter().map(|site| (site.names.join(" "), site.udp.map(|udp| udp.answers), site.idle.as_secs()));
+    let wanted = [
+        ("tcp://:53", None, 20),
+        ("udp://0.0.0.0:53", Some(Some(1)), 20),
+        ("udp://127.0.0.1:514", Some(Some(0)), 600),
+        ("udp://:1812", Some(Some(1)), 600),
+    ];
+    assert_eq!(sites.collect::<Vec<_>>(), wanted.map(|(names, answers, idle)| (names.to_owned(), answers, idle)));
+    assert_eq!(config.streams[0].app, config.streams[1].app, "both go to the same group");
+    let ports: Vec<_> = config.datagrams.iter().map(|port| (port.address.to_string(), port.stream)).collect();
+    let wanted = [("0.0.0.0:53", 1), ("127.0.0.1:514", 2), ("0.0.0.0:1812", 3), ("[::]:1812", 3)];
+    assert_eq!(ports, wanted.map(|(address, number)| (address.to_owned(), number)));
 }

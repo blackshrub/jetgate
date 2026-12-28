@@ -50,9 +50,10 @@ use std::{
     fs::File,
     net::SocketAddr,
     ops::Deref,
+    os::fd::OwnedFd,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, LazyLock, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, Weak},
     time::Duration,
 };
 
@@ -81,6 +82,8 @@ pub struct Live {
     pub logs: Vec<Log>,
     /// Those of each stream, as places in `logs`.
     pub stream_logs: Vec<Vec<usize>>,
+    /// The sockets of each port in `config.datagrams`, as long as it is open.
+    pub datagrams: Mutex<Vec<Vec<Weak<OwnedFd>>>>,
     /// Those of `config.rule_logs`, as places in `logs`.
     rule_logs: Vec<usize>,
     /// Where the records of each firewall go if a block says nothing else.
@@ -694,6 +697,7 @@ impl Live {
             mates,
             logs,
             stream_logs,
+            datagrams: Mutex::default(),
             rule_logs,
             records,
             rule_notes,
@@ -968,7 +972,10 @@ impl Setup {
         // An address that comes with the request is not known here.
         let fixed = uses.first().and_then(|(settings, _)| settings.app_from.as_ref()?.as_fixed()?.parse().ok());
         let from = fixed.or_else(|| streams.first()?.app_from);
-        let versions = uses.iter().map(|(settings, _)| settings.app_proxy).chain(streams.iter().map(|stream| stream.app_proxy));
+        let versions = uses
+            .iter()
+            .map(|(settings, _)| settings.app_proxy)
+            .chain(streams.iter().filter(|stream| stream.udp.is_none()).map(|stream| stream.app_proxy));
         let versions: Option<Vec<_>> = versions.collect();
         let told = versions.and_then(|versions| Some((*versions.first()?, None)));
         let is_open = !streams.is_empty() || uses.iter().any(|(_, app)| !app.tls);

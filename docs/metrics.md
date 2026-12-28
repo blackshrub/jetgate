@@ -117,10 +117,10 @@ groups:
 | `jetgate_cluster_member_up` | gauge | `member` | 1 if another server of the cluster was heard within the last 5 seconds, otherwise 0. |
 | `jetgate_cluster_messages_refused_total` | counter | | Messages that were not accepted, because the sender has another key, another time or no place in the cluster. |
 | `jetgate_cluster_purges_lost_total` | counter | | Purges that did not reach every server of the cluster, because more than 10,000 were waiting. |
-| `jetgate_stream_connections` | gauge | `site` | Open connections of tcp:// and tls:// services. |
-| `jetgate_stream_connections_total` | counter | `site`, `end` | Closed connections of tcp:// and tls:// services, by the way they ended. |
-| `jetgate_stream_received_bytes_total` | counter | `site` | Bytes forwarded from clients to the applications of tcp:// and tls:// services. |
-| `jetgate_stream_sent_bytes_total` | counter | `site` | Bytes forwarded from the applications of tcp:// and tls:// services to clients. |
+| `jetgate_stream_connections` | gauge | `site` | Open connections of tcp:// and tls:// services, and sessions of udp:// services. |
+| `jetgate_stream_connections_total` | counter | `site`, `end` | Closed connections and sessions of these services, by the way they ended. |
+| `jetgate_stream_received_bytes_total` | counter | `site` | Bytes forwarded from clients to the applications of tcp://, tls:// and udp:// services. |
+| `jetgate_stream_sent_bytes_total` | counter | `site` | Bytes forwarded from the applications of tcp://, tls:// and udp:// services to clients. |
 | `jetgate_application_requests_total` | counter | `application`, `member`, `code` | Responses of the application servers, by status. |
 | `jetgate_application_failures_total` | counter | `application`, `member`, `reason` | Requests that an application server did not answer properly, by reason. |
 | `jetgate_application_copy_requests_total` | counter | `application`, `member`, `code` | Responses of the application servers to copies of requests, by status. |
@@ -142,8 +142,8 @@ groups:
 
 ### Labels
 
-- **`site`:** the first name that the configuration gives the site, or `_` for a site without a name. For a [TCP or TLS service](tcp.md) it
-  is the first address as written, for example `tcp://:3306`.
+- **`site`:** the first name that the configuration gives the site, or `_` for a site without a name. For a [TCP, TLS](tcp.md) or
+  [UDP](udp.md) service it is the first address as written, for example `tcp://:3306`.
 - **`code`:** the status that the client received. Two values are not sent to a client: 444 is a request that was dropped without a
   response, and 499 is a request whose client disconnected before the response.
 - **`application`, `member`:** the name of the group, or the address after `app` or `php`, and the address of the server that received the
@@ -153,8 +153,8 @@ groups:
 - **`verdict`:** `passed`, `noticed` if a rule has written to the log, or `refused`.
 - **`state`:** `used` for the OWASP rules that decide, `trial` for [new ones that are being tested](firewall.md#self-updating-protection).
 
-The label `end` states how the connection of a TCP or TLS service ended. The access log uses the same words. Bytes are counted while the
-connection is open:
+The label `end` states how the connection of a TCP or TLS service ended, or the session of a UDP service. The access log uses the same
+words. Bytes are counted while the connection is open:
 
 | End | Meaning |
 | --- | --- |

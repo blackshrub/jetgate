@@ -169,22 +169,27 @@ async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
                 break -result.min(0);
             }
         };
-        match error {
-            libc::ENOBUFS => {
-                let mut has_waited = false;
-                poll_fn(|_| {
-                    if mem::replace(&mut has_waited, true) {
-                        return Poll::Ready(());
-                    }
-                    here().starve(Kind::Wide);
-                    Poll::Pending
-                })
-                .await;
-            }
-            0 | libc::ECANCELED => {}
-            // Trying again at once would only spin.
-            _ => sleep(Duration::from_millis(10)).await,
+        recover(error).await;
+    }
+}
+
+/// Waits until datagrams can come in again after this error.
+pub async fn recover(error: i32) {
+    match error {
+        libc::ENOBUFS => {
+            let mut has_waited = false;
+            poll_fn(|_| {
+                if mem::replace(&mut has_waited, true) {
+                    return Poll::Ready(());
+                }
+                here().starve(Kind::Wide);
+                Poll::Pending
+            })
+            .await;
         }
+        0 | libc::ECANCELED => {}
+        // Trying again at once would only spin.
+        _ => sleep(Duration::from_millis(10)).await,
     }
 }
 

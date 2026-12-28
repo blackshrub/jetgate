@@ -1,7 +1,7 @@
 //! Connections that go on to an application, whatever is spoken in them. The name in their TLS greeting says to which one. With `tcp://`
 //! they go on as they came, with `tls://` jetgate takes the encryption off.
 use crate::{
-    application::{Busy, Connected, Contact, Refused},
+    application::{Busy, Connected, Contact, Group, Refused},
     clock,
     exchange::fault::Fault,
     known::Visitor,
@@ -25,10 +25,7 @@ use std::{
     os::fd::AsRawFd,
     pin::pin,
     rc::Rc,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
-    },
+    sync::{Arc, atomic::AtomicU64},
     time::{Duration, Instant},
 };
 
@@ -257,19 +254,39 @@ async fn send_on(
         })
     };
     counting.iter().for_each(|counting| counting.end(ended));
-    let logs = &setup.live.stream_logs[number];
-    if !logs.is_empty() {
+    let moved = [moved[0].get(), moved[1].get()];
+    Line { client, name: name.as_deref(), busy: busy.as_ref(), moved, since, ended }.write(&setup, number);
+}
+
+/// What the logs say about a connection that was sent on, or about the session of a client over UDP.
+pub struct Line<'a> {
+    pub client: IpAddr,
+    pub name: Option<&'a str>,
+    pub busy: Option<&'a Busy>,
+    /// Bytes that went there, and that came back.
+    pub moved: [u64; 2],
+    pub since: u64,
+    pub ended: Ended,
+}
+
+impl Line<'_> {
+    pub fn write(&self, setup: &Rc<Setup>, number: usize) {
+        let logs = &setup.live.stream_logs[number];
+        if logs.is_empty() {
+            return;
+        }
         let mut time = Vec::new();
         clock::local(false, &mut time);
         let line = format!(
-            "{client} - - [{}] \"{}\" {} in={} out={} time={:.3} end={}",
+            "{} - - [{}] \"{}\" {} in={} out={} time={:.3} end={}",
+            self.client,
             String::from_utf8_lossy(&time),
-            name.as_deref().unwrap_or("-"),
-            busy.as_ref().map_or("-", |busy| &busy.0.name),
-            moved[0].get(),
-            moved[1].get(),
-            Duration::from_millis(here().now() - since).as_secs_f64(),
-            ended.word(),
+            self.name.unwrap_or("-"),
+            self.busy.map_or("-", |busy| &busy.0.name),
+            self.moved[0],
+            self.moved[1],
+            Duration::from_millis(here().now() - self.since).as_secs_f64(),
+            self.ended.word(),
         );
         for &log in logs {
             setup.log_lines.add_with(log, &setup.live.logs[log], |lines| lines.extend_from_slice(format!("{line}\n").as_bytes()));
@@ -278,9 +295,8 @@ async fn send_on(
     }
 }
 
-/// Connects to the server of an application whose turn it is, or to the next one if it does not answer.
-async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Connected, Busy)> {
-    let group = &setup.groups[stream.app];
+/// What decides about the server for this client, if the configuration names something.
+pub fn key_of(group: &Group, client: IpAddr) -> Vec<u8> {
     let mut key = Vec::new();
     for piece in group.key().into_iter().flat_map(|text| &text.0) {
         match piece {
@@ -289,18 +305,30 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Conn
             _ => key.extend_from_slice(client.to_string().as_bytes()),
         }
     }
+    key
+}
+
+/// The server whose turn it is, without those that were tried.
+pub async fn turn(group: &Group, stream: &Stream, key: &[u8], tried: u64) -> Option<(usize, Busy)> {
+    let mut chosen = group.choose(key, tried, None);
+    if matches!(chosen, Err(Refused::Full)) {
+        chosen = group.wait(key, tried, None).await;
+        if chosen.is_err() {
+            complain(stream, &group.members()[0].name, "it has as many connections as its limit allows, as has everybody in its group");
+        }
+    }
+    chosen.ok()
+}
+
+/// Connects to the server of an application whose turn it is, or to the next one if it does not answer.
+async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Connected, Busy)> {
+    let group = &setup.groups[stream.app];
+    let key = key_of(group, client);
     // What the application learns goes together with the first bytes of the visitor.
     let contact = Contact { from: stream.app_from, ..Contact::default() };
     let mut tried = 0;
     for _ in 0..group.members().len() {
-        let mut chosen = group.choose(&key, tried, None);
-        if matches!(chosen, Err(Refused::Full)) {
-            chosen = group.wait(&key, tried, None).await;
-            if chosen.is_err() {
-                complain(stream, &group.members()[0].name, "it has as many connections as its limit allows, as has everybody in its group");
-            }
-        }
-        let (number, busy) = chosen.ok()?;
+        let (number, busy) = turn(group, stream, &key, tried).await?;
         let member = &busy.0;
         let since = Instant::now();
         match member.connect(stream.connect, &contact).await {
@@ -321,12 +349,12 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Conn
     None
 }
 
-/// Says that a server has not taken a connection. Once a minute is enough.
-fn complain(stream: &Stream, application: &str, why: &str) {
+/// Says that a server has not taken what came for it. Once a minute is enough.
+pub fn complain(stream: &Stream, application: &str, why: &str) {
     static LAST: AtomicU64 = AtomicU64::new(0);
-    let (now, last) = (clock::now() / 60_000 + 1, LAST.load(Relaxed));
-    if now != last && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
-        say::error!("{}: {application} has not taken a connection: {why}", stream.names.join(", "));
+    if clock::is_first_in_minute(&LAST) {
+        let what = if stream.udp.is_some() { "datagram" } else { "connection" };
+        say::error!("{}: {application} has not taken a {what}: {why}", stream.names.join(", "));
     }
 }
 

@@ -94,6 +94,7 @@ Each page of this documentation names the directives that jetgate reads unchange
 | Files that can be changed | `dav_methods`, `dav_ext_methods`, `dav_access`, `create_full_put_path`, `min_delete_depth` | [Shared Drive](drive.md#migrating-from-nginx) |
 | Metrics | `stub_status`, Angie's `prometheus` and `api` | [Metrics](metrics.md#coming-from-nginx) |
 | TCP and TLS by server name | `stream`, `ssl_preread` | [TCP](tcp.md#coming-from-nginx) |
+| UDP | `listen ... udp`, `proxy_responses`, `proxy_timeout` | [UDP](udp.md#migrating-from-nginx) |
 | Signals and command line | `-t`, `-T`, `-c`, `-g`, `-s reload` | [Operation](running.md#migrating-from-nginx) |
 
 ## Apache

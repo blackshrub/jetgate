@@ -241,9 +241,14 @@ pub struct Sending<'s>(&'s RefCell<OfStream>);
 impl<'s> Sending<'s> {
     /// Nothing if nobody wants to know the numbers.
     pub fn begin(setup: &'s Setup, stream: &Stream) -> Option<Self> {
-        let own = setup.stream_numbers(stream)?;
-        own.borrow_mut().open += 1;
-        Some(Self(own))
+        let own = Self::of(setup, stream)?;
+        own.0.borrow_mut().open += 1;
+        Some(own)
+    }
+
+    /// For what has begun already.
+    pub fn of(setup: &'s Setup, stream: &Stream) -> Option<Self> {
+        setup.stream_numbers(stream).map(Self)
     }
 
     /// Counts bytes there (0) or back (1) as soon as they have moved, because such a connection may stay for days.
@@ -743,11 +748,16 @@ const NUMBERS: [Number; 53] = [
         "Purges that did not reach every server of the cluster, because more than 10,000 were waiting.",
         |page, sum| sum.live.mates.iter().for_each(|mates| page.line(&[], mates.lost.load(Relaxed))),
     ),
-    ("jetgate_stream_connections", GAUGE, "Open connections of tcp:// and tls:// services.", |page, sum| page.streams(sum, |own| own.open)),
+    (
+        "jetgate_stream_connections",
+        GAUGE,
+        "Open connections of tcp:// and tls:// services, and sessions of udp:// services.",
+        |page, sum| page.streams(sum, |own| own.open),
+    ),
     (
         "jetgate_stream_connections_total",
         COUNTER,
-        "Closed connections of tcp:// and tls:// services, by the way they ended.",
+        "Closed connections and sessions of these services, by the way they ended.",
         |page, sum| {
             for (site, own) in &sum.streams {
                 let all = ENDS.iter().zip(own.ended);
@@ -758,13 +768,13 @@ const NUMBERS: [Number; 53] = [
     (
         "jetgate_stream_received_bytes_total",
         COUNTER,
-        "Bytes forwarded from clients to the applications of tcp:// and tls:// services.",
+        "Bytes forwarded from clients to the applications of tcp://, tls:// and udp:// services.",
         |page, sum| page.streams(sum, |own| own.moved[0]),
     ),
     (
         "jetgate_stream_sent_bytes_total",
         COUNTER,
-        "Bytes forwarded from the applications of tcp:// and tls:// services to clients.",
+        "Bytes forwarded from the applications of tcp://, tls:// and udp:// services to clients.",
         |page, sum| page.streams(sum, |own| own.moved[1]),
     ),
     ("jetgate_application_requests_total", COUNTER, "Responses of the application servers, by status.", |page, sum| {

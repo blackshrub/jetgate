@@ -2,6 +2,7 @@
 //!
 //! | The new one                          | The old one                                               |
 //! | ------------------------------------ | --------------------------------------------------------- |
+//! | `udp`: it knows ports for UDP        |                                                           |
 //! | `hello`: its configuration is right  |                                                           |
 //! |                                      | all its sockets and secrets, and `end`                    |
 //! | `ready`: its workers wait            |                                                           |
@@ -257,12 +258,15 @@ fn from_hex(text: &str) -> Option<[u8; 32]> {
 }
 
 impl Gift {
-    /// Gives it away.
-    pub fn send(line: &Line, own: &Shared, doors: &mut Doors, older: &[Older]) -> io::Result<()> {
+    /// Gives it away. The ports for UDP services come with it if the next server knows about them.
+    pub fn send(line: &Line, own: &Shared, doors: &mut Doors, older: &[Older], knows_udp: bool) -> io::Result<()> {
         let seed = tls::ticket_seed().ok_or(io::ErrorKind::Unsupported)?;
         let (number, generation, time) = (std::process::id(), own.generation, seed.time);
         line.say(&format!("server {number} {generation} {} {time} {}", hex(&own.secret), hex(&seed.secret)))?;
         doors.give(line, generation)?;
+        if knows_udp {
+            doors.give_ports(line)?;
+        }
         for Older { number, generation, line: other, .. } in older {
             line.give(&format!("older {number} {generation}"), &[other.number()])?;
         }
@@ -272,7 +276,8 @@ impl Gift {
     /// Says that this server is ready for it, and waits until all of it is here.
     pub fn receive(line: &Line) -> Result<Self, String> {
         let gone = "the server that was here before is gone";
-        line.say(&format!("hello {LANGUAGE} {}", env!("CARGO_PKG_VERSION"))).map_err(|_| gone)?;
+        // A server that knows nothing about them does not listen to this word.
+        line.say("udp").and_then(|()| line.say(&format!("hello {LANGUAGE} {}", env!("CARGO_PKG_VERSION")))).map_err(|_| gone)?;
         let hear = || line.hear().map_err(|e| format!("the server that is here has not said what it has: {e}"))?.ok_or(gone.to_owned());
         let first = hear()?;
         let unknown =

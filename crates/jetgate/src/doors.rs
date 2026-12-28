@@ -3,6 +3,7 @@ use crate::{
     handover::{Line, MANY, Message},
     net,
     setup::Live,
+    udp,
 };
 use config::model::Address;
 use std::{
@@ -12,7 +13,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     os::fd::{AsRawFd, OwnedFd},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, PoisonError},
     thread,
     time::Duration,
 };
@@ -77,6 +78,8 @@ pub struct Doors {
     all: Vec<Known>,
     /// Sockets in folders that nobody needs any more.
     left: Vec<Wanted>,
+    /// For UDP services.
+    ports: Vec<udp::Opened>,
 }
 
 /// What has to be opened for a new configuration.
@@ -95,12 +98,39 @@ impl Doors {
     /// Opens what this configuration wants and is not open yet. Returns what each worker gets of it. If something cannot be opened,
     /// everything stays as it was.
     pub fn open(&mut self, live: &mut Live, base: &Path, workers: usize, say: &mut dyn FnMut(String)) -> Result<Vec<Vec<Ear>>, String> {
+        let ports = udp::open(&live.config, &self.ports, workers)?;
         let mut all = Vec::new();
         if let Err(why) = self.prepare(&mut all, live, base, workers, say) {
             all.iter().filter(|new| !new.connections.is_empty()).for_each(|new| new.wanted.remove());
             return Err(why);
         }
+        self.ports = ports;
+        self.show_ports(live);
         Ok(self.take(live, all, workers))
+    }
+
+    /// The workers find the ports for UDP services in the configuration, which does not keep them open.
+    fn show_ports(&self, live: &Live) {
+        let ports = self.ports.iter().map(|port| port.sockets.iter().map(Arc::downgrade).collect()).collect();
+        *live.datagrams.lock().unwrap_or_else(PoisonError::into_inner) = ports;
+    }
+
+    /// Closes the ports for UDP services that the next server has not taken over. The others stay, because this one may have to go on.
+    pub fn close_ports(&mut self, live: &Live, is_taken: impl Fn(SocketAddr) -> bool) {
+        self.ports.iter_mut().filter(|port| !is_taken(port.address)).for_each(|port| port.sockets.clear());
+        self.show_ports(live);
+    }
+
+    /// Opens those again, because the next server is gone.
+    pub fn open_ports(&mut self, live: &Live, workers: usize) -> Result<(), String> {
+        self.ports = udp::open(&live.config, &self.ports, workers)?;
+        self.show_ports(live);
+        Ok(())
+    }
+
+    /// Gives the ports for UDP services to the next server. Sessions that have begun here go on, and send their answers from there.
+    pub fn give_ports(&self, line: &Line) -> io::Result<()> {
+        self.ports.iter().try_for_each(|port| give(line, &format!("udp {}", port.address), &port.sockets))
     }
 
     fn prepare(&self, all: &mut Vec<New>, live: &Live, base: &Path, workers: usize, say: &mut dyn FnMut(String)) -> Result<(), String> {
@@ -180,7 +210,12 @@ impl Doors {
 
     /// Opens more of what the server before this one had, if this one has more workers. Where that does not work, there are enough of them
     /// to let everybody in, and new connections are spread among all workers anyway.
-    pub fn grow(&mut self, workers: usize) {
+    pub fn grow(&mut self, live: &Live, workers: usize) {
+        for port in self.ports.iter_mut().filter(|port| !port.sockets.is_empty()) {
+            let more = (port.sockets.len()..workers).map_while(|_| net::one_more_plain(port.address).ok());
+            port.sockets.extend(more.map(Arc::new));
+        }
+        self.show_ports(live);
         for known in self.all.iter_mut().filter(|known| known.given.is_some() && !known.connections.is_empty()) {
             let before = known.connections.len();
             for place in before..workers {
@@ -213,25 +248,22 @@ impl Doors {
 
     /// Gives all that is open to the next server, and ways on which it passes back what belongs to this one.
     pub fn give(&mut self, line: &Line, generation: u8) -> io::Result<()> {
-        let give = |what: &str, sockets: &[Arc<OwnedFd>]| {
-            sockets.chunks(MANY).try_for_each(|some| line.give(what, &some.iter().map(|socket| socket.as_raw_fd()).collect::<Vec<_>>()))
-        };
         for (number, known) in self.all.iter_mut().enumerate().filter(|(_, known)| !known.connections.is_empty()) {
             match (&known.wanted, known.address) {
                 (Wanted::Address(wanted, before), Some(address)) => line.say(&format!("address {number} {before} {wanted} {address}"))?,
                 (Wanted::Address(..), None) => continue,
                 (Wanted::Socket(path), _) => line.say(&format!("socket {number} {}", path.display()))?,
             }
-            give("connections", &known.connections)?;
+            give(line, "connections", &known.connections)?;
             if !known.has_quic {
                 continue;
             }
-            give("datagrams", &known.datagrams)?;
+            give(line, "datagrams", &known.datagrams)?;
             let ways = known.datagrams.iter().map(|_| net::way()).collect::<io::Result<Vec<_>>>()?;
             let (own, theirs): (Vec<_>, Vec<_>) = ways.into_iter().map(|(own, theirs)| (Arc::new(own), Arc::new(theirs))).unzip();
             known.own = own;
-            give(&format!("ways {generation}"), &theirs)?;
-            known.ways.iter().try_for_each(|(generation, ways)| give(&format!("ways {generation}"), ways))?;
+            give(line, &format!("ways {generation}"), &theirs)?;
+            known.ways.iter().try_for_each(|(generation, ways)| give(line, &format!("ways {generation}"), ways))?;
         }
         Ok(())
     }
@@ -259,6 +291,13 @@ impl Doors {
                 match ways.iter_mut().find(|(of, _)| *of == generation) {
                     Some((_, known)) => known.extend(&mut sockets),
                     None => ways.push((generation, sockets.collect())),
+                }
+            }
+            "udp" => {
+                let address = rest.parse().ok()?;
+                match self.ports.last_mut().filter(|port| port.address == address) {
+                    Some(port) => port.sockets.extend(sockets),
+                    None => self.ports.push(udp::Opened { address, sockets: sockets.collect() }),
                 }
             }
             _ => return None,
@@ -293,6 +332,7 @@ impl Doors {
 
     /// Lets go of what the next server has.
     pub fn leave(&mut self) {
+        self.ports.clear();
         self.all.iter_mut().for_each(|known| known.connections.clear());
     }
 
@@ -336,11 +376,17 @@ impl Doors {
 
     /// Closes all of them. Whoever comes now finds nobody.
     pub fn close(&mut self) {
+        self.ports.clear();
         for known in self.all.iter_mut().filter(|known| !known.connections.is_empty()) {
             known.connections.clear();
             known.wanted.remove();
         }
     }
+}
+
+/// Gives the next server its own descriptors of these sockets.
+fn give(line: &Line, what: &str, sockets: &[Arc<OwnedFd>]) -> io::Result<()> {
+    sockets.chunks(MANY).try_for_each(|some| line.give(what, &some.iter().map(|socket| socket.as_raw_fd()).collect::<Vec<_>>()))
 }
 
 impl Known {
@@ -413,7 +459,7 @@ fn wanted(live: &Live, base: &Path) -> Result<Vec<(usize, Wanted)>, String> {
 }
 
 /// Tries it for half a second. The kernel takes a moment to close what a server has left behind that was killed.
-fn patiently<T>(open: impl Fn() -> io::Result<T>) -> io::Result<T> {
+pub fn patiently<T>(open: impl Fn() -> io::Result<T>) -> io::Result<T> {
     for _ in 0..10 {
         match open() {
             Err(e) if e.kind() == ErrorKind::AddrInUse => thread::sleep(Duration::from_millis(50)),
@@ -423,12 +469,12 @@ fn patiently<T>(open: impl Fn() -> io::Result<T>) -> io::Result<T> {
     open()
 }
 
-fn is_unknown(error: &io::Error) -> bool {
+pub fn is_unknown(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::AddrNotAvailable | ErrorKind::Unsupported) || error.raw_os_error() == Some(libc::EAFNOSUPPORT)
 }
 
 /// What to do about an address that cannot be opened.
-fn advice(error: &io::Error, port: u16) -> String {
+pub fn advice(error: &io::Error, port: u16) -> String {
     match error.kind() {
         ErrorKind::AddrInUse if port > 0 => {
             format!("Another program has this port. See which one with: ss -ltnp 'sport = :{port}'\nStop it, or write another port in the configuration.")

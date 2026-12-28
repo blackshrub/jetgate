@@ -113,9 +113,10 @@ impl Folder {
         assert!(problems.is_empty(), "{place}: {line}: {problems:?}");
     }
 
-    /// Loads one line in a site whose connections are sent on.
+    /// Loads one line in a site whose connections or datagrams are sent on.
     fn check_line_of_stream(&self, place: &str, line: &str) {
-        let problems = self.problems("jetgate", &format!("tcp://:3306 {{\napp 10.0.0.5:3306\n{line}\n}}\n"));
+        let scheme = if place.starts_with("udp.md") { "udp" } else { "tcp" };
+        let problems = self.problems("jetgate", &format!("{scheme}://:3306 {{\napp 10.0.0.5:3306\n{line}\n}}\n"));
         assert!(problems.is_empty(), "{place}: {line}: {problems:?}");
     }
 

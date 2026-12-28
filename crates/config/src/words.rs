@@ -406,6 +406,7 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ),
     ("dns", Top, "dns 1.1.1.1", "Where names are looked up."),
     // Connections that are sent on without looking into them.
+    ("answers", Stream, "answers 1", "After so many answers to one datagram, its way back is over. Only for sites with udp://."),
     ("idle", Stream, "idle 1h", "Ends a connection on which nothing moves for so long. Only for sites with tcp:// or tls://."),
     (
         "group",
@@ -452,7 +453,7 @@ pub fn most(name: &str, first: &str) -> usize {
         "files" | "file" | "metrics" | "list" | "default-type" | "errors-from-app" | "app-underscore" | "expires" | "ready-made"
         | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "cache-parts" | "workers" | "http3"
         | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "app-from"
-        | "idle" => 1,
+        | "idle" | "answers" => 1,
         "login"
         | "app-redirect"
         | "timeout"

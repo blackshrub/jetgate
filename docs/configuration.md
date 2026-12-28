@@ -77,6 +77,7 @@ A site begins with its name. Several names are separated by commas: `example.com
 
 Names that exist only inside a network, such as `localhost`, `shop.lan` or `192.168.1.10`, use HTTP on port 80. A site with the line
 `listen` uses the addresses and ports given there. Names with `tcp://` or `tls://` forward whole connections: [TCP services](tcp.md).
+A port with `udp://` forwards datagrams: [UDP services](udp.md).
 
 If several sites match, the complete name comes first, then the longest ending (`*.example.com`), the longest beginning (`www.example.*`),
 the first pattern in the file, and finally the site for every name. A name without a site receives the answer 421.
@@ -213,7 +214,7 @@ and log formats, also inside of quotation marks. `jetgate values` lists all of t
 | Place | Lines |
 | --- | --- |
 | Only outside of sites | `include`, `group`, `map`, `log-format`, `cache-store`, `countries`, `dns`, `workers`, `user`, `cluster`, `messages`, `pid-file`, `temporary-files`, `finish-within` |
-| Only in a site | `listen`, `certificate`, `tls`, `tls-ciphers`, `http3`, `client-certificates`, and `idle` for `tcp://` and `tls://` |
+| Only in a site | `listen`, `certificate`, `tls`, `tls-ciphers`, `http3`, `client-certificates`, `idle` for `tcp://` and `tls://`, and `answers` for `udp://` |
 | In a site or in a block | `files`, `file`, `app`, `php`, `fastcgi`, `uwsgi`, `scgi`, `memcached`, `redirect`, `respond`, `metrics`, `purge`, `set`, `rewrite`, `if`, `else`, `break` |
 | Everywhere | All others, for example `header`, `compress` and `log`. Outside of sites they apply to all sites |
 
