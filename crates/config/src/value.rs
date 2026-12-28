@@ -125,6 +125,28 @@ values! {
 }
 
 impl Value {
+    /// Whether it is empty as long as the request has no answer.
+    pub fn is_of_the_answer(&self) -> bool {
+        matches!(
+            self,
+            Self::Status
+                | Self::Sent
+                | Self::SentBody
+                | Self::Seconds
+                | Self::AppAddress
+                | Self::AppStatus
+                | Self::AppSeconds
+                | Self::AppConnect
+                | Self::AppHead
+                | Self::AppSize
+                | Self::Cache
+                | Self::Answer(_)
+                | Self::AppHeader(_)
+        )
+    }
+}
+
+impl Value {
     /// Whether only the files of the line `countries` can say it.
     pub fn is_place(&self) -> bool {
         use Value::*;

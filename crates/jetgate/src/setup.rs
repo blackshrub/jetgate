@@ -312,7 +312,8 @@ impl Lines {
         // An application believes these headers, so nobody brings one along, also where no login stands in front of it.
         of_logins.iter().for_each(|name| ready.replaced.add(name));
         let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
-        let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
+        let asked = settings.logs.iter().filter_map(|(_, test)| test.as_ref()).flat_map(|test| test.texts());
+        let later: Vec<&Value> = formats.chain(asked).chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
         // A record about a request has the lines of the answer in it.
         let audit = settings.rules.map(|rules| &firewalls[rules].firewall.program.settings.audit);
         let has_records = settings.rule_log.is_some() || audit.is_some_and(|audit| audit.file.is_some() || audit.folder.is_some());

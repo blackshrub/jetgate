@@ -643,7 +643,7 @@ pub struct CookieFlags {
     pub same_site: Option<&'static str>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Test {
     /// Neither empty nor `0`.
     Holds(Text),
@@ -659,6 +659,26 @@ pub enum Test {
 }
 
 impl Test {
+    /// Everything that it looks at.
+    pub fn texts(&self) -> Vec<&Text> {
+        match self {
+            Self::Holds(text) | Self::Matches(text, _) | Self::Fits(text, _) | Self::Exists(text, _) => vec![text],
+            Self::Is(one, others) => std::iter::once(one).chain(others).collect(),
+            Self::Not(test) => test.texts(),
+            Self::All(tests) => tests.iter().flat_map(Self::texts).collect(),
+        }
+    }
+
+    /// The same, but what the groups of another pattern have found stays.
+    pub fn without_groups(self) -> Self {
+        match self {
+            Self::Matches(text, pattern) => Self::Fits(text, pattern),
+            Self::Not(test) => Self::Not(Box::new(test.without_groups())),
+            Self::All(tests) => Self::All(tests.into_iter().map(Self::without_groups).collect()),
+            other => other,
+        }
+    }
+
     /// Whether nothing in it depends on a request.
     pub fn is_always_the_same(&self) -> bool {
         let is_fixed = |text: &Text| text.as_fixed().is_some();
@@ -910,7 +930,7 @@ pub struct Settings {
     pub hold_answers: Option<u64>,
 
     pub times: Times,
-    pub logs: Vec<(usize, Option<Text>)>,
+    pub logs: Vec<(usize, Option<Test>)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

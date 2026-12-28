@@ -2923,6 +2923,22 @@ jetgate.conf:3:11: texts leave as UTF-8, which every browser reads, and not as k
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a condition that asks for the answer before there is one
+example.com {
+  if {status} is 404 {
+    log /var/log/lost.log
+  }
+  app 127.0.0.1:3000
+}
+---
+jetgate.conf:2:6: this condition is decided before there is an answer, so "{status}" is always empty here
+  2 |   if {status} is 404 {
+    |      ^^^^^^^^
+  A log can have this condition: log FILE if {status} is 404. A page for an error has a line of its own: errors 404 /lost.html
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === charset from an encoding that nobody knows
 example.com {
   files /var/www
@@ -2934,6 +2950,28 @@ jetgate.conf:3:22: jetgate does not know the encoding "window-1251"
     |                      ^^^^^^^^^^^
   Write this instead:
     |   charset utf-8 from windows-1251
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== the same behind else, beside a block that an error page leads to
+example.com {
+  errors 404 /sorry/lost.html
+  app 127.0.0.1:3000
+  /sorry/* { if {status} is 404 { header X-Lost yes } }
+  /shop {
+    if {method} is POST {
+      header X-Kind order
+    } else if {path} ~ ^/shop/a and not {app.header.x-kind} {
+      header X-Kind page
+    }
+  }
+}
+---
+jetgate.conf:8:41: this condition is decided before there is an answer, so "{app.header.x-kind}" is always empty here
+  8 |     } else if {path} ~ ^/shop/a and not {app.header.x-kind} {
+    |                                         ^^^^^^^^^^^^^^^^^^^
+  A log can have this condition: log FILE if {path} ~ ^/shop/a and not {app.header.x-kind}. A page for an error has a line of its own: errors 404 /lost.html
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
@@ -2964,6 +3002,20 @@ jetgate.conf:3:29: "charset" needs nothing more, or the word always
     |                             ^^^^^
   Write this instead:
     |   charset utf-8 from koi8-r
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== two conditions for a log
+example.com {
+  app 127.0.0.1:3000
+  log lost.log if {status} is 404 or {status} is 410
+}
+---
+jetgate.conf:3:35: there is no "or" in a condition
+  3 |   log lost.log if {status} is 404 or {status} is 410
+    |                                   ^^
+  Values stand behind each other, without a word between them: {status} is 404 500. A pattern covers more of them: {status} ~ ^[45]
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf

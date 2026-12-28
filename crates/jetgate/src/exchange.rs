@@ -729,7 +729,7 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
         note_end(client, &mut plan.known, result.is_ok());
     }
     if has_logs {
-        write_down(setup, &plan.known);
+        write_down(setup, &mut plan.known);
     }
     if let Some((time, counting)) = counting {
         counting.end(&plan.known, time, verdict);
@@ -1045,9 +1045,10 @@ fn note_end(client: &Client<'_>, known: &mut Known<'_>, is_answered: bool) {
 }
 
 /// Adds the request to the logs that want to have it.
-fn write_down(setup: &Rc<Setup>, known: &Known<'_>) {
-    for (number, condition) in &known.area.settings.logs {
-        if condition.as_ref().is_none_or(|text| known.holds(text)) {
+fn write_down(setup: &Rc<Setup>, known: &mut Known<'_>) {
+    let area = known.area;
+    for (number, condition) in &area.settings.logs {
+        if condition.as_ref().is_none_or(|test| crate::route::holds(known, test)) {
             setup.log_lines.add(known, *number, &setup.live.logs[*number]);
         }
     }

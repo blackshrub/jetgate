@@ -304,8 +304,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "log",
         Anywhere,
-        "log /var/log/jetgate/access.log\nlog access.log \"{client} {request} {status}\"\nlog off",
-        "Writes a line for every request.",
+        "log /var/log/jetgate/access.log\nlog access.log \"{client} {request} {status}\"\nlog lost.log if {status} ~ ^[45]\nlog off",
+        "Writes a line for every request, or with \"if\" for those that meet a condition.",
     ),
     // Steps.
     ("set", Anywhere, "set {name} {header.x-name}", "Gives a name to a value."),

@@ -181,6 +181,37 @@ fn steps_change_where_a_request_goes() {
     }
 }
 
+#[test]
+fn a_log_can_be_for_some_answers_only() {
+    let logs = "log lost.log if {status} is 404\nlog bad.log if {status} ~ ^([45]) and {path} is not /quiet\nlog parts.log \"{path} {1}\"";
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n~ ^/([a-z]+) {{\n{logs}\n}}\n}}");
+    let server = Server::with(&config, &[("www/start", "start")]);
+    has(&ask(&server, "/start", ""), &["200 "]);
+    has(&ask(&server, "/quiet", ""), &["404 "]);
+    has(&ask(&server, "/gone", ""), &["404 "]);
+    // The brackets in a condition leave alone what the block has found.
+    let all = ["/start start\n", "/quiet quiet\n", "/gone gone\n"].map(|line| (line, server.written("parts.log", line)));
+    all.iter().for_each(|(line, text)| assert!(text.contains(line), "{text}"));
+    server.written("lost.log", "/quiet");
+    let lost = server.written("lost.log", "/gone");
+    assert!(lost.contains("/quiet") && lost.contains("/gone") && !lost.contains("/start"), "{lost}");
+    let bad = server.written("bad.log", "/gone");
+    assert!(bad.contains("/gone") && !bad.contains("/quiet") && !bad.contains("/start"), "{bad}");
+}
+
+#[test]
+fn a_block_that_follows_an_answer_can_ask_for_it() {
+    let lines = "files www\nerrors 404 /gone.html\nerrors 403 @no\n\
+                 /gone.html { if {status} is 404 { header X-Was lost } }\n\
+                 @no { if {status} is 403 { header X-Was refused } }\n\
+                 /inner { internal\nif {status} ~ ^5 { header X-Was broken } }";
+    let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
+    let server = Server::with(&config, &[("www/gone.html", "gone")]);
+    has(&ask(&server, "/nothing", ""), &["404 ", "X-Was: lost\r\n", "\r\n\r\ngone"]);
+    let direct = ask(&server, "/gone.html", "");
+    assert!(direct.contains("200 ") && !direct.contains("X-Was"), "{direct}");
+}
+
 /// `{path}` is the file that was found by the time the answer goes out. What Apache's lines say about addresses relies on this.
 #[test]
 fn a_site_can_keep_the_address_that_was_asked_for() {

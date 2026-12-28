@@ -208,18 +208,20 @@ shop.example.com {
 
 A format that begins with `\{` is JSON, and every value is escaped accordingly. `jetgate values` lists all values.
 
-With `if` and a value at the end, a request is logged only if the value is neither empty nor `0`. This example writes errors to a file of
-their own:
+With `if` and a condition at the end, a request is logged only if it meets the condition. The condition is judged when the line is
+written, so it can ask for values of the answer, such as `{status}`, `{seconds}` or `{cache}`. A value alone is enough: it must be
+neither empty nor `0`. This example writes errors to a file of their own:
 
 ```jetgate
-map {is-error} from {status} { ~^[45] 1; else 0 }
-
 shop.example.com {
   log /var/log/jetgate/access.log
-  log /var/log/jetgate/errors.log if {is-error}
+  log /var/log/jetgate/errors.log if {status} ~ ^[45]
   files /var/www/shop
 }
 ```
+
+An `if` block is decided before there is an answer. If it asks for one of these values outside of a block for error pages,
+`jetgate check` reports a mistake.
 
 ## Messages as JSON
 

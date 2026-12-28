@@ -234,6 +234,12 @@ struct Loader {
     sign_ins: Vec<Arc<SignIn>>,
     /// Chosen like nginx does, in the site that is being read.
     alone: bool,
+    /// The conditions that are being read are judged when there is an answer.
+    is_answered: bool,
+    /// The paths that the lines `errors` lead to, for the site that is being read.
+    error_paths: Vec<String>,
+    /// How many of them stand outside of the sites, for all.
+    error_paths_of_all: Option<usize>,
     /// The blocks that are called, to see whether they exist.
     called: Vec<(At, String)>,
     ports: HashMap<(Address, bool), usize>,
@@ -278,6 +284,22 @@ fn whole(line: &Line) -> Line {
             Line { words: line.words[..names].to_vec(), block: Some(vec![inner]), remarks: line.remarks.clone() }
         }
         _ => line.clone(),
+    }
+}
+
+/// The paths that a line `errors` leads to.
+fn paths_of_errors(line: &Line) -> Vec<String> {
+    let path = |word: &Word| word.text.split('?').next().filter(|path| path.starts_with('/')).map(str::to_owned);
+    line.words.iter().skip(1).filter_map(path).collect()
+}
+
+/// The same for all lines here and in the blocks below.
+fn find_paths_of_errors(lines: &[Line], paths: &mut Vec<String>) {
+    for line in lines {
+        if line.name() == "errors" {
+            paths.extend(paths_of_errors(line));
+        }
+        find_paths_of_errors(line.block.as_deref().unwrap_or_default(), paths);
     }
 }
 
@@ -1292,6 +1314,9 @@ impl Loader {
         let hosts: Vec<Host> = line.words.iter().filter_map(|word| self.host(word)).collect();
         let lines = line.block.as_deref().unwrap_or_default();
         self.alone = false;
+        let of_all = *self.error_paths_of_all.get_or_insert(self.error_paths.len());
+        self.error_paths.truncate(of_all);
+        find_paths_of_errors(lines, &mut self.error_paths);
         let number = self.config.sites.len();
         let mut draft = Draft::default();
         // What belongs to the site as a whole.
@@ -2294,7 +2319,10 @@ impl Loader {
                 // With nginx, nothing in a condition reaches another block.
                 from.cases.truncate(1);
             }
+            let before = self.is_answered;
+            self.is_answered = before || self.follows_an_answer(head, inner);
             let (below, from) = self.area(inner, &from, line, Some(head), draft);
+            self.is_answered = before;
             if let Head::Start(path, _) = head {
                 starts.push((path.clone(), from));
             }
@@ -2883,8 +2911,16 @@ impl Loader {
                     }
                     let condition = match &words[1 + usize::from(has_format)..] {
                         [] => None,
-                        [word, condition] if word.text == "if" => Some(self.text(condition)),
-                        rest => return self.needs(line, rest.first(), "nothing more, or \"if\" and a value").unwrap_or(true),
+                        [word, value] if word.text == "if" => Some(Test::Holds(self.text(value))),
+                        [word, condition @ ..] if word.text == "if" && !condition.is_empty() => {
+                            // It is judged when the line is written.
+                            let before = std::mem::replace(&mut self.is_answered, true);
+                            let test = self.tests(line, condition, false);
+                            self.is_answered = before;
+                            let Some(test) = test else { return true };
+                            Some(test.without_groups())
+                        }
+                        rest => return self.needs(line, rest.first(), "nothing more, or \"if\" and a condition").unwrap_or(true),
                     };
                     settings.logs.push((number, condition));
                 }
@@ -3031,6 +3067,7 @@ impl Loader {
     }
 
     fn errors(&mut self, line: &Line, settings: &mut Settings) {
+        self.error_paths.extend(paths_of_errors(line));
         let words = &line.words[1..];
         let mut page = ErrorPage { statuses: Vec::new(), status: None, to: Text::default() };
         let mut rest = words.iter();
@@ -3961,8 +3998,13 @@ impl Loader {
     fn tests(&mut self, line: &Line, words: &[Word], is_of_nginx: bool) -> Option<Test> {
         let is_joint = |word: &&Word| !word.quoted && matches!(&*word.text, "and" | "or");
         if let Some(word) = words.iter().find(|word| is_joint(word) && word.text == "or") {
-            let fix = "Values stand behind each other, without a word between them: {method} is GET POST. \
-                       For two conditions, write the second one behind the first: if ... { } else if ... { }";
+            let fix = if line.name() == "log" {
+                "Values stand behind each other, without a word between them: {status} is 404 500. \
+                 A pattern covers more of them: {status} ~ ^[45]"
+            } else {
+                "Values stand behind each other, without a word between them: {method} is GET POST. \
+                 For two conditions, write the second one behind the first: if ... { } else if ... { }"
+            };
             self.wrong(word.at, "there is no \"or\" in a condition", Fix::Do(fix.to_owned()));
             return None;
         }
@@ -3998,9 +4040,9 @@ impl Loader {
         if let (Some(kind), Some((path, more))) = (kind, rest.split_first()) {
             let more = more.iter().find(|word| word.text != "exists");
             let advice = "Ask for each file in a condition of its own, and put quotes around a name with spaces.";
-            return self.is_last(path, more, advice).then(|| Test::Exists(self.text(path), kind));
+            return self.is_last(path, more, advice).then(|| Test::Exists(self.asked(line, path), kind));
         }
-        let value = self.text(first);
+        let value = self.asked(line, first);
         let sign = rest.first().map_or("", |word| &word.text);
         let (sign, rest) = match (sign, rest.get(1)) {
             ("is", Some(word)) if word.text == "not" && !word.quoted => ("!=", &rest[1..]),
@@ -4009,7 +4051,7 @@ impl Loader {
         let (is_not, sign) = sign.strip_prefix('!').filter(|sign| !sign.is_empty()).map_or((false, sign), |sign| (true, sign));
         let test = match (sign, rest.get(1)) {
             ("", _) => Test::Holds(value),
-            ("is" | "=", Some(_)) => Test::Is(value, rest[1..].iter().map(|other| self.text(other)).collect()),
+            ("is" | "=", Some(_)) => Test::Is(value, rest[1..].iter().map(|other| self.asked(line, other)).collect()),
             ("~" | "~*", Some(pattern)) => {
                 let advice = "Write several patterns as one, with | between them, and put quotes around a pattern with spaces.";
                 if !self.is_last(pattern, rest.get(2), advice) {
@@ -4022,6 +4064,37 @@ impl Loader {
             _ => return self.needs(line, words.get(1), what),
         };
         Some(if is_not { Test::Not(Box::new(test)) } else { test })
+    }
+
+    /// Whether requests come into this block that have an answer already, such as those for an error page.
+    fn follows_an_answer(&self, head: &Head, lines: &[Line]) -> bool {
+        let is_internal = |line: &Line| line.name() == "internal" && line.words.get(1).is_none_or(|word| word.text != "off");
+        let is_led_here = |path: &String| {
+            // A value may stand in it, as in /errors/{status}.html.
+            let (start, is_open) = path.split_once('{').map_or((&**path, false), |(start, _)| (start, true));
+            match head {
+                Head::Exact(own) => start == own || is_open && own.starts_with(start),
+                Head::Start(own, _) => start.starts_with(&**own) || is_open && own.starts_with(start),
+                Head::Pattern(pattern) => is_open || pattern.is_match(start.as_bytes()),
+                Head::Named(_) => true,
+            }
+        };
+        matches!(head, Head::Named(_)) || lines.iter().any(is_internal) || self.error_paths.iter().any(is_led_here)
+    }
+
+    /// A text in a condition. As long as there is no answer, it cannot ask about one.
+    fn asked(&mut self, line: &Line, word: &Word) -> Text {
+        let text = self.text(word);
+        if !self.alone && !self.is_answered && text.values().any(|value| value.is_of_the_answer()) {
+            let condition = &line.words[1 + usize::from(line.name() == "else")..];
+            let condition = as_written(condition, false);
+            let fix = format!(
+                "A log can have this condition: log FILE if {condition}. A page for an error has a line of its own: errors 404 /lost.html"
+            );
+            let text = format!("this condition is decided before there is an answer, so \"{}\" is always empty here", word.text);
+            self.wrong(word.at, text, Fix::Do(fix));
+        }
+        text
     }
 
     /// Whether nothing comes after this word of a condition.

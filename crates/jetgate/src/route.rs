@@ -262,7 +262,8 @@ fn in_order<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step], changed
     Turn::GoOn
 }
 
-fn holds(known: &mut Known, test: &Test) -> bool {
+/// Whether a condition is met, by what is known of the request now.
+pub fn holds(known: &mut Known, test: &Test) -> bool {
     match test {
         Test::Holds(text) => known.holds(text),
         Test::Is(one, others) => {
