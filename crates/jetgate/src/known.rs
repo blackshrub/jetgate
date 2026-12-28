@@ -166,6 +166,8 @@ pub struct Known<'s> {
     signed: Cell<Option<(&'s Signed, &'static [u8])>>,
     /// What the check of the token has found.
     token: RefCell<Option<Rc<Checked<'s>>>>,
+    /// What the check of the name and the password has found.
+    pub login: crate::login::Found<'s>,
     depth: Cell<u8>,
 }
 
@@ -369,6 +371,7 @@ impl<'s> Known<'s> {
             is_endless: false,
             signed: Cell::new(None),
             token: RefCell::default(),
+            login: None,
             depth: Cell::new(0),
         }
     }

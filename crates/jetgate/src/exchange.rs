@@ -8,7 +8,7 @@ use crate::{
     http1,
     known::{Known, Reply, Visitor, bare, encode, is_condition, port},
     limits::{self, Counter},
-    list, net,
+    list, login, net,
     numbers::{self, Counting, Reason},
     part::{Part, Pieces, Text},
     reuse::Reused,
@@ -693,6 +693,10 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
                 Some(text) => return send_numbers(client, &mut plan.known, is_short, text).await,
                 None => Next::Refuse(503),
             },
+            Next::Check(login) => {
+                Box::pin(login::check(&mut plan.known, login)).await;
+                route::come_in(&mut plan.known)
+            }
             Next::Ask(question) => match Box::pin(beside::ask(client, plan, question)).await? {
                 Some(next) => next,
                 None => return Ok(()),

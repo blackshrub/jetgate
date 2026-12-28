@@ -1,7 +1,7 @@
 # Access control
 
-Access rules determine which clients can open a site or a path. They evaluate the client address, an external login service, the request
-method or a signature in the link. Without such rules, a site is open to all clients.
+Access rules determine which clients can open a site or a path. They evaluate the client address, a name and a password, an external login
+service, the request method or a signature in the link. Without such rules, a site is open to all clients.
 
 Rules of a site apply to all of its paths. The block of a path can replace them.
 
@@ -119,6 +119,47 @@ To show a page of the site instead of the response of the authentication service
   service.
 - **Protocols:** WebSocket, HTTP/2, HTTP/3 and uploads are supported.
 
+## Names and passwords
+
+`login` admits only clients that send a name and a password from a file (HTTP Basic authentication,
+[RFC 7617](https://www.rfc-editor.org/rfc/rfc7617)). The browser asks for them in a dialog of its own, which shows the title:
+
+```jetgate
+example.com {
+  login /etc/jetgate/users "Staff only"
+  app 127.0.0.1:3000
+  app-header X-User {user}
+
+  /admin/* login /etc/jetgate/users "Administration" for alice bob
+  /health login off
+}
+```
+
+The file has one line `name:hash` for each person. `htpasswd` creates the file and adds names. It belongs to the package `apache2-utils`
+on Debian and Ubuntu, and to `httpd-tools` on Fedora and Red Hat:
+
+```sh
+htpasswd -B -c /etc/jetgate/users alice
+htpasswd -B /etc/jetgate/users bob
+```
+
+- **Names:** with `for`, only the names in the list are admitted. Without it, every name in the file is admitted. `{user}` contains the name
+  of the admitted client and is available in headers, conditions and logs.
+- **Hashes:** bcrypt (`$2y$`, `$2b$`, `$2a$`), SHA-512 and SHA-256 crypt (`$6$`, `$5$`), MD5 crypt (`$apr1$`, `$1$`), `{SSHA}`, `{SHA}` and
+  `{PLAIN}`. Use bcrypt for new passwords. A line with another hash admits nobody, and `jetgate -t` states the number of the line and the
+  command for a new hash.
+- **Changes:** a new, changed or removed password takes effect within a second, without a reload.
+- **Responses:** a missing or wrong password is answered with status 401. If the file cannot be read, the status is 403 and the log states
+  the reason. An unknown name is rejected after the same time as a wrong password, so the time does not reveal which names exist.
+- **Load:** the check of a bcrypt hash with cost 10 takes about 100 milliseconds, and each step more doubles the time. Separate threads do
+  this work, on at most half of the cores, and requests of other clients do not wait for it. A correct password is not checked again for
+  five minutes. During this time, jetgate stores a keyed hash of it in memory, and never the password. If more than 256 checks are waiting,
+  further ones are answered with status 503.
+- **Application:** the application receives the header `Authorization` as the client has sent it.
+- **Cache:** a stored page is delivered only to clients that are admitted. The response to a request with a password is stored only if the
+  application permits it with `Cache-Control: public` or `s-maxage`.
+- **Encryption:** the browser sends the password with every request. Use `login` only on sites with a certificate.
+
 ## JSON Web Tokens
 
 `token` admits only clients that present a valid JSON Web Token ([RFC 7519](https://www.rfc-editor.org/rfc/rfc7519)). jetgate verifies the
@@ -200,13 +241,13 @@ app.example.com {
   list are separated by commas. Claims are available in headers, conditions and logs, and as the key of a rate limit. A header that is set
   with `app-header` replaces the header of the same name that the client has sent.
 - **Algorithms:** RS256, PS256, ES256 and HS256, each also with 384 and 512, and EdDSA. The key determines which algorithms are accepted.
-- **Order of checks:** address rules are evaluated first, then the token, and then the external authentication service.
+- **Order of checks:** address rules are evaluated first, then the password, the token, and the external authentication service.
 - **Cache:** with [`cache`](cache.md), a page is stored only if the key of the cache contains a claim, such as `{token.sub}`.
 
 ## Combining address rules and authentication
 
-By default, a client has to meet all conditions. With `need any`, one condition is sufficient, including a valid token. In this example,
-clients in the office network do not have to log in:
+By default, a client has to meet all conditions. With `need any`, one condition is sufficient, including a correct password or a valid
+token. In this example, clients in the office network do not have to log in:
 
 ```jetgate
 app.example.com {

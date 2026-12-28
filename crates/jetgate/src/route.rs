@@ -3,10 +3,12 @@ use crate::{
     files::{Entry, What},
     http::write_field,
     known::{Known, clean, encode},
+    login,
 };
 use config::{
     model::{
-        Access, Answer, App, Area, Ask, Beside, Kind, List, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut, Test, Then, To,
+        Access, Answer, App, Area, Ask, Beside, Kind, List, Login, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut, Test,
+        Then, To,
     },
     pattern::Pattern,
     types,
@@ -39,6 +41,8 @@ pub enum Next<'s> {
     Secure(u16, Vec<u8>),
     /// Somebody else has to say first whether it may pass.
     Ask(&'s Ask),
+    /// A password has to be checked, which takes a while.
+    Check(&'s Login),
     /// Pages have to leave a cache.
     Purge(&'s TakeOut),
     /// What is in a folder: its path, and where it lies.
@@ -272,7 +276,10 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     // Everybody may see the page for an error, but not with a site like nginx.
     let ask = settings.ask.as_ref().filter(|ask| ask.is_short || !known.is_page);
     let has_token = settings.token.is_some() && (settings.like_nginx || !known.is_page);
-    if said == Some(false) && !(settings.any && (ask.is_some() || has_token)) {
+    // In a site like nginx, a variable can say that some visitors need no password.
+    let is_off = |login: &Login| settings.like_nginx && known.filled(&login.realm) == b"off";
+    let login = settings.login.as_ref().filter(|login| (settings.like_nginx || !known.is_page) && !is_off(login));
+    if said == Some(false) && !(settings.any && (ask.is_some() || has_token || login.is_some())) {
         return Some(Next::Refuse(403));
     }
     if let Some(purge) = &settings.cache.purge {
@@ -291,6 +298,20 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         }
     }
     let mut is_enough = settings.any && said == Some(true);
+    if let Some(login) = login.filter(|_| !is_enough) {
+        match login::known(known, login) {
+            None => return Some(Next::Check(login)),
+            Some(Ok(name)) => (known.user, is_enough) = (name, settings.any),
+            // Whoever is asked next may still let them in.
+            Some(Err(401)) if settings.any && (has_token || ask.is_some()) => {}
+            Some(Err(status)) => {
+                if status == 401 {
+                    want_password(known, login);
+                }
+                return Some(Next::Refuse(status));
+            }
+        }
+    }
     if has_token && !is_enough {
         match known.token().and_then(|token| token.refusal()) {
             None => is_enough = settings.any,
@@ -300,12 +321,34 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
                 if !known.is_page {
                     write_field(name, how.as_bytes(), &mut known.extra);
                 }
+                if let Some(login) = login.filter(|_| settings.any && status == 401) {
+                    want_password(known, login);
+                }
                 return Some(Next::Refuse(status));
             }
         }
     }
     known.question = ask.filter(|ask| !is_enough && !known.agreed.is_some_and(|agreed| is_same(agreed, ask)));
     None
+}
+
+/// Has the browser ask for a name and a password.
+fn want_password(known: &mut Known, login: &Login) {
+    // The page for the error comes with what was said before.
+    if known.is_page {
+        return;
+    }
+    let is_plain = known.area.settings.like_nginx;
+    let mut how = b"Basic realm=\"".to_vec();
+    for byte in known.filled(&login.realm) {
+        // nginx writes it as it is.
+        if matches!(byte, b'"' | b'\\') && !is_plain {
+            how.push(b'\\');
+        }
+        how.push(if byte.is_ascii_control() { b' ' } else { byte });
+    }
+    how.extend_from_slice(if is_plain { b"\"" } else { b"\", charset=\"UTF-8\"" });
+    write_field(b"www-authenticate", &how, &mut known.extra);
 }
 
 /// Whether it is the same question, so that the answer is known. A request that goes from one block to another is asked about once then.
@@ -352,8 +395,13 @@ fn named<'s>(known: &mut Known<'s>, name: &str) -> Next<'s> {
     match enter(known) {
         Turn::Again => go(known),
         Turn::Done(next) => next,
-        _ => allowed(known).unwrap_or_else(|| answer(known)),
+        _ => come_in(known),
     }
+}
+
+/// Goes on in the block that was found, if the visitor may come in there.
+pub fn come_in<'s>(known: &mut Known<'s>) -> Next<'s> {
+    allowed(known).unwrap_or_else(|| answer(known))
 }
 
 /// What the block answers.

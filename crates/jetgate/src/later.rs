@@ -1,7 +1,7 @@
 //! Work that can wait, and that nobody else should notice.
 use crate::net;
 use std::{
-    sync::{OnceLock, mpsc},
+    sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     thread,
 };
 
@@ -10,17 +10,23 @@ pub type Job = Box<dyn FnOnce() + Send>;
 /// More jobs than this are not worth waiting for.
 const MOST: usize = 256;
 
-/// A thread that does one job after the other. It begins with the first one.
+/// A thread that does one job after the other, or several that share the jobs. They begin with the first one.
 pub struct Later {
     name: &'static str,
     /// How much it lets others go first, from 0 to 19.
     nice: i32,
+    /// Half of the cores may work at the same time.
+    is_wide: bool,
     jobs: OnceLock<mpsc::SyncSender<Job>>,
 }
 
 impl Later {
     pub const fn new(name: &'static str, nice: i32) -> Self {
-        Self { name, nice, jobs: OnceLock::new() }
+        Self { name, nice, is_wide: false, jobs: OnceLock::new() }
+    }
+
+    pub const fn wide(name: &'static str, nice: i32) -> Self {
+        Self { name, nice, is_wide: true, jobs: OnceLock::new() }
     }
 
     /// Says whether the job will be done. It is not if there is too much to do already.
@@ -30,16 +36,24 @@ impl Later {
 
     fn begin(&self) -> mpsc::SyncSender<Job> {
         let (sender, jobs) = mpsc::sync_channel::<Job>(MOST);
-        let nice = self.nice;
+        let (jobs, nice) = (Arc::new(Mutex::new(jobs)), self.nice);
         let work = move || {
             // A worker has started it, which may have a core of its own that it needs for its visitors.
             net::stay_on(net::cores());
             // SAFETY: this only changes how often this thread gets a processor.
             unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
-            jobs.into_iter().for_each(|job| job());
+            loop {
+                // Whoever has a job lets the next one wait for another.
+                let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                let Ok(job) = job else { return };
+                job();
+            }
         };
-        // Without a thread every job is refused.
-        let _ = thread::Builder::new().name(self.name.to_owned()).spawn(work);
+        let threads = if self.is_wide { (net::cores().len() / 2).max(1) } else { 1 };
+        for work in std::iter::repeat_n(work, threads) {
+            // Without a thread every job is refused.
+            let _ = thread::Builder::new().name(self.name.to_owned()).spawn(work);
+        }
         sender
     }
 }

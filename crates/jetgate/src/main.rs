@@ -30,6 +30,7 @@ mod limits;
 mod links;
 mod list;
 mod log;
+mod login;
 mod mail;
 mod memory;
 mod net;

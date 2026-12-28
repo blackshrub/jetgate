@@ -4,7 +4,7 @@ use crate::{
     control::Server,
     epoll, fail,
     handover::{Line, Program},
-    keeper, log, net,
+    keeper, log, login, net,
     rights::Rights,
     setup::{self, Live},
     systemd,
@@ -665,6 +665,8 @@ impl Found {
         match &live {
             Ok(live) if is_check => {
                 addresses(live, &self.base, &mut wrong);
+                let notes = login::notes(live, &self.base);
+                self.checked.notes.extend(notes.into_iter().map(|(at, text)| Problem::note(at, text)));
                 match Rights::find(&live.config) {
                     Ok(rights) => {
                         let closed = keeper::complain(rights.as_ref(), live, &self.base);

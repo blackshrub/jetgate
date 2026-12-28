@@ -943,3 +943,21 @@ fn tokens_are_checked_over_http2_too() {
         (answer.status().parse().unwrap(), how)
     });
 }
+
+#[test]
+fn passwords_are_checked_over_http2_too() {
+    use common::{
+        bearer::house,
+        logins::{USERS, check_logins, lines},
+    };
+    let house = house();
+    let files = [("users", USERS)];
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\n{}}}\n", lines(&house.address.to_string())), &files);
+    check_logins(&house, &mut |target, fields| {
+        let mut client = Client::new(&server);
+        let stream = client.ask("GET", target, fields, true);
+        let answer = client.answer(stream);
+        let how = answer.head.iter().find(|(name, _)| name == "www-authenticate").map_or_else(String::new, |(_, how)| how.clone());
+        (answer.status().parse().unwrap(), how)
+    });
+}

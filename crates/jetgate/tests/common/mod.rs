@@ -3,6 +3,7 @@
 pub mod authority;
 pub mod bearer;
 pub mod forms;
+pub mod logins;
 pub mod origin;
 pub mod visitors;
 

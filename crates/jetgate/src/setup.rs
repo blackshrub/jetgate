@@ -12,6 +12,7 @@ use crate::{
     limits::Counter,
     links::Rule,
     log::{self, Log},
+    login::{self, Books},
     memory,
     numbers::{OfSite, OfStream},
     runtime::{here, sleep},
@@ -49,6 +50,8 @@ pub struct Live {
     pub ports: Ports,
     /// Those whose tokens let visitors in.
     pub issuers: Issuers,
+    /// The files with the passwords of visitors.
+    pub books: Books,
     firewalls: Vec<Arc<Judge>>,
     /// By the number of the block.
     ready: Vec<Ready>,
@@ -272,7 +275,6 @@ fn missing(config: &Config) -> Vec<(At, &'static str)> {
     for (_, area) in blocks(config) {
         let settings = &area.settings;
         let mut say = |is_so: bool, what| all.extend(is_so.then_some((area.at, what)));
-        say(settings.login.is_some(), "login");
         say(settings.speed > 0, "speed");
         say(settings.app_certificate != model::Checked::No, "app-certificate");
         say(answers(area).any(|answer| matches!(answer, Answer::App(app) if app.tls)), "applications behind https");
@@ -347,7 +349,7 @@ impl Judge {
 }
 
 /// All blocks of a configuration, with their sites.
-fn blocks(config: &Config) -> Vec<(&Site, &Area)> {
+pub fn blocks(config: &Config) -> Vec<(&Site, &Area)> {
     // Those that take the place of a block are in no list.
     fn inner<'c>(steps: &'c [Step], site: &'c Site, all: &mut Vec<(&'c Site, &'c Area)>) {
         for step in steps {
@@ -464,12 +466,15 @@ impl Live {
         let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
         let tokens = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.token.as_deref());
         let issuers = issuers::of(tokens, before.map(|before| &before.issuers));
+        let logins = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.login.as_ref());
+        let books = login::books(logins, base, before.map(|before| &before.books));
         Ok(Self {
             config,
             temporary,
             doors: Vec::new(),
             ports,
             issuers,
+            books,
             firewalls,
             ready,
             counters,
