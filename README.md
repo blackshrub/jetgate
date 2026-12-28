@@ -141,7 +141,8 @@ example.com {
 ```
 
 It includes a certificate from Let's Encrypt and its renewal, HTTP/1.1, HTTP/2 and HTTP/3, the redirect to HTTPS, compression, the headers
-that tell the application who is asking, and the firewall. `jetgate words` lists every directive with an example.
+that tell the application who is asking, and the firewall. `jetgate words` lists every directive with an example,
+and [Configuration language](docs/configuration.md) explains how a configuration is built.
 
 ## Functions
 

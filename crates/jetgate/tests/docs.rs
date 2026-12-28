@@ -16,15 +16,25 @@ struct Example {
     text: String,
 }
 
-/// The README and all pages of the documentation, with their names.
-fn pages() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+/// The folder with the README.
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// The README and all pages of the documentation.
+fn files() -> Vec<PathBuf> {
+    let root = root();
     let mut files = vec![root.join("README.md")];
     files.extend(fs::read_dir(root.join("docs")).unwrap().map(|entry| entry.unwrap().path()));
     files.retain(|file| file.extension().is_some_and(|end| end == "md"));
     files.sort();
     assert!(files.len() > 4, "{files:?}");
-    files.iter().map(|file| (file.file_name().unwrap().to_string_lossy().into_owned(), fs::read_to_string(file).unwrap())).collect()
+    files
+}
+
+/// The same with their names.
+fn pages() -> Vec<(String, String)> {
+    files().iter().map(|file| (file.file_name().unwrap().to_string_lossy().into_owned(), fs::read_to_string(file).unwrap())).collect()
 }
 
 /// What stands between lines with three backticks.
@@ -205,4 +215,64 @@ fn every_command_exists() {
             );
         }
     }
+}
+
+/// The lines of a page that belong to no example, with their numbers.
+fn prose(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut is_example = false;
+    (1..).zip(text.lines()).filter(move |(_, line)| {
+        let is_fence = line.trim_start().starts_with("```");
+        is_example ^= is_fence;
+        !is_example && !is_fence
+    })
+}
+
+/// What leads to the headings of a page, as GitHub makes it from their words.
+fn anchors(text: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    for (_, line) in prose(text) {
+        let title = line.trim_start_matches('#');
+        if title.len() == line.len() || !title.starts_with(' ') {
+            continue;
+        }
+        let words = title.trim().to_lowercase().replace(' ', "-");
+        let anchor: String = words.chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).collect();
+        // Headings with the same words are counted.
+        let (mut name, mut number) = (anchor.clone(), 0);
+        while all.contains(&name) {
+            number += 1;
+            name = format!("{anchor}-{number}");
+        }
+        all.push(name);
+    }
+    all
+}
+
+/// Every link to a file of ours, or to a heading in it, and every picture is there. Other websites are not asked.
+#[test]
+fn every_link_leads_somewhere() {
+    let root = root();
+    let mut pages = files();
+    pages.extend(["CONTRIBUTING.md", "SECURITY.md"].map(|name| root.join(name)));
+    let (mut count, mut lost) = (0, Vec::new());
+    for page in &pages {
+        let text = fs::read_to_string(page).unwrap();
+        for (number, line) in prose(&text) {
+            let marks = [("](", ')'), ("href=\"", '"'), ("src=\"", '"'), ("srcset=\"", '"')];
+            let links =
+                marks.iter().flat_map(|&(start, end)| line.split(start).skip(1).filter_map(move |rest| rest.split([end, ' ']).next()));
+            for link in links.filter(|link| !link.contains("://") && !link.starts_with("mailto:")) {
+                let (file, anchor) = link.split_once('#').unwrap_or((link, ""));
+                let target = if file.is_empty() { page.clone() } else { page.parent().unwrap().join(file) };
+                let is_page = target.extension().is_some_and(|end| end == "md");
+                let has_anchor = || anchors(&fs::read_to_string(&target).unwrap()).iter().any(|other| other == anchor);
+                if !target.exists() || is_page && !anchor.is_empty() && !has_anchor() {
+                    lost.push(format!("{}:{number}: {link}", page.strip_prefix(&root).unwrap().display()));
+                }
+                count += 1;
+            }
+        }
+    }
+    assert!(lost.is_empty(), "these links lead nowhere:\n{}", lost.join("\n"));
+    assert!(count > 100, "{count} links");
 }

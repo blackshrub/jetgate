@@ -13,7 +13,8 @@ jetgate stop            # stops the server
 ```
 
 The commands find the running server without further options. Each one returns when the operation is complete, reports the result, and exits
-with code 0 only if it was successful. `jetgate help` lists all commands.
+with code 0 only if it was successful. `jetgate help` lists all commands, and
+[Configuration language](configuration.md) explains how a configuration is written.
 
 ## Fail-Safe Configuration
 
