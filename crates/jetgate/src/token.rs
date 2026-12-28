@@ -1,5 +1,5 @@
 //! Checks the JSON Web Token of a visitor, and says why they do not come in with it (RFC 6750).
-use crate::{known::Known, runtime::here};
+use crate::{issuers::Source, known::Known, runtime::here};
 use config::model::{Carrier, Token, TokenKeys};
 use std::slice;
 use tokens::{Claims, Wrong, json::Value};
@@ -15,8 +15,8 @@ pub struct Checked<'s> {
 /// Why a visitor does not come in.
 #[derive(Clone, Copy)]
 enum No {
-    /// There are no keys yet, so nobody knows whether the token is good.
-    Keys,
+    /// Its key is not here, so nobody knows whether the token is good. In so many seconds it may be.
+    Keys(&'static str),
     Missing,
     Several,
     Bad(Wrong),
@@ -30,8 +30,10 @@ impl<'s> Checked<'s> {
             TokenKeys::File(keys) => {
                 find(known, &rule.from).and_then(|token| keys.check(token, here().second(), &rule.wanted).map_err(No::Bad))
             }
-            // Nobody asks the issuer yet.
-            TokenKeys::Issuer(_) => Err(No::Keys),
+            TokenKeys::Issuer(place) => {
+                let source = known.setup.live.issuers.get(place).ok_or(No::Keys("5"));
+                source.and_then(|source| check(source, find(known, &rule.from), rule))
+            }
         };
         match claims {
             Ok(claims) => {
@@ -46,7 +48,7 @@ impl<'s> Checked<'s> {
     pub fn refusal(&self) -> Option<(u16, &'static [u8], String)> {
         let because = |error: &str, why: &str| format!("Bearer error=\"{error}\", error_description=\"{why}\"");
         let (status, how) = match self.no? {
-            No::Keys => return Some((503, b"retry-after", "5".to_owned())),
+            No::Keys(seconds) => return Some((503, b"retry-after", seconds.to_owned())),
             No::Missing => (401, "Bearer".to_owned()),
             No::Several => (400, because("invalid_request", "There is more than one token in the request")),
             No::Bad(wrong) => (401, because("invalid_token", wrong.text())),
@@ -70,6 +72,22 @@ impl<'s> Checked<'s> {
             out.extend(part.bytes().map(|byte| if byte.is_ascii_control() { b' ' } else { byte }));
         }
     }
+}
+
+/// Checks a token with the keys of its issuer, who may have new ones.
+fn check(source: &Source, token: Result<&[u8], No>, rule: &Token) -> Result<Claims, No> {
+    let Some(keys) = source.keys() else {
+        // Because somebody waits, the issuer is asked again sooner.
+        if let Ok(token) = token {
+            source.may_have(token, None);
+        }
+        return Err(No::Keys("5"));
+    };
+    let token = token?;
+    keys.check(token, here().second(), &rule.wanted).map_err(|wrong| match wrong {
+        Wrong::Key if source.may_have(token, Some(&keys)) => No::Keys("1"),
+        wrong => No::Bad(wrong),
+    })
 }
 
 /// The token, from where the block says that it stands.

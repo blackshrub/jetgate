@@ -13,6 +13,7 @@ use crate::{
     exchange::purge,
     fail,
     handover::{self, Gift, Line, Older, Program},
+    issuers,
     log::{self, Log},
     memory, net, numbers,
     rights::Rights,
@@ -133,6 +134,7 @@ struct Keeper {
     shared: &'static Shared,
     rights: Option<Rights>,
     certificates: Option<certificates::Running>,
+    issuers: Option<certificates::Running>,
     files: certificates::Files,
     signals: Signals,
     control: Option<Control>,
@@ -197,6 +199,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let live = Arc::new(live);
     numbers::note_configuration(true);
     let certificates = certificates::start(live.clone(), &base, None);
+    let issuers = issuers::start(&live, None);
     let files = certificates::Files::new(&live, &base);
     let (is_ready, all_ready) = mpsc::channel::<()>();
     for number in 0..workers {
@@ -253,6 +256,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         shared,
         rights,
         certificates,
+        issuers,
         files,
         signals,
         control: control.ok(),
@@ -521,6 +525,7 @@ impl Keeper {
         live.resize_stores();
         let live = Arc::new(live);
         self.certificates = certificates::start(live.clone(), &found.base, self.certificates.take());
+        self.issuers = issuers::start(&live, self.issuers.take());
         self.files = certificates::Files::new(&live, &found.base);
         let is_heard = self.shared.change(&live, ears);
         let old = mem::replace(&mut self.live, live);
@@ -721,7 +726,7 @@ impl Keeper {
         } else {
             self.doors.close()
         }
-        self.certificates.iter().for_each(certificates::Running::stop);
+        self.certificates.iter().chain(&self.issuers).for_each(certificates::Running::stop);
         if is_soon {
             self.tell_older("stop");
         }

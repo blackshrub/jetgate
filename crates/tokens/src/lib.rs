@@ -128,7 +128,12 @@ impl Keys {
         if algorithm == "none" {
             return Err(Wrong::Unsigned);
         }
-        self.verify(key, algorithm, signed, &signature)?;
+        if let Err(wrong) = self.verify(key, algorithm, signed, &signature) {
+            // If a token says itself that it has ended, nobody needs to look for its key.
+            let has_ended = |claims: Value| matches!(date(&claims, "exp"), Ok(Some(end)) if end + wanted.leeway as f64 <= now as f64);
+            let is_over = matches!(wrong, Wrong::Key) && Value::read(&content).is_some_and(has_ended);
+            return Err(if is_over { Wrong::Ended } else { wrong });
+        }
 
         let claims = Value::read(&content).filter(|claims| matches!(claims, Value::Object(_))).ok_or(Wrong::Content)?;
         let (now, leeway) = (now as f64, wanted.leeway as f64);

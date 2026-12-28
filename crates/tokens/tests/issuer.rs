@@ -124,16 +124,30 @@ fn an_unknown_key_is_asked_for_at_once_but_not_all_the_time() {
     issuer.answer(502, &good(KEYS)).unwrap();
     // Somebody makes up one name after the other.
     assert!(issuer.unknown(503));
-    assert!((504..532).all(|now| !issuer.unknown(now)));
-    assert_eq!(issuer.question().0, 532);
+    assert!((504..530).all(|now| !issuer.unknown(now)));
+    assert_eq!(issuer.question().0, 530);
     // It never puts off what comes sooner, and it does not wait for the end of a long pause.
-    issuer.failed(600, "");
-    assert!(!issuer.unknown(601));
-    assert_eq!(issuer.question().0, 605);
+    issuer.failed(530, "");
+    assert!(!issuer.unknown(531));
+    assert_eq!(issuer.question().0, 535);
     (0..9).for_each(|_| drop(issuer.failed(700, "")));
     assert_eq!(issuer.question().0, 1000);
     assert!(issuer.unknown(710));
-    assert_eq!(issuer.question().0, 730);
+    assert_eq!(issuer.question().0, 710);
+    // The keys can change right after the issuer was asked as usual.
+    let mut issuer = known(100);
+    assert!(issuer.unknown(101));
+    assert_eq!(issuer.question().0, 101);
+}
+
+#[test]
+fn keys_from_before_a_restart_are_good_until_the_issuer_has_others() {
+    let mut issuer = place(HOME, HOME, Some(SET));
+    assert!(issuer.restore(b"{}").is_err() && issuer.keys().is_none());
+    issuer.restore(KEYS.as_bytes()).unwrap();
+    assert_eq!(issuer.question().0, 0);
+    issuer.failed(9, "");
+    assert!(issuer.keys().is_some());
 }
 
 #[test]

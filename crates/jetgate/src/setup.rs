@@ -6,6 +6,7 @@ use crate::{
     exchange::{Made, Param, hints::Hints, params},
     files::{Entry, Files, Shelf},
     http::{Dropped, Names, has_word, write_field},
+    issuers::{self, Issuers},
     known::{CONDITIONS, Visitor},
     learned::Learner,
     limits::Counter,
@@ -46,6 +47,8 @@ pub struct Live {
     /// Where visitors come in, by the numbers that the doors have for as long as the process runs.
     pub doors: Vec<Option<Door>>,
     pub ports: Ports,
+    /// Those whose tokens let visitors in.
+    pub issuers: Issuers,
     firewalls: Vec<Arc<Judge>>,
     /// By the number of the block.
     ready: Vec<Ready>,
@@ -459,11 +462,14 @@ impl Live {
             stream_logs.push(own);
         }
         let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
+        let tokens = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.token.as_deref());
+        let issuers = issuers::of(tokens, before.map(|before| &before.issuers));
         Ok(Self {
             config,
             temporary,
             doors: Vec::new(),
             ports,
+            issuers,
             firewalls,
             ready,
             counters,

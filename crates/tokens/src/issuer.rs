@@ -18,7 +18,7 @@ const MOST: u64 = 24 * 60 * 60;
 const FIRST_WAIT: u64 = 5;
 const MOST_WAIT: u64 = 300;
 
-/// Anybody can make up the name of a key, so there are at least this many seconds before the issuer is asked for one.
+/// Anybody can make up the name of a key, so the issuer is asked because of one only once in so many seconds.
 const PAUSE: u64 = 30;
 
 /// Who publishes keys, and where.
@@ -48,20 +48,26 @@ pub struct Issuer {
     keys: Option<Arc<Keys>>,
     /// When somebody has to be asked next.
     next: u64,
-    /// When the last round has ended, with keys or without.
-    asked: u64,
+    /// Until then, nobody is asked because of the name of a key.
+    quiet: u64,
     /// Those since the last keys.
     failures: u32,
 }
 
 impl Issuer {
     pub const fn new(place: Place) -> Self {
-        Self { place, found: None, keys: None, next: 0, asked: 0, failures: 0 }
+        Self { place, found: None, keys: None, next: 0, quiet: 0, failures: 0 }
     }
 
     /// The newest keys that could be used. As long as there are none, no token can be good.
     pub const fn keys(&self) -> Option<&Arc<Keys>> {
         self.keys.as_ref()
+    }
+
+    /// Takes the keys from a set that was good before the server was started again. The issuer is asked all the same.
+    pub fn restore(&mut self, set: &[u8]) -> Result<(), String> {
+        self.keys = Some(Arc::new(Keys::published(set)?));
+        Ok(())
     }
 
     /// When somebody has to be asked next, and which address.
@@ -89,7 +95,7 @@ impl Issuer {
             if is_set {
                 self.keys = Some(Arc::new(Keys::published(body)?));
                 self.next = now + answer.max_age.unwrap_or(USUAL).clamp(LEAST, MOST);
-                (self.asked, self.failures, self.found) = (now, 0, None);
+                (self.failures, self.found) = (0, None);
             } else {
                 self.found = Some(self.place.key_set(body)?);
                 self.next = now;
@@ -104,16 +110,18 @@ impl Issuer {
         let (_, address) = self.question();
         let wait = (FIRST_WAIT << self.failures.min(6)).min(MOST_WAIT);
         self.failures += 1;
-        (self.next, self.asked, self.found) = (now + wait, now, None);
+        (self.next, self.found) = (now + wait, None);
         // Parts of it can come from the answer, which may be long.
         format!("no keys from {address}: {}", why.chars().take(500).collect::<String>())
     }
 
     /// A token names a key that is not there, and the issuer may have a new one. Returns whether it is asked sooner because of that.
     pub fn unknown(&mut self, now: u64) -> bool {
-        let soon = now.max(self.asked + PAUSE);
+        let soon = now.max(self.quiet);
         let is_sooner = soon < self.next;
-        self.next = self.next.min(soon);
+        if is_sooner {
+            (self.next, self.quiet) = (soon, soon + PAUSE);
+        }
         is_sooner
     }
 }

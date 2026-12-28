@@ -7,6 +7,7 @@ mod store;
 mod text;
 
 use acme::{Account, Issued, Problem};
+pub use client::Client;
 pub use der::{Certificate, covers};
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer},
@@ -24,6 +25,7 @@ use std::{
     time::Duration,
 };
 use store::Tries;
+pub use store::{entry, write};
 pub use text::{day, from_base64};
 use tokens::json;
 
@@ -148,7 +150,8 @@ impl Control {
         self.wake();
     }
 
-    fn stopped(&self) -> bool {
+    /// Whether the work is to end.
+    pub fn stopped(&self) -> bool {
         self.state().stopped
     }
 
@@ -160,6 +163,11 @@ impl Control {
         }
         state.socket = Some(socket.try_clone()?);
         Ok(())
+    }
+
+    /// Nobody waits for the connection any more.
+    fn release(&self) {
+        self.state().socket = None;
     }
 
     /// Sleeps. True if the work is to end.

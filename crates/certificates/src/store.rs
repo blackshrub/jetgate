@@ -63,7 +63,7 @@ fn make_folder(folder: &Path) -> io::Result<()> {
 }
 
 /// Writes the files next to the old ones first, so whatever happens, one whole set is always there.
-fn write(folder: &Path, files: &[(&str, String)]) -> Result<(), String> {
+pub fn write(folder: &Path, files: &[(&str, String)]) -> Result<(), String> {
     let write = || {
         make_folder(folder)?;
         for (name, text) in files {
