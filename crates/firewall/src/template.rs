@@ -78,6 +78,7 @@ impl Template {
             let body = &rest[at + 2..at + end];
             rest = &rest[at + end + 1..];
             let (name, key) = body.split_once(['.', ':']).map_or((body, None), |(n, k)| (n, Some(k)));
+            let (name, key) = key_of(name).map_or((name, key), |store| (store, Some("key")));
             let var = Var::parse(name).ok_or_else(|| format!("%{{{body}}} is not a known variable"))?;
             if key.is_some_and(|k| k.starts_with('/')) {
                 return Err(format!("%{{{body}}} has to name one value, not a pattern"));
@@ -107,6 +108,11 @@ impl Template {
             _ => None,
         }
     }
+}
+
+/// `SESSIONID` and `USERID` are the keys of two collections.
+pub fn key_of(name: &str) -> Option<&'static str> {
+    [("SESSIONID", "SESSION"), ("USERID", "USER")].into_iter().find(|(id, _)| id.eq_ignore_ascii_case(name)).map(|(_, store)| store)
 }
 
 /// Reads a number like `atoi`: leading spaces, a sign, digits, and nothing else counts.

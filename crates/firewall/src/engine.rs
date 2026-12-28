@@ -5,9 +5,10 @@ use crate::{
     filter::{Filter, Known, Quick, Scratch, Views, What},
     fold::{Fold, looks_at_last_match},
     memo::Memo,
+    memory::{Facts, Kept, Memory, Opened},
     operator::Operator,
     pattern::Pattern,
-    program::{Change, Control, Link, Mode, Name, Outcome, PHASES, Pick, Processor, Program, Rule, SetVar, Target},
+    program::{Change, Control, Link, Mode, Name, Outcome, PHASES, Pick, Processor, Program, Remember, Rule, SetVar, Target},
     template::{Names, Piece, Template, number},
     transform::{Transform, base64_decode, percent_decode},
     vars::{Source, Var, VarSet},
@@ -16,7 +17,10 @@ use std::{
     borrow::Cow,
     io::Write,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -42,6 +46,8 @@ pub struct Request<'a> {
     pub watch: bool,
     /// The server knows this kind of content, although the list of allowed kinds lacks it.
     pub knows_kind: bool,
+    /// Another firewall has judged this request. Rules know what it has counted, but do not count it again.
+    pub is_counted: bool,
 }
 
 /// The rule of the OWASP project that compares the kind of content with a list.
@@ -176,6 +182,14 @@ pub struct Inspection {
     pub(crate) slots: Vec<Data>,
     /// Variables whose name was made up while the rules ran.
     extra: Vec<(Var, Span, Data)>,
+    /// Collections that rules opened. `slots` and `extra` have what was in them then.
+    opened: Vec<Opened>,
+    /// Rules set variables of a collection that was not open.
+    loose: bool,
+    /// Nobody sent this request, so it must not be remembered.
+    trial: bool,
+    /// What rules keep of this request is kept already, by the inspection of another firewall.
+    pub is_counted: bool,
     pub(crate) hits: Hits,
     /// Rules that a `ctl` action turned off.
     removed: Bits,
@@ -239,6 +253,10 @@ impl Default for Inspection {
             values: Vec::new(),
             slots: Vec::new(),
             extra: Vec::new(),
+            opened: Vec::new(),
+            loose: false,
+            trial: false,
+            is_counted: false,
             hits: Hits::default(),
             removed: Bits::default(),
             hidden: Vec::new(),
@@ -307,6 +325,8 @@ pub struct Firewall {
     full: [Filter; 2],
     id: u64,
     about_kinds: Option<usize>,
+    /// What outlives a request, and the number under which these rules keep it there.
+    memory: Option<(Arc<Memory>, u64)>,
 }
 
 impl Firewall {
@@ -321,7 +341,7 @@ impl Firewall {
         };
         let full = filters(&program, &fold);
         let about_kinds = program.rules.iter().position(|rule| rule.id == ABOUT_KINDS);
-        let mut f = Self { short: full.clone(), full, program, fold, id: COUNT.fetch_add(1, Relaxed), about_kinds };
+        let mut f = Self { short: full.clone(), full, program, fold, id: COUNT.fetch_add(1, Relaxed), about_kinds, memory: None };
         if shortcuts {
             f.fold = Fold::new(&f);
             f.short = filters(&f.program, &f.fold);
@@ -330,6 +350,13 @@ impl Firewall {
         f.worker();
         Pattern::forget();
         f
+    }
+
+    /// Lets rules know a visitor again who comes back. Without a memory, collections live as long as the request.
+    pub fn with_memory(mut self, memory: Arc<Memory>) -> Self {
+        let owner = memory.owner(&self.program.settings.web_app_id);
+        self.memory = Some((memory, owner));
+        self
     }
 
     /// A worker for the thread that asks. It has seen a few ordinary requests, so the first visitor does not wait for what is
@@ -354,7 +381,7 @@ impl Firewall {
             ],
             [b"POST", b"/api/cart", b"application/json", b"{\"item\":17,\"note\":\"It's a gift, please wrap it\"}"],
         ];
-        let (mut w, mut t) = (Worker::default(), Inspection::default());
+        let (mut w, mut t) = (Worker::default(), Inspection { trial: true, ..Inspection::default() });
         for [method, target, kind, body] in requests {
             let length = body.len().to_string();
             let mut headers = browser.to_vec();
@@ -374,6 +401,7 @@ impl Firewall {
                     server: address,
                     watch: false,
                     knows_kind: false,
+                    is_counted: false,
                 },
             );
             self.request_body(&mut w, &mut t, body);
@@ -400,6 +428,7 @@ impl Firewall {
         if r.watch {
             t.mode = Mode::DetectionOnly;
         }
+        t.is_counted = r.is_counted;
         t.read_head(&self.program, r);
         if let Some(rule) = self.about_kinds.filter(|_| r.knows_kind) {
             t.removed.set(rule);
@@ -727,10 +756,17 @@ impl Firewall {
             }
             t.stale |= self.filter(t, t.rule).last_guard[..Pattern::GROUPS].iter().any(|g| *g > t.rule);
         }
-        for s in &link.sets {
-            if let Some(slot) = t.set(program, s) {
+        let mut others = link.remembers.iter().peekable();
+        for (n, s) in link.sets.iter().enumerate() {
+            while let Some((_, r)) = others.next_if(|(before, _)| *before <= n) {
+                t.stale |= t.remember(self, r);
+            }
+            if let Some(slot) = t.set(self, s) {
                 t.stale |= self.filter(t, t.rule).last_guard[usize::from(slot)] > t.rule;
             }
+        }
+        for (_, r) in others {
+            t.stale |= t.remember(self, r);
         }
         for (n, c) in link.controls.iter().enumerate() {
             t.control(program, link, n, c);
@@ -812,6 +848,8 @@ impl Inspection {
         self.request_body = p.settings.request_body;
         self.response_body = p.settings.response_body;
         self.response_fits = false;
+        self.opened.clear();
+        self.loose = false;
         self.refused = None;
         self.body_length = 0;
         self.body_error = None;
@@ -1281,25 +1319,62 @@ impl Inspection {
     }
 
     /// Changes a variable. Returns its slot if it has one.
-    fn set(&mut self, p: &Program, s: &SetVar) -> Option<u16> {
-        let place = match &s.name {
+    /// The slot of a variable, or its name if no rule spells it out.
+    fn place_of(&self, p: &Program, var: Var, name: &Name) -> Result<u16, Vec<u8>> {
+        match name {
             Name::Slot(i) => Ok(*i),
             Name::Template(t) => {
                 let mut name = Vec::new();
                 self.expand(p, t, &mut name);
                 name.make_ascii_lowercase();
-                p.names.find(s.store, &name).ok_or(name)
+                p.names.find(var, &name).ok_or(name)
             }
-        };
+        }
+    }
+
+    /// Sets a variable for the rules of this request.
+    fn assign(&mut self, var: Var, place: Result<u16, Vec<u8>>, new: Data) -> Option<u16> {
+        match place {
+            Ok(i) => {
+                self.slots[usize::from(i)] = new;
+                Some(i)
+            }
+            Err(name) => {
+                self.extra.retain(|e| !(e.0 == var && self.arena[e.1.range()] == name[..]));
+                if new != Data::None {
+                    let name = store(&mut self.arena, &name);
+                    self.extra.push((var, name, new));
+                }
+                None
+            }
+        }
+    }
+
+    fn set(&mut self, f: &Firewall, s: &SetVar) -> Option<u16> {
+        let p = &f.program;
+        let place = self.place_of(p, s.store, &s.name);
         let old = match &place {
             Ok(i) => self.slots[usize::from(*i)],
             Err(name) => self.extra.iter().find(|e| e.0 == s.store && self.arena[e.1.range()] == name[..]).map_or(Data::None, |e| e.2),
         };
+        let shared = f.memory.as_ref().zip(self.opened.iter().position(|o| o.store == s.store));
+        let (is_known, shared) = (self.is_counted && shared.is_some(), shared.filter(|_| !self.is_counted));
+        let timeout = p.settings.collection_timeout;
         let new = match &s.change {
             Change::Unset => Data::None,
             Change::Number(n) => Data::Number(*n),
-            Change::Add(t) => Data::Number(self.as_number(old).saturating_add(self.evaluate(p, t))),
-            Change::Subtract(t) => Data::Number(self.as_number(old).saturating_sub(self.evaluate(p, t))),
+            Change::Add(_) | Change::Subtract(_) if is_known && old != Data::None => old,
+            Change::Add(t) | Change::Subtract(t) => {
+                let (n, is_less) = (self.evaluate(p, t), matches!(s.change, Change::Subtract(_)));
+                Data::Number(match shared {
+                    Some(((memory, _), i)) => {
+                        let n = if is_less { n.saturating_neg() } else { n };
+                        memory.add(&mut self.opened[i], timeout, name_of(p, &place), n)
+                    }
+                    None if is_less => self.as_number(old).saturating_sub(n),
+                    None => self.as_number(old).saturating_add(n),
+                })
+            }
             Change::Set(t) => match &t.0[..] {
                 [Piece::Slot(i)] if self.slots[usize::from(*i)] != Data::None => self.slots[usize::from(*i)],
                 _ => {
@@ -1309,20 +1384,94 @@ impl Inspection {
                 }
             },
         };
-        match place {
-            Ok(i) => {
-                self.slots[usize::from(i)] = new;
-                Some(i)
-            }
-            Err(name) => {
-                self.extra.retain(|e| !(e.0 == s.store && self.arena[e.1.range()] == name[..]));
-                if new != Data::None {
-                    let name = store(&mut self.arena, &name);
-                    self.extra.push((s.store, name, new));
-                }
-                None
+        match shared {
+            None => self.loose |= s.store != Var::Tx,
+            // The sum is there already.
+            Some(_) if matches!(s.change, Change::Add(_) | Change::Subtract(_)) => {}
+            Some(((memory, _), i)) => {
+                let value = match new {
+                    Data::None => None,
+                    Data::Number(n) => Some(Kept::Number(n)),
+                    Data::Text(t) => Some(Kept::Text(self.arena[t.range()].into())),
+                };
+                memory.put(&mut self.opened[i], timeout, name_of(p, &place), value);
             }
         }
+        self.assign(s.store, place, new)
+    }
+
+    /// Runs an action on a collection that outlives the request. Returns whether variables changed.
+    fn remember(&mut self, f: &Firewall, r: &Remember) -> bool {
+        let Some((memory, owner)) = f.memory.as_ref().filter(|_| !self.trial) else { return false };
+        let (p, timeout) = (&f.program, f.program.settings.collection_timeout);
+        match r {
+            Remember::Open(var, key) => self.open(p, (memory, *owner), *var, key),
+            Remember::Expire(var, name, seconds) => {
+                let seconds = u64::try_from(self.evaluate(p, seconds)).unwrap_or(0);
+                let place = self.place_of(p, *var, name);
+                let Some(at) = self.opened.iter_mut().find(|o| o.store == *var) else { return false };
+                let is_gone = if self.is_counted { seconds == 0 } else { memory.expire(at, timeout, name_of(p, &place), seconds) };
+                if is_gone {
+                    self.assign(*var, place, Data::None);
+                }
+                is_gone
+            }
+            Remember::Decay(..) if self.is_counted => false,
+            Remember::Decay(var, name, n, period) => {
+                let place = self.place_of(p, *var, name);
+                let Some(at) = self.opened.iter_mut().find(|o| o.store == *var) else { return false };
+                let Some(left) = memory.decay(at, timeout, name_of(p, &place), *n, *period) else { return false };
+                self.assign(*var, place, Data::Number(left));
+                true
+            }
+        }
+    }
+
+    /// Takes up what is known under a key.
+    fn open(&mut self, p: &Program, (memory, owner): (&Memory, u64), var: Var, key: &Template) -> bool {
+        let mut text = Vec::new();
+        self.expand(p, key, &mut text);
+        let is_other = self.loose || self.opened.iter().any(|o| o.store == var);
+        if is_other {
+            p.names.iter().filter(|n| n.1 == var).for_each(|n| self.slots[usize::from(n.0)] = Data::None);
+            self.extra.retain(|e| e.0 != var);
+            self.opened.retain(|o| o.store != var);
+        }
+        // Visitors without a key, such as those without a session, have nothing in common.
+        if text.is_empty() {
+            return is_other;
+        }
+        let at = memory.opened(var, owner, &text);
+        let facts = memory.read(&at, |name, value| {
+            let data = match value {
+                Kept::Number(n) => Data::Number(*n),
+                Kept::Text(t) => Data::Text(store(&mut self.arena, t)),
+            };
+            if let Some(i) = p.names.find(var, name) {
+                self.slots[usize::from(i)] = data;
+            } else {
+                let name = store(&mut self.arena, name);
+                self.extra.push((var, name, data));
+            }
+        });
+        self.opened.push(at);
+        let (is_new, now) = (facts.is_none(), memory.now());
+        let facts = facts.unwrap_or(Facts { made: now, changed: now, changes: 0 });
+        let number = |n: u64| Data::Number(i64::try_from(n).unwrap_or(i64::MAX));
+        let about = [
+            ("is_new", number(is_new.into())),
+            ("key", Data::Text(store(&mut self.arena, &text))),
+            ("create_time", number(facts.made)),
+            ("last_update_time", number(facts.changed)),
+            ("timeout", number(p.settings.collection_timeout)),
+            ("update_counter", number(facts.changes)),
+        ];
+        for (name, data) in about {
+            if let Some(i) = p.names.find(var, name.as_bytes()) {
+                self.slots[usize::from(i)] = data;
+            }
+        }
+        true
     }
 
     fn control(&mut self, p: &Program, link: &Link, n: usize, c: &Control) {
@@ -1497,6 +1646,13 @@ impl Inspection {
     }
 }
 
+fn name_of<'a>(p: &'a Program, place: &'a Result<u16, Vec<u8>>) -> &'a [u8] {
+    match place {
+        Ok(i) => p.names.name(*i),
+        Err(name) => name,
+    }
+}
+
 fn now() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
@@ -1611,6 +1767,7 @@ mod tests {
             server: NOWHERE,
             watch: false,
             knows_kind: false,
+            is_counted: false,
         };
         let verdicts = vec![
             f.request_head(&mut w, &mut t, &head),

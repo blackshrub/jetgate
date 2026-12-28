@@ -380,6 +380,7 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
         server: known.visitor.server,
         watch: settings.watch,
         knows_kind: is_known_call(known, r),
+        is_counted: false,
     };
     let is_whole = r.body == Body::NONE;
     let mut verdict = firewall.request_head(&mut watch.borrow_mut(), &mut t, &request);
@@ -419,6 +420,7 @@ impl<'s> Plan<'s> {
             server: known.visitor.server,
             watch: false,
             knows_kind: is_known_call(known, &r),
+            is_counted: true,
         };
         let (firewall, watch) = setup.firewall(before);
         let (mut watch, mut t) = (watch.borrow_mut(), setup.inspections.borrow_mut().pop().unwrap_or_default());
@@ -432,6 +434,8 @@ impl<'s> Plan<'s> {
         let passes = second == Verdict::Pass;
         if passes {
             mem::swap(first, &mut t);
+            // What comes now counts for the one that goes on.
+            (first.is_counted, t.is_counted) = (false, true);
             conclude(setup, *number, &mut t, known, false, note);
             *number = before;
             DISAGREED.fetch_add(1, Ordering::Relaxed);

@@ -186,7 +186,11 @@ impl Guard {
         let [link] = &rule.links[..] else { return None };
         let [Target { var, pick: Some(Pick::Slot(slot)), count: false }] = &link.targets[..] else { return None };
         let quiet = !rule.log && rule.severity.is_none() && matches!(rule.outcome, Outcome::Pass) && !link.capture;
-        let plain = link.sets.is_empty() && link.controls.is_empty() && link.hidden.is_empty() && link.pipeline.is_empty();
+        let plain = link.sets.is_empty()
+            && link.remembers.is_empty()
+            && link.controls.is_empty()
+            && link.hidden.is_empty()
+            && link.pipeline.is_empty();
         let test = Test::of(&link.operator, link.negated).filter(|_| quiet && plain)?;
         Some(Self { rule: index, store: *var, slot: *slot, test, next: rule.next })
     }

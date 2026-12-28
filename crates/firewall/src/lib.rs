@@ -10,6 +10,7 @@ mod fold;
 pub mod injection;
 mod literals;
 mod memo;
+pub mod memory;
 pub mod operator;
 pub mod pattern;
 pub mod program;

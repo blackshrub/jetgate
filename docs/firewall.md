@@ -114,6 +114,31 @@ SecRuleRemoveById 920350
 
 An error in a rule file prevents the start of the server, and the message names the line.
 
+### Counting across requests
+
+Rules can recognize a client in its later requests. With this example, an address that has sent more than five logins is refused until it
+has sent none for ten minutes:
+
+```modsecurity
+SecAction "id:1001,phase:1,nolog,pass,initcol:ip=%{REMOTE_ADDR}"
+SecRule REQUEST_METHOD "@streq POST" "id:1002,phase:1,nolog,pass,chain"
+  SecRule REQUEST_FILENAME "@streq /login" "setvar:ip.logins=+1,expirevar:ip.logins=600"
+SecRule IP:LOGINS "@gt 5" "id:1003,phase:1,deny,status:429,msg:'Too many logins'"
+```
+
+| Action or directive | Effect |
+| --- | --- |
+| `initcol:ip=KEY` | Opens what is stored under a key. The other collections are `global`, `session`, `user` and `resource`. |
+| `setsid:KEY`, `setuid:KEY`, `setrsc:KEY` | Opens the collection `SESSION`, `USER` or `RESOURCE`. |
+| `expirevar:ip.logins=600` | Removes a variable after 600 seconds. |
+| `deprecatevar:ip.logins=1/60` | Subtracts 1 from a number every 60 seconds. |
+| `SecCollectionTimeout 3600` | Removes a collection that has not changed for this number of seconds. The default is one hour. |
+| `SecWebAppId shop` | Separates the collections of this rule file from those of other sites. |
+
+All sites share up to 64 MB for their collections. When this memory is used up, the collections that expire first make room. They remain
+during a change of the configuration. A restart and an upgrade empty them, and the servers of a [cluster](cluster.md) count separately.
+Without rules, [`limit`](access.md#rate-limits) restricts the number of requests or of failed logins.
+
 ## Log
 
 Each finding is one line on standard error, and under systemd the journal keeps it:
@@ -157,8 +182,8 @@ identical.
   `SETS` and `SEED` select others.
 - **Operators and transformations** return the correct result for the 4,482 test vectors of ModSecurity 2 and 3, except for those listed in
   [`crates/firewall/tests/language.rs`](../crates/firewall/tests/language.rs).
-- **ModSecurity 3.0.19:** 1,350 of its 1,736 regression tests run in jetgate. Of these, 1,320 have the same result, and 30 differ
-  intentionally, as explained in [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs). The other 386 require
+- **ModSecurity 3.0.19:** 1,371 of its 1,736 regression tests run in jetgate. Of these, 1,345 have the same result, and 26 differ
+  intentionally, as explained in [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs). The other 365 require
   functions that this firewall does not support.
 - **SQL and script injection:** the detectors use the method and the tables of [libinjection](https://github.com/libinjection/libinjection),
   which ModSecurity also uses, in an implementation of our own. They pass its tests. For its 173,000 sample texts, the number of errors does
@@ -175,14 +200,11 @@ A rule file that requires one of the following functions is not loaded, and the 
   `MSC_PCRE_LIMITS_EXCEEDED` is always 0.
 - XML paths other than `XML:/*` and `XML://@*`, the two that the Core Rule Set uses.
 - Some variables, operators and settings, such as `ENV`, `@verifyCPF` and `SecUploadFileLimit`. The Core Rule Set requires none of them, and
-  386 of the 1,736 tests of ModSecurity require a function from this list. `NOT_SUPPORTED` in
+  365 of the 1,736 tests of ModSecurity require a function from this list. `NOT_SUPPORTED` in
   [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs) lists all that these tests use.
 
-Settings without effect are reported at the start. Two of them are the most important:
-
-- **Audit log:** it is not available yet. The findings of the firewall are written to standard error.
-- **Persistent collections:** `IP`, `SESSION` and the other collections exist only for the duration of a request, so rules cannot count
-  across several requests.
+Settings without effect are reported at the start. The most important of them concern the audit log, which is not available yet. The
+findings of the firewall are written to standard error.
 
 ## Migrating from ModSecurity
 

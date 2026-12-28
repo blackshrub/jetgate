@@ -90,6 +90,7 @@ impl Judge {
             server: ([192, 0, 2, 2], 443).into(),
             watch: false,
             knows_kind: false,
+            is_counted: false,
         };
         let passes = firewall.request_head(worker, inspection, &head) == Verdict::Pass
             && firewall.request_body(worker, inspection, sample.body.as_bytes()) == Verdict::Pass;

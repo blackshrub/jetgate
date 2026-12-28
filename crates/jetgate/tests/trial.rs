@@ -42,6 +42,30 @@ fn new_rules_refuse_only_after_their_trial() {
     check(&server, [403, 403, 503]);
 }
 
+/// Two sets of rules see each request during a trial, but nobody counts twice.
+#[test]
+fn what_rules_count_stays_when_they_change() {
+    let application = Application::start();
+    let server = newer_rules(application.address, &on_trial());
+    let own = |more: &str| {
+        let rules = "SecAction \"id:1,phase:1,nolog,pass,initcol:ip=%{REMOTE_ADDR}\"\n\
+            SecRule ARGS_NAMES \"@streq login\" \"id:2,phase:1,nolog,pass,setvar:ip.tries=+1\"\n\
+            SecRule IP:TRIES \"@gt 5\" \"id:3,phase:1,deny,status:429,msg:'Too many tries'\"\n";
+        fs::write(server.folder.join("own.conf"), format!("{rules}{more}")).unwrap();
+        let (is_taken, said) = server.change(&guarded(application.address));
+        assert!(is_taken, "{said}");
+    };
+    let login = || server.get("/bytes/10?login=1").0;
+    own("");
+    assert_eq!([login(), login(), login()], [200; 3]);
+    own("SecAction \"id:4,phase:1,nolog,pass\"\n");
+    assert_eq!([login(), login(), login(), server.get("/bytes/10").0], [200, 200, 429, 429]);
+    // The new rules have counted for themselves, and go on with that.
+    fs::write(server.folder.join("state/rules/state"), "used 4.99.0\n").unwrap();
+    own("");
+    assert_eq!(login(), 429);
+}
+
 #[test]
 fn the_server_ends_a_trial_by_itself() {
     let application = Application::start();

@@ -121,7 +121,7 @@ variables! {
 }
 
 impl Var {
-    /// Collections a rule writes to with `setvar`. All live as long as the request.
+    /// Collections a rule writes to with `setvar`. `TX` lives as long as the request, the others stay in a `Memory` if there is one.
     pub fn is_store(self) -> bool {
         matches!(self, Self::Tx | Self::Ip | Self::Global | Self::Session | Self::User | Self::Resource)
     }

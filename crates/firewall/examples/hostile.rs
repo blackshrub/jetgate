@@ -112,6 +112,7 @@ fn request(f: &Firewall, w: &mut Worker, t: &mut Inspection, target: &[u8], head
         server: "203.0.113.1:443".parse().unwrap(),
         watch: false,
         knows_kind: false,
+        is_counted: false,
     };
     f.request_head(w, t, &head);
     f.request_body(w, t, body);

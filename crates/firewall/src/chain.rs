@@ -82,7 +82,8 @@ impl<'a> Readers<'a> {
         let [one, two, ..] = &self.p.rules[rule].links[first..] else { return None };
         let [SetVar { store, name, change: Change::Set(kept) }] = &one.sets[..] else { return None };
         let [Target { var, count: false, pick: Some(pick) }] = &two.targets[..] else { return None };
-        if var != store || one.negated || one.every_step || two.every_step || !one.controls.is_empty() {
+        // Another request may read what stays in the other collections.
+        if var != store || *store != Var::Tx || one.negated || one.every_step || two.every_step || !one.controls.is_empty() {
             return None;
         }
         if one.capture && self.of_captures {
@@ -152,7 +153,7 @@ fn reads_old_captures(rule: &Rule) -> bool {
         }
         let in_name = |s: &SetVar| matches!(&s.name, Name::Template(t) if reads(t));
         let in_change = |s: &SetVar| matches!(&s.change, Change::Set(t) | Change::Add(t) | Change::Subtract(t) if reads(t));
-        if link.sets.iter().any(|s| in_name(s) || in_change(s)) {
+        if link.sets.iter().any(|s| in_name(s) || in_change(s)) || link.remembers.iter().any(|(_, r)| r.texts().any(&reads)) {
             return true;
         }
     }

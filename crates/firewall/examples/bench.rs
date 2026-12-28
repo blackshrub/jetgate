@@ -103,6 +103,7 @@ fn run(f: &Firewall, w: &mut Worker, t: &mut Inspection, c: &Case) -> Verdict {
         server: "203.0.113.1:443".parse().unwrap(),
         watch: false,
         knows_kind: false,
+        is_counted: false,
     };
     let mut verdict = f.request_head(w, t, &head);
     if verdict == Verdict::Pass {

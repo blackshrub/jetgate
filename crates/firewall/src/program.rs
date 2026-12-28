@@ -5,7 +5,7 @@ use crate::{
     pattern::Pattern,
     seclang::{self, Action, Directive, Error, Key, Place, Selector},
     source,
-    template::{Names, Template},
+    template::{Names, Template, key_of},
     transform::{Transform, UnicodeMap},
     vars::{Var, VarSet},
 };
@@ -48,6 +48,8 @@ pub struct Settings {
     pub request_limit: usize,
     /// The limit for everything in a request body that is not an uploaded file.
     pub request_limit_without_files: usize,
+    /// How many seconds a collection stays after its last change.
+    pub collection_timeout: u64,
     pub refuse_long_request: bool,
     pub response_limit: usize,
     pub refuse_long_response: bool,
@@ -70,6 +72,7 @@ impl Default for Settings {
             response_body: false,
             request_limit: 128 << 20,
             request_limit_without_files: 1 << 20,
+            collection_timeout: 3600,
             refuse_long_request: true,
             response_limit: 512 << 10,
             refuse_long_response: true,
@@ -118,6 +121,29 @@ pub struct SetVar {
     pub change: Change,
 }
 
+/// What a rule does with a collection that outlives the request.
+pub enum Remember {
+    /// `initcol`, `setsid`, `setuid` and `setrsc` take up what is known under a key.
+    Open(Var, Template),
+    /// `expirevar` lets a variable go after so many seconds.
+    Expire(Var, Name, Template),
+    /// `deprecatevar` takes something off a number in every period of so many seconds.
+    Decay(Var, Name, i64, std::num::NonZeroU64),
+}
+
+impl Remember {
+    /// The texts that depend on the request.
+    pub(crate) fn texts(&self) -> impl Iterator<Item = &Template> {
+        let (name, text) = match self {
+            Self::Open(_, key) => (None, Some(key)),
+            Self::Expire(_, name, seconds) => (Some(name), Some(seconds)),
+            Self::Decay(_, name, ..) => (Some(name), None),
+        };
+        let name = name.and_then(|n| if let Name::Template(t) = n { Some(t) } else { None });
+        name.into_iter().chain(text)
+    }
+}
+
 pub enum Control {
     Mode(Mode),
     Processor(Processor),
@@ -141,6 +167,8 @@ pub struct Link {
     pub negated: bool,
     pub capture: bool,
     pub sets: Vec<SetVar>,
+    /// Each with the number of `sets` that come before it.
+    pub remembers: Vec<(usize, Remember)>,
     pub controls: Vec<Control>,
 }
 
@@ -185,6 +213,14 @@ pub struct Program {
     pub used: VarSet,
     /// What was accepted and has no effect here, with the reason.
     pub notes: Vec<String>,
+}
+
+impl Program {
+    /// Whether rules want to know visitors again. If not, they need no memory.
+    pub fn remembers(&self) -> bool {
+        let mut links = self.rules.iter().flat_map(|r| &r.links);
+        links.any(|l| l.remembers.iter().any(|(_, r)| matches!(r, Remember::Open(..))))
+    }
 }
 
 /// Reads and compiles a rule file. All errors are returned together.
@@ -419,7 +455,10 @@ impl Reader {
                     "secpcrematchlimit" | "secpcrematchlimitrecursion" => {
                         self.notes.push(format!("{}: patterns always run in linear time, so there is no limit to set", d.name));
                     }
-                    "seccollectiontimeout" => self.notes.push(format!("{}: collections live as long as the request", d.name)),
+                    "seccollectiontimeout" => {
+                        let seconds = arg(0)?.parse().map_err(|_| "SecCollectionTimeout needs a number of seconds, such as 3600")?;
+                        s.collection_timeout = seconds;
+                    }
                     "seccomponentsignature"
                     | "secstatusengine"
                     | "sectmpdir"
@@ -686,6 +725,7 @@ impl Builder {
             negated: false,
             capture: false,
             sets: Vec::new(),
+            remembers: Vec::new(),
             controls: Vec::new(),
         };
         if let Some((selectors, operator)) = &raw.test {
@@ -720,8 +760,28 @@ impl Builder {
                 "capture" => link.capture = true,
                 "setvar" => link.sets.push(self.set_var(value)?),
                 "ctl" => link.controls.extend(self.control(value, all)?),
-                "initcol" => self.notes.push("initcol: collections live as long as the request".into()),
-                "expirevar" | "deprecatevar" => self.notes.push(format!("{}: collections live as long as the request", a.name)),
+                "initcol" => {
+                    let (var, key) =
+                        value.split_once('=').ok_or_else(|| format!("initcol {value:?} needs a key, as in ip=%{{REMOTE_ADDR}}"))?;
+                    let var = Var::parse(var.trim())
+                        .filter(|v| v.is_store() && *v != Var::Tx)
+                        .ok_or_else(|| format!("initcol opens the collections ip, global, session, user and resource, not {var:?}"))?;
+                    let key = Template::parse(key.trim(), &mut self.names)?;
+                    link.remembers.push((link.sets.len(), Remember::Open(var, key)));
+                }
+                "setsid" | "setuid" | "setrsc" => {
+                    let var = match &a.name[..] {
+                        "setsid" => Var::Session,
+                        "setuid" => Var::User,
+                        _ => Var::Resource,
+                    };
+                    let key = Template::parse(value, &mut self.names)?;
+                    link.remembers.push((link.sets.len(), Remember::Open(var, key)));
+                }
+                "expirevar" | "deprecatevar" => {
+                    let fades = self.fade(&a.name, value)?;
+                    link.remembers.extend(fades.map(|r| (link.sets.len(), r)));
+                }
                 "id" | "phase" | "msg" | "logdata" | "tag" | "severity" | "ver" | "rev" | "maturity" | "accuracy" | "status" | "chain"
                 | "skip" | "skipafter" | "log" | "nolog" | "auditlog" | "noauditlog" | "pass" | "deny" | "block" | "drop" | "allow"
                 | "redirect" => {}
@@ -755,6 +815,9 @@ impl Builder {
             self.used = self.used.with(var);
             return Ok(Target { var, count: s.count, pick: None });
         }
+        if let Some(store) = key_of(&s.name) {
+            return self.target(&Selector { name: store.into(), key: Some(Key::Exact("key".into())), ..s.clone() });
+        }
         let var = Var::parse(&s.name).filter(|v| *v != Var::Rule).ok_or_else(unknown)?;
         self.used = self.used.with(var);
         let pick = match &s.key {
@@ -774,16 +837,41 @@ impl Builder {
         Ok(Target { var, count: s.count, pick })
     }
 
-    fn set_var(&mut self, text: &str) -> Result<SetVar, String> {
-        let (unset, text) = text.strip_prefix('!').map_or((false, text), |t| (true, t));
-        let (name, value) = text.split_once('=').map_or((text, None), |(n, v)| (n, Some(v)));
-        let (store, name) = name.split_once('.').ok_or_else(|| format!("setvar {text:?} needs a collection, as in tx.name"))?;
+    /// The collection and the name of a variable that an action changes, as in `ip.tries`.
+    fn variable(&mut self, action: &str, text: &str, name: &str) -> Result<(Var, Name), String> {
+        let (store, name) = name.split_once('.').ok_or_else(|| format!("{action} {text:?} needs a collection, as in tx.name"))?;
         let store = Var::parse(store).filter(|v| v.is_store()).ok_or_else(|| format!("{store:?} is not a collection"))?;
         let name = if name.contains("%{") {
             Name::Template(Template::parse(name, &mut self.names)?)
         } else {
             Name::Slot(self.names.slot(store, name.trim().as_bytes()))
         };
+        Ok((store, name))
+    }
+
+    /// Reads `expirevar` and `deprecatevar`.
+    fn fade(&mut self, action: &str, text: &str) -> Result<Option<Remember>, String> {
+        let (name, value) = text.split_once('=').map_or((text, ""), |(n, v)| (n, v.trim()));
+        let (var, name) = self.variable(action, text, name)?;
+        if var == Var::Tx {
+            self.notes.push(format!("{action}: TX lives as long as the request"));
+            return Ok(None);
+        }
+        if action == "expirevar" {
+            if !value.contains("%{") && value.parse::<u64>().is_err() {
+                return Err(format!("expirevar {text:?} needs a number of seconds, as in ip.tries=60"));
+            }
+            return Ok(Some(Remember::Expire(var, name, Template::parse(value, &mut self.names)?)));
+        }
+        let parts = value.split_once('/').and_then(|(n, period)| Some((n.trim().parse::<u32>().ok()?, period.trim().parse().ok()?)));
+        let (n, period) = parts.ok_or_else(|| format!("deprecatevar {text:?} needs an amount and seconds, as in ip.tries=1/60"))?;
+        Ok(Some(Remember::Decay(var, name, n.into(), period)))
+    }
+
+    fn set_var(&mut self, text: &str) -> Result<SetVar, String> {
+        let (unset, text) = text.strip_prefix('!').map_or((false, text), |t| (true, t));
+        let (name, value) = text.split_once('=').map_or((text, None), |(n, v)| (n, Some(v)));
+        let (store, name) = self.variable("setvar", text, name)?;
         let value = value.map(str::trim).unwrap_or("1");
         let change = if unset {
             Change::Unset

@@ -9,7 +9,7 @@ use crate::{
     engine::{Data, Firewall, Inspection},
     operator::{Operator, Param},
     pattern::Pattern,
-    program::{Change, Control, Link, Name, Outcome, Pick, Program, Rule, SetVar, Target},
+    program::{Change, Control, Link, Name, Outcome, Pick, Program, Remember, Rule, SetVar, Target},
     template::{Names, Piece, Template, number},
     vars::Var,
 };
@@ -69,7 +69,12 @@ impl Fold {
             Name::Template(t) => Some((s.store, t.start())),
             Name::Slot(_) => None,
         });
-        let mut slots = Slots { open: no.clone(), touched: no.clone(), written: no, made: made.collect() };
+        // A collection may bring variables of any name from earlier requests.
+        let brought = p.rules.iter().flat_map(|r| &r.links).flat_map(|l| &l.remembers).filter_map(|(_, r)| match r {
+            Remember::Open(var, _) => Some((*var, Vec::new())),
+            _ => None,
+        });
+        let mut slots = Slots { open: no.clone(), touched: no.clone(), written: no, made: made.chain(brought).collect() };
         for list in [&mut slots.open, &mut slots.touched, &mut slots.written] {
             // Set by the form reader, not by a rule.
             list[usize::from(Names::MISMATCH)] = true;
@@ -95,7 +100,7 @@ impl Fold {
             {
                 t.slots = before;
                 slots.touch(p, rule, true);
-                let idle = |l: &Link| l.sets.is_empty() && l.controls.is_empty() && !l.capture;
+                let idle = |l: &Link| l.sets.is_empty() && l.remembers.is_empty() && l.controls.is_empty() && !l.capture;
                 if matched && !decided && rule.links[..links].iter().all(idle) && rule.links[links].targets.len() == 1 {
                     fold.first[i] = links;
                 }
@@ -219,7 +224,9 @@ impl Slots {
         };
         // Whether there was something to capture is not worth finding out.
         let captures = link.capture && self.open[..Pattern::GROUPS].contains(&true);
-        link.controls.is_empty() && !captures && link.sets.iter().all(known)
+        let stays = |s: &SetVar| s.store != Var::Tx && self.made.iter().any(|(store, start)| *store == s.store && start.is_empty());
+        // What has to be there in the next request is set by this one, not beforehand.
+        link.controls.is_empty() && link.remembers.is_empty() && !captures && link.sets.iter().all(|s| known(s) && !stays(s))
     }
 
     /// Notes what a rule reads and writes that requests run. With `open`, what it writes depends on the request.
@@ -276,6 +283,11 @@ pub(crate) fn uses(p: &Program, rule: &Rule) -> (Vec<u16>, Vec<u16>) {
             if let Change::Set(t) | Change::Add(t) | Change::Subtract(t) = &s.change {
                 text(t, &mut read);
             }
+        }
+        for (_, r) in &link.remembers {
+            r.texts().for_each(|t| text(t, &mut read));
+            let (Remember::Open(var, _) | Remember::Expire(var, ..) | Remember::Decay(var, ..)) = r;
+            written.extend(p.names.iter().filter(|n| n.1 == *var).map(|n| n.0));
         }
     }
     (read, written)

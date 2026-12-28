@@ -31,6 +31,7 @@ use config::{
 };
 use firewall::{
     engine::{self, Firewall, Inspection},
+    memory::Memory,
     program,
     source::Seen,
 };
@@ -89,6 +90,9 @@ pub struct Live {
     /// The folder for what does not fit into memory.
     pub temporary: Arc<Path>,
 }
+
+/// What rules know about visitors from their requests before. It stays when the configuration changes.
+static REMEMBERED: LazyLock<Arc<Memory>> = LazyLock::new(|| Arc::new(Memory::new(64 << 20)));
 
 /// A firewall, and where its rules come from.
 struct Judge {
@@ -388,7 +392,12 @@ impl Judge {
         let (program, seen) = Seen::during(|| program::load_text(&text, Path::new("")));
         let mut program = program.map_err(|errors| errors.iter().fold(String::new(), |all, error| format!("{all}{error}\n")))?;
         program.settings.local_offset = clock::local_offset;
-        Ok(Arc::new(Self { set: set.clone(), owasp, seen, firewall: Firewall::new(program) }))
+        let remembers = program.remembers();
+        let mut firewall = Firewall::new(program);
+        if remembers {
+            firewall = firewall.with_memory(REMEMBERED.clone());
+        }
+        Ok(Arc::new(Self { set: set.clone(), owasp, seen, firewall }))
     }
 }
 

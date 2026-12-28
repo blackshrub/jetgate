@@ -73,6 +73,7 @@ fn run(f: &Firewall, t: &Value) -> u16 {
         server: address(&t["server"]),
         watch: false,
         knows_kind: false,
+        is_counted: false,
     };
     let mut seen = vec![f.request_head(&mut w, &mut i, &head), f.request_body(&mut w, &mut i, &sent)];
     let list = headers(response, received.len());
@@ -90,16 +91,6 @@ fn run(f: &Firewall, t: &Value) -> u16 {
 /// Where the engine does something else on purpose: the tests, the status they end with here, and why.
 const DEVIATIONS: &[(&[&str], u16, &str)] = &[
     (&["actions 3"], 302, "306 redirects nobody"),
-    (
-        &[
-            "collection-regular_expression_key_escape 1",
-            "collection-regular_expression_key_escape 2",
-            "collection-regular_expression_key_escape 4",
-            "collection-regular_expression_key_scope 4",
-        ],
-        403,
-        "a collection lives as long as the request, so its key does not matter",
-    ),
     (&["config-body_limits 3", "config-body_limits 29", "config-body_limits 34"], 413, "the status that says what is wrong"),
     (&["config-body_limits 1", "config-body_limits 21", "config-body_limits 22"], 500, "the client did nothing wrong"),
     (&["config-update-action-by-id 4"], 403, "a rule without deny or pass takes it from SecDefaultAction, as in ModSecurity 2"),
@@ -141,10 +132,6 @@ const NOT_SUPPORTED: &[&str] = &[
     // Things only the application or another module knows.
     "setenv",
     "ENV",
-    // Collections that outlive the request.
-    "setsid",
-    "setuid",
-    "setrsc",
     // Bodies.
     "SecParseXmlIntoArgs",
     "SecXMLExternalEntity",
@@ -221,7 +208,7 @@ fn regression_tests() {
                 }
             };
             ran += 1;
-            let got = run(&Firewall::new(program), t);
+            let got = run(&Firewall::new(program).with_memory(std::sync::Arc::new(firewall::memory::Memory::new(1 << 20))), t);
             let deviation = DEVIATIONS.iter().find(|d| d.0.contains(&&id[..]));
             deviating += usize::from(deviation.is_some());
             let want = deviation.map_or_else(|| t["expected"]["http_code"].as_u64().unwrap_or(200) as u16, |d| d.1);
