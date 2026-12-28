@@ -54,6 +54,7 @@ pub mod fault;
 mod grpc;
 pub mod hints;
 mod includes;
+mod memcached;
 pub mod purge;
 mod replace;
 mod script;
@@ -117,6 +118,8 @@ pub struct Plan<'s> {
     inspection: Option<(usize, Box<Inspection>)>,
     /// Where the record about it goes, if they find something.
     records: records::Target,
+    /// What memcached was asked for.
+    key: Vec<u8>,
     /// The rules have refused it, so nobody asks them again.
     is_judged: bool,
     /// What has come of it, once they are done.
@@ -185,6 +188,7 @@ impl<'s> Plan<'s> {
             upgrade: None,
             inspection: None,
             records: records::Target::default(),
+            key: Vec::new(),
             is_judged: false,
             verdict: None,
             fill: None,
@@ -1610,6 +1614,10 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     hints::tell(client, plan);
     // Others get what goes into the store.
     client.hold(settings.app_finishes || plan.fill.is_some());
+    let is_memcached = app.fcgi().is_some_and(|fcgi| fcgi.dialect == Dialect::Memcached);
+    if is_memcached && !plan.known.is_safe() {
+        return Ok(Some(Next::Refuse(405)));
+    }
     if !plan.known.gets && !plan.is_spent {
         let length = if let Body::Length(length) = plan.body { Some(length) } else { None };
         // A script has to be told how long the body is.
@@ -1678,7 +1686,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                 plan.is_sent = whole;
                 link.start_to_send(request, false);
                 let has_others = is_repeatable && tries + 1 < most && group.has_more(now_tried);
-                let wait = app.fcgi().filter(|fcgi| fcgi.keeps && is_fresh).map(|_| member.wait());
+                let wait = app.fcgi().filter(|fcgi| fcgi.keeps && is_fresh && !is_memcached).map(|_| member.wait());
                 let asked = match busy.unless_over(pin!(ask(client, plan, app, &link, whole, has_others))).await {
                     Err(_) if busy.is_over() => {
                         // Nothing of the request may still be on its way when somebody else gets it.
@@ -1755,7 +1763,14 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
 /// What an application is sent. Or the status for the visitor, if its protocol has no way to say all of that.
 fn outgoing(plan: &mut Plan<'_>, app: &App, whole: bool) -> Result<Part, u16> {
     match app.fcgi() {
-        Some(fcgi) => script::request(plan, app, fcgi, whole).map(Part::from),
+        Some(fcgi) => {
+            if let Some(key) = &fcgi.key {
+                let mut text = Vec::new();
+                plan.known.fill(key, &mut text);
+                plan.key = memcached::key(&text).ok_or(404u16)?;
+            }
+            script::request(plan, app, fcgi, whole).map(Part::from)
+        }
         None => Ok(complete(plan, app, whole).into()),
     }
 }
@@ -1818,7 +1833,7 @@ async fn ask<'s>(
         Err(Fault { status: status @ (400 | 408 | 413), .. }) => return Ok(Asked::Stop(Next::Refuse(status), false)),
         Err(fault) => return Ok(Asked::Nothing(fault)),
     };
-    let mut records = app.fcgi().map(|fcgi| Box::new(Records::new(&plan.known, fcgi)));
+    let mut records = app.fcgi().map(|fcgi| Box::new(Records::new(plan, fcgi)));
     if records.as_mut().is_some_and(|records| records.unpack(&mut part).is_err()) {
         return Ok(Asked::Nothing(Fault::strange(true)));
     }
@@ -1846,7 +1861,12 @@ async fn ask<'s>(
                 }
             }
         }
+        let is_missing = records.as_ref().is_some_and(|records| records.is_missing());
         match read_answer(plan, app, &part, has_others) {
+            // Without a page, the visitor gets the one of this server, or what the line "errors" names.
+            Read::Answer(_) if is_missing => {
+                return Ok(Asked::Stop(Next::Refuse(404), records.is_some_and(|records| records.is_free())));
+            }
             Read::Answer(mut answer) => {
                 part.skip(answer.used);
                 answer.reusable |= records.is_some();

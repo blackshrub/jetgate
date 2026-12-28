@@ -3479,10 +3479,13 @@ impl Loader {
         let dialect = lines.iter().find_map(|line| Dialect::of(line.name()));
         if let Some(dialect) = dialect.filter(|_| !has(&["app"])) {
             for line in lines.iter().filter(|line| line.name() == "app-proxy" && line.words.iter().all(|word| word.text != "off")) {
-                let text = format!(
-                    "a program behind {} gets the address of the visitor as REMOTE_ADDR, and does not know the PROXY protocol",
-                    dialect.name()
-                );
+                let text = match dialect {
+                    Dialect::Memcached => "memcached does not know the PROXY protocol".to_owned(),
+                    _ => format!(
+                        "a program behind {} gets the address of the visitor as REMOTE_ADDR, and does not know the PROXY protocol",
+                        dialect.name()
+                    ),
+                };
                 self.wrong(line.at(), text, Fix::Do("Take this line out.".to_owned()));
             }
         }
@@ -3870,12 +3873,14 @@ impl Loader {
             }
             "app" if words.first().is_some_and(|first| is_grpc(&first.text)) => self.grpc(line, words).map(Answer::App),
             "app" => self.app(line, words, head).map(Answer::App),
-            "php" | "fastcgi" | "uwsgi" | "scgi" => {
+            "php" | "fastcgi" | "uwsgi" | "scgi" | "memcached" => {
                 let (name, dialect) = (line.name(), Dialect::of(line.name()).unwrap_or_default());
                 if words.is_empty() {
                     return self.needs(line, None, "an address or a socket");
                 }
-                let (to, _, _) = self.target(line, words)?;
+                // Behind the address of memcached stands the key.
+                let address = if dialect == Dialect::Memcached { &words[..1] } else { words };
+                let (to, _, _) = self.target(line, address)?;
                 if let To::Group(number) = to
                     && let Some(check) = &self.config.groups[number].check
                     && let Some(path) = check.path.clone().or_else(|| check.grpc.as_ref().map(|_| "grpc".to_owned()))
@@ -3886,6 +3891,9 @@ impl Loader {
                     );
                     let cure = "Write \"check\" without a path in the group. A connection is enough then.";
                     self.wrong(line.at(), text, Fix::Do(cure.to_owned()));
+                }
+                if dialect == Dialect::Memcached {
+                    return self.memcached(line, to, &words[1..]);
                 }
                 let is_php = name == "php";
                 let mut fcgi = Fcgi { dialect, ..Fcgi::default() };
@@ -3918,7 +3926,7 @@ impl Loader {
                             let more = match dialect {
                                 Dialect::FastCgi => ", keep",
                                 Dialect::Uwsgi => ", modifier NUMBER",
-                                Dialect::Scgi => "",
+                                Dialect::Scgi | Dialect::Memcached => "",
                             };
                             let cure =
                                 format!("Only these can: root /var/www/html, index index.php, split PATTERN, param NAME VALUE{more}.");
@@ -3942,6 +3950,29 @@ impl Loader {
             "purge" => self.take_out(line).map(Answer::Purge),
             _ => None,
         }
+    }
+
+    /// Pages from memcached. Behind the address stand the key and the flag of packed pages.
+    fn memcached(&mut self, line: &Line, to: To, words: &[Word]) -> Option<Answer> {
+        let (key, flag) = match words {
+            [] => (None, None),
+            [key] if key.text != "gzip" => (Some(key), None),
+            [gzip, flag] if gzip.text == "gzip" => (None, Some(flag)),
+            [key, gzip, flag] if gzip.text == "gzip" => (Some(key), Some(flag)),
+            _ => return self.needs(line, words.last(), "a key such as page:{uri}, and then gzip with the flag of packed pages"),
+        };
+        let gzip = match flag.map(|flag| flag.text.parse::<u32>()) {
+            None => 0,
+            Some(Ok(number)) if number > 0 => number,
+            Some(_) => {
+                let at = flag.map_or(line.at(), |flag| flag.at);
+                self.wrong(at, "behind gzip stands the flag of packed pages, a number", Fix::Here("2".to_owned()));
+                return None;
+            }
+        };
+        let key = Some(key.map_or_else(|| Text::from(Value::Uri), |key| self.text(key)));
+        let fcgi = Fcgi { dialect: Dialect::Memcached, keeps: true, key, gzip, ..Fcgi::default() };
+        Some(Answer::App(App { to, tls: false, path: None, speaks: Speaks::Fcgi(Box::new(fcgi)) }))
     }
 
     fn respond(&mut self, line: &Line) -> Option<Respond> {

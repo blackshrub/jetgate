@@ -1,5 +1,5 @@
 //! Applications that speak FastCGI, as PHP does, uwsgi or SCGI. What they are told, and what they answer in place of a head as HTTP has it.
-use super::{ANSWER_HEAD, Plan, fault::Fault};
+use super::{ANSWER_HEAD, Plan, fault::Fault, memcached};
 use crate::{
     application::sticky,
     http::{self, Field, Names, hop_by_hop, write_field},
@@ -133,6 +133,13 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
         // These are told a length in any case.
         Dialect::Uwsgi => Params::uwsgi(fcgi.modifiers, length.unwrap_or_default(), &mut out),
         Dialect::Scgi => Params::scgi(length.unwrap_or_default(), &mut out),
+        // It is asked for a page, and told nothing else.
+        Dialect::Memcached => {
+            for piece in [&b"get "[..], &plan.key, b"\r\n"] {
+                out.extend_from_slice(piece);
+            }
+            return Ok(out);
+        }
     };
     let (script, rest) = known.script();
     let mut value = Bytes::new();
@@ -213,7 +220,7 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<B
             }
             out.extend_from_slice(&BODY_END);
         }
-        Dialect::Uwsgi | Dialect::Scgi => {
+        _ => {
             if length.is_some() {
                 out.extend_from_slice(&plan.held);
             }
@@ -235,6 +242,8 @@ pub struct Records {
     reader: Reader,
     /// There are none: the answer comes as it is, and ends with the connection.
     is_plain: bool,
+    /// The page that memcached is asked for.
+    page: Option<memcached::Reader>,
     is_done: bool,
     /// The application has had no room for the request.
     is_refused: bool,
@@ -249,8 +258,13 @@ pub struct Records {
 }
 
 impl Records {
-    pub fn new(known: &Known, fcgi: &Fcgi) -> Self {
+    pub fn new(plan: &Plan<'_>, fcgi: &Fcgi) -> Self {
+        let page = (fcgi.dialect == Dialect::Memcached).then(|| {
+            let kind = crate::route::kind_of(plan.settings(), plan.known.path());
+            memcached::Reader::new(plan.key.clone(), kind, fcgi.gzip)
+        });
         Self {
+            page,
             reader: Reader::default(),
             is_plain: fcgi.dialect != Dialect::FastCgi,
             is_done: false,
@@ -259,7 +273,7 @@ impl Records {
             has_head: false,
             left: None,
             log: Vec::new(),
-            who: known.asked(),
+            who: plan.known.asked(),
         }
     }
 
@@ -280,8 +294,21 @@ impl Records {
         self.is_done
     }
 
+    /// Whether memcached has no such page.
+    pub fn is_missing(&self) -> bool {
+        self.page.as_ref().is_some_and(memcached::Reader::is_missing)
+    }
+
     /// Leaves in a part only what the script has written for the visitor.
     pub fn unpack(&mut self, part: &mut Part) -> io::Result<()> {
+        if let Some(page) = &mut self.page {
+            let here = page.next(part).map_err(|_| ErrorKind::InvalidData)?;
+            part.shorten(here.end);
+            part.skip(here.start);
+            self.is_done = page.is_done();
+            self.keeps &= page.is_clean();
+            return Ok(());
+        }
         if self.is_plain {
             self.is_done |= part.is_empty();
             return Ok(());
@@ -320,6 +347,13 @@ impl Records {
     /// Writes the head of the answer as HTTP has it. Returns whether all of it is here.
     pub fn write_head(&mut self, part: &mut Part, is_head: bool) -> io::Result<bool> {
         if self.has_head {
+            return Ok(true);
+        }
+        if let Some(page) = &self.page {
+            let Some((text, length)) = page.head() else { return Ok(false) };
+            self.left = Some(if is_head { 0 } else { length });
+            part.prepend(&text);
+            self.has_head = true;
             return Ok(true);
         }
         let Some(head) = fastcgi::head(part, ANSWER_HEAD).map_err(|_| ErrorKind::InvalidData)? else { return Ok(false) };

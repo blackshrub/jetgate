@@ -523,6 +523,31 @@ calls.example.com {
 }
 ```
 
+## Pages from memcached
+
+An application can put its finished pages into memcached. jetgate then sends them directly, and the application works only for the pages that are not there:
+
+```jetgate
+shop.example {
+    /product/* {
+        memcached 127.0.0.1:11211 page:{uri}
+        default-type text/html
+        errors 404 502 504 as page @shop
+    }
+    @shop app 127.0.0.1:3000
+}
+```
+
+For `/product/12`, jetgate asks memcached for the key `page:/product/12`. If memcached has no such page or does not answer, the line `errors` leads the request to the application.
+
+The key is a text with values, and `{uri}` if the line names none. Spaces, control characters and `%` are written as `%XX` in it: `/a%20b` is asked for as `/a%2520b` with `{uri}`, and as `/a%20b` with `{path}`. memcached has no keys of more than 250 bytes, so a longer one is answered with 404.
+
+The type of a page follows from the end of its path, as for a file. The line `default-type` names the type of all others.
+
+An application may store pages compressed with gzip and mark them with a bit in their flags. With `gzip 2` at the end of the line, every page that has the bit 2 is sent with `content-encoding: gzip`.
+
+Only `GET` and `HEAD` are answered from memcached. Other methods get 405. A page may have up to 1 GB. Groups, time limits, the cache and the firewall work as for any other application.
+
 ## Directive reference
 
 For a site or a path:

@@ -2819,6 +2819,27 @@ jetgate.conf:3:38: this cannot stand in the block of scgi
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== what stands behind the address of memcached
+shop.example {
+    memcached 127.0.0.1:11211 page:{uri} gzip
+    /a/* memcached 127.0.0.1:11211 gzip none
+}
+---
+jetgate.conf:2:42: "memcached" needs a key such as page:{uri}, and then gzip with the flag of packed pages
+  2 |     memcached 127.0.0.1:11211 page:{uri} gzip
+    |                                          ^^^^
+  Write this instead:
+    |     memcached 127.0.0.1:11211 page:{uri}
+
+jetgate.conf:3:41: behind gzip stands the flag of packed pages, a number
+  3 |     /a/* memcached 127.0.0.1:11211 gzip none
+    |                                         ^^^^
+  Write this instead:
+    |     /a/* memcached 127.0.0.1:11211 gzip 2
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a value of a place without a file for it
 example.com {
     if {client.country} is not ID SG { deny all }

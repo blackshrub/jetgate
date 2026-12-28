@@ -83,6 +83,7 @@ Each page of this documentation names the directives that jetgate reads unchange
 | --- | --- | --- |
 | Reverse proxy and load balancing | `proxy_pass`, `upstream`, `proxy_next_upstream`, `sub_filter`, `ssi` | [Applications](applications.md#migrating-from-nginx) |
 | PHP, uWSGI and SCGI | `fastcgi_pass`, `uwsgi_pass`, `scgi_pass`, their `_param` and `_cache` | [PHP](php.md#migrating-from-nginx) |
+| Pages from memcached | `memcached_pass`, `memcached_gzip_flag` | [Applications](applications.md#pages-from-memcached) |
 | Cache | `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_purge` | [Cache](cache.md#migrating-from-nginx) |
 | Access | `allow`, `deny`, `auth_request`, `satisfy`, `limit_req`, `limit_conn`, `secure_link` | [Access control](access.md#migrating-from-nginx) |
 | Compression | `gzip`, `gzip_types`, the lines of the Brotli and Zstandard modules | [Compression](compression.md#migrating-from-nginx) |
@@ -185,6 +186,5 @@ These functions do not exist in jetgate, and `jetgate check` reports every line 
 
 - programs inside the server: Lua, JavaScript and Perl
 - changes to pictures and XML
-- memcached
 - file changes over WebDAV
 - mail proxying

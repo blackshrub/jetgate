@@ -23,7 +23,6 @@ Linux container or in a virtual machine.
 | UDP forwarding, for example for DNS | None. [TCP and TLS services](tcp.md) can be forwarded. |
 | Mail proxy with a login of its own | [TCP forwarding](tcp.md) of the mail ports |
 | HTTP/2 and HTTP/3 to applications | HTTP/1.1 over persistent connections. [gRPC](applications.md#grpc) uses HTTP/2. |
-| Pages directly from memcached | The [cache](cache.md) of jetgate |
 | NTLM authentication | None, because connections to an application are shared by all clients |
 
 ## Connections to applications

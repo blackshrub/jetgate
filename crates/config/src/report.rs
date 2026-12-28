@@ -498,6 +498,7 @@ fn describe(config: &Config, area: &Area) -> String {
                 Dialect::FastCgi => "php",
                 Dialect::Uwsgi => "uwsgi",
                 Dialect::Scgi => "scgi",
+                Dialect::Memcached => "memcached",
             };
             format!("{word} {}", target(config, to))
         }

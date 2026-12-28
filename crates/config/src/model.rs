@@ -437,13 +437,15 @@ pub enum NewPath {
     Whole(Text),
 }
 
-/// The protocol of an application that is told its requests in variables.
+/// The protocol of an application that does not speak HTTP.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Dialect {
     #[default]
     FastCgi,
     Uwsgi,
     Scgi,
+    /// It is asked for a key, and sends the page that is stored there.
+    Memcached,
 }
 
 impl Dialect {
@@ -453,6 +455,7 @@ impl Dialect {
             "php" | "fastcgi" => Self::FastCgi,
             "uwsgi" => Self::Uwsgi,
             "scgi" => Self::Scgi,
+            "memcached" => Self::Memcached,
             _ => return None,
         })
     }
@@ -462,6 +465,7 @@ impl Dialect {
             Self::FastCgi => "FastCGI",
             Self::Uwsgi => "uwsgi",
             Self::Scgi => "SCGI",
+            Self::Memcached => "memcached",
         }
     }
 }
@@ -483,6 +487,10 @@ pub struct Fcgi {
     pub keeps: bool,
     /// Which plugin of uWSGI runs the program.
     pub modifiers: [u8; 2],
+    /// What memcached is asked for.
+    pub key: Option<Text>,
+    /// The bits in the flags of a page from memcached that say it is packed with gzip.
+    pub gzip: u32,
     pub params: Vec<(String, Text, bool)>,
 }
 

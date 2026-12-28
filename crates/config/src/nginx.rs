@@ -686,7 +686,6 @@ const MODULES: &[(&str, &str)] = &[
     ("json_", "JSON is not taken apart"),
     ("keyval", "there is no table that can be changed while the server runs"),
     ("lua_", "programs of modules do not run here"),
-    ("memcached_", "memcached is not asked"),
     ("perl", "programs of modules do not run here"),
     ("rtmp", "only HTTP is passed on"),
     ("secure_link_secret", "links are only signed in the newer way: with secure_link and secure_link_md5"),
@@ -771,7 +770,7 @@ fn fate(name: &str) -> Fate {
     }
 }
 
-const FAMILIES: [&str; 5] = ["proxy_", "fastcgi_", "uwsgi_", "scgi_", "grpc_"];
+const FAMILIES: [&str; 6] = ["proxy_", "fastcgi_", "uwsgi_", "scgi_", "grpc_", "memcached_"];
 
 fn family(name: &str) -> Option<(&'static str, &str)> {
     FAMILIES.iter().find_map(|family| name.strip_prefix(family).map(|rest| (*family, rest)))
@@ -1656,6 +1655,7 @@ const TRANSLATED: &[&str] = &[
     "fastcgi_cache",
     "fastcgi_pass",
     "scgi_pass",
+    "memcached_pass",
     "uwsgi_pass",
     "geo",
     "grpc_pass",
@@ -1959,6 +1959,7 @@ impl Translator<'_> {
                     match rest {
                         "pass" | "param" => {}
                         "modifier1" | "modifier2" if family == "uwsgi_" => {}
+                        "gzip_flag" if family == "memcached_" => {}
                         "set_header" if once("app-header") => self.app_headers(level, line, out),
                         "hide_header" | "pass_header" if once("hide") => {
                             let [hidden, shown] = [key("hide_header"), key("pass_header")];
@@ -2001,6 +2002,8 @@ impl Translator<'_> {
                                         "error" => Some("failure"),
                                         "timeout" | "off" => Some(&*word.text),
                                         "non_idempotent" => Some("unsafe"),
+                                        // Only memcached has it.
+                                        "not_found" => Some("404"),
                                         text => text.strip_prefix("http_"),
                                     }
                                     .map(own),
@@ -2742,7 +2745,7 @@ impl Translator<'_> {
 
 /// Lines that say who answers.
 const ANSWERS: &[&str] =
-    &["return", "proxy_pass", "grpc_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass", "stub_status", "api", "prometheus"];
+    &["return", "proxy_pass", "grpc_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass", "memcached_pass", "stub_status", "api", "prometheus"];
 
 /// Whether this line or one in its block fills in where the files are.
 fn is_about_folder(line: &Line) -> bool {
@@ -3010,7 +3013,7 @@ fn place(line: &Line) -> Option<(&str, Word)> {
 /// If an application answers at `/shop/`, nginx sends whoever asks for `/shop` there, before it looks at patterns and at who somebody is.
 /// Only a block for `/shop` itself comes first. This makes the block that does the same, in the words of nginx.
 fn way_to_slash(line: &Line, beside: &[&Line]) -> Option<Line> {
-    let is_app = |name: &str| matches!(name, "proxy_pass" | "grpc_pass" | "fastcgi_pass" | "uwsgi_pass" | "scgi_pass");
+    let is_app = |name: &str| matches!(name, "proxy_pass" | "grpc_pass" | "fastcgi_pass" | "uwsgi_pass" | "scgi_pass" | "memcached_pass");
     let has_app = line.block.iter().flatten().any(|line| is_app(line.name()));
     let (_, path) = place(line).filter(|(sign, _)| has_app && matches!(*sign, "" | "^~") && !is_challenge(line))?;
     let short = path.text.strip_suffix('/').filter(|short| short.starts_with('/') && !short.contains(['*', '{']))?;
@@ -3536,6 +3539,7 @@ impl Translator<'_> {
             }
             "fastcgi_pass" => self.php(level, line, out),
             "uwsgi_pass" | "scgi_pass" => self.program(level, line, out),
+            "memcached_pass" => self.pages(level, line, out),
             name => {
                 if name == "api" {
                     self.note(line.at(), API);
@@ -3595,6 +3599,22 @@ impl Translator<'_> {
         }
         let block = Some(lines).filter(|lines| !lines.is_empty());
         out.push(Line { block, ..make(line, if is_php { "php" } else { "fastcgi" }, vec![to]) });
+    }
+
+    /// Pages from memcached. Their key is a variable in nginx, and stands behind the address here.
+    fn pages(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        let Some(to) = line.words.get(1) else { return };
+        let is_key = |line: &Line| line.name() == "set" && line.words.get(1).is_some_and(|name| name.text == "$memcached_key");
+        let has_key = |line: &Line| is_key(line) || line.name() == "if" && line.block.iter().flatten().any(is_key);
+        if !level.all().any(|level| level.lines.iter().any(has_key)) {
+            let fix = "Write set $memcached_key $uri; in front of this line, with the key under which the application stores its pages.";
+            return self.wrong(line.at(), "nothing says which key memcached is asked for", Fix::Do(fix.to_owned()));
+        }
+        let mut words = vec![self.fill(to), self.fill(&word(to, "$memcached_key"))];
+        if let Some(flag) = level.word("memcached_gzip_flag").filter(|flag| flag.text != "0") {
+            words.extend([word(flag, "gzip"), flag.clone()]);
+        }
+        out.push(make(line, "memcached", words));
     }
 
     /// An application behind uwsgi or SCGI. One program has all the pages there, so nothing is said about scripts.
@@ -3703,6 +3723,24 @@ mod tests {
         assert!(new.contains("/shop {\n        redirect /shop/{?query}\n"), "{new}");
         let problems = say("http { server { listen 80; location / { uwsgi_pass suwsgi://10.0.0.5:3031; } } }").1;
         assert_eq!(problems, ["uWSGI is not asked over TLS"]);
+    }
+
+    #[test]
+    fn pages_come_from_memcached() {
+        let (new, config) = good(
+            "http { upstream cache { server 10.0.0.5:11211; server 10.0.0.6:11211; } server { listen 80; server_name a.example; \
+             location / { set $memcached_key \"page:$uri?$args\"; memcached_pass cache; memcached_gzip_flag 2; \
+                 memcached_connect_timeout 2s; memcached_read_timeout 5s; memcached_send_timeout 5s; memcached_bind 10.0.0.1; \
+                 memcached_next_upstream error timeout not_found; error_page 404 502 504 = @shop; } \
+             location /plain/ { set $memcached_key $request_uri; memcached_pass unix:/run/memcached.sock; } \
+             location @shop { proxy_pass http://127.0.0.1:3000; } } }",
+        );
+        assert!(new.contains("memcached cache {memcached_key} gzip 2\n"), "{new}");
+        assert!(new.contains("retry failure timeout 404"), "{new}");
+        assert!(new.contains("memcached unix:/run/memcached.sock {memcached_key}\n"), "{new}");
+        let kind = |path: &str| config.sites[0].find(path.as_bytes()).answer.fcgi().map(|fcgi| (fcgi.dialect, fcgi.gzip));
+        assert_eq!(kind("/a"), Some((Dialect::Memcached, 2)));
+        assert_eq!(kind("/plain/a"), Some((Dialect::Memcached, 0)));
     }
 
     #[test]

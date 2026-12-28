@@ -46,6 +46,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ),
     ("scgi", Anywhere, "scgi 127.0.0.1:4000\nscgi unix:/run/app.sock { param APP_ENV production }", "Passes requests on over SCGI."),
     (
+        "memcached",
+        Anywhere,
+        "memcached 127.0.0.1:11211 page:{uri}\nmemcached 127.0.0.1:11211 page:{uri} gzip 2",
+        "Sends finished pages directly from memcached.",
+    ),
+    (
         "redirect",
         Anywhere,
         "redirect https://example.com{uri}\nredirect 302 /new",
