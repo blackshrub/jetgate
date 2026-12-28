@@ -1,0 +1,185 @@
+//! New rules come by themselves: the project is asked once a day, what it has is tried out, and then the server has it on trial.
+use crate::{
+    Source, Version,
+    state::{self, DAY, State},
+    trial,
+};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+use certificates::Client;
+use firewall::source;
+use std::{fs, path::PathBuf};
+
+const HOUR: u64 = 60 * 60;
+
+/// The time in seconds.
+#[derive(Clone, Copy)]
+pub struct Now {
+    pub since_1970: u64,
+    pub since_start: u64,
+}
+
+/// The rules that the server has loaded.
+#[derive(Clone, Default)]
+pub struct Loaded {
+    pub state: State,
+    /// The version that was to be used and cannot be loaded. The state is then the one without it.
+    pub failed: Option<Version>,
+}
+
+/// Looks after the rules of a server.
+pub struct Updates {
+    pub loaded: Loaded,
+    /// Here is the state, and a folder for each version.
+    pub folder: PathBuf,
+    pub source: Source,
+    pub client: Client,
+    /// The server asks nobody before it has run for so many seconds.
+    pub wait: u64,
+    /// Until then nothing more is said about a state that cannot be written, in seconds since the start.
+    pub quiet: u64,
+}
+
+/// How long a server waits after its start before it asks: between an hour and a day, and each server has a time of its own.
+pub fn first_wait() -> u64 {
+    let mut random = [0; 8];
+    // Without a random number it is an hour.
+    let _ = SystemRandom::new().fill(&mut random);
+    HOUR + u64::from_ne_bytes(random) % (DAY - HOUR)
+}
+
+impl Updates {
+    /// Does what is due. `refused` is how many requests only the new rules have refused since the last time. True if the server has to
+    /// load the rules anew.
+    pub fn look(&mut self, now: Now, refused: u64, say: &mut dyn FnMut(String)) -> bool {
+        let (mut damage, today) = (Vec::new(), Some(now.since_1970));
+        let mut state = State::read(&self.folder, &mut damage);
+        // The server has said so when it loaded the rules.
+        if !damage.is_empty() {
+            return false;
+        }
+        if state.used.is_some() && state.used == self.loaded.failed {
+            state.refused.extend(state.used);
+            state.go_back();
+            if !self.keep(&state, now, say) {
+                return false;
+            }
+        }
+        let kind = |state: &State| (state.used, state.trial.is_some());
+        if kind(&state) != kind(&self.loaded.state) {
+            // The time of a trial counts from when the server has the new rules.
+            if state.trial.is_some() {
+                state.trial = today;
+                self.keep(&state, now, say);
+            }
+            return true;
+        }
+        if state.trial.is_some() {
+            return self.go_on(state, now, refused, say);
+        }
+        // A time that is still to come was written down with a wrong clock.
+        let is_due = state.asked.is_none_or(|asked| asked > now.since_1970 || asked + DAY <= now.since_1970);
+        now.since_start >= self.wait && is_due && self.ask(state, now, say)
+    }
+
+    /// Goes on with the trial. True if it is over.
+    fn go_on(&mut self, mut state: State, now: Now, refused: u64, say: &mut dyn FnMut(String)) -> bool {
+        let (known, today) = (state.clone(), Some(now.since_1970));
+        // The clock may have been wrong.
+        (state.trial, state.disagreed) = (state.trial.min(today), state.disagreed.min(today));
+        if refused > 0 {
+            state.disagreed = today;
+            state.disagreements = state.disagreements.saturating_add(refused).min(u32::MAX.into());
+        }
+        let count = state.disagreements;
+        let is_over = state.trial_end() <= today;
+        if is_over {
+            state.end_trial();
+        }
+        if state != known && !self.keep(&state, now, say) {
+            return false;
+        }
+        if let (true, Some(version)) = (is_over, state.used) {
+            let how = match count {
+                0 => "agreed with the rules before them on every request.".to_owned(),
+                1 => "were alone in refusing 1 request: look for \"on trial\" in this log.".to_owned(),
+                _ => format!("were alone in refusing {count} requests: look for \"on trial\" in this log."),
+            };
+            say(format!("The OWASP rules {version} have the last word from now on. On trial they {how}"));
+        }
+        is_over
+    }
+
+    /// Asks for a newer version and tries it out. True if the server is to use it.
+    fn ask(&mut self, mut state: State, now: Now, say: &mut dyn FnMut(String)) -> bool {
+        let today = now.since_1970;
+        // Written down first, so that a server that starts again and again does not ask each time.
+        state.asked = Some(today);
+        if !self.keep(&state, now, say) {
+            return false;
+        }
+        match self.newer(&state) {
+            Ok(Some((version, file))) => {
+                let result = trial::check(&file, &state::start(&self.folder, state.used));
+                state.said = None;
+                match &result {
+                    Ok(()) => state.begin_trial(version, today),
+                    Err(_) => state.refused.push(version),
+                }
+                if !self.keep(&state, now, say) {
+                    return false;
+                }
+                say(match &result {
+                    Ok(()) => format!(
+                        "The OWASP rules {version} are on trial from now on: for at least a day and at most a week the rules before them have the last word."
+                    ),
+                    Err(why) => format!("The OWASP rules {version} are not used, because {why}"),
+                });
+                result.is_ok()
+            }
+            Ok(None) => {
+                if state.said.take().is_some() {
+                    self.keep(&state, now, say);
+                }
+                false
+            }
+            Err(why) => {
+                if state.said.is_none_or(|said| said > today || said + 7 * DAY <= today) {
+                    state.said = Some(today);
+                    self.keep(&state, now, say);
+                    say(format!("New OWASP rules cannot be fetched, so those in use stay. The next try is in a day. {why}"));
+                }
+                false
+            }
+        }
+    }
+
+    /// A newer version, if there is one that was not refused, and the file that the firewall loads for it.
+    fn newer(&self, state: &State) -> Result<Option<(Version, PathBuf)>, String> {
+        let Some(used) = state.used.or_else(|| Version::of(&source::built_in())) else { return Ok(None) };
+        let newest = self.source.newest(&self.client, used)?;
+        let Some(version) = newest.filter(|version| !state.refused.contains(version)) else { return Ok(None) };
+        let rules = self.source.fetch(&self.client, version)?;
+        let file = rules.store(&self.folder.join(version.to_string())).map_err(|errors| errors.join(" "))?;
+        Ok(Some((version, file)))
+    }
+
+    /// Writes the state down and removes the versions that it does not name.
+    fn keep(&mut self, state: &State, now: Now, say: &mut dyn FnMut(String)) -> bool {
+        if let Err(error) = state.write(&self.folder) {
+            if now.since_start >= self.quiet {
+                self.quiet = now.since_start + DAY;
+                say(format!("The OWASP rules stay as they are, because {} cannot be written: {error}.", self.folder.display()));
+            }
+            return false;
+        }
+        for entry in fs::read_dir(&self.folder).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let version = name.to_str().and_then(|name| name.trim_end_matches(".new").parse::<Version>().ok());
+            if version.is_some() && version != state.used && version != state.before {
+                // What cannot be removed now is removed the next time.
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+        true
+    }
+}

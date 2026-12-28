@@ -470,6 +470,7 @@ dependencies = [
  "miniz_oxide",
  "passwords",
  "quinn-proto",
+ "rules",
  "rustls",
  "tls",
  "tokens",
@@ -756,6 +757,18 @@ dependencies = [
  "libc",
  "untrusted 0.9.0",
  "windows-sys",
+]
+
+[[package]]
+name = "rules"
+version = "0.0.1"
+dependencies = [
+ "aws-lc-rs",
+ "certificates",
+ "compress",
+ "firewall",
+ "rcgen",
+ "rustls",
 ]
 
 [[package]]

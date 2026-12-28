@@ -41,6 +41,7 @@ mod part;
 mod reuse;
 mod rights;
 mod route;
+mod rules;
 mod runtime;
 mod say;
 mod secure;

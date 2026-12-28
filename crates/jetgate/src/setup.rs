@@ -16,6 +16,7 @@ use crate::{
     memory,
     numbers::{OfSite, OfStream},
     runtime::{here, sleep},
+    say,
     secure::Ports,
     smaller::{Encoders, Improver, Smaller},
 };
@@ -28,7 +29,11 @@ use config::{
 use firewall::{
     engine::{self, Firewall, Inspection},
     program,
-    source::{self, Seen},
+    source::Seen,
+};
+use rules::{
+    Version,
+    state::{self, State},
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -53,6 +58,9 @@ pub struct Live {
     /// The files with the passwords of visitors.
     pub books: Books,
     firewalls: Vec<Arc<Judge>>,
+    trial: Option<Trial>,
+    /// The OWASP rules in use, if a site has them.
+    pub owasp: Option<rules::update::Loaded>,
     /// By the number of the block.
     ready: Vec<Ready>,
     pub counters: Vec<Arc<Counter>>,
@@ -78,6 +86,8 @@ pub struct Live {
 /// A firewall, and where its rules come from.
 struct Judge {
     set: RuleSet,
+    /// The file that leads to the OWASP rules, if the set has them.
+    owasp: Option<PathBuf>,
     seen: Seen,
     firewall: Firewall,
 }
@@ -312,13 +322,14 @@ fn name_of(site: &Site) -> &str {
 
 impl Judge {
     /// Makes a firewall of these rules, or goes on with the one that is there already.
-    fn new(set: &RuleSet, base: &Path, place: &dyn Fn(At) -> String, before: &[Arc<Self>]) -> Result<Arc<Self>, String> {
-        if let Some(same) = before.iter().find(|judge| judge.set == *set && judge.seen.is_same()) {
+    fn new(set: &RuleSet, owasp: &Path, base: &Path, place: &dyn Fn(At) -> String, before: &[Arc<Self>]) -> Result<Arc<Self>, String> {
+        let owasp = set.built_in.then(|| owasp.to_owned());
+        if let Some(same) = before.iter().find(|judge| judge.set == *set && judge.owasp == owasp && judge.seen.is_same()) {
             return Ok(same.clone());
         }
         let mut text = String::new();
-        if set.built_in {
-            let _ = writeln!(text, "Include {}", source::built_in().display());
+        if let Some(owasp) = &owasp {
+            let _ = writeln!(text, "Include {}", owasp.display());
         }
         for file in &set.files {
             let path = base.join(file);
@@ -331,8 +342,65 @@ impl Judge {
         let (program, seen) = Seen::during(|| program::load_text(&text, Path::new("")));
         let mut program = program.map_err(|errors| errors.iter().fold(String::new(), |all, error| format!("{all}{error}\n")))?;
         program.settings.local_offset = clock::local_offset;
-        Ok(Arc::new(Self { set: set.clone(), seen, firewall: Firewall::new(program) }))
+        Ok(Arc::new(Self { set: set.clone(), owasp, seen, firewall: Firewall::new(program) }))
     }
+}
+
+/// New OWASP rules that only watch for now.
+struct Trial {
+    /// What the log says about a request that only they refuse.
+    note: String,
+    /// For each set of rules the number of the firewall with the OWASP rules before, if it has any.
+    before: Vec<Option<usize>>,
+}
+
+/// The firewalls of a configuration.
+struct Judges {
+    all: Vec<Arc<Judge>>,
+    trial: Option<Trial>,
+    owasp: Option<rules::update::Loaded>,
+}
+
+/// Makes the firewalls for all sets of rules, with the OWASP rules in use. During a trial, those with the rules before come after them.
+fn judges(sets: &[RuleSet], base: &Path, place: &dyn Fn(At) -> String, known: &[Arc<Judge>]) -> Result<Judges, String> {
+    let folder = crate::certificates::state().join("rules");
+    let mut messages = Vec::new();
+    let has_owasp = sets.iter().any(|set| set.built_in);
+    let mut state = if has_owasp { State::read(&folder, &mut messages) } else { State::default() };
+    // Takes the first version that loads, and says which one that is. The last one is always that of the program.
+    let mut load = |versions: &[Option<Version>], is_second: bool| {
+        let mut number = 0;
+        loop {
+            let owasp = state::start(&folder, versions[number]);
+            let wanted = sets.iter().filter(|set| set.built_in || !is_second);
+            let made: Result<Vec<_>, _> = wanted.map(|set| Judge::new(set, &owasp, base, place, known)).collect();
+            let (Err(error), Some(version)) = (&made, versions[number]) else { return made.map(|made| (number, made)) };
+            let error = error.lines().next().unwrap_or_default();
+            messages.push(format!("The OWASP rules {version} cannot be loaded, so the rules before them are used: {error}"));
+            number += 1;
+        }
+    };
+    let (number, mut all) = load(&[state.used, state.before, None], false)?;
+    let mut trial = None;
+    if let (0, Some(version), Some(until)) = (number, state.used, state.trial_until()) {
+        match load(&[state.before, None], true) {
+            Ok((_, second)) => {
+                let mut next = all.len()..;
+                let before = sets.iter().map(|set| if set.built_in { next.next() } else { None }).collect();
+                trial =
+                    Some(Trial { note: format!(" not refused: the rules {version} are on trial until {}", clock::date(until)), before });
+                all.extend(second);
+            }
+            Err(error) => {
+                messages.push(format!("The OWASP rules {version} are not on trial, because the rules before cannot be loaded: {error}"))
+            }
+        }
+    }
+    // Without a mistake in the configuration. Otherwise that is what counts.
+    messages.iter().for_each(|message| say::warning!("{}", message.trim_end()));
+    let failed = state.used.filter(|_| number > 0);
+    (0..number).for_each(|_| state.go_back());
+    Ok(Judges { all, trial, owasp: has_owasp.then_some(rules::update::Loaded { state, failed }) })
 }
 
 /// All blocks of a configuration, with their sites.
@@ -390,8 +458,8 @@ fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize
 impl Live {
     /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is.
     pub fn new(config: Config, base: &Path, place: &dyn Fn(At) -> String, before: Option<&Self>) -> Result<Self, String> {
-        let judges = before.map_or(&[][..], |before| &before.firewalls);
-        let firewalls = config.rules.iter().map(|set| Judge::new(set, base, place, judges)).collect::<Result<Vec<_>, _>>()?;
+        let Judges { all: firewalls, trial, owasp } =
+            judges(&config.rules, base, place, before.map_or(&[][..], |before| &before.firewalls))?;
         let learner = before.map(|before| before.learner.clone()).unwrap_or_default();
         let known: HashMap<Title, &Area> =
             before.iter().flat_map(|before| titled(&before.config)).map(|(title, _, area)| (title, area)).collect();
@@ -453,6 +521,8 @@ impl Live {
             issuers,
             books,
             firewalls,
+            trial,
+            owasp,
             ready,
             counters,
             logs,
@@ -617,6 +687,12 @@ impl Setup {
 
     pub fn firewall(&self, number: usize) -> (&Firewall, &RefCell<engine::Worker>) {
         (&self.live.firewalls[number].firewall, &self.watches[number])
+    }
+
+    /// For a firewall with new rules on trial: what the log says then, and the number of the one with the rules before.
+    pub fn trial(&self, number: usize) -> Option<(&str, usize)> {
+        let trial = self.live.trial.as_ref()?;
+        Some((&trial.note, trial.before.get(number).copied().flatten()?))
     }
 
     /// What lies at a place in the file system. Nothing stands against links unless there is a rule.

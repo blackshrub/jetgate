@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Config {
     pub workers: Option<usize>,
     /// Who the server becomes once it has opened its ports.
@@ -40,6 +40,8 @@ pub struct Config {
     pub logs: Vec<LogFile>,
     /// Every set of rules that a block uses.
     pub rules: Vec<RuleSet>,
+    /// The rules that the server brings with it stay as they are, and no newer ones are fetched.
+    pub keeps_rules: bool,
     pub caches: Vec<CacheStore>,
     pub issuers: Vec<Issuer>,
     pub dns: Vec<IpAddr>,
@@ -208,7 +210,7 @@ pub enum ProxyProtocol {
     V2,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Site {
     pub at: At,
     /// As they were written.
@@ -871,7 +873,7 @@ pub enum Beside {
 }
 
 /// The tokens (JSON Web Tokens, RFC 7519) that let a visitor in.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Token {
     pub at: At,
     pub keys: TokenKeys,
@@ -886,16 +888,16 @@ pub struct Token {
 }
 
 /// Where the keys come from that tokens are checked with.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum TokenKeys {
     /// From a file, which has been read.
-    File(tokens::Keys),
+    File(std::sync::Arc<tokens::Keys>),
     /// From an issuer, which publishes them.
     Issuer(tokens::issuer::Place),
 }
 
 /// Where a token stands in a request.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Carrier {
     /// `Authorization: Bearer ...`
     Bearer,

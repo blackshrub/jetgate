@@ -1,0 +1,77 @@
+# Pages and files
+GET /
+GET /index.html
+GET /about/team?lang=en
+GET /favicon.ico
+GET /robots.txt
+GET /sitemap.xml
+GET /.well-known/security.txt
+GET /css/site.css?v=4.2.1
+GET /js/app.min.js?v=20261228
+GET /images/summer%20sale%202026.jpg
+GET /fonts/inter-v13-latin-regular.woff2
+HEAD /downloads/report-2026.pdf
+GET /downloads/report-2026.pdf Range bytes=0-1023
+GET /news/2026/12/28/new-year-opening-hours/
+GET /news If-Modified-Since Mon, 28 Dec 2026 09:00:00 GMT
+# Searches
+GET /search?q=red+shoes+size+42
+GET /search?q=%22garden+table%22+oak
+GET /search?q=it%27s+raining+in+London
+GET /search?q=O%27Brien
+GET /search?q=rock+%27n%27+roll
+GET /search?q=price+%3C+100
+GET /search?q=tom+%26+jerry
+GET /search?q=caf%C3%A9+in+Z%C3%BCrich
+GET /search?q=%E6%9D%B1%E4%BA%AC
+GET /search?q=select+a+gift+from+the+union
+GET /search?q=C%2B%2B+for+beginners
+GET /search?q=50%25+off
+GET /shop/shoes?color=red&size=42&sort=price-asc&page=3
+GET /shop?min=10&max=99.90&brand%5B%5D=a&brand%5B%5D=b
+GET /map?lat=-6.1200&lng=106.1503&zoom=12
+GET /calendar?from=2026-12-28T09:00:00Z&to=2027-01-04T09:00:00Z
+GET /go?to=%2Fcheckout%2Fstep-2
+GET /?utm_source=newsletter&utm_medium=email&utm_campaign=new_year
+# Lines of the head
+GET /account Cookie session=6f1ed002ab5595859014ebf0951522d9; theme=dark; lang=en
+GET /cart Cookie cart=eyJpdGVtcyI6WzEsMl19; _ga=GA1.1.1234567890.1766880000
+GET /news Referer https://www.example.com/search?q=opening+hours
+GET /api/items Authorization Bearer the-token-of-an-example
+GET /news User-Agent Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)
+OPTIONS /api/items Origin https://app.example.org
+# WordPress
+GET /wp-login.php
+GET /wp-content/themes/shop/style.css?ver=6.9
+GET /wp-includes/js/jquery/jquery.min.js?ver=3.7.1
+GET /wp-json/wp/v2/posts?per_page=10&_embed=1
+GET /wp-admin/load-styles.php?c=1&dir=ltr&load%5Bchunk_0%5D=dashicons,admin-bar&ver=6.9
+POST /wp-login.php form log=anna&pwd=Winter-2026%21&wp-submit=Log+In&redirect_to=%2Fwp-admin%2F&testcookie=1
+POST /wp-admin/admin-ajax.php form action=heartbeat&_nonce=1a2b3c4d5e&interval=60&screen_id=dashboard
+POST /wp-comments-post.php form comment=Thank+you%2C+this+helped+me+a+lot%21&author=Sean+O%27Brien&email=sean%40example.org&comment_post_ID=12
+# Forms
+POST /login form user=anna%40example.org&password=Kx%2B7%21mQz%239
+POST /contact form name=Sean+O%27Brien&email=sean%40example.org&message=Hello%2C+I%27d+like+a+table+for+two+at+7%3A30.+Thanks%21
+POST /contact form name=Mary+D%27Angelo&phone=%2B44+20+7946+0018&message=Do+you+ship+to+Leeds%3F+%28We+need+it+by+Friday.%29
+POST /checkout form street=12+King%27s+Road&city=London&zip=SW3+4RP&country=GB&terms=on
+POST /newsletter form email=first.last%2Bnews%40example.co.uk
+POST /settings form bio=I+write+about+food+%26+travel.%0D%0A%0D%0AFrom+Jakarta%2C+with+love.
+# JSON, XML and files
+POST /api/orders json {"customer":{"name":"Sean O'Brien","email":"sean@example.org"},"items":[{"id":12,"count":2,"price":19.9}],"note":"Please ring twice"}
+POST /api/messages json {"text":"It's 5 o'clock, let's go!","to":["anna","ben"],"draft":false}
+POST /api/profile json {"name":"Zoë","about":"Gardener & baker","born":1988,"links":["https://www.example.org/zoe"]}
+POST /api/items/12 json {"price":24.5,"tags":["new","sale"],"until":null}
+POST /graphql json {"query":"query Items($first: Int) { items(first: $first) { id name price } }","variables":{"first":10}}
+POST /orders xml <?xml version="1.0"?><order><id>12</id><name>Garden table</name></order>
+POST /upload file holiday.jpg JFIF picture of a beach
+POST /upload file letter.pdf %PDF-1.7 Dear Sir or Madam
+POST /upload file prices-2027.csv name;price
+POST /api/articles json {"title":"The union of two teams","tags":["select","order by date"],"body":"First line\nSecond line, 5 > 3 & it's fine.","price":12.5,"draft":false}
+POST /soap xml <?xml version="1.0" encoding="UTF-8"?><order id="1042"><name>Anna O'Brien</name><street>12 Main Street</street><note>Ring twice, please</note></order>
+POST /graphql json {"query":"query User($id: ID!) { user(id: $id) { id name email } }","variables":{"id":"42"}}
+POST /graphql json {"query":"# The front page\nquery Home(\n  $locale: Locale! # en or id\n  $first: Int = 12\n) {\n  posts(first: $first, locale: $locale) {\n    edges { cursor node { ...Post } }\n  }\n}\nfragment Post on Post {\n  id\n  title\n}\n","variables":{"locale":"ID"}}
+POST /graphql json {"query":"{ products(first: 5, query: \"title:shirt AND price:<30\") { edges { node { id title } } } }"}
+POST /graphql json {"query":"query Orders($min: numeric!) { orders(where: {total: {_gt: $min}, status: {_in: [\"open\", \"paid\"]}}, order_by: {created_at: desc}) { id total } }","variables":{"min":100}}
+POST /graphql json {"query":"mutation Update($id: uuid!, $set: users_set_input!) { update_users(where: {id: {_eq: $id}}, _set: $set) { affected_rows returning { id name } } }","variables":{"id":"4b7f","set":{"name":"Zoë"}}}
+POST /graphql json [{"query":"query A($id: ID!) { a: user(id: $id) { file(path: \"readme.md\") { text } } }","variables":{"id":"1"}},{"query":"{ shop { name } }"}]
+GET /graphql?query=query+User($id:+ID!)+%7B+user(id:+$id)+%7B+name+%7D+%7D&variables=%7B%22id%22:42%7D

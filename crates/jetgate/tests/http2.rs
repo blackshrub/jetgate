@@ -969,3 +969,19 @@ fn a_speed_holds_up_no_other_answer_over_http2() {
     let server = Server::with(&config, &[("www/large", &large), ("www/slow/large", &large)]);
     check_speed(&mut Client::new(&server), Client::get, |client, stream| client.answer(stream).body.len());
 }
+
+#[test]
+fn new_rules_only_watch_over_http2_too() {
+    let application = Application::start();
+    for (state, status) in [(&*on_trial(), "200"), ("used 4.99.0\n", "403")] {
+        let server = newer_rules(application.address, state);
+        let mut client = Client::new(&server);
+        let stream = client.get("/bytes/10?new-attack");
+        assert_eq!(client.answer(stream).status(), status);
+        for (form, status) in [("a=new-attack", status), ("file=../../etc/passwd", "403")] {
+            let stream = client.ask("POST", "/bytes/10", &[("content-type", "application/x-www-form-urlencoded")], false);
+            client.data(stream, form.as_bytes(), true);
+            assert_eq!(client.answer(stream).status(), status, "{form}");
+        }
+    }
+}

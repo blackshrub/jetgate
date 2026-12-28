@@ -17,6 +17,7 @@ io-uring = "0.7.17"
 libc = "0.2"
 passwords = { path = "../passwords" }
 protocols = { path = "../http", package = "http" }
+rules = { path = "../rules" }
 tls = { path = "../tls" }
 tokens = { path = "../tokens" }
 

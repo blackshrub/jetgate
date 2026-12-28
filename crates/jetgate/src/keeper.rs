@@ -17,7 +17,7 @@ use crate::{
     log::{self, Log},
     memory, net, numbers,
     rights::Rights,
-    say,
+    rules, say,
     server::{self, MOST_WORKERS, Shared},
     setup::Live,
     spool, systemd,
@@ -44,7 +44,7 @@ const GLANCE: Duration = Duration::from_millis(20);
 const WHILE: Duration = Duration::from_secs(1);
 
 /// The signals that say something to the server, by their names.
-const SIGNALS: [(i32, &str); 7] = [
+const SIGNALS: [(i32, &str); 8] = [
     (libc::SIGHUP, "SIGHUP"),
     (libc::SIGUSR1, "SIGUSR1"),
     (libc::SIGUSR2, "SIGUSR2"),
@@ -52,6 +52,7 @@ const SIGNALS: [(i32, &str); 7] = [
     (libc::SIGTERM, "SIGTERM"),
     (libc::SIGINT, "SIGINT"),
     (libc::SIGCHLD, "SIGCHLD"),
+    (rules::NEWS, "SIGURG"),
 ];
 
 /// The terminal has sent it, or the kernel for another reason. Libc has no name for this.
@@ -136,6 +137,7 @@ struct Keeper {
     rights: Option<Rights>,
     certificates: Option<certificates::Running>,
     issuers: Option<certificates::Running>,
+    rules: Option<certificates::Running>,
     files: certificates::Files,
     signals: Signals,
     control: Option<Control>,
@@ -202,6 +204,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     numbers::note_configuration(true);
     let certificates = certificates::start(live.clone(), &base, None);
     let issuers = issuers::start(&live, None);
+    let rules = rules::start(&live, None);
     let files = certificates::Files::new(&live, &base);
     let (is_ready, all_ready) = mpsc::channel::<()>();
     for number in 0..workers {
@@ -259,6 +262,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         rights,
         certificates,
         issuers,
+        rules,
         files,
         signals,
         control: control.ok(),
@@ -421,7 +425,7 @@ impl Keeper {
         let because = if sender > 0 { format!("process {sender} has sent {name}") } else { format!("{name} has come") };
         let mut is_heard = false;
         if let Some(heir) = &mut self.heir
-            && signal != libc::SIGCHLD
+            && !matches!(signal, libc::SIGCHLD | rules::NEWS)
         {
             if heir.stage == Stage::Starting {
                 heir.has_to_reopen |= signal == libc::SIGUSR1;
@@ -435,6 +439,7 @@ impl Keeper {
             libc::SIGHUP => _ = self.reload(),
             libc::SIGUSR1 => _ = self.reopen(),
             libc::SIGUSR2 => self.restart(None),
+            rules::NEWS => self.change_rules(),
             // Whoever got it before this one has got it only once.
             _ if heard.is_passed_on && self.ending.as_ref().is_some_and(|ending| !ending.is_leaving) => {}
             libc::SIGQUIT => self.end(self.live.config.finish, false, &because),
@@ -513,34 +518,18 @@ impl Keeper {
 
     fn change(&mut self) -> Result<String, String> {
         let mut found = self.place.read();
-        let Some(mut live) = found.prepare(false, Some(&self.live)) else {
+        let Some(live) = found.prepare(false, Some(&self.live)) else {
             return Err(found.checked.report(&found.path, false));
         };
         let mut said = String::new();
-        let workers = self.shared.loads.len();
-        let ears = self
-            .doors
-            .open(&mut live, &found.base, workers, &mut |text| _ = writeln!(said, "{text}"))
-            .map_err(|why| format!("{why}\nThe server goes on as before.\n"))?;
-        // Nothing can go wrong any more.
-        say::as_json(live.config.messages_json);
-        self.doors.sweep();
-        let closed = complain(self.rights.as_ref(), &live, &found.base);
-        live.ports.notes.iter().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
-        live.resize_stores();
-        let live = Arc::new(live);
-        self.certificates = certificates::start(live.clone(), &found.base, self.certificates.take());
-        self.issuers = issuers::start(&live, self.issuers.take());
-        self.files = certificates::Files::new(&live, &found.base);
-        let is_heard = self.shared.change(&live, ears);
-        let old = mem::replace(&mut self.live, live);
+        let (old, is_heard) = self.take_over(live, found.base, &mut said)?;
         if let (Some(_), Some(path)) = (&self.messages, found.checked.messages.take()) {
-            self.messages = Some(found.base.join(path));
+            self.messages = Some(self.base.join(path));
             if let Err(why) = self.write_messages() {
                 let _ = writeln!(said, "{why}. The messages go on where they were");
             }
         }
-        (self.base, self.read, self.has_rest) = (found.base, Instant::now(), true);
+        self.read = Instant::now();
         if let Err(why) = self.write_number() {
             let _ = writeln!(said, "{why}");
         }
@@ -550,11 +539,54 @@ impl Keeper {
         if self.program.is_other() {
             let _ = writeln!(said, "{NEWER}");
         }
-        self.old.push(old);
         if !is_heard {
             let _ = writeln!(said, "Some of the workers have not answered for a while. If that stays so, start the server again.");
         }
         Ok(said)
+    }
+
+    /// Other OWASP rules are to be used. The rest stays as it was when somebody last had it taken over: the files may be half written now.
+    fn change_rules(&mut self) {
+        if self.ending.is_some() || self.heir.is_some() {
+            return;
+        }
+        self.settle();
+        let (path, base) = (self.place.path.display().to_string(), self.base.clone());
+        let live = Live::new(self.live.config.clone(), &base, &|_| path.clone(), Some(&self.live));
+        let mut said = String::new();
+        match live.and_then(|live| self.take_over(live, base, &mut said)) {
+            Ok(_) => self.forget_paused(&mut said),
+            Err(why) => _ = writeln!(said, "The server cannot change to other OWASP rules, and goes on with those it has: {why}"),
+        }
+        said.lines().filter(|line| !line.is_empty()).for_each(|line| say::warning!("{line}"));
+        memory::trim();
+        net::forget_code();
+    }
+
+    /// From now on this holds. Returns what held until now, and whether all workers have heard of it. If something cannot be opened,
+    /// everything stays as it was.
+    fn take_over(&mut self, mut live: Live, base: PathBuf, said: &mut String) -> Result<(Arc<Live>, bool), String> {
+        let workers = self.shared.loads.len();
+        let ears = self
+            .doors
+            .open(&mut live, &base, workers, &mut |text| _ = writeln!(said, "{text}"))
+            .map_err(|why| format!("{why}\nThe server goes on as before.\n"))?;
+        // Nothing can go wrong any more.
+        say::as_json(live.config.messages_json);
+        self.doors.sweep();
+        let closed = complain(self.rights.as_ref(), &live, &base);
+        live.ports.notes.iter().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
+        live.resize_stores();
+        let live = Arc::new(live);
+        self.certificates = certificates::start(live.clone(), &base, self.certificates.take());
+        self.issuers = issuers::start(&live, self.issuers.take());
+        self.rules = rules::start(&live, self.rules.take());
+        self.files = certificates::Files::new(&live, &base);
+        let is_heard = self.shared.change(&live, ears);
+        let old = mem::replace(&mut self.live, live);
+        self.old.push(old.clone());
+        (self.base, self.has_rest) = (base, true);
+        Ok((old, is_heard))
     }
 
     /// Says what is different, as far as somebody would look for it.
@@ -731,7 +763,7 @@ impl Keeper {
         } else {
             self.doors.close()
         }
-        self.certificates.iter().chain(&self.issuers).for_each(certificates::Running::stop);
+        self.certificates.iter().chain(&self.issuers).chain(&self.rules).for_each(certificates::Running::stop);
         if is_soon {
             self.tell_older("stop");
         }

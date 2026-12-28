@@ -532,3 +532,36 @@ pub fn check_speed<C, S>(client: &mut C, get: impl Fn(&mut C, &str) -> S, end: i
     assert!((2.0..4.0).contains(&limited), "3 MB took {limited} s");
     assert!(free < limited / 2.0, "the other answer took {free} s of {limited}");
 }
+
+/// What newer OWASP rules have that the ones in the program do not.
+const NEWER: &str = r#"
+SecRule ARGS_GET_NAMES "@contains new-attack" "id:999001,phase:1,deny,status:403,log,msg:'A new attack'"
+SecRule ARGS_POST "@contains new-attack" "id:999002,phase:2,deny,status:403,log,msg:'A new attack in a form'"
+SecRule RESPONSE_STATUS "@streq 500" "id:999003,phase:3,deny,status:503,log,msg:'A new fault'"
+SecRule RESPONSE_BODY "@contains new-leak" "id:999004,phase:4,deny,status:403,log,msg:'A new leak'"
+"#;
+
+/// The configuration for `newer_rules`.
+pub fn guarded(address: impl std::fmt::Display) -> String {
+    format!("example.org {{\nlisten 127.0.0.1:0\nrules on own.conf\napp http://{address}\n}}\n")
+}
+
+/// Starts a server that finds this state of the OWASP rules, and the newer ones with the version 4.99.0.
+pub fn newer_rules(address: impl std::fmt::Display, state: &str) -> Server {
+    let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("../firewall/crs");
+    let rules = fs::read_dir(own.join("rules")).unwrap().map(|file| format!("rules/{}", file.unwrap().file_name().to_str().unwrap()));
+    let mut files =
+        vec![("state/rules/state".to_owned(), state.to_owned()), ("own.conf".to_owned(), "SecResponseBodyAccess On\n".to_owned())];
+    for name in ["crs-setup.conf.example".to_owned(), "jetgate.conf".to_owned()].into_iter().chain(rules) {
+        let more = if name == "jetgate.conf" { NEWER } else { "" };
+        files.push((format!("state/rules/4.99.0/{name}"), fs::read_to_string(own.join(&name)).unwrap() + more));
+    }
+    let files: Vec<_> = files.iter().map(|(name, text)| (&**name, &**text)).collect();
+    Server::with(&guarded(address), &files)
+}
+
+/// The state in which the newer rules are on trial since now.
+pub fn on_trial() -> String {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    format!("used 4.99.0\ntrial {now}\n")
+}

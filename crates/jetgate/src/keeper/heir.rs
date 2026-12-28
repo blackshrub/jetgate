@@ -5,7 +5,7 @@ use crate::{
     certificates,
     control::{Call, Control},
     handover::{self, Gift, LANGUAGE, Line, Older, Said},
-    issuers, say, systemd,
+    issuers, rules, say, systemd,
 };
 use config::report::count;
 use std::{
@@ -209,7 +209,7 @@ impl Keeper {
         self.shared.leave(self.doors.ways(taken, self.shared.loads.len()));
         let due = self.live.config.finish.map(|limit| Instant::now() + limit);
         self.ending = Some(Ending { due, is_soon: false, is_leaving: true, calls: Vec::new() });
-        self.certificates.iter().chain(&self.issuers).for_each(certificates::Running::stop);
+        self.certificates.iter().chain(&self.issuers).chain(&self.rules).for_each(certificates::Running::stop);
         // Commands and scripts find the new one from now on.
         (self.control, self.pid_file) = (None, None);
         // If it has gone in the meantime, this one hears that next, and goes on.
@@ -274,6 +274,7 @@ impl Keeper {
         self.shared.come_back(self.doors.ears(self.shared.loads.len()));
         self.certificates = certificates::start(self.live.clone(), &self.base, self.certificates.take());
         self.issuers = issuers::start(&self.live, self.issuers.take());
+        self.rules = rules::start(&self.live, self.rules.take());
         self.control = Control::open().ok();
         let trouble = self.write_number().err().map_or(String::new(), |why| why + "\n");
         let why = why.unwrap_or_else(|| format!("It has ended {how}, after {}.\n", count(time as usize, "second")));

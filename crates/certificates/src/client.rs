@@ -21,6 +21,10 @@ const CONNECT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(30);
 /// For a question outside of an order, from the search for the address to the last byte.
 const WHOLE: Duration = Duration::from_secs(10);
+/// For a file, with all the addresses that lead to it.
+const FILE: Duration = Duration::from_secs(60);
+/// So many addresses are asked for one file.
+const STEPS: usize = 5;
 /// Bytes of one answer, with its headers.
 const MOST: usize = 1 << 20;
 /// Seconds that an issuer can ask to wait: a day.
@@ -143,16 +147,49 @@ impl Client {
     /// is not asked. Only this machine itself is asked without TLS. Returns the status, for how many seconds the answer is good if it
     /// says so, and the body.
     pub fn fetch(&self, url: &str, most: usize) -> Result<(u16, Option<u64>, Vec<u8>), String> {
-        let until = Instant::now() + WHOLE;
+        let headers = concat!("User-Agent: jetgate/", env!("CARGO_PKG_VERSION"), "\r\nAccept: application/json");
+        let answer = self.get(url, headers, most, WHOLE, Instant::now() + WHOLE)?;
+        Ok((answer.status, answer.max_age, answer.body))
+    }
+
+    /// The address that this one leads to. That one is not asked.
+    pub fn leads_to(&self, url: &str) -> Result<String, String> {
+        let answer = self.get_public(url, MOST, Instant::now() + FILE)?;
+        let there = answer.location.filter(|_| (300..400).contains(&answer.status));
+        there.ok_or_else(|| format!("{url} does not lead to another address (status {}).", answer.status))
+    }
+
+    /// Fetches a file, and goes where the answers lead. Each answer has at most so many bytes, with its headers.
+    pub fn download(&self, url: &str, most: usize) -> Result<Vec<u8>, String> {
+        let (until, mut next) = (Instant::now() + FILE, url.to_string());
+        for _ in 0..STEPS {
+            let answer = self.get_public(&next, most, until)?;
+            match answer.location {
+                Some(there) if (300..400).contains(&answer.status) => next = there,
+                _ if answer.status == 200 => return Ok(answer.body),
+                _ => return Err(format!("{url} cannot be fetched (status {}).", answer.status)),
+            }
+        }
+        Err(format!("{url} leads from one address to the next, more than {STEPS} times."))
+    }
+
+    /// Asks only over https, and does not say which server asks.
+    fn get_public(&self, url: &str, most: usize, until: Instant) -> Result<Answer, String> {
+        if !url.starts_with("https://") {
+            return Err(format!("{url:?} is not asked. The address has to begin with https://."));
+        }
+        self.get(url, "User-Agent: https-client\r\nAccept: */*", most, FILE, until)
+    }
+
+    fn get(&self, url: &str, headers: &str, most: usize, limit: Duration, until: Instant) -> Result<Answer, String> {
         let wrong = || format!("{url:?} cannot be asked. The address has to begin with https://.");
         let (scheme, rest) = url.split_once("://").filter(|_| is_safe(url)).ok_or_else(wrong)?;
         let is_plain = scheme == "http";
         let (place, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
         let (host, port) = split(place, if is_plain { 80 } else { 443 }).ok_or_else(wrong)?;
         let request = format!(
-            "GET {}{path} HTTP/1.1\r\nHost: {place}\r\nUser-Agent: jetgate/{}\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
-            if path.starts_with('/') { "" } else { "/" },
-            env!("CARGO_PKG_VERSION")
+            "GET {}{path} HTTP/1.1\r\nHost: {place}\r\n{headers}\r\nConnection: close\r\n\r\n",
+            if path.starts_with('/') { "" } else { "/" }
         );
         let secure = match ServerName::try_from(host.to_string()) {
             _ if is_plain => None,
@@ -165,8 +202,7 @@ impl Client {
             None => ask(stream, &request, most),
         };
         self.control.release();
-        let answer = answer.map_err(|error| self.explain(place, &error, WHOLE))?;
-        Ok((answer.status, answer.max_age, answer.body))
+        answer.map_err(|error| self.explain(place, &error, limit))
     }
 
     /// `None` if this is no name or address that one can connect to.

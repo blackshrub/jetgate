@@ -2967,7 +2967,7 @@ impl Loader {
             Err(why) => Err(cannot_read(source.at, &path, why.to_string())),
         };
         match keys {
-            Ok(keys) => Some(Token { at: line.at(), keys: TokenKeys::File(keys), wanted, needs, must, from, title }),
+            Ok(keys) => Some(Token { at: line.at(), keys: TokenKeys::File(keys.into()), wanted, needs, must, from, title }),
             Err(problem) => {
                 self.problems.push(problem);
                 None

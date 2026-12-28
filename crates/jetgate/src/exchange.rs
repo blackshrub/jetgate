@@ -35,7 +35,10 @@ use std::{
     os::fd::AsRawFd,
     pin::pin,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::Poll,
     time::{Duration, Instant},
 };
@@ -366,7 +369,7 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
     }
     let number = settings.rules?;
     let (firewall, watch) = setup.firewall(number);
-    let (watch, mut t) = (&mut watch.borrow_mut(), setup.inspections.borrow_mut().pop().unwrap_or_default());
+    let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
     let request = engine::Request {
         method: r.method,
         target: r.target,
@@ -375,17 +378,72 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
         client: known.client,
         server: known.visitor.server,
         watch: settings.watch,
-        knows_kind: matches!(&known.area.answer, config::model::Answer::App(app) if app.is_grpc()) && grpc::is_call(r),
+        knows_kind: is_known_call(known, r),
     };
-    let mut verdict = firewall.request_head(watch, &mut t, &request);
-    if verdict == Verdict::Pass && r.body == Body::NONE {
-        verdict = firewall.request_body(watch, &mut t, b"");
+    let is_whole = r.body == Body::NONE;
+    let mut verdict = firewall.request_head(&mut watch.borrow_mut(), &mut t, &request);
+    if verdict == Verdict::Pass && is_whole {
+        verdict = firewall.request_body(&mut watch.borrow_mut(), &mut t, b"");
     }
     plan.inspection = Some((number, t));
+    let verdict = plan.second_opinion(verdict, is_whole, |_, _, _, _| Verdict::Pass);
     plan.follow(&verdict)
 }
 
+/// Whether this is a call of gRPC for an application that speaks it. The rules know the kind of its messages then.
+fn is_known_call(known: &Known, r: &http::Request) -> bool {
+    matches!(&known.area.answer, config::model::Answer::App(app) if app.is_grpc()) && grpc::is_call(r)
+}
+
 impl<'s> Plan<'s> {
+    /// Asks the rules before, if new ones on trial refuse something. They see all of it from the start: the request, with its body if
+    /// it is whole, and what `answer` shows them. What they let pass, passes, and they judge the rest of it as well.
+    fn second_opinion(
+        &mut self,
+        verdict: Verdict,
+        is_whole: bool,
+        answer: impl FnOnce(&Known, &engine::Firewall, &mut engine::Worker, &mut Inspection) -> Verdict,
+    ) -> Verdict {
+        let (known, setup) = (&self.known, self.known.setup);
+        let Some((number, first)) = self.inspection.as_mut().filter(|_| verdict != Verdict::Pass) else { return verdict };
+        let Some((note, before)) = setup.trial(*number) else { return verdict };
+        let mut fields = http::Fields::new();
+        let Some(r) = http::request_again(&known.head, &mut fields) else { return verdict };
+        let request = engine::Request {
+            method: r.method,
+            target: r.target,
+            protocol: r.version,
+            headers: r.headers,
+            client: known.client,
+            server: known.visitor.server,
+            watch: false,
+            knows_kind: is_known_call(known, &r),
+        };
+        let (firewall, watch) = setup.firewall(before);
+        let (mut watch, mut t) = (watch.borrow_mut(), setup.inspections.borrow_mut().pop().unwrap_or_default());
+        let mut second = firewall.request_head(&mut watch, &mut t, &request);
+        if second == Verdict::Pass && is_whole {
+            second = firewall.request_body(&mut watch, &mut t, &self.held);
+        }
+        if second == Verdict::Pass {
+            second = answer(known, firewall, &mut watch, &mut t);
+        }
+        let passes = second == Verdict::Pass;
+        if passes {
+            mem::swap(first, &mut t);
+            conclude(setup, *number, &mut t, known, false, note);
+            *number = before;
+            DISAGREED.fetch_add(1, Ordering::Relaxed);
+        }
+        setup.inspections.borrow_mut().push(t);
+        if passes { second } else { verdict }
+    }
+
+    /// Whether new rules on trial judge this request.
+    fn is_on_trial(&self) -> bool {
+        self.inspection.as_ref().is_some_and(|(number, _)| self.known.setup.trial(*number).is_some())
+    }
+
     fn follow(&mut self, verdict: &Verdict) -> Option<Next<'s>> {
         self.is_judged = *verdict != Verdict::Pass;
         match verdict {
@@ -632,7 +690,7 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
     let counting = plan.counting.take().map(|counting| (counting.time(), counting));
     let mut verdict = None;
     if let Some((number, mut t)) = plan.inspection.take() {
-        verdict = Some(conclude(setup, number, &mut t, &plan.known, plan.is_judged));
+        verdict = Some(conclude(setup, number, &mut t, &plan.known, plan.is_judged, ""));
         setup.inspections.borrow_mut().push(t);
     }
     if has_logs || counting.is_some() {
@@ -907,8 +965,11 @@ fn offer_quic(known: &Known, head: &mut Vec<u8>) {
     }
 }
 
-/// Lets the rules judge the request as a whole, and writes down what they found.
-fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_judged: bool) -> numbers::Verdict {
+/// How many requests new rules on trial have refused that the rules before let pass, since the thread for the rules last looked.
+pub static DISAGREED: AtomicU64 = AtomicU64::new(0);
+
+/// Lets the rules judge the request as a whole, and writes down what they found, with a note at the end of each line.
+fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_judged: bool, note: &str) -> numbers::Verdict {
     let (firewall, watch) = setup.firewall(number);
     firewall.finish(&mut watch.borrow_mut(), t);
     let has_found = !t.events().is_empty() || t.refused().is_some();
@@ -922,11 +983,12 @@ fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_
         for e in t.events() {
             log.extend_from_slice(&start);
             t.write_event(&firewall.program, e, &mut log);
+            log.extend_from_slice(note.as_bytes());
             log.push(b'\n');
         }
         if let Some(reason) = t.refused() {
             log.extend_from_slice(&start);
-            let _ = writeln!(log, " {reason}");
+            let _ = writeln!(log, " {reason}{note}");
         }
         let text = String::from_utf8_lossy(&log);
         let mut place = Vec::new();
@@ -993,6 +1055,7 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
         plan.held = Text::from(whole).into();
     }
     let verdict = firewall.request_body(&mut watch.borrow_mut(), t, &plan.held);
+    let verdict = plan.second_opinion(verdict, true, |_, _, _, _| Verdict::Pass);
     if let Some(next) = plan.follow(&verdict) {
         plan.next = next;
     }
@@ -1120,7 +1183,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
         let kind = r.header(b"content-type").unwrap_or_default();
         plan.known.is_endless = upgrades || is_events(kind);
     }
-    if ready.wants_reply || plan.known.is_beside {
+    if ready.wants_reply || plan.known.is_beside || plan.is_on_trial() {
         plan.known.reply.lines.clear();
         r.headers.iter().for_each(|(name, value)| write_field(name, value, &mut plan.known.reply.lines));
     }
@@ -1134,13 +1197,21 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
     }
     let mut is_watched = false;
     if let Some((number, t)) = plan.inspection.as_mut().filter(|_| !plan.is_judged) {
+        let is_read = |t: &Inspection| t.wants_response_body() && r.body != Body::NONE && !upgrades;
+        let judge = |firewall: &engine::Firewall, watch: &mut engine::Worker, t: &mut Inspection| match firewall.response_head(
+            watch,
+            t,
+            b"HTTP/1.1",
+            r.status,
+            r.headers,
+        ) {
+            Verdict::Pass if !is_read(t) => firewall.response_body(watch, t, None),
+            verdict => verdict,
+        };
         let (firewall, watch) = setup.firewall(*number);
-        let watch = &mut watch.borrow_mut();
-        let mut verdict = firewall.response_head(watch, t, b"HTTP/1.1", r.status, r.headers);
-        is_watched = verdict == Verdict::Pass && t.wants_response_body() && r.body != Body::NONE && !upgrades;
-        if verdict == Verdict::Pass && !is_watched {
-            verdict = firewall.response_body(watch, t, None);
-        }
+        let verdict = judge(firewall, &mut watch.borrow_mut(), t);
+        let verdict = plan.second_opinion(verdict, true, |_, firewall, watch, t| judge(firewall, watch, t));
+        is_watched = verdict == Verdict::Pass && plan.inspection.as_ref().is_some_and(|(_, t)| is_read(t));
         if let Some(next) = plan.follow(&verdict) {
             plan.keep_nothing();
             return Read::Stop(next, is_whole);
@@ -2000,6 +2071,15 @@ async fn inspect_answer<'s>(
         }
     }
     let verdict = firewall.response_body(&mut watch.borrow_mut(), t, Some(&whole));
+    let verdict = plan.second_opinion(verdict, true, |known, firewall, watch, t| {
+        let lines = known.reply.lines.split(|&byte| byte == b'\n');
+        let colons = lines.filter_map(|line| Some((line, line.iter().position(|&byte| byte == b':')?)));
+        let headers: Vec<_> = colons.map(|(line, at)| (&line[..at], line[at + 1..].trim_ascii())).collect();
+        match firewall.response_head(watch, t, b"HTTP/1.1", known.reply.status, &headers) {
+            Verdict::Pass => firewall.response_body(watch, t, Some(&whole)),
+            verdict => verdict,
+        }
+    });
     *part = Text::from(whole).into();
     let next = plan.follow(&verdict);
     if next.is_some() {

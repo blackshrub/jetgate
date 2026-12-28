@@ -22,6 +22,8 @@ and the values of a JSON or XML document.
 
 - **Unreadable bodies:** a body that is not what its `Content-Type` says, such as a broken JSON document, receives status 400.
 - **gRPC calls:** the address and the header fields are inspected. The [messages](applications.md#grpc) are binary and are not.
+- **GraphQL:** a query in the field `query` is recognized by its form. Four rules that mistake its brackets and dollar signs for commands or
+  code are not applied to it. All other rules check it, and every rule checks its variables.
 - **Long bodies:** up to 1 MB and 10,000 values are checked, without uploaded files. A longer form, JSON or XML document receives status 413,
   because its rest would reach the application without a check.
 
