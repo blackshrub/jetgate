@@ -547,7 +547,7 @@ fn files_of_nginx_take_pages_out_in_all_their_ways() {
             map $request_method $of {{ HEAD HEAD; default GET; }}
             map $request_method $wants_out {{ PURGE 1; default 0; }}
             map "$remote_addr:$request_method" $may_purge {{ ~^127\. 1; default 0; }}
-            proxy_cache_path /tmp/none levels=1:2 keys_zone=pages:1m;
+            proxy_cache_path pages levels=1:2 keys_zone=pages:1m;
             add_header X-Cache $upstream_cache_status;
             proxy_cache pages;
             proxy_set_header Host $host;
@@ -621,7 +621,7 @@ fn two_applications_with_one_key_do_not_share_their_pages() {
     let site = |name: &str, origin: &Origin| {
         format!("server {{ listen 127.0.0.1:0; server_name {name}.test; location / {{ proxy_pass http://{}; }} }}\n", origin.address)
     };
-    let lines = "proxy_cache_path /tmp/none keys_zone=z:1m; proxy_cache z; proxy_cache_key $scheme$proxy_host$request_uri;";
+    let lines = "proxy_cache_path pages keys_zone=z:1m; proxy_cache z; proxy_cache_key $scheme$proxy_host$request_uri;";
     let config = format!("events {{}}\nhttp {{ {lines}\n{}{} }}\n", site("one", &one), site("two", &two));
     let server = Server::with(&config, &[]);
     for _ in 0..3 {

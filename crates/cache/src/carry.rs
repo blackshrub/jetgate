@@ -5,7 +5,7 @@
 use crate::forms::{KINDS, Which};
 use crate::room::{PAGE, PIECE};
 use crate::shard::{Id, New};
-use crate::store::Store;
+use crate::store::{Errand, Store};
 use crate::stored::{Body, Front, Stored};
 use crate::vary::Form;
 use std::io::{self, ErrorKind, Read, Write};
@@ -126,10 +126,34 @@ impl Leaving {
         self.stored.bytes()
     }
 
+    /// The length of its body.
+    pub fn length(&self) -> u64 {
+        self.stored.length()
+    }
+
+    /// How long it is fresh, in milliseconds since it came.
+    pub fn fresh_for(&self) -> u64 {
+        self.stored.fresh_for()
+    }
+
+    /// The page without its smaller forms, as `write` would write it. The label comes first, and then the body.
+    pub fn plain(&self) -> (Vec<u8>, &[Arc<[u8]>]) {
+        let mut out = Vec::with_capacity(1024);
+        // Nothing can go wrong with a text in memory.
+        let _ = write_fields(&mut out, &self.label(&[]));
+        (out, self.stored.pieces())
+    }
+
     pub fn write(&self, out: &mut impl Write) -> io::Result<()> {
         let forms = self.stored.body.forms.get();
         let all = (0..KINDS).flat_map(|kind| [false, true].map(|is_better| Which { kind, is_better }));
         let made: Vec<_> = all.filter_map(|which| Some((which, forms?.bytes(which)))).filter(|(_, bytes)| !bytes.is_empty()).collect();
+        write_fields(out, &self.label(&made))?;
+        self.stored.pieces().iter().try_for_each(|piece| out.write_all(piece))?;
+        made.iter().try_for_each(|(_, bytes)| out.write_all(bytes))
+    }
+
+    fn label(&self, made: &[(Which, &[u8])]) -> Vec<u8> {
         let mut label = Vec::with_capacity(1024);
         push_text(&mut label, &self.key);
         push_text(&mut label, &self.form.text);
@@ -138,13 +162,11 @@ impl Leaving {
         self.stored.front.write(&mut label);
         push(&mut label, self.stored.length());
         push(&mut label, made.len() as u64);
-        for (which, bytes) in &made {
+        for (which, bytes) in made {
             push(&mut label, 2 * which.kind as u64 + u64::from(which.is_better));
             push(&mut label, bytes.len() as u64);
         }
-        write_fields(out, &label)?;
-        self.stored.pieces().iter().try_for_each(|piece| out.write_all(piece))?;
-        made.iter().try_for_each(|(_, bytes)| out.write_all(bytes))
+        label
     }
 }
 
@@ -196,6 +218,23 @@ impl Arrived {
     pub fn bytes(&self) -> u64 {
         self.length
     }
+
+    /// Gives it to a request that waits for it. None: it is another page than that one wants.
+    pub(crate) fn settle(self, errand: &Errand, now: u64) -> Option<(Stored, Form)> {
+        let Self { key, form, front, pieces, length, .. } = self;
+        let is_right = key == errand.key && form.text == front.form(&errand.head).text && front.came() <= now + EARLY;
+        if !is_right {
+            return None;
+        }
+        let (store, form) = (&errand.store, errand.store.numbered(form));
+        let head = PAGE + front.bytes() + (key.len() + form.text.len()) as u64;
+        let body = length + PIECE * pieces.len() as u64;
+        // Without room for it, only this visitor gets it.
+        let (room, body_room) = (store.make_room(head, now), store.make_room(body, now));
+        let is_kept = room.is_some() && body_room.is_some();
+        let body = Body { pieces, length, room: body_room.filter(|_| is_kept), forms: OnceLock::new() };
+        Some((Stored { front, body: Arc::new(body), room: room.filter(|_| is_kept) }, form))
+    }
 }
 
 impl Store {
@@ -246,9 +285,10 @@ impl Store {
         if shard.has_newer(id.0, &key, &form, stored.came()) {
             return false;
         }
+        let listener = inner.listener(&key, &form, stored.came());
         shard.put(New { id, key, form, stored: Arc::new(stored), regular }, used.min(now), &mut gone);
         drop(shard);
-        inner.watchers.tell(|| News::Page(PageId(id)));
+        inner.tell_page(PageId(id), listener);
         true
     }
 }

@@ -13,7 +13,7 @@ $ jetgate check /etc/nginx/nginx.conf
   shop.example.com    https  app shop
 
 Notes:
-  /etc/nginx/nginx.conf:8: the cache "shop" is in memory here, with 256MB
+  /etc/nginx/nginx.conf:8: the cache "shop" has a folder of its own here, /var/cache/nginx/shop-jetgate, with up to 10GB
   /etc/nginx/conf.d/shop.conf:9: "server" is not needed: visitors of port 80 are sent to HTTPS without it
 
 Not needed here, because the server does it by itself: events, http2, proxy_http_version, sendfile

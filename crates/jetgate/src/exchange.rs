@@ -741,6 +741,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
     let mut next = mem::replace(&mut plan.next, Next::Drop);
     if let Some(wish) = plan.known.purge.take() {
         next = purge::purge(&mut plan.known, wish, next);
+        next = purge::once_noted(&plan.known, next).await;
     }
     loop {
         client.pace(plan.settings().speed, plan.settings().speed_after);
@@ -795,7 +796,7 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
                 return say(client, &mut plan.known, status, Some(&to), ("", Vec::new())).await;
             }
             Next::Secure(status, to) => return lead_to_tls(client, &mut plan.known, status, &to).await,
-            Next::Purge(what) => purge::take_out(&plan.known, what),
+            Next::Purge(what) => purge::once_noted(&plan.known, purge::take_out(&plan.known, what)).await,
             Next::List(path, place) => match list::of(&plan.known, path, place).await {
                 Ok(made) => return send_list(client, &mut plan.known, made).await,
                 Err(status) => Next::Refuse(status),

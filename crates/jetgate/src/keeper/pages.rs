@@ -3,7 +3,8 @@
 //!
 //! The new server makes a way for the pages and gives the other end to the one before. That one sends them, first those that were asked for
 //! last. As long as it may have to go on it keeps all of them, and sends no more than fits into the memory twice. After that, each page
-//! leaves it. Whatever is taken out of a cache in the meantime stays out of it.
+//! leaves it. Whatever is taken out of a cache in the meantime stays out of it. The new one says a word when something is taken out there: if
+//! it falls over, the pages of the one before may be among that.
 //!
 //! What goes this way and what stands in the file are records. The first byte says what follows:
 //!
@@ -16,7 +17,9 @@
 //! | `A`  | nothing, because this was all for now                             |
 use super::apps;
 use crate::{
-    clock, faults,
+    clock,
+    depot::{self, Before},
+    faults,
     handover::Line,
     later,
     list::short,
@@ -38,6 +41,7 @@ use std::{
     collections::HashSet,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufReader, BufWriter, ErrorKind, Read, Write},
+    net::Shutdown,
     os::{
         fd::{AsRawFd, OwnedFd},
         unix::{
@@ -65,6 +69,8 @@ const PATIENCE: Duration = Duration::from_secs(2);
 const SILENCE: Duration = Duration::from_secs(10);
 /// So long a server that has let go still says what is taken out. Whatever could do that there is over by then.
 const LAST: Duration = Duration::from_secs(60);
+/// So long a server waits for the disk before it sends the first page.
+const NOTING: Duration = Duration::from_secs(5);
 /// The file takes no longer than this, because whoever ends a server does not wait for ever.
 const WRITING: Duration = Duration::from_secs(3);
 /// After so many keys and beginnings that were taken out, no more pages from before are taken in.
@@ -192,12 +198,13 @@ pub(super) struct Moving {
     says: mpsc::Sender<Word>,
     has_sent_all: Arc<AtomicBool>,
     thread: JoinHandle<()>,
+    way: Arc<UnixStream>,
 }
 
 impl Moving {
     /// None if there is nothing to send. The other end hears that.
     pub fn begin(live: &Live, way: OwnedFd) -> Option<Self> {
-        let (all, way) = (All::of(live)?, UnixStream::from(way));
+        let (all, way) = (All::of(live)?, Arc::new(UnixStream::from(way)));
         way.set_write_timeout(Some(SILENCE)).ok()?;
         let (says, hears) = mpsc::channel();
         for (number, (_, store)) in all.stores.iter().enumerate() {
@@ -205,15 +212,24 @@ impl Moving {
             store.watch(move |news| says.send(Word::News(number, news)).is_ok());
         }
         let has_sent_all = Arc::<AtomicBool>::default();
-        let is_over = has_sent_all.clone();
+        let (is_over, out) = (has_sent_all.clone(), way.clone());
+        // The next server only hears of what is taken out from now on. What was taken out before stands on the disk when it looks there.
+        let noted = depot::pass_on(live);
         let work = move || {
             later::let_others_go_first(10);
+            noted(NOTING);
             // Whatever goes wrong, the next server asks the applications again for the pages that it has not got.
-            faults::only(|| send(&all, way, &hears, &is_over));
+            faults::only(|| send(&all, &out, &hears, &is_over));
             is_over.store(true, Relaxed);
+            let _ = out.shutdown(Shutdown::Write);
         };
         let thread = thread::Builder::new().name("pages".to_owned()).spawn(work).ok()?;
-        Some(Self { says, has_sent_all, thread })
+        Some(Self { says, has_sent_all, thread, way })
+    }
+
+    /// Whether the next server, which has ended, has taken something out of its caches.
+    pub fn has_heard(&self) -> bool {
+        self.way.set_nonblocking(true).is_ok() && matches!((&*self.way).read(&mut [0]), Ok(1))
     }
 
     /// This server does not go on any more, so it needs none of its pages.
@@ -237,7 +253,7 @@ impl Moving {
     }
 }
 
-fn send(all: &All, way: UnixStream, hears: &mpsc::Receiver<Word>, has_sent_all: &AtomicBool) -> io::Result<()> {
+fn send(all: &All, way: &UnixStream, hears: &mpsc::Receiver<Word>, has_sent_all: &AtomicBool) -> io::Result<()> {
     let mut out = Records::begin(BufWriter::with_capacity(PIECE, way), all)?;
     let (mut left, mut spare) = (all.list(), memory::spare() / 2);
     let (mut settled, mut has_said_all) = (None, false);
@@ -296,10 +312,16 @@ struct Taken {
     keys: HashSet<(usize, Box<[u8]>)>,
     beginnings: HashSet<(usize, Box<[u8]>)>,
     is_too_much: bool,
+    /// To the server before this one, until it has heard that there is something.
+    way: Option<UnixStream>,
 }
 
 impl Taken {
     fn note(&mut self, store: usize, key: Box<[u8]>, is_beginning: bool) {
+        // If this server falls over, the one before does not go on with a page that is gone.
+        if let Some(mut way) = self.way.take() {
+            let _ = way.write(&[1]);
+        }
         if !self.is_too_much {
             (if is_beginning { &mut self.beginnings } else { &mut self.keys }).insert((store, key));
         }
@@ -331,8 +353,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Taking {
     /// From now on it knows what is taken out of these stores.
-    fn new(all: All) -> Self {
-        let taken = Arc::new(Mutex::new(Some(Taken::default())));
+    fn new(all: All, way: Option<UnixStream>) -> Self {
+        let taken = Arc::new(Mutex::new(Some(Taken { way, ..Taken::default() })));
         for (number, (_, store)) in all.stores.iter().enumerate() {
             let taken = taken.clone();
             store.watch(move |news| {
@@ -441,15 +463,16 @@ impl Coming {
         let (own, other) = UnixStream::pair().ok()?;
         // A server that does not know this closes its end.
         line.give(&format!("pages {FORMAT}"), &[other.as_raw_fd()]).ok()?;
-        let ((says, all), taking) = (mpsc::channel(), Taking::new(all_here));
+        let ((says, all), taking) = (mpsc::channel(), Taking::new(all_here, own.try_clone().ok()));
         let work = move || _ = faults::only(|| taking.all(own, Some(says)));
         thread::Builder::new().name("pages".to_owned()).spawn(work).ok()?;
         Some(Self { all, until: Instant::now() + PATIENCE })
     }
 
-    /// Waits a moment for them, while visitors still get their answers from the server before.
-    pub fn wait(self) {
+    /// Waits a moment for them, while visitors still get their answers from the server before. What it gives back ends when all are here.
+    pub fn wait(self) -> Before {
         let _ = self.all.recv_timeout(self.until.saturating_duration_since(Instant::now()));
+        Arc::new(Mutex::new(self.all))
     }
 }
 
@@ -470,7 +493,7 @@ impl Kept {
         if let Ok(before) = before
             && is_first
         {
-            let (taking, has_mates) = (Taking::new(here), live.mates.is_some());
+            let (taking, has_mates) = (Taking::new(here, None), live.mates.is_some());
             let work = move || _ = faults::only(|| open(before, has_mates).map(|input| taking.all(input, None)));
             let _ = thread::Builder::new().name("pages".to_owned()).spawn(work);
         }

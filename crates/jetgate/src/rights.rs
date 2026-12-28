@@ -123,6 +123,11 @@ impl Rights {
         found.iter().map(say).collect()
     }
 
+    /// This file or folder belongs to that user from now on.
+    pub fn give(&self, path: &Path) -> io::Result<()> {
+        std::os::unix::fs::chown(path, Some(self.user), self.groups.first().copied())
+    }
+
     /// Makes this thread that user, with all that it asks the kernel for from now on. The others stay who they are, so this goes past the
     /// library of the system, which would change all of them.
     pub fn take(&self) -> io::Result<()> {

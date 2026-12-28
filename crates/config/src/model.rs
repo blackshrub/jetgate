@@ -759,6 +759,14 @@ pub struct CacheStore {
     pub size: u64,
     /// Forgotten if nobody has asked for it this long.
     pub idle: Duration,
+    pub disk: Option<CacheDisk>,
+}
+
+/// Where the pages of a store stay that have no room in memory, and all of them while no server runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheDisk {
+    pub folder: PathBuf,
+    pub size: u64,
 }
 
 /// What the rules do with the messages of WebSocket connections.

@@ -1,8 +1,8 @@
 # Self-Refreshing Cache
 
-The cache stores responses of application servers in memory and delivers them to all clients that request the same content. When a page
-expires, visitors still get it at once, while jetgate fetches the next one. Use it to reduce
-the load on an application and to keep a site available when the application fails. It supports HTTP/1.1, HTTP/2 and HTTP/3 and requires no
+The cache stores responses of application servers in memory, and on the disk if you name a folder, and delivers them to all clients that
+request the same content. When a page expires, visitors still get it at once, while jetgate fetches the next one. Use it to reduce the load
+on an application and to keep a site available when the application fails. It supports HTTP/1.1, HTTP/2 and HTTP/3 and requires no
 additional software.
 
 ```jetgate
@@ -111,6 +111,34 @@ example.com {
 `curl -H 'X-Purge-Key: example.com/news/*' https://example.com/purge` removes all pages below `/news/`. `default` is the name of the
 standard store, and `or 404` sets the status of the response if no page was found.
 
+## Cache on disk
+
+A cache can be larger than the memory. Add a folder and a size to its line:
+
+```jetgate
+cache-store pictures 1GB disk /var/cache/jetgate/pictures 200GB
+
+example.com {
+  app 127.0.0.1:3000
+  cache 7d in pictures
+}
+```
+
+Every page is delivered from memory as long as it has room there. What leaves the memory comes back from the disk with the next request,
+without a question to the application. After a crash, a power failure or a restart, all pages in the folder are available again.
+
+- **Removed pages stay removed.** The response to a purge request is sent after the disk has recorded it. The page does not return, even if
+  the server crashes in the next moment.
+- **Damaged files:** each page has a checksum. If the disk returns other data than was written, the page is fetched again.
+- **A full disk or a missing folder** does not stop the site. The pages remain in memory, jetgate reports the reason and tries again.
+- When the size is reached, the pages that were written first are deleted.
+- Pages with a remaining time to live of less than ten seconds are kept in memory only.
+- Each page on the disk uses about 250 bytes of memory, more if its address is long. This memory is part of the first size in the line.
+- Each `cache-store` requires a folder of its own, and each server as well. jetgate creates the folder for the user of its workers.
+- If you remove `disk` from the line, delete the folder as well. jetgate does not use its old pages again.
+
+The metrics `jetgate_cache_disk_bytes`, `jetgate_cache_disk_pages` and `jetgate_cache_disk_hits_total` show the use of the disk.
+
 ## Upgrades and restarts
 
 The cache remains filled when the server is replaced or started again. Applications do not have to generate its pages a second time.
@@ -119,7 +147,7 @@ The cache remains filled when the server is replaced or started again. Applicati
 | --- | --- |
 | Upgrade with `jetgate restart` | The new process receives the pages and their compressed forms before it answers the first request. If a large cache takes more than two seconds, the remaining pages follow while it already works. |
 | Stop and start, for example when the machine restarts | The server writes the pages into a file when it ends, and reads them when it starts. |
-| Crash or power failure | The cache is empty and fills again. |
+| Crash or power failure | A cache [on disk](#cache-on-disk) is available again at once. A cache in memory is empty and fills again. |
 
 - The pages requested most recently are transferred first. Each page keeps its time to live.
 - A page that is removed during the change does not return.
@@ -144,7 +172,8 @@ The cache remains filled when the server is replaced or started again. Applicati
 | `cache-purge from private` | Addresses that may remove pages with the method `PURGE`. | `PURGE` is forwarded to the application server |
 | `cache-purge if {header.x-gone}` | Removes the page if one of these values is present, for any method. The response is an empty 204. | |
 | `purge default {header.x-key}` | In a block: removes the page with this cache key. | |
-| `cache-store pictures 1GB idle 7d` | Above the sites: a separate store, used by `cache 7d in pictures`. | one store of 256 MB for all sites |
+| `cache-store pictures 1GB idle 7d` | Above the sites: a separate store, used by `cache 7d in pictures`. A page that nobody requests leaves the memory after the time behind `idle`. | one store of 256 MB for all sites, `idle 1h` |
+| `cache-store pictures 1GB disk /var/cache/pictures 200GB` | The same store, with a folder for up to 200 GB of pages. | in memory only |
 
 A value is present if it is neither empty nor `0`.
 
@@ -170,8 +199,8 @@ jetgate reads `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cac
 `fastcgi_` directives unchanged. `proxy_cache_purge` is supported in its three forms: with `PURGE from`, with a zone and a key, and with a
 variable. Three differences apply:
 
-- Responses are stored in memory, with a maximum of 256 MB for each `proxy_cache_path`. They remain available after
-  [upgrades and restarts](#upgrades-and-restarts).
+- Each `proxy_cache_path` becomes a store with up to 256 MB in memory and the folder and the `max_size` of the line on the disk. The name of
+  the folder ends in `-jetgate`, so nginx and jetgate do not delete the files of each other. Without `max_size`, the limit is 10 GB.
 - Request coalescing, background updates and conditional requests to the application server are always enabled. In nginx, each requires a
   directive.
 - Responses from the cache have an `Age` header, as specified in RFC 9111.

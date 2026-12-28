@@ -1274,14 +1274,17 @@ impl<'a> Translator<'a> {
                 }
                 "proxy_cache_path" | "fastcgi_cache_path" | "uwsgi_cache_path" | "scgi_cache_path" => {
                     let Some(name) = option(line, "keys_zone").and_then(|zone| zone.split(':').next()) else { continue };
-                    let wanted = option(line, "max_size").and_then(crate::load::size);
-                    let bytes = wanted.unwrap_or(u64::MAX).min(256 << 20);
+                    let [first, folder, ..] = &*line.words else { continue };
+                    let wanted = option(line, "max_size").filter(|text| crate::load::size(text).is_some());
+                    let (wanted, bytes) = (wanted.unwrap_or("10GB"), wanted.and_then(crate::load::size).unwrap_or(u64::MAX).min(256 << 20));
                     let text = if bytes.is_multiple_of(1 << 20) { format!("{}MB", bytes >> 20) } else { bytes.to_string() };
-                    let mut words = vec![word(&line.words[0], name), word(&line.words[0], text)];
+                    // nginx deletes files in its folder that it does not know.
+                    let own = format!("{}-jetgate", folder.text.trim_end_matches('/'));
+                    self.note(line.at(), format!("the cache \"{name}\" has a folder of its own here, {own}, with up to {wanted}"));
+                    let mut words = vec![word(first, name), word(first, text), word(first, "disk"), word(folder, own), word(first, wanted)];
                     if let Some(idle) = option(line, "inactive") {
-                        words.extend([word(&line.words[0], "idle"), word(&line.words[0], idle)]);
+                        words.extend([word(first, "idle"), word(first, idle)]);
                     }
-                    self.note(line.at(), format!("the cache \"{name}\" is in memory here, with {}", words[1].text));
                     out.push(make(line, "cache-store", words));
                 }
                 // One folder is enough, because the files in it have no names.

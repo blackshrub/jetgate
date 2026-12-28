@@ -1,6 +1,6 @@
 # Prometheus metrics
 
-One line provides 50 metrics: traffic and response times of every site, health of the application servers, cache, firewall and certificates.
+One line provides 53 metrics: traffic and response times of every site, health of the application servers, cache, firewall and certificates.
 
 ```jetgate
 status.example.com {
@@ -105,6 +105,9 @@ groups:
 | `jetgate_cache_bytes` | gauge | `cache` | Memory used by the responses in a cache. |
 | `jetgate_cache_limit_bytes` | gauge | `cache` | Memory that a cache may use. |
 | `jetgate_cache_pages` | gauge | `cache` | Responses in a cache. |
+| `jetgate_cache_disk_bytes` | gauge | `cache` | Bytes that a cache takes on the disk. |
+| `jetgate_cache_disk_pages` | gauge | `cache` | Responses that a cache has on the disk. |
+| `jetgate_cache_disk_hits_total` | counter | `cache` | Responses that came back from the disk. |
 | `jetgate_firewall_requests_total` | counter | `site`, `verdict` | Requests inspected by the firewall, by verdict. |
 | `jetgate_firewall_messages_total` | counter | `site`, `verdict` | WebSocket messages inspected by the firewall, by verdict. |
 | `jetgate_rules_info` | gauge | `version`, `state` | Versions of the OWASP rules: the one in use and, during a trial, the new one. |

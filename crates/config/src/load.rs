@@ -81,6 +81,8 @@ pub fn net(text: &str) -> Option<Net> {
 
 /// Addresses that only exist inside a network.
 const USUAL_STORE: &str = "default";
+/// So long a page stays in memory that nobody asks for.
+const USUAL_IDLE: Duration = Duration::from_secs(3600);
 const PRIVATE: [&str; 6] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1", "fc00::/7"];
 
 /// These, and all others that nobody can reach from outside.
@@ -777,18 +779,7 @@ impl Loader {
                     None => self.config.formats.push(format),
                 }
             }
-            ("cache-store", Some(name)) => {
-                let bytes = words.get(1).and_then(|word| size(&word.text));
-                let idle = match words.get(2..).unwrap_or_default() {
-                    [] => None,
-                    [word, idle] if word.text == "idle" && time(&idle.text).is_some() => time(&idle.text),
-                    rest => return self.needs(line, rest.first(), "nothing more, or idle and a time").unwrap_or_default(),
-                };
-                let Some(size) = bytes else { return self.needs(line, words.get(1), "a name and a size").unwrap_or_default() };
-                let idle = idle.unwrap_or(Duration::from_secs(600));
-                self.config.caches.retain(|store| store.name != name.text);
-                self.config.caches.push(CacheStore { name: name.text.clone(), size, idle });
-            }
+            ("cache-store", Some(name)) => self.cache_store(line, name),
             ("certificates", Some(_)) => self.certificates(line),
             ("cluster", _) => self.cluster(line),
             (
@@ -3295,11 +3286,46 @@ impl Loader {
         None
     }
 
+    /// `cache-store NAME SIZE disk FOLDER SIZE idle TIME`
+    fn cache_store(&mut self, line: &Line, name: &Word) {
+        let mut store = CacheStore { name: name.text.clone(), size: 0, idle: USUAL_IDLE, disk: None };
+        let mut rest = line.words.get(3..).unwrap_or_default();
+        while !rest.is_empty() {
+            rest = match rest {
+                [word, idle, rest @ ..] if word.text == "idle" && time(&idle.text).is_some() => {
+                    store.idle = time(&idle.text).unwrap_or(USUAL_IDLE);
+                    rest
+                }
+                [word, folder, bytes, rest @ ..] if word.text == "disk" && size(&bytes.text).is_some() => {
+                    let folder = self.file(folder);
+                    store.disk = size(&bytes.text).map(|size| CacheDisk { folder, size });
+                    rest
+                }
+                _ => {
+                    let needed = "nothing more, or disk with a folder and a size, or idle and a time";
+                    return self.needs(line, rest.first(), needed).unwrap_or_default();
+                }
+            };
+        }
+        let Some(size) = line.words.get(2).and_then(|word| size(&word.text)) else {
+            return self.needs(line, line.words.get(2), "a name and a size").unwrap_or_default();
+        };
+        store.size = size;
+        self.config.caches.retain(|known| known.name != name.text);
+        let folder = |store: &CacheStore| store.disk.as_ref().map(|disk| disk.folder.clone());
+        let own = folder(&store);
+        if let Some(other) = self.config.caches.iter().find(|known| own.is_some() && folder(known) == own) {
+            let text = format!("the cache-store \"{}\" has this folder already", other.name);
+            self.wrong(line.at(), text, Fix::Do("Give each cache-store a folder of its own.".to_owned()));
+        }
+        self.config.caches.push(store);
+    }
+
     /// The store of all who name none. It is there once somebody wants it.
     fn usual_store(&mut self) -> usize {
         let caches = &mut self.config.caches;
         caches.iter().position(|known| known.name == USUAL_STORE).unwrap_or_else(|| {
-            caches.push(CacheStore { name: USUAL_STORE.to_owned(), size: 256 << 20, idle: Duration::from_secs(3600) });
+            caches.push(CacheStore { name: USUAL_STORE.to_owned(), size: 256 << 20, idle: USUAL_IDLE, disk: None });
             caches.len() - 1
         })
     }

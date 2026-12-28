@@ -1,3 +1,5 @@
+use crate::behind::{Behind, Label};
+use crate::carry::PageId;
 use crate::fill::{Fill, Job};
 use crate::room::{Budget, Room};
 use crate::settings::millis;
@@ -9,7 +11,7 @@ use crate::watch::Watchers;
 use crate::{News, Settings, Stale, rules};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
-use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::time::Duration;
 
 /// The oldest page is looked for in so many parts. In a small store these are all parts.
@@ -18,6 +20,14 @@ const SAMPLES: usize = 8;
 /// The memory of answers. A clone is the same store.
 #[derive(Clone)]
 pub struct Store(pub(crate) Arc<Inner>);
+
+/// The place behind the store, for a page that comes in.
+pub struct Listener {
+    behind: Arc<dyn Behind>,
+    key: Arc<[u8]>,
+    form: Form,
+    came: u64,
+}
 
 pub struct Inner {
     pub budget: Arc<Budget>,
@@ -30,6 +40,8 @@ pub struct Inner {
     hand: AtomicUsize,
     serial: AtomicU64,
     pub watchers: Watchers,
+    /// Whoever has put it there ends it.
+    behind: RwLock<Option<Weak<dyn Behind>>>,
 }
 
 /// On cache lines of its own, so that threads in different parts do not slow each other down.
@@ -40,8 +52,8 @@ pub struct Part(RwLock<Shard>);
 #[repr(align(128))]
 #[derive(Default)]
 pub struct Lane {
-    hits: AtomicU64,
-    misses: AtomicU64,
+    pub hits: AtomicU64,
+    pub misses: AtomicU64,
     pub stale: AtomicU64,
 }
 
@@ -72,6 +84,8 @@ pub enum Found {
     Renew { old: Arc<Stored>, usable: bool, fill: Fill },
     /// Not there. Fetch it, and show the answer to the fill.
     Fetch(Fill),
+    /// Not there, but probably in the place behind the store. Look for it, and show what was found to `Fill::arrive`.
+    Behind(Fill),
     /// Not there, and somebody fetches it. Wait for `Settings::together` at most, then go to the application alone.
     Wait(Ticket),
 }
@@ -140,8 +154,17 @@ impl Store {
         std::mem::forget(budget.take(((size_of::<Part>() + notes * size_of::<Note>()) * parts + LANES * size_of::<Lane>()) as u64));
         let (hand, serial) = (AtomicUsize::new(0), AtomicU64::new(0));
         let (idle, page_limit, mixer) = (AtomicU64::new(millis(idle)), AtomicU64::new(page), RandomState::new());
-        let watchers = Watchers::default();
-        Self(Arc::new(Inner { budget, idle, page_limit, mixer, parts: all, changes, lanes, hand, serial, watchers }))
+        let (watchers, behind) = (Watchers::default(), RwLock::default());
+        Self(Arc::new(Inner { budget, idle, page_limit, mixer, parts: all, changes, lanes, hand, serial, watchers, behind }))
+    }
+
+    /// From now on this place has what does not fit into memory. It is asked as long as it is there.
+    pub fn put_behind(&self, behind: Weak<dyn Behind>) {
+        *self.0.behind.write().unwrap_or_else(PoisonError::into_inner) = Some(behind);
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Whether it works well with so many bytes too. What it finds its pages with was made for those that it had first.
@@ -223,12 +246,15 @@ impl Store {
 
     /// The same for one key or for all that begin like it, and nobody who watches this store hears of it.
     pub fn remove(&self, key: &[u8], is_beginning: bool) -> usize {
-        if is_beginning {
+        let count = if is_beginning {
             let fits = |other: &[u8]| other.starts_with(key);
-            return self.0.parts.iter().map(|part| part.purge(|shard| shard.matching(fits), fits)).sum();
-        }
-        let number = self.0.mixer.hash_one(key);
-        self.0.part(number).purge(|_| vec![number], |other| other == key)
+            self.0.parts.iter().map(|part| part.purge(|shard| shard.matching(fits), fits)).sum()
+        } else {
+            let number = self.0.mixer.hash_one(key);
+            self.0.part(number).purge(|_| vec![number], |other| other == key)
+        };
+        // Nearly all that is here lies there too.
+        self.0.behind().map_or(count, |behind| count.max(behind.went(key, is_beginning)))
     }
 
     pub fn purge_all(&self) -> usize {
@@ -347,6 +373,23 @@ impl Inner {
         None
     }
 
+    pub fn behind(&self) -> Option<Arc<dyn Behind>> {
+        self.behind.read().unwrap_or_else(PoisonError::into_inner).as_ref()?.upgrade()
+    }
+
+    /// Whom to tell that a page comes in, and what it is called there.
+    pub fn listener(&self, key: &Arc<[u8]>, form: &Form, came: u64) -> Option<Listener> {
+        self.behind().map(|behind| Listener { behind, key: key.clone(), form: form.clone(), came })
+    }
+
+    /// A page has come. Never called with a lock of the store.
+    pub fn tell_page(&self, page: PageId, listener: Option<Listener>) {
+        self.watchers.tell(|| News::Page(page));
+        if let Some(Listener { behind, key, form, came }) = listener {
+            behind.came(page, &Label::new(&key, &form, came));
+        }
+    }
+
     pub fn idle(&self) -> u64 {
         self.idle.load(Relaxed)
     }
@@ -394,6 +437,7 @@ impl Errand {
 
     fn decide(self, mut form: Form, how: How, now: u64) -> Found {
         let store = self.store.clone();
+        let is_behind = how != How::New && store.behind().is_some_and(|behind| behind.has(&self.key, &self.head));
         let part = store.part(self.number);
         let mut shard = part.write();
         if let Look::Varies(names) = shard.look(self.number, &self.key, &form) {
@@ -428,8 +472,11 @@ impl Errand {
             drop(shard);
             return Found::Wait(Ticket::new(self, fetching));
         }
-        store.lane().misses.fetch_add(1, Relaxed);
         let uses = self.settings.uses.min(u16::MAX.into());
+        if is_behind && old.is_none() {
+            return Found::Behind(self.start(&mut shard, Task { form: form.number, old, regular: count > uses, alone: noted }, now));
+        }
+        store.lane().misses.fetch_add(1, Relaxed);
         if old.is_none() && count < uses {
             return Found::Fetch(Fill::nothing());
         }

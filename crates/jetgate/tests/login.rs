@@ -140,12 +140,10 @@ fn a_page_in_the_cache_is_only_for_those_who_come_in() {
         reply(stream, 200, &format!("Cache-Control: {scope}max-age=60\r\n"), who.unwrap_or_default().as_bytes());
     });
     let (users, at) = (file("cache"), house.address);
-    let pages = users.with_extension("pages");
     let server = Server::with(
         &format!(
-            "events {{}}\nhttp {{\nproxy_cache_path {} keys_zone=pages:1m;\nserver {{\nlisten 127.0.0.1:0;\nauth_basic \"Staff\";\n\
+            "events {{}}\nhttp {{\nproxy_cache_path pages keys_zone=pages:1m;\nserver {{\nlisten 127.0.0.1:0;\nauth_basic \"Staff\";\n\
              auth_basic_user_file {};\nlocation / {{ proxy_pass http://{at}; proxy_cache pages; }}\n}}\n}}\n",
-            pages.display(),
             users.display()
         ),
         &[],
@@ -161,7 +159,6 @@ fn a_page_in_the_cache_is_only_for_those_who_come_in() {
     assert_eq!((get(&server, "/shared", "").0, get(&server, "/shared", "bob:wrong").0), (401, 401));
     assert_eq!(house.count("/shared"), 1);
     fs::remove_file(users).unwrap();
-    let _ = fs::remove_dir_all(pages);
 }
 
 #[test]

@@ -347,6 +347,15 @@ async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, mut
                 plan.fill = (plan.asks_page || !plan.known.is_head()).then_some(fill);
                 return forward(client, plan, app).await;
             }
+            Found::Behind(fill) => {
+                let depot = plan.known.setup.live.depots[plan.known.store].as_ref();
+                let page = match depot {
+                    Some(depot) => depot.fetch(&key, plan.known.lines()).await,
+                    None => None,
+                };
+                found = fill.arrive(page, here().time());
+                continue;
+            }
             Found::Wait(mut ticket) => {
                 hints::tell(client, plan);
                 here().limit(settings.cache.together.unwrap_or_default());

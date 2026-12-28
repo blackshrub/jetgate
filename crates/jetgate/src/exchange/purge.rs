@@ -1,6 +1,6 @@
 //! Takes pages out of the caches: for a request that names one, and for `jetgate purge`. The other servers of a cluster do the same.
 use super::cached::{address, key};
-use crate::{known::Known, mates, route::Next, setup::Live};
+use crate::{depot, known::Known, mates, reuse::Reused, route::Next, setup::Live};
 use cache::Store;
 use config::model::{Purge, TakeOut};
 use std::slice;
@@ -50,6 +50,12 @@ pub fn purge<'s>(known: &mut Known<'s>, purge: &'s Purge, next: Next<'s>) -> Nex
 /// Answers a request to a block that takes pages out.
 pub fn take_out<'s>(known: &Known<'s>, what: &TakeOut) -> Next<'s> {
     told(out_of(&known.setup.live, Some(what.store), &known.filled(&what.key)), what.missing)
+}
+
+/// Waits until the disk knows what was taken out, so that nobody hears of it and gets the old page after a crash.
+pub async fn once_noted<'s>(known: &Known<'s>, next: Next<'s>) -> Next<'s> {
+    let live = &known.setup.live;
+    if depot::is_noted(live) || Reused::new(depot::noted(live)).await { next } else { Next::Refuse(500) }
 }
 
 fn told<'s>(count: usize, missing: u16) -> Next<'s> {

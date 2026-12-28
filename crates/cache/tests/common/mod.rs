@@ -16,9 +16,13 @@ pub struct Site {
 
 impl Site {
     pub fn new(bytes: u64, change: impl FnOnce(&mut Settings)) -> Self {
+        Self::with(Store::new(bytes, Duration::from_secs(3600)), change)
+    }
+
+    pub fn with(store: Store, change: impl FnOnce(&mut Settings)) -> Self {
         let mut settings = Settings::default();
         change(&mut settings);
-        Self { store: Store::new(bytes, Duration::from_secs(3600)), settings: Arc::new(settings) }
+        Self { store, settings: Arc::new(settings) }
     }
 
     pub fn ask(&self, key: &str, head: &str, now: u64) -> Found {
@@ -58,6 +62,7 @@ pub fn kind(found: &Found) -> &'static str {
         Found::Renew { .. } => "renew",
         Found::Fetch(_) => "fetch",
         Found::Wait(_) => "wait",
+        Found::Behind(_) => "behind",
     }
 }
 

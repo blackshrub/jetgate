@@ -52,6 +52,7 @@ impl Worker<'_> {
                     return self.check(page, &fill.refresh(b"", self.now()).unwrap());
                 }
                 Found::Renew { fill, .. } => return self.fill(page, fill),
+                Found::Behind(fill) => fill.arrive(None, self.now()),
                 Found::Wait(mut ticket) => {
                     let (wake, woken) = mpsc::channel();
                     ticket.on_news(move || wake.send(()).unwrap());

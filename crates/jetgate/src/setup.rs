@@ -3,6 +3,7 @@ use crate::{
     application::{self, Contact, Found, Group, Member, Names as Lookup, Secured},
     atlas::Atlas,
     clock,
+    depot::Depot,
     doors::Door,
     exchange::{Made, Param, hints::Hints, params},
     faults,
@@ -89,6 +90,8 @@ pub struct Live {
     /// The names of applications stay known because of these.
     _found: Vec<Found>,
     pub stores: Vec<Store>,
+    /// Their places on the disk.
+    pub depots: Vec<Option<Arc<Depot>>>,
     shelf: Arc<Shelf>,
     pub improver: Arc<Improver>,
     pub hints: Arc<Hints>,
@@ -583,7 +586,14 @@ impl Live {
             let same = before.and_then(|before| Some(&before.stores[before.config.caches.iter().position(|old| old.name == store.name)?]));
             same.filter(|same| same.suits(store.size)).cloned().unwrap_or_else(|| Store::new(store.size, store.idle))
         });
-        let (counters, stores) = (counters.collect(), stores.collect());
+        let (counters, stores): (_, Vec<_>) = (counters.collect(), stores.collect());
+        let places = config.caches.iter().zip(&stores).map(|(line, store)| {
+            let disk = line.disk.as_ref()?;
+            let folder = base.join(&disk.folder);
+            let same = before.and_then(|before| before.depots.iter().flatten().find(|depot| depot.is_for(store, &folder)));
+            Some(same.cloned().unwrap_or_else(|| Arc::new(Depot::new(&line.name, folder, store.clone(), line.size, disk.size))))
+        });
+        let depots = places.collect();
         let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
         let mut ports = Ports::new(&config, base, place)?;
         let atlas = Atlas::new(&config, base, before.map(|before| &before.atlas))?;
@@ -662,6 +672,7 @@ impl Live {
             lookup,
             _found: found,
             stores,
+            depots,
             shelf: before.map(|before| before.shelf.clone()).unwrap_or_default(),
             improver: before.map(|before| before.improver.clone()).unwrap_or_default(),
             hints: before.map(|before| before.hints.clone()).unwrap_or_default(),
@@ -703,8 +714,11 @@ impl Live {
 
     /// Gives the stores that go on from before the sizes that they have now.
     pub fn resize_stores(&self) {
-        for (store, wanted) in self.stores.iter().zip(&self.config.caches) {
+        for ((store, depot), wanted) in self.stores.iter().zip(&self.depots).zip(&self.config.caches) {
             store.resize(wanted.size, wanted.idle, clock::since_1970());
+            if let (Some(depot), Some(disk)) = (depot, &wanted.disk) {
+                depot.resize(wanted.size, disk.size);
+            }
         }
     }
 

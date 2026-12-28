@@ -1,7 +1,7 @@
 //! The numbers of the server, as Prometheus reads them. Each worker counts for itself, and only if a line "metrics" stands somewhere, so
 //! that it costs a request next to nothing. They are added up when somebody asks, in a thread that no visitor waits for.
 use crate::{
-    certificates, clock, faults,
+    certificates, clock, depot, faults,
     known::Known,
     later::Later,
     log,
@@ -587,6 +587,13 @@ impl Page {
             self.line(&[("cache", &own.name)], number(&store.numbers(), own));
         }
     }
+
+    /// A line for each cache with a place on the disk.
+    fn depots(&mut self, sum: &Sum, number: impl Fn(&depot::Numbers) -> u64) {
+        for (depot, own) in sum.live.depots.iter().zip(&sum.live.config.caches) {
+            depot.iter().for_each(|depot| self.line(&[("cache", &own.name)], number(&depot.numbers())));
+        }
+    }
 }
 
 fn seconds(billionths: u64) -> f64 {
@@ -604,7 +611,7 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 50] = [
+const NUMBERS: [Number; 53] = [
     ("jetgate_info", GAUGE, "Version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
     ("jetgate_workers", GAUGE, "Worker threads that serve requests.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
@@ -674,6 +681,9 @@ const NUMBERS: [Number; 50] = [
     ("jetgate_cache_bytes", GAUGE, "Memory used by the responses in a cache.", |page, sum| page.caches(sum, |now, _| now.bytes)),
     ("jetgate_cache_limit_bytes", GAUGE, "Memory that a cache may use.", |page, sum| page.caches(sum, |_, store| store.size)),
     ("jetgate_cache_pages", GAUGE, "Responses in a cache.", |page, sum| page.caches(sum, |now, _| now.pages)),
+    ("jetgate_cache_disk_bytes", GAUGE, "Bytes that a cache takes on the disk.", |page, sum| page.depots(sum, |now| now.bytes)),
+    ("jetgate_cache_disk_pages", GAUGE, "Responses that a cache has on the disk.", |page, sum| page.depots(sum, |now| now.pages)),
+    ("jetgate_cache_disk_hits_total", COUNTER, "Responses that came back from the disk.", |page, sum| page.depots(sum, |now| now.hits)),
     ("jetgate_firewall_requests_total", COUNTER, "Requests inspected by the firewall, by verdict.", |page, sum| {
         for (site, own) in sum.sites.iter().filter(|_| !sum.live.config.rules.is_empty()) {
             let all = VERDICTS.iter().zip(own.verdicts);

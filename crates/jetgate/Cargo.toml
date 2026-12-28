@@ -13,6 +13,7 @@ cluster = { path = "../cluster" }
 compress = { path = "../compress" }
 config = { path = "../config" }
 countries = { path = "../countries" }
+disk = { path = "../disk" }
 fastcgi = { path = "../fastcgi" }
 firewall = { path = "../firewall" }
 grpcweb = { path = "../grpcweb" }

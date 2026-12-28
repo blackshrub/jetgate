@@ -382,7 +382,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ),
     ("map", Top, "map {mobile} from {header.user-agent} { ~*phone 1 }", "Gives a value for a value."),
     ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like."),
-    ("cache-store", Top, "cache-store pictures 1GB", "Makes a cache of its own."),
+    (
+        "cache-store",
+        Top,
+        "cache-store pictures 1GB\ncache-store pictures 1GB disk /var/cache/jetgate 50GB idle 7d",
+        "Makes a cache of its own. With disk, its pages also stay in this folder: as many as fit into this size, and also after a restart. \
+         A page that nobody asks for leaves the memory after the time behind idle.",
+    ),
     (
         "countries",
         Top,
@@ -421,7 +427,7 @@ pub fn most(name: &str, first: &str) -> usize {
         | "buffer"
         | "app-client-certificate" => 2,
         "certificate" | "speed" => 3,
-        "cache-store" => 4,
+        "cache-store" => 7,
         "app-certificate" => 5,
         _ => usize::MAX,
     }

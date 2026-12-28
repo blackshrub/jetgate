@@ -1,4 +1,4 @@
-//! Checks that the cache goes along to the next server, and stays through a restart.
+//! Checks that the cache goes along to the next server, stays through a restart, and lies on the disk if somebody wants that.
 mod common;
 
 use common::{origin::*, *};
@@ -275,4 +275,262 @@ fn a_large_cache_follows_while_the_next_server_works() {
     let fetched = origin.seen.lock().unwrap().len();
     println!("{} answers, {fetched} pages were fetched", asked.load(SeqCst));
     assert!(fetched < 660, "{fetched}");
+}
+
+/// Some of the pages go to a folder next to the configuration.
+fn on_disk(origin: &Origin, store: &str) -> String {
+    let name = store.split(' ').nth(1).unwrap();
+    site(origin, store).replace("cache 10m", &format!("cache 10m in {name}\n/numbers {{\nmetrics\n}}"))
+}
+
+const DISK: &str = "cache-store large 8MB disk pages 100MB";
+
+fn number(server: &Server, name: &str) -> usize {
+    let all = ask(server, "/numbers", "");
+    let line = all.lines().find(|line| line.starts_with(&format!("{name}{{"))).unwrap_or_else(|| panic!("no {name} in {all}"));
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+/// Waits until so many pages are on the disk.
+#[track_caller]
+fn until_there(server: &Server, wanted: usize) {
+    let start = Instant::now();
+    while number(server, "jetgate_cache_disk_pages") != wanted {
+        assert!(start.elapsed() < PATIENCE, "{} pages, not {wanted}", number(server, "jetgate_cache_disk_pages"));
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The server ends without a chance to put anything in order, and comes back.
+fn crash(server: &mut Server) {
+    server.signal(libc::SIGKILL);
+    server.ended();
+    server.again();
+}
+
+fn purge(server: &Server, target: &str) {
+    let answer = server.send(&format!("PURGE {target} HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n"));
+    assert_eq!(parts(&answer).0, 200, "{target}");
+}
+
+fn miss(number: &str) -> (String, String) {
+    ("MISS".to_owned(), number.to_owned())
+}
+
+/// The files with the pages, the oldest one first.
+fn records(server: &Server) -> Vec<PathBuf> {
+    let mut all: Vec<_> = fs::read_dir(server.folder.join("pages")).unwrap().map(|entry| entry.unwrap().path()).collect();
+    all.sort_unstable();
+    all
+}
+
+#[test]
+fn the_disk_has_more_pages_than_the_memory_and_outlives_a_crash() {
+    let origin = application(200_000);
+    let mut server = Server::with(&on_disk(&origin, DISK), &[]);
+    let all = |server: &Server| assert!((0..100).all(|number| seen(server, &format!("/{number}")) == hit("0")));
+    for number in 0..100 {
+        assert_eq!(seen(&server, &format!("/{number}")), miss("0"));
+        until_there(&server, number + 1);
+    }
+    all(&server);
+    assert!(number(&server, "jetgate_cache_disk_hits_total") > 60);
+    assert!(number(&server, "jetgate_cache_bytes") < 8 << 20 && number(&server, "jetgate_cache_disk_bytes") > 20_000_000);
+    crash(&mut server);
+    assert!(server.logged("the cache-store \"large\" has 100 pages on the disk (20"));
+    all(&server);
+    // The next version has them too, however many pages do not go along in memory.
+    for _ in 0..2 {
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        until_there(&server, 100);
+        all(&server);
+    }
+    assert_eq!(origin.seen.lock().unwrap().len(), 100);
+}
+
+#[test]
+fn what_was_taken_out_does_not_come_back_from_the_disk() {
+    let origin = application(1000);
+    let mut server = Server::with(&on_disk(&origin, DISK), &[]);
+    for target in ["/a/1", "/a/2", "/b/1", "/b/2", "/c", "/d"] {
+        assert_eq!(seen(&server, target), miss("0"));
+    }
+    until_there(&server, 6);
+    purge(&server, "/c");
+    purge(&server, "/a/*");
+    // Whoever has heard that it is gone can rely on that.
+    crash(&mut server);
+    assert!(["/a/1", "/a/2", "/c"].iter().all(|target| seen(&server, target) == miss("1")));
+    assert!(["/b/1", "/b/2", "/d"].iter().all(|target| seen(&server, target) == hit("0")));
+    until_there(&server, 6);
+    let (is_done, said) = server.say("purge example.org/b/*");
+    assert!(is_done && !said.contains("The disk has not noted it"), "{said}");
+    crash(&mut server);
+    assert_eq!((seen(&server, "/b/1"), seen(&server, "/c"), seen(&server, "/d")), (miss("1"), hit("1"), hit("0")));
+    // Neither the next version nor the one after it finds them.
+    purge(&server, "/d");
+    assert!(server.restart().0);
+    assert_eq!((seen(&server, "/d"), seen(&server, "/a/1")), (miss("1"), hit("1")));
+    purge(&server, "/a/1");
+    assert!(server.restart().0);
+    // With this it is on its own, and the one before does not take its place again.
+    assert!(server.say("reload").0);
+    crash(&mut server);
+    assert_eq!((seen(&server, "/a/1"), seen(&server, "/a/2"), seen(&server, "/d")), (miss("2"), hit("1"), hit("1")));
+}
+
+#[test]
+fn what_a_server_has_taken_out_stays_away_if_it_falls_over() {
+    let origin = application(1000);
+    let mut server = Server::with(&on_disk(&origin, DISK), &[]);
+    assert_eq!((seen(&server, "/a"), seen(&server, "/b")), (miss("0"), miss("0")));
+    until_there(&server, 2);
+    let first = server.number;
+    assert!(server.restart().0);
+    purge(&server, "/a");
+    server.signal(libc::SIGKILL);
+    server.number = first;
+    assert!(server.logged("The new server has fallen over, and the one before goes on"));
+    // It does not know what else is gone, so it begins again.
+    assert_eq!((seen(&server, "/a"), seen(&server, "/b")), (miss("1"), miss("1")));
+}
+
+#[test]
+fn a_server_that_goes_on_leaves_nothing_of_the_one_that_fell_over() {
+    let origin = application(1000);
+    let mut server = Server::with(&on_disk(&origin, DISK), &[]);
+    assert_eq!((seen(&server, "/a"), seen(&server, "/b")), (miss("0"), miss("0")));
+    until_there(&server, 2);
+    let first = server.number;
+    assert!(server.restart().0);
+    assert_eq!(seen(&server, "/c"), miss("0"));
+    until_there(&server, 3);
+    server.signal(libc::SIGKILL);
+    server.number = first;
+    assert!(server.logged("The new server has fallen over, and the one before goes on"));
+    // This one has never had the page, so it could not note that it is gone.
+    purge(&server, "/c");
+    assert_eq!((seen(&server, "/a"), seen(&server, "/d")), (hit("0"), miss("0")));
+    until_there(&server, 3);
+    crash(&mut server);
+    let all = ["/a", "/b", "/d", "/c"].map(|target| seen(&server, target));
+    assert_eq!(all, [hit("0"), hit("0"), hit("0"), miss("1")]);
+}
+
+#[test]
+fn every_form_of_a_page_comes_back_and_an_old_one_is_asked_about() {
+    let origin = Origin::new(|head, count, stream| {
+        let small = head.to_ascii_lowercase();
+        let language = small.split("accept-language: ").nth(1).map_or("none", |rest| rest.split("\r\n").next().unwrap());
+        if small.contains("if-none-match: \"one\"") {
+            return reply(stream, 304, "ETag: \"one\"\r\nCache-Control: max-age=600\r\n", b"");
+        }
+        let lines = match target(head) {
+            // The disk only gets what is fresh for ten seconds.
+            "/old" => "Cache-Control: max-age=600\r\nAge: 589\r\nETag: \"one\"\r\n".to_owned(),
+            "/short" => "Cache-Control: max-age=5\r\n".to_owned(),
+            _ => format!("{LONG}Vary: Accept-Language\r\n"),
+        };
+        reply(stream, 200, &lines, format!("{count} {language}").as_bytes());
+    });
+    let mut server = Server::with(&on_disk(&origin, DISK), &[]);
+    let start = Instant::now();
+    let speaks = |server: &Server, language: &str| {
+        let answer = ask(server, "/page", &format!("Accept-Language: {language}\r\n"));
+        (answer.split("X-Cache: ").nth(1).unwrap()[..4].trim().to_owned(), answer.split("\r\n\r\n").nth(1).unwrap().to_owned())
+    };
+    for (count, language) in ["id", "en", "de"].into_iter().enumerate() {
+        assert_eq!(speaks(&server, language), ("MISS".to_owned(), format!("{count} {language}")));
+    }
+    assert_eq!((seen(&server, "/old"), seen(&server, "/short")), (miss("0"), miss("0")));
+    until_there(&server, 4);
+    crash(&mut server);
+    for (count, language) in ["id", "en", "de"].into_iter().enumerate() {
+        assert_eq!(speaks(&server, language), ("HIT".to_owned(), format!("{count} {language}")));
+    }
+    assert_eq!(speaks(&server, "fr"), ("MISS".to_owned(), "3 fr".to_owned()));
+    assert_eq!(seen(&server, "/short"), miss("1"));
+    thread::sleep(Duration::from_secs(12).saturating_sub(start.elapsed()));
+    crash(&mut server);
+    // The visitor gets it at once, and the application only says that it is still the same.
+    assert_eq!(seen(&server, "/old"), ("STALE".to_owned(), "0".to_owned()));
+    let start = Instant::now();
+    while seen(&server, "/old") != hit("0") {
+        assert!(start.elapsed() < PATIENCE);
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(origin.count("/old") == 2 && origin.asked("/old")[1].to_ascii_lowercase().contains("if-none-match: \"one\""));
+}
+
+#[test]
+fn a_damaged_file_costs_pages_but_shows_nothing_wrong() {
+    let origin = application(50_000);
+    let mut server = Server::with(&on_disk(&origin, DISK), &[]);
+    let wanted: Vec<_> =
+        (0..40).map(|number| ask(&server, &format!("/{number}"), "").split_once("\r\n\r\n").unwrap().1.to_owned()).collect();
+    until_there(&server, 40);
+    server.signal(libc::SIGKILL);
+    server.ended();
+    for file in records(&server) {
+        let mut bytes = fs::read(&file).unwrap();
+        for at in (100_000..bytes.len()).step_by(300_000) {
+            bytes[at] ^= 0x40;
+        }
+        // The last page is only there in part.
+        bytes.truncate(bytes.len().saturating_sub(20_000));
+        fs::write(&file, bytes).unwrap();
+    }
+    server.again();
+    let mut lost = 0;
+    for (number, wanted) in wanted.iter().enumerate() {
+        let answer = ask(&server, &format!("/{number}"), "");
+        let body = answer.split_once("\r\n\r\n").unwrap().1;
+        let is_lost = answer.contains("X-Cache: MISS");
+        lost += usize::from(is_lost);
+        assert!(if is_lost { body[1..] == wanted[1..] && body.starts_with('1') } else { body == wanted }, "{number}: {}", &answer[..300]);
+    }
+    println!("{lost} pages of {} were lost", wanted.len());
+    assert!((2..30).contains(&lost), "{lost}");
+}
+
+#[test]
+fn a_folder_that_nobody_can_use_leaves_the_pages_in_memory() {
+    let origin = application(1000);
+    let server = Server::with(&on_disk(&origin, DISK), &[("pages", "a file and no folder")]);
+    assert!(server.logged("The cache-store \"large\" keeps its pages in memory only, and not in "));
+    assert_eq!((seen(&server, "/a"), seen(&server, "/a")), (miss("0"), hit("0")));
+    purge(&server, "/a");
+    assert_eq!(seen(&server, "/a"), miss("1"));
+    assert_eq!(number(&server, "jetgate_cache_disk_pages"), 0);
+}
+
+#[test]
+fn a_new_configuration_can_have_another_place_or_none() {
+    let origin = application(1000);
+    let mut server = Server::with(&on_disk(&origin, DISK), &[]);
+    assert_eq!((seen(&server, "/a"), seen(&server, "/b")), (miss("0"), miss("0")));
+    until_there(&server, 2);
+    // Another store with the same folder has what lies there.
+    let (is_done, said) = server.change(&on_disk(&origin, &DISK.replace("large", "other")));
+    assert!(is_done, "{said}");
+    until_there(&server, 2);
+    assert_eq!((seen(&server, "/a"), seen(&server, "/b")), (hit("0"), hit("0")));
+    // Nobody notes there what is taken out in the meantime, so nothing of it may come back.
+    assert!(server.change(&on_disk(&origin, "cache-store other 8MB")).0);
+    assert_eq!(seen(&server, "/a"), hit("0"));
+    purge(&server, "/a");
+    assert!(server.change(&on_disk(&origin, &DISK.replace("large", "other"))).0);
+    assert_eq!(seen(&server, "/c"), miss("0"));
+    until_there(&server, 1);
+    crash(&mut server);
+    assert_eq!((seen(&server, "/a"), seen(&server, "/b"), seen(&server, "/c")), (miss("1"), miss("1"), hit("0")));
+    // Less room, more room, and another folder.
+    assert!(server.change(&on_disk(&origin, "cache-store other 16MB disk pages 50MB")).0);
+    assert_eq!(seen(&server, "/c"), hit("0"));
+    assert!(server.change(&on_disk(&origin, "cache-store other 16MB disk elsewhere 50MB")).0);
+    assert_eq!((seen(&server, "/c"), seen(&server, "/d")), (hit("0"), miss("0")));
+    until_there(&server, 1);
+    crash(&mut server);
+    assert_eq!((seen(&server, "/c"), seen(&server, "/d")), (miss("1"), hit("0")));
 }

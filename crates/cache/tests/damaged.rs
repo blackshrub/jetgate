@@ -41,7 +41,7 @@ fn damaged_lines_never_panic() {
             }
             Found::Renew { fill, .. } => fill.refresh(&answer, now),
             Found::Fresh(page) | Found::Stale(page) => Some(page),
-            Found::Wait(_) => panic!("nobody else is here"),
+            Found::Wait(_) | Found::Behind(_) => panic!("nobody else is here, and nothing behind"),
         };
         let Some(page) = page else { continue };
         kept += 1;

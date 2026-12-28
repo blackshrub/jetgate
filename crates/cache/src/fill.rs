@@ -5,7 +5,7 @@ use crate::store::Errand;
 use crate::stored::{Body, Front, Stored};
 use crate::vary::Form;
 use crate::wait::{End, Fetching};
-use crate::{News, PageId, Stale, heads};
+use crate::{Arrived, Found, PageId, Stale, heads};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 
@@ -62,6 +62,35 @@ impl Fill {
     /// The page as the others see it who send it already. Nothing before its head is here, or if nobody knows its length.
     pub fn coming(&self) -> Option<Coming> {
         self.job.as_ref()?.draft.as_ref()?.growing.clone().map(Coming::new)
+    }
+
+    /// After `Found::Behind`: what was found behind the store, if it was still there. Says how the request goes on.
+    pub fn arrive(mut self, page: Option<Arrived>, now: u64) -> Found {
+        let Some(job) = &mut self.job else { return Found::Fetch(self) };
+        let store = job.errand.store.clone();
+        let Some((stored, form)) = page.and_then(|page| page.settle(&job.errand, now)) else {
+            store.lane().misses.fetch_add(1, Relaxed);
+            return Found::Fetch(self);
+        };
+        let (stored, is_kept) = (Arc::new(stored), !job.fetching.is_over());
+        if stored.is_fresh(now) && is_kept {
+            store.lane().hits.fetch_add(1, Relaxed);
+            match self.job.take_if(|_| stored.room.is_some()) {
+                Some(job) => _ = job.keep(stored.clone(), form, now),
+                // Without room it is only for this request. It still lies behind the store.
+                None => self.job.take().into_iter().for_each(|job| job.leave(End::NotKept)),
+            }
+            return Found::Fresh(stored);
+        }
+        store.lane().misses.fetch_add(1, Relaxed);
+        if !is_kept {
+            // Somebody has taken it out in the meantime.
+            return Found::Fetch(self);
+        }
+        job.show(&stored, form, now);
+        job.old = Some(stored.clone());
+        let usable = stored.good_enough(Stale::Updating, &job.errand.settings, now);
+        Found::Renew { old: stored, usable, fill: self }
     }
 
     /// The head of the final answer, as `name: value\r\n`. False: the page is not kept, and nobody waits for it any more.
@@ -144,9 +173,11 @@ impl Fill {
     }
 
     fn end(&mut self, end: End) {
-        if let Some(job) = self.job.take() {
-            job.leave(end);
+        let Some(job) = self.job.take() else { return };
+        if let Some(behind) = job.errand.store.behind().filter(|_| end == End::NotKept) {
+            behind.outdated(&job.errand.key, &job.errand.head, job.fetching.since);
         }
+        job.leave(end);
     }
 }
 
@@ -214,27 +245,41 @@ impl Job {
         }
         let stopped = shard.stop(|place, _| (place.0, place.1) == (number, asked));
         shard.note(number, now, errand.store.idle()).alone = false;
-        let form_number = form.number;
+        let (form_number, listener) = (form.number, errand.store.listener(&errand.key, &form, stored.came()));
         shard.put(New { id: (number, form_number), key: errand.key, form, stored, regular: self.regular }, now, &mut gone);
         drop(shard);
         stopped.iter().for_each(|fetching| fetching.finish(End::Kept));
-        errand.store.watchers.tell(|| News::Page(PageId((number, form_number))));
+        errand.store.tell_page(PageId((number, form_number)), listener);
         true
+    }
+
+    /// Puts an old page into the store, while this fetch goes on.
+    fn show(&self, stored: &Arc<Stored>, form: Form, now: u64) {
+        let (errand, number) = (&self.errand, self.place.0);
+        let mut gone = Vec::new();
+        let mut shard = errand.store.part(number).write();
+        if stored.room.is_some() && shard.fetching.contains_key(&self.place) {
+            let id = (number, form.number);
+            shard.put(New { id, key: errand.key.clone(), form, stored: stored.clone(), regular: self.regular }, now, &mut gone);
+        }
     }
 
     fn leave(self, end: End) {
         if let Some(growing) = self.draft.as_ref().and_then(|draft| draft.growing.as_ref()) {
             growing.finish(false);
         }
-        let (number, form, _) = self.place;
-        let store = &self.errand.store;
+        let (number, store) = (self.place.0, &self.errand.store);
         let mut shard = store.part(number).write();
         let running = shard.fetching.remove(&self.place).is_some();
         let mut gone = None;
         if running && end == End::NotKept {
             shard.note(number, self.fetching.since, store.idle()).alone = true;
-            // The application has something newer, so the old page has no use any more.
-            gone = self.old.as_ref().and_then(|old| shard.take_if((number, form), |stored| Arc::ptr_eq(stored, old)));
+            // The application has something newer, so the old page has no use any more. One from behind the store may stand under
+            // another form than the request, which did not know what the page depends on.
+            gone = self.old.as_ref().and_then(|old| {
+                let form = store.numbered(old.front.form(&self.errand.head));
+                shard.take_if((number, form.number), |stored| Arc::ptr_eq(stored, old))
+            });
         }
         drop(shard);
         drop(gone);

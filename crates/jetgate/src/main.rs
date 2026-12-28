@@ -12,6 +12,7 @@ mod clock;
 mod commands;
 mod control;
 mod datagram;
+mod depot;
 mod doors;
 mod epoll;
 mod errors;

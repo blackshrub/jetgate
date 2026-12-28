@@ -152,7 +152,7 @@ fn the_documentation_has_all_of_them() {
     fs::set_permissions(&key, PermissionsExt::from_mode(0o600)).unwrap();
     let (port, key) = (held.local_addr().unwrap().port(), key.display());
     let config = format!(
-        "cluster 127.0.0.1 127.0.0.2 {{\nkey {key}\nport {port}\n}}\ncache-store pages 10MB\ntcp://other.test {{\nlisten 127.0.0.1:0\napp 127.0.66.9:9\n}}\nsite.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrules on own.conf\n\
+        "cluster 127.0.0.1 127.0.0.2 {{\nkey {key}\nport {port}\n}}\ncache-store pages 10MB disk pages 10MB\ntcp://other.test {{\nlisten 127.0.0.1:0\napp 127.0.66.9:9\n}}\nsite.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrules on own.conf\n\
          app http://{0}\ncopy {0}\ncache 1m\ncache in pages\n/numbers {{\nmetrics\n}}\n/chat {{\nrules websocket on\napp http://{1}\n}}\n}}\n",
         application.address, talker.address
     );

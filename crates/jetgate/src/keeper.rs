@@ -9,6 +9,7 @@ use crate::{
     certificates, clock,
     commands::{Place, Start},
     control::{self, Call, Control},
+    depot,
     doors::{Door, Doors},
     epoll,
     exchange::purge,
@@ -197,6 +198,9 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     doors.open(&mut live, &base, workers, &mut |text| say::warning!("{text}")).unwrap_or_else(|why| fail(why));
     let taken = doors.taken();
     // Nobody else serves these addresses now.
+    if gift.is_none() {
+        depot::start(&live, None, rights.as_ref(), None);
+    }
     let kept = if gift.is_none() { Kept::begin(&place.path, &live, true) } else { None };
     live.lookup.keep_fresh();
     let mut secret = [0; 32];
@@ -239,7 +243,10 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     drop(is_ready);
     // It ends with an error when all of them have what they need.
     let _ = all_ready.recv();
-    coming.into_iter().for_each(Coming::wait);
+    if gift.is_some() {
+        let coming = coming.map(Coming::wait);
+        depot::start(&live, None, rights.as_ref(), coming.as_ref());
+    }
     if let (Some(line), Some(gift)) = (&line, &gift) {
         let taken: String = taken.iter().map(|number| format!(" {number}")).collect();
         let answer = line.say(&format!("ready{taken}")).and_then(|()| line.hear());
@@ -345,6 +352,10 @@ fn answer(status: i32) -> i32 {
 /// What keeps the workers from files that visitors want, and from making their own.
 pub fn complain(rights: Option<&Rights>, live: &Live, base: &Path) -> Vec<String> {
     let mut all = rights.map_or(Vec::new(), |rights| rights.complain(&live.folders(base)));
+    if live.depots.iter().any(Option::is_some) {
+        let check = || live.depots.iter().flatten().filter_map(|depot| depot.complain()).collect::<Vec<_>>();
+        all.extend(rights.map_or_else(check, |rights| rights.with(check).unwrap_or_default()));
+    }
     if live.needs_files() {
         let check = || spool::check(&live.temporary);
         all.extend(rights.map_or_else(check, |rights| rights.with(check).flatten()));
@@ -513,7 +524,13 @@ impl Keeper {
                 return self.ending.iter_mut().for_each(|ending| ending.calls.extend(call.take()));
             }
             word => match word.split_once(' ') {
-                Some(("purge", page)) => Ok(purge::by_name(&self.live, page.trim())),
+                Some(("purge", page)) => {
+                    let mut said = purge::by_name(&self.live, page.trim());
+                    if !depot::noting(&self.live)(Duration::from_secs(5)) {
+                        said.push_str("The disk has not noted it yet. If the server crashed right now, old pages could come back.\n");
+                    }
+                    Ok(said)
+                }
                 Some(("pause", address)) => self.pause(address, false),
                 Some(("pause-anyway", address)) => self.pause(address, true),
                 Some(("resume", address)) => self.resume(address),
@@ -647,6 +664,7 @@ impl Keeper {
         let closed = complain(self.rights.as_ref(), &live, &base);
         live.notes().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
         live.resize_stores();
+        depot::start(&live, Some(&self.live), self.rights.as_ref(), None);
         let live = Arc::new(live);
         self.certificates = certificates::start(live.clone(), &base, self.certificates.take());
         self.issuers = issuers::start(&live, self.issuers.take());
@@ -853,9 +871,12 @@ impl Keeper {
         self.moving.take().into_iter().for_each(Moving::part);
         self.shared.write_logs();
         self.remove_number();
+        let is_closed = depot::close(&self.live);
         if self.heir.is_none() && self.is_main {
             Kept::write(self.kept.take(), &self.place.path, &self.live);
         }
+        // Without it, the next start has to read more.
+        is_closed(Duration::from_secs(2));
         for call in self.ending.iter_mut().flat_map(|ending| mem::take(&mut ending.calls)) {
             call.answer_at_the_end("The server has ended.\n");
         }

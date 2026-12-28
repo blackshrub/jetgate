@@ -7,6 +7,7 @@ use crate::{
     application::health,
     certificates,
     control::{Call, Control},
+    depot,
     handover::{self, Gift, LANGUAGE, Line, Message, Older, Said},
     issuers, mates, rules, say, systemd,
 };
@@ -256,7 +257,8 @@ impl Keeper {
     /// The new server is gone, or has to go. `why` says it if it cannot say so by itself.
     fn lose_heir(&mut self, why: Option<String>) {
         let Some(mut heir) = self.heir.take() else { return };
-        self.moving.take().iter().for_each(Moving::stop);
+        let moving = self.moving.take();
+        moving.iter().for_each(Moving::stop);
         if heir.stage == Stage::Settled {
             if systemd::is_there() {
                 // systemd looks at the new one, but does not hear that it is gone while its parent, this one, is there. Until then nobody
@@ -277,6 +279,7 @@ impl Keeper {
             }
             text = text + &why.unwrap_or_default() + "The new server has not started, and the one before goes on.\n";
             say::error!("{text}");
+            depot::go_on(&self.live, false);
             return heir.calls.drain(..).for_each(|call| call.answer(&Err(text.clone())));
         }
         let time = heir.since.elapsed().as_secs();
@@ -284,6 +287,11 @@ impl Keeper {
             return;
         }
         self.ending = None;
+        // This one has the pages from before, also those that visitors of the other one have taken out.
+        if moving.is_some_and(|moving| moving.has_heard()) {
+            self.live.stores.iter().for_each(|store| _ = store.purge_all());
+        }
+        depot::go_on(&self.live, true);
         self.shared.come_back(self.doors.ears(self.shared.loads.len()));
         self.certificates = certificates::start(self.live.clone(), &self.base, self.certificates.take());
         self.issuers = issuers::start(&self.live, self.issuers.take());

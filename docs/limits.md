@@ -40,7 +40,8 @@ Linux container or in a virtual machine.
 
 ## Cache
 
-- Responses are stored in memory. They remain after [upgrades and restarts](cache.md#upgrades-and-restarts), but not after a crash.
+- A response may use an eighth of the memory of its store. Larger ones are delivered, but not stored, also not
+  [on disk](cache.md#cache-on-disk).
 
 ## Firewall
 
