@@ -52,7 +52,7 @@ only after the check.
 
 ## Rule set and paranoia level
 
-- **Version:** the Core Rule Set 4.32.0 is a part of the program.
+- **Version:** the Core Rule Set 4.32.0 is a part of the program. [Newer versions](#self-updating-protection) are installed automatically.
 - **Paranoia level:** the rule set runs at its default level, 1. The levels range from 1 to 4, and each level adds stricter rules.
 - **Anomaly threshold:** the default of 5 applies. A request whose anomaly score reaches this value receives status 403.
 
@@ -67,6 +67,41 @@ line changes its value. A `SecAction` in the same file is not sufficient: the fi
 the rules that evaluate the request headers.
 
 A higher level also refuses more legitimate requests. Test the application at the new level before you use it in production.
+
+## Self-Updating Protection
+
+New versions of the OWASP Core Rule Set take effect without an upgrade, a restart or any work. The server looks for a release once a day
+and tests it before it decides about a client:
+
+| Step | What happens |
+| --- | --- |
+| Query | Once a day, the server asks `github.com` for the latest release. The query contains no information about the server or its clients. |
+| Signature | The release is accepted only with a valid signature of the OWASP project. A new major version is never installed automatically, because it can require other settings. |
+| Test | The new rules must refuse 58 known attacks, accept 71 harmless requests, and take at most 1.5 times as long as the current rules. |
+| Trial | For at least one day and at most one week, a request is refused only if both the new and the current rules refuse it. The log marks every difference with "on trial". |
+| Activation | The new rules decide alone. Connections, cache and limits are retained. |
+
+These commands show and control the updates:
+
+```sh
+jetgate rules         # shows the version in use, the one on trial and the last query
+jetgate rules now     # looks for a new version immediately
+jetgate rules back    # returns to the previous version and never installs the current one again
+jetgate rules off     # ends the daily query, "jetgate rules on" resumes it
+```
+
+The configuration can also end the query. The line belongs above the sites:
+
+```jetgate
+rules update off
+
+example.com {
+  app 127.0.0.1:3000
+}
+```
+
+A server that cannot reach `github.com` keeps its rules and reports this in the log once a week. The [metric](metrics.md)
+`jetgate_rules_trouble` is 1 in this case. New versions are stored in `/var/lib/jetgate/rules`.
 
 ## Custom rules and exceptions
 

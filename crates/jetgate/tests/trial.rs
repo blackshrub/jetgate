@@ -127,7 +127,7 @@ fn commands_show_the_rules_and_go_back() {
     );
     has(&said, &["Newer ones: asked for once a day\n", "Last asked: not yet\n"]);
     let trial = "\"from\":\"program\",\"trial\":{\"version\":\"4.99.0\",\"until\":";
-    has(&server.say("rules --json").1, &["{\"used\":\"", trial, "\"refused\":[],\"asked\":null,\"asks\":true}\n"]);
+    has(&server.say("rules --json").1, &["{\"used\":\"", trial, "\"refused\":[],\"asked\":null,\"failed\":false,\"asks\":true}\n"]);
     // Nobody is asked now, because of the trial.
     let (is_well, said) = server.say("rules now");
     assert!(!is_well && said.contains("The OWASP rules 4.99.0 are on trial"), "{said}");
@@ -149,7 +149,7 @@ fn commands_show_the_rules_and_go_back() {
     assert!(server.say("rules off").0);
     assert_eq!(fs::read_to_string(&state).unwrap(), "refused 4.99.0\nasks off\n");
     has(&server.say("rules").1, &["Not taken:  4.99.0\n", "Newer ones: not asked for, because of \"jetgate rules off\"\n"]);
-    has(&server.say("rules --json").1, &["\"trial\":null,\"refused\":[\"4.99.0\"],\"asked\":null,\"asks\":false}\n"]);
+    has(&server.say("rules --json").1, &["\"trial\":null,\"refused\":[\"4.99.0\"],\"asked\":null,\"failed\":false,\"asks\":false}\n"]);
     assert!(server.say("rules on").0);
     assert_eq!(fs::read_to_string(&state).unwrap(), "refused 4.99.0\n");
 }

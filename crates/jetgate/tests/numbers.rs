@@ -145,11 +145,12 @@ type Said = BTreeMap<String, (String, BTreeSet<String>, String)>;
 fn the_documentation_has_all_of_them() {
     let application = Application::start();
     let config = format!(
-        "cache-store pages 10MB\ntcp://other.test {{\nlisten 127.0.0.1:0\napp 127.0.66.9:9\n}}\nsite.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrules own.conf\n\
+        "cache-store pages 10MB\ntcp://other.test {{\nlisten 127.0.0.1:0\napp 127.0.66.9:9\n}}\nsite.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrules on own.conf\n\
          app http://{}\ncache 1m\ncache in pages\n/numbers {{\nmetrics\n}}\n}}\n",
         application.address
     );
-    let files: Vec<_> = certificates().into_iter().chain([("own.conf", "SecRuleEngine On\n")]).collect();
+    let files: Vec<_> =
+        certificates().into_iter().chain([("own.conf", "SecRuleEngine On\n"), ("state/rules/state", "asked 1000\n")]).collect();
     let server = Server::with(&config, &files);
     let name = ServerName::try_from("site.test").unwrap();
     let mut stream = BufReader::new(StreamOwned::new(ClientConnection::new(client(false, false), name).unwrap(), server.connect()));

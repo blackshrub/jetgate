@@ -4,11 +4,13 @@ use crate::{
     certificates, clock,
     known::Known,
     later::Later,
+    rules::Told,
     runtime::{self, here},
     secure::Secure,
     server::{self, Shared},
     setup::{Live, Setup},
 };
+use ::rules::state::in_program;
 use config::model::{CacheStore, Site, Stream};
 use std::{
     cell::RefCell,
@@ -417,6 +419,7 @@ struct Sum {
     connections: u64,
     handshakes: Handshakes,
     certificates: BTreeMap<String, (Option<u64>, bool)>,
+    rules: Option<Told>,
 }
 
 impl Sum {
@@ -431,8 +434,9 @@ impl Sum {
         let all = given.try_iter().collect::<Option<Vec<Own>>>().filter(|_| are_all_here)?;
         let live = all.first()?.live.clone();
         let certificates = certificates::numbers(&live, clock::since_1970() / 1000);
+        let rules = Told::now(&live).and_then(Result::ok);
         let (sites, streams, members, handshakes) = Default::default();
-        let mut sum = Self { shared, live, sites, streams, members, connections: 0, handshakes, certificates };
+        let mut sum = Self { shared, live, sites, streams, members, connections: 0, handshakes, certificates, rules };
         all.iter().for_each(|own| sum.add(own));
         sum.sites.values_mut().for_each(|site| {
             site.answers.sort_unstable();
@@ -579,24 +583,27 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 38] = [
-    ("jetgate_info", GAUGE, "The version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
-    ("jetgate_workers", GAUGE, "Workers that serve visitors.", |page, sum| page.line(&[], sum.shared.loads.len())),
+const NUMBERS: [Number; 42] = [
+    ("jetgate_info", GAUGE, "Version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
+    ("jetgate_workers", GAUGE, "Worker threads that serve requests.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
         "jetgate_configuration_accepted",
         GAUGE,
-        "1 if the configuration that was read last is in use, 0 if something was wrong with it and the one before goes on.",
+        "1 if the configuration that was read last is in use, 0 if it contained a mistake and the previous one remains in use.",
         |page, _| page.line(&[], u8::from(!IS_REFUSED.load(Relaxed))),
     ),
-    ("jetgate_configuration_timestamp_seconds", GAUGE, "Since when the configuration is in use, in seconds since 1970.", |page, _| {
-        page.line(&[], TAKEN_OVER.load(Relaxed))
-    }),
-    ("jetgate_connections", GAUGE, "Visitors that are connected.", |page, sum| page.line(&[], sum.shared.clients())),
-    ("jetgate_connections_total", COUNTER, "Visitors that have connected.", |page, sum| page.line(&[], sum.connections)),
+    (
+        "jetgate_configuration_timestamp_seconds",
+        GAUGE,
+        "Time at which the current configuration took effect, in seconds since 1970.",
+        |page, _| page.line(&[], TAKEN_OVER.load(Relaxed)),
+    ),
+    ("jetgate_connections", GAUGE, "Open client connections.", |page, sum| page.line(&[], sum.shared.clients())),
+    ("jetgate_connections_total", COUNTER, "Client connections accepted.", |page, sum| page.line(&[], sum.connections)),
     (
         "jetgate_tls_handshakes_total",
         COUNTER,
-        "Handshakes of TLS, by its version. A resumed one is that of a visitor who was here before.",
+        "Completed TLS handshakes, by version. A resumed handshake is that of a returning client.",
         |page, sum| {
             for ((version, is_resumed), number) in &sum.handshakes.done {
                 page.line(&[("version", version), ("resumed", if *is_resumed { "yes" } else { "no" })], number);
@@ -606,10 +613,10 @@ const NUMBERS: [Number; 38] = [
     (
         "jetgate_tls_handshake_failures_total",
         COUNTER,
-        "Handshakes of TLS over TCP that came to nothing, also because the visitor left.",
+        "TLS handshakes over TCP that were not completed, including those that the client abandoned.",
         |page, sum| page.line(&[], sum.handshakes.failed),
     ),
-    ("jetgate_requests_total", COUNTER, "Requests that were answered.", |page, sum| {
+    ("jetgate_requests_total", COUNTER, "Answered requests.", |page, sum| {
         for (site, own) in &sum.sites {
             for ((protocol, code), number) in &own.answers {
                 page.line(&[("site", site), ("protocol", protocol), ("code", &code.to_string())], number);
@@ -620,93 +627,127 @@ const NUMBERS: [Number; 38] = [
     (
         "jetgate_request_duration_seconds",
         HISTOGRAM,
-        "Time from the head of a request to the end of its answer, without WebSocket and event streams.",
+        "Time from the header of a request to the end of its response, without WebSocket connections and event streams.",
         |page, sum| sum.sites.iter().for_each(|(site, own)| page.times(&[("site", site)], &own.times)),
     ),
-    ("jetgate_received_bytes_total", COUNTER, "Bytes of the requests that were answered, without encryption.", |page, sum| {
+    ("jetgate_received_bytes_total", COUNTER, "Bytes received with answered requests, without encryption.", |page, sum| {
         page.sites(sum, |site| site.received)
     }),
-    ("jetgate_sent_bytes_total", COUNTER, "Bytes of the answers, without encryption.", |page, sum| page.sites(sum, |site| site.sent)),
-    ("jetgate_cache_requests_total", COUNTER, "Requests for which a cache was asked, and what came of it.", |page, sum| {
+    ("jetgate_sent_bytes_total", COUNTER, "Bytes sent in responses, without encryption.", |page, sum| page.sites(sum, |site| site.sent)),
+    ("jetgate_cache_requests_total", COUNTER, "Requests for which a cache was consulted, by result.", |page, sum| {
         for (site, own) in &sum.sites {
             for ((cache, result), number) in &own.cached {
                 page.line(&[("site", site), ("cache", cache), ("result", &result.to_ascii_lowercase())], number);
             }
         }
     }),
-    ("jetgate_cache_bytes", GAUGE, "Memory that the pages of a cache take.", |page, sum| page.caches(sum, |now, _| now.bytes)),
-    ("jetgate_cache_limit_bytes", GAUGE, "Memory that a cache may take.", |page, sum| page.caches(sum, |_, store| store.size)),
-    ("jetgate_cache_pages", GAUGE, "Pages in a cache.", |page, sum| page.caches(sum, |now, _| now.pages)),
-    ("jetgate_firewall_requests_total", COUNTER, "Requests that the firewall has looked at, and what it said.", |page, sum| {
+    ("jetgate_cache_bytes", GAUGE, "Memory used by the responses in a cache.", |page, sum| page.caches(sum, |now, _| now.bytes)),
+    ("jetgate_cache_limit_bytes", GAUGE, "Memory that a cache may use.", |page, sum| page.caches(sum, |_, store| store.size)),
+    ("jetgate_cache_pages", GAUGE, "Responses in a cache.", |page, sum| page.caches(sum, |now, _| now.pages)),
+    ("jetgate_firewall_requests_total", COUNTER, "Requests inspected by the firewall, by verdict.", |page, sum| {
         for (site, own) in sum.sites.iter().filter(|_| !sum.live.config.rules.is_empty()) {
             let all = VERDICTS.iter().zip(own.verdicts);
             all.for_each(|(verdict, number)| page.line(&[("site", site), ("verdict", verdict)], number));
         }
     }),
-    ("jetgate_stream_connections", GAUGE, "Open connections of sites with tcp:// or tls://.", |page, sum| {
-        page.streams(sum, |own| own.open)
-    }),
-    ("jetgate_stream_connections_total", COUNTER, "Connections of sites with tcp:// or tls:// that have ended, and how.", |page, sum| {
-        for (site, own) in &sum.streams {
-            let all = ENDS.iter().zip(own.ended);
-            all.for_each(|(end, number)| page.line(&[("site", site), ("end", end)], number));
+    ("jetgate_rules_info", GAUGE, "Versions of the OWASP rules: the one in use and, during a trial, the new one.", |page, sum| {
+        let Some(rules) = &sum.rules else { return };
+        let versions = [("used", rules.used.or_else(in_program)), ("trial", rules.trial.map(|(version, _)| version))];
+        for (state, version) in versions {
+            version.iter().for_each(|version| page.line(&[("version", &version.to_string()), ("state", state)], 1));
         }
     }),
     (
+        "jetgate_rules_trial_refusals",
+        GAUGE,
+        "Requests that only the rules on trial would have refused, since the trial began.",
+        |page, sum| {
+            sum.rules.iter().for_each(|rules| page.line(&[], rules.alone));
+        },
+    ),
+    (
+        "jetgate_rules_asked_timestamp_seconds",
+        GAUGE,
+        "Time of the last query for newer OWASP rules, in seconds since 1970.",
+        |page, sum| {
+            sum.rules.iter().filter_map(|rules| rules.state.asked).for_each(|asked| page.line(&[], asked));
+        },
+    ),
+    ("jetgate_rules_trouble", GAUGE, "1 if the last query for newer OWASP rules failed. The log states the reason.", |page, sum| {
+        sum.rules.iter().for_each(|rules| page.line(&[], u8::from(rules.state.said.is_some())));
+    }),
+    ("jetgate_stream_connections", GAUGE, "Open connections of tcp:// and tls:// services.", |page, sum| page.streams(sum, |own| own.open)),
+    (
+        "jetgate_stream_connections_total",
+        COUNTER,
+        "Closed connections of tcp:// and tls:// services, by the way they ended.",
+        |page, sum| {
+            for (site, own) in &sum.streams {
+                let all = ENDS.iter().zip(own.ended);
+                all.for_each(|(end, number)| page.line(&[("site", site), ("end", end)], number));
+            }
+        },
+    ),
+    (
         "jetgate_stream_received_bytes_total",
         COUNTER,
-        "Bytes that went from visitors to the applications of sites with tcp:// or tls://.",
+        "Bytes forwarded from clients to the applications of tcp:// and tls:// services.",
         |page, sum| page.streams(sum, |own| own.moved[0]),
     ),
     (
         "jetgate_stream_sent_bytes_total",
         COUNTER,
-        "Bytes that went from the applications of sites with tcp:// or tls:// to visitors.",
+        "Bytes forwarded from the applications of tcp:// and tls:// services to clients.",
         |page, sum| page.streams(sum, |own| own.moved[1]),
     ),
-    ("jetgate_application_requests_total", COUNTER, "Answers of the applications, by their status.", |page, sum| {
+    ("jetgate_application_requests_total", COUNTER, "Responses of the application servers, by status.", |page, sum| {
         for ((group, member), own) in &sum.members {
             for (code, number) in &own.answers {
                 page.line(&[("application", group), ("member", member), ("code", &code.to_string())], number);
             }
         }
     }),
-    ("jetgate_application_failures_total", COUNTER, "Requests for which an application had no good answer, and why.", |page, sum| {
-        for ((group, member), own) in &sum.members {
-            let all = REASONS.iter().zip(own.failures);
-            all.for_each(|(why, number)| page.line(&[("application", group), ("member", member), ("reason", why)], number));
-        }
-    }),
+    (
+        "jetgate_application_failures_total",
+        COUNTER,
+        "Requests that an application server did not answer properly, by reason.",
+        |page, sum| {
+            for ((group, member), own) in &sum.members {
+                let all = REASONS.iter().zip(own.failures);
+                all.for_each(|(why, number)| page.line(&[("application", group), ("member", member), ("reason", why)], number));
+            }
+        },
+    ),
     (
         "jetgate_application_answer_seconds",
         HISTOGRAM,
-        "Time from the moment an application has the request to the head of its answer.",
+        "Time from the delivery of a request to an application server until the header of its response.",
         |page, sum| {
             let all = sum.members.iter();
             all.for_each(|((group, member), own)| page.times(&[("application", group), ("member", member)], &own.times));
         },
     ),
+    ("jetgate_application_busy", GAUGE, "Requests in progress on an application server, and connections forwarded to it.", |page, sum| {
+        page.members(sum, |own| Some(own.busy));
+    }),
     (
-        "jetgate_application_busy",
+        "jetgate_application_idle_connections",
         GAUGE,
-        "Requests that an application is working on, and connections that were sent on to it.",
+        "Open connections to an application server that are waiting for a request.",
         |page, sum| {
-            page.members(sum, |own| Some(own.busy));
+            page.members(sum, |own| Some(own.idle));
         },
     ),
-    ("jetgate_application_idle_connections", GAUGE, "Open connections to an application that wait for a request.", |page, sum| {
-        page.members(sum, |own| Some(own.idle));
-    }),
     (
         "jetgate_application_up",
         GAUGE,
-        "0 while an application is left out because it has failed, otherwise 1. Meanwhile others get its requests, if there are any.",
+        "0 while an application server receives no requests because it has failed, otherwise 1.",
         |page, sum| page.members(sum, |own| own.is_up.map(u64::from)),
     ),
-    ("jetgate_application_paused", GAUGE, "1 for an application that gets no requests because of: jetgate pause", |page, sum| {
+    ("jetgate_application_paused", GAUGE, "1 for an application server that was paused with: jetgate pause", |page, sum| {
         page.members(sum, |own| Some(own.is_paused.into()));
     }),
-    ("jetgate_certificate_expiry_timestamp_seconds", GAUGE, "When a certificate ends, in seconds since 1970.", |page, sum| {
+    ("jetgate_certificate_expiry_timestamp_seconds", GAUGE, "Time at which a certificate expires, in seconds since 1970.", |page, sum| {
         for (name, (until, _)) in &sum.certificates {
             until.iter().for_each(|until| page.line(&[("name", name)], until));
         }
@@ -714,21 +755,21 @@ const NUMBERS: [Number; 38] = [
     (
         "jetgate_certificate_trouble",
         GAUGE,
-        "1 if something is wrong with a certificate. See what with: jetgate certificates",
+        "1 if there is a problem with a certificate. This command names it: jetgate certificates",
         |page, sum| {
             let all = sum.certificates.iter();
             all.for_each(|(name, (_, is_trouble))| page.line(&[("name", name)], u8::from(*is_trouble)));
         },
     ),
-    ("process_cpu_seconds_total", COUNTER, "Time on a processor.", |page, _| page.line(&[], cpu_seconds())),
+    ("process_cpu_seconds_total", COUNTER, "Processor time used.", |page, _| page.line(&[], cpu_seconds())),
     ("process_resident_memory_bytes", GAUGE, "Memory in use.", |page, _| memory().iter().for_each(|(_, used)| page.line(&[], used))),
-    ("process_virtual_memory_bytes", GAUGE, "Memory that is laid out, most of it not in use.", |page, _| {
+    ("process_virtual_memory_bytes", GAUGE, "Reserved address space, most of it not in use.", |page, _| {
         memory().iter().for_each(|(all, _)| page.line(&[], all));
     }),
     ("process_open_fds", GAUGE, "Open files and connections.", |page, _| open_files().iter().for_each(|number| page.line(&[], number))),
-    ("process_max_fds", GAUGE, "Files and connections that may be open.", |page, _| page.line(&[], most_files())),
+    ("process_max_fds", GAUGE, "Maximum number of open files and connections.", |page, _| page.line(&[], most_files())),
     ("process_threads", GAUGE, "Threads of the server.", |page, _| threads().iter().for_each(|number| page.line(&[], number))),
-    ("process_start_time_seconds", GAUGE, "When the server was started, in seconds since 1970.", |page, _| {
+    ("process_start_time_seconds", GAUGE, "Time at which the server started, in seconds since 1970.", |page, _| {
         STARTED.get().iter().for_each(|started| page.line(&[], started));
     }),
 ];

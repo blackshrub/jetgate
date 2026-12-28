@@ -12,7 +12,7 @@ use certificates::{Client, Control};
 pub use rules::update::Wish;
 use rules::{
     Source, Version,
-    state::in_program,
+    state::{State, in_program},
     update::{Now, Updates, first_wait},
 };
 use std::{
@@ -110,24 +110,46 @@ pub fn answer() {
     done.into_iter().for_each(|(sender, answer)| _ = sender.send(answer));
 }
 
+/// What there is to say about the OWASP rules of a server.
+pub struct Told {
+    pub state: State,
+    /// The ones with the last word, if they are not those in the program.
+    pub used: Option<Version>,
+    /// The ones on trial, and until when at the latest.
+    pub trial: Option<(Version, u64)>,
+    /// So many requests they alone would have refused.
+    pub alone: u64,
+}
+
+impl Told {
+    /// How it is now, if a site uses these rules.
+    pub fn now(live: &Live) -> Option<Result<Self, String>> {
+        let state = live.owasp.as_ref()?.known(&state().join("rules"));
+        Some(state.map(|state| {
+            let trial = state.used.zip(state.trial_until());
+            // On trial, the rules before have the last word.
+            let used = if trial.is_some() { state.before } else { state.used };
+            let alone = if trial.is_some() { state.disagreements + DISAGREED.load(Ordering::Relaxed) } else { 0 };
+            Self { state, used, trial, alone }
+        }))
+    }
+}
+
 /// Says which OWASP rules are in use, which ones are on trial, and whether newer ones are asked for.
 pub fn list(live: &Live, is_json: bool) -> Answer {
-    let Some(loaded) = &live.owasp else {
+    let Some(told) = Told::now(live) else {
         return if is_json { Ok("null\n".to_owned()) } else { Err(format!("{UNUSED}\n")) };
     };
-    let state = loaded.known(&state().join("rules")).map_err(|why| why + "\n")?;
-    let trial = state.used.zip(state.trial_until());
-    // On trial, the rules before have the last word.
-    let used = if trial.is_some() { state.before } else { state.used };
-    let count = state.disagreements + DISAGREED.load(Ordering::Relaxed);
+    let Told { state, used, trial, alone } = told.map_err(|why| why + "\n")?;
+    let has_failed = state.said.is_some();
     if is_json {
         let (none, quoted) = (|| "null".to_owned(), |version: Version| format!("\"{version}\""));
         let trial = trial.map_or_else(none, |(version, until)| {
-            format!("{{\"version\":{},\"until\":{until},\"disagreements\":{count}}}", quoted(version))
+            format!("{{\"version\":{},\"until\":{until},\"disagreements\":{alone}}}", quoted(version))
         });
         let refused: Vec<_> = state.refused.iter().copied().map(quoted).collect();
         return Ok(format!(
-            "{{\"used\":{},\"from\":\"{}\",\"trial\":{trial},\"refused\":[{}],\"asked\":{},\"asks\":{}}}\n",
+            "{{\"used\":{},\"from\":\"{}\",\"trial\":{trial},\"refused\":[{}],\"asked\":{},\"failed\":{has_failed},\"asks\":{}}}\n",
             used.or_else(in_program).map_or_else(none, quoted),
             if used.is_some() { "github.com" } else { "program" },
             refused.join(","),
@@ -141,10 +163,10 @@ pub fn list(live: &Live, is_json: bool) -> Answer {
         (None, None) => "In use:     the version that came with jetgate\n".to_owned(),
     };
     if let Some((version, until)) = trial {
-        let alone = match count {
+        let alone = match alone {
             0 => "So far it agrees with the rules in use on every request.".to_owned(),
             1 => "It alone would have refused 1 request.".to_owned(),
-            _ => format!("It alone would have refused {count} requests."),
+            _ => format!("It alone would have refused {alone} requests."),
         };
         text += &format!("On trial:   {version}, from github.com, until {} at the latest. {alone}\n", clock::date(until));
     }
@@ -158,6 +180,7 @@ pub fn list(live: &Live, is_json: bool) -> Answer {
         _ => "Newer ones: asked for once a day\n",
     };
     let since = |asked| Duration::from_secs((clock::since_1970() / 1000).saturating_sub(asked));
-    let asked = state.asked.map_or("not yet".to_owned(), |asked| how_long(since(asked)) + " ago");
+    let end = if has_failed { " ago, without an answer that can be used. The log says why." } else { " ago" };
+    let asked = state.asked.map_or("not yet".to_owned(), |asked| how_long(since(asked)) + end);
     Ok(text + &format!("Last asked: {asked}\n"))
 }

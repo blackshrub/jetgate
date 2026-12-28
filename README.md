@@ -15,11 +15,12 @@ servers in our benchmark, with the firewall off and with it on, and it is open s
 **Status:** version 0.0.1 of December 2026, in production on 87 websites. Version 1.0.0 is in preparation, and there is no independent
 audit yet ([details](#project-status)).
 
-## Twelve technologies, nine of them active from the first start
+## Thirteen technologies, ten of them active from the first start
 
 | Technology | What it does | Active |
 | --- | --- | --- |
 | [**Always-On Firewall**](docs/firewall.md) | The OWASP Core Rule Set from the first request on, at 12 times the throughput of the second fastest server | From the start |
+| [**Self-Updating Protection**](docs/firewall.md#self-updating-protection) | New versions of the OWASP rules install themselves, after a signature check and a trial of at least one day | From the start |
 | [**Zero-Loss Upgrades**](docs/running.md) | New versions and configurations take over while requests run, and none is lost | From the start |
 | [**One-Pass Engine**](docs/applications.md) | Five functions work on one request that is read only once | From the start |
 | [**Predictive Loading**](docs/order.md) | The browser fetches the files of a page before the page has arrived | From the start |
@@ -149,7 +150,7 @@ All functions are part of the one program and need no additional module.
 | Area | Functions |
 | --- | --- |
 | [Load balancing](docs/applications.md) | Weights, active health checks, retries on another server, connection limits with a request queue, sticky sessions, servers taken out of a group without a reload |
-| [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, own rules and exclusions in SecRule, the language of the rule set, detection mode |
+| [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, updated automatically, own rules and exclusions in SecRule, the language of the rule set, detection mode |
 | [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, quantum-safe key exchange (X25519MLKEM768) |
 | [Response cache](docs/cache.md) | One request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
 | [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, names and passwords from a file, JSON Web Tokens with the keys of Keycloak, Entra ID or any other OpenID Connect issuer, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
@@ -197,6 +198,7 @@ has the details and a source for every entry. Please report errors in the [issue
 - **Encryption.** The hybrid post-quantum key exchange X25519MLKEM768 is active by default and does not depend on the OpenSSL version of
   the operating system.
 - **Data protection.** Requests are inspected on your own server. jetgate sends no usage data and needs no licence server.
+  It contacts the certificate authority and, once a day, `github.com` for new firewall rules. `rules update off` ends that query.
 
 Vulnerabilities are reported confidentially, as described in the [security policy](SECURITY.md).
 
@@ -236,7 +238,6 @@ In development:
 - Single sign-on with OpenID Connect, without an external service
 - Rate limits and cache purging across several servers
 - Import of Caddy and HAProxy configurations
-- Automatic updates of the OWASP rules
 - Stable release with binary packages
 
 Every function will be part of the same edition. [`PRODUCT.md`](PRODUCT.md) has the plan and the decisions behind it.

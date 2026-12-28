@@ -1,7 +1,6 @@
-# Numbers for Prometheus
+# Prometheus metrics
 
-One line shows how your server is doing: how many visitors come and what they get, how fast your applications answer and why they fail,
-what the cache saves, what the firewall stops, and when each certificate ends.
+One line provides 42 metrics: traffic and response times of every site, health of the application servers, cache, firewall and certificates.
 
 ```jetgate
 status.example.com {
@@ -11,12 +10,13 @@ status.example.com {
 }
 ```
 
-[Prometheus](https://prometheus.io) reads this address every few seconds and keeps what it finds. Grafana draws it, and an alert wakes you
-when something is wrong. Everything counts by itself, for every site and every application: there are no zones to declare.
+[Prometheus](https://prometheus.io) reads this address at regular intervals. Every site and every application is counted automatically, so
+there are no zones to declare.
 
-## Who may read them
+## Access
 
-Only this machine, until you say who else. The numbers name all your sites and applications, so they are not for everybody:
+The metrics contain the names of all sites and applications. Without further configuration, only the server itself can read them. This
+example also admits a network:
 
 ```jetgate
 status.example.com {
@@ -27,14 +27,14 @@ status.example.com {
 }
 ```
 
-- Everybody else gets 403, with the line that would let them in.
-- [A login](access.md), a signed link or a certificate of the visitor does the same as `allow`.
-- With another server in front, tell jetgate with [`trust`](behind.md) who really asks. A request that somebody has passed on without that
-  does not count as one from this machine.
-- A server in front that passes on whole connections, without a word about the visitor, makes everybody look like this machine. Let it
-  speak the [PROXY protocol](behind.md), or write who may read the numbers.
+- Every other client receives status 403, with the line that would admit it.
+- [A login](access.md), a signed link or a client certificate admits a client in the same way as `allow`.
+- If another proxy stands in front of jetgate, [`trust`](behind.md) provides the real client address. Forwarded requests without `trust`
+  do not count as local.
+- A load balancer that forwards whole connections makes every client appear local. Enable the [PROXY protocol](behind.md) there, or state
+  the permitted addresses.
 
-## Prometheus
+## Configuration of Prometheus
 
 ```text
 scrape_configs:
@@ -44,10 +44,10 @@ scrape_configs:
     scheme: https
 ```
 
-Ask by the name of the site. The OWASP rules note every request that asks by an IP address. If Prometheus has to do that, write `rules off`
-in the block with the numbers.
+Use the name of the site as the target. The OWASP rules report requests that address the server by its IP address. If this cannot be
+avoided, write `rules off` in the block with the metrics.
 
-## What to be woken for
+## Recommended alerts
 
 ```text
 groups:
@@ -72,92 +72,102 @@ groups:
         for: 1h
       - alert: ConfigurationRefused
         expr: jetgate_configuration_accepted == 0
+      - alert: RulesNotUpdated
+        expr: jetgate_rules_trouble == 1
+        for: 3d
 ```
 
-## All numbers
+## Reference
 
-| Name | Kind | Labels | What it says |
+| Name | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `jetgate_info` | gauge | `version` | The version of the server. |
-| `jetgate_workers` | gauge | | Workers that serve visitors. |
-| `jetgate_configuration_accepted` | gauge | | 1 if the configuration that was read last is in use, 0 if something was wrong with it and the one before goes on. |
-| `jetgate_configuration_timestamp_seconds` | gauge | | Since when the configuration is in use, in seconds since 1970. |
-| `jetgate_connections` | gauge | | Visitors that are connected. |
-| `jetgate_connections_total` | counter | | Visitors that have connected. |
-| `jetgate_tls_handshakes_total` | counter | `version`, `resumed` | Handshakes of TLS, by its version. A resumed one is that of a visitor who was here before. |
-| `jetgate_tls_handshake_failures_total` | counter | | Handshakes of TLS over TCP that came to nothing, also because the visitor left. |
-| `jetgate_requests_total` | counter | `site`, `protocol`, `code` | Requests that were answered. |
+| `jetgate_info` | gauge | `version` | Version of the server. |
+| `jetgate_workers` | gauge | | Worker threads that serve requests. |
+| `jetgate_configuration_accepted` | gauge | | 1 if the configuration that was read last is in use, 0 if it contained a mistake and the previous one remains in use. |
+| `jetgate_configuration_timestamp_seconds` | gauge | | Time at which the current configuration took effect, in seconds since 1970. |
+| `jetgate_connections` | gauge | | Open client connections. |
+| `jetgate_connections_total` | counter | | Client connections accepted. |
+| `jetgate_tls_handshakes_total` | counter | `version`, `resumed` | Completed TLS handshakes, by version. A resumed handshake is that of a returning client. |
+| `jetgate_tls_handshake_failures_total` | counter | | TLS handshakes over TCP that were not completed, including those that the client abandoned. |
+| `jetgate_requests_total` | counter | `site`, `protocol`, `code` | Answered requests. |
 | `jetgate_requests_in_progress` | gauge | `site` | Requests that are being answered. |
-| `jetgate_request_duration_seconds` | histogram | `site` | Time from the head of a request to the end of its answer, without WebSocket and event streams. |
-| `jetgate_received_bytes_total` | counter | `site` | Bytes of the requests that were answered, without encryption. |
-| `jetgate_sent_bytes_total` | counter | `site` | Bytes of the answers, without encryption. |
-| `jetgate_cache_requests_total` | counter | `site`, `cache`, `result` | Requests for which a cache was asked, and what came of it. |
-| `jetgate_cache_bytes` | gauge | `cache` | Memory that the pages of a cache take. |
-| `jetgate_cache_limit_bytes` | gauge | `cache` | Memory that a cache may take. |
-| `jetgate_cache_pages` | gauge | `cache` | Pages in a cache. |
-| `jetgate_firewall_requests_total` | counter | `site`, `verdict` | Requests that the firewall has looked at, and what it said. |
-| `jetgate_stream_connections` | gauge | `site` | Open connections of sites with tcp:// or tls://. |
-| `jetgate_stream_connections_total` | counter | `site`, `end` | Connections of sites with tcp:// or tls:// that have ended, and how. |
-| `jetgate_stream_received_bytes_total` | counter | `site` | Bytes that went from visitors to the applications of sites with tcp:// or tls://. |
-| `jetgate_stream_sent_bytes_total` | counter | `site` | Bytes that went from the applications of sites with tcp:// or tls:// to visitors. |
-| `jetgate_application_requests_total` | counter | `application`, `member`, `code` | Answers of the applications, by their status. |
-| `jetgate_application_failures_total` | counter | `application`, `member`, `reason` | Requests for which an application had no good answer, and why. |
-| `jetgate_application_answer_seconds` | histogram | `application`, `member` | Time from the moment an application has the request to the head of its answer. |
-| `jetgate_application_busy` | gauge | `application`, `member` | Requests that an application is working on, and connections that were sent on to it. |
-| `jetgate_application_idle_connections` | gauge | `application`, `member` | Open connections to an application that wait for a request. |
-| `jetgate_application_up` | gauge | `application`, `member` | 0 while an application is left out because it has failed, otherwise 1. Meanwhile others get its requests, if there are any. |
-| `jetgate_application_paused` | gauge | `application`, `member` | 1 for an application that gets no requests because of: jetgate pause |
-| `jetgate_certificate_expiry_timestamp_seconds` | gauge | `name` | When a certificate ends, in seconds since 1970. |
-| `jetgate_certificate_trouble` | gauge | `name` | 1 if something is wrong with a certificate. See what with: jetgate certificates |
-| `process_cpu_seconds_total` | counter | | Time on a processor. |
+| `jetgate_request_duration_seconds` | histogram | `site` | Time from the header of a request to the end of its response, without WebSocket connections and event streams. |
+| `jetgate_received_bytes_total` | counter | `site` | Bytes received with answered requests, without encryption. |
+| `jetgate_sent_bytes_total` | counter | `site` | Bytes sent in responses, without encryption. |
+| `jetgate_cache_requests_total` | counter | `site`, `cache`, `result` | Requests for which a cache was consulted, by result. |
+| `jetgate_cache_bytes` | gauge | `cache` | Memory used by the responses in a cache. |
+| `jetgate_cache_limit_bytes` | gauge | `cache` | Memory that a cache may use. |
+| `jetgate_cache_pages` | gauge | `cache` | Responses in a cache. |
+| `jetgate_firewall_requests_total` | counter | `site`, `verdict` | Requests inspected by the firewall, by verdict. |
+| `jetgate_rules_info` | gauge | `version`, `state` | Versions of the OWASP rules: the one in use and, during a trial, the new one. |
+| `jetgate_rules_trial_refusals` | gauge | | Requests that only the rules on trial would have refused, since the trial began. |
+| `jetgate_rules_asked_timestamp_seconds` | gauge | | Time of the last query for newer OWASP rules, in seconds since 1970. |
+| `jetgate_rules_trouble` | gauge | | 1 if the last query for newer OWASP rules failed. The log states the reason. |
+| `jetgate_stream_connections` | gauge | `site` | Open connections of tcp:// and tls:// services. |
+| `jetgate_stream_connections_total` | counter | `site`, `end` | Closed connections of tcp:// and tls:// services, by the way they ended. |
+| `jetgate_stream_received_bytes_total` | counter | `site` | Bytes forwarded from clients to the applications of tcp:// and tls:// services. |
+| `jetgate_stream_sent_bytes_total` | counter | `site` | Bytes forwarded from the applications of tcp:// and tls:// services to clients. |
+| `jetgate_application_requests_total` | counter | `application`, `member`, `code` | Responses of the application servers, by status. |
+| `jetgate_application_failures_total` | counter | `application`, `member`, `reason` | Requests that an application server did not answer properly, by reason. |
+| `jetgate_application_answer_seconds` | histogram | `application`, `member` | Time from the delivery of a request to an application server until the header of its response. |
+| `jetgate_application_busy` | gauge | `application`, `member` | Requests in progress on an application server, and connections forwarded to it. |
+| `jetgate_application_idle_connections` | gauge | `application`, `member` | Open connections to an application server that are waiting for a request. |
+| `jetgate_application_up` | gauge | `application`, `member` | 0 while an application server receives no requests because it has failed, otherwise 1. |
+| `jetgate_application_paused` | gauge | `application`, `member` | 1 for an application server that was paused with: jetgate pause |
+| `jetgate_certificate_expiry_timestamp_seconds` | gauge | `name` | Time at which a certificate expires, in seconds since 1970. |
+| `jetgate_certificate_trouble` | gauge | `name` | 1 if there is a problem with a certificate. This command names it: jetgate certificates |
+| `process_cpu_seconds_total` | counter | | Processor time used. |
 | `process_resident_memory_bytes` | gauge | | Memory in use. |
-| `process_virtual_memory_bytes` | gauge | | Memory that is laid out, most of it not in use. |
+| `process_virtual_memory_bytes` | gauge | | Reserved address space, most of it not in use. |
 | `process_open_fds` | gauge | | Open files and connections. |
-| `process_max_fds` | gauge | | Files and connections that may be open. |
+| `process_max_fds` | gauge | | Maximum number of open files and connections. |
 | `process_threads` | gauge | | Threads of the server. |
-| `process_start_time_seconds` | gauge | | When the server was started, in seconds since 1970. |
+| `process_start_time_seconds` | gauge | | Time at which the server started, in seconds since 1970. |
 
-What stands in the labels:
+### Labels
 
-- `site` is the first name that the configuration gives the site, and `_` for one without a name. With [`tcp://` or `tls://`](tcp.md) it is the
-  first head as you wrote it, such as `tcp://:3306`.
-- `code` is the status that the visitor got. Two of them never left the server: 444 is a request that was dropped without an answer, and
-  499 one whose visitor left before there was an answer.
-- `application` is the name of a group, or the address that stands behind `app` or `php`. `member` is the address that got the request.
-- `result` says what the cache did. With `hit`, `stale`, `updating` and `revalidated` your application did not have to make the page again.
-  With `miss`, `expired` and `bypass` it did.
-- `verdict` is `passed`, `noticed` if a rule has written something down, or `refused`.
-- `end` is how a connection came to its end that was sent on. The log has the same words. Bytes of such a connection count as soon as they
-  have moved, not only when it ends:
+- **`site`:** the first name that the configuration gives the site, or `_` for a site without a name. For a [TCP or TLS service](tcp.md) it
+  is the first address as written, for example `tcp://:3306`.
+- **`code`:** the status that the client received. Two values are not sent to a client: 444 is a request that was dropped without a
+  response, and 499 is a request whose client disconnected before the response.
+- **`application`, `member`:** the name of the group, or the address after `app` or `php`, and the address of the server that received the
+  request.
+- **`result`:** the work of the cache. With `hit`, `stale`, `updating` and `revalidated`, the application did not have to produce the
+  response again. With `miss`, `expired` and `bypass`, it did.
+- **`verdict`:** `passed`, `noticed` if a rule has written to the log, or `refused`.
+- **`state`:** `used` for the OWASP rules that decide, `trial` for [new ones that are being tested](firewall.md#self-updating-protection).
 
-| End | What happened |
+The label `end` states how the connection of a TCP or TLS service ended. The access log uses the same words. Bytes are counted while the
+connection is open:
+
+| End | Meaning |
 | --- | --- |
-| `visitor` | The visitor was done first. |
-| `application` | The application was done first. |
-| `visitor-lost` | The visitor was gone all at once. |
-| `application-lost` | The application was gone all at once. |
-| `idle` | Nothing has moved for as long as the line `idle` allows, usually 1 hour. |
-| `unreachable` | No server of the application has taken the connection. |
-| `denied` | `allow` and `deny` keep this visitor out. |
-| `handshake` | A visitor of a site with `tls://` did not get through the handshake, for example because it does not trust the certificate. |
+| `visitor` | The client closed the connection first. |
+| `application` | The application closed the connection first. |
+| `visitor-lost` | The connection to the client broke. |
+| `application-lost` | The connection to the application broke. |
+| `idle` | No data was transferred during the time that `idle` permits, 1 hour by default. |
+| `unreachable` | No server of the application accepted the connection. |
+| `denied` | `allow` and `deny` do not permit this client. |
+| `handshake` | The TLS handshake with the client failed, for example because the client does not trust the certificate. |
 
-- `reason` is why an application had no good answer:
+The label `reason` states why an application server did not answer properly:
 
-| Reason | What happened |
+| Reason | Meaning |
 | --- | --- |
-| `unreachable` | Nobody listens at its address, or it took too long to connect. |
-| `timeout` | No answer within `timeout answer`. |
-| `closed` | It closed the connection without an answer. |
-| `invalid` | What came is not an answer as HTTP or FastCGI has it. |
-| `status` | It answered with a status for which `retry` asks the next one. |
-| `cut` | The answer broke off in the middle, so the visitor may have got only a part. |
+| `unreachable` | Nothing accepts connections at the address, or the connection took too long. |
+| `timeout` | No response within `timeout answer`. |
+| `closed` | The connection was closed without a response. |
+| `invalid` | The response does not conform to HTTP or FastCGI. |
+| `status` | The response had a status for which `retry` asks the next server. |
+| `cut` | The response ended early, so the client may have received only a part of it. |
 
-The log has a line for each of them, with the address that was asked and what to do. Numbers that count go on through a
-[change of the configuration](running.md), and begin at 0 when another process takes over.
+The error log contains a line for each of these cases, with the address of the server and the correction. Counters are retained when the
+[configuration changes](running.md). They start at 0 when a new process takes over.
 
-## The short form
+## Short form
 
-`metrics short` gives the seven numbers of nginx's `stub_status`, in the same words, for the programs that read those:
+`metrics short` provides seven values in the format of nginx's `stub_status`, for monitoring programs that expect it:
 
 ```text
 Active connections: 291
@@ -166,19 +176,19 @@ server accepts handled requests
 Reading: 0 Writing: 4 Waiting: 287
 ```
 
-`Reading` is always 0: a visitor whose request has not come completely counts as waiting.
+`Reading` is always 0, because a request whose header is incomplete counts as waiting.
 
-## All lines
+## Directives
 
-| Line | What it does |
+| Line | Effect |
 | --- | --- |
-| `metrics` | Answers with all numbers, for Prometheus. |
-| `metrics short` | Answers with the seven that nginx has. |
+| `metrics` | Responds with all metrics in the format of Prometheus. |
+| `metrics short` | Responds with the seven values of `stub_status`. |
 
 ## Coming from nginx
 
-jetgate reads `stub_status`, and Angie's `prometheus` and `api`. As in nginx, everybody can read them there unless `allow` and `deny` say
-something else, and `jetgate check` tells you if that is so.
+jetgate reads `stub_status`, and `prometheus` and `api` of Angie. As in nginx, every client can read the values there unless `allow` and
+`deny` restrict the access, and `jetgate check` reports this.
 
-The names are those of jetgate, so dashboards and alerts for Angie need them in place of `angie_...`. `api` gives JSON in Angie, and the
-same text as `metrics` here: the Angie Console Light does not work with it.
+The metrics have the names on this page, so dashboards and alerts that use the `angie_...` names have to be adapted. `api` responds with
+the same text as `metrics` and not with JSON, so the Angie Console Light cannot be used.
