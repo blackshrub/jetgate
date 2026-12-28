@@ -27,6 +27,7 @@ use cache::{Fill, Stale, Stored};
 use compress::{Codings, Then};
 use config::model::{App, Fits, Hosts, IN_MEMORY, NewPath, Settings, Target, To};
 use firewall::engine::{self, Inspection, Verdict};
+use messages::Frames;
 use std::{
     borrow::Cow,
     future::{Future, poll_fn},
@@ -56,6 +57,7 @@ mod replace;
 mod script;
 mod shrink;
 mod upload;
+mod websocket;
 use ahead::{Room, Taker};
 use beside::Aside;
 pub use cached::Made;
@@ -66,6 +68,7 @@ use script::Records;
 pub use script::{Param, params};
 use shrink::{codings_for, send_smaller, tell_forms};
 use upload::{Filed, Framing, Hold, Kept, MOST_HELD, hold_body, send_body};
+use websocket::Reading;
 
 /// The head of an answer may be this long.
 const ANSWER_HEAD: usize = 64 * 1024;
@@ -114,6 +117,8 @@ pub struct Plan<'s> {
     records: records::Target,
     /// The rules have refused it, so nobody asks them again.
     is_judged: bool,
+    /// What has come of it, once they are done.
+    verdict: Option<numbers::Verdict>,
     /// Takes the answer into the store.
     fill: Option<Fill>,
     /// The page that is renewed. The application may say that it is still right.
@@ -179,6 +184,7 @@ impl<'s> Plan<'s> {
             inspection: None,
             records: records::Target::default(),
             is_judged: false,
+            verdict: None,
             fill: None,
             old: None,
             asks_page: false,
@@ -448,6 +454,17 @@ impl<'s> Plan<'s> {
         if passes { second } else { verdict }
     }
 
+    /// Has the rules end their work, and writes down what they have found.
+    fn conclude(&mut self) -> Option<numbers::Verdict> {
+        if let Some((number, mut t)) = self.inspection.take() {
+            let setup = self.known.setup;
+            self.verdict = Some(conclude(setup, number, &mut t, &self.known, self.is_judged, ""));
+            records::write(setup, &setup.firewall(number).0.program, &t, &self.known, self.records);
+            setup.inspections.borrow_mut().push(t);
+        }
+        self.verdict
+    }
+
     /// Whether new rules on trial judge this request.
     fn is_on_trial(&self) -> bool {
         self.inspection.as_ref().is_some_and(|(number, _)| self.known.setup.trial(*number).is_some())
@@ -462,6 +479,19 @@ impl<'s> Plan<'s> {
             Verdict::Drop => Some(Next::Drop),
         }
     }
+}
+
+/// Writes into the log what the firewall has found. Whoever bans clients by these lines has to know which of them stand for something that
+/// was turned away.
+fn say_found(known: &Known, is_refused: bool, what: &[u8]) {
+    let word = if is_refused { "refused" } else { "noticed" };
+    let mut line = format!("firewall: client {} {word} at", known.client.ip()).into_bytes();
+    known.write_place(&mut line);
+    line.push(b':');
+    line.extend_from_slice(what);
+    let mut place = Vec::new();
+    let about = [&known.about(&mut place)[..], &[("firewall", word.as_bytes())]].concat();
+    say::write(Level::Warning, &String::from_utf8_lossy(&line), &about);
 }
 
 /// Writes a request as the application gets it, up to the lines about its body.
@@ -692,12 +722,7 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
         result = client.flush().await;
     }
     let counting = plan.counting.take().map(|counting| (counting.time(), counting));
-    let mut verdict = None;
-    if let Some((number, mut t)) = plan.inspection.take() {
-        verdict = Some(conclude(setup, number, &mut t, &plan.known, plan.is_judged, ""));
-        records::write(setup, &setup.firewall(number).0.program, &t, &plan.known, plan.records);
-        setup.inspections.borrow_mut().push(t);
-    }
+    let verdict = plan.conclude();
     if has_logs || counting.is_some() {
         note_end(client, &mut plan.known, result.is_ok());
     }
@@ -987,27 +1012,14 @@ fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_
     let (firewall, watch) = setup.firewall(number);
     firewall.finish(&mut watch.borrow_mut(), t);
     let has_found = !t.events().is_empty() || t.refused().is_some();
-    if has_found {
-        // Whoever bans clients by these lines has to know which of them stand for a request that was turned away.
-        let word = if is_judged { "refused" } else { "noticed" };
-        let mut start = format!("firewall: client {} {word} at", known.client.ip()).into_bytes();
-        known.write_place(&mut start);
-        start.push(b':');
-        let mut log = Vec::new();
-        for e in t.events() {
-            log.extend_from_slice(&start);
-            t.write_event(&firewall.program, e, &mut log);
-            log.extend_from_slice(note.as_bytes());
-            log.push(b'\n');
-        }
-        if let Some(reason) = t.refused() {
-            log.extend_from_slice(&start);
-            let _ = writeln!(log, " {reason}{note}");
-        }
-        let text = String::from_utf8_lossy(&log);
-        let mut place = Vec::new();
-        let about = [&known.about(&mut place)[..], &[("firewall", word.as_bytes())]].concat();
-        text.lines().for_each(|line| say::write(Level::Warning, line, &about));
+    for e in t.events() {
+        let mut found = Vec::new();
+        t.write_event(&firewall.program, e, &mut found);
+        found.extend_from_slice(note.as_bytes());
+        say_found(known, is_judged, &found);
+    }
+    if let Some(reason) = t.refused() {
+        say_found(known, is_judged, format!(" {reason}{note}").as_bytes());
     }
     match (is_judged, has_found) {
         (true, _) => numbers::Verdict::Refused,
@@ -1094,6 +1106,8 @@ struct Answer {
     body: Body,
     reusable: bool,
     upgrades: bool,
+    /// The rules read what the visitor says from now on.
+    reading: Option<Reading>,
     /// The rules want to see the body before anybody gets it.
     is_watched: bool,
     /// It comes from a script.
@@ -1231,6 +1245,11 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
             return Read::Stop(next, is_whole);
         }
     }
+    let rules = plan.inspection.as_ref().filter(|_| upgrades).map(|(number, _)| *number);
+    let Ok(reading) = Reading::of(&plan.known, rules, plan.upgrade.as_deref(), &r) else {
+        Fault::new(502, websocket::STRANGE, Reason::Invalid).log(&plan.known);
+        return Read::Stop(plan.failed(app, 502), false);
+    };
     if let Some(to) = r.header(b"x-accel-redirect") {
         plan.keep_nothing();
         let is_wanted = |h: &&http::Field| WITH_A_FILE.iter().any(|name| h.0.eq_ignore_ascii_case(name));
@@ -1253,7 +1272,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
             let speed = r.header(b"x-accel-limit-rate").and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
             let (used, body, reusable, learner) = (r.head_len, r.body, r.reusable, Learner::new(&plan.known, &r));
-            Read::Answer(Answer { sender, speed, used, body, reusable, upgrades, is_watched, records: None, ahead, learner })
+            Read::Answer(Answer { sender, speed, used, body, reusable, upgrades, reading, is_watched, records: None, ahead, learner })
         }
         Err(status) => {
             // Others ask for the page without the conditions of this visitor.
@@ -1904,7 +1923,7 @@ async fn deliver<'s>(
     mut part: Part,
 ) -> io::Result<Option<Next<'s>>> {
     let time = plan.settings().times.answer;
-    let Answer { speed, mut sender, body, reusable, upgrades, is_watched, records, ahead, learner, .. } = answer;
+    let Answer { speed, mut sender, body, reusable, upgrades, reading, is_watched, records, ahead, learner, .. } = answer;
     // The application may know better than the block.
     let speed = speed.unwrap_or(plan.settings().speed);
     client.pace(speed, plan.settings().speed_after);
@@ -1912,7 +1931,10 @@ async fn deliver<'s>(
         let head = sender.head.take().unwrap_or_else(Text::new);
         let own = &plan.settings().times;
         let times = (own.websocket.unwrap_or_else(|| time.max(SILENCE)), own.half_closed);
-        busy.unless_over(pin!(Reused::new(tunnel(client, head, part, &link, times)))).await?;
+        // This may go on for days, and the rules have seen all of the request.
+        plan.conclude();
+        let reading = reading.map(|reading| (reading, &plan.known));
+        busy.unless_over(pin!(Reused::new(tunnel(client, head, part, &link, times, reading)))).await?;
         return Ok(None);
     }
     let rest = match (records, body) {
@@ -2130,18 +2152,37 @@ fn broken<'s>(plan: &mut Plan<'s>, app: &'s App, error: &io::Error) -> Next<'s> 
 }
 
 /// Passes on everything in both directions until both sides are done, or nothing has come for too long. The second time counts once one
-/// side is done.
-async fn tunnel(client: &mut Client<'_>, head: Text, first: Part, link: &Socket, times: (Duration, Duration)) -> io::Result<()> {
-    match client {
-        Client::One(client) => {
+/// side is done. With `reading`, the rules read what the visitor says.
+async fn tunnel(
+    client: &mut Client<'_>,
+    head: Text,
+    first: Part,
+    link: &Socket,
+    times: (Duration, Duration),
+    reading: Option<(Reading, &Known<'_>)>,
+) -> io::Result<()> {
+    let mut frames = Frames::default();
+    if reading.is_some() {
+        frames.follow(&first);
+    }
+    match (client, reading) {
+        (Client::One(client), None) => {
             let held = client.start_tunnel(head, first).await?;
             link.send(held, false).await?;
             pump_both(&client.socket, link, times).await
         }
-        Client::Many(client) => {
+        (Client::One(client), Some((reading, known))) => {
+            let held = client.start_tunnel(head, first).await?;
+            Reused::new(websocket::pump((&client.socket, link), known, reading, held, frames, times)).await
+        }
+        (Client::Many(client), None) => {
             client.start_tunnel(head, first, times.0).await?;
             pump_both(*client, link, times).await
         }
-        Client::Nobody | Client::Aside(_) => Ok(()),
+        (Client::Many(client), Some((reading, known))) => {
+            client.start_tunnel(head, first, times.0).await?;
+            Reused::new(websocket::pump((*client, link), known, reading, Part::EMPTY, frames, times)).await
+        }
+        (Client::Nobody | Client::Aside(_), _) => Ok(()),
     }
 }

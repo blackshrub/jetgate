@@ -223,3 +223,91 @@ pub fn switcher() -> (Origin, Notes) {
 pub fn half_closed(origin: &Origin) -> String {
     format!("app http://{0}\ntimeout half-closed 600ms\n/ends {{ app http://{0}; timeout half-closed 1h }}", origin.address)
 }
+
+/// A frame of WebSocket as a visitor sends it, with this first byte: 0x81 is a whole text, 0x82 whole binary content.
+pub fn frame(first: u8, content: &[u8]) -> Vec<u8> {
+    let mask = [7, 99, 0, 250];
+    let mut frame = vec![first];
+    match content.len() {
+        length @ ..126 => frame.push(0x80 | length as u8),
+        length @ 126..65_536 => {
+            frame.push(0x80 | 126);
+            frame.extend((length as u16).to_be_bytes());
+        }
+        length => {
+            frame.push(0x80 | 127);
+            frame.extend((length as u64).to_be_bytes());
+        }
+    }
+    frame.extend(mask);
+    frame.extend(content.iter().zip(mask.iter().cycle()).map(|(byte, mask)| byte ^ mask));
+    frame
+}
+
+/// Reads a frame of WebSocket from either side: its first byte, and its content without the mask. Nothing at the end of the connection.
+pub fn next_frame(from: &mut impl Read) -> Option<(u8, Vec<u8>)> {
+    let mut head = [0; 2];
+    from.read_exact(&mut head).ok()?;
+    let length = match head[1] & 0x7f {
+        126 => {
+            let mut long = [0; 2];
+            from.read_exact(&mut long).ok()?;
+            usize::from(u16::from_be_bytes(long))
+        }
+        127 => {
+            let mut long = [0; 8];
+            from.read_exact(&mut long).ok()?;
+            u64::from_be_bytes(long) as usize
+        }
+        short => usize::from(short),
+    };
+    let mut mask = [0; 4];
+    if head[1] & 0x80 != 0 {
+        from.read_exact(&mut mask).ok()?;
+    }
+    let mut content = vec![0; length];
+    from.read_exact(&mut content).ok()?;
+    content.iter_mut().zip(mask.iter().cycle()).for_each(|(byte, mask)| *byte ^= mask);
+    Some((head[0], content))
+}
+
+/// How a test writes down a frame: its first byte, the number in a close frame, and the content, or its length if it is long.
+pub fn noted((first, content): &(u8, Vec<u8>)) -> String {
+    match content[..] {
+        [high, low, ref reason @ ..] if first & 15 == 8 => {
+            format!("{first:x} {} {}", u16::from_be_bytes([high, low]), reason.escape_ascii())
+        }
+        _ if content.len() > 200 => format!("{first:x} {} bytes", content.len()),
+        _ => format!("{first:x} {}", content.escape_ascii()),
+    }
+}
+
+/// An application that speaks WebSocket. It notes every frame that comes and says each message back. After `/packed` it packs messages,
+/// after `/strange` it has agreed on something that nobody knows, and after `/half` it has begun to say something and never ends it.
+pub fn talker() -> (Origin, Notes) {
+    let notes = Notes::default();
+    let own = notes.clone();
+    let origin = Origin::new(move |head, _, stream| {
+        let path = target(head);
+        let more = match path {
+            "/packed" => "Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits=15\r\n",
+            "/strange" => "Sec-WebSocket-Extensions: x-own\r\n",
+            _ => "",
+        };
+        let head = format!("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\n{more}\r\n");
+        let start = if path == "/half" { &b"\x81\x0ahello"[..] } else { b"\x81\x02HI" };
+        stream.write_all(&[head.as_bytes(), start].concat()).unwrap();
+        let mut from = BufReader::new(stream.try_clone().unwrap());
+        while let Some(frame) = next_frame(&mut from) {
+            own.add(&format!("{path} {}", noted(&frame)));
+            if let (first, content @ [_, ..]) = (frame.0, &frame.1[..])
+                && first & 15 < 8
+                && content.len() < 126
+            {
+                let _ = stream.write_all(&[&[first, content.len() as u8], content].concat());
+            }
+        }
+        own.add(&format!("{path} is over"));
+    });
+    (origin, notes)
+}

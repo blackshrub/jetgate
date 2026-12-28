@@ -44,8 +44,9 @@ Linux container or in a virtual machine.
 
 ## Firewall
 
-- The rules check requests. They check [responses](firewall.md#responses) only where a line enables this.
-- The content of WebSocket connections, gRPC messages and TCP services is not checked.
+- The rules check requests. They check [responses](firewall.md#responses) and [WebSocket messages](firewall.md#websocket-messages) only where
+  a line enables this.
+- The content of gRPC messages and TCP services is not checked.
 - [Limitations](firewall.md#limitations) lists the differences from ModSecurity.
 
 ## Assurance

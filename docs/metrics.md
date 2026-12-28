@@ -105,6 +105,7 @@ groups:
 | `jetgate_cache_limit_bytes` | gauge | `cache` | Memory that a cache may use. |
 | `jetgate_cache_pages` | gauge | `cache` | Responses in a cache. |
 | `jetgate_firewall_requests_total` | counter | `site`, `verdict` | Requests inspected by the firewall, by verdict. |
+| `jetgate_firewall_messages_total` | counter | `site`, `verdict` | WebSocket messages inspected by the firewall, by verdict. |
 | `jetgate_rules_info` | gauge | `version`, `state` | Versions of the OWASP rules: the one in use and, during a trial, the new one. |
 | `jetgate_rules_trial_refusals` | gauge | | Requests that only the rules on trial would have refused, since the trial began. |
 | `jetgate_rules_asked_timestamp_seconds` | gauge | | Time of the last query for newer OWASP rules, in seconds since 1970. |

@@ -115,6 +115,8 @@ pub struct OfSite {
     /// What has come of looking into a cache, by its name.
     cached: Vec<((String, &'static str), u64)>,
     verdicts: [u64; VERDICTS.len()],
+    /// The same for messages that came over WebSocket.
+    messages: [u64; VERDICTS.len()],
 }
 
 impl OfSite {
@@ -126,6 +128,11 @@ impl OfSite {
         self.sent += other.sent;
         join(&mut self.cached, &other.cached);
         self.verdicts.iter_mut().zip(other.verdicts).for_each(|(own, more)| *own += more);
+        self.messages.iter_mut().zip(other.messages).for_each(|(own, more)| *own += more);
+    }
+
+    pub fn add_message(&mut self, verdict: Verdict) {
+        self.messages[verdict as usize] += 1;
     }
 
     fn answered(&self) -> u64 {
@@ -596,7 +603,7 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 48] = [
+const NUMBERS: [Number; 49] = [
     ("jetgate_info", GAUGE, "Version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
     ("jetgate_workers", GAUGE, "Worker threads that serve requests.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
@@ -666,6 +673,12 @@ const NUMBERS: [Number; 48] = [
     ("jetgate_firewall_requests_total", COUNTER, "Requests inspected by the firewall, by verdict.", |page, sum| {
         for (site, own) in sum.sites.iter().filter(|_| !sum.live.config.rules.is_empty()) {
             let all = VERDICTS.iter().zip(own.verdicts);
+            all.for_each(|(verdict, number)| page.line(&[("site", site), ("verdict", verdict)], number));
+        }
+    }),
+    ("jetgate_firewall_messages_total", COUNTER, "WebSocket messages inspected by the firewall, by verdict.", |page, sum| {
+        for (site, own) in sum.sites.iter().filter(|(_, own)| own.messages != [0; VERDICTS.len()]) {
+            let all = VERDICTS.iter().zip(own.messages);
             all.for_each(|(verdict, number)| page.line(&[("site", site), ("verdict", verdict)], number));
         }
     }),

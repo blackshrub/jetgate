@@ -89,13 +89,22 @@ fn cases() -> Vec<Case> {
         send("form of 10 KB", post("application/x-www-form-urlencoded", long)),
         get("SQL injection", "/1k?id=#%27%20UNION%20SELECT%20username,password%20FROM%20users--%20-", small.clone()),
         get("script injection", "/1k?q=#%3Cscript%3Ealert(document.cookie)%3C/script%3E", small),
+        // One that comes over a WebSocket connection.
+        Case {
+            name: "message in a chat",
+            method: "",
+            target: "/chat?room=7".into(),
+            headers: browser(&[("Upgrade", "websocket"), ("Sec-WebSocket-Version", "13"), ("Cookie", COOKIE)]),
+            body: "{\"type\":\"message\",\"id\":#,\"text\":\"Selamat pagi, apakah barangnya masih ada? Saya mau ambil 2.\"}".into(),
+        },
     ]
 }
 
 fn run(f: &Firewall, w: &mut Worker, t: &mut Inspection, c: &Case) -> Verdict {
     let headers: Vec<(&[u8], &[u8])> = c.headers.iter().map(|(k, v)| (k.as_bytes(), v.as_bytes())).collect();
+    let is_message = c.method.is_empty();
     let head = Request {
-        method: c.method.as_bytes(),
+        method: if is_message { b"GET" } else { c.method.as_bytes() },
         target: c.target.as_bytes(),
         protocol: b"HTTP/1.1",
         headers: &headers,
@@ -103,8 +112,13 @@ fn run(f: &Firewall, w: &mut Worker, t: &mut Inspection, c: &Case) -> Verdict {
         server: "203.0.113.1:443".parse().unwrap(),
         watch: false,
         knows_kind: false,
-        is_counted: false,
+        is_counted: is_message,
     };
+    if is_message {
+        let verdict = f.message(w, t, &head, c.body.as_bytes());
+        f.finish(w, t);
+        return verdict;
+    }
     let mut verdict = f.request_head(w, t, &head);
     if verdict == Verdict::Pass {
         verdict = f.request_body(w, t, c.body.as_bytes());

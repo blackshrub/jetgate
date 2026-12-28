@@ -761,6 +761,17 @@ pub struct CacheStore {
     pub idle: Duration,
 }
 
+/// What the rules do with the messages of WebSocket connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Messages {
+    #[default]
+    Unread,
+    /// They read texts, and binary messages end the connection.
+    Texts,
+    /// Binary messages pass too. The rules read those that are texts.
+    All,
+}
+
 /// Everything that holds for a block, also what it has from the site and from those around it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -820,6 +831,8 @@ pub struct Settings {
     pub rule_log: Option<usize>,
     /// Whether the rules read the answers as well. Nothing: as their files say.
     pub rule_responses: Option<bool>,
+    /// Whether they read what visitors send over WebSocket.
+    pub rule_messages: Messages,
     /// Who is believed about the address of a visitor when a header says it, and that header.
     pub trust: Vec<Net>,
     pub trust_header: Option<String>,
@@ -1321,6 +1334,7 @@ impl Default for Settings {
             watch: false,
             rule_log: None,
             rule_responses: None,
+            rule_messages: Messages::Unread,
             trust: Vec::new(),
             trust_header: None,
             trust_front: Vec::new(),

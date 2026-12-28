@@ -2493,9 +2493,18 @@ impl Loader {
             [what, word] if what.text == "responses" && matches!(&*word.text, "on" | "off") => {
                 settings.rule_responses = Some(word.text == "on");
             }
+            [what, word] if what.text == "websocket" && matches!(&*word.text, "on" | "off") => {
+                settings.rule_messages = if word.text == "on" { Messages::Texts } else { Messages::Unread };
+            }
+            [what, word, more] if what.text == "websocket" && word.text == "on" && more.text == "binary" => {
+                settings.rule_messages = Messages::All;
+            }
             words => {
                 let (text, new) = match words.first() {
                     Some(what) if what.text == "log" => ("\"rules log\" needs one file, or off", "rules log /var/log/jetgate/firewall.log"),
+                    Some(what) if what.text == "websocket" => {
+                        ("\"rules websocket\" needs on or off. After on, only the word binary may follow", "rules websocket on")
+                    }
                     _ => ("\"rules responses\" needs on or off, and nothing more", "rules responses on"),
                 };
                 self.wrong(line.at(), text, Fix::Line(new.to_owned()));
@@ -2699,7 +2708,7 @@ impl Loader {
                 let text = "\"rules update\" holds for the whole server, so it does not belong to one site";
                 self.wrong(line.at(), text, Fix::Do("Move this line out of the block, to the beginning of the file.".to_owned()));
             }
-            "rules" if first.is_some_and(|word| matches!(&*word.text, "log" | "responses") && !word.quoted) => {
+            "rules" if first.is_some_and(|word| matches!(&*word.text, "log" | "responses" | "websocket") && !word.quoted) => {
                 self.about_rules(line, settings);
             }
             "rules" if is_off => settings.rules = None,
@@ -4279,6 +4288,21 @@ mod tests {
         assert_eq!(config.rule_logs, [PathBuf::from("a.log"), PathBuf::from("b.log")]);
         let logs: Vec<_> = config.sites.iter().map(|site| site.area.settings.rule_log).collect();
         assert_eq!(logs, [Some(0), Some(1), Some(1)]);
+    }
+
+    #[test]
+    fn messages_are_read_where_a_line_says_so() {
+        for (text, expected) in [
+            ("", Messages::Unread),
+            ("rules websocket on", Messages::Texts),
+            ("rules websocket on binary", Messages::All),
+            ("rules websocket on; rules websocket off", Messages::Unread),
+        ] {
+            let config = good(&format!("rules websocket off\na.test {{ files /a; {text} }}\n"));
+            assert_eq!(config.sites[0].area.settings.rule_messages, expected, "{text}");
+            // The rules are the same ones, whether they read messages or not.
+            assert_eq!(config.rules.len(), 1);
+        }
     }
 
     #[test]

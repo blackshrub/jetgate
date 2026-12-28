@@ -16,6 +16,7 @@ countries = { path = "../countries" }
 fastcgi = { path = "../fastcgi" }
 firewall = { path = "../firewall" }
 grpcweb = { path = "../grpcweb" }
+messages = { path = "../messages" }
 io-uring = "0.7.17"
 libc = "0.2"
 passwords = { path = "../passwords" }

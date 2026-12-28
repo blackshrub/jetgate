@@ -6,6 +6,9 @@ use super::Result;
 const GROWTH: usize = 8;
 const LEAST: usize = 1 << 16;
 
+pub const TOO_DEEP: &str = "JSON: nested too deep";
+pub const TOO_LONG: &str = "JSON: the names are too long for a body of this size";
+
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
@@ -33,7 +36,7 @@ pub fn parse<'a>(s: &'a [u8], depth: usize, each: &'a mut Each<'a>) -> Result {
 
 /// Takes `size` from what is left.
 fn charge(left: &mut usize, size: usize) -> Result {
-    *left = left.checked_sub(size).ok_or("JSON: the names are too long for a body of this size")?;
+    *left = left.checked_sub(size).ok_or(TOO_LONG)?;
     Ok(())
 }
 
@@ -62,11 +65,11 @@ impl Parser<'_> {
         match self.s.get(self.i) {
             Some(b'{') => {
                 self.i += 1;
-                self.object(depth.checked_sub(1).ok_or("JSON: nested too deep")?)
+                self.object(depth.checked_sub(1).ok_or(TOO_DEEP)?)
             }
             Some(b'[') => {
                 self.i += 1;
-                self.array(depth.checked_sub(1).ok_or("JSON: nested too deep")?)
+                self.array(depth.checked_sub(1).ok_or(TOO_DEEP)?)
             }
             Some(b'"') => {
                 self.string()?;

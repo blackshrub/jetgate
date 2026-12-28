@@ -472,6 +472,26 @@ fn websockets_open_over_http2() {
 }
 
 #[test]
+fn messages_over_http2_pass_the_firewall_first() {
+    let (origin, notes) = common::origin::talker();
+    let server = Server::answering(&format!("rules websocket on\napp http://{}", origin.address), Some(RULES));
+    let mut client = Client::new(&server);
+    let mut fields = vec![(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "http"), (":authority", "example.org")];
+    fields.extend([(":path", "/chat"), ("sec-websocket-version", "13")]);
+    let stream = client.start(&fields, false);
+    client.data(stream, &common::origin::frame(0x81, b"hello"), false);
+    client.until(|client| client.answers[&stream].body == b"\x81\x02HI\x81\x05hello");
+    client.data(stream, &common::origin::frame(0x81, b"{\"text\":\"an attack\"}"), false);
+    let answer = client.answer(stream);
+    assert!(answer.body.ends_with(b"\x81\x05hello\x88\x11\x03\xf0message refused"), "{}", answer.body.escape_ascii());
+    notes.wait("/chat 88 1008 message refused");
+    notes.wait("/chat is over");
+    // The connection itself goes on.
+    let other = client.get("/bytes/20");
+    assert_eq!(client.answer(other).status(), "502");
+}
+
+#[test]
 fn a_tunnel_over_http2_ends_soon_when_only_one_side_is_done() {
     for has_ring in [true, false] {
         let (origin, notes) = common::origin::switcher();

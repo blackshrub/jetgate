@@ -150,7 +150,7 @@ All functions are part of the one program and need no additional module.
 | Area | Functions |
 | --- | --- |
 | [Load balancing](docs/applications.md) | Weights, active health checks, retries on another server, connection limits with a request queue, sticky sessions, servers taken out of a group without a reload |
-| [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, updated automatically, own rules and exclusions in SecRule, the language of the rule set, detection mode |
+| [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, updated automatically, own rules and exclusions in SecRule, the language of the rule set, detection mode, [WebSocket messages](docs/firewall.md#websocket-messages) |
 | [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, quantum-safe key exchange (X25519MLKEM768) |
 | [Response cache](docs/cache.md) | One request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
 | [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, names and passwords from a file, [One-Line Sign-On](docs/access.md#one-line-sign-on) with Keycloak, Entra ID, Google or any other OpenID Connect provider, JSON Web Tokens with the keys of the same providers, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |

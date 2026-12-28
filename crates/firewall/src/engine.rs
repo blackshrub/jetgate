@@ -2,7 +2,7 @@
 use crate::{
     audit::{self, Kind, Parts},
     bits::Bits,
-    body::{self, json, multipart, xml},
+    body::{self, json, message, multipart, xml},
     filter::{Filter, Known, Quick, Scratch, Views, What},
     fold::{Fold, looks_at_last_match},
     memo::Memo,
@@ -478,6 +478,22 @@ impl Firewall {
             t.keep_for_audit(b'C', seen);
         }
         t.join_request(&self.program, seen);
+        self.phase(w, t, 2)
+    }
+
+    /// Judges a message of a WebSocket connection. For the rules it is the body of `r`, the request that has opened the connection. They have
+    /// let the head of that request through before, so what they find in it again is not told a second time.
+    pub fn message(&self, w: &mut Worker, t: &mut Inspection, r: &Request, content: &[u8]) -> Verdict {
+        let verdict = self.request_head(w, t, r);
+        if verdict != Verdict::Pass || t.mode == Mode::Off {
+            return verdict;
+        }
+        t.events.clear();
+        t.quiet.clear();
+        t.add(&self.program, Var::InboundDataError, b"", b"0");
+        t.read_message(&self.program, content);
+        t.keep_for_audit(b'C', content);
+        t.join_request(&self.program, content);
         self.phase(w, t, 2)
     }
 
@@ -1175,6 +1191,14 @@ impl Inspection {
             None => None,
         };
         if let Some(e) = error {
+            self.complain(e);
+        }
+    }
+
+    /// The length stays 0. The rules take a body with a length for one that came over HTTP, which has to say of what type it is.
+    fn read_message(&mut self, p: &Program, content: &[u8]) {
+        let depth = p.settings.json_depth;
+        if let Err(e) = message::parse(content, depth, &mut |name, value| self.add_argument(p, Source::BODY, name, value)) {
             self.complain(e);
         }
     }

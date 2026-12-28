@@ -458,6 +458,28 @@ fn websockets_open_over_http3() {
 }
 
 #[test]
+fn messages_over_http3_pass_the_firewall_first() {
+    let (origin, notes) = common::origin::talker();
+    let server = two_sites(
+        &format!("rules websocket on\nrules own.conf\napp http://{}", origin.address),
+        "respond 200",
+        &[("own.conf", RULES)],
+        true,
+    );
+    let mut client = Client::new(&server);
+    let mut fields = vec![(":method", "CONNECT"), (":protocol", "websocket"), (":scheme", "https"), (":authority", "site.test")];
+    fields.extend([(":path", "/chat"), ("sec-websocket-version", "13")]);
+    let stream = client.start(&fields, false);
+    client.data(stream, &common::origin::frame(0x81, b"hello"), false);
+    client.until(|client| client.answers[&stream].body == b"\x81\x02HI\x81\x05hello");
+    client.data(stream, &common::origin::frame(0x81, b"{\"text\":\"an attack\"}"), false);
+    let answer = client.answer(stream);
+    assert!(answer.body.ends_with(b"\x81\x05hello\x88\x11\x03\xf0message refused"), "{}", answer.body.escape_ascii());
+    notes.wait("/chat 88 1008 message refused");
+    notes.wait("/chat is over");
+}
+
+#[test]
 fn a_tunnel_over_http3_ends_soon_when_only_one_side_is_done() {
     for has_ring in [true, false] {
         let (origin, notes) = common::origin::switcher();

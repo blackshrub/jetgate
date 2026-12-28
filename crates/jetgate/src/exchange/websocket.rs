@@ -1,0 +1,347 @@
+//! The messages that a visitor sends over WebSocket. The rules read each of them before the application gets it.
+use super::{DISAGREED, Known, conclude, say_found};
+use crate::{
+    http, numbers,
+    part::{Part, Text},
+    records,
+    runtime::here,
+    socket::{End, Socket, pump_both},
+    spool::Weight,
+};
+use config::model::Messages as Wanted;
+use firewall::{
+    engine::{self, Inspection, Verdict},
+    program::Mode,
+};
+use messages::{Frames, Kind, Message, Messages, Packed, Wrong};
+use std::{
+    cell::{Cell, RefCell},
+    hash::{BuildHasher, RandomState},
+    io::{self, ErrorKind},
+    mem,
+    sync::atomic::Ordering,
+    time::Duration,
+};
+
+const REFUSED: Wrong = Wrong { code: 1008, reason: "message refused" };
+const BINARY: Wrong = Wrong { code: 1003, reason: "binary messages are not accepted" };
+const TOO_LONG: Wrong = Wrong { code: 1009, reason: "message too long" };
+const TOO_MANY: Wrong = Wrong { code: 1013, reason: "try again later" };
+/// So long a visitor has to hear why the connection ends.
+const GOODBYE: Duration = Duration::from_secs(2);
+/// So much of a message may always wait, however much others have waiting.
+const LITTLE: usize = 16 * 1024;
+
+/// Ends each line in the log.
+const NOTE: &str = " (WebSocket message)";
+const LONGER: &str = ". SecRequestBodyNoFilesLimit in a rule file permits longer ones";
+/// What is wrong with an application whose messages the rules cannot read.
+pub const STRANGE: &str =
+    "the application has agreed on an extension of WebSocket that the rules cannot read. They know permessage-deflate";
+
+/// Whether a field `Upgrade` names WebSocket. Applications differ in how closely they look at it.
+fn is_websocket(names: Option<&[u8]>) -> bool {
+    names.is_some_and(|names| names.windows(9).any(|name| name.eq_ignore_ascii_case(b"websocket")))
+}
+
+/// What the rules have to know about a connection before they read its messages.
+pub struct Reading {
+    /// The number of the rules.
+    number: usize,
+    packed: Option<Packed>,
+}
+
+impl Reading {
+    /// Nothing if nobody wants the rules to read what comes over this connection. Err: the application has agreed on something that they
+    /// cannot read.
+    pub fn of(known: &Known, rules: Option<usize>, asked: Option<&[u8]>, r: &http::Response) -> Result<Option<Self>, ()> {
+        let settings = &known.area.settings;
+        let Some(number) = rules.filter(|_| settings.rule_messages != Wanted::Unread) else { return Ok(None) };
+        let mode = known.setup.firewall(number).0.program.settings.mode;
+        if mode == Mode::Off || !is_websocket(asked) && !is_websocket(r.upgrade) {
+            return Ok(None);
+        }
+        let extensions = r.headers.iter().filter(|(name, _)| name.eq_ignore_ascii_case(b"sec-websocket-extensions"));
+        match messages::agreed(extensions.map(|(_, value)| *value)) {
+            Ok(packed) => Ok(Some(Self { number, packed })),
+            Err(()) if settings.watch || mode != Mode::On => {
+                say_found(known, false, format!(" {STRANGE}").as_bytes());
+                Ok(None)
+            }
+            Err(()) => Err(()),
+        }
+    }
+}
+
+/// The visitor's end of a connection, as the application sees it: only messages come out of it that the rules have let through.
+struct Guarded<'a, 's, E> {
+    visitor: &'a E,
+    known: &'a Known<'s>,
+    /// The number of the rules that read the messages.
+    rules: Cell<usize>,
+    /// They only write down what they find, and hold nothing back.
+    only_watches: bool,
+    /// A message may be this long.
+    most: usize,
+    messages: RefCell<Messages>,
+    /// What has come before the application had agreed.
+    early: Cell<Part>,
+    /// The start of a message whose end has not come yet.
+    waiting: RefCell<Vec<u8>>,
+    /// Counts it as it is, and once more as the rules will read it.
+    weight: Weight,
+    /// Where the application is in its own frames, and whether something of it is just on its way.
+    frames: Cell<Frames>,
+    is_passing: Cell<bool>,
+    /// Why nothing more may come from the visitor.
+    end: Cell<Option<Wrong>>,
+}
+
+/// Passes on everything in both directions, as `pump_both` does, but has the rules read what the visitor says. `early` has come from the
+/// visitor already, and `frames` has seen what the application has sent.
+pub async fn pump<E: End>(
+    (visitor, app): (&E, &Socket),
+    known: &Known<'_>,
+    reading: Reading,
+    early: Part,
+    frames: Frames,
+    times: (Duration, Duration),
+) -> io::Result<()> {
+    let guarded = Guarded::new(visitor, known, &reading, early, frames);
+    let result = pump_both(&guarded, app, times).await;
+    match guarded.end.get().filter(|_| !guarded.only_watches) {
+        Some(wrong) => guarded.part(wrong, app).await,
+        None => result,
+    }
+}
+
+impl<'a, 's, E: End> Guarded<'a, 's, E> {
+    fn new(visitor: &'a E, known: &'a Known<'s>, reading: &Reading, early: Part, frames: Frames) -> Self {
+        let settings = &known.setup.firewall(reading.number).0.program.settings;
+        let most = settings.request_limit_without_files;
+        Self {
+            visitor,
+            known,
+            rules: Cell::new(reading.number),
+            only_watches: known.area.settings.watch || settings.mode != Mode::On,
+            most,
+            // One byte more shows that a message is longer.
+            messages: RefCell::new(Messages::of_client(reading.packed, most.saturating_add(1))),
+            early: Cell::new(early),
+            waiting: RefCell::default(),
+            weight: Weight::default(),
+            frames: Cell::new(frames),
+            is_passing: Cell::new(false),
+            end: Cell::new(None),
+        }
+    }
+
+    /// Tells both sides why the connection ends.
+    async fn part(&self, wrong: Wrong, app: &Socket) -> io::Result<()> {
+        here().limit(GOODBYE);
+        if self.frames.get().is_between() && !self.is_passing.get() {
+            let mut frame = Vec::new();
+            messages::close(wrong, None, &mut frame);
+            self.visitor.pass(Text::from(frame).into()).await?;
+        }
+        let may_say_more = self.visitor.close().await?;
+        let mut frame = Vec::new();
+        messages::close(wrong, Some((RandomState::new().hash_one(0) as u32).to_ne_bytes()), &mut frame);
+        // The application learns it from the end of the connection too.
+        if app.send(Text::from(frame).into(), false).await.is_ok() {
+            let _ = End::close(app).await;
+        }
+        // What is still on its way would have the kernel take back what the visitor has not read yet.
+        while may_say_more && !self.visitor.next().await?.is_empty() {}
+        Ok(())
+    }
+
+    /// Has the rules read what has come. Gives back what may go on now. The rest waits for the end of its message, or goes nowhere any more.
+    fn read(&self, part: Part) -> Part {
+        if self.end.get().is_some() {
+            return part;
+        }
+        let next = self.messages.borrow_mut().read(&part, &mut |message| match self.judge(message) {
+            Ok(()) => true,
+            Err(wrong) => {
+                self.end.set(Some(wrong));
+                false
+            }
+        });
+        if let Some(wrong) = next.wrong
+            && self.end.replace(Some(wrong)).is_none()
+        {
+            self.note(wrong.reason, "");
+        }
+        let mut waiting = self.waiting.borrow_mut();
+        let before = waiting.len();
+        let goes = if self.only_watches || before == 0 && next.may_go == part.len() {
+            part
+        } else {
+            let (mut goes, rest) = part.split(next.may_go.saturating_sub(before));
+            if next.may_go > 0 && before > 0 {
+                waiting.extend_from_slice(&goes);
+                goes = Text::from(mem::take(&mut *waiting)).into();
+            }
+            waiting.extend_from_slice(&rest);
+            goes
+        };
+        let kept = self.messages.borrow().kept();
+        self.weight.take(self.weight.get());
+        self.weight.add(waiting.len() + kept);
+        if self.end.get().is_none() {
+            // The heads of its frames come on top. Nobody needs the end of a message that is longer.
+            let is_long = kept > self.most || waiting.len() > self.most.saturating_add(self.most / 4).saturating_add(LITTLE);
+            if is_long || self.weight.get() > LITTLE && Weight::is_too_much() {
+                let wrong = if is_long { TOO_LONG } else { TOO_MANY };
+                self.end.set(Some(wrong));
+                self.note(wrong.reason, if is_long { LONGER } else { "" });
+            }
+        }
+        if self.end.get().is_some() {
+            // Whoever only watches lets the rest pass unread.
+            *self.messages.borrow_mut() = Messages::of_client(None, 0);
+            self.weight.take(self.weight.get());
+        }
+        goes
+    }
+
+    /// Whether a message may go on.
+    fn judge(&self, message: Message<'_>) -> Result<(), Wrong> {
+        let is_binary = message.kind == Kind::Binary;
+        let wrong = if is_binary && self.known.area.settings.rule_messages != Wanted::All {
+            Some((BINARY, ". If the application needs them, write: rules websocket on binary"))
+        } else if message.content.len() > self.most {
+            Some((TOO_LONG, LONGER))
+        } else {
+            None
+        };
+        if let Some((wrong, hint)) = wrong {
+            self.note(wrong.reason, hint);
+            return if self.only_watches { Ok(()) } else { Err(wrong) };
+        }
+        if is_binary && !is_text(message.content) {
+            self.count(numbers::Verdict::Passed);
+            return Ok(());
+        }
+        let number = self.rules.get();
+        let (mut is_fine, mut t) = self.ask(number, message.content);
+        if !is_fine && let Some((note, before)) = self.known.setup.trial(number) {
+            // New rules are on trial: what the ones before let pass goes on, and they read the rest of the connection.
+            let (was_fine, mut other) = self.ask(before, message.content);
+            if was_fine {
+                mem::swap(&mut t, &mut other);
+                self.write_down(number, other, false, &format!("{NOTE}{note}"));
+                DISAGREED.fetch_add(1, Ordering::Relaxed);
+                self.rules.set(before);
+                is_fine = true;
+            } else {
+                self.known.setup.inspections.borrow_mut().push(other);
+            }
+        }
+        self.count(self.write_down(self.rules.get(), t, !is_fine, NOTE));
+        if is_fine { Ok(()) } else { Err(REFUSED) }
+    }
+
+    /// Whether these rules let a message pass, and what they have seen.
+    fn ask(&self, number: usize, content: &[u8]) -> (bool, Box<Inspection>) {
+        let (known, setup) = (self.known, self.known.setup);
+        let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
+        let mut fields = http::Fields::new();
+        let Some(r) = http::request_again(&known.head, &mut fields) else { return (false, t) };
+        let request = engine::Request {
+            method: r.method,
+            target: r.target,
+            protocol: r.version,
+            headers: r.headers,
+            client: known.client,
+            server: known.visitor.server,
+            watch: self.only_watches,
+            knows_kind: false,
+            // It was counted when the connection began.
+            is_counted: true,
+        };
+        let (firewall, watch) = setup.firewall(number);
+        let verdict = firewall.message(&mut watch.borrow_mut(), &mut t, &request, content);
+        (verdict == Verdict::Pass, t)
+    }
+
+    /// Writes down what the rules have found in a message.
+    fn write_down(&self, number: usize, mut t: Box<Inspection>, is_refused: bool, note: &str) -> numbers::Verdict {
+        let (known, setup) = (self.known, self.known.setup);
+        let verdict = conclude(setup, number, &mut t, known, is_refused, note);
+        records::write(setup, &setup.firewall(number).0.program, &t, known, setup.records(number, &known.area.settings));
+        setup.inspections.borrow_mut().push(t);
+        verdict
+    }
+
+    /// Writes into the log why a message may not go on, if it was no rule that said so.
+    fn note(&self, reason: &str, hint: &str) {
+        self.count(if self.only_watches { numbers::Verdict::Noticed } else { numbers::Verdict::Refused });
+        say_found(self.known, !self.only_watches, format!(" {reason}{NOTE}{hint}").as_bytes());
+    }
+
+    fn count(&self, verdict: numbers::Verdict) {
+        self.known.setup.numbers(self.known.site).into_iter().for_each(|site| site.borrow_mut().add_message(verdict));
+    }
+}
+
+impl<E: End> End for Guarded<'_, '_, E> {
+    async fn next(&self) -> io::Result<Part> {
+        loop {
+            if self.end.get().is_some() && !self.only_watches {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            let early = self.early.replace(Part::EMPTY);
+            let part = if early.is_empty() { self.visitor.next().await? } else { early };
+            // Nobody gets a message without its end.
+            if part.is_empty() {
+                return Ok(part);
+            }
+            let part = self.read(part);
+            if !part.is_empty() {
+                return Ok(part);
+            }
+        }
+    }
+
+    async fn pass(&self, part: Part) -> io::Result<()> {
+        let mut frames = self.frames.get();
+        frames.follow(&part);
+        self.is_passing.set(true);
+        self.visitor.pass(part).await?;
+        self.is_passing.set(false);
+        self.frames.set(frames);
+        Ok(())
+    }
+
+    async fn close(&self) -> io::Result<bool> {
+        self.visitor.close().await
+    }
+
+    fn hurry(&self, time: Duration) {
+        self.visitor.hurry(time);
+    }
+}
+
+/// Whether a binary message is a text after all. Only then can the rules read it.
+fn is_text(content: &[u8]) -> bool {
+    let end = content.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1);
+    let is_sign = |byte: &u8| *byte < b' ' && !matches!(byte, b'\t' | b'\n' | b'\r' | 0x1e);
+    !content[..end].iter().any(is_sign) && str::from_utf8(&content[..end]).is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn some_binary_messages_are_texts() {
+        for text in [&b""[..], b"hello", b"{\"a\": 1}\n", b"SEND\n\nhello\0", b"{}\x1e", "Selamat pagi \u{1f600}".as_bytes()] {
+            assert!(is_text(text), "{}", text.escape_ascii());
+        }
+        for other in [&b"\x0a\x05hello"[..], b"hello\xff", b"\0hello", b"\x82\xa1a\x01"] {
+            assert!(!is_text(other), "{}", other.escape_ascii());
+        }
+    }
+}

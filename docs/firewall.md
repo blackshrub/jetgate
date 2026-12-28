@@ -53,6 +53,31 @@ HTML pages and plain texts are checked, up to 512 KB of each. A longer page is d
 receives a page only after the check, so the line is best placed at paths that do not send their pages piece by piece. A rule file can set
 other limits with `SecResponseBodyLimit` and `SecResponseBodyMimeType`.
 
+### WebSocket messages
+
+A chat, a live table or a game keeps one connection open, and everything that a client enters arrives there as messages. One line has the
+rules check every message before the application receives it:
+
+```jetgate
+rules websocket on
+```
+
+- **Formats:** plain text and JSON, also inside the messages of Socket.IO, SignalR, SockJS and STOMP. A compressed message, or one that
+  arrives in several parts, is checked as a whole.
+- **Refusal:** the application does not receive the message, and the connection ends. Both sides learn the reason: the close code is 1008
+  with the text `message refused`. The log names the rule, and its line ends with `(WebSocket message)`.
+- **Binary messages:** they end the connection with the code 1003, because the rules read only texts. If the application needs them, write
+  `rules websocket on binary`. The rules then check every binary message that is a text, and all others pass without a check.
+- **Size:** a message may be as long as a body without files, 1 MB by default. A longer one ends the connection with the code 1009.
+  `SecRequestBodyNoFilesLimit` changes the limit for both.
+- **Custom rules:** a message is the body of the request that opened the connection. The values of a JSON document are in `ARGS` under their
+  names, for example `ARGS:json.text`, and a plain text is `ARGS:message`.
+- **Detection mode:** with `rules watch`, every message passes, and the log shows which ones would have been refused.
+- **Cost:** the check of a chat message takes about 0.01 ms of one processor core.
+
+Messages from the application to the client are not checked. The only extension of WebSocket that the rules can read is its compression,
+`permessage-deflate`. If the application and the client agree on another one, the client receives status 502.
+
 ## Rule set and paranoia level
 
 - **Version:** the Core Rule Set 4.32.0 is a part of the program. [Newer versions](#self-updating-protection) are installed automatically.

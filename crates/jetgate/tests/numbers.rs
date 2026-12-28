@@ -145,6 +145,7 @@ type Said = BTreeMap<String, (String, BTreeSet<String>, String)>;
 #[test]
 fn the_documentation_has_all_of_them() {
     let application = Application::start();
+    let (talker, notes) = talker();
     // Its port is held at an address that no server has, so that no other test gets the same one.
     let (held, key) = (UdpSocket::bind("127.0.0.4:0").unwrap(), Path::new(env!("CARGO_TARGET_TMPDIR")).join("numbers.key"));
     fs::write(&key, "key".repeat(20)).unwrap();
@@ -152,14 +153,19 @@ fn the_documentation_has_all_of_them() {
     let (port, key) = (held.local_addr().unwrap().port(), key.display());
     let config = format!(
         "cluster 127.0.0.1 127.0.0.2 {{\nkey {key}\nport {port}\n}}\ncache-store pages 10MB\ntcp://other.test {{\nlisten 127.0.0.1:0\napp 127.0.66.9:9\n}}\nsite.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrules on own.conf\n\
-         app http://{0}\ncopy {0}\ncache 1m\ncache in pages\n/numbers {{\nmetrics\n}}\n}}\n",
-        application.address
+         app http://{0}\ncopy {0}\ncache 1m\ncache in pages\n/numbers {{\nmetrics\n}}\n/chat {{\nrules websocket on\napp http://{1}\n}}\n}}\n",
+        application.address, talker.address
     );
     let files: Vec<_> =
         certificates().into_iter().chain([("own.conf", "SecRuleEngine On\n"), ("state/rules/state", "asked 1000\n")]).collect();
     let server = Server::with(&config, &files);
     let name = ServerName::try_from("site.test").unwrap();
-    let mut stream = BufReader::new(StreamOwned::new(ClientConnection::new(client(false, false), name).unwrap(), server.connect()));
+    let connect = || StreamOwned::new(ClientConnection::new(client(false, false), name.clone()).unwrap(), server.connect());
+    let mut chat = connect();
+    chat.write_all(b"GET /chat HTTP/1.1\r\nHost: site.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n").unwrap();
+    chat.write_all(&frame(0x81, b"hello")).unwrap();
+    notes.wait("/chat 81 hello");
+    let mut stream = BufReader::new(connect());
     let mut page = String::new();
     for target in ["/10", "/numbers", "/numbers"] {
         write!(stream.get_mut(), "GET {target} HTTP/1.1\r\nHost: site.test\r\n\r\n").unwrap();

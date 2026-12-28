@@ -1,7 +1,7 @@
 //! Reads whatever configuration somebody has, and tells them how it is.
 use crate::{
     apache, caddy, haproxy, load,
-    model::{Answer, App, Area, Config, Site, Speaks, Step, To},
+    model::{Answer, App, Area, Config, Messages, Site, Speaks, Step, To},
     nginx,
     tree::{self, At, Fix, Line, Problem, Sources},
     value::{NAMED_VALUES, VALUES},
@@ -567,6 +567,11 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
             }
             if let Some(reads) = set.responses {
                 text.push(if reads { "for answers too" } else { "not for answers" }.to_owned());
+            }
+            match settings.rule_messages {
+                Messages::Unread => {}
+                Messages::Texts => text.push("for WebSocket messages too, which have to be texts".to_owned()),
+                Messages::All => text.push("for WebSocket messages too".to_owned()),
             }
             text.extend(settings.rule_log.map(|log| format!("with records in {}", config.rule_logs[log].display())));
             text.join(", ")
