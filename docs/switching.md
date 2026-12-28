@@ -86,7 +86,7 @@ Each page of this documentation names the directives that jetgate reads unchange
 | Cache | `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_purge` | [Cache](cache.md#migrating-from-nginx) |
 | Access | `allow`, `deny`, `auth_request`, `satisfy`, `limit_req`, `limit_conn`, `secure_link` | [Access control](access.md#migrating-from-nginx) |
 | Compression | `gzip`, `gzip_types`, the lines of the Brotli and Zstandard modules | [Compression](compression.md#migrating-from-nginx) |
-| Headers | `add_header`, `expires`, `proxy_hide_header` | [Headers](headers.md#migrating-from-nginx) |
+| Headers | `add_header`, `expires`, `proxy_hide_header`, `source_charset` | [Headers](headers.md#migrating-from-nginx) |
 | Error pages | `error_page`, `proxy_intercept_errors` | [Error pages](errors.md#migrating-from-nginx) |
 | Client addresses | `set_real_ip_from`, `real_ip_header`, `listen ... proxy_protocol` | [Client addresses](behind.md#migrating-from-nginx) |
 | Copies of requests | `mirror`, `mirror_request_body` | [Shadow Traffic](copy.md#migrating-from-nginx) |

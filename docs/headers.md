@@ -46,6 +46,37 @@ days.
 `charset utf-8` adds the encoding to the content type of texts that do not state one. This applies to files and to the responses of an
 application. Without an encoding, a browser may guess and display `Ã©` instead of `é`.
 
+### Texts in another encoding
+
+Older sites have files or applications in windows-1251, iso-8859-1, shift_jis or gbk. One line delivers these texts as UTF-8:
+
+```jetgate
+example.com {
+    files /var/www/example
+    charset utf-8 from windows-1251
+}
+```
+
+| Text | What the visitor receives |
+| --- | --- |
+| A file, or a response that states no encoding | UTF-8, converted from windows-1251 |
+| A response with `charset=koi8-r` | UTF-8, converted from koi8-r |
+| A response with `charset=utf-8` | The same text |
+| A response with an encoding that jetgate does not know | The same text. The log names the encoding. |
+| A response that the application compresses without being asked to | The same text with `charset=windows-1251`. The log names the cause. |
+
+If an application states the wrong encoding, `charset utf-8 from windows-1251 always` ignores what it states.
+
+- **Names:** all encodings of the [Encoding Standard](https://encoding.spec.whatwg.org/#names-and-labels) are available as the source.
+  Visitors always receive UTF-8.
+- **Types:** `text/...` except `text/event-stream`, `application/javascript` and `application/rss+xml`, the same as for `charset utf-8`.
+- **Pages:** `<meta charset="windows-1251">` may remain in a page, because a browser gives precedence to the header.
+- **Forms:** a browser sends the form of a converted page in UTF-8. For an application that expects its own encoding, add
+  `replace "<form" "<form accept-charset=windows-1251"`.
+- **Order:** `replace` and `includes` work with the converted text, so texts in the configuration are written in UTF-8.
+- **Caching:** the cache keeps the response of the application, and each visitor receives it converted. Like every changed response, it has
+  no `ETag` and is sent as a whole.
+
 ## Directive reference
 
 | Line | Description |
@@ -60,12 +91,16 @@ application. Without an encoding, a browser may guess and display `Ã©` instead
 | `expires always` | The browser asks before every use whether the file has changed. |
 | `expires off` | jetgate adds no such header, for example in a path of a site with `expires 30d`. The header of the application remains. |
 | `charset utf-8` | The encoding of texts that do not state one. |
+| `charset utf-8 from windows-1251` | Converts texts from this encoding, or from the one that a response states. |
+| `charset utf-8 from windows-1251 always` | Converts texts from this encoding, whatever a response states. |
 
 ## Migrating from nginx
 
-jetgate reads `add_header`, `expires`, `charset`, `proxy_hide_header` and `proxy_pass_header` unchanged. An `add_header` line does not
-replace the headers of the application, as before. Two differences apply:
+jetgate reads `add_header`, `expires`, `charset`, `source_charset`, `override_charset`, `proxy_hide_header` and `proxy_pass_header`
+unchanged. An `add_header` line does not replace the headers of the application, as before. Three differences apply:
 
 - **Removed headers:** `X-Powered-By` and the other headers listed above are removed. `proxy_pass_header X-Powered-By` allows the header
   again.
 - **Identical headers:** if the application sends the same line as an `add_header`, clients receive it once.
+- **Encodings:** texts always leave as UTF-8. A response that states another encoding is converted from that one, as with
+  `override_charset on`. A `charset_map` is left out, because jetgate has the tables of all encodings that browsers read.

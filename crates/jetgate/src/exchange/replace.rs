@@ -1,17 +1,22 @@
 //! Texts in answers that others take the place of.
-use super::fault;
+use super::{charset, fault};
 use crate::{
     http::Headers,
     known::Known,
     part::{Part, Text},
 };
 use config::types;
+use encoding_rs::Decoder;
+use std::borrow::Cow;
 
 /// So many places are looked at together.
 const BLOCK: usize = 32;
 
 /// What changes in one answer.
+#[derive(Default)]
 pub struct Changes {
+    /// Makes UTF-8 out of a text in another encoding, before anything is looked for in it.
+    decoder: Option<Decoder>,
     pairs: Vec<Pair>,
     /// The end of what has come so far, if one of the texts may begin there.
     held: Vec<u8>,
@@ -32,13 +37,17 @@ impl Changes {
         if !Self::are_wanted(known, true) || matches!(status, 100..=199 | 204 | 304) || head.first(b"content-length") == Some(b"0") {
             return None;
         }
-        let changes = Self::in_type(known, head.first(b"content-type")?, true)?;
+        let changes = Self::of_text(known, head.first(b"content-type")?, true)?;
         if let Some(how) = head.all(b"content-encoding").find(|how| !how.eq_ignore_ascii_case(b"identity")) {
             let how = String::from_utf8_lossy(how);
             let line = format!(
                 "An application compresses its answers with {how} although it is not asked to, and \"{}\" finds no text in them. \
                  Switch that off in the application: jetgate compresses them for visitors",
-                if changes.fills_in { "includes" } else { "replace" }
+                match changes.pairs.is_empty() {
+                    _ if changes.fills_in => "includes",
+                    true => "charset",
+                    false => "replace",
+                }
             );
             fault::say(line, known);
             return None;
@@ -49,10 +58,47 @@ impl Changes {
     /// Whether answers here may change: those of applications, or files.
     pub fn are_wanted(known: &Known, is_of_app: bool) -> bool {
         let settings = &known.area.settings;
-        !settings.replace.is_empty() || settings.includes.as_ref().is_some_and(|includes| includes.of_apps || !is_of_app)
+        !settings.replace.is_empty()
+            || settings.recode.is_some()
+            || settings.includes.as_ref().is_some_and(|includes| includes.of_apps || !is_of_app)
     }
 
-    /// What changes in answers of this type.
+    /// What changes in a text of this type that a file or an application has. jetgate writes its own ones in UTF-8.
+    pub fn of_text(known: &Known, kind: &[u8], is_of_app: bool) -> Option<Box<Self>> {
+        let (changes, decoder) = (Self::in_type(known, kind, is_of_app), charset::decoder(known, kind));
+        if decoder.is_none() {
+            return changes;
+        }
+        let mut changes = changes.unwrap_or_default();
+        changes.decoder = decoder;
+        Some(changes)
+    }
+
+    /// Whether the text comes in another encoding.
+    pub fn is_converted(&self) -> bool {
+        self.decoder.is_some()
+    }
+
+    /// The next part of the text in UTF-8, and nothing else changed.
+    pub fn decode(&mut self, part: Part, is_last: bool) -> Part {
+        let Some(decoder) = &mut self.decoder else { return part };
+        let part = charset::decode(decoder, part, is_last);
+        if is_last {
+            self.decoder = None;
+        }
+        part
+    }
+
+    /// All of the text in UTF-8, before commands in it are carried out.
+    pub fn decode_all<'t>(&mut self, text: &'t [u8]) -> Cow<'t, [u8]> {
+        match self.decoder.take().map(|decoder| decoder.encoding().decode(text).0) {
+            Some(Cow::Owned(text)) => Cow::Owned(text.into_bytes()),
+            Some(Cow::Borrowed(text)) => Cow::Borrowed(text.as_bytes()),
+            None => Cow::Borrowed(text),
+        }
+    }
+
+    /// What else changes in answers of this type.
     pub fn in_type(known: &Known, kind: &[u8], is_of_app: bool) -> Option<Box<Self>> {
         let kind = types::bare(kind);
         let is_meant = |wanted: &String| wanted == "*" || wanted.as_bytes().eq_ignore_ascii_case(kind);
@@ -62,11 +108,12 @@ impl Changes {
         let pairs =
             all.map(|one| Pair { from: known.filled(&one.from).to_ascii_lowercase(), to: known.filled(&one.to), is_once: one.is_once });
         let pairs: Vec<Pair> = pairs.filter(|pair| !pair.from.is_empty()).collect();
-        (fills_in || !pairs.is_empty()).then(|| Box::new(Self { pairs, held: Vec::new(), fills_in }))
+        (fills_in || !pairs.is_empty()).then(|| Box::new(Self { pairs, fills_in, ..Self::default() }))
     }
 
     /// Puts the new texts into the next part of an answer. What may be the beginning of a text waits for the part after it.
     pub fn apply(&mut self, mut part: Part, is_last: bool) -> Part {
+        part = self.decode(part, is_last);
         if self.pairs.is_empty() && self.held.is_empty() {
             return part;
         }
@@ -147,7 +194,7 @@ mod tests {
 
     fn changes(pairs: &[(&str, &str, bool)]) -> Changes {
         let pair = |&(from, to, is_once): &(&str, &str, bool)| Pair { from: from.into(), to: to.into(), is_once };
-        Changes { pairs: pairs.iter().map(pair).collect(), held: Vec::new(), fills_in: false }
+        Changes { pairs: pairs.iter().map(pair).collect(), ..Changes::default() }
     }
 
     fn part(text: &str) -> Part {

@@ -83,7 +83,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ),
     ("type", Anywhere, "type application/wasm wasm", "The type of files with these endings."),
     ("default-type", Anywhere, "default-type text/plain", "The type of all other files."),
-    ("charset", Anywhere, "charset utf-8", "Written behind the type of texts, if the application does not say it."),
+    (
+        "charset",
+        Anywhere,
+        "charset utf-8",
+        "Written behind the type of texts, if the application does not say it. With from and the encoding that they are in, they leave as UTF-8.",
+    ),
     // What visitors get.
     (
         "header",
@@ -420,16 +425,16 @@ pub fn examples(name: &str) -> &'static str {
 /// How many words may follow this one at most.
 pub fn most(name: &str, first: &str) -> usize {
     match name {
+        "charset" => 4,
         "internal" | "break" => 0,
         "header" | "app-header" if first.starts_with('-') => 1,
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
         "links" => 3,
         "app-redirect" if matches!(first, "~" | "~*") => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
-        "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" | "expires"
-        | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "app-from"
-        | "idle" => 1,
+        "files" | "file" | "metrics" | "list" | "default-type" | "errors-from-app" | "app-underscore" | "expires" | "ready-made"
+        | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3" | "pid-file"
+        | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "app-from" | "idle" => 1,
         "login"
         | "app-redirect"
         | "timeout"

@@ -322,7 +322,12 @@ impl Lines {
         // compressed, and nothing can be replaced or filled in.
         let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
         let is_filled_in = settings.includes.as_ref().is_some_and(|includes| includes.of_apps);
-        if settings.cache.store.is_some() && gets_smaller || is_read || !settings.replace.is_empty() || is_filled_in {
+        if settings.cache.store.is_some() && gets_smaller
+            || is_read
+            || !settings.replace.is_empty()
+            || settings.recode.is_some()
+            || is_filled_in
+        {
             ready.replaced.add(CODINGS);
         }
         let is_told = |(name, _): &(String, Text)| name.eq_ignore_ascii_case(CODINGS);

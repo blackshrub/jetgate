@@ -1,6 +1,6 @@
 //! Reads the configuration of nginx, Angie, OpenResty and Tengine, and says the same in our language.
 use crate::{
-    glob,
+    encodings, glob,
     load::{self, is_public},
     model::REQUEST_HEAD,
     tree::{At, Ends, Fix, Line, Problem, Sources, Word, as_value, nearest, sorted},
@@ -121,7 +121,8 @@ pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
                 let place = At { length: (end - at) as u32, ..here };
                 // A line that begins with a name of its own was meant to be a new one.
                 let is_first = text[start..at].iter().all(u8::is_ascii_whitespace);
-                let is_free = open.last().is_some_and(|(block, _)| matches!(block.name(), "map" | "geo" | "types" | "split_clients"));
+                let is_free =
+                    open.last().is_some_and(|(block, _)| matches!(block.name(), "map" | "geo" | "types" | "split_clients" | "charset_map"));
                 if let (Some(last), true, false) = (words.last(), is_first && !quoted && !is_free, words.is_empty())
                     && is_a_line(&String::from_utf8_lossy(inner))
                 {
@@ -633,7 +634,6 @@ const MISSING: &[(&str, &str)] = &[
     ("ancient_browser", "write a \"map\" with {header.user-agent} instead"),
     ("ancient_browser_value", "write a \"map\" with {header.user-agent} instead"),
     ("auth_require", "write an \"if\" with \"deny all\" instead"),
-    ("charset_map", "texts are not changed from one encoding into another"),
     ("create_full_put_path", "files cannot be written over WebDAV"),
     ("dav_access", "files cannot be written over WebDAV"),
     ("dav_methods", "files cannot be written over WebDAV"),
@@ -646,10 +646,8 @@ const MISSING: &[(&str, &str)] = &[
     ("modern_browser_value", "write a \"map\" with {header.user-agent} instead"),
     ("ntlm", "connections of the application are shared by all visitors"),
     ("num_map", "a map compares texts, not the size of numbers"),
-    ("override_charset", "texts are not changed from one encoding into another"),
     ("random_index", "a folder has a fixed index"),
     ("slice", "large answers are not fetched in slices"),
-    ("source_charset", "texts are not changed from one encoding into another"),
     ("state", "the addresses of a group stand in the configuration"),
     ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
     ("stream", "it has to stand beside \"http\", not in it"),
@@ -675,7 +673,6 @@ const MISSING_THERE: &[(&str, &str)] = &[
 const MODULES: &[(&str, &str)] = &[
     ("auth_oidc", "a login at another service is not there yet: use \"ask\" with a program like oauth2-proxy"),
     ("oidc_provider", "a login at another service is not there yet: use \"ask\" with a program like oauth2-proxy"),
-    ("charset_", "texts are not changed from one encoding into another"),
     ("db_", "databases are not asked"),
     ("f4f", "old formats for videos are not made"),
     ("geoip2", "jetgate reads the file itself: write \"countries FILE\" above the sites, and use values such as {client.country}"),
@@ -1272,6 +1269,7 @@ impl<'a> Translator<'a> {
             match line.name() {
                 "upstream" => self.upstream(line, out),
                 "map" => self.map(line, out),
+                "charset_map" => self.charset_map(line),
                 "geo" => self.geo(line, out),
                 "split_clients" => self.shares(line, out),
                 "log_format" => {
@@ -1712,6 +1710,9 @@ const TRANSLATED: &[&str] = &[
     "types",
     "underscores_in_headers",
     "upstream",
+    "charset_map",
+    "override_charset",
+    "source_charset",
 ];
 
 /// Times that both know under different names.
@@ -1769,8 +1770,8 @@ impl Translator<'_> {
                 }
             }
             "underscores_in_headers" | "ignore_invalid_headers" => {}
-            "upstream" | "map" | "geo" | "split_clients" | "log_format" | "limit_req_zone" | "limit_conn_zone" | "resolver" | "match"
-            | "health_check" | "acme_client" => {}
+            "upstream" | "map" | "charset_map" | "geo" | "split_clients" | "log_format" | "limit_req_zone" | "limit_conn_zone"
+            | "resolver" | "match" | "health_check" | "acme_client" => {}
             // Certificates come by themselves.
             "acme_issuer" | "acme_certificate" => {}
             "ssl_certificate"
@@ -1787,7 +1788,7 @@ impl Translator<'_> {
                 let words = self.fills(&line.words[1..]);
                 out.push(make(line, "index", words));
             }
-            "charset" => out.push(make(line, "charset", vec![first.clone()])),
+            "charset" | "source_charset" | "override_charset" if once("charset") => self.charset(level, line, out),
             "default_type" => out.push(make(line, "default-type", vec![first.clone()])),
             "autoindex" | "autoindex_format" if once("list") => {
                 let how = match level.word("autoindex_format").map(|word| &*word.text) {
@@ -2153,6 +2154,35 @@ impl Translator<'_> {
             let text = "a page with includes has no Last-Modified, because it is no longer as old as its file";
             self.note(first.at(), text);
         }
+    }
+
+    /// What an application states counts here as it does with `override_charset on`, also without that line.
+    fn charset(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        let Some(to) = level.word("charset") else { return };
+        let is_utf = |word: &Word| word.text.eq_ignore_ascii_case("utf-8");
+        let from = level.word("source_charset").filter(|from| to.text != "off" && !from.text.eq_ignore_ascii_case(&to.text));
+        let is_stated = is_utf(to) && level.word("override_charset").is_some_and(|word| word.text == "on");
+        let mut words = vec![to.clone()];
+        if let Some(from) = from {
+            if !is_utf(to) {
+                self.note(to.at, format!("texts leave as UTF-8, which every browser reads, and not as {}", to.text));
+                words = vec![word(to, "utf-8")];
+            }
+            words.extend([word(from, "from"), from.clone()]);
+        } else if is_stated {
+            words.extend(["from", "utf-8"].map(|text| word(to, text)));
+        }
+        out.push(make(line, "charset", words));
+    }
+
+    /// jetgate has the tables of all encodings that browsers read.
+    fn charset_map(&mut self, line: &Line) {
+        for word in &line.words[1..] {
+            if let Err((text, fix)) = encodings::check(&word.text) {
+                return self.wrong(word.at, text, fix);
+            }
+        }
+        self.note(line.at(), "\"charset_map\" is left out: jetgate knows these encodings by itself");
     }
 
     fn replacements(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
@@ -2796,6 +2826,9 @@ fn is_done_with(name: &str) -> bool {
         "ssl_crl",
         "mirror",
         "mirror_request_body",
+        "charset",
+        "source_charset",
+        "override_charset",
         "secure_link",
         "secure_link_md5",
         "ssi",
@@ -2936,6 +2969,8 @@ fn is_needed(line: &Line, is_renewed: bool) -> bool {
         "default_type",
         "types",
         "charset",
+        "source_charset",
+        "override_charset",
         "add_header",
         "expires",
     ];
@@ -4305,6 +4340,32 @@ mod tests {
         assert!(notes.iter().any(|note| note.contains("no Last-Modified")), "{notes:?}");
         let (_, problems, _) = say("server { location / { secure_link_secret key; } }");
         assert!(problems[0].contains("secure_link_md5"), "{problems:?}");
+    }
+
+    #[test]
+    fn texts_in_another_encoding_come_along() {
+        for (lines, wanted) in [
+            ("server { root /w; charset utf-8; source_charset windows-1251; }", "charset utf-8 from windows-1251"),
+            ("server { root /w; source_charset windows-1251; charset utf-8; override_charset on; }", "charset utf-8 from windows-1251"),
+            ("charset utf-8; server { root /w; source_charset koi8-r; }", "charset utf-8 from koi8-r"),
+            ("charset utf-8; source_charset koi8-r; server { root /w; }", "charset utf-8 from koi8-r"),
+            ("server { root /w; charset utf-8; override_charset on; }", "charset utf-8 from utf-8"),
+            ("server { root /w; charset utf-8; source_charset utf-8; }", "charset utf-8"),
+            ("server { root /w; charset off; source_charset koi8-r; }", "charset off"),
+            ("server { root /w; charset koi8-r; source_charset windows-1251; }", "charset utf-8 from windows-1251"),
+        ] {
+            let (new, problems, notes) = say(lines);
+            assert!(problems.is_empty() && new.lines().any(|line| line.trim() == wanted), "{lines}\n{new}\n{problems:?}");
+            assert_eq!(
+                notes.iter().any(|note| note.contains("texts leave as UTF-8")),
+                lines.contains("charset koi8-r; source"),
+                "{notes:?}"
+            );
+        }
+        let (_, problems, notes) = say("charset_map windows-1251 utf-8 { 80 E282AC; C0 D090; } server { root /w; }");
+        assert!(problems.is_empty() && notes.iter().any(|note| note.contains("\"charset_map\" is left out")), "{problems:?} {notes:?}");
+        let (_, problems, _) = say("charset_map klingon utf-8 { 80 E282AC; } server { root /w; }");
+        assert!(problems[0].contains("jetgate does not know the encoding \"klingon\""), "{problems:?}");
     }
 
     #[test]

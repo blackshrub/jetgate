@@ -1,7 +1,7 @@
 //! Files as answers. Small ones stay in memory, once for all workers, and the system sends the others by itself.
 use crate::{
     clock,
-    exchange::Changes,
+    exchange::{self, Changes},
     http::{reason, values, write_field},
     known::Known,
     links::{self, Rule},
@@ -432,7 +432,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     }
     let (settings, ready) = (&known.area.settings, known.setup.ready(known.area));
     let kind = route::kind_of(settings, known.path());
-    let changes = Changes::in_type(known, kind.as_bytes(), false).filter(|_| plain.length > 0);
+    let changes = Changes::of_text(known, kind.as_bytes(), false).filter(|_| plain.length > 0);
     let is_changed = changes.is_some();
     let lying = if settings.compress.ready_made && !is_changed { &entry.lying[..] } else { &[] };
     let own = ready.smaller.as_ref().filter(|own| own.fits_file(kind, plain.length));
@@ -474,6 +474,9 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     if status != 304 {
         if is_free(b"content-type") {
             route::write_kind(settings, known.path(), "", head);
+            if changes.as_ref().is_some_and(|changes| changes.is_converted()) {
+                exchange::tell_charset(settings, true, head);
+            }
         }
         if let Some(length) = length {
             let _ = write!(head, "content-length: {length}\r\n");

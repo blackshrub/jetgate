@@ -250,7 +250,7 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sen
         for (name, value) in http::lines(page.head()).filter(|(name, value)| !dropped.takes(name, value, true)) {
             write_field(name, value, &mut head);
         }
-        super::tell_charset(&known.area.settings, &mut head);
+        super::tell_charset(&known.area.settings, false, &mut head);
         if smaller.is_some() {
             tell_forms(ready, true, is_smaller, page.head(), &mut head);
         }

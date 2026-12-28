@@ -825,6 +825,7 @@ pub struct Settings {
     pub compress: Compress,
     pub expires: Option<Expires>,
     pub charset: Option<String>,
+    pub recode: Option<Recode>,
     pub types: Arc<HashMap<String, String>>,
     pub type_of_others: String,
     /// Bytes in a second, for each answer. Zero: as fast as it goes.
@@ -966,6 +967,15 @@ pub struct Includes {
     pub of_apps: bool,
     /// The types of pages in small letters, or `*`.
     pub types: Vec<String>,
+}
+
+/// Texts in another encoding leave as UTF-8.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recode {
+    /// What they are in if nothing says it.
+    pub from: String,
+    /// Also if the application says something else.
+    pub is_always: bool,
 }
 
 /// A text in answers that another one takes the place of. Small and capital letters are the same.
@@ -1350,6 +1360,7 @@ impl Default for Settings {
             compress: Compress::default(),
             expires: None,
             charset: None,
+            recode: None,
             types: Arc::default(),
             type_of_others: "application/octet-stream".to_owned(),
             speed: 0,

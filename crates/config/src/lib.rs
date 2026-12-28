@@ -4,6 +4,7 @@
 pub mod apache;
 pub mod caddy;
 mod convert;
+pub mod encodings;
 pub mod glob;
 pub mod haproxy;
 pub mod load;

@@ -489,6 +489,7 @@ dependencies = [
  "config",
  "countries",
  "disk",
+ "encoding_rs",
  "fastcgi",
  "firewall",
  "grpcweb",

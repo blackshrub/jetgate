@@ -48,6 +48,7 @@ use std::{
 mod ahead;
 mod beside;
 mod cached;
+mod charset;
 mod cookies;
 pub mod fault;
 mod grpc;
@@ -1157,6 +1158,10 @@ impl Sender {
         let is_last = then == Then::Nothing || self.at >= self.range.end;
         let mut head = self.head.take();
         let has_reader = matches!(client, Client::One(_) | Client::Many(_));
+        if let Some(changes) = self.changes.as_mut().filter(|_| matches!(client, Client::Aside(_))) {
+            // A page gets what it includes in UTF-8. What else changes in it changes with the page.
+            part = changes.decode(part, is_last);
+        }
         if let Some(changes) = self.changes.as_mut().filter(|_| has_reader) {
             part = changes.apply(part, is_last);
             if let Some(head) = head.as_mut().filter(|_| self.codings.is_empty()) {
@@ -1365,7 +1370,7 @@ impl Shape {
         let shown = known.page_status.unwrap_or(status);
         r.write(dropped, is_good(shown), &mut head);
         cookies::change(known, &mut head);
-        tell_charset(&known.area.settings, &mut head);
+        tell_charset(&known.area.settings, changes.as_ref().is_some_and(|changes| changes.is_converted()), &mut head);
         match status {
             // Whoever gets one knows that there is no body, and no length may be there.
             204 => without(&mut head, b"content-length"),
@@ -1436,13 +1441,23 @@ impl Shape {
     }
 }
 
-/// Says how a text of an application is written, if the configuration knows it and the application says nothing.
-fn tell_charset(settings: &Settings, head: &mut Vec<u8>) {
+/// Says how a text is written: in UTF-8 once it is converted, and otherwise as the configuration knows it if nothing else says it.
+pub fn tell_charset(settings: &Settings, is_converted: bool, head: &mut Vec<u8>) {
     let Some(charset) = &settings.charset else { return };
-    let Some(kind) = http::values(head, b"content-type").next() else { return };
-    if route::has_charset(kind) && !kind.to_ascii_lowercase().windows(8).any(|word| word == b"charset=") {
-        let end = kind.as_ptr() as usize - head.as_ptr() as usize + kind.len();
-        head.splice(end..end, [b"; charset=", charset.as_bytes()].concat());
+    let Some(kind) = http::values(head, b"content-type").next().filter(|kind| route::has_charset(kind)) else { return };
+    let (start, stated) = (kind.as_ptr() as usize - head.as_ptr() as usize, charset::stated(kind));
+    let end = start + kind.len();
+    // A text that nobody could convert is still in its own encoding.
+    let recode = settings.recode.as_ref().filter(|_| !is_converted);
+    let name = recode.map_or(charset, |recode| &recode.from);
+    match stated {
+        Some(place) if is_converted || recode.is_some_and(|recode| recode.is_always) => {
+            head.splice(start + place.start..start + place.end, name.bytes());
+        }
+        Some(_) => {}
+        None => {
+            head.splice(end..end, [b"; charset=", name.as_bytes()].concat());
+        }
     }
 }
 

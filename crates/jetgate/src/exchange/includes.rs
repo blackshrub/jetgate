@@ -19,6 +19,7 @@ use config::nginx::value_for_page;
 use firewall::pattern::Small;
 use includes::{Limits, Page, Step, Values, Variables};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     io::{self, ErrorKind},
@@ -56,6 +57,8 @@ struct Source<'t> {
 
 /// Fills in a page and sends it.
 pub async fn send(client: &mut Client<'_>, known: &mut Known<'_>, text: &[u8], modified: &[u8], mut sender: Sender) -> io::Result<()> {
+    let text = sender.changes.as_mut().map_or(Cow::Borrowed(text), |changes| changes.decode_all(text));
+    let text = &*text;
     // A copy of a request, or a page that is only fetched for the cache.
     if matches!(client, Client::Nobody) {
         return Ok(());
@@ -228,9 +231,14 @@ impl<'s> Walk<'_, '_, 's> {
             Next::File(entry) if entry.file().is_some() => {
                 let file = entry.file().expect("it is one").clone();
                 let kind = route::kind_of(&asked.area.settings, asked.path());
-                let is_page = Changes::in_type(&asked, kind.as_bytes(), false).is_some_and(|changes| changes.fills_in);
+                let mut changes = Changes::of_text(&asked, kind.as_bytes(), false).unwrap_or_default();
+                let is_page = changes.fills_in;
                 let modified = file.date.clone();
-                match all_of(&Whole::File(file), if is_page { LONGEST_PAGE } else { LONGEST_PART }).await {
+                let text = match all_of(&Whole::File(file), if is_page { LONGEST_PAGE } else { LONGEST_PART }).await {
+                    Ok(Some(text)) if changes.is_converted() => Ok(Some(changes.decode_all(&text).into_owned())),
+                    text => text,
+                };
+                match text {
                     Ok(Some(text)) if is_page && wish.set.is_none() && !text.is_empty() => {
                         let variables = mem::take(&mut page.variables);
                         let inner = Source { text: &text, path: asked.path(), modified: modified.as_bytes(), deep: within.deep };

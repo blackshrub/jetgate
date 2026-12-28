@@ -1,5 +1,6 @@
 //! Gives the lines of a configuration their meaning.
 use crate::{
+    encodings,
     model::*,
     pattern::Pattern,
     tree::{At, Fix, Line, Problem, Word, nearest, sorted},
@@ -2590,7 +2591,10 @@ impl Loader {
                 Some(word) => settings.type_of_others.clone_from(&word.text),
                 None => self.needs(line, None, "a type").unwrap_or_default(),
             },
-            "charset" => settings.charset = first.filter(|_| !is_off).map(|word| word.text.clone()),
+            "charset" => {
+                settings.charset = first.filter(|_| !is_off).map(|word| word.text.clone());
+                settings.recode = self.recode(line);
+            }
             // What visitors get.
             "header" if is_none => settings.headers.clear(),
             "header" => self.header(line, settings),
@@ -2923,6 +2927,31 @@ impl Loader {
         }
         let (from, to) = (self.text(from), self.text(to));
         settings.replace.push(Replace { from, to, is_once, types });
+    }
+
+    /// What stands behind the first word of `charset utf-8 from NAME [always]`
+    fn recode(&mut self, line: &Line) -> Option<Recode> {
+        let is = |word: &Word, text: &str| word.text == text && !word.quoted;
+        let [_, to, from, rest @ ..] = &line.words[..] else { return None };
+        if !is(from, "from") {
+            return self.needs(line, Some(from), "nothing more, or the word from and the encoding that the texts are in");
+        }
+        let Some(name) = rest.first() else {
+            return self.needs(line, None, "the encoding that the texts are in after from, such as windows-1251");
+        };
+        if let Some(word) = rest.get(1).filter(|word| !is(word, "always")) {
+            return self.needs(line, Some(word), "nothing more, or the word always");
+        }
+        if let Err((text, fix)) = encodings::check(&name.text) {
+            self.wrong(name.at, text, fix);
+            return None;
+        }
+        if !to.text.eq_ignore_ascii_case("utf-8") {
+            let text = format!("texts leave as UTF-8, which every browser reads, and not as {}", to.text);
+            self.wrong(to.at, text, Fix::Here("utf-8".to_owned()));
+            return None;
+        }
+        Some(Recode { from: name.text.to_ascii_lowercase(), is_always: rest.len() > 1 })
     }
 
     /// `includes [responses] on [in TYPE...]`, or `includes off`
