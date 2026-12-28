@@ -1,7 +1,7 @@
 //! Checks what visitors see who speak HTTP/3. They come over a real socket, and once each to a server with io_uring and without.
 mod common;
 
-use common::{authority::*, origin::*, *};
+use common::{authority::*, calls::Calls, origin::*, *};
 use protocols::http3::qpack;
 use quinn_proto::{
     Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ReadError, StreamId, VarInt,
@@ -931,4 +931,47 @@ fn a_speed_holds_up_no_other_answer_over_http3() {
     let large = "x".repeat(3 << 20);
     let server = two_sites(LIMITED, "respond 200", &[("www/large", &large), ("www/slow/large", &large)], true);
     check_speed(&mut Client::new(&server), Client::get, |client, stream| client.answer(stream).body.len());
+}
+
+#[test]
+fn calls_with_grpc_come_over_http3_too() {
+    let calls = Calls::start();
+    let server = two_sites(&format!("rules off\napp grpc://{}", calls.address), "", &[], true);
+    let mut client = Client::new(&server);
+    let more = [("content-type", "application/grpc"), ("te", "trailers")];
+    let call = client.ask("POST", "/talk", &more, false);
+    for piece in ["<1>", "<2>", "<3>"] {
+        client.data(call, piece.as_bytes(), false);
+        client.until(|client| client.answers[&call].body.ends_with(piece.as_bytes()));
+    }
+    client.data(call, b"", true);
+    let said = client.answer(call);
+    assert!(said.status() == "200" && said.field("grpc-status") == "0" && said.body == b"<1><2><3>", "{said:?}");
+    let call = client.ask("POST", "/big", &more, false);
+    client.data(call, b"hello", true);
+    let said = client.answer(call);
+    assert!(said.field("grpc-status") == "0" && said.body.len() == 1 << 20, "{:?}", said.head);
+    let call = client.ask("POST", "/die", &more, false);
+    client.data(call, b"hello", false);
+    let said = client.answer(call);
+    assert!(said.field("grpc-status") == "14" && said.body == b"half", "{said:?}");
+}
+
+/// Without calls the connection would end after half a second.
+#[test]
+fn a_call_over_http3_may_be_silent() {
+    let calls = Calls::start();
+    let server = two_sites(&format!("rules off\ntimeout idle 500ms\napp grpc://{}", calls.address), "timeout idle 500ms", &[], true);
+    let mut client = Client::new(&server);
+    let call = client.ask("POST", "/talk", &[("content-type", "application/grpc"), ("te", "trailers")], false);
+    let start = Instant::now();
+    client.until(|_| start.elapsed() > Duration::from_secs(2));
+    client.data(call, b"still here", true);
+    let said = client.answer(call);
+    assert!(said.field("grpc-status") == "0" && said.body == b"still here", "{said:?}");
+    let start = Instant::now();
+    while client.left.is_none() && start.elapsed() < Duration::from_secs(5) {
+        client.step();
+    }
+    assert!(client.left.is_some());
 }

@@ -6,6 +6,7 @@ pub mod sticky;
 
 use crate::{
     clock,
+    grpc::Link,
     known::Known,
     net::Address,
     numbers::{OfMember, Reason},
@@ -151,6 +152,8 @@ pub struct Member {
     busy: Arc<AtomicU32>,
     /// Connections that wait for a request, and since when.
     idle: RefCell<Vec<(Socket, u64)>>,
+    /// The connections of this worker that carry calls with gRPC.
+    pub links: RefCell<Vec<Rc<Link>>>,
     keep: usize,
     keep_time: u64,
     /// The task that removes those which the application has closed.
@@ -194,6 +197,10 @@ impl Usual {
     }
 }
 
+fn no_http2() -> io::Error {
+    io::Error::new(ErrorKind::Unsupported, "it does not speak HTTP/2 there, and gRPC needs it")
+}
+
 /// What the way to an application has to be: encrypted, and to somebody whose certificate was checked like this and for this name.
 pub struct Secured {
     pub by: tls::Client,
@@ -202,6 +209,15 @@ pub struct Secured {
 }
 
 impl Secured {
+    /// A connection made for one of them may serve the other.
+    pub fn is_same(one: Option<&Self>, other: Option<&Self>) -> bool {
+        match (one, other) {
+            (Some(one), Some(other)) => one.by.is_same(&other.by) && one.name == other.name,
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Requests may name a host with its port. `address` is where the configuration sends them: a group with a name of its own is asked
     /// for by that.
     pub fn new(by: tls::Client, name: Option<String>, address: &str, group: &Group) -> Self {
@@ -263,6 +279,7 @@ impl Member {
             health,
             credit: Cell::new(0),
             turn: Cell::new(0),
+            links: RefCell::default(),
             idle: RefCell::default(),
             keep: group.keep,
             keep_time: group.keep_time.as_millis() as u64,
@@ -382,21 +399,29 @@ impl Member {
 
     /// A new connection, with the handshake of TLS if it is to be encrypted, all within this time.
     pub async fn connect(&self, time: Duration, secured: Option<&Secured>) -> io::Result<Socket> {
+        let (socket, came) = self.open(time, secured).await?;
+        if came.is_empty() { Ok(socket) } else { Err(io::Error::new(ErrorKind::InvalidData, "it sends something before it is asked")) }
+    }
+
+    /// Makes a connection. With HTTP/2 both sides may speak first, so what came with the handshake is returned too.
+    pub async fn open(&self, time: Duration, secured: Option<&Secured>) -> io::Result<(Socket, Part)> {
         here().limit(time);
+        let is_http2 = secured.is_some_and(|secured| secured.by.is_for_http2());
         let secured = secured.map(|secured| secured.by.connect(secured.name(self))).transpose();
         let secured = secured.map_err(|e| io::Error::new(ErrorKind::InvalidInput, e))?;
         let mut socket = self.reach().await?;
+        let mut came = Part::EMPTY;
         if let Some(connection) = secured {
-            let came = socket.encrypt(connection, Part::EMPTY).await.map_err(|e| match e.kind() {
+            came = socket.encrypt(connection, Part::EMPTY).await.map_err(|e| match e.kind() {
                 ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => ErrorKind::UnexpectedEof.into(),
+                _ if e.get_ref().and_then(|e| e.downcast_ref()).is_some_and(tls::Error::is_about_protocols) => no_http2(),
                 _ => e,
             })?;
-            // It would pass for the answer to the first request.
-            if !came.is_empty() {
-                return Err(io::Error::new(ErrorKind::InvalidData, "it sends something before it is asked"));
+            if is_http2 && socket.with_tls(|tls| tls.alpn() == Some(b"h2".as_slice())) != Some(true) {
+                return Err(no_http2());
             }
         }
-        Ok(socket)
+        Ok((socket, came))
     }
 
     async fn reach(&self) -> io::Result<Socket> {

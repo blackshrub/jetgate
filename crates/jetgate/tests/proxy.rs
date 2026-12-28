@@ -483,6 +483,18 @@ fn a_connection_can_change_its_protocol() {
 }
 
 #[test]
+fn a_silent_websocket_has_a_time_of_its_own() {
+    let (origin, notes) = common::origin::switcher();
+    let server = Server::answering(&format!("app http://{}\ntimeout websocket 600ms", origin.address), None);
+    let (start, mut stream, mut heard) = (Instant::now(), server.connect(), Vec::new());
+    stream.write_all(request("/silent", "Connection: Upgrade\r\nUpgrade: websocket\r\n").as_bytes()).unwrap();
+    stream.read_to_end(&mut heard).unwrap();
+    let time = start.elapsed();
+    assert!(heard.ends_with(b"\r\n\r\nHI") && time > Duration::from_millis(500) && time < Duration::from_secs(5), "{time:?}");
+    notes.wait("/silent");
+}
+
+#[test]
 fn a_tunnel_ends_soon_when_only_one_side_is_done() {
     for has_ring in [true, false] {
         let (origin, notes) = common::origin::switcher();

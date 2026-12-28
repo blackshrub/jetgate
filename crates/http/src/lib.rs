@@ -10,5 +10,5 @@ pub mod integer;
 mod priority;
 
 pub use bytes;
-pub use fields::{Fields, Invalid, check_request, check_trailers};
+pub use fields::{Fields, Invalid, check_answer, check_request, check_trailers};
 pub use priority::{Priority, Row};

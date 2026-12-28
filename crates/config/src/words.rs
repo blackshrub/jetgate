@@ -23,7 +23,7 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "app",
         Anywhere,
-        "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com",
+        "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com\napp grpc://127.0.0.1:50051",
         "Passes requests on to an application. Several addresses share the work.",
     ),
     (
@@ -223,8 +223,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "timeout",
         Anywhere,
-        "timeout answer 60s\ntimeout connect 5s\ntimeout idle 75s\ntimeout half-closed 5s",
-        "How long something may take: head, body, idle, send, connect, app-send, answer or half-closed.",
+        "timeout answer 60s\ntimeout connect 5s\ntimeout idle 75s\ntimeout websocket 1h\ntimeout half-closed 5s",
+        "How long something may take: head, body, idle, send, connect, app-send, answer, websocket or half-closed.",
     ),
     // The cache.
     ("cache", Anywhere, "cache 10m\ncache 200 301 10m any 1m\ncache off", "Keeps answers this long if they do not say it themselves."),
@@ -369,6 +369,7 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("root", "files"),
     ("alias", "files"),
     ("proxy_pass", "app"),
+    ("grpc_pass", "app"),
     ("reverse_proxy", "app"),
     ("proxy", "app"),
     ("backend", "app"),
@@ -379,6 +380,7 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("return", "redirect or respond"),
     ("add_header", "header"),
     ("proxy_set_header", "app-header"),
+    ("grpc_set_header", "app-header"),
     ("header_up", "app-header"),
     ("client_max_body_size", "upload"),
     ("proxy_buffering", "buffer"),

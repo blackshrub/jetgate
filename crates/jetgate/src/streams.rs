@@ -28,6 +28,8 @@ pub struct Stream {
     /// What has come of the body and was not used yet, and whether that is the end of it.
     body: RefCell<Vec<u8>>,
     is_whole: Cell<bool>,
+    /// The fields that came after it.
+    after: RefCell<Option<Fields>>,
     /// The client does not want an answer any more, or has left.
     is_gone: Cell<bool>,
     /// Somebody else wants it all the same.
@@ -45,6 +47,12 @@ impl Stream {
         self.body.borrow_mut().extend_from_slice(bytes);
         self.is_whole.set(self.is_whole.get() || is_last);
         self.bell.ring();
+    }
+
+    /// Takes the fields after the request's body, which end it.
+    pub fn end_with(&self, fields: Fields) {
+        self.after.replace(Some(fields));
+        self.add(b"", true);
     }
 
     /// How much of the body waits to be used.
@@ -65,10 +73,15 @@ pub trait Carrier {
     fn begin(&self, number: u128, status: u16, head: &[u8], is_last: bool) -> usize;
     /// Takes what it can of a body. If that is not all, the bell of the stream rings when it is worth to try again.
     fn send(&self, number: u128, stream: &Rc<Stream>, bytes: &[u8], is_last: bool) -> usize;
+    /// Ends an answer with fields after its body, all of which has been taken. Returns how many bytes that takes.
+    fn trailers(&self, number: u128, lines: &[u8]) -> usize;
     /// It will not come back with the rest.
     fn leave(&self, _number: u128) {}
     /// Brings what has come of the request's body, if that has not happened by itself.
     fn fetch(&self, number: u128, stream: &Stream);
+    /// Both sides may be silent for hours, so somebody has to find out whether the client is still there. Returns after which time this has to
+    /// be called again, if it does not go on by itself.
+    fn may_be_silent(&self, number: u128) -> Option<Duration>;
     /// So much of the request's body is used up.
     fn used(&self, number: u128, count: usize);
     /// The task of a request has ended.
@@ -104,16 +117,7 @@ pub struct Client {
 pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, request: Incoming) -> Rc<Stream> {
     let stream = Rc::new(Stream::default());
     stream.is_whole.set(request.is_whole);
-    let client = Client {
-        carrier,
-        number,
-        stream: stream.clone(),
-        expects: Cell::new(false),
-        is_answered: Cell::new(false),
-        patience: Cell::default(),
-        pace: Cell::default(),
-        sent: Cell::default(),
-    };
+    let client = Client::new(carrier, number, stream.clone());
     stream.task.set(here().spawn(answer(client, visitor, request)));
     stream
 }
@@ -158,6 +162,19 @@ fn websocket_key() -> [u8; 24] {
 }
 
 impl Client {
+    pub fn new(carrier: Rc<dyn Carrier>, number: u128, stream: Rc<Stream>) -> Self {
+        Self {
+            carrier,
+            number,
+            stream,
+            expects: Cell::new(false),
+            is_answered: Cell::new(false),
+            patience: Cell::default(),
+            pace: Cell::default(),
+            sent: Cell::default(),
+        }
+    }
+
     fn is_here(&self) -> io::Result<()> {
         if self.stream.is_gone.get() { Err(ErrorKind::ConnectionAborted.into()) } else { Ok(()) }
     }
@@ -180,6 +197,10 @@ impl Client {
             self.carrier.used(self.number, bytes.len());
         }
         Ok(Text::from(bytes).into())
+    }
+
+    pub fn may_be_silent(&self) -> Option<Duration> {
+        self.carrier.may_be_silent(self.number)
     }
 
     /// Starts the answer. The head lacks the empty line at the end. `is_last` says that the whole body is here.
@@ -225,6 +246,21 @@ impl Client {
             here().limit(self.patience.get());
             self.stream.bell.next().await?;
         }
+    }
+
+    /// The fields that came after the request's body. They are here as soon as `body` has said that it is over.
+    pub fn after_body(&self) -> Option<Fields> {
+        self.stream.after.take()
+    }
+
+    /// Ends the answer with these lines instead of a last piece. Everything before them has to be sent.
+    pub fn trailers(&self, lines: &[u8]) -> io::Result<()> {
+        self.is_here()?;
+        let size = self.carrier.trailers(self.number, lines) as u64;
+        let (all, head) = self.sent.get();
+        self.sent.set((all + size, head));
+        self.is_answered.set(true);
+        Ok(())
     }
 
     /// How much of this may leave now. An answer with a speed waits here until some of it is due.
@@ -311,5 +347,87 @@ impl Drop for Unfinished<'_> {
 impl Drop for Client {
     fn drop(&mut self) {
         self.carrier.end(self.number, self.is_answered.get());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::tests::in_both;
+    use std::{future::poll_fn, pin::pin, task::Poll};
+
+    /// Takes as much of an answer as there is room for.
+    #[derive(Default)]
+    struct Narrow(Cell<usize>);
+
+    impl Carrier for Narrow {
+        fn may_be_silent(&self, _: u128) -> Option<Duration> {
+            None
+        }
+
+        fn begin(&self, _: u128, _: u16, _: &[u8], _: bool) -> usize {
+            0
+        }
+
+        fn send(&self, _: u128, _: &Rc<Stream>, bytes: &[u8], _: bool) -> usize {
+            let taken = self.0.get().min(bytes.len());
+            self.0.set(self.0.get() - taken);
+            taken
+        }
+
+        fn trailers(&self, _: u128, _: &[u8]) -> usize {
+            0
+        }
+
+        fn fetch(&self, _: u128, _: &Stream) {}
+
+        fn used(&self, _: u128, _: usize) {}
+
+        fn end(&self, _: u128, _: bool) {}
+    }
+
+    /// Waits for more of a request and for room for its answer at once. Returns which of them were over, after each change.
+    async fn wait_for_both() -> Vec<(bool, bool)> {
+        let mut seen = Vec::new();
+        for is_body_first in [true, false] {
+            let (carrier, stream) = (Rc::new(Narrow::default()), Rc::new(Stream::default()));
+            let client = Client::new(carrier.clone(), 1, stream.clone());
+            client.hurry(Duration::from_secs(20));
+            let (asked, calls) = (Rc::new(Cell::new(0)), Rc::new(Bell::default()));
+            let (mine, own) = (asked.clone(), calls.clone());
+            here().spawn(async move {
+                for turn in 0..2 {
+                    own.wait(|| (mine.get() > turn).then_some(())).await.unwrap();
+                    if is_body_first == (turn == 0) {
+                        stream.add(b"more", false);
+                    } else {
+                        carrier.0.set(6);
+                        stream.bell.ring();
+                    }
+                }
+            });
+            let (mut body, mut send) = (pin!(client.body()), pin!(client.send(Text::from(b"answer".to_vec()).into(), true)));
+            let (mut has_come, mut has_left) = (false, false);
+            poll_fn(|context| {
+                has_come = has_come || body.as_mut().poll(context).is_ready();
+                has_left = has_left || send.as_mut().poll(context).is_ready();
+                if seen.last() != Some(&(has_come, has_left)) {
+                    seen.push((has_come, has_left));
+                    asked.set(asked.get() + 1);
+                    calls.ring();
+                }
+                if has_come && has_left { Poll::Ready(()) } else { Poll::Pending }
+            })
+            .await;
+        }
+        seen
+    }
+
+    #[test]
+    fn a_request_and_its_answer_go_on_at_once() {
+        let (none, both) = ((false, false), (true, true));
+        for seen in in_both(wait_for_both) {
+            assert_eq!(seen, [none, (true, false), both, none, (false, true), both]);
+        }
     }
 }

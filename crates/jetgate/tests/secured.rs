@@ -4,8 +4,9 @@ mod common;
 use common::{authority::authority, *};
 use rustls::{
     HandshakeKind, ServerConfig, ServerConnection, StreamOwned,
-    crypto::aws_lc_rs::default_provider,
+    crypto::aws_lc_rs::{default_provider, sign::any_supported_type},
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    sign::{CertifiedKey, SingleCertAndKey},
 };
 use std::{
     fs,
@@ -66,7 +67,9 @@ fn application(pair: Option<&(String, String)>) -> String {
         let chain = CertificateDer::pem_slice_iter(chain.as_bytes()).collect::<Result<Vec<_>, _>>().unwrap();
         let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
         let builder = ServerConfig::builder_with_provider(Arc::new(default_provider())).with_safe_default_protocol_versions();
-        let mut config = builder.unwrap().with_no_client_auth().with_single_cert(chain, key).unwrap();
+        // It does not matter here whether they fit.
+        let pair = SingleCertAndKey::from(CertifiedKey::new(chain, any_supported_type(&key).unwrap()));
+        let mut config = builder.unwrap().with_no_client_auth().with_cert_resolver(Arc::new(pair));
         config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         Arc::new(config)
     });
@@ -118,6 +121,29 @@ fn self_made(name: &str) -> (String, String) {
     let pair = (read("chain"), read("key"));
     let _ = fs::remove_dir_all(&folder);
     pair
+}
+
+/// The same in the form of 1988, which older tools and scripts still write.
+fn self_made_in_the_old_form(name: &str) -> (String, String) {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("old-form-{}-{:?}", std::process::id(), thread::current().id()));
+    fs::create_dir_all(&folder).unwrap();
+    let asked = format!("req -new -nodes -newkey ec -pkeyopt ec_paramgen_curve:P-256 -subj /CN={name} -keyout key -out asked");
+    for line in [&*asked, "x509 -req -in asked -signkey key -days 30 -out chain"] {
+        let made = Command::new("openssl").current_dir(&folder).args(line.split_whitespace()).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    }
+    let read = |name| fs::read_to_string(folder.join(name)).unwrap();
+    let pair = (read("chain"), read("key"));
+    let _ = fs::remove_dir_all(&folder);
+    pair
+}
+
+#[test]
+fn any_certificate_is_really_any() {
+    let address = application(Some(&self_made_in_the_old_form("old.test")));
+    let server = Server::answering(&format!("app https://{address}\napp-certificate any"), None);
+    let (status, body) = ask(&mut visitor(&server), "/");
+    assert!(status == 200 && body.contains("connection 0"), "{status} {body}");
 }
 
 /// The file with our own authority.

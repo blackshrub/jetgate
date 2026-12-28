@@ -377,12 +377,21 @@ impl<V> Endpoint<V> {
         taken
     }
 
-    /// Ends the answer with these fields.
-    pub fn trailers<'a>(&mut self, stream: Stream, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) {
+    /// Ends the answer with these fields. Returns how many bytes they take.
+    pub fn trailers<'a>(&mut self, stream: Stream, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) -> usize {
+        let size = self.connection(stream).map_or(0, |connection| connection.answer(stream.id, None, fields, true));
+        self.queue(stream.connection as usize);
+        size
+    }
+
+    /// Asks the client of this request whether it is still there. Its answer keeps the connection, although nobody says anything. Returns when
+    /// to ask again: many clients leave after half a minute without a word.
+    pub fn ping(&mut self, stream: Stream) -> Duration {
         if let Some(connection) = self.connection(stream) {
-            connection.answer(stream.id, None, fields, true);
+            connection.quic.ping();
             self.queue(stream.connection as usize);
         }
+        (self.limits.idle / 3).min(Duration::from_secs(10))
     }
 
     /// Gives up a request, in both directions.

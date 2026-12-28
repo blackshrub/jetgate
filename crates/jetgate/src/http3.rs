@@ -388,12 +388,23 @@ impl Carrier for Shared {
         self.http.borrow_mut().send(number.into(), bytes, is_last)
     }
 
+    fn trailers(&self, number: u128, lines: &[u8]) -> usize {
+        self.bell.ring();
+        self.http.borrow_mut().trailers(number.into(), http::lines(lines))
+    }
+
+    fn may_be_silent(&self, number: u128) -> Option<Duration> {
+        self.bell.ring();
+        Some(self.http.borrow_mut().ping(number.into()))
+    }
+
     fn fetch(&self, number: u128, stream: &streams::Stream) {
         let mut http = self.http.borrow_mut();
         while stream.waiting() < PIECE {
             match http.body(number.into()) {
                 Body::Data(bytes) => stream.add(&bytes, false),
-                Body::Trailers(_) | Body::End => return stream.add(b"", true),
+                Body::Trailers(fields) => return stream.end_with(fields),
+                Body::End => return stream.add(b"", true),
                 Body::Nothing => return,
                 Body::Reset => return stream.give_up(),
             }

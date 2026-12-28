@@ -475,7 +475,7 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
         Answer::App(app) => {
             // Whoever looks for scripts that are not there does not keep the application busy.
             let is_there = |script: &[u8]| lies_at(known, script).is_some_and(|entry| entry.file().is_some());
-            let is_checked = app.fcgi.as_ref().is_some_and(|fcgi| fcgi.is_checked);
+            let is_checked = app.fcgi().is_some_and(|fcgi| fcgi.is_checked);
             if is_checked && !is_there(&known.script().0) { Next::Refuse(404) } else { Next::Forward(app) }
         }
         Answer::Respond(respond) => say(known, respond),

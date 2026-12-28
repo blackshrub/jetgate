@@ -298,6 +298,7 @@ pub fn send(f: &Firewall, (w, t): &mut Thread, r: &Parsed, use_filter: bool) -> 
         client: "127.0.0.1:40000".parse().unwrap(),
         server: "127.0.0.1:80".parse().unwrap(),
         watch: false,
+        knows_kind: false,
     };
     t.use_filter = use_filter;
     f.request_head(w, t, &head);

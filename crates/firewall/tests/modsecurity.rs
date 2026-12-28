@@ -72,6 +72,7 @@ fn run(f: &Firewall, t: &Value) -> u16 {
         client: address(&t["client"]),
         server: address(&t["server"]),
         watch: false,
+        knows_kind: false,
     };
     let mut seen = vec![f.request_head(&mut w, &mut i, &head), f.request_body(&mut w, &mut i, &sent)];
     let list = headers(response, received.len());

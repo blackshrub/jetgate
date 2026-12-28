@@ -131,6 +131,15 @@ impl Fields {
         self.sizes.truncate(kept);
         self.sizes.push(Size { name: name.len() as u32, value: (both - name.len()) as u32, entry: 0, kind: Kind::Unchecked });
     }
+
+    /// Takes away the spaces around values. They are not allowed, but gRPC applications send them at the end of `grpc-message`.
+    pub(crate) fn trim(&mut self) {
+        if self.iter().any(|(_, value)| value.trim_ascii().len() < value.len()) {
+            let mut trimmed = Self::with_capacity(self.text.len(), self.len());
+            self.iter().for_each(|(name, value)| trimmed.push(name, value.trim_ascii()));
+            *self = trimmed;
+        }
+    }
 }
 
 /// What is wrong, for the log.
@@ -238,6 +247,32 @@ pub fn check_request(fields: &mut Fields, extended_connect: bool) -> Result<Opti
     }
     (fields.priority, fields.has_odd) = (priority, has_odd);
     Ok(length)
+}
+
+/// Checks the head of an answer, takes `:status` out of it and returns it, with the length of the body if there is one.
+pub fn check_answer(fields: &mut Fields) -> Result<(u16, Option<u64>), Invalid> {
+    let Some((b":status", &[a @ b'1'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9'])) = fields.iter().next() else {
+        return Err(Invalid("wrong :status"));
+    };
+    let status = [a, b, c].iter().fold(0, |status, digit| status * 10 + u16::from(digit - b'0'));
+    let taken = fields.sizes.remove(0).both();
+    fields.text.drain(..taken);
+    let (mut length, mut end) = (None, 0);
+    for size in &fields.sizes {
+        let start = end;
+        end += size.both();
+        let (name, value) = fields.text[start..end].split_at(size.name as usize);
+        match if size.kind == Kind::Unchecked { check_field(name, value)? } else { size.kind } {
+            Kind::Method | Kind::Scheme | Kind::Authority | Kind::Path | Kind::Protocol => {
+                return Err(Invalid("pseudo field of a request"));
+            }
+            Kind::Length if length.replace(number(value).ok_or(Invalid("wrong content-length"))?).is_some() => {
+                return Err(Invalid("content-length twice"));
+            }
+            _ => {}
+        }
+    }
+    Ok((status, length))
 }
 
 /// Checks the fields after a body.

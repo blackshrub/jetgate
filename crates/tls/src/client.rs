@@ -6,7 +6,7 @@ use rustls::{
         UnbufferedClientConnection,
         danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     },
-    crypto::{WebPkiSupportedAlgorithms, aws_lc_rs::default_provider, verify_tls12_signature, verify_tls13_signature},
+    crypto::{WebPkiSupportedAlgorithms, aws_lc_rs::default_provider},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use std::fmt;
@@ -15,11 +15,15 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 /// Which certificates the other side may show. There is one for each kind of check in the whole process, so that a new
 /// connection goes on with the session of an older one, and never with one that was checked less strictly.
 #[derive(Clone)]
-pub struct Client(Arc<ClientConfig>);
+pub struct Client {
+    /// For applications that speak HTTP/1.1, and for those that speak HTTP/2.
+    ways: Arc<[Arc<ClientConfig>; 2]>,
+    is_http2: bool,
+}
 
 static ANY: LazyLock<Client> = LazyLock::new(|| Client::new(None));
 static KNOWN: LazyLock<Client> = LazyLock::new(|| Client::new(Some(webpki_roots::TLS_SERVER_ROOTS.iter().cloned().collect())));
-type Own = (Vec<CertificateDer<'static>>, Weak<ClientConfig>);
+type Own = (Vec<CertificateDer<'static>>, Weak<[Arc<ClientConfig>; 2]>);
 /// Those with authorities of their own, for as long as somebody has them.
 static OWN: Mutex<Vec<Own>> = Mutex::new(Vec::new());
 
@@ -40,7 +44,7 @@ impl Client {
         let mut own = OWN.lock().unwrap_or_else(PoisonError::into_inner);
         own.retain(|(_, client)| client.strong_count() > 0);
         if let Some(client) = own.iter().find(|(known, _)| *known == roots).and_then(|(_, client)| client.upgrade()) {
-            return Ok(Self(client));
+            return Ok(Self { ways: client, is_http2: false });
         }
         let mut store = RootCertStore::empty();
         for root in &roots {
@@ -49,7 +53,7 @@ impl Client {
             })?;
         }
         let client = Self::new(Some(store));
-        own.push((roots, Arc::downgrade(&client.0)));
+        own.push((roots, Arc::downgrade(&client.ways)));
         Ok(client)
     }
 
@@ -64,20 +68,32 @@ impl Client {
             None => builder.dangerous().with_custom_certificate_verifier(Arc::new(Any(algorithms))).with_no_client_auth(),
         };
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Self(Arc::new(config))
+        let mut other = config.clone();
+        other.alpn_protocols = vec![b"h2".to_vec()];
+        Self { ways: Arc::new([Arc::new(config), Arc::new(other)]), is_http2: false }
+    }
+
+    /// Checks the same, and asks for HTTP/2. Whether the other side agrees is in `alpn`. A connection of one kind is never
+    /// taken for one of the other.
+    pub fn for_http2(&self) -> Self {
+        Self { is_http2: true, ..self.clone() }
+    }
+
+    pub fn is_for_http2(&self) -> bool {
+        self.is_http2
     }
 
     /// Begins a connection to the application with this name. An address is not sent along, and the certificate has to be
     /// for it. This side speaks first: `receive` without input says what has to be sent.
     pub fn connect(&self, name: &str) -> Result<Connection, Error> {
         let server = ServerName::try_from(name).map_err(|_| Error::Name)?.to_owned();
-        let connection = UnbufferedClientConnection::new(self.0.clone(), server).map_err(Error::Tls)?;
+        let connection = UnbufferedClientConnection::new(self.ways[usize::from(self.is_http2)].clone(), server).map_err(Error::Tls)?;
         Ok(Connection::begun(connection, self.clone(), name))
     }
 
     /// Whether both check in the same way and share their sessions.
     pub fn is_same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        self.is_http2 == other.is_http2 && Arc::ptr_eq(&self.ways, &other.ways)
     }
 }
 
@@ -87,6 +103,8 @@ impl fmt::Debug for Client {
     }
 }
 
+/// Takes whoever answers. So a signature that fits the certificate says nothing either, and is not looked at: certificates of an old form,
+/// which many applications have made for themselves, could not even be read for that.
 #[derive(Debug)]
 struct Any(WebPkiSupportedAlgorithms);
 
@@ -104,20 +122,20 @@ impl ServerCertVerifier for Any {
 
     fn verify_tls12_signature(
         &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signed: &DigitallySignedStruct,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(message, certificate, signed, &self.0)
+        Ok(HandshakeSignatureValid::assertion())
     }
 
     fn verify_tls13_signature(
         &self,
-        message: &[u8],
-        certificate: &CertificateDer<'_>,
-        signed: &DigitallySignedStruct,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(message, certificate, signed, &self.0)
+        Ok(HandshakeSignatureValid::assertion())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {

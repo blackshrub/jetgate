@@ -44,6 +44,7 @@ mod ahead;
 mod beside;
 mod cached;
 pub mod fault;
+mod grpc;
 pub mod hints;
 pub mod purge;
 mod replace;
@@ -275,7 +276,7 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
     };
     // If there is a store, it has the answer already or says what to ask for.
     if let Next::Forward(app) = plan.next
-        && app.fcgi.is_none()
+        && app.fcgi().is_none()
         && cached::store_for(&plan).is_none()
     {
         plan.text = Some(request_for(&plan.known, r, app, false));
@@ -374,6 +375,7 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
         client: known.client,
         server: known.visitor.server,
         watch: settings.watch,
+        knows_kind: matches!(&known.area.answer, config::model::Answer::App(app) if app.is_grpc()) && grpc::is_call(r),
     };
     let mut verdict = firewall.request_head(watch, &mut t, &request);
     if verdict == Verdict::Pass && r.body == Body::NONE {
@@ -654,7 +656,8 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
     }
     loop {
         client.pace(plan.settings().speed, plan.settings().speed_after);
-        if !plan.known.copies.is_empty() {
+        let is_grpc = matches!(next, Next::Forward(app) if app.is_grpc());
+        if !plan.known.copies.is_empty() && !is_grpc {
             let copies = mem::take(&mut plan.known.copies);
             plan.known.is_copied = true;
             if let Some(instead) = Reused::new(beside::copy(client, plan, copies)).await? {
@@ -662,6 +665,11 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             }
         }
         next = match next {
+            // Its answers are never stored.
+            Next::Forward(app) if is_grpc => match forward(client, plan, app).await? {
+                Some(next) => next,
+                None => return Ok(()),
+            },
             Next::Forward(app) => {
                 let way = cached::look(plan, app);
                 match cached::go(client, plan, app, way).await? {
@@ -957,7 +965,9 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
     let settings = plan.settings();
     let Some((number, t)) = &mut plan.inspection else { return Ok(()) };
     let (firewall, watch) = setup.firewall(*number);
-    if t.wants_request_body() {
+    // The messages of gRPC are binary and may never end.
+    let is_grpc = matches!(plan.next, Next::Forward(app) if app.is_grpc());
+    if t.wants_request_body() && !is_grpc {
         let limit = firewall.program.settings.request_limit;
         let mut whole = Vec::new();
         while limit == 0 || whole.len() <= limit {
@@ -1428,12 +1438,17 @@ fn group_for(known: &Known, app: &App) -> Option<(Rc<Group>, Option<Secured>)> {
     };
     let settings = &known.area.settings;
     let name = settings.app_name.as_ref().map(|name| String::from_utf8_lossy(&known.filled(name)).into_owned());
-    let secured = Secured::new(known.setup.client(settings.checked()), name, &address, &group);
+    let client = known.setup.client(settings.checked());
+    let client = if app.is_grpc() { client.for_http2() } else { client };
+    let secured = Secured::new(client, name, &address, &group);
     Some((group, Some(secured)))
 }
 
 /// Has a request answered by an application. Returns what is to be done instead if that does not work.
 async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App) -> io::Result<Option<Next<'s>>> {
+    if app.is_grpc() {
+        return Reused::new(grpc::forward(client, plan, app)).await;
+    }
     let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
     let Some((group, secured)) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
@@ -1443,8 +1458,8 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     if !plan.known.gets && !plan.is_spent {
         let length = if let Body::Length(length) = plan.body { Some(length) } else { None };
         // A script has to be told how long the body is.
-        let has_to_end = app.fcgi.is_some() && length.is_none();
-        let most = if has_to_end { u64::MAX } else { settings.held_request(app.fcgi.is_some(), length.is_some()) };
+        let has_to_end = app.fcgi().is_some() && length.is_none();
+        let most = if has_to_end { u64::MAX } else { settings.held_request(app.fcgi().is_some(), length.is_some()) };
         if length.map_or(most > 0, |length| length <= most && length > plan.has_come()) {
             let hold = Hold { most, memory: IN_MEMORY, otherwise: if has_to_end { MOST_HELD } else { 0 } };
             match Reused::new(hold_body(client, plan, hold)).await? {
@@ -1505,7 +1520,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                 plan.is_sent = whole;
                 link.start_to_send(request, false);
                 let has_others = is_repeatable && tries + 1 < most && group.has_more(now_tried);
-                let wait = app.fcgi.as_ref().filter(|fcgi| fcgi.keeps && is_fresh).map(|_| member.wait());
+                let wait = app.fcgi().filter(|fcgi| fcgi.keeps && is_fresh).map(|_| member.wait());
                 let asked = match busy.unless_over(pin!(ask(client, plan, app, &link, whole, has_others))).await {
                     Err(_) if busy.is_over() => {
                         // Nothing of the request may still be on its way when somebody else gets it.
@@ -1568,7 +1583,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
 
 /// The request as it is sent: with what it says about its body, and with the body if all of it is here.
 fn complete(plan: &mut Plan<'_>, app: &App, whole: bool) -> Text {
-    if let Some(fcgi) = &app.fcgi {
+    if let Some(fcgi) = app.fcgi() {
         return script::request(plan, app, fcgi, whole);
     }
     let mut text = plan.text.take().unwrap_or_else(|| {
@@ -1611,7 +1626,7 @@ async fn ask<'s>(
     let came = if whole {
         first_words(client, link, time).await?
     } else {
-        let framing = if app.fcgi.is_some() { Framing::Records } else { Framing::of(plan.body) };
+        let framing = if app.fcgi().is_some() { Framing::Records } else { Framing::of(plan.body) };
         Reused::new(send_body(client, plan, link, framing)).await?
     };
     let mut part = match came {
@@ -1620,7 +1635,7 @@ async fn ask<'s>(
         Err(Fault { status: status @ (400 | 408 | 413), .. }) => return Ok(Asked::Stop(Next::Refuse(status), false)),
         Err(fault) => return Ok(Asked::Nothing(fault)),
     };
-    let mut records = app.fcgi.as_deref().map(|fcgi| Box::new(Records::new(&plan.known, fcgi)));
+    let mut records = app.fcgi().map(|fcgi| Box::new(Records::new(&plan.known, fcgi)));
     if records.as_mut().is_some_and(|records| records.unpack(&mut part).is_err()) {
         return Ok(Asked::Nothing(Fault::strange(true)));
     }
@@ -1801,7 +1816,8 @@ async fn deliver<'s>(
     client.pace(speed, plan.settings().speed_after);
     if upgrades {
         let head = sender.head.take().unwrap_or_else(Text::new);
-        let times = (time.max(SILENCE), plan.settings().times.half_closed);
+        let own = &plan.settings().times;
+        let times = (own.websocket.unwrap_or_else(|| time.max(SILENCE)), own.half_closed);
         busy.unless_over(pin!(Reused::new(tunnel(client, head, part, &link, times)))).await?;
         return Ok(None);
     }

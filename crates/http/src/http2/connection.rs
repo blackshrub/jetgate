@@ -6,46 +6,46 @@ use crate::{Fields, Invalid, Priority, check_request, check_trailers};
 use std::collections::VecDeque;
 use std::mem;
 
-const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+pub(super) const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 /// Every frame starts with its length, kind, flags and stream.
-const HEAD: usize = 9;
+pub(super) const HEAD: usize = 9;
 /// The longest frame in both directions. Every client takes this much, and we do not ask for more.
-const MAX_FRAME: usize = 16384;
-const MAX_WINDOW: u32 = (1 << 31) - 1;
+pub(super) const MAX_FRAME: usize = 16384;
+pub(super) const MAX_WINDOW: u32 = (1 << 31) - 1;
 /// What a window has until the other side says something else.
-const FIRST_WINDOW: u32 = 65535;
+pub(super) const FIRST_WINDOW: u32 = 65535;
 
-const DATA: u8 = 0;
-const HEADERS: u8 = 1;
-const PRIORITY: u8 = 2;
-const RST_STREAM: u8 = 3;
-const SETTINGS: u8 = 4;
-const PUSH_PROMISE: u8 = 5;
-const PING: u8 = 6;
-const GOAWAY: u8 = 7;
-const WINDOW_UPDATE: u8 = 8;
-const CONTINUATION: u8 = 9;
-const PRIORITY_UPDATE: u8 = 16;
+pub(super) const DATA: u8 = 0;
+pub(super) const HEADERS: u8 = 1;
+pub(super) const PRIORITY: u8 = 2;
+pub(super) const RST_STREAM: u8 = 3;
+pub(super) const SETTINGS: u8 = 4;
+pub(super) const PUSH_PROMISE: u8 = 5;
+pub(super) const PING: u8 = 6;
+pub(super) const GOAWAY: u8 = 7;
+pub(super) const WINDOW_UPDATE: u8 = 8;
+pub(super) const CONTINUATION: u8 = 9;
+pub(super) const PRIORITY_UPDATE: u8 = 16;
 
-const ACK: u8 = 1;
-const END_STREAM: u8 = 1;
-const END_HEADERS: u8 = 4;
+pub(super) const ACK: u8 = 1;
+pub(super) const END_STREAM: u8 = 1;
+pub(super) const END_HEADERS: u8 = 4;
 const PADDED: u8 = 8;
 const WITH_PRIORITY: u8 = 0x20;
 
 const HEADER_TABLE_SIZE: u16 = 1;
-const ENABLE_PUSH: u16 = 2;
-const MAX_CONCURRENT_STREAMS: u16 = 3;
-const INITIAL_WINDOW_SIZE: u16 = 4;
+pub(super) const ENABLE_PUSH: u16 = 2;
+pub(super) const MAX_CONCURRENT_STREAMS: u16 = 3;
+pub(super) const INITIAL_WINDOW_SIZE: u16 = 4;
 const MAX_FRAME_SIZE: u16 = 5;
-const MAX_HEADER_LIST_SIZE: u16 = 6;
+pub(super) const MAX_HEADER_LIST_SIZE: u16 = 6;
 const ENABLE_CONNECT_PROTOCOL: u16 = 8;
 const NO_RFC7540_PRIORITIES: u16 = 9;
 
 /// How many frames of no use a client may send before it has earned more of them. The most it can earn also limits how many
 /// answers to its PING frames can wait in the output.
-const PATIENCE: usize = 1000;
-const MAX_PATIENCE: usize = 50_000;
+pub(super) const PATIENCE: usize = 1000;
+pub(super) const MAX_PATIENCE: usize = 50_000;
 
 /// The server may hold as many pieces of bodies as if each had this many bytes, however small they are.
 const SMALL_PIECE: u32 = 32;
@@ -66,6 +66,13 @@ pub struct Limits {
     pub fields: u32,
     /// Allows CONNECT with a `:protocol`, which WebSocket needs (RFC 8441).
     pub extended_connect: bool,
+}
+
+impl Limits {
+    pub(super) fn clamped(self) -> Self {
+        let clamp = |window: u32| window.clamp(FIRST_WINDOW, MAX_WINDOW);
+        Self { stream_window: clamp(self.stream_window), connection_window: clamp(self.connection_window), ..self }
+    }
 }
 
 /// Gets what the client sends.
@@ -101,6 +108,15 @@ pub enum Code {
     EnhanceYourCalm = 11,
 }
 
+impl Code {
+    /// What the other side says. A number that we do not use ourselves is `Internal`.
+    pub(super) fn of(number: u32) -> Self {
+        use Code::*;
+        let known = [NoError, Protocol, FlowControl, StreamClosed, FrameSize, Refused, Cancel, Compression, Connect, EnhanceYourCalm];
+        known.into_iter().find(|&code| code as u32 == number).unwrap_or(Internal)
+    }
+}
+
 /// Why a connection cannot go on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Error {
@@ -109,23 +125,28 @@ pub struct Error {
     pub reason: &'static str,
 }
 
-fn error(code: Code, reason: &'static str) -> Error {
+pub(super) fn error(code: Code, reason: &'static str) -> Error {
     Error { code, reason }
 }
 
-fn protocol(reason: &'static str) -> Error {
+pub(super) fn protocol(reason: &'static str) -> Error {
     error(Code::Protocol, reason)
 }
 
-/// What the client may send, on one stream or on all together. What is neither open nor free is with the server.
-struct Credit {
-    open: u32,
-    /// Used and read. The client hears of it in large steps.
-    free: u32,
+/// What the other side may send, on one stream or on all together. What is neither open nor free waits for its reader.
+pub(super) struct Credit {
+    pub(super) open: u32,
+    /// Used and read. The other side hears of it in large steps.
+    pub(super) free: u32,
 }
 
 impl Credit {
-    fn give_back(&mut self, bytes: u32, window: u32, stream: u32, output: &mut Vec<u8>) {
+    /// How much has come and was not given back.
+    pub(super) fn held(&self, window: u32) -> u32 {
+        window - self.open - self.free
+    }
+
+    pub(super) fn give_back(&mut self, bytes: u32, window: u32, stream: u32, output: &mut Vec<u8>) {
         self.free += bytes;
         if self.free >= window / 2 {
             output.extend_from_slice(&head(4, WINDOW_UPDATE, 0, stream));
@@ -135,13 +156,24 @@ impl Credit {
     }
 }
 
-/// Whether a stream has more to send than its client takes.
+/// Whether a stream has more to send than the other side takes.
 #[derive(Clone, Copy, PartialEq)]
-enum Wait {
+pub(super) enum Wait {
     No,
     Blocked,
-    /// There is room again, and the server knows it.
+    /// There is room again, and the one who sends knows it.
     Told,
+}
+
+impl Wait {
+    /// Whether the one who sends has to hear now that there is room again.
+    pub(super) fn ends(&mut self, room: i32) -> bool {
+        let ends = *self == Self::Blocked && room > 0;
+        if ends {
+            *self = Self::Told;
+        }
+        ends
+    }
 }
 
 struct Stream {
@@ -159,17 +191,8 @@ struct Stream {
 }
 
 impl Stream {
-    /// Counts a part of the body. False if it does not fit the length that the client gave.
-    fn count(&mut self, size: usize, end: bool) -> bool {
-        let Some(left) = &mut self.left else { return true };
-        let fits = size as u64 <= *left;
-        *left = left.saturating_sub(size as u64);
-        fits && (!end || *left == 0)
-    }
-
     fn wake(&mut self, connection_window: i32, handler: &mut impl Handler) {
-        if self.wait == Wait::Blocked && self.window.min(connection_window) > 0 {
-            self.wait = Wait::Told;
+        if self.wait.ends(self.window.min(connection_window)) {
             handler.writable(self.id);
         }
     }
@@ -177,11 +200,11 @@ impl Stream {
 
 /// The rest of a DATA frame. It is passed on as it comes.
 #[derive(Default)]
-struct Body {
-    stream: u32,
-    left: usize,
-    padding: usize,
-    end: bool,
+pub(super) struct Body {
+    pub(super) stream: u32,
+    pub(super) left: usize,
+    pub(super) padding: usize,
+    pub(super) end: bool,
 }
 
 #[derive(PartialEq)]
@@ -233,9 +256,8 @@ pub struct Connection {
 }
 
 impl Connection {
-    pub fn new(mut limits: Limits) -> Self {
-        limits.stream_window = limits.stream_window.clamp(FIRST_WINDOW, MAX_WINDOW);
-        limits.connection_window = limits.connection_window.clamp(FIRST_WINDOW, MAX_WINDOW);
+    pub fn new(limits: Limits) -> Self {
+        let limits = limits.clamped();
         let settings = [
             (MAX_CONCURRENT_STREAMS, limits.streams),
             (INITIAL_WINDOW_SIZE, limits.stream_window),
@@ -244,15 +266,8 @@ impl Connection {
             (ENABLE_CONNECT_PROTOCOL, 1),
         ];
         let settings = &settings[..if limits.extended_connect { 5 } else { 4 }];
-        let mut output = head(settings.len() * 6, SETTINGS, 0, 0).to_vec();
-        for (name, value) in settings {
-            output.extend_from_slice(&name.to_be_bytes());
-            output.extend_from_slice(&value.to_be_bytes());
-        }
-        if limits.connection_window > FIRST_WINDOW {
-            output.extend_from_slice(&head(4, WINDOW_UPDATE, 0, 0));
-            output.extend_from_slice(&(limits.connection_window - FIRST_WINDOW).to_be_bytes());
-        }
+        let mut output = Vec::new();
+        write_settings(settings, limits.connection_window, &mut output);
         Self {
             decoder: Decoder::default(),
             encoder: Encoder::default(),
@@ -292,7 +307,7 @@ impl Connection {
         result.inspect_err(|&error| {
             self.streams.clear();
             self.queue.clear();
-            self.write_goaway(self.last, error.code);
+            write_goaway(&mut self.output, self.last, error.code);
             self.failed = Some(error);
         })
     }
@@ -342,18 +357,7 @@ impl Connection {
         let all = taken == bytes.len();
         let end = end && all;
         if taken > 0 || end {
-            self.output.reserve(taken + (taken / MAX_FRAME + 1) * HEAD);
-            let mut rest = &bytes[..taken];
-            loop {
-                let (part, after) = rest.split_at(rest.len().min(MAX_FRAME));
-                let flags = if end && after.is_empty() { END_STREAM } else { 0 };
-                self.output.extend_from_slice(&head(part.len(), DATA, flags, stream));
-                self.output.extend_from_slice(part);
-                rest = after;
-                if rest.is_empty() {
-                    break;
-                }
-            }
+            write_data(stream, &bytes[..taken], end, &mut self.output);
         }
         self.window -= taken as i32;
         self.streams[index].window -= taken as i32;
@@ -363,15 +367,7 @@ impl Connection {
             self.finish(index);
             return taken;
         }
-
-        let wait = mem::replace(&mut self.streams[index].wait, if all { Wait::No } else { Wait::Blocked });
-        // Who got nothing keeps its place, or the first one would take all the room each time.
-        if wait != Wait::No && (all || taken > 0) {
-            self.queue.retain(|&id| id != stream);
-        }
-        if !all && (wait == Wait::No || taken > 0) {
-            self.queue.push(stream);
-        }
+        requeue(&mut self.queue, &mut self.streams[index].wait, stream, taken, all);
         taken
     }
 
@@ -395,7 +391,7 @@ impl Connection {
     pub fn shutdown(&mut self) {
         if self.closing == Closing::No && self.failed.is_none() {
             self.closing = Closing::Asked;
-            self.write_goaway(MAX_WINDOW, Code::NoError);
+            write_goaway(&mut self.output, MAX_WINDOW, Code::NoError);
             self.output.extend_from_slice(&head(8, PING, 0, 0));
             self.output.extend_from_slice(&SHUTDOWN);
         }
@@ -428,15 +424,8 @@ impl Connection {
         }
     }
 
-    /// Clients number their streams one after the other, so the distance to the first one says where a stream is.
     fn find(&self, id: u32) -> Option<usize> {
-        let guess = id.checked_sub(self.streams.first()?.id)? as usize / 2;
-        if self.streams.get(guess).is_some_and(|stream| stream.id == id) {
-            return Some(guess);
-        }
-        // With gaps between the numbers it is further to the front.
-        let end = guess.min(self.streams.len());
-        self.streams[..end].binary_search_by_key(&id, |stream| stream.id).ok()
+        find(&self.streams, id, |stream| stream.id)
     }
 
     fn room(&self, index: usize) -> usize {
@@ -464,18 +453,11 @@ impl Connection {
                 let (frame, rest) = bytes.split_at(needed);
                 self.frame(frame, handler)?;
                 bytes = rest;
-            } else {
-                let missing = needed(&self.partial)? - self.partial.len();
-                let (start, rest) = bytes.split_at(missing.min(bytes.len()));
-                self.partial.extend_from_slice(start);
-                bytes = rest;
-                // With the head complete, more may be needed.
-                if needed(&self.partial)? == self.partial.len() {
-                    let mut frame = mem::take(&mut self.partial);
-                    self.frame(&frame, handler)?;
-                    frame.clear();
-                    self.partial = frame;
-                }
+            } else if collect(&mut self.partial, &mut bytes)? {
+                let mut frame = mem::take(&mut self.partial);
+                self.frame(&frame, handler)?;
+                frame.clear();
+                self.partial = frame;
             }
         }
         Ok(())
@@ -521,20 +503,7 @@ impl Connection {
                 let length = u32::from_be_bytes([0, start[0], start[1], start[2]]) as usize;
                 self.data(id, flags, length, payload.first().map_or(0, |&padding| usize::from(padding) + 1), handler)
             }
-            (HEADERS, _) => {
-                let mut block = payload;
-                if flags & PADDED != 0 {
-                    let (&padding, rest) = payload.split_first().ok_or(error(Code::FrameSize, "HEADERS that are too short"))?;
-                    let length = rest.len().checked_sub(padding.into()).ok_or(protocol("more padding than the frame has"))?;
-                    block = &rest[..length];
-                }
-                if flags & WITH_PRIORITY != 0 {
-                    let (priority, rest) = block.split_first_chunk().ok_or(error(Code::FrameSize, "HEADERS that are too short"))?;
-                    check_priority(id, priority)?;
-                    block = rest;
-                }
-                self.fragment(id, flags & END_STREAM != 0, flags, block, handler)
-            }
+            (HEADERS, _) => self.fragment(id, flags & END_STREAM != 0, flags, header_block(id, flags, payload)?, handler),
             (PRIORITY, _) => {
                 check_priority(id, &exact(payload)?)?;
                 self.tire()
@@ -562,7 +531,7 @@ impl Connection {
                     self.output.extend_from_slice(&data);
                 } else if data == SHUTDOWN && self.closing == Closing::Asked {
                     self.closing = Closing::Last;
-                    self.write_goaway(self.last, Code::NoError);
+                    write_goaway(&mut self.output, self.last, Code::NoError);
                 }
                 self.tire()
             }
@@ -615,7 +584,7 @@ impl Connection {
             return Err(error(Code::StreamClosed, "DATA after the end of a request"));
         }
         let code = if size > stream.credit.open { Code::FlowControl } else { Code::Protocol };
-        if code == Code::FlowControl || !stream.count(left, end) {
+        if code == Code::FlowControl || !count(&mut stream.left, left, end) {
             self.credit.give_back(size, self.limits.connection_window, 0, &mut self.output);
             self.remove(index);
             handler.reset(id);
@@ -635,18 +604,9 @@ impl Connection {
         if self.unfinished.is_none() && flags & END_HEADERS != 0 {
             return self.fields(id, end, part, handler);
         }
-        // What is over the limit is still read, as later blocks build on it, and gets a 431. But not without end.
-        if self.block.len() + part.len() > (self.limits.fields as usize).saturating_mul(4) {
-            return Err(error(Code::EnhanceYourCalm, "a header block without end"));
-        }
-        self.block.extend_from_slice(part);
-        self.unfinished = Some((id, end));
-        if flags & END_HEADERS != 0 {
-            self.unfinished = None;
-            let block = mem::take(&mut self.block);
-            self.fields(id, end, &block, handler)?;
-        }
-        Ok(())
+        let block = gather(&mut self.block, part, flags, self.limits.fields)?;
+        self.unfinished = block.is_none().then_some((id, end));
+        block.map_or(Ok(()), |block| self.fields(id, end, &block, handler))
     }
 
     /// The fields of a request, or those after its body.
@@ -670,7 +630,7 @@ impl Connection {
         }
 
         if let Some(index) = open {
-            let complete = end && self.streams[index].count(0, true);
+            let complete = end && count(&mut self.streams[index].left, 0, true);
             if let Some(fields) = fields.filter(|fields| complete && check_trailers(fields).is_ok()) {
                 self.streams[index].ended = true;
                 handler.trailers(id, fields);
@@ -704,20 +664,7 @@ impl Connection {
     }
 
     fn settings(&mut self, payload: &[u8], handler: &mut impl Handler) -> Result<(), Error> {
-        let (settings, []) = payload.as_chunks::<6>() else { return Err(error(Code::FrameSize, "a frame with a wrong length")) };
-        let mut first_window = self.first_window;
-        for &[high, low, ref value @ ..] in settings {
-            let value = u32::from_be_bytes(*value);
-            match u16::from_be_bytes([high, low]) {
-                HEADER_TABLE_SIZE => self.encoder.resize(value as usize),
-                ENABLE_PUSH | NO_RFC7540_PRIORITIES if value > 1 => return Err(protocol("a setting that is neither 0 nor 1")),
-                INITIAL_WINDOW_SIZE => {
-                    first_window = i32::try_from(value).map_err(|_| error(Code::FlowControl, "a window that is too large"))?
-                }
-                MAX_FRAME_SIZE if !(1 << 14..1 << 24).contains(&value) => return Err(protocol("a wrong size for frames")),
-                _ => {}
-            }
-        }
+        let first_window = read_settings(payload, self.first_window, &mut self.encoder, |_, _| Ok(()))?;
         // Only the last value counts, or one frame could go through all streams thousands of times.
         let change = first_window - self.first_window;
         self.first_window = first_window;
@@ -795,8 +742,7 @@ impl Connection {
     }
 
     fn stop(&mut self, id: u32, ended: bool, code: Code) {
-        self.output.extend_from_slice(&head(4, RST_STREAM, 0, id));
-        self.output.extend_from_slice(&(code as u32).to_be_bytes());
+        write_reset(&mut self.output, id, code);
         if !ended {
             if self.dropped.len() >= 2 * self.limits.streams as usize {
                 self.dropped.pop_front();
@@ -828,7 +774,7 @@ impl Connection {
 
     /// How much of the body the server has not consumed.
     fn held(&self, stream: &Stream) -> u32 {
-        self.limits.stream_window - stream.credit.open - stream.credit.free
+        stream.credit.held(self.limits.stream_window)
     }
 
     fn give_back(&mut self, index: usize, bytes: u32) {
@@ -841,50 +787,19 @@ impl Connection {
         self.credit.give_back(bytes, self.limits.connection_window, 0, &mut self.output);
     }
 
-    fn write_goaway(&mut self, last: u32, code: Code) {
-        self.output.extend_from_slice(&head(8, GOAWAY, 0, 0));
-        self.output.extend_from_slice(&last.to_be_bytes());
-        self.output.extend_from_slice(&(code as u32).to_be_bytes());
-    }
-
     fn write_fields<'a>(&mut self, id: u32, status: Option<u16>, fields: impl IntoIterator<Item = (&'a [u8], &'a [u8])>, end: bool) {
-        let start = self.output.len();
-        let block = start + HEAD;
-        self.output.extend_from_slice(&[0; HEAD]);
-        self.encoder.start(&mut self.output);
-        if let Some(status) = status {
-            self.encoder.status(status, &mut self.output);
-        }
-        for (name, value) in fields {
-            if !is_about_connection(name) {
-                self.encoder.field(name, value, &mut self.output);
-            }
-        }
-        let flags = if end { END_STREAM } else { 0 };
-        let length = self.output.len() - block;
-        if length <= MAX_FRAME {
-            self.output[start..block].copy_from_slice(&head(length, HEADERS, flags | END_HEADERS, id));
-            return;
-        }
-        let rest = self.output.split_off(block + MAX_FRAME);
-        self.output[start..block].copy_from_slice(&head(MAX_FRAME, HEADERS, flags, id));
-        let mut parts = rest.chunks(MAX_FRAME).peekable();
-        while let Some(part) = parts.next() {
-            let flags = if parts.peek().is_none() { END_HEADERS } else { 0 };
-            self.output.extend_from_slice(&head(part.len(), CONTINUATION, flags, id));
-            self.output.extend_from_slice(part);
-        }
+        write_fields(&mut self.encoder, &mut self.output, id, status, fields, end);
     }
 }
 
-fn head(length: usize, kind: u8, flags: u8, stream: u32) -> [u8; HEAD] {
+pub(super) fn head(length: usize, kind: u8, flags: u8, stream: u32) -> [u8; HEAD] {
     let [_, a, b, c] = (length as u32).to_be_bytes();
     let [d, e, f, g] = stream.to_be_bytes();
     [a, b, c, kind, flags, d, e, f, g]
 }
 
 /// How much of a frame has to be there before it can be handled: all of it, but of DATA only the start.
-fn needed(start: &[u8]) -> Result<usize, Error> {
+pub(super) fn needed(start: &[u8]) -> Result<usize, Error> {
     let Some(&[a, b, c, kind, flags, ..]) = start.first_chunk::<HEAD>() else { return Ok(HEAD) };
     let length = u32::from_be_bytes([0, a, b, c]) as usize;
     let needed = if kind == DATA { usize::from(flags & PADDED != 0) } else { length };
@@ -894,7 +809,7 @@ fn needed(start: &[u8]) -> Result<usize, Error> {
     Ok(HEAD + needed)
 }
 
-fn exact<const N: usize>(payload: &[u8]) -> Result<[u8; N], Error> {
+pub(super) fn exact<const N: usize>(payload: &[u8]) -> Result<[u8; N], Error> {
     payload.try_into().map_err(|_| error(Code::FrameSize, "a frame with a wrong length"))
 }
 
@@ -906,12 +821,178 @@ fn check_priority(id: u32, &[a, b, c, d, _]: &[u8; 5]) -> Result<(), Error> {
     Ok(())
 }
 
-fn widen(window: i32, change: i32) -> Result<i32, Error> {
+pub(super) fn widen(window: i32, change: i32) -> Result<i32, Error> {
     window.checked_add(change).ok_or(error(Code::FlowControl, "a window that is too large"))
 }
 
+/// Adds to the start of a frame what has come of the rest. True once there is enough of it.
+pub(super) fn collect(partial: &mut Vec<u8>, bytes: &mut &[u8]) -> Result<bool, Error> {
+    let missing = needed(partial)? - partial.len();
+    let (start, rest) = bytes.split_at(missing.min(bytes.len()));
+    partial.extend_from_slice(start);
+    *bytes = rest;
+    // With the head complete, more may be needed.
+    Ok(needed(partial)? == partial.len())
+}
+
+/// The numbers of streams go up by two, so the distance to the first one says where a stream is.
+pub(super) fn find<S>(streams: &[S], id: u32, number: impl Fn(&S) -> u32) -> Option<usize> {
+    let guess = id.checked_sub(number(streams.first()?))? as usize / 2;
+    if streams.get(guess).is_some_and(|stream| number(stream) == id) {
+        return Some(guess);
+    }
+    // With gaps between the numbers it is further to the front.
+    streams[..guess.min(streams.len())].binary_search_by_key(&id, number).ok()
+}
+
+/// Counts a part of a body. False if it does not fit the length that was given.
+pub(super) fn count(left: &mut Option<u64>, size: usize, end: bool) -> bool {
+    let Some(left) = left else { return true };
+    let fits = size as u64 <= *left;
+    *left = left.saturating_sub(size as u64);
+    fits && (!end || *left == 0)
+}
+
+/// Remembers after a `send` who waits for room.
+pub(super) fn requeue(queue: &mut Vec<u32>, wait: &mut Wait, stream: u32, taken: usize, all: bool) {
+    let before = mem::replace(wait, if all { Wait::No } else { Wait::Blocked });
+    // Who got nothing keeps its place, or the first one would take all the room each time.
+    if before != Wait::No && (all || taken > 0) {
+        queue.retain(|&id| id != stream);
+    }
+    if !all && (before == Wait::No || taken > 0) {
+        queue.push(stream);
+    }
+}
+
+/// The header block in a HEADERS frame, without the padding and the priority.
+pub(super) fn header_block(id: u32, flags: u8, payload: &[u8]) -> Result<&[u8], Error> {
+    let mut block = payload;
+    if flags & PADDED != 0 {
+        let (&padding, rest) = payload.split_first().ok_or(error(Code::FrameSize, "HEADERS that are too short"))?;
+        let length = rest.len().checked_sub(padding.into()).ok_or(protocol("more padding than the frame has"))?;
+        block = &rest[..length];
+    }
+    if flags & WITH_PRIORITY != 0 {
+        let (priority, rest) = block.split_first_chunk().ok_or(error(Code::FrameSize, "HEADERS that are too short"))?;
+        check_priority(id, priority)?;
+        block = rest;
+    }
+    Ok(block)
+}
+
+/// Adds a part to a header block and returns the block once it is complete.
+pub(super) fn gather(block: &mut Vec<u8>, part: &[u8], flags: u8, limit: u32) -> Result<Option<Vec<u8>>, Error> {
+    // What is over the limit is still read, as later blocks build on it. But not without end.
+    if block.len() + part.len() > (limit as usize).saturating_mul(4) {
+        return Err(error(Code::EnhanceYourCalm, "a header block without end"));
+    }
+    block.extend_from_slice(part);
+    Ok((flags & END_HEADERS != 0).then(|| mem::take(block)))
+}
+
+/// Reads the settings of the other side and returns how much it takes on a new stream. `other` gets what only one side needs.
+pub(super) fn read_settings(
+    payload: &[u8],
+    mut first_window: i32,
+    encoder: &mut Encoder,
+    mut other: impl FnMut(u16, u32) -> Result<(), Error>,
+) -> Result<i32, Error> {
+    let (settings, []) = payload.as_chunks::<6>() else { return Err(error(Code::FrameSize, "a frame with a wrong length")) };
+    for &[high, low, ref value @ ..] in settings {
+        let (name, value) = (u16::from_be_bytes([high, low]), u32::from_be_bytes(*value));
+        match name {
+            HEADER_TABLE_SIZE => encoder.resize(value as usize),
+            ENABLE_PUSH | NO_RFC7540_PRIORITIES if value > 1 => return Err(protocol("a setting that is neither 0 nor 1")),
+            INITIAL_WINDOW_SIZE => {
+                first_window = i32::try_from(value).map_err(|_| error(Code::FlowControl, "a window that is too large"))?
+            }
+            MAX_FRAME_SIZE if !(1 << 14..1 << 24).contains(&value) => return Err(protocol("a wrong size for frames")),
+            _ => other(name, value)?,
+        }
+    }
+    Ok(first_window)
+}
+
+/// The first frames of a side: its settings, and the window of the connection if that is larger than every one is at first.
+pub(super) fn write_settings(settings: &[(u16, u32)], connection_window: u32, output: &mut Vec<u8>) {
+    output.extend_from_slice(&head(settings.len() * 6, SETTINGS, 0, 0));
+    for (name, value) in settings {
+        output.extend_from_slice(&name.to_be_bytes());
+        output.extend_from_slice(&value.to_be_bytes());
+    }
+    if connection_window > FIRST_WINDOW {
+        output.extend_from_slice(&head(4, WINDOW_UPDATE, 0, 0));
+        output.extend_from_slice(&(connection_window - FIRST_WINDOW).to_be_bytes());
+    }
+}
+
+/// A part of a body in as many frames as it needs.
+pub(super) fn write_data(stream: u32, bytes: &[u8], end: bool, output: &mut Vec<u8>) {
+    output.reserve(bytes.len() + (bytes.len() / MAX_FRAME + 1) * HEAD);
+    let mut rest = bytes;
+    loop {
+        let (part, after) = rest.split_at(rest.len().min(MAX_FRAME));
+        let flags = if end && after.is_empty() { END_STREAM } else { 0 };
+        output.extend_from_slice(&head(part.len(), DATA, flags, stream));
+        output.extend_from_slice(part);
+        rest = after;
+        if rest.is_empty() {
+            break;
+        }
+    }
+}
+
+pub(super) fn write_reset(output: &mut Vec<u8>, stream: u32, code: Code) {
+    output.extend_from_slice(&head(4, RST_STREAM, 0, stream));
+    output.extend_from_slice(&(code as u32).to_be_bytes());
+}
+
+pub(super) fn write_goaway(output: &mut Vec<u8>, last: u32, code: Code) {
+    output.extend_from_slice(&head(8, GOAWAY, 0, 0));
+    output.extend_from_slice(&last.to_be_bytes());
+    output.extend_from_slice(&(code as u32).to_be_bytes());
+}
+
+/// A header block in as many frames as it needs, without the fields that are about an HTTP/1.1 connection.
+pub(super) fn write_fields<'a>(
+    encoder: &mut Encoder,
+    output: &mut Vec<u8>,
+    id: u32,
+    status: Option<u16>,
+    fields: impl IntoIterator<Item = (&'a [u8], &'a [u8])>,
+    end: bool,
+) {
+    let start = output.len();
+    let block = start + HEAD;
+    output.extend_from_slice(&[0; HEAD]);
+    encoder.start(output);
+    if let Some(status) = status {
+        encoder.status(status, output);
+    }
+    for (name, value) in fields {
+        if !is_about_connection(name) {
+            encoder.field(name, value, output);
+        }
+    }
+    let flags = if end { END_STREAM } else { 0 };
+    let length = output.len() - block;
+    if length <= MAX_FRAME {
+        output[start..block].copy_from_slice(&head(length, HEADERS, flags | END_HEADERS, id));
+        return;
+    }
+    let rest = output.split_off(block + MAX_FRAME);
+    output[start..block].copy_from_slice(&head(MAX_FRAME, HEADERS, flags, id));
+    let mut parts = rest.chunks(MAX_FRAME).peekable();
+    while let Some(part) = parts.next() {
+        let flags = if parts.peek().is_none() { END_HEADERS } else { 0 };
+        output.extend_from_slice(&head(part.len(), CONTINUATION, flags, id));
+        output.extend_from_slice(part);
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     const LIMITS: Limits = Limits { streams: 10, stream_window: 0, connection_window: 100_000, fields: 4096, extended_connect: false };
@@ -919,7 +1000,7 @@ mod tests {
 
     /// Every event as a line, with the pieces of a body in one.
     #[derive(Default)]
-    struct Log(Vec<String>);
+    pub struct Log(pub Vec<String>);
 
     impl Handler for Log {
         fn request(&mut self, stream: u32, fields: Fields, length: Option<u64>, end: bool) {
@@ -945,20 +1026,20 @@ mod tests {
         }
     }
 
-    fn show(fields: &Fields) -> String {
+    pub fn show(fields: &Fields) -> String {
         let text = |bytes| String::from_utf8_lossy(bytes).into_owned();
         fields.iter().map(|(name, value)| text(name) + "=" + &text(value)).collect::<Vec<_>>().join(" ")
     }
 
-    fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    pub fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
         [&head(payload.len(), kind, flags, stream)[..], payload].concat()
     }
 
-    fn window_update(stream: u32, step: u32) -> Vec<u8> {
+    pub fn window_update(stream: u32, step: u32) -> Vec<u8> {
         frame(WINDOW_UPDATE, 0, stream, &step.to_be_bytes())
     }
 
-    fn setting(name: u16, value: u32) -> Vec<u8> {
+    pub fn setting(name: u16, value: u32) -> Vec<u8> {
         frame(SETTINGS, 0, 0, &[&name.to_be_bytes()[..], &value.to_be_bytes()].concat())
     }
 

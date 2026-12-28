@@ -635,7 +635,6 @@ const MISSING: &[(&str, &str)] = &[
     ("dav_methods", "files cannot be written over WebDAV"),
     ("degradation", "there is no such switch"),
     ("empty_gif", "write the small picture into a file"),
-    ("grpc_pass", "gRPC is not passed on yet"),
     ("internal_redirect", "write a \"rewrite\" instead"),
     ("limit_zone", "this old line is called limit_conn_zone now"),
     ("mail", "mail is not passed on"),
@@ -1379,21 +1378,27 @@ impl<'a> Translator<'a> {
         let find = |name: &str| option(line, name);
         let mut words = Vec::new();
         // In FastCGI, a connection has to be enough.
-        let is_http = around.iter().any(|line| line.name() == "proxy_pass");
+        let is_grpc = find("type") == Some("grpc");
+        let is_http = !is_grpc && around.iter().any(|line| line.name() == "proxy_pass");
         if is_http {
             words.push(word(first, find("uri").unwrap_or("/")));
+        } else if is_grpc {
+            words.push(word(first, "grpc"));
+            words.extend(find("grpc_service").map(|name| word(first, name)));
+            words.extend(find("grpc_status").into_iter().flat_map(|status| ["status", status]).map(|text| word(first, text)));
         }
         for (own, theirs, usual) in [("every", "interval", "5s"), ("fails", "fails", "1"), ("passes", "passes", "1")] {
             words.extend([word(first, own), word(first, find(theirs).unwrap_or(usual))]);
         }
         let host =
-            around.iter().find(|line| line.name() == "proxy_set_header" && line.words.get(1).is_some_and(|name| name.text == "Host"));
-        if let Some(name) = host.and_then(|line| line.words.get(2)).filter(|name| is_http && !name.text.contains('$')) {
+            around.iter().find(|line| SET_HEADERS.contains(&line.name()) && line.words.get(1).is_some_and(|name| name.text == "Host"));
+        if let Some(name) = host.and_then(|line| line.words.get(2)).filter(|name| (is_http || is_grpc) && !name.text.contains('$')) {
             words.extend([word(first, "host"), name.clone()]);
         }
         for more in &line.words[1..] {
             match more.text.split_once('=').map_or(&*more.text, |(name, _)| name) {
                 "interval" | "fails" | "passes" | "uri" | "match" | "jitter" | "keepalive_time" => {}
+                "type" | "grpc_service" | "grpc_status" if is_grpc => {}
                 "mandatory" | "persistent" => {
                     self.note(more.at, format!("\"{}\" is not needed: the first check decides at once", more.text));
                 }
@@ -1577,6 +1582,9 @@ const TRANSLATED: &[&str] = &[
     "fastcgi_cache",
     "fastcgi_pass",
     "geo",
+    "grpc_pass",
+    "grpc_read_timeout",
+    "grpc_set_header",
     "gzip",
     "gzip_types",
     "health_check",
@@ -1856,7 +1864,7 @@ impl Translator<'_> {
                 Some((family, rest)) => {
                     let key = |rest: &str| format!("{family}{rest}");
                     match rest {
-                        "pass" | "param" if family != "uwsgi_" && family != "scgi_" && family != "grpc_" => {}
+                        "pass" | "param" if family != "uwsgi_" && family != "scgi_" => {}
                         "set_header" if once("app-header") => self.app_headers(level, line, out),
                         "hide_header" | "pass_header" if once("hide") => {
                             let [hidden, shown] = [key("hide_header"), key("pass_header")];
@@ -2273,7 +2281,8 @@ impl Translator<'_> {
         let here = &first.words[0];
         // Whoever writes these three wants what every application gets here. Others get only what is written.
         let is_ours = self.is_piece || ["Host", "X-Forwarded-For", "X-Forwarded-Proto"].iter().all(|name| has(name));
-        let has_other = level.up.is_some_and(|up| up.all().any(|up| !up.here(&[SET_HEADERS[0], SET_HEADERS[1], "proxy_pass"]).is_empty()));
+        let has_other =
+            level.up.is_some_and(|up| up.all().any(|up| !up.here(&[SET_HEADERS[0], SET_HEADERS[1], "proxy_pass", "grpc_pass"]).is_empty()));
         if !is_ours {
             out.push(make(first, "app-header", vec![word(here, "none")]));
         } else if has_other && !self.is_piece {
@@ -2566,7 +2575,7 @@ impl Translator<'_> {
 }
 
 /// Lines that say who answers.
-const ANSWERS: &[&str] = &["return", "proxy_pass", "fastcgi_pass", "stub_status", "api", "prometheus"];
+const ANSWERS: &[&str] = &["return", "proxy_pass", "grpc_pass", "fastcgi_pass", "stub_status", "api", "prometheus"];
 
 /// Whether this line or one in its block fills in where the files are.
 fn is_about_folder(line: &Line) -> bool {
@@ -2780,7 +2789,7 @@ fn place(line: &Line) -> Option<(&str, Word)> {
 /// If an application answers at `/shop/`, nginx sends whoever asks for `/shop` there, before it looks at patterns and at who somebody is.
 /// Only a block for `/shop` itself comes first. This makes the block that does the same, in the words of nginx.
 fn way_to_slash(line: &Line, beside: &[&Line]) -> Option<Line> {
-    let has_app = line.block.iter().flatten().any(|line| matches!(line.name(), "proxy_pass" | "fastcgi_pass"));
+    let has_app = line.block.iter().flatten().any(|line| matches!(line.name(), "proxy_pass" | "grpc_pass" | "fastcgi_pass"));
     let (_, path) = place(line).filter(|(sign, _)| has_app && matches!(*sign, "" | "^~") && !is_challenge(line))?;
     let short = path.text.strip_suffix('/').filter(|short| short.starts_with('/') && !short.contains(['*', '{']))?;
     if beside.iter().filter_map(|line| place(line)).any(|(sign, other)| !sign.starts_with('~') && other.text == short) {
@@ -3219,11 +3228,24 @@ impl Translator<'_> {
                     }
                 }
                 out.push(make(line, "app", vec![to]));
-                if level.list(&SET_HEADERS).is_empty() && !self.is_piece {
-                    // nginx tells the application nothing about the visitor, and calls it by its own name.
-                    out.push(make(line, "app-header", vec![word(here, "none")]));
-                    out.push(make(line, "app-header", vec![word(here, "Host"), word(here, "{app}")]));
+                self.tell_nothing(level, line, out);
+            }
+            "grpc_pass" => {
+                let Some(to) = line.words.get(1) else { return };
+                let is_same = |line: &Line| line.words.get(1).is_some_and(|name| name.text == to.text);
+                let has_scheme = |line: &&Line| is_same(line) && line.words.get(2).is_some_and(|value| value.text.contains("://"));
+                if to.text.starts_with('$') && level.list(&["set"]).iter().any(has_scheme) {
+                    let text = "whether the way to the application is encrypted has to be known before a request comes, so grpc:// or \
+                                grpcs:// stands before the variable and not in it";
+                    self.wrong(line.at(), text, Fix::Do(format!("Take it out of \"set\", and write: grpc_pass grpc://{};", to.text)));
+                    return;
                 }
+                let mut to = self.fill(to);
+                if !["grpc://", "grpcs://"].iter().any(|scheme| to.text.starts_with(scheme)) {
+                    to.text.insert_str(0, "grpc://");
+                }
+                out.push(make(line, "app", vec![to]));
+                self.tell_nothing(level, line, out);
             }
             "fastcgi_pass" => self.php(level, line, out),
             name => {
@@ -3234,6 +3256,15 @@ impl Translator<'_> {
             }
         }
         Self::keep_remarks(line, before, out);
+    }
+
+    /// Without a line about headers, nginx tells the application nothing about the visitor, and calls it by its own name.
+    fn tell_nothing(&self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        let here = &line.words[0];
+        if level.list(&SET_HEADERS).is_empty() && !self.is_piece {
+            out.push(make(line, "app-header", vec![word(here, "none")]));
+            out.push(make(line, "app-header", vec![word(here, "Host"), word(here, "{app}")]));
+        }
     }
 
     fn php(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
@@ -3636,6 +3667,37 @@ mod tests {
     }
 
     #[test]
+    fn calls_with_grpc_go_to_the_application() {
+        let block = |lines: &str| {
+            let head = "upstream calls { server 10.0.0.5:50051; } server { listen 80; server_name a.test; location /shop.Cart/ {";
+            let (new, config) = good(&format!("{head} {lines} }} }}"));
+            let found = config.sites[0].find(b"/shop.Cart/Get").clone();
+            assert!(matches!(&found.answer, crate::model::Answer::App(app) if app.is_grpc()), "{new}");
+            let line = new.lines().find(|line| line.trim_start().starts_with("app ")).map(|line| line.trim().to_owned());
+            (line.unwrap_or_default(), found.settings.clone(), new)
+        };
+        for (theirs, own) in [
+            ("grpc://127.0.0.1:50051", "grpc://127.0.0.1:50051"),
+            ("127.0.0.1:50051", "grpc://127.0.0.1:50051"),
+            ("grpcs://calls", "grpcs://calls"),
+            ("calls", "grpc://calls"),
+            ("unix:/run/calls.sock", "grpc://unix:/run/calls.sock"),
+            ("grpc://$http_x_to", "grpc://{header.x-to}"),
+        ] {
+            assert_eq!(block(&format!("grpc_pass {theirs};")).0, format!("app {own}"));
+        }
+        let (_, settings, new) = block("grpc_pass calls; grpc_read_timeout 1h; grpc_connect_timeout 3s; grpc_set_header X-A b;");
+        assert!(
+            settings.times.is_answer_chosen && settings.times.answer.as_secs() == 3600 && settings.times.connect.as_secs() == 3,
+            "{new}"
+        );
+        assert!(new.contains("app-header X-A b"), "{new}");
+        assert!(!block("grpc_pass calls;").1.times.is_answer_chosen);
+        let (_, problems, _) = say("server { listen 80; set $to grpcs://10.0.0.5:443; location / { grpc_pass $to; } }");
+        assert!(problems.len() == 1 && problems[0].contains("stands before the variable"), "{problems:?}");
+    }
+
+    #[test]
     fn checks_move_to_the_group() {
         let checks = |lines: &str, location: &str| {
             let (new, config) = good(&format!(
@@ -3655,6 +3717,8 @@ mod tests {
         assert_eq!(checks("match good { status 200; }", good), "check / every 5s fails 1 passes 1 status 200");
         assert_eq!(checks("match good { status 200-399 404; }", good), "check / every 5s fails 1 passes 1 status 200-399 404");
         assert_eq!(checks("match good { status ! 500-599; }", good), "check / every 5s fails 1 passes 1 status 100-499");
+        let grpc = "grpc_pass grpc://shop; health_check type=grpc grpc_service=shop.Cart grpc_status=12 mandatory;";
+        assert_eq!(checks("", grpc), "check grpc shop.Cart status 12 every 5s fails 1 passes 1");
         // Nobody can ask for a path in FastCGI.
         assert_eq!(checks("", "fastcgi_pass shop; health_check uri=/up;"), "check every 5s fails 1 passes 1");
         let (new, problems, notes) = say("match good { status 200; body ~ fine; }

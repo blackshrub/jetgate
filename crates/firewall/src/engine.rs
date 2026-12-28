@@ -40,7 +40,12 @@ pub struct Request<'a> {
     pub server: SocketAddr,
     /// The rules only write down what they find.
     pub watch: bool,
+    /// The server knows this kind of content, although the list of allowed kinds lacks it.
+    pub knows_kind: bool,
 }
+
+/// The rule of the OWASP project that compares the kind of content with a list.
+const ABOUT_KINDS: u32 = 920420;
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -301,6 +306,7 @@ pub struct Firewall {
     /// Filters with all rules, for requests that leave what was foreseen.
     full: [Filter; 2],
     id: u64,
+    about_kinds: Option<usize>,
 }
 
 impl Firewall {
@@ -314,7 +320,8 @@ impl Firewall {
             [0..p.starts[2], p.starts[2]..p.starts[PHASES]].map(|rules| Filter::new(p, rules, fold, shortcuts, &mut known))
         };
         let full = filters(&program, &fold);
-        let mut f = Self { short: full.clone(), full, program, fold, id: COUNT.fetch_add(1, Relaxed) };
+        let about_kinds = program.rules.iter().position(|rule| rule.id == ABOUT_KINDS);
+        let mut f = Self { short: full.clone(), full, program, fold, id: COUNT.fetch_add(1, Relaxed), about_kinds };
         if shortcuts {
             f.fold = Fold::new(&f);
             f.short = filters(&f.program, &f.fold);
@@ -358,7 +365,16 @@ impl Firewall {
             self.request_head(
                 &mut w,
                 &mut t,
-                &Request { method, target, protocol: b"HTTP/1.1", headers: &headers, client: address, server: address, watch: false },
+                &Request {
+                    method,
+                    target,
+                    protocol: b"HTTP/1.1",
+                    headers: &headers,
+                    client: address,
+                    server: address,
+                    watch: false,
+                    knows_kind: false,
+                },
             );
             self.request_body(&mut w, &mut t, body);
             self.response_head(&mut w, &mut t, b"HTTP/1.1", 200, &[(b"Content-Type", b"text/html")]);
@@ -385,6 +401,9 @@ impl Firewall {
             t.mode = Mode::DetectionOnly;
         }
         t.read_head(&self.program, r);
+        if let Some(rule) = self.about_kinds.filter(|_| r.knows_kind) {
+            t.removed.set(rule);
+        }
         self.phase(w, t, 1)
     }
 
@@ -1591,6 +1610,7 @@ mod tests {
             client: NOWHERE,
             server: NOWHERE,
             watch: false,
+            knows_kind: false,
         };
         let verdicts = vec![
             f.request_head(&mut w, &mut t, &head),

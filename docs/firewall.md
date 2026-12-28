@@ -21,6 +21,7 @@ The address, the header fields and the body of every request. In a body, the rul
 and the values of a JSON or XML document.
 
 - **Unreadable bodies:** a body that is not what its `Content-Type` says, such as a broken JSON document, receives status 400.
+- **gRPC calls:** the address and the header fields are inspected. The [messages](applications.md#grpc) are binary and are not.
 - **Long bodies:** up to 1 MB and 10,000 values are checked, without uploaded files. A longer form, JSON or XML document receives status 413,
   because its rest would reach the application without a check.
 

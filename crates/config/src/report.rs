@@ -1,7 +1,7 @@
 //! Reads whatever configuration somebody has, and tells them how it is.
 use crate::{
     apache, load,
-    model::{Answer, App, Area, Config, Site, To},
+    model::{Answer, App, Area, Config, Site, Speaks, To},
     nginx,
     tree::{self, Fix, Line, Problem, Sources},
     value::{NAMED_VALUES, VALUES},
@@ -466,7 +466,8 @@ fn describe(config: &Config, area: &Area) -> String {
     match &area.answer {
         Answer::Nobody => "answers 404".to_owned(),
         Answer::Files => format!("files {}", folder.unwrap_or_default()),
-        Answer::App(App { to, fcgi: Some(_), .. }) => format!("php {}", target(config, to)),
+        Answer::App(App { to, speaks: Speaks::Fcgi(_), .. }) => format!("php {}", target(config, to)),
+        Answer::App(App { to, speaks: Speaks::Grpc, .. }) => format!("grpc {}", target(config, to)),
         Answer::App(App { to, .. }) => match (folder, &area.settings.tries) {
             (Some(folder), Some(_)) if !area.settings.like_nginx => format!("files {folder}, then app {}", target(config, to)),
             _ => format!("app {}", target(config, to)),

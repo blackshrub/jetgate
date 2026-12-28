@@ -944,9 +944,17 @@ impl Loader {
     /// Reads how the server finds out whether the members of a group are well.
     fn check(&mut self, line: &Line) -> Option<Check> {
         let usual = Duration::from_secs(2);
-        let mut check = Check { path: None, every: usual, within: Duration::ZERO, statuses: Vec::new(), host: None, fails: 2, passes: 2 };
+        let mut check =
+            Check { path: None, grpc: None, every: usual, within: Duration::ZERO, statuses: Vec::new(), host: None, fails: 2, passes: 2 };
         let mut words = line.words[1..].iter().peekable();
+        const NAMES: [&str; 6] = ["every", "within", "status", "host", "fails", "passes"];
         check.path = words.next_if(|word| word.text.starts_with('/')).map(|word| word.text.clone());
+        if check.path.is_none() && words.next_if(|word| word.text == "grpc").is_some() {
+            let is_service = |name: &str| name.len() <= 100 && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-/".contains(&c));
+            let service = words.next_if(|word| !NAMES.contains(&&*word.text) && is_service(&word.text));
+            check.grpc = Some(service.map(|word| word.text.clone()).unwrap_or_default());
+        }
+        let read_status = if check.grpc.is_some() { statuses_of_grpc } else { statuses };
         while let Some(word) = words.next() {
             let time = |next: Option<&Word>| time(&next?.text).filter(|time| !time.is_zero());
             let number = |next: Option<&Word>| next?.text.parse().ok().filter(|&number| number > 0);
@@ -954,11 +962,12 @@ impl Loader {
                 "every" | "within" => "a time behind it, such as 2s",
                 "fails" | "passes" => "a number behind it, such as 2",
                 "host" => "a name behind it, such as example.com",
+                "status" if check.grpc.is_some() => "a status of gRPC behind it, from 1 to 16, such as 12",
                 "status" => "a number behind it, such as 200 or 200-299",
                 other => {
-                    let near = nearest(other, ["every", "within", "status", "host", "fails", "passes"]);
-                    let all = "Behind \"check\" there may be a path, and then in any order: every 2s, within 2s, status 200 204, \
-                               host example.com, fails 2, passes 2.";
+                    let near = nearest(other, NAMES);
+                    let all = "Behind \"check\" there may be a path, or grpc and the name of a service, and then in any order: every 2s, \
+                               within 2s, status 200 204, host example.com, fails 2, passes 2.";
                     self.wrong(word.at, format!("\"{other}\" does not belong to a check"), near_or(near, Fix::Do(all.to_owned())));
                     return None;
                 }
@@ -971,7 +980,7 @@ impl Loader {
                 "host" => words.next().map(|name| check.host = Some(name.text.clone())),
                 _ => {
                     let before = check.statuses.len();
-                    while let Some(good) = words.peek().and_then(|word| statuses(&word.text)) {
+                    while let Some(good) = words.peek().and_then(|word| read_status(&word.text)) {
                         check.statuses.push(good);
                         words.next();
                     }
@@ -979,7 +988,11 @@ impl Loader {
                 }
             };
             if found.is_none() {
-                let example = "For example: check /health every 2s within 1s status 200";
+                let example = if check.grpc.is_some() {
+                    "For example: check grpc shop.Cart every 2s within 1s status 12"
+                } else {
+                    "For example: check /health every 2s within 1s status 200"
+                };
                 self.wrong(word.at, format!("\"{}\" needs {what}", word.text), Fix::Do(example.to_owned()));
                 return None;
             }
@@ -987,7 +1000,7 @@ impl Loader {
         if check.within.is_zero() {
             check.within = check.every;
         }
-        if check.path.is_none() && (check.host.is_some() || !check.statuses.is_empty()) {
+        if check.path.is_none() && check.grpc.is_none() && (check.host.is_some() || !check.statuses.is_empty()) {
             let text = "without a path, a check only opens a connection. There is no name in that, and no status";
             let mut right = line.words.clone();
             right.insert(1, Word { text: "/health".to_owned(), ..Word::default() });
@@ -1047,6 +1060,10 @@ impl Loader {
         }
         Some((To::Group(number), tls, path))
     }
+}
+
+fn is_grpc(address: &str) -> bool {
+    address.starts_with("grpc://") || address.starts_with("grpcs://")
 }
 
 /// Whether browsers and applications all read it as the name of a cookie.
@@ -1835,6 +1852,7 @@ impl Loader {
         if said_access {
             close(&mut own.settings.access);
         }
+        self.beside_grpc(lines);
         if has_files.is_some() && !matches!(answer, Some(Answer::Files)) && answer.is_none() {
             answer = Some(Answer::Files);
         }
@@ -2191,7 +2209,7 @@ impl Loader {
                 None => self.needs(line, first, "a number like 429").unwrap_or_default(),
             },
             "upload" => match first.and_then(|word| if word.text == "unlimited" { Some(0) } else { size(&word.text) }) {
-                Some(size) => settings.upload = size,
+                Some(size) => (settings.upload, settings.is_upload_chosen) = (size, true),
                 None => self.needs(line, first, "a size, or the word unlimited").unwrap_or_default(),
             },
             "rules" if is_off => settings.rules = None,
@@ -2296,10 +2314,18 @@ impl Loader {
                     Some("send") => &mut times.send,
                     Some("connect") => &mut times.connect,
                     Some("app-send") => &mut times.app_send,
-                    Some("answer") => &mut times.answer,
+                    Some("answer") => {
+                        times.is_answer_chosen = true;
+                        &mut times.answer
+                    }
+                    Some("websocket") => times.websocket.insert(time),
                     Some("half-closed") => &mut times.half_closed,
                     _ => {
-                        self.needs::<()>(line, first, "one of head, body, idle, send, connect, app-send, answer and half-closed");
+                        self.needs::<()>(
+                            line,
+                            first,
+                            "one of head, body, idle, send, connect, app-send, answer, websocket and half-closed",
+                        );
                         return true;
                     }
                 };
@@ -2769,11 +2795,7 @@ impl Loader {
     fn app(&mut self, line: &Line, words: &[Word], head: Option<&Head>) -> Option<App> {
         let Some(first) = words.first() else { return self.needs(line, None, "an address") };
         let (to, tls, by) = self.target(line, words)?;
-        match to {
-            To::Group(number) => self.asked.extend([number]),
-            // Any of them may be meant.
-            To::Text(_) => self.asked.extend(0..self.config.groups.len()),
-        }
+        self.ask_for(&to);
         let path = match by {
             None => None,
             Some(by) if by.contains('{') => Some(NewPath::Whole(self.text(&Word { text: by, ..first.clone() }))),
@@ -2788,7 +2810,53 @@ impl Loader {
                 None => Some(NewPath::Start { skip: 1, by }),
             },
         };
-        Some(App { to, tls, path, fcgi: None })
+        Some(App { to, tls, path, speaks: Speaks::Http })
+    }
+
+    /// An application that speaks gRPC. Its address is read like any other.
+    fn grpc(&mut self, line: &Line, words: &[Word]) -> Option<App> {
+        let mut plain = words.to_vec();
+        // This is as long as before, so marks stay in their places.
+        plain[0].text.replace_range(..4, "http");
+        let (to, tls, path) = self.target(line, &plain)?;
+        self.ask_for(&to);
+        if let Some(path) = path {
+            let first = &words[0];
+            let bare = first.text.strip_suffix(&*path).unwrap_or(&first.text).trim_end_matches(':').to_owned();
+            let text = "no path can stand behind the address here, because the path of a call names its service and method";
+            self.wrong(first.at, text, Fix::Here(bare));
+            return None;
+        }
+        Some(App { to, tls, path: None, speaks: Speaks::Grpc })
+    }
+
+    /// Finds the lines of a block that mean nothing to an application that speaks gRPC.
+    fn beside_grpc(&mut self, lines: &[Line]) {
+        if !lines.iter().any(|line| line.name() == "app" && line.words.iter().any(|word| is_grpc(&word.text))) {
+            return;
+        }
+        let out = || Fix::Do("Take this line out.".to_owned());
+        for line in lines {
+            let (text, fix) = match line.name() {
+                "files" | "file" => {
+                    let own = format!("/path/* {}", as_written(&line.words, line.block.is_some()));
+                    ("a call with gRPC never asks for a file, so files need a path of their own", Fix::Line(own))
+                }
+                "cache" => ("an answer over gRPC belongs to one call and cannot be stored", out()),
+                "copy" => ("a call with gRPC cannot be copied, because both sides speak at the same time", out()),
+                "buffer" => ("gRPC passes every message on at once, so nothing is held back here", out()),
+                _ => continue,
+            };
+            self.wrong(line.at(), text, fix);
+        }
+    }
+
+    fn ask_for(&mut self, to: &To) {
+        match to {
+            To::Group(number) => self.asked.extend([*number]),
+            // Any of them may be meant.
+            To::Text(_) => self.asked.extend(0..self.config.groups.len()),
+        }
     }
 
     /// Reads which tokens let a visitor in. A file with keys is read at once, so that a broken one is found before
@@ -2939,8 +3007,8 @@ impl Loader {
             "ask" => {
                 // The question goes to one path, whatever the visitor wants.
                 let who = match self.who(line, words, None) {
-                    Some(Second::App(App { path: Some(NewPath::Start { by, .. }), to, tls, fcgi })) => {
-                        Some(Second::App(App { path: Some(NewPath::Whole(Text::fixed(&by))), to, tls, fcgi }))
+                    Some(Second::App(App { path: Some(NewPath::Start { by, .. }), to, tls, speaks })) => {
+                        Some(Second::App(App { path: Some(NewPath::Whole(Text::fixed(&by))), to, tls, speaks }))
                     }
                     who => who,
                 };
@@ -3052,6 +3120,7 @@ impl Loader {
                 settings.root = Some(Folder { root, skip, is_file });
                 Some(Answer::Files)
             }
+            "app" if words.first().is_some_and(|first| is_grpc(&first.text)) => self.grpc(line, words).map(Answer::App),
             "app" => self.app(line, words, head).map(Answer::App),
             "php" | "fastcgi" => {
                 if words.is_empty() {
@@ -3059,7 +3128,8 @@ impl Loader {
                 }
                 let (to, _, _) = self.target(line, words)?;
                 if let To::Group(number) = to
-                    && let Some(path) = self.config.groups[number].check.as_ref().and_then(|check| check.path.clone())
+                    && let Some(check) = &self.config.groups[number].check
+                    && let Some(path) = check.path.clone().or_else(|| check.grpc.as_ref().map(|_| "grpc".to_owned()))
                 {
                     let text =
                         format!("this group is checked with \"{path}\", which is a question in HTTP, and here it is asked in FastCGI");
@@ -3096,7 +3166,7 @@ impl Loader {
                     // It sees the same folder as this server. A new version behind a link holds at once, also for what PHP keeps.
                     (fcgi.root, fcgi.is_checked) = (Some(Text::from(Value::RealRoot)), true);
                 }
-                Some(Answer::App(App { to, tls: false, path: None, fcgi: Some(Box::new(fcgi)) }))
+                Some(Answer::App(App { to, tls: false, path: None, speaks: Speaks::Fcgi(Box::new(fcgi)) }))
             }
             "redirect" | "respond" => self.respond(line).map(Answer::Respond),
             "metrics" => match first.map(|word| &*word.text) {
@@ -3327,6 +3397,13 @@ pub(crate) fn statuses(text: &str) -> Option<(u16, u16)> {
     Some((status(first)?, status(last)?)).filter(|(first, last)| first <= last)
 }
 
+/// Reads a status of gRPC that is not 0, or some in a row.
+fn statuses_of_grpc(text: &str) -> Option<(u16, u16)> {
+    let (first, last) = text.split_once('-').unwrap_or((text, text));
+    let read = |text: &str| text.parse().ok().filter(|number| (1..=16).contains(number));
+    Some((read(first)?, read(last)?)).filter(|(first, last)| first <= last)
+}
+
 /// Whether this can be the name of a header.
 fn is_token(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
@@ -3443,7 +3520,7 @@ mod tests {
             let whole = match place {
                 Place::Top => format!("{text}\nexample.com files /var/www"),
                 Place::Stream => format!("tcp://example.com {{\napp 1\n{text}\n}}"),
-                _ if text.starts_with("files") => format!("example.com {{\n{text}\n}}"),
+                _ if text.starts_with("files") || text.starts_with("app grpc") => format!("example.com {{\n{text}\n}}"),
                 _ => format!("example.com {{\nfiles /var/www\n{text}\n}}"),
             };
             let file = sources.add(Path::new("x"), whole);
@@ -3617,7 +3694,8 @@ mod tests {
         };
         let seconds = Duration::from_secs;
         assert_eq!(check(""), None);
-        let usual = Check { path: None, every: seconds(2), within: seconds(2), statuses: vec![], host: None, fails: 2, passes: 2 };
+        let usual =
+            Check { path: None, grpc: None, every: seconds(2), within: seconds(2), statuses: vec![], host: None, fails: 2, passes: 2 };
         assert_eq!(check("check"), Some(usual.clone()));
         assert_eq!(check("check /health"), Some(Check { path: Some("/health".into()), ..usual.clone() }));
         let slower = Check { path: Some("/health".into()), every: seconds(10), within: seconds(10), ..usual.clone() };
@@ -3627,11 +3705,18 @@ mod tests {
             check("check /health status 200 301-399 host shop.test passes 1 within 1s fails 3 every 10s"),
             Some(Check { host: Some("shop.test".into()), ..all })
         );
+        let grpc = Check { grpc: Some(String::new()), ..usual.clone() };
+        assert_eq!(check("check grpc"), Some(grpc.clone()));
+        assert_eq!(check("check grpc status 12"), Some(Check { statuses: vec![(12, 12)], ..grpc.clone() }));
+        let service = Check { grpc: Some("shop.v1.Cart".into()), host: Some("shop.test".into()), fails: 3, ..grpc };
+        assert_eq!(check("check grpc shop.v1.Cart host shop.test fails 3"), Some(service));
         // A script in FastCGI cannot be asked for a path, and a connection is enough.
         let text = |line: &str| format!("group php {{\n127.0.0.1:9000\n{line}\n}}\nexample.com {{\nfiles /var/www\nphp php\n}}");
         assert_eq!(good(&text("check every 5s")).groups[0].check, Some(Check { every: seconds(5), within: seconds(5), ..usual }));
-        let refused = read(&text("check /health")).err().unwrap();
-        assert!(refused.contains("a question in HTTP"), "{refused}");
+        for line in ["check /health", "check grpc"] {
+            let refused = read(&text(line)).err().unwrap();
+            assert!(refused.contains("a question in HTTP"), "{refused}");
+        }
     }
 
     #[test]
@@ -3821,5 +3906,16 @@ mod tests {
         assert_eq!((rate("20/s"), rate("10r/m"), rate("0/s")), (Some((20_000, 20)), Some((167, 10)), None));
         assert!(net("10.0.0.0/8").is_some_and(|net| net.holds(IpAddr::from([10, 1, 2, 3])) && !net.holds(IpAddr::from([11, 0, 0, 0]))));
         assert!(net("10.0.0.0/33").is_none() && net("::1").is_some());
+    }
+
+    #[test]
+    fn an_application_can_speak_grpc() {
+        let all = [("grpc://10.0.0.1", false, 80), ("grpcs://10.0.0.1", true, 443), ("grpc://10.0.0.1:50051", false, 50051)];
+        for (address, tls, port) in all {
+            let config = good(&format!("http://a.test {{\n  app {address}\n}}\n"));
+            let Answer::App(app) = &config.sites[0].area.answer else { panic!("{address}") };
+            assert!(app.is_grpc() && app.tls == tls, "{address}");
+            assert!(matches!(config.groups[0].members[0].address, Address::Ip(_, own) if own == port), "{address}");
+        }
     }
 }

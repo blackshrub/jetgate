@@ -16,6 +16,7 @@ mod epoll;
 mod errors;
 mod exchange;
 mod files;
+mod grpc;
 mod handover;
 mod http;
 mod http1;

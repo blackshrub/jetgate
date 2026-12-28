@@ -284,6 +284,7 @@ fn send(f: &Firewall, w: &mut Worker, t: &mut Inspection, s: &Sent) -> String {
         client: address,
         server: address,
         watch: false,
+        knows_kind: false,
     };
     let mut all = String::new();
     for phase in 1..=s.last {

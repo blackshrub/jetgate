@@ -153,7 +153,7 @@ All functions are part of the one program and need no additional module.
 | [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, quantum-safe key exchange (X25519MLKEM768) |
 | [Response cache](docs/cache.md) | One request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
 | [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, names and passwords from a file, JSON Web Tokens with the keys of Keycloak, Entra ID or any other OpenID Connect issuer, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
-| [Applications](docs/applications.md) | HTTP, HTTPS with certificate verification, WebSocket, [PHP-FPM and FastCGI](docs/php.md), [a copy of each request](docs/copy.md) for a test system |
+| [Applications](docs/applications.md) | HTTP, HTTPS with certificate verification, WebSocket, [gRPC](docs/applications.md#grpc), [PHP-FPM and FastCGI](docs/php.md), [a copy of each request](docs/copy.md) for a test system |
 | [Delivery](docs/compression.md) | HTTP/1.1, HTTP/2 and HTTP/3, Zstandard, Brotli and gzip, [prioritised delivery and 103 Early Hints](docs/order.md) |
 | [TCP and TLS forwarding](docs/tcp.md) | Databases, mail and other protocols, by port or by server name |
 | [Operation](docs/running.md) | Configuration changes and upgrades without interrupting requests, [Prometheus metrics](docs/metrics.md), [error responses](docs/errors.md) for browsers and for programs, return to the previous version if a new one fails |
@@ -171,7 +171,7 @@ All functions are part of the one program and need no additional module.
 | Active health checks | **Yes** | Yes | Yes | Paid | Paid | Yes |
 | Request queue when all servers are busy | **Yes** | Yes | Partial | Paid | Paid | Yes |
 | Sticky sessions | **Yes** | Yes | Yes | Yes | Yes | Yes |
-| gRPC proxying | No | Yes | Yes | Yes | Yes | Yes |
+| gRPC proxying | **Yes** | Yes | Yes | Yes | Yes | Yes |
 | Response cache | **Yes** | Partial | Partial | Yes | Yes | Yes |
 | Purging single pages | **Yes** | No | Partial | Partial | Paid | Yes |
 | HTTP/3 | **Yes** | Partial | Yes | Partial | Partial | Partial |
@@ -232,7 +232,6 @@ the server changes.
 
 In development:
 
-- gRPC proxying
 - Single sign-on with OpenID Connect, without an external service
 - Rate limits and cache purging across several servers
 - Import of Caddy and HAProxy configurations

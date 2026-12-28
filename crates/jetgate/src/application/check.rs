@@ -12,8 +12,13 @@ use crate::{
     socket::Socket,
 };
 use config::model::Check;
+use protocols::{
+    Fields,
+    http2::{Answers, Client, Code, Limits},
+};
 use std::{
     io::{self, ErrorKind, Write},
+    mem,
     rc::{Rc, Weak},
     time::Duration,
 };
@@ -94,10 +99,13 @@ async fn ask(member: &Member, check: &Check, secured: Option<&super::Secured>) -
 }
 
 async fn answer(member: &Member, check: &Check, secured: Option<&super::Secured>) -> Result<(), String> {
+    if let Some(service) = &check.grpc {
+        return serves(member, check, service, secured).await;
+    }
     // The time counts until the end of the answer.
     let link = member.connect(check.within, secured).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;
     let Some(path) = &check.path else { return Ok(()) };
-    let host = check.host.as_deref().unwrap_or(if member.name.starts_with("unix:") { "localhost" } else { &member.name });
+    let host = host_for(member, check);
     let mut request = Text::new();
     let _ = write!(request, "GET {path} HTTP/1.1\r\nhost: {host}\r\nuser-agent: jetgate-check\r\naccept: */*\r\nconnection: close\r\n\r\n");
     let closed = || format!("it closed the connection without an answer to GET {path}");
@@ -132,6 +140,120 @@ async fn answer(member: &Member, check: &Check, secured: Option<&super::Secured>
         check.statuses.iter().any(|&(first, last)| (first..=last).contains(&status))
     };
     is_good.then_some(()).ok_or_else(|| format!("GET {path} was answered with {status}"))
+}
+
+fn host_for<'a>(member: &'a Member, check: &'a Check) -> &'a str {
+    check.host.as_deref().unwrap_or(if member.name.starts_with("unix:") { "localhost" } else { &member.name })
+}
+
+/// What an application says about its health in gRPC.
+#[derive(Default)]
+struct Health {
+    http: u16,
+    status: Option<u16>,
+    message: Vec<u8>,
+    is_over: bool,
+}
+
+impl Health {
+    fn read(&mut self, fields: &Fields) {
+        let status = fields.get(b"grpc-status").and_then(|text| str::from_utf8(text).ok()?.trim().parse().ok());
+        self.status = status.or(self.status);
+    }
+}
+
+impl Answers for Health {
+    fn informational(&mut self, _: u32, _: u16, _: Fields) {}
+
+    fn head(&mut self, _: u32, status: u16, fields: Fields, end: bool) {
+        (self.http, self.is_over) = (status, end);
+        self.read(&fields);
+    }
+
+    fn data(&mut self, _: u32, bytes: &[u8], end: bool) {
+        self.message.extend_from_slice(&bytes[..bytes.len().min(MOST - self.message.len())]);
+        self.is_over = end;
+    }
+
+    fn trailers(&mut self, _: u32, fields: Fields) {
+        self.read(&fields);
+        self.is_over = true;
+    }
+
+    fn reset(&mut self, _: u32, _: Code) {
+        self.is_over = true;
+    }
+
+    fn refused(&mut self, _: u32) {
+        self.is_over = true;
+    }
+
+    fn writable(&mut self, _: u32) {}
+}
+
+/// Asks an application how it is, as the service `grpc.health.v1.Health` of the gRPC project wants to be asked: a message with the name of
+/// a service goes there, and a number comes back.
+async fn serves(member: &Member, check: &Check, service: &str, secured: Option<&super::Secured>) -> Result<(), String> {
+    const QUESTION: &str = "the question about its health";
+    let (link, mut came) = member.open(check.within, secured).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;
+    let silent = |e: io::Error| match e.kind() {
+        ErrorKind::TimedOut => format!("{QUESTION} was not answered within {}", said(check.within)),
+        _ => format!("it closed the connection without an answer to {QUESTION}"),
+    };
+    let window = MOST as u32;
+    let limits = Limits { streams: 1, stream_window: window, connection_window: window, fields: window, extended_connect: false };
+    let (mut client, mut health) = (Client::new(limits), Health::default());
+    let scheme: &[u8] = if secured.is_some() { b"https" } else { b"http" };
+    let fields: [(&[u8], &[u8]); 7] = [
+        (b":method", b"POST"),
+        (b":scheme", scheme),
+        (b":authority", host_for(member, check).as_bytes()),
+        (b":path", b"/grpc.health.v1.Health/Check"),
+        (b"content-type", b"application/grpc"),
+        (b"te", b"trailers"),
+        (b"user-agent", b"jetgate-check"),
+    ];
+    let stream = client.request(fields, false).unwrap_or_default();
+    client.send(stream, &question(service), true);
+    loop {
+        if !came.is_empty() {
+            client.receive(&came, &mut health).map_err(|e| format!("it does not speak HTTP/2 there: {}", e.reason))?;
+        }
+        if health.is_over {
+            break;
+        }
+        let output = mem::take(client.output());
+        if !output.is_empty() {
+            link.send(Text::from(output).into(), false).await.map_err(silent)?;
+        }
+        came = link.receive().await.map_err(silent)?;
+        if came.is_empty() {
+            return Err(silent(ErrorKind::UnexpectedEof.into()));
+        }
+    }
+    here().spawn(finish(link));
+    let whose = if service.is_empty() { String::new() } else { format!(" about \"{service}\"") };
+    match health.status {
+        Some(0) => match (health.message.get(5..), service) {
+            (Some([0x08, 1, ..]), _) => Ok(()),
+            // Zero is not written: it does not know yet.
+            (Some([]) | Some([0x08, ..]), _) => Err(format!("it says{whose} that it is not ready")),
+            _ => Err(format!("what it answers to {QUESTION} cannot be read")),
+        },
+        Some(status) if check.statuses.iter().any(|&(first, last)| (first..=last).contains(&status)) => Ok(()),
+        Some(5) if !service.is_empty() => Err(format!("it does not know a service \"{service}\"")),
+        Some(12) => Err("it does not have the service grpc.health.v1.Health. If that is enough, write: check grpc status 12".to_owned()),
+        Some(status) => Err(format!("{QUESTION} was answered with the status {status} of gRPC")),
+        None if health.http > 0 && health.http != 200 => Err(format!("{QUESTION} was answered with {}", health.http)),
+        None => Err(format!("it gave up {QUESTION}")),
+    }
+}
+
+/// The message with this name: its length, and the field 1 if the name is not empty.
+fn question(service: &str) -> Vec<u8> {
+    let name = &service.as_bytes()[..service.len().min(127)];
+    let field = if name.is_empty() { Vec::new() } else { [&[0x0a, name.len() as u8], name].concat() };
+    [&[0, 0, 0, 0, field.len() as u8], &*field].concat()
 }
 
 /// Takes the rest of an answer, so that the application does not see a broken connection each time.

@@ -3,6 +3,7 @@ use crate::{
     http,
     http1::LINGER,
     known::Visitor,
+    net,
     part::Part,
     runtime::{Bell, here, keep_text},
     server::{self, Counted},
@@ -19,6 +20,7 @@ use std::{
     future::poll_fn,
     io::{self, ErrorKind},
     mem,
+    os::fd::{AsRawFd, RawFd},
     rc::Rc,
     task::Poll,
     time::Duration,
@@ -52,24 +54,18 @@ struct Shared {
     is_leaving: Cell<bool>,
     /// A long body is about to come.
     has_much: Cell<bool>,
+    /// The connection, as long as nobody has asked the kernel to watch over it.
+    unwatched: Cell<Option<RawFd>>,
 }
 
 /// Answers the requests of a client until it leaves. What it has said so far has come already.
 pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Counted) {
     let Some(times) = server::current().map(|setup| setup.times_for(&visitor).clone()) else { return };
-    let shared = Rc::new(Shared {
-        http: RefCell::new(Connection::new(LIMITS)),
-        streams: RefCell::default(),
-        bell: Bell::default(),
-        crowd: RefCell::default(),
-        called: Cell::new(0),
-        row: Cell::default(),
-        is_idle: Cell::new(true),
-        is_leaving: Cell::new(false),
-        has_much: Cell::new(false),
-    });
+    let shared = Rc::new(Shared::new());
+    shared.unwatched.set(Some(socket.as_raw_fd()));
     here().limit(times.idle.max(times.head));
     let result = shared.serve(&socket, &Rc::new(visitor), came, times.idle).await;
+    shared.unwatched.take();
     // The others end by themselves, and write down that nobody has waited for them.
     shared.streams.take().iter().for_each(|(_, stream)| stream.give_up());
     if result.is_ok() || result.is_err_and(|e| matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::InvalidData)) {
@@ -78,6 +74,21 @@ pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Count
 }
 
 impl Shared {
+    fn new() -> Self {
+        Self {
+            http: RefCell::new(Connection::new(LIMITS)),
+            streams: RefCell::default(),
+            bell: Bell::default(),
+            crowd: RefCell::default(),
+            called: Cell::new(0),
+            row: Cell::default(),
+            is_idle: Cell::new(true),
+            is_leaving: Cell::new(false),
+            has_much: Cell::new(false),
+            unwatched: Cell::default(),
+        }
+    }
+
     async fn serve(self: &Rc<Self>, socket: &Socket, visitor: &Rc<Visitor>, mut came: Part, idle: Duration) -> io::Result<()> {
         loop {
             if !came.is_empty() {
@@ -204,8 +215,8 @@ impl Handler for News<'_> {
         self.shared.with_stream(number, |stream| stream.add(bytes, end));
     }
 
-    fn trailers(&mut self, number: u32, _: Fields) {
-        self.shared.with_stream(number, |stream| stream.add(b"", true));
+    fn trailers(&mut self, number: u32, fields: Fields) {
+        self.shared.with_stream(number, |stream| stream.end_with(fields));
     }
 
     fn reset(&mut self, number: u32) {
@@ -223,6 +234,12 @@ impl Handler for News<'_> {
 }
 
 impl Carrier for Shared {
+    /// The kernel does it, for the whole connection.
+    fn may_be_silent(&self, _: u128) -> Option<Duration> {
+        self.unwatched.take().into_iter().for_each(net::keep_alive);
+        None
+    }
+
     fn begin(&self, number: u128, status: u16, head: &[u8], is_last: bool) -> usize {
         self.bell.ring();
         let (mut http, number) = (self.http.borrow_mut(), number as u32);
@@ -255,6 +272,10 @@ impl Carrier for Shared {
             if crowd.iter().all(|(own, _)| *own != number) {
                 crowd.push((number, stream.clone()));
             }
+        } else if taken == bytes.len() {
+            // A piece of the request rings the same bell, so it may have come back without being called. Nobody may call it now:
+            // it would not answer, and all others would wait.
+            self.crowd.borrow_mut().retain(|(own, _)| *own != number);
         }
         // The next part of this answer may be on its way. If it comes before this one has left, it goes first again.
         if is_called && (is_last || taken < bytes.len()) {
@@ -262,6 +283,14 @@ impl Carrier for Shared {
         }
         self.bell.ring();
         taken
+    }
+
+    fn trailers(&self, number: u128, lines: &[u8]) -> usize {
+        self.bell.ring();
+        let mut http = self.http.borrow_mut();
+        let before = http.output().len();
+        http.trailers(number as u32, http::lines(lines));
+        http.output().len() - before
     }
 
     fn leave(&self, number: u128) {
@@ -288,5 +317,137 @@ impl Carrier for Shared {
             self.http.borrow_mut().reset(number, Code::Internal);
         }
         self.bell.ring();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{part::Text, runtime::tests::in_both, socket::End, streams::Client};
+    use protocols::http2::{Answers, Client as Visiting};
+
+    const CALL: [(&[u8], &[u8]); 5] =
+        [(b":method", b"POST"), (b":scheme", b"https"), (b":authority", b"a"), (b":path", b"/service/method"), (b"te", b"trailers")];
+
+    /// Leaves the answer to the test.
+    struct Quiet<'a>(&'a Stream);
+
+    impl Handler for Quiet<'_> {
+        fn request(&mut self, _: u32, _: Fields, _: Option<u64>, _: bool) {}
+
+        fn data(&mut self, _: u32, bytes: &[u8], end: bool) {
+            self.0.add(bytes, end);
+        }
+
+        fn trailers(&mut self, _: u32, fields: Fields) {
+            self.0.end_with(fields);
+        }
+
+        fn reset(&mut self, _: u32) {
+            self.0.give_up();
+        }
+
+        fn writable(&mut self, _: u32) {
+            self.0.bell.ring();
+        }
+
+        fn prioritized(&mut self, _: u32, _: Priority) {}
+    }
+
+    /// How much of a body has come, and what came after it.
+    #[derive(Default)]
+    struct Heard(usize, Option<String>);
+
+    impl Answers for Heard {
+        fn informational(&mut self, _: u32, _: u16, _: Fields) {}
+
+        fn head(&mut self, _: u32, _: u16, _: Fields, _: bool) {}
+
+        fn data(&mut self, _: u32, bytes: &[u8], _: bool) {
+            assert!(self.1.is_none(), "nothing comes after the last fields");
+            self.0 += bytes.len();
+        }
+
+        fn trailers(&mut self, _: u32, fields: Fields) {
+            self.1 = Some(written(&fields));
+        }
+
+        fn reset(&mut self, _: u32, _: Code) {}
+
+        fn refused(&mut self, _: u32) {}
+
+        fn writable(&mut self, _: u32) {}
+    }
+
+    fn written(fields: &Fields) -> String {
+        let all: Vec<_> = fields.iter().map(|(name, value)| [name, value].map(String::from_utf8_lossy).join("=")).collect();
+        all.join(" ")
+    }
+
+    /// Answers a visitor who has room for 1000 bytes at a time. Returns what came of the request and of the answer.
+    async fn answer_slowly() -> (String, String, usize, String) {
+        let (shared, stream) = (Rc::new(Shared::new()), Rc::new(Stream::default()));
+        let (heard, news) = (Rc::new(RefCell::new(Heard::default())), Rc::new(Bell::default()));
+        let mut visitor = Visiting::new(Limits { stream_window: 1000, ..LIMITS });
+        let number = visitor.request(CALL, false).unwrap();
+        visitor.send(number, b"question", false);
+        visitor.trailers(number, [(&b"sum"[..], &b"1"[..])]);
+        let client = Client::new(shared.clone(), number.into(), stream.clone());
+        client.hurry(Duration::from_secs(20));
+        let (all, ring) = (heard.clone(), news.clone());
+        here().spawn(async move {
+            while all.borrow().1.is_none() {
+                let (asked, said) = (mem::take(visitor.output()), mem::take(shared.http.borrow_mut().output()));
+                if asked.is_empty() && said.is_empty() {
+                    shared.bell.next().await.unwrap();
+                    continue;
+                }
+                shared.http.borrow_mut().receive(&asked, &mut Quiet(&stream)).unwrap();
+                let mut all = all.borrow_mut();
+                let before = all.0;
+                visitor.receive(&said, &mut *all).unwrap();
+                visitor.consumed(number, all.0 - before);
+            }
+            ring.ring();
+        });
+        let mut question = Vec::new();
+        loop {
+            let part = client.body().await.unwrap();
+            if part.is_empty() {
+                break;
+            }
+            question.extend_from_slice(&part);
+        }
+        let after = client.after_body().map(|fields| written(&fields)).unwrap_or_default();
+        client.answer(Text::from(b"HTTP/1.1 200 OK\r\n".to_vec()), Part::EMPTY, false).await.unwrap();
+        client.send(Text::from(vec![b'x'; 100_000]).into(), false).await.unwrap();
+        client.trailers(b"grpc-status: 0\r\n").unwrap();
+        news.wait(|| heard.borrow().1.is_some().then_some(())).await.unwrap();
+        let Heard(length, last) = heard.take();
+        (String::from_utf8(question).unwrap(), after, length, last.unwrap_or_default())
+    }
+
+    #[test]
+    fn fields_after_a_body_wait_for_a_slow_visitor() {
+        for (question, after, length, last) in in_both(answer_slowly) {
+            assert_eq!((&*question, &*after, length, &*last), ("question", "sum=1", 100_000, "grpc-status=0"));
+        }
+    }
+
+    #[test]
+    fn who_has_sent_everything_is_not_called() {
+        let (shared, mut visitor) = (Shared::new(), Visiting::new(LIMITS));
+        let (first, second) = (Rc::new(Stream::default()), Rc::new(Stream::default()));
+        assert_eq!([visitor.request(CALL, true), visitor.request(CALL, true)], [Some(1), Some(3)]);
+        let asked = mem::take(visitor.output());
+        shared.http.borrow_mut().receive(&asked, &mut Quiet(&first)).unwrap();
+        // The connection is full, so both have to wait.
+        shared.http.borrow_mut().output().resize(AHEAD, 0);
+        assert_eq!([shared.send(1, &first, b"one", false), shared.send(3, &second, b"two", false)], [0, 0]);
+        shared.http.borrow_mut().output().clear();
+        // A piece of its request brings the first one back before it is called.
+        assert_eq!(shared.send(1, &first, b"one", false), 3);
+        shared.call();
+        assert_eq!(shared.called.get(), 3);
     }
 }

@@ -87,6 +87,7 @@ immediately and for all workers.
   `host shop.example.com` the host name in the request.
 - `check every 5s` without a path only opens a connection. Use it for PHP-FPM, which does not speak HTTP, and for groups that are used only
   by sites with `tcp://` and `tls://`.
+- `check grpc shop.Cart every 2s` asks a [gRPC application](#grpc) for the health of a service.
 - If no server in the group is healthy, jetgate still forwards requests to one of them instead of rejecting them.
 
 ## Connection limits and request queue
@@ -296,7 +297,46 @@ example.com {
 - **Health checks:** a group that receives requests only over HTTPS is checked over HTTPS.
 - **Errors:** if the TLS connection fails, the next server in the group receives the request. If no server is left, the client receives the
   status 502, and the log states the reason.
-- **Not supported:** HTTP/2 to the application and a client certificate for jetgate itself.
+- **Protocol:** HTTP/1.1. Applications that speak [gRPC](#grpc) are reached over HTTP/2.
+- **Not supported:** a client certificate for jetgate itself.
+
+## gRPC
+
+An application with `grpc://` receives gRPC calls over HTTP/2, one with `grpcs://` over HTTP/2 and TLS. Calls and web pages can share a host
+name:
+
+```jetgate
+group cart {
+  10.0.0.5:50051
+  10.0.0.6:50051
+  check grpc shop.Cart every 2s
+}
+
+shop.example.com {
+  app 127.0.0.1:3000
+  /shop.Cart/* app grpc://cart
+}
+```
+
+All four kinds of calls are supported: single messages, streams from the client, streams from the server, and streams in both directions.
+Each message is forwarded as soon as it arrives. Clients connect over HTTP/2 or HTTP/3, and a client with HTTP/1.1 receives status 505.
+
+| Subject | Behaviour |
+| --- | --- |
+| Load balancing | Each call is distributed separately, also when a client sends all its calls over one connection. The [methods](#load-balancing-methods), [limits and the queue](#connection-limits-and-request-queue) of the group apply. |
+| Connections | Up to 100 concurrent calls share a connection to the application server. |
+| Retries | If a server cannot be reached or rejects the call before it processes it, the next server of the group receives the call, provided that the request is not larger than 64 KB. |
+| Deadlines | The deadline of the client applies. `timeout answer` applies only if it is in the configuration. |
+| Quiet streams | A stream may remain without messages for hours. jetgate verifies in the background that both sides are still reachable. |
+| Size | `upload 10MB` limits the size of all messages that a call sends. Without this line there is no limit. |
+| Errors | The client receives a gRPC status that its library understands: 14 (`UNAVAILABLE`), 4 (`DEADLINE_EXCEEDED`), 8 (`RESOURCE_EXHAUSTED`) or 13 (`INTERNAL`). The access log contains 502, 504 or 413. |
+| Firewall | The rules inspect the address and the header fields. The messages are binary and are not inspected. |
+
+- **Health checks:** `check grpc shop.Cart` calls the standard service `grpc.health.v1.Health` and asks for the service `shop.Cart`. Without a
+  name it asks for the server as a whole. If the application does not implement the health service, add `status 12`: the server then counts
+  as healthy as long as it answers calls.
+- **Not supported:** gRPC-Web, which browsers use. A path for calls does not store, copy or buffer responses, so `cache`, `copy` and `buffer`
+  are rejected there.
 
 ## Directive reference
 
@@ -304,9 +344,10 @@ For a site or a path:
 
 | Line | Description | Default |
 | --- | --- | --- |
-| `app 127.0.0.1:3000` | The application server: an address, a group or a Unix socket such as `unix:/run/app.sock`. | |
+| `app 127.0.0.1:3000` | The application server: an address, a group or a Unix socket such as `unix:/run/app.sock`. With `grpc://` in front, it receives [gRPC calls](#grpc). | |
 | `timeout connect 5s` | Maximum time to establish a connection. | `5s` |
 | `timeout answer 5m` | Maximum time without data from the application server before the client receives [an error](errors.md). | `60s` |
+| `timeout websocket 1h` | Maximum time without data in both directions on a WebSocket connection. | the longer of `timeout answer` and `5m` |
 | `timeout half-closed 5s` | Maximum time without data once the client or the application server has closed its side of a WebSocket connection. The connection then ends. | `10s` |
 | `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. | `failure timeout` |
 | `buffer requests 100MB` | Requests up to this size are received completely before they are forwarded. Also `unlimited` and `off`. | `1MB` if the length is known, no limit for PHP |
@@ -341,7 +382,7 @@ For a group:
 | `sticky shop-server 1h` | Name and lifetime of the cookie for [sticky sessions](#sticky-sessions). | no cookie; without a time, the cookie ends with the browser session |
 | `pick least-busy` | [Load balancing method](#load-balancing-methods). Also `fastest`, `turns`, `random`, and `by` with a value. | `turns` |
 | `keep 64 60s` | Number of idle connections that each worker keeps open, and for how long. Responses that arrive in small parts are acknowledged immediately, so that reusing a connection does not delay them. | `keep 64 60s` |
-| `check /health every 2s` | Path and interval of the [health checks](#self-healing-load-balancing). | only client requests detect failures |
+| `check /health every 2s` | Path and interval of the [health checks](#self-healing-load-balancing). `check grpc` asks a [gRPC application](#grpc). | only client requests detect failures |
 
 ## Migrating from nginx
 
@@ -368,8 +409,11 @@ also with `last_byte`.
 `proxy_ssl_verify`, `proxy_ssl_trusted_certificate` and `proxy_ssl_name` are translated to [`app-certificate`](#applications-behind-https).
 Without `proxy_ssl_verify on`, an application with `https://` may present any certificate, as in nginx.
 
-`health_check` and `match` of NGINX Plus are supported. A health check evaluates the status code and not the body of the response.
-`jetgate check` reports the lines that require more.
+`grpc_pass` is translated to an `app` line with [`grpc://`](#grpc), and the related directives such as `grpc_set_header` and
+`grpc_read_timeout` are supported. As in nginx, `client_max_body_size` limits a call to 1 MB unless the configuration sets another value.
+
+`health_check` and `match` of NGINX Plus are supported, also with `type=grpc`. A health check evaluates the status code and not the body of
+the response. `jetgate check` reports the lines that require more.
 
 ## Migrating from HAProxy
 

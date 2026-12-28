@@ -1002,7 +1002,7 @@ impl Bell {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::socket::Socket;
     use std::{
@@ -1017,7 +1017,7 @@ mod tests {
     };
 
     /// Has a worker of its own do this, first with a ring and then without, and returns what it says.
-    fn in_both<T: Send + 'static, F: Future<Output = T> + 'static>(what: fn() -> F) -> [T; 2] {
+    pub fn in_both<T: Send + 'static, F: Future<Output = T> + 'static>(what: fn() -> F) -> [T; 2] {
         [true, false].map(|has_ring| {
             let (say, heard) = mpsc::channel();
             let start = move || {

@@ -2,6 +2,7 @@
 #![allow(dead_code, reason = "no test needs all of it")]
 pub mod authority;
 pub mod bearer;
+pub mod calls;
 pub mod forms;
 pub mod logins;
 pub mod origin;
@@ -204,7 +205,10 @@ impl Answer {
     pub fn begin<'a>(&mut self, fields: impl Iterator<Item = (&'a [u8], &'a [u8])>) {
         let text = |part: &[u8]| String::from_utf8(part.to_vec()).unwrap();
         let head: Vec<_> = fields.map(|(name, value)| (text(name), text(value))).collect();
-        if head[0].1.starts_with('1') {
+        if !self.head.is_empty() {
+            // They come after the body.
+            self.head.extend(head);
+        } else if head[0].1.starts_with('1') {
             self.interim.push(head.iter().map(|(_, value)| &**value).collect::<Vec<_>>().join(" "));
         } else {
             self.head = head;

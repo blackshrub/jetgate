@@ -38,6 +38,13 @@ pub enum Error {
     NotReady,
 }
 
+impl Error {
+    /// The other side speaks none of the protocols it was asked for.
+    pub fn is_about_protocols(&self) -> bool {
+        matches!(self, Self::Tls(rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol)))
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

@@ -484,7 +484,7 @@ impl Live {
     /// Whether more may have to wait for a slow visitor than fits into memory.
     pub fn needs_files(&self) -> bool {
         blocks(&self.config).into_iter().any(|(_, Area { answer, settings, .. })| match answer {
-            Answer::App(app) => settings.ahead().max(settings.held_request(app.fcgi.is_some(), true)) > IN_MEMORY,
+            Answer::App(app) => settings.ahead().max(settings.held_request(app.fcgi().is_some(), true)) > IN_MEMORY,
             _ => false,
         })
     }
@@ -689,15 +689,20 @@ impl Setup {
                 if let Answer::App(app) = answer
                     && app.to == model::To::Group(number)
                 {
-                    uses.push((&area.settings, app.tls));
+                    uses.push((&area.settings, app));
                 }
             }
         }
-        if config.streams.iter().any(|stream| stream.app == number) || uses.iter().any(|(_, is_tls)| !is_tls) {
+        if config.streams.iter().any(|stream| stream.app == number) || uses.iter().any(|(_, app)| !app.tls) {
             return None;
         }
         let (settings, _) = uses.first()?;
-        let by = self.client(settings.checked());
+        let mut by = self.client(settings.checked());
+        let check = about.check.as_ref()?;
+        // Some that speak gRPC do not let anybody in who does not say so at once.
+        if check.grpc.is_some() || check.path.is_none() && uses.iter().all(|(_, app)| app.is_grpc()) {
+            by = by.for_http2();
+        }
         let (by, name) = match settings.app_name.as_ref().map(|name| name.as_fixed()) {
             None => (by, None),
             Some(Some(name)) => (by, Some(name.to_string())),

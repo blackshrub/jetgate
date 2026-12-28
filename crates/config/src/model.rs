@@ -341,8 +341,27 @@ pub struct App {
     pub tls: bool,
     /// The path the application gets. Without it, it gets the client's.
     pub path: Option<NewPath>,
-    /// It speaks FastCGI instead of HTTP.
-    pub fcgi: Option<Box<Fcgi>>,
+    pub speaks: Speaks,
+}
+
+/// The language of an application.
+#[derive(Debug, Clone)]
+pub enum Speaks {
+    /// HTTP/1.1.
+    Http,
+    Fcgi(Box<Fcgi>),
+    /// gRPC, and so HTTP/2.
+    Grpc,
+}
+
+impl App {
+    pub fn fcgi(&self) -> Option<&Fcgi> {
+        if let Speaks::Fcgi(fcgi) = &self.speaks { Some(fcgi) } else { None }
+    }
+
+    pub fn is_grpc(&self) -> bool {
+        matches!(self.speaks, Speaks::Grpc)
+    }
 }
 
 /// Where requests are sent.
@@ -383,7 +402,7 @@ pub struct Fcgi {
 impl Answer {
     /// The application, if it speaks FastCGI.
     pub fn fcgi(&self) -> Option<&Fcgi> {
-        if let Self::App(app) = self { app.fcgi.as_deref() } else { None }
+        if let Self::App(app) = self { app.fcgi() } else { None }
     }
 }
 
@@ -424,10 +443,13 @@ pub struct Group {
 pub struct Check {
     /// What it asks for. Without a path, a connection is enough.
     pub path: Option<String>,
+    /// It asks in gRPC instead, for this service or, if there is no name, for the application as a whole.
+    pub grpc: Option<String>,
     pub every: Duration,
     /// How long an answer may take.
     pub within: Duration,
-    /// The answers that are good, each from the first to the last status. None: from 200 to 399.
+    /// The answers that are good, each from the first to the last status. None: from 200 to 399. In gRPC, what is good beside a service that
+    /// is well.
     pub statuses: Vec<(u16, u16)>,
     /// The name that it asks for, if it is not the address.
     pub host: Option<String>,
@@ -674,6 +696,8 @@ pub struct Settings {
     pub internal: bool,
     /// Zero: any size.
     pub upload: u64,
+    /// Somebody has chosen it. The messages of a call with gRPC count together only then, because a call may last for days.
+    pub is_upload_chosen: bool,
     pub limits: Vec<Limit>,
     pub limit_status: u16,
     pub rules: Option<usize>,
@@ -1024,7 +1048,12 @@ pub struct Times {
     pub connect: Duration,
     pub app_send: Duration,
     pub answer: Duration,
-    /// A connection that speaks something else than HTTP, once one of its two sides is done.
+    /// Somebody has chosen that one. A call with gRPC has no other limit, because the visitor sets its own.
+    pub is_answer_chosen: bool,
+    /// A connection that speaks something else than HTTP. Without a time that somebody has chosen it may be silent for as long as an
+    /// application may take for an answer, and at least for five minutes.
+    pub websocket: Option<Duration>,
+    /// The same, once one of its two sides is done.
     pub half_closed: Duration,
 }
 
@@ -1039,6 +1068,8 @@ impl Default for Times {
             connect: seconds(5),
             app_send: seconds(60),
             answer: seconds(60),
+            is_answer_chosen: false,
+            websocket: None,
             half_closed: seconds(10),
         }
     }
@@ -1121,6 +1152,7 @@ impl Default for Settings {
             other_methods: None,
             internal: false,
             upload: 100 << 20,
+            is_upload_chosen: false,
             limits: Vec::new(),
             limit_status: 429,
             rules: Some(0),
