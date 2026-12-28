@@ -104,6 +104,12 @@ fn own_name(name: &str) -> Option<String> {
     let header = name.strip_prefix("header.").or_else(|| name.strip_prefix("http.request.header."));
     Some(match name {
         "host" | "uri" | "path" | "query" | "method" | "scheme" => name.to_owned(),
+        "http.request.host" | "http.request.uri" | "http.request.method" | "http.request.scheme" => {
+            name["http.request.".len()..].to_owned()
+        }
+        "http.request.uri.path" => "path".to_owned(),
+        "http.request.uri.query" => "query".to_owned(),
+        "hostport" | "http.request.hostport" => "header.host".to_owned(),
         "remote_host" => "peer".to_owned(),
         "client_ip" => "client".to_owned(),
         _ => format!("header.{}", header?.to_lowercase()),
@@ -331,7 +337,7 @@ impl Sites<'_> {
     }
 
     /// A value with our names for what Caddy puts in for each request.
-    fn value(&mut self, from: &Word) -> Option<Word> {
+    pub(super) fn value(&mut self, from: &Word) -> Option<Word> {
         let mut parts = from.text.split('{');
         let mut text = parts.next().unwrap_or_default().to_owned();
         for part in parts {

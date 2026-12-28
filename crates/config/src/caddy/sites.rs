@@ -4,29 +4,28 @@ use crate::{
     nginx::{Translated, make, word},
     tree::{At, Fix, Line, Problem, Sources, Word},
 };
-use std::{collections::HashSet, net::IpAddr, path::Path};
+use std::{
+    collections::{BTreeSet, HashSet},
+    net::IpAddr,
+    path::Path,
+};
 
 mod answers;
 mod options;
 mod proxy;
+mod smaller;
 
 /// Directives that are not read yet, and a line of ours that does the same.
 pub const LATER: &[(&[&str], &str)] = &[
     (&["php_fastcgi"], "php /run/php/php-fpm.sock"),
     (&["try_files"], "try {path} {path}/ /index.html"),
     (&["rewrite", "uri"], "rewrite ^/old/(.*)$ /new/{1}"),
-    (&["redir"], "redirect https://example.com{uri}"),
     (&["handle_errors", "intercept"], "errors 404 /404.html"),
-    (&["error"], "respond 404"),
-    (&["abort"], "deny all"),
     (&["basic_auth", "basicauth"], "login /etc/jetgate/users"),
     (&["forward_auth"], "ask 127.0.0.1:9091/verify { pass Remote-User }"),
     (&["header"], "header X-Frame-Options DENY"),
     (&["request_header"], "app-header X-Real-IP {client}"),
-    (&["encode"], "compress gzip brotli zstd"),
-    (&["request_body"], "upload 50MB"),
     (&["log", "log_append", "log_name", "log_skip", "skip_log"], "log /var/log/jetgate/access.log"),
-    (&["bind"], "listen 192.0.2.5:8443 tls"),
     (&["vars"], "set {name} {header.x-name}"),
     (&["map"], "map {mobile} from {header.user-agent} { ~*phone 1 }"),
     (&["metrics"], "metrics"),
@@ -35,7 +34,22 @@ pub const LATER: &[(&[&str], &str)] = &[
 /// Directives that jetgate has no line for.
 const WITHOUT: &[&str] = &["acme_server", "fs", "invoke", "method", "push", "templates", "tracing"];
 
-const DONE: &[&str] = &["root", "file_server", "respond", "reverse_proxy", "handle", "handle_path", "route", "tls"];
+const DONE: &[&str] = &[
+    "root",
+    "file_server",
+    "respond",
+    "reverse_proxy",
+    "handle",
+    "handle_path",
+    "route",
+    "tls",
+    "redir",
+    "abort",
+    "error",
+    "encode",
+    "request_body",
+    "bind",
+];
 
 /// Settings that change nothing for visitors.
 const BY_ITSELF: &[&str] = &[
@@ -101,7 +115,9 @@ pub fn translate(sources: &Sources, blocks: &[Line], said: Translated) -> Transl
         "written to the log but still let through. When the log is clean, take this line out.".to_owned(),
     ];
     let at = blocks.first().map(Line::at).unwrap_or_default();
-    sites.said.lines = vec![Line { remarks, ..Line::new(at, ["rules", "watch"]) }];
+    let uploads = vec!["Caddy takes uploads of any size. A limit such as 100MB protects the applications.".to_owned()];
+    sites.said.lines =
+        vec![Line { remarks, ..Line::new(at, ["rules", "watch"]) }, Line { remarks: uploads, ..Line::new(at, ["upload", "unlimited"]) }];
     sites.said.lines.append(&mut sites.top);
     sites.said.lines.append(&mut lines);
     sites.said
@@ -113,9 +129,11 @@ fn is_here(host: &str) -> bool {
     host == "localhost" || host.ends_with(".localhost") || host.trim_matches(['[', ']']).parse().is_ok_and(is_loopback)
 }
 
-/// Whether Caddy puts something in here for each request, such as `{host}`.
+/// Whether Caddy puts something in here for each request, such as `{host}` or `{?query}`.
 fn has_placeholder(text: &str) -> bool {
-    let is_name = |name: &str| name.starts_with(|c: char| c.is_ascii_lowercase()) && !name.contains([' ', '"', '\n', ':', '{']);
+    let is_name = |name: &str| {
+        name.trim_start_matches(['?', '%']).starts_with(|c: char| c.is_ascii_lowercase()) && !name.contains([' ', '"', '\n', ':', '{'])
+    };
     text.split('{').skip(1).any(|part| part.split_once('}').is_some_and(|(name, _)| is_name(name)))
 }
 
@@ -245,6 +263,7 @@ impl<'a> Sites<'a> {
         let lines = site.block.as_deref().unwrap_or_default();
         let (mut names, mut leads, mut block) = (Vec::new(), Vec::new(), Vec::new());
         let (has_files, inside) = self.tls(lines, &mut block);
+        let (bound, mut ports) = (self.bind(lines), BTreeSet::new());
         for &Address { word: from, ref host, port, tls } in addresses {
             let plain = |port: u16| match (&**host, port) {
                 ("", 80) => "http://*".to_owned(),
@@ -254,19 +273,23 @@ impl<'a> Sites<'a> {
             };
             if !tls {
                 names.push(word(from, plain(port)));
+                ports.insert((port, false));
                 continue;
             }
             if !has_files && is_here(host) {
                 self.note(from.at, "jetgate has no certificate authority of its own, so names of this machine such as localhost get HTTP");
-                names.push(word(from, plain(if port == self.https { self.http } else { port })));
+                let port = if port == self.https { self.http } else { port };
+                names.push(word(from, plain(port)));
+                ports.insert((port, false));
                 continue;
             }
             if !has_files && (inside || !self.gets || host.contains('*') || !is_public(host)) {
                 self.without_certificate(from, host, inside);
             }
+            ports.insert((port, true));
             let leads_here = self.leads && !host.is_empty() && !taken.contains(&**host);
             let shown = if host.is_empty() { "*" } else { host };
-            if (port, self.http, self.https) == (443, 80, 443) {
+            if bound.is_empty() && (port, self.http, self.https) == (443, 80, 443) {
                 names.push(word(from, format!("{}{shown}", if leads_here { "" } else { "https://" })));
                 continue;
             }
@@ -274,12 +297,24 @@ impl<'a> Sites<'a> {
             if leads_here && (port == self.https || !usual.contains(&**host)) {
                 let end = if port == self.https { String::new() } else { format!(":{port}") };
                 let line = Line::new(from.at, ["redirect".to_owned(), "308".to_owned(), format!("https://{host}{end}{{uri}}")]);
-                leads.push(Line { words: vec![word(from, plain(self.http))], ..Line::default() }.with_block(vec![line]));
+                leads.push(
+                    Line { words: vec![word(from, plain(self.http))], ..Line::default() }
+                        .with_block(smaller::listens(&bound, self.http, false).chain([line]).collect()),
+                );
             }
         }
+        if ports.len() > 1
+            && let Some(address) = bound.first()
+        {
+            let text = "jetgate reads \"bind\" in a site with one port, and this one has several";
+            self.wrong(address.at, text, "Write a site of its own for each port, with the same lines");
+        }
+        let listens: Vec<_> = ports.iter().flat_map(|&(port, tls)| smaller::listens(&bound, port, tls)).collect();
+        block.splice(0..0, listens);
         if !self.http3 && addresses.iter().any(|address| address.tls) {
             block.push(Line::new(site.at(), ["http3", "off"]));
         }
+        self.whole(site, lines, &mut block);
         self.answers(site, lines, &mut block);
         if names.is_empty() {
             return;

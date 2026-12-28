@@ -24,12 +24,12 @@ fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Checked) {
     (folder, checked)
 }
 
-/// The sites in our language, without the first line about the firewall.
+/// The sites in our language, without the first lines about the firewall and uploads.
 fn sites(name: &str, text: &str) -> String {
     let (_, checked) = folder(name, &[("Caddyfile", text)]);
     let all = write(&checked.lines);
     assert!(checked.problems.is_empty(), "{:#?}\n{all}", checked.problems);
-    all.split_once("rules watch\n").unwrap().1.trim().to_owned()
+    all.split_once("upload unlimited\n").unwrap().1.trim().to_owned()
 }
 
 /// Every problem with the number of its line.
@@ -46,7 +46,7 @@ fn a_site_with_files() {
     assert!(checked.config.is_some(), "{:#?}\n{all}", checked.problems);
     assert!(all.starts_with("# Caddy did not check requests here."), "{all}");
     let site = "example.com, www.example.com {\n    files /var/www\n    index index.html index.txt\n    list on\n}";
-    assert_eq!(all.split_once("rules watch\n").unwrap().1.trim(), site);
+    assert_eq!(all.split_once("upload unlimited\n").unwrap().1.trim(), site);
 }
 
 #[test]
@@ -62,7 +62,7 @@ fn words_are_split_as_caddy_does_it() {
     assert_eq!(one("unset", "{$JETGATE_TEST_NOBODY:usual} 200"), "200 usual");
     let text = ":8080 {\n\trespond <<END\n\t\tone\n\n\t\t  two\n\t\tEND 201\n}\n";
     let (_, checked) = folder("heredoc", &[("Caddyfile", text)]);
-    let answer = &checked.lines[1].block.as_ref().unwrap()[0];
+    let answer = &checked.lines.last().unwrap().block.as_ref().unwrap()[0];
     assert_eq!((&*answer.words[1].text, &*answer.words[2].text), ("201", "one\n\n  two"));
 }
 
@@ -471,4 +471,87 @@ fn a_group_over_https_has_one_name_in_its_certificates() {
     let two = ":8080 {\n\treverse_proxy https://a.internal https://b.internal {\n\t\thealth_uri /up\n\t}\n}\n";
     let text = "2 Caddy looks for the host of each address in its certificate, and jetgate for one name in all certificates of a group";
     assert_eq!(problems("two-names", two), [text]);
+}
+
+#[test]
+fn redirects_come_before_blocks() {
+    let text = "\thandle /old/* {\n\t\trespond 204\n\t}\n\tredir /old/* /new\n\tredir /shop https://{http.request.host}/a?{query} permanent\n\
+        \tredir /hop {scheme}://{hostport}{http.request.uri} 307\n\tredir /see /there{http.request.uri.path} 303\n\
+        \thandle_path /docs/* {\n\t\tredir https://docs.example.com temporary\n\t}\n\trespond 204\n";
+    let old = ["/old/* {", "redirect 302 /new", "}", "/shop {", "redirect 301 https://{host}/a?{query}", "}"];
+    let hop = ["/hop {", "redirect 307 {scheme}://{header.host}{uri}", "}", "/see {", "redirect 303 /there{path}", "}"];
+    let docs = ["/docs/* {", "redirect 302 https://docs.example.com", "}"];
+    assert_eq!(inside("redir", text), [&["respond 204"][..], &old, &hop, &docs].concat());
+    assert_eq!(inside("redir-all", "\tredir https://www.example.com{uri}\n"), ["redirect 302 https://www.example.com{uri}"]);
+}
+
+#[test]
+fn abort_and_error_keep_visitors_out() {
+    let text = "\tabort /private/*\n\terror /broken Broken\n\terror /gone \"Nothing here\" 410\n\trespond /gone 200\n\trespond 204\n";
+    let closed = ["~* ^/private/ {", "respond 444", "}", "~* ^/broken$ {", "respond 500", "}", "~* ^/gone$ {", "respond 410", "}"];
+    assert_eq!(inside("abort", text), [&["respond 204"][..], &closed].concat());
+}
+
+#[test]
+fn a_site_says_what_it_compresses_and_how_much_it_takes() {
+    let text = "\tencode zstd gzip\n\trequest_body {\n\t\tmax_size 10MiB\n\t}\n\trespond 204\n";
+    assert_eq!(inside("encode", text), ["upload 10MiB", "compress zstd gzip", "respond 204"]);
+    let text = "\tencode\n\trequest_body {\n\t\tmax_size 1.5MB\n\t}\n\trespond 204\n";
+    assert_eq!(inside("encode-usual", text), ["upload 1500000", "compress zstd gzip", "respond 204"]);
+    let notes = |name: &str, text: &str| {
+        let (_, checked) = folder(name, &[("Caddyfile", text)]);
+        let mut lines: Vec<_> = checked.notes.iter().map(|note| note.at.line).collect();
+        lines.sort_unstable();
+        (write(&checked.lines).split_once("upload unlimited\n").unwrap().1.trim().to_owned(), lines)
+    };
+    let text = "example.com {\n\tencode /a/* {\n\t\tgzip 6\n\t\tzstd better\n\t\tbr\n\t\tminimum_length 1024\n\t\tmatch status 200\n\t}\n\
+        \trequest_body {\n\t\tmax_size 10MB\n\t}\n\trespond 204\n}\n";
+    let site = "example.com {\n    upload 10MB\n    compress gzip 6 zstd 7 brotli over 1024\n    respond 204\n}";
+    assert_eq!(notes("encode-more", text), (site.to_owned(), vec![2, 7, 10]));
+    // Without a line Caddy compresses nothing.
+    assert_eq!(notes("encode-none", "\nexample.com {\n\trespond 204\n}\n").1, [2]);
+}
+
+#[test]
+fn a_site_can_be_bound_to_addresses() {
+    let site = "https://example.com {\n    listen 192.0.2.5:443 tls\n    listen [::1]:443 tls\n    respond 204\n}\n\n\
+        http://example.com {\n    listen 192.0.2.5:80\n    listen [::1]:80\n    redirect 308 https://example.com{uri}\n}";
+    assert_eq!(sites("bind", "example.com {\n\tbind 192.0.2.5 [::1]\n\trespond 204\n}\n"), site);
+    let site = ":8080 {\n    listen 127.0.0.1:8080\n    respond 204\n}";
+    assert_eq!(sites("bind-local", ":8080 {\n\tbind localhost\n\trespond 204\n}\n"), site);
+    let site = "http://example.com {\n    listen 80\n    respond 204\n}";
+    assert_eq!(sites("bind-all", "http://example.com {\n\tbind [::]\n\trespond 204\n}\n"), site);
+}
+
+#[test]
+fn smaller_lines_that_are_not_read() {
+    let placeholder = "2 jetgate does not read what Caddy puts in for each request here:";
+    let cut = "in \"handle_path\" Caddy leaves out the start of the path here, and jetgate puts in the whole path";
+    let cases = [
+        ("redir /a", "2 \"redir\" needs an address, and takes one status behind it".to_owned()),
+        ("redir /a /b html", "2 jetgate has no page that sends visitors on, and \"html\" asks for one".to_owned()),
+        ("redir /a /b 304", "2 jetgate does not redirect with \"304\"".to_owned()),
+        ("redir /a /{re.old.1}", format!("{placeholder} /{{re.old.1}}")),
+        ("redir /a /b{?query}", format!("{placeholder} /b{{?query}}")),
+        ("handle_path /old/* {\n\t\tredir https://example.org{uri}\n\t}", format!("3 {cut}")),
+        ("abort /a now", "2 \"abort\" takes one matcher and nothing else".to_owned()),
+        ("error /a 302", "2 \"error\" needs a status from 400 to 599, and 302 is not one".to_owned()),
+        ("encode lz4", "2 jetgate does not compress with \"lz4\"".to_owned()),
+        ("request_body /a {\n\t}", "2 jetgate reads \"request_body\" only for a whole site, without a matcher".to_owned()),
+        ("request_body {\n\t\tmax_size ten\n\t}", "3 \"ten\" is not a size".to_owned()),
+        ("handle /a {\n\t\trequest_body\n\t}", "3 \"request_body\" is for a whole site, and here it stands in a block".to_owned()),
+        ("bind eth0", "2 jetgate binds a site to an address, and eth0 is not one".to_owned()),
+        ("bind unix//run/caddy.sock", "2 jetgate binds a site to an address, and unix//run/caddy.sock is not one".to_owned()),
+        ("bind fd/3", "2 jetgate binds a site to an address, and fd/3 is not one".to_owned()),
+    ];
+    for (number, (line, text)) in cases.into_iter().enumerate() {
+        assert_eq!(problems(&format!("smaller-{number}"), &format!("example.com {{\n\t{line}\n\trespond 204\n}}\n")), [text]);
+    }
+    let all = problems("bind-ports", "http://example.com, https://example.com {\n\tbind 192.0.2.5\n\trespond 204\n}\n");
+    assert_eq!(all, ["2 jetgate reads \"bind\" in a site with one port, and this one has several"]);
+    // What the advice says is a line that works.
+    for line in ["rewrite ^/old/(.*)$ https://example.com/{1} 302", "listen unix:/run/jetgate.sock", "/upload/* {\n    upload 10MB\n}"] {
+        let checked = check_text("jetgate.conf", format!("example.com {{\n{line}\n/ok respond 204\n}}"), "");
+        assert!(checked.problems.is_empty(), "{line}: {:#?}", checked.problems);
+    }
 }

@@ -1,6 +1,6 @@
 //! Who answers in a site of Caddy. Caddy goes through the lines in an order of its own, and the first one that fits answers. In our
 //! files the longest path wins. So every path of a site gets a block with the answer that Caddy finds for it.
-use super::{LATER, Sites, WITHOUT, has_placeholder, options::begin_anew, proxy::App};
+use super::{LATER, Sites, WITHOUT, has_placeholder, options::begin_anew, proxy::App, smaller::WHOLE};
 use crate::{
     haproxy::conditions::escape,
     nginx::{make, word},
@@ -12,7 +12,7 @@ use std::{
 };
 
 /// The order of Caddy. "handle_path" has the place of "handle".
-const ORDER: &[&str] = &["root", "handle", "route", "respond", "reverse_proxy", "file_server"];
+const ORDER: &[&str] = &["root", "redir", "handle", "route", "abort", "error", "respond", "reverse_proxy", "file_server"];
 
 /// Paths as Caddy writes them. It makes no difference between large and small letters.
 #[derive(Clone)]
@@ -407,6 +407,7 @@ impl Sites<'_> {
             let written = fits.iter().map(Fit::written).collect();
             let mut fits: Vec<_> = fits.into_iter().flat_map(|fit| fit.whole(cut.unwrap_or_default())).collect();
             let answer = match place {
+                "redir" | "abort" | "error" => self.away(line, words, cut).map(Answer::Respond),
                 "respond" => self.respond(line, words).map(Answer::Respond),
                 "file_server" => self.files(line, words),
                 "reverse_proxy" => self.proxy(line, words).map(Answer::App),
@@ -528,9 +529,9 @@ impl Sites<'_> {
     /// A line that does not say who answers.
     fn unknown(&mut self, line: &Line, is_inside: bool) {
         let name = line.name();
-        if name == "tls" {
+        if WHOLE.contains(&name) {
             if is_inside {
-                self.wrong(line.at(), "\"tls\" is for a whole site, and here it stands in a block", "Move it out of the block");
+                self.misplaced(line);
             }
         } else if let Some((_, instead)) = LATER.iter().find(|(names, _)| names.contains(&name)) {
             let text = format!("jetgate does not read \"{name}\" of Caddy yet");
