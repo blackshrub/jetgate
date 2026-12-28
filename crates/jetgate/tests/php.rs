@@ -155,6 +155,24 @@ fn site(scripts: &Scripts, block: &str, lines: &str) -> Server {
 }
 
 #[test]
+fn a_script_learns_the_protocol_from_a_trusted_server_in_front() {
+    let scripts = Scripts::start(|_| page("hello"));
+    let (trusted, other) = (site(&scripts, "", "trust 127.0.0.0/8 from X-Forwarded-For"), site(&scripts, "", ""));
+    for (server, said, scheme, https) in [
+        (&trusted, "https", "https", "on"),
+        (&trusted, "http", "http", "-"),
+        (&trusted, "wss", "http", "-"),
+        (&other, "https", "http", "-"),
+    ] {
+        has(&ask(server, "/app.php", &format!("X-Forwarded-Proto: {said}\r\n")), &["HTTP/1.1 200 "]);
+        let told = scripts.last();
+        assert_eq!((told.get("REQUEST_SCHEME"), told.get("HTTPS")), (scheme, https), "{said}");
+        // Many scripts read the header itself.
+        assert_eq!(told.get("HTTP_X_FORWARDED_PROTO"), scheme, "{said}");
+    }
+}
+
+#[test]
 fn a_script_is_told_what_it_needs() {
     let scripts = Scripts::start(|_| page("hello"));
     let server = site(&scripts, "", "");

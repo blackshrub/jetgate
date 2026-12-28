@@ -136,6 +136,8 @@ pub struct Known<'s> {
     pub is_page: bool,
     pub page_status: Option<u16>,
     pub client: SocketAddr,
+    /// Whether they have TLS up to the server in front, if that one is trusted and says it.
+    pub front_tls: Option<bool>,
     /// What the last pattern has found.
     groups: RefCell<Groups>,
     slots: Vec<Slot>,
@@ -318,6 +320,7 @@ pub fn host(name: &[u8]) -> Vec<u8> {
 /// What a request that goes out beside another one knows from it.
 pub struct Carried {
     client: SocketAddr,
+    front_tls: Option<bool>,
     trust: usize,
     site_case: usize,
     began: u64,
@@ -336,6 +339,7 @@ impl<'s> Known<'s> {
     pub fn carried(&self) -> Carried {
         Carried {
             client: self.client,
+            front_tls: self.front_tls,
             trust: self.trust,
             site_case: self.site_case,
             began: self.began,
@@ -353,7 +357,7 @@ impl<'s> Known<'s> {
     /// Makes this the request that goes out beside another one.
     pub fn carry_on(&mut self, from: Carried) {
         (self.is_beside, self.is_inside) = (true, true);
-        (self.trust, self.site_case) = (from.trust, from.site_case);
+        (self.trust, self.site_case, self.front_tls) = (from.trust, from.site_case, from.front_tls);
         (self.client, self.began, self.slots, self.user) = (from.client, from.began, from.slots, from.user);
         (self.path, self.query, self.is_rewritten, self.is_final) = (from.path, from.query, from.is_rewritten, from.is_final);
         self.signed_in = from.signed_in;
@@ -393,6 +397,7 @@ impl<'s> Known<'s> {
             is_page: false,
             page_status: None,
             client: visitor.origin(&site.area.settings),
+            front_tls: None,
             groups: RefCell::default(),
             by_maps: RefCell::default(),
             slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![Slot::default(); setup.config().slots.len()] },
@@ -445,9 +450,11 @@ impl<'s> Known<'s> {
         self.head[..self.method] == b"HEAD"[..]
     }
 
-    /// Whether it came over TLS.
+    /// Whether the visitor uses https: with TLS up to here, or as a trusted server in front says. The application and the key of the cache
+    /// have to get the same answer. What belongs to the connection, such as a certificate, stands in `visitor.secure`.
     pub fn is_secure(&self) -> bool {
-        self.stands_for.map_or(self.visitor.secure.is_some(), |(_, is_secure)| is_secure)
+        let is_so = || self.front_tls.unwrap_or(self.visitor.secure.is_some());
+        self.stands_for.map_or_else(is_so, |(_, is_secure)| is_secure)
     }
 
     pub fn method(&self) -> &[u8] {

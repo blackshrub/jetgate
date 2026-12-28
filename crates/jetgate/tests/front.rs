@@ -22,8 +22,12 @@ fn start(lines: &str) -> Server {
 
 /// What somebody gets who begins with this.
 fn come(server: &Server, start: &[u8], more: &str) -> String {
+    go(server, start, "/", more)
+}
+
+fn go(server: &Server, start: &[u8], path: &str, more: &str) -> String {
     let mut stream = server.connect();
-    stream.write_all(&[start, request("/", &format!("Connection: close\r\n{more}")).as_bytes()].concat()).unwrap();
+    stream.write_all(&[start, request(path, &format!("Connection: close\r\n{more}")).as_bytes()].concat()).unwrap();
     let mut answer = Vec::new();
     let _ = stream.read_to_end(&mut answer);
     String::from_utf8(answer).unwrap()
@@ -158,4 +162,102 @@ fn files_of_nginx_say_it_their_way() {
     has(&come(&server, FIRST, "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\n"), &["200 ", "\r\n\r\n203.0.113.9 192.0.2.7"]);
     let server = site("set_real_ip_from 10.0.0.0/8; real_ip_header X-Forwarded-For;", "$remote_addr");
     has(&come(&server, FIRST, "X-Forwarded-For: 203.0.113.9\r\n"), &["200 ", "\r\n\r\n192.0.2.7"]);
+}
+
+#[test]
+fn a_trusted_server_says_which_protocol_the_visitor_uses() {
+    let application = Application::start();
+    let start = |lines: &str| {
+        let own = format!("listen 127.0.0.1:0\nrules off\n{lines}\nheader X-Scheme {{scheme}}\napp {}", application.address);
+        Server::with(&format!("example.org {{\n{own}\n}}"), &[])
+    };
+    // The address may stand in any header.
+    for (trust, is_trusted) in [
+        ("trust 127.0.0.0/8 from X-Forwarded-For", true),
+        ("trust 127.0.0.0/8 from X-Real-IP", true),
+        ("trust 10.0.0.0/8 from X-Forwarded-For", false),
+        ("", false),
+    ] {
+        let server = start(trust);
+        for (said, scheme) in [
+            ("", "http"),
+            ("X-Forwarded-Proto: https\r\n", "https"),
+            ("X-Forwarded-Proto: HTTPS , http\r\n", "https"),
+            ("X-Forwarded-Proto: http, https\r\n", "http"),
+            ("X-Forwarded-Proto: https\r\nX-Forwarded-Proto: http\r\n", "https"),
+            ("X-Forwarded-Proto: ftp, https\r\n", "http"),
+            ("X-Forwarded-Proto: https://\r\n", "http"),
+            ("X-Forwarded-Proto: \r\nX-Forwarded-Proto: https\r\n", "http"),
+        ] {
+            let scheme = if is_trusted { scheme } else { "http" };
+            let answer = ask(&server, "/head", said).to_lowercase();
+            has(&answer, &[&format!("x-scheme: {scheme}\r\n"), &format!("x-forwarded-proto: {scheme}\r\n")]);
+            assert_eq!(answer.matches("x-forwarded-proto: ").count(), 1, "{answer}");
+        }
+    }
+    // Whoever is asked whether a visitor may come in learns the same.
+    let server = start(&format!("trust 127.0.0.0/8 from X-Forwarded-For\nask {}/status/200", application.address));
+    has(&ask(&server, "/head", "X-Forwarded-Proto: https\r\n"), &["HTTP/1.1 200 "]);
+    let heads = application.seen.lock().unwrap().clone();
+    let asked = heads.iter().find(|head| head.starts_with("GET /status/200 ")).unwrap().to_lowercase();
+    has(&asked, &["x-forwarded-proto: https\r\n", ": https://example.org/head\r\n"]);
+}
+
+/// The PROXY protocol also comes from servers that send the bytes of a visitor on as they are, with all that is said in them.
+#[test]
+fn only_the_line_for_a_header_is_about_the_protocol() {
+    let https = "X-Forwarded-Proto: https\r\n";
+    let alone = start("trust 127.0.0.0/8 from proxy\nrespond 200 {scheme}");
+    has(&come(&alone, FIRST, https), &["200 ", "\r\n\r\nhttp"]);
+    assert!(!come(&alone, FIRST, https).ends_with("https"));
+    // With nginx, the line for the address says nothing about the protocol.
+    let own = "listen 127.0.0.1:0;\nserver_name example.org;\nset_real_ip_from 127.0.0.0/8;\nreal_ip_header X-Forwarded-For;";
+    let nginx = Server::with(&format!("http {{\nserver {{\n{own}\nreturn 200 \"$remote_addr $scheme.\";\n}}\n}}"), &[]);
+    has(&ask(&nginx, "/", &format!("X-Forwarded-For: 192.0.2.7\r\n{https}")), &["200 ", "\r\n\r\n192.0.2.7 http."]);
+}
+
+#[test]
+fn the_cache_keeps_what_was_said_for_another_protocol_apart() {
+    let application = Application::start();
+    let lines = "trust 192.0.2.7 from X-Forwarded-For\ncache 1m\nheader X-Cache {cache}";
+    let server = start(&format!("{lines}\napp {}", application.address));
+    let stranger = &b"PROXY TCP4 192.0.2.8 198.51.100.1 50007 443\r\n"[..];
+    let https = "X-Forwarded-Proto: https\r\n";
+    for (who, more, scheme) in [(stranger, https, "http"), (FIRST, https, "https"), (FIRST, "", "http"), (stranger, https, "http")] {
+        let is_kept = (0..200).any(|_| {
+            let answer = go(&server, who, "/head", more).to_lowercase();
+            has(&answer, &["200 ", &format!("x-forwarded-proto: {scheme}\r\n")]);
+            thread::sleep(Duration::from_millis(5));
+            answer.contains("x-cache: hit\r\n")
+        });
+        assert!(is_kept, "{scheme}");
+    }
+    // Two pages are kept, and each was asked for with its own protocol.
+    let heads = application.seen.lock().unwrap().clone();
+    let count =
+        |scheme: &str| heads.iter().filter(|head| head.to_lowercase().contains(&format!("x-forwarded-proto: {scheme}\r\n"))).count();
+    assert_eq!((count("http"), count("https")), (1, 1), "{heads:?}");
+}
+
+#[test]
+fn whoever_has_tls_in_front_is_not_sent_in_a_circle() {
+    let start = |lines: &str| {
+        let own = "listen 127.0.0.1:0 tls\nrules off\ncertificate a.pem a.key\ntrust 127.0.0.0/8 from X-Forwarded-For";
+        Server::with(&format!("site.test {{\n{own}\n{lines}\nrespond 200 {{scheme}}\n}}"), &certificates())
+    };
+    let ask = |server: &Server, more: &str| {
+        let head = format!("GET /a?b HTTP/1.1\r\nHost: site.test\r\n{more}Connection: close\r\n\r\n");
+        String::from_utf8(server.send(&head)).unwrap()
+    };
+    // They speak http at a port for https, and are sent to the same address there.
+    let server = start("");
+    let place = format!("\r\nlocation: https://site.test:{}/a?b\r\n", server.address.port());
+    for more in ["", "X-Forwarded-Proto: http\r\n"] {
+        has(&ask(&server, more), &["HTTP/1.1 301 ", &place]);
+    }
+    has(&ask(&server, "X-Forwarded-Proto: https\r\n"), &["HTTP/1.1 200 ", "\r\n\r\nhttps"]);
+    // The certificate of a visitor has stayed at the server in front, so nobody gets past the need for one.
+    let strict = start("client-certificates a.pem");
+    has(&ask(&strict, ""), &["HTTP/1.1 301 "]);
+    has(&ask(&strict, "X-Forwarded-Proto: https\r\n"), &["HTTP/1.1 403 "]);
 }

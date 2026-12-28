@@ -2799,3 +2799,18 @@ jetgate.conf:2:1: there is a line "countries" already
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== one port of a site with and without TLS
+example.com {
+  listen 8080
+  listen 8080 tls
+  respond 200
+}
+---
+jetgate.conf:1:1: this site names the port twice, with different words behind it
+  1 | example.com {
+    | ^^^^^^^^^^^
+  Give one of them another port, or write the same words behind "listen" in both.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

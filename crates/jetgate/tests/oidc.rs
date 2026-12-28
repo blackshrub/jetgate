@@ -436,6 +436,7 @@ fn a_session_lets_in_and_its_cookie_stays_here() {
     // The server in front says that the visitor came over http.
     has(&ask(&server, "/", &format!("{lines}X-Forwarded-Proto: http\r\n")), &["HTTP/1.1 403 "]);
     assert!(server.logged("A session travels only over https"));
+    has(&ask(&server, "/", &format!("{lines}X-Forwarded-Proto: https\r\n")), &["HTTP/1.1 200 "]);
 }
 
 #[test]

@@ -626,8 +626,9 @@ fn is_safe(known: &Known) -> bool {
     let (visitor, near) = (&known.visitor, known.visitor.peer.ip());
     // A connection over a unix socket has no address.
     let has_front = known.client != visitor.peer || near.is_loopback() || near.is_unspecified();
+    // Whoever is in front may say so without being trusted: that only refuses.
     let is_told_http = || known.header(b"x-forwarded-proto").any(|scheme| scheme.eq_ignore_ascii_case(b"http"));
-    visitor.secure.is_some() || has_front && !is_told_http()
+    known.is_secure() || has_front && known.front_tls.is_none() && !is_told_http()
 }
 
 /// Whether a browser asks for a page to show. A script could not do anything with the pages of the provider.
@@ -648,7 +649,7 @@ fn origin(known: &Known) -> Option<String> {
     let name = String::from_utf8(known::host(host.as_bytes())).ok()?;
     let ip = name.trim_matches(['[', ']']).parse::<IpAddr>();
     let is_here = name == "localhost" || name.ends_with(".localhost") || ip.is_ok_and(|ip| ip.is_loopback());
-    let scheme = if is_here && known.visitor.secure.is_none() { "http" } else { "https" };
+    let scheme = if is_here && !known.is_secure() { "http" } else { "https" };
     Some(format!("{scheme}://{host}"))
 }
 

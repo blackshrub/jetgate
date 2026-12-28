@@ -82,14 +82,19 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
         known.value(&Value::Host, &mut host);
         site.patterns.iter().any(|pattern| known.fits(pattern, &host, false));
     }
-    let moved = https.map(|port| {
+    let moved = https.and_then(|port| {
+        if known.is_secure() {
+            // They have TLS up to the server in front and would come back the same way, in a circle. A certificate that they have to show
+            // has stayed there as well.
+            return matches!(site.tls.clients, Some((_, true))).then_some(Next::Refuse(403));
+        }
         let mut to = b"https://".to_vec();
         known.value(&Value::Host, &mut to);
         if port != 443 {
             let _ = write!(to, ":{port}");
         }
         to.extend_from_slice(known.target());
-        Next::Secure(if known.is_safe() { 301 } else { 308 }, to)
+        Some(Next::Secure(if known.is_safe() { 301 } else { 308 }, to))
     });
     if moved.is_some() && known.method() != b"PURGE" {
         return moved;
@@ -108,14 +113,17 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
     if known.purge.is_some() { found } else { moved.or(found) }
 }
 
-/// Believes those in front of this server about the address of the visitor. The nearest one that is not trusted is the visitor.
+/// Believes those in front of this server about the visitor: the address, and whether they have TLS. The nearest one that is not trusted is
+/// the visitor.
 fn believe(known: &mut Known, area: &Area) {
     let settings = &area.settings;
-    (known.client, known.trust) = (known.visitor.origin(settings), known.setup.ready(area).trust);
+    (known.client, known.trust, known.front_tls) = (known.visitor.origin(settings), known.setup.ready(area).trust, None);
     let Some(name) = settings.trust_header.as_deref().filter(|_| !settings.trust.is_empty()) else { return };
     let is_trusted = |address: IpAddr| settings.trust.iter().any(|net| net.holds(address));
     let lines: Vec<&[u8]> = known.header(name.as_bytes()).collect();
     let mut client = known.client;
+    // `set_real_ip_from` is only about the address: with nginx, `$scheme` is that of the connection.
+    let front_tls = if !settings.like_nginx && is_trusted(client.ip()) { front_tls(known) } else { None };
     if settings.like_nginx && !lines.is_empty() && is_trusted(known.visitor.peer.ip()) {
         // `set_real_ip_from` means the server that the connection comes from, also if the PROXY protocol names another one.
         client = known.visitor.peer;
@@ -129,7 +137,15 @@ fn believe(known: &mut Known, area: &Area) {
         let Ok(address) = address else { break };
         client = address;
     }
-    known.client = client;
+    (known.client, known.front_tls) = (client, front_tls);
+}
+
+/// Whether the visitor has TLS, as the server in front says. The first word is that of the outermost one, and nothing else is a protocol.
+fn front_tls(known: &Known) -> Option<bool> {
+    let line = known.header(b"x-forwarded-proto").next()?;
+    let word = line.split(|&c| c == b',').next()?.trim_ascii();
+    let is = |scheme: &[u8]| word.eq_ignore_ascii_case(scheme);
+    if is(b"https") { Some(true) } else { is(b"http").then_some(false) }
 }
 
 /// Finds the block for the path.

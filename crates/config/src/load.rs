@@ -1508,13 +1508,15 @@ impl Loader {
                 if to_https {
                     continue;
                 }
+                // This site itself is not in the list yet.
+                let other = listener.hosts.any().and_then(|target| self.config.sites.get(target.site)).map(|site| site.at);
                 let text = match (listener.tls == tls, listener.tls) {
+                    _ if other.is_none() => "this site names the port twice, with different words behind it",
                     (true, _) => "another site uses this port without the PROXY protocol",
                     (_, true) => "another site uses this port with TLS",
                     _ => "another site uses this port without TLS",
                 };
                 let fix = "Give one of them another port, or write the same words behind \"listen\" in both.".to_owned();
-                let other = listener.hosts.any().map(|target| self.config.sites[target.site].at);
                 self.problems.push(Problem { see: other, ..Problem::new(host.at, text, Fix::Do(fix)) });
                 return;
             }
