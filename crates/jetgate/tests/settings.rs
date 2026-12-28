@@ -781,6 +781,51 @@ fn what_nginx_never_sends_stays_here() {
 }
 
 #[test]
+fn paths_and_folders_lead_where_nginx_leads() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "", format!("app {}", target(head)).as_bytes()));
+    let config = r#"events {}
+        http {
+            server {
+                listen 127.0.0.1:0; server_name example.org;
+                location / { return 200 "all"; }
+                location /shop/ { proxy_pass http://ADDRESS; }
+                location ~ ^/shop$ { return 403; }
+                location /own/ { proxy_pass http://ADDRESS; }
+                location = /own { return 200 "own"; }
+                location ~ ^(\/welcome\/.*)$ { alias FOLDER$1; index page.html; }
+            }
+        }"#;
+    let folder = std::env::temp_dir().join(format!("jetgate-paths-{}", std::process::id()));
+    for (name, text) in [("welcome/page.html", "welcome"), ("welcome/more/page.html", "more"), ("welcome/none/x.txt", "x")] {
+        fs::create_dir_all(folder.join(name).parent().unwrap()).unwrap();
+        fs::write(folder.join(name), text).unwrap();
+    }
+    let config = config.replace("ADDRESS", &origin.address.to_string()).replace("FOLDER", folder.to_str().unwrap());
+    let server = Server::with(&config, &[]);
+    for (path, status, says) in [
+        ("/shop?a=1", 301, "/shop/?a=1\r\n"),
+        ("/shop/?a=1", 200, "\r\n\r\napp /shop/?a=1"),
+        ("/own", 200, "\r\n\r\nown"),
+        ("/welcome/", 200, "\r\n\r\nwelcome"),
+        ("/welcome/", 200, "text/html"),
+        ("/welcome/more", 301, "/welcome/more/\r\n"),
+        ("/welcome/more/", 200, "\r\n\r\nmore"),
+        ("/welcome/none/", 403, "403 Forbidden"),
+    ] {
+        let answer = ask(&server, path, "");
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")) && answer.contains(says), "{path}: {answer}");
+    }
+    let _ = fs::remove_dir_all(folder);
+}
+
+#[test]
+fn the_name_of_a_site_is_only_its_name() {
+    let server = Server::with("http://Example.org {\nlisten 127.0.0.1:0\nrules off\nrespond 200 \"{site}\"\n}\n", &[]);
+    let answer = ask(&server, "/", "");
+    assert!(answer.ends_with("\r\n\r\nexample.org"), "{answer}");
+}
+
+#[test]
 fn an_application_that_is_made_of_itself_does_no_harm() {
     let site = "listen 127.0.0.1:0\nrules off\nheader X-App \"<{app}>\"\napp {there}";
     let server = Server::with(&format!("map {{there}} from {{app}} {{ else {{app}}{{app}} }}\nexample.org {{\n{site}\n}}\n"), &[]);
