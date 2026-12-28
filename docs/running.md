@@ -83,6 +83,12 @@ ExecReload=/usr/bin/jetgate reload /etc/jetgate
 WatchdogSec=30
 Restart=on-failure
 LimitNOFILE=1048576
+StateDirectory=jetgate
+LogsDirectory=jetgate
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
 
 [Install]
 WantedBy=multi-user.target
@@ -96,6 +102,9 @@ systemctl enable --now jetgate
 
 - **Reload:** `systemctl reload jetgate` fails with a message if the configuration contains an error.
 - **Monitoring:** with `WatchdogSec`, systemd starts the server again if one of its workers has not responded for half a minute.
+- **Folders:** systemd creates `/var/lib/jetgate` and `/var/log/jetgate` if they do not exist.
+- **Restrictions:** the last four lines of `[Service]` keep the server from changing `/usr`, `/boot` and `/etc`, from loading kernel modules
+  and from changing kernel settings.
 - **New versions:** use `jetgate restart`, because `systemctl restart` ends the old process first.
 
 ## Operation in a container
@@ -103,6 +112,16 @@ systemctl enable --now jetgate
 jetgate can be the first process of a container. `docker stop` allows five seconds for the remaining responses, and
 `docker exec NAME jetgate reload` works as on any other system. If the container is not permitted to use `io_uring`, jetgate uses `epoll`.
 No setting is necessary.
+
+`docker logs` shows the messages of the server. To see the requests there as well, write the access log to the standard output:
+
+```jetgate
+log /dev/stdout
+
+example.com {
+  app shop:3000
+}
+```
 
 ## Log rotation
 
@@ -143,6 +162,19 @@ shop.example.com {
 ```
 
 A format that begins with `\{` is JSON, and every value is escaped accordingly. `jetgate values` lists all values.
+
+With `if` and a value at the end, a request is logged only if the value is neither empty nor `0`. This example writes errors to a file of
+their own:
+
+```jetgate
+map {is-error} from {status} { ~^[45] 1; else 0 }
+
+shop.example.com {
+  log /var/log/jetgate/access.log
+  log /var/log/jetgate/errors.log if {is-error}
+  files /var/www/shop
+}
+```
 
 ## Messages as JSON
 
@@ -189,6 +221,32 @@ server may have root permissions, add these lines to the systemd unit, and make 
 User=jetgate
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ```
+
+## Backup and move to another machine
+
+| Folder | Content |
+| --- | --- |
+| `/etc/jetgate` | The configuration, and the files with passwords and keys that you keep there |
+| `/var/lib/jetgate` | The certificates with their private keys, the key for [sticky sessions](applications.md#sticky-sessions), and the servers that are paused |
+
+Save both folders, and store the backup in a safe place, because it contains private keys. The subfolder `cache` is not required. The files
+of the sites and the applications need a backup of their own.
+
+To move to another machine, install jetgate there and copy both folders as `root`:
+
+```sh
+systemctl stop jetgate
+rsync -a old.example.com:/etc/jetgate/ /etc/jetgate/
+rsync -a --exclude /cache old.example.com:/var/lib/jetgate/ /var/lib/jetgate/
+jetgate check /etc/jetgate && systemctl start jetgate
+```
+
+The new machine then has valid certificates before the first visitor arrives. Change the DNS entries afterwards.
+
+## Removing the package
+
+Your sites in `/etc/jetgate/sites`, the certificates in `/var/lib/jetgate`, the logs in `/var/log/jetgate` and the user `jetgate` remain
+when the package is removed. On Debian and Ubuntu, `apt purge jetgate` also deletes the certificates and the logs.
 
 ## Stopping the server
 

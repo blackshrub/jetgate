@@ -205,8 +205,8 @@ Vulnerabilities are reported confidentially, as described in the [security polic
 
 ## Switching from another web server
 
-jetgate also reads the configuration files of nginx, Angie, OpenResty and Apache. One command shows what would be different, and nothing on
-the server changes.
+jetgate also reads the configuration files of nginx, Angie, OpenResty, Apache, HAProxy and Caddy. One command shows what would be different,
+and nothing on the server changes.
 
 <p>
 <picture>
@@ -238,7 +238,6 @@ the server changes.
 
 In development:
 
-- Import of Caddy and HAProxy configurations
 - Stable release with binary packages
 
 Every function will be part of the same edition. [`PRODUCT.md`](PRODUCT.md) has the plan and the decisions behind it.

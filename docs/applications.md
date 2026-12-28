@@ -34,6 +34,8 @@ shop.example.com {
 - **Requests that change data:** `GET`, `HEAD` and `OPTIONS` requests can be repeated. A request with another method, such as `POST`, is not
   sent a second time, because the first server may already have processed it.
 - **Backup servers:** a server marked `backup` receives requests only when no other server in the group is available.
+- **Names:** jetgate looks up the name of a server in DNS again every 10 seconds. When the address changes, for example that of a container,
+  no reload is required.
 
 ## Load balancing methods
 
@@ -180,6 +182,34 @@ scripts can rely on them.
 The command returns exit code 1 if a group has no available server. `jetgate apps --json` prints the same data for scripts. The number of
 requests includes WebSocket connections and event streams. After a restart of jetgate, it also includes those that the previous process still
 serves.
+
+## A share of the visitors for a new version
+
+`map` with `by share` sends a part of the client addresses to a new version of an application. The same address always gets the same
+version. When the share grows, every address that has the new version keeps it. With few addresses, the actual share can deviate from the
+number:
+
+```jetgate
+map {release} from {client} by share {
+  10% new
+  else old
+}
+
+group old {
+  10.0.0.5:8080
+  10.0.0.6:8080
+}
+
+group new {
+  10.0.0.7:8080
+}
+
+shop.example.com {
+  app {release}
+}
+```
+
+[Shadow Traffic](copy.md) tries a new version before the first visitor sees it.
 
 ## Slow clients
 
@@ -424,6 +454,9 @@ address of jetgate.
 - **Health checks:** they state that no client is behind the connection (`PROXY UNKNOWN` or `LOCAL`).
 - **PHP:** scripts receive the address of the client as `REMOTE_ADDR` and do not need this line.
 
+If a load balancer in front sends the PROXY protocol to jetgate, see [Client addresses behind a load balancer or
+CDN](behind.md#proxy-protocol).
+
 ## gRPC
 
 An application with `grpc://` receives gRPC calls over HTTP/2, one with `grpcs://` over HTTP/2 and TLS. Calls and web pages can share a host
@@ -502,6 +535,8 @@ For a site or a path:
 | `timeout websocket 1h` | Maximum time without data in both directions on a WebSocket connection. | the longer of `timeout answer` and `5m` |
 | `timeout half-closed 5s` | Maximum time without data once the client or the application server has closed its side of a WebSocket connection. The connection then ends. | `10s` |
 | `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. | `failure timeout` |
+| `retry failure tries 2 within 10s` | `tries` limits the number of attempts, and `within` the time in which a further attempt can begin. | every server once |
+| `retry failure timeout unsafe` | Also repeats requests that change data, such as `POST`. The application can then receive the same request twice. | not repeated |
 | `buffer requests 100MB` | Requests up to this size are received completely before they are forwarded. Also `unlimited` and `off`. | `1MB` if the length is known, no limit for PHP |
 | `buffer answers 1GB` | Amount of a response that is buffered for a slow client. Also `unlimited` and `off`. | `1MB` |
 | `speed 1MB after 10MB` | Bytes per second for each response, and how much of it is sent at full speed first. Also `off`. | no limit |

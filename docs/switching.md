@@ -1,7 +1,7 @@
 # Switching from nginx or Apache
 
-jetgate reads the configuration files of nginx, Angie, OpenResty and Apache. Nothing has to be converted first, and the previous server
-can return at any time, because its files stay as they are.
+jetgate reads the configuration files of nginx, Angie, OpenResty, Apache, HAProxy and Caddy. Nothing has to be converted first, and the
+previous server can return at any time, because its files stay as they are.
 
 ## Check the existing configuration
 
@@ -118,8 +118,9 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
 - **Pages with includes:** `AddOutputFilter INCLUDES .shtml` applies in the folders that allow it with `Options +Includes`, as before. A page
   cannot start programs with `exec`, and `XBitHack` is not supported.
 
-`RewriteRule`, balancers (`balancer://`) and the handlers for PHP are not translated yet, except for a redirect to HTTPS. `jetgate check`
-reports each of them with file and line. In the language of jetgate, a site with an application and PHP needs four lines:
+Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. `RewriteRule` and the handlers for PHP are not translated
+yet, except for a redirect to HTTPS. `jetgate check` reports each of them with file and line. In the language of jetgate, a site with an
+application and PHP needs four lines:
 
 ```jetgate
 shop.example.com {
@@ -128,6 +129,17 @@ shop.example.com {
   /api/* app 127.0.0.1:3000
 }
 ```
+
+## HAProxy and Caddy
+
+jetgate also starts from `haproxy.cfg` or from a `Caddyfile`, and `jetgate check` names every line that needs attention:
+
+```sh
+jetgate check /etc/haproxy/haproxy.cfg
+jetgate check /etc/caddy/Caddyfile
+```
+
+[Migrating from HAProxy](applications.md#migrating-from-haproxy) lists its directives beside those of jetgate.
 
 ## Convert the files
 

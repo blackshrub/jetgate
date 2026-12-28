@@ -83,6 +83,24 @@ is forwarded to the application server. Any other response is returned to the cl
 a page with status 401.
 
 `pass` lists the headers of the positive response that are forwarded to the application server. They identify the user.
+`set` keeps a value of this response under a name of its own, for example for the [access log](running.md#access-log):
+`set {who} {app.header.remote-user}`.
+
+If the service runs on another machine, write `https://` in front of its address, and jetgate verifies the certificate. If it runs on two
+servers, write the name of a [server group](applications.md#server-groups) in place of the address. When one server fails, jetgate asks the
+other one:
+
+```jetgate
+group login {
+  10.0.0.8:9091
+  10.0.0.9:9091
+}
+
+app.example.com {
+  ask login/api/authz/forward-auth { pass Remote-User }
+  app 127.0.0.1:3000
+}
+```
 
 ### Authelia
 
@@ -258,6 +276,7 @@ Every setting of the block is optional:
 | `issuer` | The accepted issuers, compared with the claim `iss`. The default is the address behind `token`. `issuer any` omits the comparison. |
 | `audience` | The accepted recipients, compared with the claim `aud`. |
 | `need` | A claim and its accepted values, one of which is sufficient. If there are several lines, all of them have to be met. `need {member}` requires a value that is neither empty nor `0`, such as the result of a `map`; the response is 403, or 401 with `need {member} status 401`. |
+| `need scope orders:write` | The claim `scope` lists permissions with spaces between them. The token has to contain this one. |
 | `from` | The location of the token: `cookie` or `header`, and its name, or a value such as `{query.token}`. The default is `Authorization: Bearer`. |
 | `leeway` | The permitted difference between the clocks of the issuer and the server. The default is 60 seconds. |
 | `without-end` | Accepts tokens without an expiration time. |
@@ -299,7 +318,7 @@ the login with OpenID Connect itself. No additional service is required, and the
 
 ```jetgate
 app.example.com {
-  login with https://accounts.example.com { client my-shop; secret file /etc/jetgate/shop.secret; for groups staff admin }
+  login with https://accounts.example.com { client my-shop; secret file /etc/jetgate/shop.secret; scope email; for groups staff admin }
   app 127.0.0.1:3000
   app-header X-User {login.email}
 }
@@ -326,7 +345,7 @@ for example those of a script, receive status 401.
 | `client my-shop` | The client ID from the provider. | required |
 | `secret file PATH` | The file with the client secret. | none, for a client without a secret |
 | `for groups staff admin` | A claim and its accepted values, one of which is sufficient. If there are several lines, all of them have to be met. | all accounts of the provider |
-| `scope email profile` | The information that is requested in addition to `openid`. | `openid` |
+| `scope email profile` | The information that is requested in addition to `openid`. `{login.email}` requires `scope email`. | `openid` |
 | `keep 12h` | The duration of a session. | 12 hours |
 | `back /.jetgate/login` | The path of the return address. | `/.jetgate/login` |
 | `key file PATH` | The key of the sessions, if several servers share them. | a key that jetgate creates once |
@@ -391,6 +410,18 @@ app.example.com {
 }
 ```
 
+`login with` can be one of the conditions as well. Here the office network has direct access, and everybody else signs in with the
+provider. `{login.email}` is empty for clients that have not signed in:
+
+```jetgate
+app.example.com {
+  need any
+  allow 10.0.0.0/8
+  login with https://accounts.example.com { client my-shop; secret file /etc/jetgate/shop.secret }
+  app 127.0.0.1:3000
+}
+```
+
 ## Rate limits
 
 `limit` restricts how many requests a client can send. A request over the limit receives status 429 and does not reach the application
@@ -436,6 +467,7 @@ A rate limit with `for` counts only requests whose response has one of the liste
 example.com {
   app 127.0.0.1:8080
   /wp-login.php { if {method} is POST { limit 5/m per client for 200 } }
+  /xmlrpc.php deny all
   /api/login limit 10/m per client for 401 403
 }
 ```
@@ -443,6 +475,8 @@ example.com {
 - **Effect:** after five failed attempts, the next request receives status 429 and is not forwarded to the application server. One further
   attempt is permitted every twelve seconds. `burst 3` at the end of the line permits three failed attempts at once. `limit-status` sets a
   status other than 429.
+- **`/xmlrpc.php`** accepts the passwords of WordPress too, so the example closes it. If the WordPress app or a plugin needs it, write
+  `/xmlrpc.php limit 10/m per client` instead.
 - **Successful logins** are not counted, regardless of how many users share an address. `per client` refers to the address: while one user
   of a shared address is over the limit, the others have to wait as well.
 - **Parallel attempts:** a request with a method other than `GET`, `HEAD` or `OPTIONS` reserves one attempt until its response is known.
@@ -555,6 +589,19 @@ echo "https://example.com$path?until=$until&s=$s"
   `{client}` restricts it to one address.
 - **Secret:** replace `my-secret` with a long secret of your own, and leave it at the end of the text.
 - **Encoding:** the signature can be written in hexadecimal digits or in either base64 alphabet, with or without `=` at the end.
+- **MD5:** with `md5` at the end of the line, the signature is an MD5 hash. Use it for links that an existing application signs in this way,
+  and SHA-256 for new ones.
+
+One signature can be valid for a whole folder, for example for a video in many parts. To do this, sign the name of the folder instead of
+`{path}`. If the signature is in a cookie, the addresses of the files do not change:
+
+```jetgate
+example.com {
+  files /var/www
+
+  /videos/* signed {cookie.s} until {cookie.until} of "{cookie.until}/videos/ my-secret"
+}
+```
 
 ## Symbolic links
 

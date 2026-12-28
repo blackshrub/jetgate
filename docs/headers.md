@@ -58,6 +58,7 @@ application. Without an encoding, a browser may guess and display `Ã©` instead
 | `expires 30d` | The browser may use its copy for 30 days. |
 | `expires never` | The browser may use its copy for 10 years. Intended for files that receive a new name when they change. |
 | `expires always` | The browser asks before every use whether the file has changed. |
+| `expires off` | jetgate adds no such header, for example in a path of a site with `expires 30d`. The header of the application remains. |
 | `charset utf-8` | The encoding of texts that do not state one. |
 
 ## Migrating from nginx

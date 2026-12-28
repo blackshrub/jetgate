@@ -139,6 +139,17 @@ the previous list stays in use and the log states the reason.
 When a list has expired, jetgate refuses every certificate of its authority until the next list is there, because later revocations are unknown.
 The log announces this in advance: up to seven days before, or in the last tenth of the period of a shorter list.
 
+These values describe the certificate of the client, for example for the [access log](running.md#access-log) or for the application, with
+`app-header X-Client {tls.client.name}`:
+
+| Value | Content |
+| --- | --- |
+| `{tls.client}` | `SUCCESS` for a valid certificate, `NONE` if the client has sent none |
+| `{tls.client.name}` | The name, such as `CN=alice,O=Example` |
+| `{tls.client.issuer}` | The authority that signed it, such as `CN=Example CA,O=Example` |
+| `{tls.client.serial}` | The serial number in hexadecimal digits |
+| `{tls.client.print}` | The SHA-1 fingerprint in hexadecimal digits |
+
 ## Certificates for other services
 
 Other programs, such as a mail server, find the certificate of each name under a fixed path:
