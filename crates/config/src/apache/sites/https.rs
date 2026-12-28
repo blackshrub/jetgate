@@ -121,7 +121,7 @@ impl<'a> Sites<'a> {
                 needless.iter().map(|name| format!("http://{}", name.text)).collect::<Vec<_>>().join(", ")
             };
             hosts[place].names = others;
-            self.note(line.at(), format!("\"{what}\" is not needed: visitors of port 80 are sent to HTTPS anyway"));
+            self.note(line.at(), format!("\"{what}\" is not needed: visitors of port 80 are sent to HTTPS without it"));
         }
         hosts.retain(|host| !gone.contains(&host.line.at()));
     }

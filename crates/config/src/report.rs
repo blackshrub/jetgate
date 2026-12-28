@@ -331,7 +331,7 @@ impl Checked {
         let Some(config) = &self.config else { return };
         let files = self.files().len();
         let all = config.sites.len() + config.streams.len();
-        let _ = writeln!(out, "{} is fine: {} in {}.\n", path.display(), count(all, "site"), count(files, "file"));
+        let _ = writeln!(out, "{} is valid: {} in {}.\n", path.display(), count(all, "site"), count(files, "file"));
         let mut rows: Vec<[String; 3]> = config.sites.iter().enumerate().map(|(number, site)| row(config, number, site)).collect();
         rows.extend(config.streams.iter().enumerate().map(|(number, stream)| stream_row(config, number, stream)));
         let widths = [0, 1].map(|column| rows.iter().take(shown).map(|row| row[column].chars().count()).max().unwrap_or(0));
@@ -355,7 +355,7 @@ impl Checked {
             }
         }
         if !others.is_empty() {
-            out.push_str("\nGood to know:\n");
+            out.push_str("\nNotes:\n");
             for note in others.iter().take(shown) {
                 let _ = writeln!(out, "  {}: {}", self.sources.place(note.at), note.text);
             }

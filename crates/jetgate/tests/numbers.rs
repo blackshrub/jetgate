@@ -345,7 +345,7 @@ fn nginx_shows_them_to_everybody_and_check_says_so() {
         String::from_utf8(run.unwrap().stdout).unwrap()
     };
     let hint = "everybody can read the numbers of the server here";
-    has(&look("stub_status;", "80"), &["is fine", "other.conf:6:", hint]);
+    has(&look("stub_status;", "80"), &["is valid", "other.conf:6:", hint]);
     has(&look("stub_status; deny 192.0.2.1;", "80"), &[hint]);
     for (lines, address) in [
         ("stub_status; allow 192.0.2.1; deny all;", "80"),
@@ -354,9 +354,9 @@ fn nginx_shows_them_to_everybody_and_check_says_so() {
         ("return 204;", "80"),
     ] {
         let said = look(lines, address);
-        assert!(said.contains("is fine") && !said.contains(hint), "{lines}: {said}");
+        assert!(said.contains("is valid") && !said.contains(hint), "{lines}: {said}");
     }
-    has(&look("api /status/; allow 127.0.0.1; deny all;", "80"), &["is fine", "\"api\" gives JSON in Angie"]);
+    has(&look("api /status/; allow 127.0.0.1; deny all;", "80"), &["is valid", "\"api\" gives JSON in Angie"]);
 }
 
 /// A server that sends back what it gets.

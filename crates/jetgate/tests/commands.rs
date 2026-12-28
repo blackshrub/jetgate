@@ -95,7 +95,7 @@ fn a_good_configuration_is_fine() {
         let args = if args.len() == 1 { &["check", "."][..] } else { args };
         let (end, out, errors) = folder.run(args);
         assert_eq!((end, &*errors), (0, ""), "{out}");
-        has(&out, &["is fine: 1 site in 1 file", "example.org", "answers 200"]);
+        has(&out, &["is valid: 1 site in 1 file", "example.org", "answers 200"]);
     }
     let (end, out, errors) = folder.run(&["-t", "-p", folder.0.to_str().unwrap(), "-c", "jetgate.conf"]);
     assert_eq!((end, &*out), (0, ""));
@@ -154,7 +154,7 @@ fn files_of_nginx_are_read_as_nginx_does() {
     let folder = Folder::with(&[("nginx.conf", NGINX), ("more/site.conf", MORE), ("logs/other.log", "")]);
     let (end, out, errors) = folder.run(&["-t", "-c", "nginx.conf"]);
     assert_eq!((end, &*out), (0, ""), "{errors}");
-    has(&errors, &["nginx.conf is fine: 1 site in 2 files", "example.org", "test is successful"]);
+    has(&errors, &["nginx.conf is valid: 1 site in 2 files", "example.org", "test is successful"]);
     let (end, out, _) = folder.run(&["-T", "-c", "nginx.conf"]);
     assert_eq!(end, 0);
     let [main, more] = ["nginx.conf", "more/site.conf"].map(|name| format!("# configuration file {}:\n", folder.0.join(name).display()));
@@ -336,7 +336,7 @@ fn a_wrong_command_gets_one_line_that_helps() {
     has(&errors, &["nonsense"]);
     let (end, out, errors) = folder.run(&["check", "good.conf"]);
     assert_eq!(end, 0);
-    has(&out, &["good.conf is fine"]);
+    has(&out, &["good.conf is valid"]);
     has(&errors, &["jetgate ./check"]);
 }
 

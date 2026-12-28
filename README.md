@@ -1,34 +1,72 @@
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
-  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the web server that inspects every request by default. Two streams of requests pass a gate, in proportion to the measured rates: nginx with ModSecurity inspects 640 requests per second, jetgate 31,763.">
+  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 88,197 requests per second on two processor cores, the highest rate of 15 web servers. 12 times the throughput of the second fastest with the firewall on. No request lost during upgrades. Free, with the functions that others sell.">
 </picture>
 </p>
 
 # jetgate
 
-jetgate is an open source web server, reverse proxy and load balancer for Linux with the web application firewall built in. It reads your
-nginx configuration and serves 49 times as many inspected requests as nginx with ModSecurity.
+jetgate is web server, load balancer, cache, firewall and certificate manager in one program for Linux. It is the fastest of the 15 web
+servers in our benchmark, with the firewall off and with it on, and it is open source with every function included.
 
 [Website](https://jetgate.io) | [Documentation](https://jetgate.io/docs/) | [Test results](docs/numbers.md) | [Getting started](#getting-started)
 
-**Status:** version 0.0.1 of December 2026, built from source. There is no stable release and no independent audit yet
-([details](#project-status)).
+**Status:** version 0.0.1 of December 2026, in production on 87 websites. Version 1.0.0 is in preparation, and there is no independent
+audit yet ([details](#project-status)).
 
-## One program for the entire web tier
+## Twelve technologies, nine of them active from the first start
+
+| Technology | What it does | Active |
+| --- | --- | --- |
+| [**Full-Speed Firewall**](docs/firewall.md) | The OWASP Core Rule Set at 12 times the throughput of the second fastest server | From the start |
+| [**Zero-Loss Upgrades**](docs/running.md) | New versions and configurations take over while requests run, and none is lost | From the start |
+| [**One-Pass Engine**](docs/applications.md) | Five functions work on one request that is read only once | From the start |
+| [**Predictive Loading**](docs/order.md) | The browser fetches the files of a page before the page has arrived | From the start |
+| [**Smart Compression**](docs/compression.md) | Compressed once for everybody, and in personal pages only what is new | From the start |
+| [**Paint-First Delivery**](docs/order.md) | What a page needs to appear arrives before everything else | From the start |
+| [**Zero-Touch Certificates**](docs/certificates.md) | Obtained, installed and renewed for every host name | From the start |
+| [**Quantum-Safe Encryption**](docs/certificates.md) | Traffic recorded today stays closed to the quantum computers of tomorrow | From the start |
+| [**Fail-Safe Configuration**](docs/running.md) | A mistake changes nothing, and jetgate says what to write instead | From the start |
+| [**Self-Refreshing Cache**](docs/cache.md) | Visitors get the stored page at once while the next one is fetched | `cache 10m` |
+| [**Self-Healing Load Balancing**](docs/applications.md) | A failed server leaves at once and returns when it has recovered | `check /health` |
+| [**Shadow Traffic**](docs/copy.md) | A new version of your application gets a copy of every request, and no visitor notices | `copy 10.0.0.9:3000` |
+
+## The fastest of 15 web servers, with the firewall off and on
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/pictures/speed-phone.svg">
+  <img src="docs/pictures/speed.svg" width="100%" alt="Requests per second of eleven web servers with the firewall off and with the OWASP Core Rule Set. jetgate has the longest bar in both: 88,197 and 31,763. The second fastest are Angie with 56,846 without and Zentinel with 2,554 with the firewall. All values are in docs/numbers.md.">
+</picture>
+</p>
+
+| On two processor cores | jetgate | Second best |
+| --- | ---: | ---: |
+| Requests per second, firewall off | **88,197** | 56,846 |
+| Requests per second, firewall on | **31,763** | 2,554 |
+| Processor time of the firewall for one request | **0.04 ms** | 0.65 ms |
+| 99% of the responses at full load arrive within, firewall on | **4.5 ms** | 49 ms |
+
+Most benchmarks leave security out. This one measures each server with the firewall off and on: jetgate keeps 36% of its throughput, the
+others keep 1% to 15%. The commercial editions NGINX Plus, HAProxy Enterprise and LiteSpeed Enterprise have not been tested.
+[All results, the test method and its limits](docs/numbers.md)
+
+## The One-Pass Engine replaces up to five programs
 
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/tier-phone.svg">
-  <img src="docs/pictures/tier.svg" width="100%" alt="Above: a request passes HAProxy, Varnish, Coraza and nginx before it reaches the application, and each of them parses it again. certbot renews the certificates. Below: the request passes jetgate, which has all these functions, and is parsed once.">
+  <img src="docs/pictures/tier.svg" width="100%" alt="Above: a request passes a load balancer, a cache, a firewall and a web server before it reaches the application, and each of them parses it again. A fifth program renews the certificates. Below: the request passes jetgate, which has all these functions, and is parsed once.">
 </picture>
 </p>
 
-Load balancing, caching, request inspection, content delivery and certificate renewal usually come from five products, each with its own
-configuration and updates. Four of them parse the request one after the other, and an attacker can hide a second request in the differences
-([request smuggling](https://portswigger.net/web-security/request-smuggling)). jetgate performs all of it on a request that it has parsed once.
+Load balancer, cache, firewall, web server and certificate tool usually come with a configuration and updates of their own. In jetgate all
+five work on one request that is read only once. A single parser also leaves no room for hidden requests: programs in a row can disagree
+about where a request ends, and attackers use this to bring a second one past the firewall
+([request smuggling](https://portswigger.net/web-security/request-smuggling)).
 
-## Attacks are rejected before they reach the application
+## The Full-Speed Firewall rejects attacks before they reach the application
 
 <p>
 <picture>
@@ -40,65 +78,38 @@ configuration and updates. Four of them parse the request one after the other, a
 The OWASP Core Rule Set 4.32.0 is active without any configuration. Of its 5,484 official tests, 5,471 end with the expected result, and
 the [exceptions are listed](docs/firewall.md). The requests above and their results were recorded with the default settings.
 
-## With inspection enabled, jetgate keeps 36% of its throughput and nginx 1.2%
+## Zero-Loss Upgrades: replaced 17 times in a minute, and no request was lost
 
 <p>
 <picture>
-  <source media="(max-width: 600px)" srcset="docs/pictures/speed-phone.svg">
-  <img src="docs/pictures/speed.svg" width="100%" alt="Requests per second of eleven web servers without inspection and with the OWASP Core Rule Set. jetgate goes from 88,197 to 31,763, Angie from 56,846 to 755, nginx from 53,536 to 640, Zentinel from 17,613 to 2,554. All values are in docs/numbers.md.">
+  <source media="(max-width: 600px)" srcset="docs/pictures/upgrades-phone.svg">
+  <img src="docs/pictures/upgrades.svg" width="100%" alt="One minute under load: jetgate answered 1,880,880 requests, while it was replaced 17 times by a new process and its configuration changed 51 times. No request was lost.">
 </picture>
 </p>
 
-| With the OWASP Core Rule Set | jetgate | nginx with ModSecurity |
-| --- | ---: | ---: |
-| Requests per second on two processor cores | **31,763** | 640 |
-| Processor time for the inspection of a request | **0.04 ms** | 3.1 ms |
-| 99% of responses at full load arrive within | **4.5 ms** | 417 ms |
+A new version takes over the connections while requests run. If it fails within its first ten seconds, the previous version is back by
+itself. The clients of this test set the pace, so the height of the band is no measure of speed. The test is
+[`bench/changes.py`](bench/changes.py).
 
-Without inspection, jetgate was the fastest of the 15 servers tested as well. NGINX Plus, HAProxy Enterprise and LiteSpeed Enterprise have
-not been tested. [All results, the test method and its limits](docs/numbers.md)
-
-## 87 production websites measured, none slower
+## 87 production websites run on jetgate, and their pages arrive sooner
 
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/sites-phone.svg">
-  <img src="docs/pictures/sites.svg" width="100%" alt="Response times of 87 production websites before and after the change to jetgate, one column for each. The points of jetgate lie below or level with those of the previous web servers.">
+  <img src="docs/pictures/sites.svg" width="100%" alt="Response times of 87 production websites before and after the change to jetgate, one column for each. The points of jetgate lie below those of the previous web servers or level with them.">
 </picture>
 </p>
 
-The same pages of one production server were requested in turns from its previous web servers (H2O in front of Angie) and from jetgate, over
-a line with a round trip of 40 ms. In 261 comparisons over HTTP/1.1, HTTP/2 and HTTP/3 (sign test), jetgate was faster in 192, equal in 69 and
-slower in none.
+Before the change on 27 December 2026, the same pages were requested in turns from the previous web servers (H2O in front of Angie) and
+from jetgate, over a line with a round trip of 40 ms. The median went from 54 to 45 ms. In 261 comparisons over HTTP/1.1, HTTP/2 and HTTP/3,
+jetgate was faster in 192, without a significant difference in 69 and significantly slower in none.
 
-## One edition: every user receives a security fix on the same day
+## One edition includes the functions that others sell
 
-<p>
-<picture>
-  <source media="(max-width: 600px)" srcset="docs/pictures/updates-phone.svg">
-  <img src="docs/pictures/updates.svg" width="100%" alt="A security fix reaches every user of jetgate and the subscribers of NGINX Plus on day 0, and the users of open source nginx on day 42.">
-</picture>
-</p>
-
-The vendor of nginx [describes its commercial edition](https://www.f5.com/products/get-f5/nginx-open-source-vs-nginx-one-differences-in-features)
-as follows: "Gives enterprise security teams a six-week head start to safely test and patch production systems before binaries are publicly
-released. OSS users must wait for public disclosure to begin patching." jetgate has one edition, under the [Apache License 2.0](LICENSE).
-
-## Evaluate jetgate with your nginx configuration
-
-<p>
-<picture>
-  <source media="(max-width: 600px)" srcset="docs/pictures/check-phone.svg">
-  <img src="docs/pictures/check.svg" width="100%" alt="Output of jetgate check /etc/nginx: the configuration is fine, 2 sites in 4 files, followed by two notes with file and line.">
-</picture>
-</p>
-
-1. **Check.** `jetgate check /etc/nginx` reads the existing files, changes none of them and names every difference with file and line.
-2. **Observe.** In detection mode, requests that the firewall would reject are logged and passed on.
-3. **Compare.** [`bench/compare`](bench/compare) requests the same pages from both servers and reports response times and differing answers.
-4. **Switch.** jetgate uses the same files and ports. To return, stop jetgate and start nginx again.
-
-`jetgate -t`, `-T`, `-c`, `-g` and `-s reload` work as in nginx. Configurations of Angie are read as well.
+Other vendors sell a web application firewall, active health checks, a request queue, JSON Web Tokens, cache purging and protection against
+password guessing with their commercial editions. jetgate has a single edition under the [Apache License 2.0](LICENSE). No function waits
+for a licence, nothing is limited by sites, processor cores or memory, and a security fix reaches every user on the same day.
+[Who sells which function](https://jetgate.io/#editions)
 
 ## Getting started
 
@@ -138,8 +149,8 @@ All functions are part of the one program and need no additional module.
 | Area | Functions |
 | --- | --- |
 | [Load balancing](docs/applications.md) | Weights, active health checks, retries on another server, connection limits with a request queue, sticky sessions, servers taken out of a group without a reload |
-| [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, own rules and exclusions in the rule language of ModSecurity, detection mode |
-| [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, post-quantum key exchange |
+| [Web application firewall](docs/firewall.md) | OWASP Core Rule Set 4.32.0, own rules and exclusions in SecRule, the language of the rule set, detection mode |
+| [Certificates and TLS](docs/certificates.md) | Issue and renewal by ACME, TLS 1.2 and 1.3, client certificates, quantum-safe key exchange (X25519MLKEM768) |
 | [Response cache](docs/cache.md) | One request to the application for simultaneous clients, stored responses while the application is unavailable, purging of single pages and whole branches |
 | [Access control](docs/access.md) | Limits on requests, connections, size and time, protection against password guessing, JSON Web Tokens with the keys of Keycloak, Entra ID or any other OpenID Connect issuer, external authentication (Authelia, authentik, oauth2-proxy), address lists, links with an expiry date |
 | [Applications](docs/applications.md) | HTTP, WebSocket, [PHP-FPM and FastCGI](docs/php.md), [a copy of each request](docs/copy.md) for a test system |
@@ -148,28 +159,27 @@ All functions are part of the one program and need no additional module.
 | [Operation](docs/running.md) | Configuration changes and upgrades without interrupting requests, [Prometheus metrics](docs/metrics.md), [error responses](docs/errors.md) for browsers and for programs, return to the previous version if a new one fails |
 
 <details>
-<summary><b>Comparison with nginx, NGINX Plus, Angie, HAProxy and Caddy</b></summary>
+<summary><b>Comparison with HAProxy, Caddy, Angie, nginx and NGINX Plus</b></summary>
 
-| Function | jetgate | nginx | NGINX Plus | Angie | HAProxy | Caddy |
+| Function | jetgate | HAProxy | Caddy | Angie | nginx | NGINX Plus |
 | --- | --- | --- | --- | --- | --- | --- |
-| Web application firewall with the OWASP Core Rule Set | **Yes** | Partial | Paid | Partial | Partial | Partial |
-| Post-quantum key exchange | **Yes** | Partial | Partial | Partial | Partial | Yes |
-| Certificates issued and renewed automatically | **Yes** | Partial | Partial | Yes | Yes | Yes |
-| Validation of JSON Web Tokens | **Yes** | Paid | Yes | Partial | Yes | No |
-| Single sign-on with OpenID Connect | Partial | Partial | Yes | Partial | Paid | Partial |
-| Active health checks | **Yes** | Paid | Yes | Paid | Yes | Yes |
-| Request queue when all servers are busy | **Yes** | Paid | Yes | Paid | Yes | Partial |
+| Web application firewall with the OWASP Core Rule Set | **Yes** | Partial | Partial | Partial | Partial | Paid |
+| Post-quantum key exchange | **Yes** | Partial | Yes | Partial | Partial | Partial |
+| Certificates issued and renewed automatically | **Yes** | Yes | Yes | Yes | Partial | Partial |
+| Validation of JSON Web Tokens | **Yes** | Yes | No | Partial | Paid | Yes |
+| Single sign-on with OpenID Connect | Partial | Paid | Partial | Partial | Partial | Yes |
+| Active health checks | **Yes** | Yes | Yes | Paid | Paid | Yes |
+| Request queue when all servers are busy | **Yes** | Yes | Partial | Paid | Paid | Yes |
 | Sticky sessions | **Yes** | Yes | Yes | Yes | Yes | Yes |
 | gRPC proxying | No | Yes | Yes | Yes | Yes | Yes |
-| Response cache | **Yes** | Yes | Yes | Yes | Partial | Partial |
-| Purging single pages | **Yes** | Paid | Yes | Partial | No | Partial |
-| HTTP/3 | **Yes** | Partial | Partial | Partial | Partial | Yes |
-| Prometheus metrics | **Yes** | Partial | Partial | Yes | Yes | Yes |
-| Reads nginx configuration files | **Yes** | Yes | Yes | Yes | No | Partial |
+| Response cache | **Yes** | Partial | Partial | Yes | Yes | Yes |
+| Purging single pages | **Yes** | No | Partial | Partial | Paid | Yes |
+| HTTP/3 | **Yes** | Partial | Yes | Partial | Partial | Partial |
+| Prometheus metrics | **Yes** | Yes | Yes | Yes | Partial | Partial |
 
 *Partial:* works with a further component or a setting, or in part. *Paid:* only in the vendor's commercial edition. Status: 27 December
-2026, nginx 1.31.11, NGINX Plus 37, Angie 1.12.7, HAProxy 3.4 and Caddy 2. The [table on the website](https://jetgate.io/#comparison) has
-the details and a source for every entry. Please report errors in the [issue tracker](https://github.com/blackshrub/jetgate/issues).
+2026, HAProxy 3.4, Caddy 2, Angie 1.12.7, nginx 1.31.11 and NGINX Plus 37. The [comparison on the website](https://jetgate.io/comparison/)
+has the details and a source for every entry. Please report errors in the [issue tracker](https://github.com/blackshrub/jetgate/issues).
 
 </details>
 
@@ -190,12 +200,31 @@ the details and a source for every entry. Please report errors in the [issue tra
 
 Vulnerabilities are reported confidentially, as described in the [security policy](SECURITY.md).
 
+## Switching from another web server
+
+jetgate also reads the configuration files of nginx, Angie, OpenResty and Apache. One command shows what would be different, and nothing on
+the server changes.
+
+<p>
+<picture>
+  <source media="(max-width: 600px)" srcset="docs/pictures/check-phone.svg">
+  <img src="docs/pictures/check.svg" width="100%" alt="Output of jetgate check /etc/nginx: the configuration is valid, 2 sites in 4 files, followed by two notes with file and line.">
+</picture>
+</p>
+
+1. **Check.** `jetgate check /etc/nginx` reads the existing files, changes none of them and names every difference with file and line.
+2. **Observe.** In detection mode, requests that the firewall would reject are logged and passed on.
+3. **Switch.** jetgate uses the same files and ports, and its command line knows `-t`, `-T`, `-c`, `-g` and `-s reload`.
+4. **Return at any time.** The previous server starts again with its unchanged files.
+
+[`bench/compare`](bench/compare) requests the same pages from both servers and reports response times and differing answers.
+
 ## Project status
 
 | | |
 | --- | --- |
 | Version | 0.0.1, built from source |
-| Tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 650 tests of its own |
+| Tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 700 tests of its own |
 | Independent audit | Not carried out yet |
 | Support | [Issue tracker](https://github.com/blackshrub/jetgate/issues) |
 
@@ -204,7 +233,7 @@ In development:
 - gRPC proxying
 - Single sign-on with OpenID Connect, without an external service
 - Rate limits and cache purging across several servers
-- Import of Apache, Caddy and HAProxy configurations (`jetgate convert`)
+- Import of Caddy and HAProxy configurations
 - Automatic updates of the OWASP rules
 - Stable release with binary packages
 

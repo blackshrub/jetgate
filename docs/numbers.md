@@ -1,7 +1,7 @@
 # Test results and method
 
-This page contains all results of the comparison of 15 web servers, the test method, and its limits. The scripts, the configuration of
-every server and the raw output are in [`bench`](../bench). If you find a faster configuration for one of the servers, or a server that is
+jetgate has the highest throughput of the 15 web servers tested, with the firewall off and with it on. This page contains all results, the
+test method and its limits. The scripts, the configuration of every server and the raw output are in [`bench`](../bench). If you find a faster configuration for one of the servers, or a server that is
 missing here, please open an [issue](https://github.com/blackshrub/jetgate/issues). It will be tested and the result published here.
 
 Measured on 26 December 2026. Every server runs on the same two processor cores and forwards requests to the same application, which
@@ -69,6 +69,24 @@ second and uses 1.7 MB. It is part of this repository, and the tables will be up
 
 Varnish is a cache. It answers repeated requests from memory without contacting the application, but forwards every request that has a
 cookie, as in the first column.
+
+## Zero-Loss Upgrades under load
+
+| Measured for 60 seconds on 28 December 2026 | |
+| --- | ---: |
+| Requests answered | 1,880,880 |
+| Changes of the configuration | 51 |
+| Takeovers by a new process, as in an upgrade | 17 |
+| **Requests lost** | **0** |
+| Longest time for one response | 59 ms |
+| Fewest responses in a tenth of a second | 869 |
+
+[`bench/changes.py`](../bench/changes.py) changes the configuration of a running jetgate every half second, and every two seconds a new
+process of the program takes over from the running one. Meanwhile 64 clients request a page over HTTP/1.1: a third without a pause, a third
+with pauses of up to 50 ms, as in a browser, and a third over a new connection each time, 606,867 connections in all. A request counts as
+lost when its connection is refused or closed early, or when the response is not the complete page. The clients set the pace, so the number
+of requests is no measure of speed. A first run of the same length answered 2,100,503 requests with 57 changes and 18 takeovers, and lost
+none either. The result of the second run is in [`bench/results/changes.json`](../bench/results/changes.json).
 
 ## Test method
 

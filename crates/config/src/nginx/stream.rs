@@ -434,7 +434,7 @@ impl Translator<'_> {
         }
         if has_tls && level.is_on("ssl_reject_handshake") {
             if names.is_empty() {
-                return self.note(line.at(), "\"server\" is not needed: names that no site has are refused anyway");
+                return self.note(line.at(), "\"server\" is not needed: names that no site has are refused without it");
             }
             let fix = "Take this server out. Names that no server has are refused, unless one of them says \"default_server\".";
             return self.wrong(line.at(), "jetgate cannot refuse single names yet", Fix::Do(fix.to_owned()));
@@ -753,7 +753,7 @@ tcp://b.example.com:443 {
             notes.iter().any(|note| note == "this server has no name, and another one takes what is left: nobody can reach it"),
             "{notes:?}"
         );
-        assert!(notes.iter().any(|note| note == "\"server\" is not needed: names that no site has are refused anyway"), "{notes:?}");
+        assert!(notes.iter().any(|note| note == "\"server\" is not needed: names that no site has are refused without it"), "{notes:?}");
     }
 
     #[test]

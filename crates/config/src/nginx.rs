@@ -2694,7 +2694,7 @@ impl Translator<'_> {
             let refuses =
                 lines.iter().any(|line| line.name() == "ssl_reject_handshake" && line.words.get(1).is_some_and(|word| word.text == "on"));
             let needless = if names.is_empty() && is_empty && (refuses || answers.is_some_and(|word| word.text == "444")) {
-                Some("names that no site has are refused anyway")
+                Some("names that no site has are refused without it")
             } else {
                 None
             };
@@ -2742,7 +2742,7 @@ impl Translator<'_> {
             let has_other = !server.names.is_empty() && server.names.iter().all(|name| secure.contains(&name.text));
             let is_way = has_other && is_only_a_way_to_https(server.lines, &server.names);
             if !server.has(443) && is_way && !has_needed(server.lines, server.renewed) {
-                server.needless = Some("visitors of port 80 are sent to HTTPS anyway");
+                server.needless = Some("visitors of port 80 are sent to HTTPS without it");
             } else if server.has(443)
                 && server
                     .lines

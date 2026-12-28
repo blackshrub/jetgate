@@ -334,7 +334,7 @@ fn a_site_that_only_sends_people_to_https_stays_out() {
         let heads = if names == one { "example.com" } else { "example.com, www.example.com" };
         assert_eq!(lines, format!("{heads}, https://* {{\n    files /var/www/example\n}}\n"), "{name}");
         let needless = notes.iter().filter(|note| note.contains("not needed")).collect::<Vec<_>>();
-        assert_eq!(needless, ["\"<VirtualHost *:80>\" is not needed: visitors of port 80 are sent to HTTPS anyway"], "{name}");
+        assert_eq!(needless, ["\"<VirtualHost *:80>\" is not needed: visitors of port 80 are sent to HTTPS without it"], "{name}");
     }
 }
 
@@ -357,7 +357,7 @@ fn a_site_that_does_more_than_send_people_to_https_stays() {
         "http://www.example.com, http://* {\n    redirect https://example.com{uri}\n}\n\n\
          example.com, https://www.example.com, https://* {\n    files /var/www/example\n}\n"
     );
-    assert_eq!(notes[0], "\"http://example.com\" is not needed: visitors of port 80 are sent to HTTPS anyway");
+    assert_eq!(notes[0], "\"http://example.com\" is not needed: visitors of port 80 are sent to HTTPS without it");
     // A part that stays on port 80 is not lost: the rule has to be written by hand.
     let part = "RewriteEngine on\nRewriteCond %{REQUEST_URI} !^/api/\nRewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [R,L]";
     let (folder, checked) = folder("way-part", &[("httpd.conf", &with_https(one, part))]);
@@ -1320,7 +1320,7 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          16 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
          Change the lines above, then look again with: jetgate check FOLDER\n\
          \n\
-         Good to know:\n  \
+         Notes:\n  \
          httpd.conf:9: env=HTTPS never holds in this site, so X-Tls is left out\n\
          "
     );

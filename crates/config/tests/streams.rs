@@ -165,7 +165,7 @@ tls://live.example.com:1936 app 127.0.0.1:1935
 tcp://:3306 app 10.0.0.5:3306, 10.0.0.6:3306",
     );
     let shown = checked.report(Path::new("jetgate.conf"), true);
-    let wanted = "jetgate.conf is fine: 4 sites in 1 file.
+    let wanted = "jetgate.conf is valid: 4 sites in 1 file.
 
   example.com            https     files /var/www
   turn.example.com:443   tcp:443   goes on to 127.0.0.1:5349 as it came

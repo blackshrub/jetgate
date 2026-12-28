@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Draws the pictures of README.md: each one wide and once more for phones.
 
-The numbers come from site/src/numbers.json (written by report.py) and results/sites.json. The pictures move with CSS and SMIL, which also
+The numbers come from site/src/numbers.json (written by report.py), results/sites.json and results/changes.json (written by changes.py). The pictures move with CSS and SMIL, which also
 runs where a page shows an SVG as an image. A reader whose system asks for less motion sees them at rest. Every loop begins at its last
 step, so a program that shows only the first moment shows the result.
 """
@@ -42,107 +42,112 @@ LOGO = (
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
-# The first picture: two streams of requests come towards the reader and pass a gate. Each lane is as wide as its measured rate.
+# The first picture: requests come towards the reader and pass the gate. Its sign shows the rate, and the plates name the functions.
 
-FAR, NEAR, TIME, GROUPS, KINDS = 9.0, 0.48, 5.4, 27, 9
+FAR, NEAR, TIME, GROUPS, KINDS, BACK = 9.0, 0.48, 5.4, 27, 9, 1.32
+FUNCTIONS = ("Load balancer", "Cache", "Firewall", "Web server", "Certificates")
 
 
-def runway(w, sky, land, theirs, ours):
+def runway(w, left, wide, top, foot, end, count):
     """Everything on the ground is drawn once at the depth of the gate and then only grows: a point at depth z is 1/z times as large."""
-    edge = 40 if w == WIDE else 22
-    lanes = 20
-    narrow, gap = lanes * theirs / ours, 0.95
-    unit = (w - 2 * edge) / (lanes + gap + narrow)
-    middle, ground, high = w * 0.54, land * 0.54, land * 0.23
-    left = [(edge, narrow * unit), (edge + (narrow + gap) * unit, lanes * unit)]
+    middle, ground = left + wide / 2, (foot - top) * 0.68
+    sky, post = foot - ground, 13 if w == WIDE else 9
+    inner = (left + post, left + wide - post)
     dice = random.Random(11)
 
-    def streak(lane, bright):
-        x = left[lane][0] + dice.random() * left[lane][1] - middle
+    def streak(bright):
+        x = inner[0] + dice.random() * (inner[1] - inner[0]) - middle
         near = dice.uniform(0.84, 1.32)
         far = near * (1 + (dice.uniform(0.07, 0.17) if bright else dice.uniform(0.03, 0.07)))
         return f"M{x / far:.1f} {ground / far:.1f}L{x / near:.1f} {ground / near:.1f}"
 
-    # A few streaks on the narrow lane, and as many on the wide one as the measured rates demand.
-    few = 26 if w == WIDE else 14
-    many = round(few * ours / theirs)
-    wanted = [1] * many + [0] * few
-    dice.shuffle(wanted)
     shapes = ""
     for kind in range(KINDS):
-        dim, bright, bad = [], [], []
-        for lane in wanted[kind::KINDS]:
-            luck = dice.random()
-            (bad if lane and luck < 0.03 else bright if luck < 0.34 else dim).append(streak(lane, luck < 0.34))
+        dim, bright = [], []
+        for _ in range(count // KINDS):
+            is_bright = dice.random() < 0.34
+            (bright if is_bright else dim).append(streak(is_bright))
         shapes += f'<g id="k{kind}"><path d="{"".join(dim)}" stroke-width="1.3" opacity=".5"/><path d="{"".join(bright)}" stroke-width="2.3"/><path d="{"".join(bright[::3])}" stroke-width="5.5" opacity=".17"/></g>'
-        shapes += f'<path id="r{kind}" d="{"".join(bad) or "M0 0"}" stroke-width="4" stroke="{RED}"/>'
-
-    def stream(before):
-        out = ""
-        for i in range(GROUPS):
-            red = f'<use href="#r{i % KINDS}"/>' if before else ""
-            out += f'<g style="animation-delay:-{i * TIME / GROUPS:.1f}s"><use href="#k{i % KINDS}"/>{red}</g>'
-        return out
+    stream = "".join(f'<g style="animation-delay:-{i * TIME / GROUPS:.1f}s"><use href="#k{i % KINDS}"/></g>' for i in range(GROUPS))
 
     def at(x, y, z):
         return f"{middle + (x - middle) / z:.1f} {sky + (ground - y) / z:.1f}"
 
-    gates = lights = ""
-    for x, wide in left:
-        a, b = x - 3, x + wide + 3
-        frame = [f"M{at(a, 0, z)}L{at(a, high, z)}L{at(b, high, z)}L{at(b, 0, z)}" for z in (1, 1.12)]
-        gates += f'<path d="M{at(a, high, 1)}L{at(b, high, 1)}L{at(b, high, 1.12)}L{at(a, high, 1.12)}Z" fill="{YELLOW}" fill-opacity=".14" stroke="none"/>'
-        gates += f'<path d="{frame[1]}" stroke-width="1.2" opacity=".55"/><path d="{frame[0]}" stroke-width="11" opacity=".16"/><path d="{frame[0]}" stroke-width="3"/>'
-        z = FAR
-        while z > 0.5:
-            for side in (a, b):
-                cx, cy = at(side, 0, z).split()
-                lights += f'<circle cx="{cx}" cy="{cy}" r="{1.5 / z ** 0.8:.2f}"/>'
-            z /= 1.19
-    gate = sky + ground
+    high = foot - top
+    gate = f'<path d="M{at(inner[0], high, 1)}L{at(inner[1], high, 1)}L{at(inner[1], high, BACK)}L{at(inner[0], high, BACK)}Z" fill="{YELLOW}" opacity=".42"/>'
+    for outside, x in ((left, inner[0]), (left + wide, inner[1])):
+        gate += f'<path d="M{at(x, high, 1)}L{at(x, 0, 1)}L{at(x, 0, BACK)}L{at(x, high, BACK)}Z" fill="#8a6d00"/><path d="M{outside} {top}H{x}V{foot}H{outside}Z" fill="{YELLOW}"/>'
     steps = [FAR * (NEAR / FAR) ** (i / 18) for i in range(19)]
     frames = "".join(f"{(FAR - z) / (FAR - NEAR) * 100:.2f}%{{transform:scale({1 / z:.4f})}}" for z in steps)
     style = f".s g{{animation:s {TIME}s linear infinite}}@keyframes s{{{frames}}}"
     body = (
-        f'<defs>{shapes}<clipPath id="far"><rect width="{w}" height="{gate:g}"/></clipPath><clipPath id="near"><rect y="{gate:g}" width="{w}" height="{land}"/></clipPath>'
-        f'<linearGradient id="mist" x2="0" y2="1"><stop stop-color="{PAPER}"/><stop offset="1" stop-color="{PAPER}" stop-opacity="0"/></linearGradient>'
-        f'<radialGradient id="glow"><stop stop-color="#5b7bb0" stop-opacity=".42"/><stop offset=".45" stop-color="#5b7bb0" stop-opacity=".13"/><stop offset="1" stop-color="#5b7bb0" stop-opacity="0"/></radialGradient>'
-        f'<linearGradient id="gold" x2="0" y2="1"><stop stop-color="{YELLOW}" stop-opacity=".13"/><stop offset="1" stop-color="{YELLOW}" stop-opacity="0"/></linearGradient></defs>'
-        f'<path d="M{at(left[1][0], 0, 1)}L{at(left[1][0] + left[1][1], 0, 1)}L{at(left[1][0] + left[1][1], 0, 0.5)}L{at(left[1][0], 0, 0.5)}Z" fill="url(#gold)"/>'
-        f'<g fill="none" stroke-linecap="round"><g clip-path="url(#far)" stroke="#9db9e6"><g class="s" transform="translate({middle:g} {sky})">{stream(True)}</g></g>'
-        f'<g clip-path="url(#near)" stroke="#ffbe1a"><g class="s" transform="translate({middle:g} {sky})">{stream(False)}</g></g></g>'
-        f'<rect y="{sky}" width="{w}" height="{ground / 3.2:g}" fill="url(#mist)"/><ellipse cx="{middle:g}" cy="{sky + ground / FAR:g}" rx="{w * 0.44:g}" ry="{land * 0.3:g}" fill="url(#glow)"/>'
-        f'<g fill="#e9eefc" opacity=".8">{lights}</g><g fill="none" stroke="{YELLOW}" stroke-linejoin="round" stroke-linecap="round">{gates}</g>'
+        f'<defs>{shapes}<clipPath id="far"><rect x="{left}" y="{top}" width="{wide}" height="{foot - top}"/></clipPath><clipPath id="near"><rect y="{foot}" width="{w}" height="{end - foot}"/></clipPath>'
+        f'<linearGradient id="fall" x2="0" y2="1"><stop stop-color="{YELLOW}" stop-opacity=".36"/><stop offset="1" stop-color="{YELLOW}" stop-opacity=".03"/></linearGradient>'
+        f'<linearGradient id="gold" x2="0" y2="1"><stop stop-color="{YELLOW}" stop-opacity=".12"/><stop offset="1" stop-color="{YELLOW}" stop-opacity="0"/></linearGradient></defs>'
+        f'<rect y="{foot}" width="{w}" height="{end - foot}" fill="url(#gold)"/>'
+        f'<g fill="none" stroke-linecap="round"><g clip-path="url(#far)" stroke="#a9c2ea"><g class="s" transform="translate({middle:g} {sky:g})">{stream}</g></g>'
+        f'<g clip-path="url(#near)" stroke="#ffbe1a"><g class="s" transform="translate({middle:g} {sky:g})">{stream}</g></g></g>'
+        f'<rect x="{left}" y="{top}" width="{wide}" height="{foot - top}" fill="url(#fall)"/>{gate}<path d="M{left} {foot}H{left + wide}" stroke="{YELLOW}" stroke-width="3"/>'
     )
     return body, style
 
 
-def hero(w, theirs, ours):
+def middle_text(x, y, words, size, kind="", more=""):
+    return text(x, y, words, size, kind, more=f' text-anchor="middle"{more}')
+
+
+def plate(x, y, w, h, words, size):
+    return f'<rect x="{x + 2:g}" y="{y + 2:g}" width="{w - 4:g}" height="{h - 4:g}" rx="5" fill="{YELLOW}" stroke="#17191c" stroke-width="1.5"/>' + middle_text(x + w / 2, y + h / 2 + size * 0.35, words, size, "b", ' style="fill:#17191c"')
+
+
+def hero(w, servers):
+    ours = servers[0]
+    rate, second = ours["without"]["rate"], max(one["with"]["rate"] for one in servers[1:] if one["with"])
+    times = int(ours["with"]["rate"] / second)
+    facts = (
+        ("1st", f"of {len(servers)} web servers", "in throughput"),
+        (f"{times}×", "the second fastest", "with the firewall on"),
+        ("0", "requests lost", "during upgrades"),
+        ("Free", "with the functions", "that others sell"),
+    )
     if w == WIDE:
-        scene, style = runway(w, 226, 372, theirs, ours)
-        words = f'<svg x="40" y="38" width="34" height="34" viewBox="0 0 64 64">{LOGO}</svg>' + text(85, 63, "jetgate", 25, "b")
-        words += text(40, 134, "The web server that inspects", 47, "b") + text(40, 188, "every request by default", 47, "b")
-        words += text(40, 252, "nginx with ModSecurity", 17, "b") + text(40, 292, f"{theirs:,}", 38, "b") + text(40, 314, "requests inspected per second", 16, "q")
-        words += text(960, 252, "jetgate", 17, "b", True) + text(960, 292, f"{ours:,}", 38, "b y", True) + text(960, 314, "requests inspected per second", 16, "q", True)
-        height = 560
+        left, wide, sign, top, foot, end = 84, 832, 222, 372, 474, 552
+        scene, style = runway(w, left, wide, top, foot, end, 990)
+        words = f'<svg x="40" y="36" width="36" height="36" viewBox="0 0 64 64">{LOGO}</svg>' + text(87, 63, "jetgate", 27, "b")
+        words += text(40, 134, "The fastest web server,", 52, "b") + text(40, 192, "complete in one program", 52, "b")
+        words += text(188, sign + 77, f"{rate:,}", 80, "b y", more=' letter-spacing="-3"') + text(464, sign + 47, "requests per second", 27, "b") + text(464, sign + 76, f"on two processor cores, the most of {len(servers)} web servers", 17, "q")
+        rows, high, size = ((0, 1, 2, 3, 4),), 46, 20
     else:
-        scene, style = runway(w, 372, 330, theirs, ours)
-        words = f'<svg x="22" y="28" width="36" height="36" viewBox="0 0 64 64">{LOGO}</svg>' + text(70, 55, "jetgate", 27, "b")
-        for i, line in enumerate(("The web server", "that inspects every", "request by default")):
-            words += text(22, 126 + i * 50, line, 44, "b")
-        words += text(22, 290, "nginx with ModSecurity", 19, "b") + text(22, 332, f"{theirs:,}", 38, "b") + text(22, 356, "inspected per second", 18, "q")
-        words += text(458, 290, "jetgate", 19, "b", True) + text(458, 332, f"{ours:,}", 38, "b y", True) + text(458, 356, "inspected per second", 18, "q", True)
-        height = 680
-    title = f"The web server that inspects every request by default. Requests inspected per second: jetgate {ours:,}, nginx with ModSecurity {theirs:,}."
-    return card(w, height, title, scene + words, style)
+        left, wide, sign, top, foot, end = 22, 436, 246, 446, 536, 616
+        scene, style = runway(w, left, wide, top, foot, end, 540)
+        words = f'<svg x="22" y="26" width="38" height="38" viewBox="0 0 64 64">{LOGO}</svg>' + text(72, 54, "jetgate", 28, "b")
+        for i, line in enumerate(("The fastest", "web server, complete", "in one program")):
+            words += text(22, 118 + i * 47, line, 42, "b")
+        words += text(44, sign + 69, f"{rate:,}", 62, "b y", more=' letter-spacing="-2"') + text(246, sign + 38, "requests per second", 19, "b") + text(246, sign + 62, "on two cores, the most", 17, "q") + text(246, sign + 84, f"of {len(servers)} web servers", 17, "q")
+        rows, high, size = ((0, 1, 2), (3, 4)), 48, 19
+    under = top - high * len(rows)
+    board = f'<rect x="{left + 1.5}" y="{sign}" width="{wide - 3}" height="{under - sign + 8}" rx="7" fill="#131519" stroke="{YELLOW}" stroke-width="3"/><rect x="{left}" y="{under}" width="{wide}" height="{top - under}" fill="{YELLOW}"/>'
+    for i, row in enumerate(rows):
+        for j, which in enumerate(row):
+            board += plate(left + j * wide / len(row), under + i * high, wide / len(row), high, FUNCTIONS[which], size)
+    below = ""
+    for i, (figure, *lines) in enumerate(facts):
+        x, y = (40 + i * 238, end + 22) if w == WIDE else (22 + i % 2 * 226, end + 20 + i // 2 * 128)
+        below += f'<path d="M{x + 1.5} {y}v96" stroke="{YELLOW}" stroke-width="3"/>' + text(x + 17, y + 33, figure, 42, "b y")
+        below += "".join(text(x + 17, y + 64 + at * 25, line, 19, "") for at, line in enumerate(lines))
+    title = (
+        f"The fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. {rate:,} requests per second on two processor cores, "
+        f"the highest rate of {len(servers)} web servers. {times} times the throughput of the second fastest with the firewall on. No request lost during upgrades. Free, with the functions that others sell."
+    )
+    return card(w, end + (140 if w == WIDE else 266), title, scene + board + words + below, style)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
 # The web tier: blocks seen from the side and from above. Their fronts carry the words.
 
 ALONG, INTO = (0.97, 0.22), (0.5, -0.36)
-PARTS = (("Load balancing", "HAProxy"), ("Caching", "Varnish"), ("Inspection", "Coraza"), ("Web server", "nginx"))
-JOBS = ("Load balancing", "Cache", "Firewall", "Web server", "Certificates")
+PARTS = (("Load balancer", "Program 1"), ("Cache", "Program 2"), ("Firewall", "Program 3"), ("Web server", "Program 4"))
+JOBS = ("Load balancer", "Cache", "Firewall", "Web server", "Certificates")
 
 
 def spot(o, x, d=0.0, z=0.0):
@@ -212,7 +217,7 @@ def tier(w):
         stops = [(46 + step * i + W / 2) / (end + W + 46) for i in range(4)]
         out += way(spot(first, -30, D / 2, H * 0.4), spot(first, end + W, D / 2, H * 0.4), 9, 3, stops)
         out += '<path d="M700 122L684 210" stroke="#6b727e" stroke-width="2" stroke-dasharray="2 7" stroke-linecap="round"/>'
-        out += block((640, 102), W, 50, 58, GREY, ("Certificates", "certbot"))
+        out += block((640, 102), W, 50, 58, GREY, ("Certificates", "Program 5"))
         for i, lines in enumerate(PARTS):
             out += block(spot(first, step * i), W, D, H, GREY, lines) + mark(spot(first, step * i + W / 2, D / 2, H + 26), i + 1)
         out += block(spot(first, end), W, D, H, LIGHT, ("Your", "application"))
@@ -229,7 +234,7 @@ def tier(w):
         out += block((right[0], right[1] + step * 3), W, D, step * 3 + H, OWN, JOBS, size=19) + mark(spot(right, W * 0.86, D * 0.6, H), 1, True)
         out += block((14, left[1] + step * 4 + 24), 430, D, H, LIGHT, ("Your application",), size=20)
         height = 614
-    title = "Usual: a request passes HAProxy, Varnish, Coraza and nginx, and each of them parses it again. With jetgate one program does all of it, and the request is parsed once."
+    title = "Above: a request passes a load balancer, a cache, a firewall and a web server, and each of them parses it again. Below: the One-Pass Engine of jetgate has all these functions and parses the request once."
     return card(w, height, title, out)
 
 
@@ -358,48 +363,56 @@ def sites(w, pairs):
         out += f'<circle cx="{x:.1f}" cy="{y(after):.1f}" r="{3.8 if wide else 2.5}" fill="{YELLOW}" class="d" style="--y:{y(before) - y(after):.1f}px"/>'
     y0 = bottom + (36 if wide else 62)
     out += f'<circle cx="{left}" cy="{y0 - 6}" r="5" fill="#a8afba"/>' + text(left + 14, y0, "Previous web servers", 17) + f'<circle cx="{left + (206 if wide else 206)}" cy="{y0 - 6}" r="5" fill="{YELLOW}"/>' + text(left + 220, y0, "jetgate", 17)
-    title = f"Response times of {len(pairs)} production websites before and after the change to jetgate. None became slower."
+    title = f"Response times of {len(pairs)} production websites before and after the change to jetgate. None became significantly slower."
     return card(w, y0 + 26, title, out, style)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
-# Six weeks: who receives a security fix on which day.
+# One minute under load, recorded by changes.py. Every process that took over from the one before it has its own piece of the band.
 
 
-def updates(w):
-    wide, days = w == WIDE, 42
-    left, right = (222, 860) if wide else (24, 456)
-    step = (right - left) / days
-    out = text(24, 42, "Availability of a security fix", 21, "b") + text(24, 66, "One field is one day", 16 if wide else 17, "q")
-    style = ".w{animation:w 8s linear infinite}@keyframes w{0%{opacity:.1}4%,96%{opacity:1}100%{opacity:.1}}@media(prefers-reduced-motion:reduce){.w{animation:none!important}}"
-    y = 94 if wide else 128
-    for name, who, waits in (("jetgate", "Every user", 0), ("NGINX Plus", "With a subscription", 0), ("nginx open source", "Everybody else", days)):
-        own = name == "jetgate"
-        high = 52 if own else 34
-        if wide:
-            out += text(24, y + high / 2 - 2, name, 19, "b") + text(24, y + high / 2 + 19, who, 16, "q") + text(960, y + high / 2 + 8, f"Day {waits}", 26 if own else 20, "b y" if own else "b", True)
-        else:
-            out += text(24, y - 12, name, 20, "b") + text(34 + len(name) * 11.3, y - 12, who, 17, "q") + text(456, y - 12, f"Day {waits}", 22, "b y" if own else "b", True)
-        for day in range(days):
-            look = f'fill="none" stroke="{RED}" stroke-width="1.4"' if waits else f'fill="{YELLOW if own else BAR}"'
-            out += f'<rect x="{left + day * step + 0.8:.1f}" y="{y}" width="{step - (3.2 if wide else 2.4):.1f}" height="{high}" rx="2" {look} class="w" style="animation-delay:{day * 0.05 - 5:.2f}s"/>'
-        y += high + (26 if wide else 56)
-    title = "A security fix reaches every user of jetgate and the subscribers of NGINX Plus on day 0, and the users of open source nginx on day 42."
-    return card(w, y + (4 if wide else -26), title, out, style)
+def upgrades(w, run):
+    wide = w == WIDE
+    left, right, top, bottom = (24, 976, 104, 292) if wide else (24, 456, 146, 322)
+    out = text(24, 42, "One minute under load", 21, "b")
+    for i, line in enumerate(("Each piece of the band is a process that took over from the one before it, each dot a new configuration",) if wide else ("Each piece of the band is a process that took", "over, each dot a new configuration")):
+        out += text(24, 67 + i * 23, line, 16 if wide else 17, "q")
+    # Three tenths of a second together, and on the phone six, as there is less room.
+    near = 1 if wide else 3
+    tenths = [sum(part) / len(part) for part in (run["tenths"][max(0, i - near) : i + near + 1] for i in range(len(run["tenths"])))]
+    most = sorted(tenths)[int(len(tenths) * 0.985)]
+    unit = (right - left) / run["seconds"]
+    borders = [0, *run["upgrades"], run["seconds"]]
+    band = ""
+    for i, (begin, end) in enumerate(zip(borders, borders[1:])):
+        a, b = round(begin * 10), min(round(end * 10), len(tenths) - 1)
+        line = "".join(f"L{left + at / 10 * unit:.1f} {bottom - min(tenths[at] / most, 1) * (bottom - top - 14):.1f}" for at in range(a, b + 1, 1 if wide else 2))
+        band += f'<path d="M{left + a / 10 * unit:.1f} {bottom}{line}L{left + b / 10 * unit:.1f} {bottom}Z" fill="{"#ffe07a" if i % 2 else YELLOW}"/>'
+        if end - begin > (1.2 if wide else 3) and (wide or i % 2 == 0):
+            out += middle_text(left + (begin + end) / 2 * unit, bottom + 24, i + 1, 16, "q")
+    out += "".join(f'<circle cx="{left + at * unit:.1f}" cy="{top - 8}" r="{3.2 if wide else 2.2}" fill="#f5f6f8"/>' for at in run["changes"])
+    out += f'{band}<path d="M{left} {bottom}H{right}" stroke="#f5f6f8" stroke-width="2"/><path d="M{left} {top - 16}V{bottom}" stroke="#f5f6f8" stroke-width="2" class="n"/>'
+    figures = ((f'{run["answered"]:,}', "requests answered"), (len(run["changes"]), "new configurations"), (len(run["upgrades"]), "takeovers"), (run["lost"], "requests lost"))
+    for i, (figure, words) in enumerate(figures):
+        x, y = ((24, 330, 560, 760)[i], bottom + 88) if wide else (24 + i % 2 * 252, bottom + 84 + i // 2 * 92)
+        out += text(x, y, figure, 46 if wide else 42, "b y" if i == 3 else "b") + text(x, y + 28, words, 18, "q")
+    style = f".n{{animation:n 14s linear infinite}}@keyframes n{{0%{{transform:none;opacity:0}}2%,98%{{opacity:.9}}100%{{transform:translateX({right - left}px);opacity:0}}}}"
+    title = f'In {run["seconds"]} seconds jetgate answered {run["answered"]:,} requests, while it was replaced {len(run["upgrades"])} times and its configuration changed {len(run["changes"])} times. No request was lost.'
+    return card(w, bottom + (140 if wide else 226), title, out, style)
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
 # The first command, recorded on 27 December 2026 with a small nginx configuration.
 
 SCREEN = (
-    ("/etc/nginx is fine: 2 sites in 4 files.", "#4cc38a"),
+    ("/etc/nginx is valid: 2 sites in 4 files.", "#4cc38a"),
     ("", ""),
     ("  api.example.com, *  https  app 10.0.0.7:8080", "#f5f6f8"),
     ("  shop.example.com    https  app shop", "#f5f6f8"),
     ("", ""),
-    ("Good to know:", "#f5f6f8"),
+    ("Notes:", "#f5f6f8"),
     ('  nginx.conf:8: the cache "shop" is in memory here, with 256MB', YELLOW),
-    ('  shop.conf:22: "server" is not needed: visitors of port 80 are sent to HTTPS anyway', YELLOW),
+    ('  shop.conf:22: "server" is not needed: visitors of port 80 are sent to HTTPS without it', YELLOW),
     ("", ""),
     ("Start it with: jetgate /etc/nginx", "#f5f6f8"),
 )
@@ -423,22 +436,22 @@ def terminal(w):
     for i, (words, colour) in enumerate(screen):
         if words:
             out += f'<text x="{left}" y="{top + 8 + (i + 1.4) * line:g}" font-size="{size}" class="m l" style="fill:{colour};animation-delay:{i * 0.13 - 6.4:.2f}s">{escape(words)}</text>'
-    title = "Output of jetgate check /etc/nginx: the configuration is fine, 2 sites in 4 files, followed by two notes with file and line."
+    title = "Output of jetgate check /etc/nginx: the configuration is valid, 2 sites in 4 files, followed by two notes with file and line."
     return card(w, round(top + (len(screen) + 1.4) * line + 8), title, out, style)
 
 
 def main():
     servers = json.loads((ROOT / "site/src/numbers.json").read_text())
     pairs = json.loads((ROOT / "bench/results/sites.json").read_text())
-    rate = {one["name"]: one["with"]["rate"] for one in servers if one["with"]}
+    run = json.loads((ROOT / "bench/results/changes.json").read_text())
     for w, end in ((WIDE, ""), (PHONE, "-phone")):
         pictures = {
-            "hero": hero(w, rate["nginx"], rate["jetgate"]),
+            "hero": hero(w, servers),
             "tier": tier(w),
             "inspection": inspection(w),
             "speed": speed(w, servers),
             "sites": sites(w, pairs),
-            "updates": updates(w),
+            "upgrades": upgrades(w, run),
             "check": terminal(w),
         }
         for name, picture in pictures.items():

@@ -1,12 +1,12 @@
 # jetgate
 
-A web server, reverse proxy and load balancer with an integrated web application firewall, cache and certificate management, in one free
-program, made to be the fastest one there is.
+Web server, load balancer, cache, firewall and certificate manager in one free program, made to be the fastest there is and complete from
+the first start.
 
 ## Who it is for
 
-People who run websites and applications on their own servers and put Angie, nginx, Caddy or HAProxy in front of them. The
-check for attacks is often missing there, because it is a separate module and slows every request down.
+People who run websites and applications on their own servers. Today they combine up to five programs for it, and the check for
+attacks is often missing, because it is a separate module and slows every request down.
 
 ## The job
 
