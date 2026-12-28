@@ -2198,7 +2198,7 @@ fn what_proxypass_cannot_say_here_is_a_mistake() {
             "the last section that fits wins",
         ),
         ("proxy-key", "ProxyPass / http://10.0.0.5/ nocanon\n".to_owned(), "nothing like \"nocanon\""),
-        ("proxy-balancer", "ProxyPass / balancer://shop/\n".to_owned(), "cannot translate"),
+        ("proxy-balancer", "ProxyPass / balancer://shop/\n".to_owned(), "that nobody defines"),
         ("proxy-ajp", "ProxyPass / ajp://10.0.0.5:8009/\n".to_owned(), "speak HTTP as well"),
         ("proxy-slash", "ProxyPass /a/ http://10.0.0.5/b\n".to_owned(), "End both addresses with a slash"),
         ("proxy-tls", "ProxyPass / https://10.0.0.5/\n".to_owned(), "SSLProxyEngine on"),
@@ -2216,4 +2216,147 @@ fn what_proxypass_cannot_say_here_is_a_mistake() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+#[test]
+fn a_balancer_becomes_a_group() {
+    let mut wrong = String::new();
+    for (name, above, lines, expected, note) in [
+        (
+            "balancer",
+            "",
+            "ProxyPreserveHost On\n<Proxy balancer://Shop>\nBalancerMember http://10.0.0.5:8080 loadfactor=2 retry=10 timeout=300\n\
+             BalancerMember http://10.0.0.6 status=+H max=20 timeout=300\nBalancerMember http://10.0.0.7:8080 status=D timeout=300\n\
+             ProxySet lbmethod=bybusyness\nRequire all granted\n</Proxy>\nProxyPass / balancer://shop/\n",
+            "group shop {
+    10.0.0.5:8080 weight 2
+    10.0.0.6:80 backup pause 60s
+    10.0.0.7:8080 down
+    pick least-busy
+}
+http://example.com, http://* {
+    app http://shop
+    timeout answer 300s
+}
+",
+            "by itself: max",
+        ),
+        (
+            "balancer-sticky",
+            "<Proxy \"balancer://mycluster/\">\nBalancerMember \"http://10.0.0.5:8080/app\" route=1\n\
+             BalancerMember \"http://10.0.0.6:8080/app\" route=2 retry=0\n</Proxy>\n",
+            "DocumentRoot /var/www\nProxyPreserveHost On\n\
+             Header add Set-Cookie \"ROUTEID=.%{BALANCER_WORKER_ROUTE}e; path=/; max-age=3600\" env=BALANCER_ROUTE_CHANGED\n\
+             ProxyPass /shop balancer://mycluster stickysession=ROUTEID nofailover=On\nProxyPassReverse /shop balancer://mycluster\n",
+            "group mycluster {
+    10.0.0.5:8080 pause 60s
+    10.0.0.6:8080 pause 0s
+    sticky ROUTEID 3600s
+}
+http://example.com, http://* {
+    files /var/www
+    /shop {
+        app http://mycluster/app
+    }
+    /shop/* {
+        app http://mycluster/app/
+    }
+}
+",
+            "sets the cookie that keeps a visitor on one server by itself",
+        ),
+        (
+            "balancer-outside",
+            "BalancerMember balancer://one http://10.0.0.5:8080\nProxySet balancer://one lbmethod=bytraffic\n",
+            "ProxyPass / balancer://one/\nProxyPassReverse / balancer://one/\nProxyPassReverse /new balancer://one/old\n",
+            "group one {
+    10.0.0.5:8080 pause 60s
+}
+http://example.com, http://* {
+    app http://one
+    app-header Host 10.0.0.5:8080
+    app-redirect http://10.0.0.5:8080/old/ /new/
+}
+",
+            "counts bytes",
+        ),
+        (
+            "balancer-tls",
+            "",
+            "SSLProxyEngine on\nSSLProxyVerify require\n<Proxy balancer://safe>\nBalancerMember https://localhost:8443\n</Proxy>\n\
+             ProxyPass / balancer://safe/ timeout=5 maxattempts=2 failonstatus=503\n",
+            "group safe {
+    localhost:8443 pause 60s
+}
+http://example.com, http://* {
+    app https://safe
+    app-header Host localhost:8443
+    app-certificate checked as localhost
+}
+",
+            "retry failure timeout 503",
+        ),
+    ] {
+        let (text, notes) = said(name, &one_site(lines).replace("Listen 80\n", &format!("Listen 80\n{above}")));
+        let text = text.replace("\n\n", "\n");
+        if text != expected || !notes.join("\n").contains(note) {
+            wrong += &format!("{name}:\n{text}{notes:?}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+
+    // Two sites can have different servers under the same name.
+    let site = |name: &str, server: &str| {
+        let group = format!("<Proxy balancer://shop>\nBalancerMember http://{server}:8080\n</Proxy>\n");
+        format!("<VirtualHost *:80>\nServerName {name}\nProxyPreserveHost On\n{group}ProxyPass / balancer://shop/\n</VirtualHost>\n")
+    };
+    let sites = [site("a.example.com", "10.0.0.5"), site("b.example.com", "10.0.0.6"), site("c.example.com", "10.0.0.5")];
+    let (text, _) = said("balancer-names", &format!("Listen 80\n{}", sites.concat()));
+    for (part, count) in [("group shop {", 1), ("group shop-2 {", 1), ("app http://shop\n", 2), ("app http://shop-2\n", 1)] {
+        assert_eq!(text.matches(part).count(), count, "{part}\n{text}");
+    }
+}
+
+#[test]
+fn a_balancer_that_a_group_cannot_replace_is_refused() {
+    let shop = |behind: &str, more: &str| {
+        let servers = format!("BalancerMember http://10.0.0.5:8080 {behind}\nBalancerMember http://10.0.0.6:8080\n");
+        format!("ProxyPreserveHost On\n<Proxy balancer://shop>\n{servers}{more}</Proxy>\nProxyPass / balancer://shop/\n")
+    };
+    let mut wrong = String::new();
+    for (name, lines, part) in [
+        ("balancer-share", shop("loadfactor=1.5", ""), "whole numbers in the same proportion"),
+        ("balancer-status", shop("status=+S", ""), "status=+D for one that gets no requests"),
+        ("balancer-path", shop("", "BalancerMember http://10.0.0.7:8080/app\n"), "the same scheme and path"),
+        ("balancer-scheme", shop("", "BalancerMember ajp://10.0.0.7:8009\n"), "speak HTTP as well"),
+        ("balancer-times", shop("timeout=300", ""), "behind every BalancerMember"),
+        ("balancer-key", shop("ping=5", ""), "nothing like \"ping=5\""),
+        ("balancer-method", shop("", "ProxySet lbmethod=heartbeat\n"), "lbmethod=bybusyness"),
+        ("balancer-cookie", shop("", "ProxySet stickysession=JSESSIONID|jsessionid\n"), "pick by {cookie.JSESSIONID}"),
+        ("balancer-door", shop("", "Require ip 10.0.0.0/8\n"), "<Location> that leads to the balancer"),
+        ("balancer-host", shop("", "").replace("ProxyPreserveHost On\n", ""), "Write ProxyPreserveHost On"),
+        (
+            "balancer-manager",
+            "DocumentRoot /var/www\n<Location \"/balancer-manager\">\nSetHandler balancer-manager\n</Location>\n".to_owned(),
+            "the line \"metrics\"",
+        ),
+    ] {
+        let (folder, checked) = folder(name, &[("httpd.conf", &one_site(&lines))]);
+        let said = checked.report(&folder, true);
+        if checked.is_fine() || !said.contains(part) || said.matches("httpd.conf:").count() != 1 {
+            wrong += &format!("{name}:\n{said}\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+
+    // No certificate has the name of a group, so the site has to have one.
+    let servers = "BalancerMember https://10.0.0.5\nBalancerMember https://10.0.0.6\n";
+    let site = one_site(&format!(
+        "SSLProxyEngine on\nSSLProxyVerify require\nProxyPreserveHost On\n\
+         <Proxy balancer://safe>\n{servers}</Proxy>\nProxyPass / balancer://safe/\n"
+    ));
+    assert!(said("balancer-named", &site).0.contains("app-certificate checked as example.com\n"));
+    let (folder, checked) = folder("balancer-nameless", &[("httpd.conf", &site.replace("ServerName example.com\n", ""))]);
+    let said = checked.report(&folder, true);
+    assert!(!checked.is_fine() && said.contains("ServerName shop.example.com"), "{said}");
 }

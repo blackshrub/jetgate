@@ -11,7 +11,7 @@ pub mod visitors;
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
@@ -22,6 +22,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// Whether nobody listens there. A listener just to try it would live on for a moment in each program that another test starts at the same
+/// time, and the address would be taken.
+pub fn is_free(address: impl ToSocketAddrs) -> bool {
+    TcpStream::connect(address).is_err()
+}
 
 /// How long a test waits for something that comes in milliseconds. On a busy machine a server may get no processor for seconds, and only a
 /// test that fails waits this long.

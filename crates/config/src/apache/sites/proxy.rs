@@ -1,6 +1,8 @@
 //! What goes to applications: `ProxyPass` and the lines that belong to it.
 use super::{
-    Line, Sites, Word, all, is_in, last, name,
+    Line, Sites, Word, all,
+    groups::{balancer, split},
+    is_in, last, name,
     paths::{SPECIAL, block, redirect},
     values,
 };
@@ -19,17 +21,19 @@ const COOKIES: (&str, &str) = (
 );
 
 /// An application as Apache names it.
-struct Target {
-    is_tls: bool,
+pub(super) struct Target {
+    pub(super) is_tls: bool,
     /// The file of a Unix socket.
-    socket: Option<String>,
-    /// A name or an address, with the port if one stands there.
-    host: String,
-    path: String,
+    pub(super) socket: Option<String>,
+    /// A name or an address, with the port if one stands there, or the name of a group.
+    pub(super) host: String,
+    pub(super) path: String,
+    /// What the application gets as `Host`, unless it is the name of the site. Several servers have none in common.
+    pub(super) own_name: Option<String>,
 }
 
 impl Target {
-    fn read(text: &str) -> Option<Self> {
+    pub(super) fn read(text: &str) -> Option<Self> {
         let (socket, url) = match text.strip_prefix("unix:") {
             Some(rest) => rest.split_once('|').map(|(socket, url)| (Some(socket.to_owned()), url))?,
             None => (None, text),
@@ -42,7 +46,7 @@ impl Target {
         };
         let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let is_plain = !host.is_empty() && !text.contains(['$', '?', '#', '%', '{', '}', '@']);
-        is_plain.then(|| Self { is_tls, socket, host: host.to_owned(), path: path.to_owned() })
+        is_plain.then(|| Self { is_tls, socket, host: host.to_owned(), path: path.to_owned(), own_name: Some(host.to_owned()) })
     }
 
     /// The address for a line `app`. The path takes the place of the one that the block is about.
@@ -55,7 +59,7 @@ impl Target {
     }
 
     /// The path without the slash at its end.
-    fn start(&self) -> &str {
+    pub(super) fn start(&self) -> &str {
         self.path.trim_end_matches('/')
     }
 
@@ -122,13 +126,15 @@ fn time(text: &str) -> Option<String> {
     number.parse::<u32>().ok().filter(|number| *number > 0).map(|number| format!("{number}{unit}"))
 }
 
+/// Whether a line lets everybody in.
+pub(super) fn is_wide(line: &Line) -> bool {
+    let text = format!("{} {}", line.name(), values(line)).to_ascii_lowercase();
+    matches!(&*text, "require all granted" | "order deny,allow" | "order allow,deny" | "allow from all")
+}
+
 /// Whether `<Proxy *>` lets everybody in, as it is without it.
 pub(super) fn is_open(section: &Line) -> bool {
     let lines = section.block.as_deref().unwrap_or_default();
-    let is_wide = |line: &Line| {
-        let text = format!("{} {}", line.name(), values(line)).to_ascii_lowercase();
-        matches!(&*text, "require all granted" | "order deny,allow" | "order allow,deny" | "allow from all")
-    };
     section.name() == "proxy"
         && section.words.get(1).is_some_and(|about| about.text == "*")
         && lines.iter().any(|line| matches!(line.name(), "require" | "allow"))
@@ -181,8 +187,14 @@ impl<'a> Sites<'a> {
                 continue;
             }
             let mut way = Way { line, from, is_inside, is_app, target: None };
-            if is_app && let Some(target) = self.target(line, rest.first()) {
-                let about = self.about(&way, rest.get(1..).unwrap_or_default(), own);
+            let to = rest.first().filter(|_| is_app);
+            let found = match to.and_then(|to| balancer(&to.text)) {
+                Some(to) => self.balanced(line, to, own),
+                None if is_app => self.target(line, to).map(|target| (target, rest.get(1..).unwrap_or_default().to_vec())),
+                None => None,
+            };
+            if let Some((target, keys)) = found {
+                let about = self.about(&way, &keys, own);
                 way.target = Some((target, about));
             }
             ways.push(way);
@@ -215,10 +227,19 @@ impl<'a> Sites<'a> {
             let line = |words: &[&str]| Line { words: words.iter().map(|text| word(place, *text)).collect(), ..Line::default() };
             let mut beside = Vec::new();
             if !about.keeps_host {
-                beside.push(line(&["app-header", "Host", target.host.strip_suffix(":80").unwrap_or(&target.host)]));
+                let Some(host) = &target.own_name else {
+                    let text = format!(
+                        "\"{}\" tells each server its own address as Host, and jetgate tells all of them the same",
+                        self.shown(way.line)
+                    );
+                    let fix = "Write ProxyPreserveHost On into the site, and the servers get the name that the visitor asked for";
+                    self.once(way.line.at(), text, Some(fix));
+                    continue;
+                };
+                beside.push(line(&["app-header", "Host", host.strip_suffix(":80").unwrap_or(host)]));
             }
             if target.is_tls {
-                self.certificates(way.line, own, about.keeps_host, &mut beside);
+                self.certificates(way.line, own, target, about.keeps_host, &mut beside);
             }
             // A block inside another one has its values, unless it says something else.
             if about.connect != "5s" || around.iter().any(|one| one.connect != about.connect) {
@@ -249,14 +270,14 @@ impl<'a> Sites<'a> {
         Apps { ways, blocks }
     }
 
-    fn target(&mut self, line: &Line, to: Option<&Word>) -> Option<Target> {
+    pub(super) fn target(&mut self, line: &Line, to: Option<&Word>) -> Option<Target> {
         let text = to.map_or("", |to| &to.text);
         let target = Target::read(text);
         if target.is_none() {
             let scheme = text.rsplit('|').next().and_then(|url| url.split_once("://")).map_or("", |(scheme, _)| scheme);
             let yet = "this version cannot translate";
             let (what, fix) = match &*scheme.to_ascii_lowercase() {
-                "balancer" | "fcgi" | "scgi" => (
+                "fcgi" | "scgi" => (
                     yet,
                     "It decides who answers, so nothing goes on without it. Write the sites in our own language for now. See all words with: jetgate words",
                 ),
@@ -314,7 +335,7 @@ impl<'a> Sites<'a> {
     }
 
     /// How jetgate and an application behind `https://` know each other.
-    fn certificates(&mut self, line: &Line, own: &'a [Line], keeps_host: bool, out: &mut Vec<Line>) {
+    fn certificates(&mut self, line: &Line, own: &'a [Line], target: &Target, keeps_host: bool, out: &mut Vec<Line>) {
         let places = [own, self.main];
         let find = |name: &'static str| places.into_iter().find_map(|lines| last(lines, name));
         let is = |name: &'static str, value: &str| find(name).is_some_and(|word| word.text.eq_ignore_ascii_case(value));
@@ -360,10 +381,18 @@ impl<'a> Sites<'a> {
                 "Write checked, or the file with the certificate of its authority, and jetgate checks it.".to_owned(),
             ];
         }
-        // Apache asks for the name that the visitor asked for then.
-        if let Some(site) = last(own, "servername").filter(|_| keeps_host) {
-            words.extend([word(place, "as"), name(site)]);
+        let asked = match &target.own_name {
+            // Apache asks for the name that the visitor asked for then.
+            _ if keeps_host => last(own, "servername").map(name),
+            // No certificate has the name of a group.
+            Some(server) if *server != target.host => Some(word(place, split(server, true).0)),
+            _ => None,
+        };
+        if asked.is_none() && target.own_name.is_none() && words.last().is_some_and(|word| word.text != "any") {
+            let text = format!("no name says whose certificates the servers of \"{}\" should have", self.shown(line));
+            self.once(line.at(), text, Some("Write the name in their certificates into the site: ServerName shop.example.com"));
         }
+        words.extend(asked.into_iter().flat_map(|name| [word(place, "as"), name]));
         out.push(Line { words, remarks, ..Line::default() });
         if let Some(file) = find("sslproxymachinecertificatefile") {
             let words = vec![word(place, "app-client-certificate"), self.path(file)];
@@ -400,7 +429,11 @@ impl<'a> Sites<'a> {
                     )),
                     ("proxypassreverse", Some(path), [url, ..]) | ("proxypassreverse", None, [path, url, ..]) => {
                         let (start, url) = (path.text.trim_end_matches('/'), url.text.rsplit('|').next().unwrap_or_default());
-                        let is_known = match Target::read(url) {
+                        let (to, urls) = match places.last().and_then(|own| self.reversed(url, own)) {
+                            Some((to, servers)) => (Some(to), servers),
+                            None => (Target::read(url), vec![url.strip_prefix("ws").map_or(url.to_owned(), |rest| format!("http{rest}"))]),
+                        };
+                        let is_known = match to {
                             Some(to) => apps.iter().any(|(from, target)| {
                                 let is_pair = (*from, target.start()) == (start, to.start());
                                 target.is_same(&to) && (is_pair || *from == target.start() && start == to.start())
@@ -409,8 +442,7 @@ impl<'a> Sites<'a> {
                             None => !url.starts_with('/') || url.trim_end_matches('/') == start,
                         };
                         if !is_known {
-                            let url = url.strip_prefix("ws").map_or(url.to_owned(), |rest| format!("http{rest}"));
-                            pairs.push((format!("{}/", url.trim_end_matches('/')), format!("{start}/")));
+                            pairs.extend(urls.iter().map(|url| (format!("{}/", url.trim_end_matches('/')), format!("{start}/"))));
                         }
                         None
                     }

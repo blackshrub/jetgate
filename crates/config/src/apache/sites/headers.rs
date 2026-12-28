@@ -146,6 +146,7 @@ impl<'a> Sites<'a> {
         let mut done = Vec::new();
         for line in lines {
             match line.name() {
+                "header" if self.is_sticky(line) => {}
                 "header" | "requestheader" => self.header(line, (lines, who), tls, &mut done, out),
                 "addtype" => self.file_type(line, out),
                 _ => {}

@@ -355,7 +355,7 @@ fn port() -> u16 {
     static COUNT: AtomicU16 = AtomicU16::new(0);
     let first = 20_000 + (process::id() % 1_000) as u16 * 10;
     let mut ports = std::iter::repeat_with(|| first + COUNT.fetch_add(1, Ordering::Relaxed));
-    ports.find(|&port| TcpListener::bind((HOME, port)).is_ok()).unwrap()
+    ports.find(|&port| is_free((HOME, port))).unwrap()
 }
 
 /// Pebble, and the DNS that it asks. Both end with the test.

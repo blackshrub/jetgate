@@ -8,6 +8,7 @@ use crate::{
 use std::collections::HashSet;
 
 mod folders;
+mod groups;
 mod headers;
 mod https;
 mod logins;
@@ -153,6 +154,7 @@ pub struct Sites<'a> {
     maps: Vec<Line>,
     /// Whether one of them goes by the address that was asked for.
     asks: bool,
+    groups: Vec<groups::Group<'a>>,
 }
 
 /// The lines with this name.
@@ -205,6 +207,7 @@ impl<'a> Sites<'a> {
             formats: Vec::new(),
             maps: Vec::new(),
             asks: false,
+            groups: Vec::new(),
         }
     }
 
@@ -379,8 +382,14 @@ impl<'a> Sites<'a> {
             return self.wrong(line.at(), text, "Write it into the <Directory> or <Location> that it is about");
         }
         // The reader makes names with a space itself.
-        if is_in(DONE, name) || name.contains(' ') || proxy::is_open(line) {
+        if is_in(DONE, name) || name.contains(' ') || proxy::is_open(line) || groups::is_about_one(line) {
             return;
+        }
+        if name == "sethandler" && values(line).eq_ignore_ascii_case("balancer-manager") {
+            let text = "jetgate has no page that shows and changes the servers of a balancer".to_owned();
+            let fix = "Take the section out. \"jetgate pause\" takes a server out for a while, and in our own language the line \"metrics\" \
+                shows how all servers are";
+            return self.once(line.at(), text, Some(fix));
         }
         if is_in(BY_ITSELF, name) {
             self.by_itself.push(line.at());
@@ -474,6 +483,7 @@ impl<'a> Sites<'a> {
     pub fn translate(&mut self) {
         let mut hosts = self.hosts();
         self.leave_out_ways_to_https(&mut hosts);
+        self.balancers(&hosts);
         let mut top = Vec::new();
         self.settings(self.main, &mut top);
         self.firewall(self.main, &mut top);

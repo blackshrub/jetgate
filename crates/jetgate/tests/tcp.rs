@@ -47,7 +47,7 @@ fn nobody() -> SocketAddr {
         let port = 61_000 + (process::id() as u16 % 40 * 100 + NEXT.fetch_add(1, Relaxed)) % 4_000;
         // Other tests that run at the same time see this mark, and take another port until this process ends.
         let Ok(mark) = UdpSocket::bind(("127.0.0.9", port)) else { continue };
-        if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+        if is_free(("127.0.0.1", port)) {
             mem::forget(mark);
             return SocketAddr::from(([127, 0, 0, 1], port));
         }
@@ -58,7 +58,7 @@ fn nobody() -> SocketAddr {
 fn nobody_in_ipv6() -> SocketAddr {
     loop {
         let address = SocketAddr::from((Ipv6Addr::LOCALHOST, nobody().port()));
-        if TcpListener::bind(address).is_ok() {
+        if is_free(address) {
             return address;
         }
     }

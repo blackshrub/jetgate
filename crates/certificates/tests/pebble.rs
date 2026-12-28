@@ -175,7 +175,12 @@ fn port() -> u16 {
     static COUNT: AtomicU16 = AtomicU16::new(0);
     loop {
         let port = 20_000 + (std::process::id() % 50 * 200) as u16 + COUNT.fetch_add(1, Ordering::Relaxed);
-        if TcpListener::bind((HOME, port)).is_ok() && UdpSocket::bind((HOME, port)).is_ok() {
+        // Asked from outside: a socket just to try the port would live on for a moment in a program that another test starts.
+        let udp = UdpSocket::bind((HOME, 0)).unwrap();
+        udp.connect((HOME, port)).unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        let is_refused = udp.send(b"x").and_then(|_| udp.recv(&mut [0; 1])).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused);
+        if is_refused && TcpStream::connect((HOME, port)).is_err() {
             return port;
         }
     }
