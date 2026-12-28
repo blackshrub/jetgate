@@ -1,0 +1,597 @@
+//! The conditions of HAProxy: "acl", what stands behind "if" and "unless", and the backends that they lead to.
+use super::{
+    is_in,
+    sites::{Part, Sites},
+};
+use crate::{
+    load,
+    nginx::{make, word},
+    pattern::Pattern,
+    tree::{At, Line, Word},
+};
+use std::{fs, iter, mem, path::Path};
+
+/// Names that HAProxy knows without a line "acl", and what they ask.
+const KNOWN: &[(&str, &str)] = &[
+    ("FALSE", "always_false"),
+    ("HTTP", "always_true"),
+    ("LOCALHOST", "src 127.0.0.0/8 ::1"),
+    ("METH_DELETE", "method DELETE"),
+    ("METH_GET", "method GET HEAD"),
+    ("METH_HEAD", "method HEAD"),
+    ("METH_OPTIONS", "method OPTIONS"),
+    ("METH_POST", "method POST"),
+    ("METH_PUT", "method PUT"),
+    ("TRUE", "always_true"),
+];
+
+/// More of these names. They ask for something that no condition of ours can say.
+const UNKNOWN: &str = " HTTP_1.0 HTTP_1.1 HTTP_2.0 HTTP_3.0 HTTP_CONTENT HTTP_URL_ABS HTTP_URL_SLASH HTTP_URL_STAR METH_CONNECT \
+                       METH_TRACE RDP_COOKIE REQ_CONTENT WAIT_END ";
+
+const CRITERIA: &str = "A condition can ask for path, hdr, method, ssl_fc, url_param, cook and src, compared with str, beg, end, sub, \
+                        dir, dom, reg or found, and without a converter such as \",lower\".";
+const EACH: &str = "Write one line for each name: use_backend shop if { hdr(host) -i shop.example.com }";
+const UNREACHED: &str = "No request comes as far as these lines";
+const UNASKED: &str = "No line asks for these conditions";
+const ORDER: &str = "The last condition that holds decides. In HAProxy the first one did, so their order is reversed.";
+
+/// One question about a request.
+#[derive(Clone, PartialEq)]
+pub(super) struct Test {
+    is_not: bool,
+    value: String,
+    asks: Asks,
+}
+
+#[derive(Clone, PartialEq)]
+enum Asks {
+    /// Is there anything in the value?
+    Anything,
+    /// Is it one of these texts?
+    Is(Vec<String>),
+    /// Does one of these patterns fit? With true, capital letters are like small ones.
+    Fits(Vec<String>, bool),
+    /// Is the address in one of these networks? A map answers it.
+    From(Vec<String>),
+}
+
+/// One of these groups must hold, with everything in it.
+type Groups = Vec<Vec<Test>>;
+
+impl Asks {
+    fn patterns(&self) -> Option<(Vec<String>, bool)> {
+        match self {
+            Self::Is(texts) => Some((texts.iter().map(|text| format!("^{}$", escape(text))).collect(), false)),
+            Self::Fits(patterns, any_case) => Some((patterns.clone(), *any_case)),
+            Self::Anything | Self::From(_) => None,
+        }
+    }
+}
+
+impl Test {
+    fn new(value: impl Into<String>, asks: Asks) -> Self {
+        Self { is_not: false, value: value.into(), asks }
+    }
+
+    fn opposite(self) -> Self {
+        Self { is_not: !self.is_not, ..self }
+    }
+
+    /// One question in place of two of which one must hold.
+    fn or(&self, other: &Self) -> Option<Self> {
+        if self.is_not || other.is_not || self.value != other.value {
+            return None;
+        }
+        let asks = match (&self.asks, &other.asks) {
+            (one, two) if one == two => one.clone(),
+            (Asks::Is(one), Asks::Is(two)) => Asks::Is([&one[..], two].concat()),
+            (Asks::From(one), Asks::From(two)) => Asks::From([&one[..], two].concat()),
+            (one, two) => {
+                let ((one, any_case), (two, other_case)) = (one.patterns()?, two.patterns()?);
+                if any_case != other_case {
+                    return None;
+                }
+                Asks::Fits([one, two].concat(), any_case)
+            }
+        };
+        Some(Self::new(&*self.value, asks))
+    }
+
+    fn words(&self, from: &Word) -> Vec<Word> {
+        let mut out = vec![self.value.clone()];
+        match &self.asks {
+            Asks::Anything | Asks::From(_) if self.is_not => out.insert(0, "not".to_owned()),
+            Asks::Anything | Asks::From(_) => {}
+            Asks::Is(texts) => {
+                out.push("is".to_owned());
+                out.extend(self.is_not.then(|| "not".to_owned()));
+                out.extend(texts.iter().cloned());
+            }
+            Asks::Fits(patterns, any_case) => {
+                out.push(format!("{}~{}", if self.is_not { "!" } else { "" }, if *any_case { "*" } else { "" }));
+                out.push(patterns.join("|"));
+            }
+        }
+        out.into_iter().map(|text| word(from, text)).collect()
+    }
+}
+
+/// A text as a pattern that fits only this text.
+fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for sign in text.chars() {
+        if "\\.+*?()|[]{}^$".contains(sign) {
+            out.push('\\');
+        }
+        out.push(sign);
+    }
+    out
+}
+
+/// A pattern for a text in this place of a value. A header has several values, with commas between them.
+fn pattern(how: &str, text: &str, is_list: bool) -> String {
+    let (start, end) = if is_list { ("(^|,)\\s*", "\\s*(,|$)") } else { ("^", "$") };
+    match how {
+        "str" => format!("{start}{}{end}", escape(text)),
+        "beg" => format!("{start}{}", escape(text)),
+        "end" => format!("{}{end}", escape(text)),
+        "sub" => escape(text),
+        "reg" => {
+            let (mut out, mut is_class, mut is_escaped) = (String::new(), false, false);
+            for sign in text.chars() {
+                match sign {
+                    '^' if !is_class && !is_escaped => out.push_str(start),
+                    '$' if !is_class && !is_escaped => out.push_str(end),
+                    _ => out.push(sign),
+                }
+                is_class = !is_escaped && sign == '[' || is_class && (is_escaped || sign != ']');
+                is_escaped = sign == '\\' && !is_escaped;
+            }
+            // What such a pattern says at its start would hold for the next one as well.
+            if out.starts_with("(?") { format!("({out})") } else { out }
+        }
+        // A whole part of the value, between these signs.
+        _ => {
+            let signs = if how == "dir" { "/?" } else { "/?.:" };
+            let text = escape(text.trim_matches(|sign| signs.contains(sign)));
+            format!("({start}|[{signs}]){text}([{signs}]|{end})")
+        }
+    }
+}
+
+/// Questions about the same value become one.
+fn merge(groups: Groups) -> Groups {
+    let mut out = Groups::new();
+    for group in groups {
+        let same = out.iter().enumerate().find_map(|(at, known)| match (&known[..], &group[..]) {
+            ([one], [other]) => Some((at, one.or(other)?)),
+            _ => None,
+        });
+        match same {
+            Some((at, test)) => out[at] = vec![test],
+            None => out.push(group),
+        }
+    }
+    out
+}
+
+/// "And" is a condition inside another one.
+fn nested(from: &Word, tests: &[Test], lines: Vec<Line>) -> Vec<Line> {
+    tests.iter().rev().fold(lines, |lines, test| {
+        let words = iter::once(word(from, "if")).chain(test.words(from)).collect();
+        vec![Line { words, block: Some(lines), ..Line::default() }]
+    })
+}
+
+/// The first name of this kind that is still free, with only those signs that our language allows.
+fn free(kind: &str, name: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    let name: String = name.chars().map(|sign| if sign.is_ascii_alphanumeric() { sign.to_ascii_lowercase() } else { '-' }).collect();
+    let name = name.trim_matches('-');
+    let name = name.strip_prefix(kind).and_then(|rest| rest.strip_prefix('-')).unwrap_or(name);
+    let ends = iter::once(String::new()).chain((2u32..).map(|number| format!("-{number}")));
+    ends.map(|end| format!("{{{kind}-{name}{end}}}")).find(|name| !is_taken(name)).unwrap_or_default()
+}
+
+fn alone(value: impl Into<String>, asks: Asks) -> Option<Groups> {
+    Some(vec![vec![Test::new(value, asks)]])
+}
+
+/// What a line of ours says, without its place in the file.
+fn text(line: &Line) -> String {
+    line.words.iter().map(|word| &*word.text).collect::<Vec<_>>().join(" ")
+}
+
+/// Reads the conditions of one frontend.
+struct Reader<'s, 'a> {
+    sites: &'s mut Sites<'a>,
+    part: &'s Part<'a>,
+    /// The value with the address that "src" means, if there is one.
+    address: Option<&'static str>,
+    /// What each acl asks. Nothing is said twice about one that cannot be read.
+    known: Vec<(String, Option<Groups>)>,
+    /// The values that stand for several groups.
+    made: Vec<(Groups, String)>,
+    sets: Vec<Line>,
+}
+
+impl Reader<'_, '_> {
+    fn not_read<T>(&mut self, at: At, name: &str) -> Option<T> {
+        self.sites.not_read(at, name, Some(CRITERIA));
+        None
+    }
+
+    fn wrong<T>(&mut self, at: At, text: impl Into<String>, what: &str) -> Option<T> {
+        self.sites.wrong(at, text, what);
+        None
+    }
+
+    /// What must hold for a line with these words behind its name. Nothing means always, and None inside means never.
+    fn when(&mut self, words: &[Word], name: &str) -> Option<Option<Vec<Test>>> {
+        let Some((first, words)) = words.split_first() else { return Some(Some(Vec::new())) };
+        let is_unless = first.text == "unless";
+        if !is_unless && first.text != "if" || words.is_empty() {
+            let what = "Write it behind the name: use_backend shop if { path_beg /shop }";
+            return self.wrong(first.at, "this line has no condition that can be read", what);
+        }
+        let groups = merge(self.condition(words)?);
+        let is_always = groups.iter().any(Vec::is_empty);
+        if is_always || groups.is_empty() {
+            return Some((is_always != is_unless).then(Vec::new));
+        }
+        let is_short = groups.iter().all(|tests| tests.len() == 1);
+        Some(Some(match &groups[..] {
+            [tests] if !is_unless => tests.clone(),
+            _ if is_unless && is_short => groups.concat().into_iter().map(Test::opposite).collect(),
+            _ if is_unless => vec![self.one(first, &groups, "except", name).opposite()],
+            _ => vec![self.one(first, &groups, "to", name)],
+        }))
+    }
+
+    fn condition(&mut self, words: &[Word]) -> Option<Groups> {
+        // A group that never holds is None.
+        let mut groups = Vec::<Option<Vec<Test>>>::new();
+        let (mut is_new, mut is_not, mut is_fine, mut rest) = (true, false, true, words);
+        while let Some((first, more)) = rest.split_first() {
+            rest = more;
+            let name = first.text.trim_start_matches('!');
+            is_not ^= (first.text.len() - name.len()) % 2 == 1;
+            if name.is_empty() {
+                continue;
+            }
+            if name == "||" || name.eq_ignore_ascii_case("or") {
+                (is_new, is_not) = (true, false);
+                continue;
+            }
+            let asked = if name == "{" {
+                let Some(end) = more.iter().position(|word| word.text == "}") else {
+                    let what = "Write } behind it, with a space before it: { path_beg /api }";
+                    return self.wrong(first.at, "this condition has no end", what);
+                };
+                rest = &more[end + 1..];
+                self.asks(first, &more[..end]).map(|groups| self.settled(first, "network", groups))
+            } else {
+                self.named(first, name)
+            };
+            let is_opposite = mem::take(&mut is_not);
+            let Some(asked) = asked else {
+                is_fine = false;
+                continue;
+            };
+            if mem::take(&mut is_new) {
+                groups.push(Some(Vec::new()));
+            }
+            let is_always = asked.iter().any(Vec::is_empty);
+            let tests = if is_always || asked.is_empty() {
+                (is_always != is_opposite).then(Vec::new)
+            } else if is_opposite {
+                // None of them may hold.
+                Some(asked.concat().into_iter().map(Test::opposite).collect())
+            } else if let [tests] = &asked[..] {
+                Some(tests.clone())
+            } else {
+                Some(vec![self.one(first, &asked, "is", name)])
+            };
+            if let Some(group) = groups.last_mut() {
+                *group = group.take().zip(tests).map(|(group, tests)| [group, tests].concat());
+            }
+        }
+        is_fine.then(|| groups.into_iter().flatten().collect())
+    }
+
+    /// What the acl with this name asks. Several lines with one name are "or".
+    fn named(&mut self, from: &Word, name: &str) -> Option<Groups> {
+        if let Some((_, known)) = self.known.iter().find(|(known, _)| known == name) {
+            return known.clone();
+        }
+        let is_it = |line: &&Line| line.name() == "acl" && line.words.get(1).is_some_and(|word| word.text == name);
+        let mut lines: Vec<Vec<Word>> = self.part.own.iter().filter(is_it).map(|line| line.words[1..].to_vec()).collect();
+        if lines.is_empty() {
+            let known = KNOWN.iter().filter(|(known, _)| *known == name);
+            lines.extend(known.map(|(name, asks)| iter::once(*name).chain(asks.split(' ')).map(|text| word(from, text)).collect()));
+        }
+        let mut groups = Some(Groups::new());
+        if lines.is_empty() {
+            groups = if is_in(UNKNOWN, name) {
+                self.not_read(from.at, name)
+            } else {
+                let what = format!("Write what it asks for into this part: acl {name} path_beg /api");
+                self.wrong(from.at, format!("there is no acl \"{name}\" in this part"), &what)
+            };
+        }
+        for line in &lines {
+            let more = self.asks(&line[0], &line[1..]);
+            groups = groups.zip(more).map(|(groups, more)| [groups, more].concat());
+        }
+        let groups = groups.map(|groups| self.settled(from, name, groups));
+        self.known.push((name.to_owned(), groups.clone()));
+        groups
+    }
+
+    /// Joins what belongs together, and writes a map for the networks in it.
+    fn settled(&mut self, from: &Word, name: &str, groups: Groups) -> Groups {
+        let mut out = merge(groups);
+        for test in out.iter_mut().flatten() {
+            if let Asks::From(nets) = &test.asks {
+                test.value = self.map(from, name, &test.value, nets);
+                test.asks = Asks::Anything;
+            }
+        }
+        out
+    }
+
+    fn map(&mut self, from: &Word, name: &str, address: &str, nets: &[String]) -> String {
+        let nets_of = |map: &Line| map.block.iter().flatten().map(|line| line.words[0].text.clone()).collect::<Vec<_>>();
+        let is_same = |map: &&Line| map.words[3].text == address && nets_of(map) == nets;
+        if let Some(map) = self.sites.maps.iter().find(is_same) {
+            return map.words[1].text.clone();
+        }
+        let name = free("from", name, |name| self.sites.maps.iter().any(|map| map.words[1].text == name));
+        let lines = nets.iter().map(|net| Line { words: vec![word(from, &**net), word(from, "1")], ..Line::default() }).collect();
+        let words = ["map", &name, "from", address, "by", "address"].map(|text| word(from, text)).to_vec();
+        self.sites.maps.push(Line { words, block: Some(lines), ..Line::default() });
+        name
+    }
+
+    /// One question in place of several groups: a value that each of them sets.
+    fn one(&mut self, from: &Word, groups: &[Vec<Test>], kind: &str, name: &str) -> Test {
+        if let Some((_, value)) = self.made.iter().find(|(known, _)| known[..] == *groups) {
+            return Test::new(&**value, Asks::Anything);
+        }
+        let value = free(kind, name, |name| self.made.iter().any(|(_, known)| known == name));
+        let set = Line { words: ["set", &value, "1"].map(|text| word(from, text)).to_vec(), ..Line::default() };
+        self.sets.extend(groups.iter().flat_map(|tests| nested(from, tests, vec![set.clone()])));
+        self.made.push((groups.to_vec(), value.clone()));
+        Test::new(value, Asks::Anything)
+    }
+
+    /// What a criterion asks, with its flags and values behind it.
+    fn asks(&mut self, from: &Word, words: &[Word]) -> Option<Groups> {
+        let Some((what, mut rest)) = words.split_first() else {
+            return self.wrong(from.at, "this condition asks for nothing", "Write what it asks for, such as path_beg /api");
+        };
+        let (fetch, name) = what.text.strip_suffix(')').and_then(|text| text.split_once('(')).unwrap_or((&*what.text, ""));
+        let ways = ["_beg", "_end", "_sub", "_dir", "_dom", "_reg"];
+        let way = ways.into_iter().find_map(|way| Some((fetch.strip_suffix(way)?, &way[1..])));
+        let (fetch, mut how) = way.unwrap_or((fetch, "str"));
+        let is_name = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
+        let value = match fetch {
+            "always_false" | "always_true" | "method" | "src" | "ssl_fc" if name.is_empty() => String::new(),
+            "path" if name.is_empty() => "{path}".to_owned(),
+            "hdr" | "req.hdr" if name.eq_ignore_ascii_case("host") => "{host}".to_owned(),
+            "hdr" | "req.hdr" if is_name => format!("{{header.{}}}", name.to_ascii_lowercase()),
+            "url_param" | "urlp" if is_name => format!("{{query.{name}}}"),
+            "cook" | "req.cook" if is_name => format!("{{cookie.{name}}}"),
+            _ => return self.not_read(what.at, &what.text),
+        };
+        let (mut any_case, mut has_file, mut values) = (false, false, Vec::new());
+        while let Some((flag, more)) = rest.split_first().filter(|(flag, _)| flag.text.starts_with('-')) {
+            rest = more;
+            match (&*flag.text, more.first()) {
+                ("--", _) => break,
+                ("-i", _) => any_case = true,
+                ("-n", _) => {}
+                ("-f", Some(file)) => {
+                    values.extend(self.lines_of(file)?);
+                    (has_file, rest) = (true, &more[1..]);
+                }
+                ("-m", Some(new)) if is_in(" str beg end sub dir dom reg found ", &new.text) => (how, rest) = (&new.text, &more[1..]),
+                ("-m", Some(new)) => return self.not_read(flag.at, &format!("-m {}", new.text)),
+                _ => return self.not_read(flag.at, &flag.text),
+            }
+        }
+        values.extend(rest.iter().cloned());
+        let is_yes_or_no = matches!(fetch, "always_false" | "always_true" | "ssl_fc");
+        match values.first() {
+            _ if value.is_empty() && how != "str" => return self.not_read(what.at, &format!("{fetch} -m {how}")),
+            Some(more) if is_yes_or_no => return self.not_read(more.at, &format!("{fetch} {}", more.text)),
+            None if fetch == "ssl_fc" => return alone("{scheme}", Asks::Is(vec!["https".to_owned()])),
+            None if fetch == "always_true" => return Some(vec![Vec::new()]),
+            // The value 0 is there as well, and a condition with the value alone would not hold for it.
+            _ if how == "found" => return alone(value, Asks::Fits(vec![".".to_owned()], false)),
+            // Nothing is in an empty file.
+            None if is_yes_or_no || has_file => return Some(Groups::new()),
+            None => return self.wrong(what.at, format!("\"{}\" needs a value", what.text), "Write it behind it, such as path_beg /api"),
+            Some(_) => {}
+        }
+        // The name of a request is always in small letters.
+        let is_small = value == "{host}" && any_case && how != "reg";
+        let mut texts = Vec::<String>::new();
+        for one in &values {
+            let mut text = self.text(one, fetch, &value, how)?;
+            if is_small {
+                text.make_ascii_lowercase();
+            }
+            if !texts.contains(&text) {
+                texts.push(text);
+            }
+        }
+        match fetch {
+            "method" => return alone("{method}", Asks::Is(texts)),
+            "src" => {
+                let Some(address) = self.address else {
+                    let text = "two lines say here where a visitor comes from, and \"src\" means only one of them";
+                    return self.wrong(what.at, text, "Take \"except\" out of \"option forwardfor\", or \"accept-proxy\" out of \"bind\".");
+                };
+                return alone(address, Asks::From(texts));
+            }
+            _ => {}
+        }
+        let is_plain = |text: &String| text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte));
+        if value == "{host}" && how == "str" && texts.iter().all(is_plain) {
+            return alone(value, Asks::Is(texts));
+        }
+        let is_list = value.starts_with("{header.");
+        let patterns = texts.iter().map(|text| pattern(how, text, is_list)).collect();
+        alone(value, Asks::Fits(patterns, any_case && !is_small))
+    }
+
+    /// The values in a file, one in each line.
+    fn lines_of(&mut self, file: &Word) -> Option<Vec<Word>> {
+        match fs::read_to_string(&file.text) {
+            Ok(text) => {
+                let lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
+                Some(lines.map(|line| word(file, line)).collect())
+            }
+            Err(why) => {
+                self.sites.problems.push(load::cannot_read(file.at, Path::new(&file.text), format!("{} cannot be read: {why}", file.text)));
+                None
+            }
+        }
+    }
+
+    /// What is compared, as our values have it: names have no port, and signs such as %20 in a path are read.
+    fn text(&mut self, from: &Word, fetch: &str, value: &str, how: &str) -> Option<String> {
+        let (is_host, is_pattern, mut text) = (value == "{host}", how == "reg", &*from.text);
+        if is_host && !is_pattern {
+            text = text.strip_suffix(":443").or_else(|| text.strip_suffix(":80")).unwrap_or(text);
+        }
+        let has_port = if is_pattern {
+            // A port that may also be missing is no hindrance.
+            text.replace("(?:", "").replace("[:", "").split_once(':').is_some_and(|(_, rest)| !rest.contains(['?', '*', '|']))
+        } else {
+            text.rsplit_once(':').is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+        };
+        let is_part = matches!(how, "dir" | "dom");
+        let has_number = |two: &[u8]| two[0] == b'\\' && matches!(two[1], b'1'..=b'9');
+        if text.is_empty() || is_part && text.trim_matches(['/', '?', '.', ':']).is_empty() {
+            return self.wrong(from.at, "there is no text to compare with", "Write one, such as path_beg /api");
+        }
+        if fetch == "method" && !text.bytes().all(|byte| byte.is_ascii_alphabetic() || byte == b'-') {
+            return self.wrong(from.at, format!("\"{text}\" is no method"), "Write one such as GET or POST");
+        }
+        if fetch == "src" && load::net(text).is_none() {
+            let what = "Write an address or a network, such as 192.0.2.7 or 192.0.2.0/24";
+            return self.wrong(from.at, format!("\"{text}\" is no address and no network"), what);
+        }
+        if is_host && has_port {
+            return self.wrong(from.at, "the name that is compared here has no port", "Write it without the port: shop.example.com");
+        }
+        if value == "{path}" && text.contains('%') {
+            let what = "Write the sign itself, such as a space in quotes in place of %20.";
+            return self.wrong(from.at, "signs such as %20 are read before a path is compared", what);
+        }
+        if is_pattern && text.as_bytes().windows(2).any(has_number) {
+            return self.wrong(from.at, "this pattern asks for a part of itself, such as \\1", "Write the condition without it.");
+        }
+        if let Some(why) = is_pattern.then(|| Pattern::new(text, false).err()).flatten() {
+            let why = why.lines().last().unwrap_or("").trim_start_matches("error: ").to_owned();
+            return self.wrong(
+                from.at,
+                format!("this pattern cannot be read: {why}"),
+                "Check its brackets, and write \\ before a sign that stands for itself.",
+            );
+        }
+        Some(text.to_owned())
+    }
+}
+
+/// Where a line "use_backend" leads, and what must hold for it.
+pub(super) struct Choice<'p, 'a> {
+    pub line: &'a Line,
+    pub tests: Vec<Test>,
+    pub to: &'p Part<'a>,
+}
+
+impl<'a> Sites<'a> {
+    /// The lines "use_backend" of a frontend in their order, and our lines with the values that they ask for.
+    /// One without a condition ends them.
+    pub fn choices<'p>(&mut self, part: &'p Part<'a>, parts: &'p [Part<'a>]) -> (Vec<Choice<'p, 'a>>, Vec<Line>) {
+        let has = |line: &Line, name: &str| line.words.iter().any(|word| word.text == name);
+        let is_proxied = part.lines().any(|line| line.name() == "bind" && has(line, "accept-proxy"));
+        let is_trusting = parts.iter().any(|part| part.option("forwardfor").is_some_and(|line| has(line, "except")));
+        let address = if is_proxied { (!is_trusting).then_some("{client}") } else { Some("{peer}") };
+        let (known, made, sets) = (Vec::new(), Vec::new(), Vec::new());
+        let mut reader = Reader { sites: self, part, address, known, made, sets };
+        let mut out = Vec::<Choice>::new();
+        let is_last = |choice: &Choice| choice.tests.is_empty();
+        for line in part.own.iter().filter(|line| line.name() == "use_backend") {
+            let Some(name) = line.words.get(1) else { continue };
+            let is_over = out.last().is_some_and(is_last);
+            if !is_over && name.text.contains('%') {
+                reader.sites.wrong(name.at, "the name of this backend is made anew for every request", EACH);
+                continue;
+            }
+            let when = if is_over { Some(None) } else { reader.when(&line.words[2..], &name.text) };
+            match when {
+                Some(Some(tests)) => out.extend(reader.sites.part_named(name, parts).map(|to| Choice { line, tests, to })),
+                Some(None) => reader.sites.note(line.at(), UNREACHED, &format!("use_backend {}", name.text)),
+                None => {}
+            }
+        }
+        let usual = part.own.iter().find(|line| line.name() == "default_backend");
+        if let Some(line) = usual.filter(|_| out.last().is_some_and(is_last)) {
+            reader.sites.note(line.at(), UNREACHED, &text(line));
+        }
+        (out, reader.sets)
+    }
+
+    pub fn look_for_unasked(&mut self, part: &Part<'a>) {
+        for line in part.own.iter().filter(|line| line.name() == "acl") {
+            let Some(name) = line.words.get(1) else { continue };
+            let is_asked = |other: &Line| {
+                let mut words = other.words.iter().skip_while(|word| !matches!(&*word.text, "if" | "unless")).skip(1);
+                other.name() != "acl" && words.any(|word| word.text.trim_start_matches('!') == name.text)
+            };
+            if !part.own.iter().any(is_asked) {
+                self.note(line.at(), UNASKED, &format!("acl {}", name.text));
+            }
+        }
+    }
+
+    /// The lines of a site with choices. LINES has those of the site itself first, unless nobody takes what is left.
+    pub fn chosen(&mut self, part: &Part<'a>, has_last: bool, lines: Vec<Vec<Line>>, sets: Vec<Line>, choices: &[Choice]) -> Vec<Line> {
+        let mut lines = lines.into_iter();
+        let mut site = if has_last { lines.next() } else { lines.as_slice().first().cloned() }.unwrap_or_default();
+        if !has_last {
+            // HAProxy answers with this status when no condition holds.
+            site.retain(|line| !line.name().starts_with("app"));
+            site.insert(0, make(part.head, "respond", vec![word(&part.head.words[0], "503")]));
+        }
+        let mut ifs = Vec::new();
+        for (choice, lines) in choices.iter().zip(lines).rev() {
+            let trust = |lines: &[Line]| lines.iter().filter(|line| line.name() == "trust").map(text).collect::<Vec<_>>();
+            if trust(&lines) != trust(&site) {
+                let what = "Write the same line into the frontend, and take it out of the backends.";
+                self.wrong(choice.line.at(), "the backends of this frontend differ in \"option forwardfor\" with \"except\"", what);
+            }
+            let is_said = |line: &Line| site.iter().any(|other| text(other) == text(line));
+            let mut own: Vec<Line> = lines.iter().filter(|line| line.name().starts_with("app") || !is_said(line)).cloned().collect();
+            // What only the site says would hold here as well.
+            for (name, usual) in [("timeout connect", "5s"), ("timeout answer", "60s"), ("retry", "failure timeout")] {
+                let says = |lines: &[Line]| lines.iter().any(|line| text(line).starts_with(name));
+                if says(&site) && !says(&lines) {
+                    let words = name.split(' ').chain(usual.split(' ')).map(|text| word(&choice.line.words[0], text)).collect();
+                    own.push(Line { words, ..Line::default() });
+                }
+            }
+            ifs.extend(nested(&choice.line.words[0], &choice.tests, own));
+        }
+        if let [first, _, ..] = &mut ifs[..] {
+            first.remarks.push(ORDER.to_owned());
+        }
+        site.extend(sets);
+        site.extend(ifs);
+        site
+    }
+}

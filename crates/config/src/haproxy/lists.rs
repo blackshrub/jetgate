@@ -15,7 +15,7 @@ type List = &'static [(&'static str, &'static str, &'static str)];
 
 /// Lines that the sites and groups are made of.
 pub const DONE: &[(&str, &str)] = &[
-    ("", " mode bind default_backend server default-server balance cookie retry-on log "),
+    ("", " mode bind acl use_backend default_backend server default-server balance cookie retry-on log "),
     ("option", " httpchk forwardfor "),
     ("timeout", " client server connect http-request http-keep-alive queue check "),
     ("http-check", " send expect "),
@@ -60,7 +60,7 @@ const CHECK: &str = "Name a page of the application that says how it is: option 
 
 /// Lines and parts that are a problem, and what can be done about them.
 pub const LATER: List = &[
-    ("", " acl use-server use_backend ", "In the language of jetgate each name is a site of its own: shop.example.com { app shop }"),
+    ("", " use-server ", "Write a backend with only this server, and a line \"use_backend\" that leads to it."),
     ("", " http-after-response http-request http-response monitor-uri redirect tcp-request tcp-response ", LINES),
     ("", " stick stick-table ", "To keep a visitor with the same server, write \"balance source\" in its place."),
     ("timeout", " tunnel ", TUNNEL),

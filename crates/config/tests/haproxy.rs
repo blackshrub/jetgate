@@ -197,8 +197,11 @@ fn what_would_change_something_is_a_problem_with_its_line() {
                 frontend old\nbind :81\ndefault_backend gone\nlisten stats\nbind :8404\nstats enable\nbackend api\nserver a 10.0.0.7:80\ntimeout tunnel 1h\n";
     let said = file("problems", text);
     let numbers: Vec<&str> = said.problems.iter().map(|problem| problem.split_once(':').unwrap().0).collect();
-    assert_eq!(numbers, ["5", "6", "7", "8", "13", "26", "11", "11", "12", "15", "20"], "{:?}", said.problems);
-    assert_eq!(said.problems[0], "5: jetgate does not read \"acl\" of HAProxy yet, and visitors may get something else without it");
+    assert_eq!(numbers, ["7", "8", "13", "26", "11", "11", "12", "15", "20"], "{:?}", said.problems);
+    assert_eq!(
+        said.problems[0],
+        "7: jetgate does not read \"http-request\" of HAProxy yet, and visitors may get something else without it"
+    );
     assert_eq!(said.notes, ["23: \"jetgate apps\" and the metrics say how the servers are, in place of these lines: stats"]);
     // Whoever knows better leaves a line or a whole part to HAProxy.
     let mut skipped = text.replace("mode tcp\n", "").replace("server b 10.0.0.6 weight 2\n", "").replace(" slowstart 30s send-proxy", "");
@@ -208,4 +211,210 @@ fn what_would_change_something_is_a_problem_with_its_line() {
             .replace(&format!("\n{line}\n"), &format!("\n# jetgate: skip\n{line}\n"));
     }
     assert_eq!(file("skipped", &skipped).problems, [""; 0]);
+}
+
+/// What a frontend with these lines says about its site, line by line. Our own reader must understand all of it.
+fn front(name: &str, lines: &str) -> (Said, Vec<String>) {
+    let backends = "backend shop\nserver a 10.0.0.5:80\nbackend api\nserver a 10.0.0.6:80\nbackend static\nserver a 10.0.0.7:80\n";
+    let said = file(name, &format!("defaults\nmode http\nfrontend web\nbind :80\n{lines}{backends}"));
+    let path = env::temp_dir().join(format!("jetgate-haproxy-{name}-{}.conf", std::process::id()));
+    fs::write(&path, &said.lines).unwrap();
+    let problems: Vec<String> = check(&path).problems.iter().map(|problem| problem.text.clone()).collect();
+    fs::remove_file(&path).unwrap();
+    assert_eq!((&problems[..], &said.problems[..]), (&[][..], &[][..]), "{}", said.lines);
+    let site = said.lines.split_once("* {\n    listen 80\n").unwrap().1.strip_suffix("}\n").unwrap();
+    let site = site.lines().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect();
+    (said, site)
+}
+
+const ORDER: &str = "# The last condition that holds decides. In HAProxy the first one did, so their order is reversed.";
+
+#[test]
+fn the_first_backend_that_fits_comes_last() {
+    let text = "acl is_api path_beg /api /v2\nacl image path_end -i .png .jpg\nuse_backend api if is_api\nuse_backend static if image\n\
+                default_backend shop\n";
+    let said = front("order", text).0;
+    assert_eq!(
+        said.lines,
+        format!(
+            "group shop {{\n    10.0.0.5:80\n}}\n\ngroup api {{\n    10.0.0.6:80\n}}\n\ngroup static {{\n    10.0.0.7:80\n}}\n\n\
+             * {{\n    listen 80\n    app shop\n\n    {ORDER}\n    if {{path}} ~* \\.png$|\\.jpg$ {{\n        app static\n    }}\n\n\
+             \x20   if {{path}} ~ ^/api|^/v2 {{\n        app api\n    }}\n}}\n"
+        )
+    );
+    assert_eq!(said.notes, [""; 0]);
+}
+
+#[test]
+fn names_choose_a_backend() {
+    let text = "acl static hdr(host) -i Static.example.com static.example.com:443\nacl static hdr_end(host) -i .static.example.com\n\
+                use_backend api if { req.hdr(host) -i API.example.com api.example.org:80 }\nuse_backend static if static\ndefault_backend shop\n";
+    let site = [
+        "app shop",
+        ORDER,
+        r"if {host} ~ ^static\.example\.com$|\.static\.example\.com$ {",
+        "app static",
+        "}",
+        "if {host} is api.example.com api.example.org {",
+        "app api",
+        "}",
+    ];
+    assert_eq!(front("names", text).1, site);
+}
+
+#[test]
+fn unless_is_the_opposite() {
+    let text = "acl shop path_dir shop\nuse_backend api unless shop { method GET }\nuse_backend static unless shop || !{ ssl_fc } or { cook(a) b }\n";
+    let site = [
+        "respond 503",
+        "if {path} ~ (^|[/?])shop([/?]|$) {",
+        "if {method} is GET {",
+        "set {except-api} 1",
+        "}",
+        "}",
+        ORDER,
+        "if {path} !~ (^|[/?])shop([/?]|$) {",
+        "if {scheme} is https {",
+        "if {cookie.a} !~ ^b$ {",
+        "app static",
+        "}",
+        "}",
+        "}",
+        "if not {except-api} {",
+        "app api",
+        "}",
+    ];
+    assert_eq!(front("unless", text).1, site);
+}
+
+#[test]
+fn what_no_condition_can_say_gets_a_name() {
+    let text = "acl is_api path_beg /api\nacl is_api hdr(Upgrade) -i websocket\nacl is-api path_reg ^/v[0-9]+/\nacl is-api urlp(v) -m found\n\
+                use_backend api if is_api or { method PUT } { path_sub up }\nuse_backend static if !is_api is-api\nuse_backend shop if is_api\n\
+                default_backend shop\n";
+    let site = [
+        "app shop",
+        "if {path} ~ ^/api {",
+        "set {is-api} 1",
+        "}",
+        r"if {header.upgrade} ~* (^|,)\s*websocket\s*(,|$) {",
+        "set {is-api} 1",
+        "}",
+        "if {is-api} {",
+        "set {to-api} 1",
+        "}",
+        "if {method} is PUT {",
+        "if {path} ~ up {",
+        "set {to-api} 1",
+        "}",
+        "}",
+        "if {path} ~ ^/v[0-9]+/ {",
+        "set {is-api-2} 1",
+        "}",
+        "if {query.v} ~ . {",
+        "set {is-api-2} 1",
+        "}",
+        ORDER,
+        "if {is-api} {",
+        "app shop",
+        "}",
+        "if {path} !~ ^/api {",
+        r"if {header.upgrade} !~* (^|,)\s*websocket\s*(,|$) {",
+        "if {is-api-2} {",
+        "app static",
+        "}",
+        "}",
+        "}",
+        "if {to-api} {",
+        "app api",
+        "}",
+    ];
+    assert_eq!(front("values", text).1, site);
+}
+
+#[test]
+fn networks_get_a_map() {
+    let text = "acl office src 10.0.0.0/8\nacl office src 192.0.2.7 2001:db8::/32\nuse_backend api if !{ src 10.0.0.0/8 192.0.2.7 2001:db8::/32 } METH_POST\n\
+                use_backend static if office !LOCALHOST\ndefault_backend shop\n";
+    let (said, site) = front("networks", text);
+    let maps = "map {from-network} from {peer} by address {\n    10.0.0.0/8 1\n    192.0.2.7 1\n    2001:db8::/32 1\n}\n\n\
+                map {from-localhost} from {peer} by address {\n    127.0.0.0/8 1\n    ::1 1\n}\n\n* {";
+    assert!(said.lines.contains(maps), "{}", said.lines);
+    let last = ["if not {from-network} {", "if {method} is POST {", "app api", "}", "}"];
+    let first = ["app shop", ORDER, "if {from-network} {", "if not {from-localhost} {", "app static", "}", "}"];
+    assert_eq!(site, [&first[..], &last].concat());
+}
+
+#[test]
+fn a_line_without_a_condition_ends_the_list() {
+    let text = "acl old path_beg /old\nacl no always_false\nuse_backend api if no or FALSE\nuse_backend api if TRUE { path /a.b }\n\
+                use_backend static if HTTP\nuse_backend api if { path /c }\ndefault_backend shop\n";
+    let (said, site) = front("end", text);
+    assert_eq!(site, ["app static", r"if {path} ~ ^/a\.b$ {", "app api", "}"]);
+    let notes = [
+        "5: No line asks for these conditions: acl old",
+        "7: No request comes as far as these lines: use_backend api, default_backend shop",
+        "12: Nothing leads to these parts: backend shop",
+    ];
+    assert_eq!(said.notes, notes);
+}
+
+#[test]
+fn each_backend_keeps_its_own_times() {
+    let text = "defaults\nmode http\ntimeout connect 3s\ntimeout server 30s\ntimeout client 30s\nfrontend web\nbind :80\n\
+                use_backend api if { hdr_reg(X-Role) ^admin$ }\nuse_backend static if { path_beg -f FOLDER/paths }\ndefault_backend shop\n\
+                backend shop\nretries 0\nserver a 10.0.0.5:80\nbackend api\ntimeout server 5m\nserver a 10.0.0.6:80\n\
+                backend static\nretries 0\nserver a 10.0.0.7:80\n";
+    let said = folder("times", &[("haproxy.cfg", text), ("paths", "# Pictures\n\n/img/\n  /css/\n")]);
+    assert_eq!(said.problems, [""; 0]);
+    let site = said.lines.split_once("* {\n").unwrap().1;
+    let lines: Vec<&str> = site.lines().map(str::trim).filter(|line| !line.is_empty()).collect();
+    let first = ["listen 80", "app shop", "timeout connect 3s", "timeout answer 30s", "timeout body 30s", "timeout send 30s", "retry off"];
+    let ifs = [
+        ORDER,
+        "if {path} ~ ^/img/|^/css/ {",
+        "app static",
+        "}",
+        r"if {header.x-role} ~ (^|,)\s*admin\s*(,|$) {",
+        "app api",
+        "timeout answer 5m",
+        "retry failure timeout",
+        "}",
+        "}",
+    ];
+    assert_eq!(lines, [&first[..], &ifs].concat());
+}
+
+#[test]
+fn a_condition_that_cannot_be_read_is_a_problem() {
+    let read = " of HAProxy yet, and visitors may get something else without it";
+    let mistakes = [
+        ("use_backend %[req.hdr(host),lower]", "the name of this backend is made anew for every request".to_owned()),
+        ("use_backend api if { base_dom shop }", format!("jetgate does not read \"base_dom\"{read}")),
+        ("use_backend api if { path,lower /a }", format!("jetgate does not read \"path,lower\"{read}")),
+        ("use_backend api if { hdr(host),lower a.com }", format!("jetgate does not read \"hdr(host),lower\"{read}")),
+        ("use_backend api if { hdr(X-Size) -m int 5 }", format!("jetgate does not read \"-m int\"{read}")),
+        ("use_backend api if HTTP_1.1", format!("jetgate does not read \"HTTP_1.1\"{read}")),
+        ("use_backend api if gone", "there is no acl \"gone\" in this part".to_owned()),
+        ("use_backend gone if TRUE", "there is no part \"backend gone\"".to_owned()),
+        ("use_backend api if { path_beg /a", "this condition has no end".to_owned()),
+        ("use_backend api if { path_beg }", "\"path_beg\" needs a value".to_owned()),
+        ("use_backend api if { path_beg /a%20b }", "signs such as %20 are read before a path is compared".to_owned()),
+        ("use_backend api if { hdr(host) a.com:8080 }", "the name that is compared here has no port".to_owned()),
+        ("use_backend api if { src office.example.com }", "\"office.example.com\" is no address and no network".to_owned()),
+        ("use_backend api if { path_reg ^/(a }", "this pattern cannot be read".to_owned()),
+        ("use_backend api if { path_beg -f /nobody/has/this }", "/nobody/has/this".to_owned()),
+    ];
+    for (number, (line, problem)) in mistakes.into_iter().enumerate() {
+        let text = format!(
+            "frontend web\nmode http\nbind :80\n{line}\ndefault_backend shop\nbackend shop\nmode http\nserver a 10.0.0.5:80\n\
+                            backend api\nmode http\nserver a 10.0.0.6:80\n"
+        );
+        let said = file(&format!("mistake{number}"), &text);
+        assert!(
+            said.problems.len() == 1 && said.problems[0].starts_with("4: ") && said.problems[0].contains(&problem),
+            "{line}: {:?}",
+            said.problems
+        );
+    }
 }

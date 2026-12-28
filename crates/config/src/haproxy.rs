@@ -7,6 +7,7 @@ use crate::{
 use std::{collections::HashMap, env, path::Path};
 
 mod binds;
+mod conditions;
 mod lists;
 mod servers;
 mod sites;

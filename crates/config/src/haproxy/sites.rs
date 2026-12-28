@@ -77,6 +77,8 @@ fn own(part: &Line) -> &[Line] {
 pub(super) struct Sites<'a> {
     pub global: Vec<&'a Line>,
     pub problems: Vec<Problem>,
+    /// The networks that conditions ask for.
+    pub maps: Vec<Line>,
     /// What is said once, with the names of all the lines it holds for.
     notes: Vec<(&'static str, At, Vec<String>)>,
 }
@@ -106,33 +108,47 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         out.push(Line { words: vec![word(&at, "log"), word(&at, LOG)], ..Line::default() });
     }
     let (mut groups, mut sites) = (Vec::<Group>::new(), Vec::new());
-    for part in parts.iter().filter(is_front) {
+    'fronts: for part in parts.iter().filter(is_front) {
         if !new.is_http(part) {
             continue;
         }
-        let Some(to) = new.leads_to(part, &parts) else { continue };
-        let at = match groups.iter().position(|group| group.part == to.name()) {
-            Some(at) => at,
-            None if std::ptr::eq(to, part) || new.is_http(to) => {
-                let group = new.group(to, &groups);
-                groups.push(group);
-                groups.len() - 1
-            }
-            None => continue,
+        let (mut choices, sets) = new.choices(part, &parts);
+        let last = match choices.pop_if(|choice| choice.tests.is_empty()) {
+            Some(choice) => Some((choice.line, choice.to)),
+            None => new.leads_to(part, &parts).map(|to| (part.last("default_backend").unwrap_or(part.head), to)),
         };
-        let mut common = new.common(part, to, &groups[at]);
+        if last.is_none() && choices.is_empty() {
+            continue;
+        }
+        let mut lines = Vec::new();
+        for (from, to) in last.into_iter().chain(choices.iter().map(|choice| (choice.line, choice.to))) {
+            let at = match groups.iter().position(|group| group.part == to.name()) {
+                Some(at) => at,
+                None if std::ptr::eq(to, part) || new.is_http(to) => {
+                    let group = new.group(to, &groups);
+                    groups.push(group);
+                    groups.len() - 1
+                }
+                None => continue 'fronts,
+            };
+            lines.push(new.common(part, from, to, &groups[at]));
+        }
+        let mut common = new.chosen(part, last.is_some(), lines, sets, &choices);
         if has_log && !part.has_log() {
             common.push(make(part.head, "log", vec![word(&part.head.words[0], "off")]));
         }
         sites.extend(new.sites(part, &common));
     }
     for part in parts.iter().filter(|part| part.head.name() == "backend" && !groups.iter().any(|group| group.part == part.name())) {
-        let leads = |line: &Line| line.name() == "use_backend" && line.words.get(1).is_some_and(|word| word.text == part.name());
+        let leads = |line: &Line| {
+            line.name() == "use_backend" && line.words.get(1).is_some_and(|word| word.text == part.name() || word.text.contains('%'))
+        };
         if !parts.iter().flat_map(|part| part.own).any(leads) {
             new.note(part.head.at(), "Nothing leads to these parts", &format!("backend {}", part.name()));
         }
     }
     out.extend(groups.into_iter().map(|group| group.line));
+    out.extend(new.maps);
     out.extend(sites);
     let notes = new.notes.into_iter().map(|(text, at, names)| Problem::note(at, format!("{text}: {}", names.join(", ")))).collect();
     Translated { lines: out, problems: new.problems, notes, ..Translated::default() }
@@ -192,7 +208,10 @@ impl<'a> Sites<'a> {
         }
         match name {
             "global" => part.own.iter().for_each(|line| self.look_at_global(line)),
-            "defaults" | "frontend" | "backend" | "listen" => part.own.iter().for_each(|line| self.look_at(line)),
+            "defaults" | "frontend" | "backend" | "listen" => {
+                part.own.iter().for_each(|line| self.look_at(line));
+                self.look_for_unasked(part);
+            }
             _ => {
                 let what = lists::LATER.iter().find(|(_, names, _)| is_in(names, name));
                 self.not_read(at, name, what.map(|(.., what)| *what));
@@ -263,7 +282,11 @@ impl<'a> Sites<'a> {
             }
             return None;
         };
-        let name = line.words.get(1)?;
+        self.part_named(line.words.get(1)?, parts)
+    }
+
+    /// The part with this name that has servers.
+    pub fn part_named<'p>(&mut self, name: &Word, parts: &'p [Part<'a>]) -> Option<&'p Part<'a>> {
         let found = parts.iter().find(|part| matches!(part.head.name(), "backend" | "listen") && part.name() == name.text);
         if found.is_none() {
             let what = format!("Write this part, with the servers in it: backend {}", name.text);
@@ -272,9 +295,8 @@ impl<'a> Sites<'a> {
         found
     }
 
-    /// What holds for every name of a frontend.
-    fn common(&mut self, part: &Part<'a>, to: &Part<'a>, group: &Group) -> Vec<Line> {
-        let from = part.last("default_backend").unwrap_or(part.head);
+    /// What holds for every name of a frontend, when its requests go to this part.
+    fn common(&mut self, part: &Part<'a>, from: &Line, to: &Part<'a>, group: &Group) -> Vec<Line> {
         let app = if group.trust.is_some() { format!("https://{}", group.name) } else { group.name.clone() };
         let mut out = vec![make(from, "app", vec![word(&from.words[0], app)])];
         out.extend(group.trust.iter().map(|words| make(from, "app-certificate", words.clone())));
