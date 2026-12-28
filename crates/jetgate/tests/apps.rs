@@ -333,10 +333,12 @@ fn what_is_left_on_a_paused_server_ends() {
             let (is_done, said) = server.restart();
             assert!(is_done, "{said}");
         }
-        // Without the word, nothing ends.
-        let (code, said) = run(&server, &["pause", &first.port(), "--wait", "200ms"]);
-        assert_eq!(code, 1, "{said}");
-        has(&said, &["Still under way there: 3 requests"]);
+        // Without the word, nothing ends. The server before this one says once a second what it still does there.
+        until("nobody says what is under way", || {
+            let (code, said) = run(&server, &["pause", &first.port(), "--wait", "200ms"]);
+            assert_eq!(code, 1, "{said}");
+            said.contains("Still under way there: 3 requests")
+        });
         assert!(held.iter_mut().all(|stream| stays(stream, Duration::from_millis(50))));
 
         second.is_free.store(1, SeqCst);

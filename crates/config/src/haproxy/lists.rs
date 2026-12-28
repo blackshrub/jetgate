@@ -53,7 +53,7 @@ pub const PARTS: List = &[
     ("", " acme ", "jetgate gets certificates by itself, without these parts"),
 ];
 
-const LINES: &str = "jetgate has lines of its own for this in its language: redirect, respond, deny, header and app-header.";
+pub const LINES: &str = "jetgate has lines of its own for this in its language: redirect, respond, deny, header and app-header.";
 const TUNNEL: &str = "Let the application send something on its WebSocket connections more often than \"timeout server\" says. Then \
                       write \"# jetgate: skip\" above the line.";
 const CHECK: &str = "Name a page of the application that says how it is: option httpchk GET /health";
@@ -61,7 +61,7 @@ const CHECK: &str = "Name a page of the application that says how it is: option 
 /// Lines and parts that are a problem, and what can be done about them.
 pub const LATER: List = &[
     ("", " use-server ", "Write a backend with only this server, and a line \"use_backend\" that leads to it."),
-    ("", " http-after-response http-request http-response monitor-uri redirect tcp-request tcp-response ", LINES),
+    ("", " http-after-response http-response tcp-request tcp-response ", LINES),
     ("", " stick stick-table ", "To keep a visitor with the same server, write \"balance source\" in its place."),
     ("timeout", " tunnel ", TUNNEL),
     ("option", " external-check ldap-check mysql-check pgsql-check redis-check smtpchk ssl-hello-chk tcp-check ", CHECK),

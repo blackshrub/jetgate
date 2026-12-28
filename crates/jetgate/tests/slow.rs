@@ -89,15 +89,15 @@ fn it_waits_if_that_is_wanted() {
     let server = Server::with(&config, &[]);
     let wanted = [
         // Only one megabyte waits in memory if nothing is said.
-        ("/length", "", false),
-        ("/chunks", "", false),
-        ("/off/length", "", false),
-        ("/off/chunks", "", false),
+        ("/two/length", "", false),
+        ("/two/chunks", "", false),
+        ("/off/two/length", "", false),
+        ("/off/two/chunks", "", false),
         // The application knows more about this answer.
-        ("/much/chunks/1", "X-Lines: X-Accel-Buffering: no\r\n", false),
-        ("/much/length/1", "X-Lines: X-Accel-Buffering: No\r\n", false),
-        ("/much/chunks/2", "X-Lines: Content-Type: text/event-stream; charset=utf-8\r\n", false),
-        ("/much/chunks/3", "X-Lines: X-Accel-Buffering: yes\r\n", true),
+        ("/much/two/chunks/1", "X-Lines: X-Accel-Buffering: no\r\n", false),
+        ("/much/two/length/1", "X-Lines: X-Accel-Buffering: No\r\n", false),
+        ("/much/two/chunks/2", "X-Lines: Content-Type: text/event-stream; charset=utf-8\r\n", false),
+        ("/much/two/chunks/3", "X-Lines: X-Accel-Buffering: yes\r\n", true),
     ];
     let visitors: Vec<TcpStream> = wanted.iter().map(|(target, more, _)| visitor(&server, target, more)).collect();
     wanted.iter().filter(|(.., is_done)| *is_done).for_each(|(target, ..)| notes.wait(&format!("{target} is done")));
@@ -105,7 +105,7 @@ fn it_waits_if_that_is_wanted() {
     for (target, _, is_done) in wanted {
         assert_eq!(notes.has(&format!("{target} is done")), is_done, "{target}");
     }
-    let wanted = body(LARGE);
+    let wanted = body(LARGE).repeat(2);
     for (number, stream) in visitors.into_iter().enumerate() {
         assert!(rest(stream) == wanted, "answer {number}");
     }

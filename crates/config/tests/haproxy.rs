@@ -190,17 +190,17 @@ fn each_certificate_is_for_its_own_names() {
 
 #[test]
 fn what_would_change_something_is_a_problem_with_its_line() {
-    let text = "defaults\nmode http\nfrontend web\nbind :80\nacl api path_beg /api\nuse_backend api if api\nhttp-request set-header X-A b\n\
+    let text = "defaults\nmode http\nfrontend web\nbind :80\nacl api path_beg /api\nuse_backend api if api\nhttp-request set-path /b\n\
                 redirect scheme https if !{ ssl_fc }\ndefault_backend shop\n\
                 backend shop\nserver a 10.0.0.5:80 check slowstart 30s send-proxy\nserver b 10.0.0.6 weight 2\nstick on src\n\
                 frontend mail\nmode tcp\nbind :25\ndefault_backend shop\n\
                 frontend old\nbind :81\ndefault_backend gone\nlisten stats\nbind :8404\nstats enable\nbackend api\nserver a 10.0.0.7:80\ntimeout tunnel 1h\n";
     let said = file("problems", text);
     let numbers: Vec<&str> = said.problems.iter().map(|problem| problem.split_once(':').unwrap().0).collect();
-    assert_eq!(numbers, ["7", "8", "13", "26", "11", "11", "12", "15", "20"], "{:?}", said.problems);
+    assert_eq!(numbers, ["13", "26", "7", "11", "11", "12", "15", "20"], "{:?}", said.problems);
     assert_eq!(
-        said.problems[0],
-        "7: jetgate does not read \"http-request\" of HAProxy yet, and visitors may get something else without it"
+        said.problems[2],
+        "7: jetgate does not read \"http-request set-path\" of HAProxy yet, and visitors may get something else without it"
     );
     assert_eq!(said.notes, ["23: \"jetgate apps\" and the metrics say how the servers are, in place of these lines: stats"]);
     // Whoever knows better leaves a line or a whole part to HAProxy.
@@ -225,6 +225,10 @@ fn front(name: &str, lines: &str) -> (Said, Vec<String>) {
     let site = said.lines.split_once("* {\n    listen 80\n").unwrap().1.strip_suffix("}\n").unwrap();
     let site = site.lines().map(|line| line.trim().to_owned()).filter(|line| !line.is_empty()).collect();
     (said, site)
+}
+
+fn unread(name: &str) -> String {
+    format!("jetgate does not read \"{name}\" of HAProxy yet, and visitors may get something else without it")
 }
 
 const ORDER: &str = "# The last condition that holds decides. In HAProxy the first one did, so their order is reversed.";
@@ -417,4 +421,362 @@ fn a_condition_that_cannot_be_read_is_a_problem() {
             said.problems
         );
     }
+}
+
+#[test]
+fn everybody_goes_to_https_before_a_backend_is_chosen() {
+    let text = "use_backend api if { path_beg /api }\nuse_backend static if { path_beg /static }\ndefault_backend shop\n\
+                http-request redirect scheme https unless { ssl_fc }\n";
+    let site = [
+        "app shop",
+        ORDER,
+        "if {path} ~ ^/static {",
+        "app static",
+        "}",
+        "if {path} ~ ^/api {",
+        "app api",
+        "}",
+        "if {scheme} is not https {",
+        "redirect 302 https://{host}{uri}",
+        "}",
+    ];
+    assert_eq!(front("to-https", text).1, site);
+}
+
+#[test]
+fn a_redirect_has_its_address_in_our_language() {
+    let cases = [
+        ("redirect prefix https://www.example.com code 301", "redirect 301 https://www.example.com{uri}"),
+        ("redirect prefix / drop-query code 303", "redirect 303 {path}"),
+        ("redirect scheme https drop-query", "redirect 302 https://{host}{path}"),
+        ("redirect code 307 location /new%20place", "redirect 307 /new%20place"),
+        ("http-request redirect prefix https://%[req.hdr(Host)]/a{b", r"redirect 302 https://{host}/a\{b{uri}"),
+        ("http-request redirect location https://a.com%[url] code 308", "redirect 308 https://a.com{uri}"),
+        ("http-request redirect location https://a.com%[capture.req.uri]", "redirect 302 https://a.com{uri}"),
+        (
+            "http-request redirect location https://a.com%[path]?%[query]&from=%[src]&by=%[hdr(X-By)]&part=5%%",
+            "redirect 302 https://a.com{path}?{query}&from={peer}&by={header.x-by}&part=5%",
+        ),
+    ];
+    for (number, (line, ours)) in cases.into_iter().enumerate() {
+        let text = format!("{line} if {{ hdr(host) -i example.com }}\ndefault_backend shop\n");
+        let site = ["app shop", "if {host} is example.com {", ours, "}"];
+        assert_eq!(front(&format!("redirect-{number}"), &text).1, site, "{line}");
+    }
+}
+
+#[test]
+fn the_first_answer_that_fits_comes_last() {
+    let text = "redirect location /b if { path_beg /a }\nredirect location /c if { path_beg /a/b }\nmonitor-uri /health\n\
+                http-request deny if { path_end .env }\nhttp-request deny deny_status 429 if { hdr(host) -i busy.example.com }\n\
+                use_backend api if { path_beg /api }\ndefault_backend shop\n";
+    let site = [
+        "app shop",
+        ORDER,
+        "if {path} ~ ^/api {",
+        "app api",
+        "}",
+        "if {path} ~ ^/a/b {",
+        "redirect 302 /c",
+        "}",
+        "if {path} ~ ^/a {",
+        "redirect 302 /b",
+        "}",
+        "if {host} is busy.example.com {",
+        "respond 429",
+        "}",
+        r"if {path} ~ \.env$ {",
+        "respond 403",
+        "}",
+        "if {path} is /health {",
+        "respond 200",
+        "}",
+    ];
+    assert_eq!(front("answers", text).1, site);
+}
+
+#[test]
+fn an_answer_can_have_a_text() {
+    let text = "http-request return status 503 content-type \"text/plain; charset=UTF-8\" string \"Back at {noon}.\" if { path_beg /shop }\n\
+                default_backend shop\n";
+    let site = ["app shop", "if {path} ~ ^/shop {", r#"respond 503 "Back at \{noon}.""#, "}"];
+    assert_eq!(front("text", text).1, site);
+}
+
+#[test]
+fn an_answer_without_a_condition_is_what_the_site_says() {
+    let text =
+        "redirect scheme https code 301\nredirect location /a set-cookie A=1\nuse_backend api if { path_beg /api }\ndefault_backend shop\n";
+    let (said, site) = front("always", text);
+    assert_eq!(site, ["redirect 301 https://{host}{uri}"]);
+    let notes = [
+        "6: No request comes as far as these lines: redirect location /a set-cookie A=1, use_backend api, default_backend shop",
+        "9: Nothing leads to these parts: backend shop, backend static",
+    ];
+    assert_eq!(said.notes, notes);
+    // What stands above it still decides first.
+    let text =
+        "http-request deny if { path_end .env }\nhttp-request return content-type text/plain string ok\nhttp-request set-header X-A b\n";
+    assert_eq!(front("always-ok", text).1, ["respond 200 ok", r"if {path} ~ \.env$ {", "respond 403", "}"]);
+}
+
+#[test]
+fn a_frontend_without_a_backend_has_a_site() {
+    let text = "defaults\nmode http\ntimeout connect 5s\ntimeout client 30s\ntimeout server 40s\nfrontend web\nbind :80\n\
+                redirect scheme https if !{ ssl_fc }\n";
+    let said = file("nobody", text);
+    assert_eq!(said.problems, [""; 0]);
+    let site = "* {\n    listen 80\n    respond 503\n    timeout body 30s\n    timeout send 30s\n\n    if {scheme} is not https {\n        \
+                redirect 302 https://{host}{uri}\n    }\n}\n";
+    assert!(said.lines.ends_with(site), "{}", said.lines);
+}
+
+#[test]
+fn answers_and_choices_share_their_values() {
+    let text = "acl is_api path_beg /api\nacl is_api hdr(host) -i api.example.com\nhttp-request deny if is_api { method POST }\n\
+                use_backend api if is_api\ndefault_backend shop\n";
+    let site = front("shared", text).1;
+    assert_eq!(site.iter().filter(|line| line.starts_with("set {is-api}")).count(), 2, "{site:?}");
+    assert_eq!(site.iter().filter(|line| line.starts_with("set ")).count(), 2, "{site:?}");
+}
+
+#[test]
+fn an_answer_that_cannot_be_the_same_is_a_problem() {
+    let cases = [
+        ("http-request set-path /b", unread("http-request set-path")),
+        ("http-request redirect location /%[path,lower]", unread("%[path,lower]")),
+        ("http-request redirect location /%HP?a", unread("%HP")),
+        ("http-request return content-type text/plain file /a", unread("http-request return file")),
+        ("http-request return content-type text/html string a", unread("http-request return content-type text/html")),
+        ("http-request deny hdr X-A b", unread("http-request deny hdr")),
+        ("http-request deny deny_status 302", "\"302\" is no status for this answer".to_owned()),
+        ("redirect location /a set-cookie A=1", unread("redirect set-cookie")),
+        ("redirect prefix / append-slash", unread("redirect append-slash")),
+        ("redirect location /a code 300", "\"300\" is no code of a redirect".to_owned()),
+        ("redirect code 301", "this redirect leads nowhere".to_owned()),
+        (
+            "redirect location /%[path]",
+            "a line \"redirect\" has no values such as %[path], and HAProxy sends these signs as they stand".to_owned(),
+        ),
+        ("monitor-uri health", "\"monitor-uri\" needs a path, without a query".to_owned()),
+        ("monitor fail if { path / }", unread("monitor")),
+    ];
+    for (line, problem) in cases {
+        let text =
+            format!("defaults\nmode http\nfrontend web\nbind :80\n{line}\ndefault_backend shop\nbackend shop\nserver a 10.0.0.5:80\n");
+        assert_eq!(file("unread", &text).problems, [format!("5: {problem}")], "{line}");
+    }
+    // Those of a backend count once, and only when something leads there.
+    let text = "defaults\nmode http\nfrontend web\nbind :80\nuse_backend shop if { path /a }\ndefault_backend shop\n\
+                backend shop\nserver a 10.0.0.5:80\nhttp-request deny if { path /b }\nredirect location /c\n\
+                backend old\nserver a 10.0.0.6:80\nmonitor-uri /d\n";
+    let problems = [format!("9: {}", unread("http-request deny")), format!("10: {}", unread("redirect"))];
+    assert_eq!(file("behind", text).problems, problems);
+    // All frontends have the page of "defaults", but its other lines are for backends as well.
+    let text = "defaults\nmode http\nmonitor-uri /up\nhttp-request deny\nfrontend web\nbind :80\ndefault_backend shop\n\
+                backend shop\nserver a 10.0.0.5:80\n";
+    let said = file("defaults", text);
+    assert_eq!(said.problems, [format!("4: {}", unread("http-request deny"))]);
+    assert!(said.lines.contains("    if {path} is /up {\n        respond 200\n    }\n"), "{}", said.lines);
+}
+
+#[test]
+fn headers_of_a_frontend_hold_for_every_backend() {
+    let text = "http-request set-header X-Real-IP %[src]\nhttp-request del-header X-Debug\nhttp-request add-header X-Way \"port %[dst_port]\"\n\
+                http-request del-header Proxy\nhttp-request set-header Connection close\n\
+                use_backend api if { path_beg /api }\nuse_backend static if { path_beg /static }\ndefault_backend shop\n";
+    let (said, site) = front("header-lines", text);
+    let lines = [
+        "app shop",
+        "app-header X-Real-IP {peer}",
+        "app-header -X-Debug",
+        "app-header X-Way \"port {front.port}\"",
+        ORDER,
+        "if {path} ~ ^/static {",
+        "app static",
+        "}",
+        "if {path} ~ ^/api {",
+        "app api",
+        "}",
+    ];
+    assert_eq!(site, lines);
+    let notes = [
+        "7: These lines add a header, and here the new value takes the place of an older one: http-request add-header X-Way port %[dst_port]",
+        "9: jetgate looks after its connections without these lines: http-request set-header Connection close",
+    ];
+    assert_eq!(said.notes, notes);
+}
+
+#[test]
+fn a_header_with_conditions_is_a_value() {
+    let text = "http-request set-header X-Forwarded-Proto https if { ssl_fc }\ndefault_backend shop\n";
+    let site = [
+        "app shop",
+        "app-header X-Forwarded-Proto {to-x-forwarded-proto}",
+        "set {to-x-forwarded-proto} {header.x-forwarded-proto}",
+        "if {scheme} is https {",
+        "set {to-x-forwarded-proto} https",
+        "}",
+    ];
+    assert_eq!(front("header-proto", text).1, site);
+    // Only what stands behind a line without a condition can still change something.
+    let text = "http-request set-header X-A old if { path /a }\nhttp-request set-header X-A a\n\
+                http-request set-header x-a b if { method POST }\nhttp-request del-header X-A unless { ssl_fc }\ndefault_backend shop\n";
+    let site = [
+        "app shop",
+        "app-header X-A {to-x-a}",
+        "set {to-x-a} a",
+        "if {method} is POST {",
+        "set {to-x-a} b",
+        "}",
+        "if {scheme} is not https {",
+        "set {to-x-a} \"\"",
+        "}",
+    ];
+    assert_eq!(front("header-several", text).1, site);
+}
+
+#[test]
+fn headers_of_a_backend_hold_only_there() {
+    let text = "acl late path_end .js\nhttp-request set-header X-A front\nhttp-request set-header X-B b if { method POST }\n\
+                use_backend own if { path_beg /own }\nuse_backend api if { path_beg /api }\ndefault_backend shop\n\
+                backend own\nserver a 10.0.0.9:80\nacl late path_end .php\nhttp-request set-header X-A back\n\
+                http-request del-header X-B if late\nhttp-request set-header Host own.example.com\n";
+    let site = [
+        "app shop",
+        "app-header X-A front",
+        "app-header X-B {to-x-b}",
+        "set {to-x-b} {header.x-b}",
+        "if {method} is POST {",
+        "set {to-x-b} b",
+        "}",
+        "set {to-x-b-2} {header.x-b}",
+        "if {method} is POST {",
+        "set {to-x-b-2} b",
+        "}",
+        r"if {path} ~ \.php$ {",
+        "set {to-x-b-2} \"\"",
+        "}",
+        ORDER,
+        "if {path} ~ ^/api {",
+        "app api",
+        "}",
+        "if {path} ~ ^/own {",
+        "app own",
+        "app-header X-A back",
+        "app-header X-B {to-x-b-2}",
+        "app-header Host own.example.com",
+        "}",
+    ];
+    assert_eq!(front("header-own", text).1, site);
+    // What the site says holds in its blocks as well, unless they begin anew.
+    let text = "use_backend api if { path_beg /api }\nuse_backend other if { path_beg /other }\ndefault_backend own\n\
+                backend own\nserver a 10.0.0.9:80\nhttp-request set-header X-A back\n\
+                backend other\nserver a 10.0.0.8:80\nhttp-request set-header X-B other\n";
+    let site = [
+        "app own",
+        "app-header X-A back",
+        ORDER,
+        "if {path} ~ ^/other {",
+        "app other",
+        "app-header default",
+        "app-header X-B other",
+        "}",
+        "if {path} ~ ^/api {",
+        "app api",
+        "app-header default",
+        "}",
+    ];
+    assert_eq!(front("header-anew", text).1, site);
+}
+
+#[test]
+fn the_address_of_a_visitor_comes_behind_all_changes() {
+    let cases = [
+        ("option forwardfor\nhttp-request del-header X-Forwarded-For\n", "app-header X-Forwarded-For {peer}"),
+        ("option forwardfor\nhttp-request set-header X-Forwarded-For %[src]\n", "app-header X-Forwarded-For {peer}"),
+        (
+            "option forwardfor\nhttp-request set-header X-Forwarded-For %[req.hdr(X-A)]\n",
+            "app-header X-Forwarded-For \"{header.x-a}, {peer}\"",
+        ),
+        ("option forwardfor header X-Client\nhttp-request del-header X-Client\n", "app-header X-Client {peer}"),
+        ("http-request del-header X-Forwarded-For\n", "app-header -X-Forwarded-For"),
+    ];
+    for (lines, header) in cases {
+        assert_eq!(front("header-forward", &format!("{lines}default_backend shop\n")).1, ["app shop", header], "{lines}");
+    }
+    let text = "option forwardfor\nhttp-request del-header X-Forwarded-For if { method POST }\ndefault_backend shop\n";
+    let site = front("header-forward-if", text).1;
+    assert_eq!(site[2..], ["set {to-x-forwarded-for} {forwarded-for}", "if {method} is POST {", "set {to-x-forwarded-for} {peer}", "}"]);
+}
+
+#[test]
+fn a_header_can_have_the_values_of_haproxy() {
+    let cases = [
+        ("%ci:%cp", "{peer}:{client.port}"),
+        ("%[dst]:%fp", "{front.address}:{front.port}"),
+        ("\"%H %[method] %[url]\"", "\"{server.name} {method} {uri}\""),
+        ("%[path]?%[query]", "{path}?{query}"),
+        ("%[ssl_fc_sni]", "{tls.name}"),
+        ("%[req.hdr(Host)]", "{header.host}"),
+        ("%[req.fhdr(User-Agent)]", "{header.user-agent}"),
+        ("%[uuid()]", "{id}"),
+        ("100%%", "100%"),
+        ("{path}", r"\{path}"),
+    ];
+    for (theirs, ours) in cases {
+        let text = format!("http-request set-header X-A {theirs}\ndefault_backend shop\n");
+        assert_eq!(front("header-values", &text).1, ["app shop".to_owned(), format!("app-header X-A {ours}")], "{theirs}");
+    }
+}
+
+#[test]
+fn a_header_that_cannot_be_the_same_is_a_problem() {
+    let late =
+        |name: &str| format!("a line before this one changes the header \"{name}\", and jetgate asks here for what the visitor sent");
+    let cases = [
+        (5, "http-request del-header X- -m beg", unread("http-request del-header -m")),
+        (5, "http-request set-header X-A %[ssl_fc]", unread("%[ssl_fc]")),
+        (5, "http-request set-header X-A %[rand(5)]", unread("%[rand(5)]")),
+        (5, "http-request set-header X-A %{+Q}[src]", unread("%{+Q}[src]")),
+        (
+            5,
+            "http-request set-header X-A %[req.hdr(User-Agent)]",
+            "HAProxy takes only what stands behind the last comma of \"User-Agent\" here".to_owned(),
+        ),
+        (5, "http-request del-header Host if { path /a }", "no application can do without the header \"Host\"".to_owned()),
+        (5, "http-request set-header X-A", "this line has no value for the header".to_owned()),
+        (5, "http-request set-header X:A b", "this line needs the name of a header".to_owned()),
+        (6, "http-request set-header X-A b\nhttp-request deny if { req.hdr(x-a) b }", late("X-A")),
+        (6, "http-request set-header X-A b\nhttp-request set-header X-B %[req.hdr(X-A)]", late("X-A")),
+        (6, "http-request set-header X-A b\nredirect location /a if !{ hdr_beg(X-A) b }", late("X-A")),
+        (7, "use_backend shop if !is_b\nacl is_b hdr(x-a) b\nhttp-request set-header X-A b if is_b", String::new()),
+        (6, "http-request del-header Cookie\nuse_backend shop if { cook(a) b }", late("Cookie")),
+        (
+            6,
+            "option forwardfor except 10.0.0.0/8\nhttp-request del-header X-Forwarded-For",
+            "this line and \"option forwardfor\" with \"except\" change the same header".to_owned(),
+        ),
+    ];
+    for (number, lines, problem) in cases {
+        let text =
+            format!("defaults\nmode http\nfrontend web\nbind :80\n{lines}\ndefault_backend shop\nbackend shop\nserver a 10.0.0.5:80\n");
+        // HAProxy chooses a backend after all lines "http-request", wherever they stand.
+        let problem = if problem.is_empty() { format!("5: {}", late("X-A")) } else { format!("{number}: {problem}") };
+        assert_eq!(file("header-late", &text).problems, [problem], "{lines}");
+    }
+    // A backend is said once, however many lines lead there.
+    let text = "defaults\nmode http\nfrontend web\nbind :80\nhttp-request set-header X-A b\nuse_backend shop if { path /a }\n\
+                default_backend shop\nbackend shop\nserver a 10.0.0.5:80\nbalance hdr(X-A)\nhttp-request set-header X-B %[ssl_fc]\n";
+    assert_eq!(file("header-once", text).problems, [format!("11: {}", unread("%[ssl_fc]")), format!("10: {}", late("X-A"))]);
+}
+
+#[test]
+fn headers_of_a_part_that_is_both_count_once() {
+    let text = "defaults\nmode http\nlisten web\nbind :80\nserver a 10.0.0.5:80\nhttp-request set-header X-A a\n\
+                frontend more\nbind :81\nhttp-request set-header X-A b\ndefault_backend web\n";
+    let said = file("header-listen", text);
+    assert_eq!(said.problems, [""; 0]);
+    assert_eq!(said.lines.matches("    app-header X-A a\n").count(), 2, "{}", said.lines);
+    assert_eq!(said.lines.matches("X-A").count(), 2, "{}", said.lines);
 }

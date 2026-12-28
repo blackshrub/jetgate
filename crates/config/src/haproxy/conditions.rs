@@ -1,11 +1,13 @@
 //! The conditions of HAProxy: "acl", what stands behind "if" and "unless", and the backends that they lead to.
 use super::{
+    answers::Answer,
+    headers::{Change, Values, header_of},
     is_in,
     sites::{Part, Sites},
 };
 use crate::{
     load,
-    nginx::{make, word},
+    nginx::word,
     pattern::Pattern,
     tree::{At, Line, Word},
 };
@@ -32,7 +34,7 @@ const UNKNOWN: &str = " HTTP_1.0 HTTP_1.1 HTTP_2.0 HTTP_3.0 HTTP_CONTENT HTTP_UR
 const CRITERIA: &str = "A condition can ask for path, hdr, method, ssl_fc, url_param, cook and src, compared with str, beg, end, sub, \
                         dir, dom, reg or found, and without a converter such as \",lower\".";
 const EACH: &str = "Write one line for each name: use_backend shop if { hdr(host) -i shop.example.com }";
-const UNREACHED: &str = "No request comes as far as these lines";
+pub(super) const UNREACHED: &str = "No request comes as far as these lines";
 const UNASKED: &str = "No line asks for these conditions";
 const ORDER: &str = "The last condition that holds decides. In HAProxy the first one did, so their order is reversed.";
 
@@ -177,7 +179,7 @@ fn merge(groups: Groups) -> Groups {
 }
 
 /// "And" is a condition inside another one.
-fn nested(from: &Word, tests: &[Test], lines: Vec<Line>) -> Vec<Line> {
+pub(super) fn nested(from: &Word, tests: &[Test], lines: Vec<Line>) -> Vec<Line> {
     tests.iter().rev().fold(lines, |lines, test| {
         let words = iter::once(word(from, "if")).chain(test.words(from)).collect();
         vec![Line { words, block: Some(lines), ..Line::default() }]
@@ -202,17 +204,47 @@ fn text(line: &Line) -> String {
     line.words.iter().map(|word| &*word.text).collect::<Vec<_>>().join(" ")
 }
 
+/// The name of a fetch, and what stands in its brackets.
+pub(super) fn parted(text: &str) -> (&str, &str) {
+    text.strip_suffix(')').and_then(|text| text.split_once('(')).unwrap_or((text, ""))
+}
+
+/// Is this a name that our values can have for a header, a cookie or a part of the query?
+pub(super) fn is_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+/// The value of ours that a fetch means.
+pub(super) fn ours(fetch: &str, name: &str) -> Option<String> {
+    let is_name = is_name(name);
+    Some(match fetch {
+        "path" if name.is_empty() => "{path}".to_owned(),
+        "hdr" | "req.hdr" if name.eq_ignore_ascii_case("host") => "{host}".to_owned(),
+        "hdr" | "req.hdr" if is_name => format!("{{header.{}}}", name.to_ascii_lowercase()),
+        "url_param" | "urlp" if is_name => format!("{{query.{name}}}"),
+        "cook" | "req.cook" if is_name => format!("{{cookie.{name}}}"),
+        _ => return None,
+    })
+}
+
 /// Reads the conditions of one frontend.
-struct Reader<'s, 'a> {
-    sites: &'s mut Sites<'a>,
-    part: &'s Part<'a>,
+pub(super) struct Reader<'s, 'a> {
+    pub sites: &'s mut Sites<'a>,
+    pub part: &'s Part<'a>,
     /// The value with the address that "src" means, if there is one.
     address: Option<&'static str>,
+    /// The same for "src_port".
+    pub port: Option<&'static str>,
     /// What each acl asks. Nothing is said twice about one that cannot be read.
-    known: Vec<(String, Option<Groups>)>,
+    pub known: Vec<(String, Option<Groups>)>,
     /// The values that stand for several groups.
     made: Vec<(Groups, String)>,
-    sets: Vec<Line>,
+    /// What the lines read so far change in the headers of a request.
+    pub changes: Vec<Change<'a>>,
+    /// The values that stand for a header after several changes.
+    pub values: Vec<(Values, String)>,
+    /// The lines that make them. They stand above all lines that ask for them.
+    pub sets: Vec<Line>,
 }
 
 impl Reader<'_, '_> {
@@ -221,18 +253,21 @@ impl Reader<'_, '_> {
         None
     }
 
-    fn wrong<T>(&mut self, at: At, text: impl Into<String>, what: &str) -> Option<T> {
+    pub fn wrong<T>(&mut self, at: At, text: impl Into<String>, what: &str) -> Option<T> {
         self.sites.wrong(at, text, what);
         None
     }
 
     /// What must hold for a line with these words behind its name. Nothing means always, and None inside means never.
-    fn when(&mut self, words: &[Word], name: &str) -> Option<Option<Vec<Test>>> {
+    pub fn when(&mut self, words: &[Word], name: &str) -> Option<Option<Vec<Test>>> {
         let Some((first, words)) = words.split_first() else { return Some(Some(Vec::new())) };
         let is_unless = first.text == "unless";
         if !is_unless && first.text != "if" || words.is_empty() {
             let what = "Write it behind the name: use_backend shop if { path_beg /shop }";
             return self.wrong(first.at, "this line has no condition that can be read", what);
+        }
+        if let Some(name) = self.changed_in(words) {
+            return self.too_late(first.at, name, "Ask here for what that line depends on, in place of the header.");
         }
         let groups = merge(self.condition(words)?);
         let is_always = groups.iter().any(Vec::is_empty);
@@ -358,11 +393,17 @@ impl Reader<'_, '_> {
         if let Some((_, value)) = self.made.iter().find(|(known, _)| known[..] == *groups) {
             return Test::new(&**value, Asks::Anything);
         }
-        let value = free(kind, name, |name| self.made.iter().any(|(_, known)| known == name));
+        let value = self.free(kind, name);
         let set = Line { words: ["set", &value, "1"].map(|text| word(from, text)).to_vec(), ..Line::default() };
         self.sets.extend(groups.iter().flat_map(|tests| nested(from, tests, vec![set.clone()])));
         self.made.push((groups.to_vec(), value.clone()));
         Test::new(value, Asks::Anything)
+    }
+
+    /// A name for a value that nothing else here has.
+    pub fn free(&self, kind: &str, name: &str) -> String {
+        let known = || self.made.iter().map(|(_, value)| value).chain(self.values.iter().map(|(_, value)| value));
+        free(kind, name, |name| known().any(|known| known == name))
     }
 
     /// What a criterion asks, with its flags and values behind it.
@@ -370,19 +411,16 @@ impl Reader<'_, '_> {
         let Some((what, mut rest)) = words.split_first() else {
             return self.wrong(from.at, "this condition asks for nothing", "Write what it asks for, such as path_beg /api");
         };
-        let (fetch, name) = what.text.strip_suffix(')').and_then(|text| text.split_once('(')).unwrap_or((&*what.text, ""));
+        let (fetch, name) = parted(&what.text);
         let ways = ["_beg", "_end", "_sub", "_dir", "_dom", "_reg"];
         let way = ways.into_iter().find_map(|way| Some((fetch.strip_suffix(way)?, &way[1..])));
         let (fetch, mut how) = way.unwrap_or((fetch, "str"));
-        let is_name = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
         let value = match fetch {
             "always_false" | "always_true" | "method" | "src" | "ssl_fc" if name.is_empty() => String::new(),
-            "path" if name.is_empty() => "{path}".to_owned(),
-            "hdr" | "req.hdr" if name.eq_ignore_ascii_case("host") => "{host}".to_owned(),
-            "hdr" | "req.hdr" if is_name => format!("{{header.{}}}", name.to_ascii_lowercase()),
-            "url_param" | "urlp" if is_name => format!("{{query.{name}}}"),
-            "cook" | "req.cook" if is_name => format!("{{cookie.{name}}}"),
-            _ => return self.not_read(what.at, &what.text),
+            _ => match ours(fetch, name) {
+                Some(value) => value,
+                None => return self.not_read(what.at, &what.text),
+            },
         };
         let (mut any_case, mut has_file, mut values) = (false, false, Vec::new());
         while let Some((flag, more)) = rest.split_first().filter(|(flag, _)| flag.text.starts_with('-')) {
@@ -428,13 +466,7 @@ impl Reader<'_, '_> {
         }
         match fetch {
             "method" => return alone("{method}", Asks::Is(texts)),
-            "src" => {
-                let Some(address) = self.address else {
-                    let text = "two lines say here where a visitor comes from, and \"src\" means only one of them";
-                    return self.wrong(what.at, text, "Take \"except\" out of \"option forwardfor\", or \"accept-proxy\" out of \"bind\".");
-                };
-                return alone(address, Asks::From(texts));
-            }
+            "src" => return alone(self.visitor(what.at)?, Asks::From(texts)),
             _ => {}
         }
         let is_plain = |text: &String| text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte));
@@ -458,6 +490,23 @@ impl Reader<'_, '_> {
                 None
             }
         }
+    }
+
+    /// The value with the address that "src" means.
+    pub fn visitor(&mut self, at: At) -> Option<&'static str> {
+        if self.address.is_none() {
+            let text = "two lines say here where a visitor comes from, and \"src\" means only one of them";
+            return self.wrong(at, text, "Take \"except\" out of \"option forwardfor\", or \"accept-proxy\" out of \"bind\".");
+        }
+        self.address
+    }
+
+    /// Is the path exactly this one?
+    pub fn path_is(&mut self, path: &Word) -> Option<Test> {
+        let text = self.text(path, "path", "{path}", "str")?;
+        let is_plain = text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._/".contains(&byte));
+        let asks = if is_plain { Asks::Is(vec![text]) } else { Asks::Fits(vec![pattern("str", &text, false)], false) };
+        Some(Test::new("{path}", asks))
     }
 
     /// What is compared, as our values have it: names have no port, and signs such as %20 in a path are read.
@@ -513,37 +562,45 @@ pub(super) struct Choice<'p, 'a> {
     pub to: &'p Part<'a>,
 }
 
-impl<'a> Sites<'a> {
-    /// The lines "use_backend" of a frontend in their order, and our lines with the values that they ask for.
-    /// One without a condition ends them.
-    pub fn choices<'p>(&mut self, part: &'p Part<'a>, parts: &'p [Part<'a>]) -> (Vec<Choice<'p, 'a>>, Vec<Line>) {
-        let has = |line: &Line, name: &str| line.words.iter().any(|word| word.text == name);
-        let is_proxied = part.lines().any(|line| line.name() == "bind" && has(line, "accept-proxy"));
-        let is_trusting = parts.iter().any(|part| part.option("forwardfor").is_some_and(|line| has(line, "except")));
-        let address = if is_proxied { (!is_trusting).then_some("{client}") } else { Some("{peer}") };
-        let (known, made, sets) = (Vec::new(), Vec::new(), Vec::new());
-        let mut reader = Reader { sites: self, part, address, known, made, sets };
+impl<'a> Reader<'_, 'a> {
+    /// The lines "use_backend" of a frontend in their order. One without a condition ends them. With IS_ANSWERED the
+    /// frontend answers everything itself.
+    pub fn choices<'p>(&mut self, parts: &'p [Part<'a>], is_answered: bool) -> Vec<Choice<'p, 'a>> {
+        let part = self.part;
         let mut out = Vec::<Choice>::new();
         let is_last = |choice: &Choice| choice.tests.is_empty();
         for line in part.own.iter().filter(|line| line.name() == "use_backend") {
             let Some(name) = line.words.get(1) else { continue };
-            let is_over = out.last().is_some_and(is_last);
+            let is_over = is_answered || out.last().is_some_and(is_last);
             if !is_over && name.text.contains('%') {
-                reader.sites.wrong(name.at, "the name of this backend is made anew for every request", EACH);
+                self.sites.wrong(name.at, "the name of this backend is made anew for every request", EACH);
                 continue;
             }
-            let when = if is_over { Some(None) } else { reader.when(&line.words[2..], &name.text) };
+            let when = if is_over { Some(None) } else { self.when(&line.words[2..], &name.text) };
             match when {
-                Some(Some(tests)) => out.extend(reader.sites.part_named(name, parts).map(|to| Choice { line, tests, to })),
-                Some(None) => reader.sites.note(line.at(), UNREACHED, &format!("use_backend {}", name.text)),
+                Some(Some(tests)) => out.extend(self.sites.part_named(name, parts).map(|to| Choice { line, tests, to })),
+                Some(None) => self.sites.note(line.at(), UNREACHED, &format!("use_backend {}", name.text)),
                 None => {}
             }
         }
         let usual = part.own.iter().find(|line| line.name() == "default_backend");
-        if let Some(line) = usual.filter(|_| out.last().is_some_and(is_last)) {
-            reader.sites.note(line.at(), UNREACHED, &text(line));
+        if let Some(line) = usual.filter(|_| is_answered || out.last().is_some_and(is_last)) {
+            self.sites.note(line.at(), UNREACHED, &text(line));
         }
-        (out, reader.sets)
+        out
+    }
+}
+
+impl<'a> Sites<'a> {
+    /// What reads the conditions of this frontend. One reader for all its lines makes each value once.
+    pub fn reader<'s>(&'s mut self, part: &'s Part<'a>, parts: &[Part<'a>]) -> Reader<'s, 'a> {
+        let has = |line: &Line, name: &str| line.words.iter().any(|word| word.text == name);
+        let is_proxied = part.lines().any(|line| line.name() == "bind" && has(line, "accept-proxy"));
+        let is_trusting = parts.iter().any(|part| part.option("forwardfor").is_some_and(|line| has(line, "except")));
+        let address = if is_proxied { (!is_trusting).then_some("{client}") } else { Some("{peer}") };
+        let port = (!is_trusting).then_some("{client.port}");
+        let (known, made, changes, values, sets) = Default::default();
+        Reader { sites: self, part, address, port, known, made, changes, values, sets }
     }
 
     pub fn look_for_unasked(&mut self, part: &Part<'a>) {
@@ -559,14 +616,21 @@ impl<'a> Sites<'a> {
         }
     }
 
-    /// The lines of a site with choices. LINES has those of the site itself first, unless nobody takes what is left.
-    pub fn chosen(&mut self, part: &Part<'a>, has_last: bool, lines: Vec<Vec<Line>>, sets: Vec<Line>, choices: &[Choice]) -> Vec<Line> {
+    /// The lines of a site with choices and answers. ALONE answers when no backend takes what is left. Without it LINES
+    /// has those of the site itself first.
+    pub fn chosen(
+        &mut self,
+        alone: Option<Line>,
+        lines: Vec<Vec<Line>>,
+        sets: Vec<Line>,
+        choices: &[Choice],
+        answers: Vec<Answer>,
+    ) -> Vec<Line> {
         let mut lines = lines.into_iter();
-        let mut site = if has_last { lines.next() } else { lines.as_slice().first().cloned() }.unwrap_or_default();
-        if !has_last {
-            // HAProxy answers with this status when no condition holds.
+        let mut site = if alone.is_none() { lines.next() } else { lines.as_slice().first().cloned() }.unwrap_or_default();
+        if let Some(line) = alone {
             site.retain(|line| !line.name().starts_with("app"));
-            site.insert(0, make(part.head, "respond", vec![word(&part.head.words[0], "503")]));
+            site.insert(0, line);
         }
         let mut ifs = Vec::new();
         for (choice, lines) in choices.iter().zip(lines).rev() {
@@ -576,7 +640,18 @@ impl<'a> Sites<'a> {
                 self.wrong(choice.line.at(), "the backends of this frontend differ in \"option forwardfor\" with \"except\"", what);
             }
             let is_said = |line: &Line| site.iter().any(|other| text(other) == text(line));
-            let mut own: Vec<Line> = lines.iter().filter(|line| line.name().starts_with("app") || !is_said(line)).cloned().collect();
+            // A header that only the site changes would be another one here as well.
+            let is_anew = site.iter().filter_map(header_of).any(|name| !lines.iter().filter_map(header_of).any(|own| own == name));
+            let is_own = |line: &&Line| match line.name() {
+                "app-header" => is_anew || !is_said(line),
+                name => name.starts_with("app") || !is_said(line),
+            };
+            let mut own: Vec<Line> = lines.iter().filter(is_own).cloned().collect();
+            if is_anew {
+                let at = own.iter().position(|line| line.name() == "app-header").unwrap_or(own.len());
+                let words = ["app-header", "default"].map(|text| word(&choice.line.words[0], text)).to_vec();
+                own.insert(at, Line { words, ..Line::default() });
+            }
             // What only the site says would hold here as well.
             for (name, usual) in [("timeout connect", "5s"), ("timeout answer", "60s"), ("retry", "failure timeout")] {
                 let says = |lines: &[Line]| lines.iter().any(|line| text(line).starts_with(name));
@@ -586,6 +661,10 @@ impl<'a> Sites<'a> {
                 }
             }
             ifs.extend(nested(&choice.line.words[0], &choice.tests, own));
+        }
+        // They decide before a backend is chosen, or somebody who is refused would get in.
+        for Answer { tests, line } in answers.into_iter().rev() {
+            ifs.extend(nested(&line.words[0].clone(), &tests, vec![line]));
         }
         if let [first, _, ..] = &mut ifs[..] {
             first.remarks.push(ORDER.to_owned());
