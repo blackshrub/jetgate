@@ -4355,7 +4355,14 @@ impl Loader {
             "set" => {
                 let (Some(name), Some(_)) = (words.first(), words.get(1)) else { return self.needs(line, None, "a name and a value") };
                 let slot = self.slot(name.text.trim_matches(['{', '}']));
-                Some(Step::Set(slot, self.joined(&words[1..])))
+                let text = self.joined(&words[1..]);
+                if self.comes_too_early(&text) {
+                    let what =
+                        format!("\"set\" is done before there is an answer, so \"{}\" is not known yet", as_written(&words[1..], false));
+                    let fix = "Write the value itself into the line that needs it, for example into \"log\" or \"header\"";
+                    self.wrong(words[1].at, what, Fix::Do(fix.to_owned()));
+                }
+                Some(Step::Set(slot, text))
             }
             "rewrite" => {
                 let (Some(pattern), Some(to)) = (words.first(), words.get(1)) else {
@@ -4469,16 +4476,34 @@ impl Loader {
     /// A text in a condition. As long as there is no answer, it cannot ask about one.
     fn asked(&mut self, line: &Line, word: &Word) -> Text {
         let text = self.text(word);
-        if !self.alone && !self.is_answered && text.values().any(|value| value.is_of_the_answer()) {
+        if self.comes_too_early(&text) {
             let condition = &line.words[1 + usize::from(line.name() == "else")..];
             let condition = as_written(condition, false);
             let fix = format!(
                 "A log can have this condition: log FILE if {condition}. A page for an error has a line of its own: errors 404 /lost.html"
             );
-            let text = format!("this condition is decided before there is an answer, so \"{}\" is always empty here", word.text);
+            let is_direct = text.values().any(|value| value.is_of_the_answer());
+            let so = if is_direct { "so \"{}\" is always empty here" } else { "and \"{}\" depends on the answer" };
+            let text = format!("this condition is decided before there is an answer, {}", so.replace("{}", &word.text));
             self.wrong(word.at, text, Fix::Do(fix));
         }
         text
+    }
+
+    /// Whether a text has to do with the answer, in a place where there is none yet.
+    fn comes_too_early(&self, text: &Text) -> bool {
+        !self.alone && !self.is_answered && self.depends_on_the_answer(text, 0)
+    }
+
+    fn depends_on_the_answer(&self, text: &Text, depth: usize) -> bool {
+        text.values().any(|value| match value {
+            // One map may ask another one, and in the end itself.
+            Value::Map(number) if depth < 8 => {
+                let map = &self.config.maps[*number];
+                [&map.from, &map.other].into_iter().chain(&map.values).any(|text| self.depends_on_the_answer(text, depth + 1))
+            }
+            value => value.is_of_the_answer(),
+        })
     }
 
     /// Whether nothing comes after this word of a condition.

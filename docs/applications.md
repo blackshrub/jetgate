@@ -422,6 +422,8 @@ The same applies to the files of `app-certificate`.
 - **Health checks:** a group that receives requests only over HTTPS is checked over HTTPS.
 - **Errors:** if the TLS connection fails, the next server in the group receives the request. If no server is left, the client receives the
   status 502, and the log states the reason.
+- **Quantum computers:** the connection uses the same [key exchange](certificates.md#quantum-safe-encryption) as the ones to browsers, if the
+  application supports it.
 - **Protocol:** HTTP/1.1. With `h2://` in place of `https://` it is [HTTP/2](#applications-over-http2).
 
 ## Applications over HTTP/2
