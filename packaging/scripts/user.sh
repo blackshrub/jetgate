@@ -1,6 +1,8 @@
 #!/bin/sh
 # The user that everything runs as that has to do with visitors. It has no password and no shell.
 set -e
+# Debian says only here that the package was removed and comes back. deb-installed.sh starts the service then.
+if [ "$1" = install ] && [ -n "$2" ]; then : >/run/jetgate.returns; fi
 getent passwd jetgate >/dev/null 2>&1 && exit 0
 if command -v useradd >/dev/null 2>&1; then
   shell=/usr/sbin/nologin

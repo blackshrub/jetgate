@@ -1,19 +1,20 @@
 #!/bin/sh
-# Called with "configure" and the version before, which is empty at the first installation.
+# Called with "configure" and the version before, which is empty at the first installation, but not after "remove".
 set -e
 [ "$1" = configure ] || exit 0
-if [ -n "$2" ]; then
-  if /usr/bin/jetgate status /etc/jetgate >/dev/null 2>&1; then
-    [ ! -d /run/systemd/system ] || systemctl daemon-reload || true
-    # The new version takes over from the running one, and no request is lost. If it does not start, the running one goes on.
-    /usr/bin/jetgate restart /etc/jetgate || echo "The version before is still running. Correct what is named above, then run: jetgate restart" >&2
-    exit 0
+sh /usr/share/jetgate/take-over.sh || true
+if [ -z "$2" ] && getent group www-data >/dev/null && getent passwd jetgate >/dev/null; then
+  # Only this group may open the socket of PHP-FPM. Once is enough: whoever takes the user out of the group again has a reason.
+  if usermod --append --groups www-data jetgate; then
+    echo "The user jetgate is now in the group www-data, which may open the socket of PHP-FPM. It can also read the files that are" \
+      "open to this group only. To undo this: gpasswd --delete jetgate www-data"
   fi
 fi
-if [ -d /run/systemd/system ]; then
-  systemctl daemon-reload || true
-  if [ -z "$2" ]; then
-    deb-systemd-helper enable jetgate.service >/dev/null || true
+# At an update, a service that somebody has stopped stays stopped.
+if [ -z "$2" ] || [ -e /run/jetgate.returns ]; then
+  rm -f /run/jetgate.returns
+  if [ -d /run/systemd/system ]; then
+    if deb-systemd-helper --quiet was-enabled jetgate.service; then deb-systemd-helper enable jetgate.service >/dev/null || true; fi
     deb-systemd-invoke start jetgate.service || echo "jetgate has not started, for example because another server uses port 80: journalctl -u jetgate" >&2
   fi
 fi

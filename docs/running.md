@@ -34,6 +34,11 @@ A new version takes over while requests run, and none of them is lost. Install i
 jetgate restart
 ```
 
+The packages do this by themselves. After `apt upgrade`, `dnf upgrade`, `pacman -Syu` or `apk upgrade`, the new version takes over from
+every jetgate that was started from `/usr/bin/jetgate`, whatever its configuration is. If one of them cannot be restarted, the version before
+goes on, and the package shows its process, the reason and the command to type. A jetgate in a container is left alone, because the
+container has a program of its own.
+
 The new process starts beside the old one and receives all of its open ports. From then on it answers all new connections. The old process
 remains until its last client has received everything.
 
@@ -171,6 +176,10 @@ user jetgate
 ```
 
 This user should have no other purpose on the machine. jetgate reports at the start if the user has no access to a folder of a site.
+
+On Debian and Ubuntu, the first installation of the package adds the user to the group `www-data`, because only this group may open the
+socket of PHP-FPM. jetgate can then also read files that are open to this group only, for example a configuration with the password of a
+database. If your sites do not need this, type `gpasswd --delete jetgate www-data` and `jetgate restart`. No later update repeats it.
 
 This separation keeps clients away from files that are not intended for them. The threads share their memory, however. If no part of the
 server may have root permissions, add these lines to the systemd unit, and make this user the owner of the certificates and log files:
