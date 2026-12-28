@@ -57,7 +57,7 @@ fn wait(server: &Server, series: &str, wanted: f64) -> BTreeMap<String, f64> {
             return all;
         }
         let alike: Vec<_> = all.iter().filter(|(name, _)| name.split('{').next() == series.split('{').next()).collect();
-        assert!(start.elapsed() < Duration::from_secs(10), "{series} is not {wanted}: {alike:#?}");
+        assert!(start.elapsed() < PATIENCE, "{series} is not {wanted}: {alike:#?}");
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -511,7 +511,7 @@ fn helpers_are_not_bound_to_the_core_of_a_worker() {
     let start = Instant::now();
     let all = loop {
         let all = cores(server.number);
-        if all.contains_key("numbers") && all.contains_key("smallest") || start.elapsed() > Duration::from_secs(5) {
+        if all.contains_key("numbers") && all.contains_key("smallest") || start.elapsed() > PATIENCE {
             break all;
         }
         thread::sleep(Duration::from_millis(20));

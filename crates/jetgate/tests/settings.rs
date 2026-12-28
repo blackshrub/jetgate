@@ -59,7 +59,7 @@ fn files_come_as_browsers_want_them() {
     fs::write(server.folder.join("www/a.txt"), "new").unwrap();
     let start = Instant::now();
     while !ask(&server, "/a.txt", "").ends_with("\r\n\r\nnew") {
-        assert!(start.elapsed() < Duration::from_secs(5), "the old file is still shown");
+        assert!(start.elapsed() < PATIENCE, "the old file is still shown");
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -210,12 +210,13 @@ fn limits_hold() {
     assert_eq!((count("/key/x", "X-Key: a\r\n"), count("/key/x", "X-Key: b\r\n"), count("/key/x", "")), (2, 2, 6));
     assert_eq!(count("/none/x", ""), 6);
     let mut long = server.connect();
-    long.write_all(request("/one/slow/400", "Connection: close\r\n").as_bytes()).unwrap();
-    thread::sleep(Duration::from_millis(100));
+    long.write_all(request("/one/held/long", "Connection: close\r\n").as_bytes()).unwrap();
+    application.wait_for("/held/long");
     has(&ask(&server, "/one/bytes/1", ""), &["503 "]);
+    application.let_go("/held/long");
     let mut answer = String::new();
     long.read_to_string(&mut answer).unwrap();
-    has(&answer, &["200 ", "slow"]);
+    has(&answer, &["200 ", "held"]);
     has(&ask(&server, "/one/bytes/1", ""), &["200 "]);
 }
 
@@ -256,7 +257,7 @@ fn only_bad_ends_count() {
     // Hanging up before the answer does not save the only try.
     let mut client = server.connect();
     client.write_all(request("/left/slow/400", "Content-Length: 0\r\n").replacen("GET", "POST", 1).as_bytes()).unwrap();
-    thread::sleep(Duration::from_millis(100));
+    application.wait_for("/slow/400");
     drop(client);
     thread::sleep(Duration::from_millis(100));
     assert_eq!(one("/left/bytes/1"), "429");
@@ -606,29 +607,29 @@ fn only_those_who_may_get_in() {
 #[test]
 fn nobody_may_take_forever() {
     let application = Application::start();
-    let lines = format!(
-        "timeout head 300ms\ntimeout idle 400ms\ntimeout body 300ms\napp http://{}\ntimeout answer 300ms\nupload 10B
-        /patient/* {{ app http://{0}/; timeout answer 5s }}",
-        application.address
-    );
-    let server = site(&lines);
-    let until_closed = |raw: &str| {
+    // Only one time is short in each case, so a busy machine cannot make another one run out.
+    let until_closed = |line: &str, raw: &str| {
+        let server = site(&format!("{line}\napp http://{}", application.address));
         let start = Instant::now();
         let answer = server.send(raw);
         (parts_or_none(&answer), start.elapsed())
     };
-    let (answer, time) = until_closed("GET / HTTP/1.1\r\nHost: exam");
-    assert!(
-        matches!(answer, None | Some(408)) && time > Duration::from_millis(250) && time < Duration::from_secs(3),
-        "{answer:?} {time:?}"
-    );
-    let (answer, time) = until_closed(&request("/bytes/5", ""));
-    assert!(answer == Some(200) && time > Duration::from_millis(350) && time < Duration::from_secs(3), "{answer:?} {time:?}");
-    let (answer, _) = until_closed("POST /echo HTTP/1.1\r\nHost: example.org\r\nContent-Length: 5\r\n\r\nab");
+    let (answer, time) = until_closed("timeout head 300ms", "GET / HTTP/1.1\r\nHost: exam");
+    assert!(matches!(answer, None | Some(408)) && time > Duration::from_millis(250) && time < PATIENCE, "{answer:?} {time:?}");
+    let (answer, time) = until_closed("timeout idle 400ms", &request("/bytes/5", ""));
+    assert!(answer == Some(200) && time > Duration::from_millis(350) && time < PATIENCE, "{answer:?} {time:?}");
+    let (answer, _) = until_closed("timeout body 300ms", "POST /echo HTTP/1.1\r\nHost: example.org\r\nContent-Length: 5\r\n\r\nab");
     assert_eq!(answer, Some(408));
+    let server =
+        site(&format!("app http://{0}\ntimeout answer 300ms\n/patient/* {{ app http://{0}/; timeout answer 1m }}", application.address));
     has(&ask(&server, "/slow/1000", ""), &["504 "]);
     has(&ask(&server, "/patient/slow/600", ""), &["200 ", "slow"]);
-    // What is too much is said before it is read, or as soon as it shows.
+}
+
+#[test]
+fn what_is_too_much_is_said_before_it_is_read_or_as_soon_as_it_shows() {
+    let application = Application::start();
+    let server = site(&format!("timeout body 1s\ntimeout idle 1s\napp http://{}\nupload 10B", application.address));
     has(&String::from_utf8_lossy(&server.send("POST /echo HTTP/1.1\r\nHost: example.org\r\nContent-Length: 11\r\n\r\n")), &["413 "]);
     let chunks = "POST /echo HTTP/1.1\r\nHost: example.org\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n12345678\r\n8\r\n12345678\r\n0\r\n\r\n";
     has(&String::from_utf8_lossy(&server.send(chunks)), &["413 "]);

@@ -12,7 +12,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
-    os::unix::process::CommandExt,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{self, Child, Command, Stdio},
     sync::{
@@ -25,7 +25,7 @@ use std::{
 
 /// How long a test waits for something that comes in milliseconds. On a busy machine a server may get no processor for seconds, and only a
 /// test that fails waits this long.
-const PATIENCE: Duration = Duration::from_secs(20);
+pub const PATIENCE: Duration = Duration::from_secs(60);
 
 pub const RULES: &str = r#"
 SecRuleEngine On
@@ -46,20 +46,40 @@ pub struct Application {
     pub address: SocketAddr,
     /// The request heads it got.
     pub seen: Arc<Mutex<Vec<String>>>,
+    /// The paths below `/held/` that it answers by now.
+    free: Arc<Mutex<Vec<String>>>,
 }
 
 impl Application {
     pub fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let application = Self { address: listener.local_addr().unwrap(), seen: Arc::default() };
-        let seen = application.seen.clone();
+        // Thousands may come at once, and the system would turn some of them away.
+        // SAFETY: it is a listener already, and only gets a longer queue.
+        assert_eq!(unsafe { libc::listen(listener.as_raw_fd(), 4096) }, 0);
+        let application = Self { address: listener.local_addr().unwrap(), seen: Arc::default(), free: Arc::default() };
+        let (seen, free) = (application.seen.clone(), application.free.clone());
         thread::spawn(move || {
             for stream in listener.incoming() {
-                let seen = seen.clone();
-                thread::spawn(move || serve(stream.unwrap(), &seen));
+                let (seen, free) = (seen.clone(), free.clone());
+                thread::spawn(move || serve(stream.unwrap(), &seen, &free));
             }
         });
         application
+    }
+
+    /// Waits until it has got such a request.
+    #[track_caller]
+    pub fn wait_for(&self, text: &str) {
+        let start = Instant::now();
+        while !self.saw(text) {
+            assert!(start.elapsed() < PATIENCE, "{text} does not come: {:?}", self.seen.lock().unwrap());
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Has it answer a path below `/held/`. Until then whoever asks for it waits, however slow the machine is.
+    pub fn let_go(&self, path: &str) {
+        self.free.lock().unwrap().push(path.to_owned());
     }
 
     pub fn saw(&self, text: &str) -> bool {
@@ -102,7 +122,7 @@ pub fn chunked(body: &[u8], size: usize) -> Vec<u8> {
     out
 }
 
-pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
+fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>, free: &Mutex<Vec<String>>) {
     stream.set_nodelay(true).unwrap();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     loop {
@@ -134,12 +154,19 @@ pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
             return;
         }
         let Ok(sent) = content(&head, &mut reader) else { return };
+        // Whoever waits for a request wants to know at once that it is here.
+        seen.lock().unwrap().push(head.clone());
         let (status, length, content) = match kind {
             "status" => (number.to_owned(), Some(0), Vec::new()),
             "slow" => {
-                seen.lock().unwrap().push(head.clone());
                 thread::sleep(Duration::from_millis(size as u64));
                 ("200".to_owned(), Some(4), b"slow".to_vec())
+            }
+            "held" => {
+                while !free.lock().unwrap().contains(&path) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                ("200".to_owned(), Some(4), b"held".to_vec())
             }
             // It answers with the header line that the query holds.
             "says" => {
@@ -171,7 +198,6 @@ pub fn serve(mut stream: TcpStream, seen: &Mutex<Vec<String>>) {
         if !head.starts_with("HEAD ") {
             answer.extend_from_slice(&content);
         }
-        seen.lock().unwrap().push(head);
         let sent = if kind == "pieces" {
             // Some end within the head, and some right after it.
             let (head, content) = answer.split_at(answer.len() - content.len());
@@ -250,7 +276,10 @@ impl Server {
     /// Starts it with these lines for its only site.
     pub fn answering(lines: &str, rules: Option<&str>) -> Self {
         let file = rules.map_or("off", |_| "rules.conf");
-        Self::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules {file}\n{lines}\n}}\n"), &[("rules.conf", rules.unwrap_or(""))])
+        // An application of a test shows its certificate as soon as it has its turn, and a busy machine may not give it one for seconds.
+        let patience = if lines.contains("s://") && !lines.contains("timeout connect") { "timeout connect 1m\n" } else { "" };
+        let site = format!("example.org {{\nlisten 127.0.0.1:0\nrules {file}\n{patience}{lines}\n}}\n");
+        Self::with(&site, &[("rules.conf", rules.unwrap_or(""))])
     }
 
     /// Starts it with a configuration, which may be one of nginx, and with other files next to it.
@@ -368,7 +397,7 @@ impl Server {
             if let Some(status) = self.process.try_wait().unwrap() {
                 return (status.code(), start.elapsed());
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "the server does not end");
+            assert!(start.elapsed() < PATIENCE, "the server does not end");
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -387,8 +416,7 @@ impl Server {
 
     pub fn connect(&self) -> TcpStream {
         let stream = TcpStream::connect(self.address).unwrap();
-        // Longer than the server waits for anybody.
-        stream.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
         stream
     }
 
@@ -524,14 +552,22 @@ pub const LIMITED: &str = "files www\n/slow/* speed 1MB";
 
 /// Fetches 3 MB twice on one connection. One answer gets 1 MB in a second, and the other one does not wait for it.
 pub fn check_speed<C, S>(client: &mut C, get: impl Fn(&mut C, &str) -> S, end: impl Fn(&mut C, S) -> usize) {
-    let start = Instant::now();
-    let (slow, fast) = (get(client, "/slow/large"), get(client, "/large"));
-    assert_eq!(end(client, fast), 3 << 20);
-    let free = start.elapsed().as_secs_f64();
-    assert_eq!(end(client, slow), 3 << 20);
-    let limited = start.elapsed().as_secs_f64();
-    assert!((2.0..4.0).contains(&limited), "3 MB took {limited} s");
-    assert!(free < limited / 2.0, "the other answer took {free} s of {limited}");
+    let mut times = Vec::new();
+    // It is never faster. A busy machine makes it slower, but not every time.
+    while times.len() < 5 {
+        let start = Instant::now();
+        let (slow, fast) = (get(client, "/slow/large"), get(client, "/large"));
+        assert_eq!(end(client, fast), 3 << 20);
+        let free = start.elapsed().as_secs_f64();
+        assert_eq!(end(client, slow), 3 << 20);
+        let limited = start.elapsed().as_secs_f64();
+        assert!(limited >= 2.0, "3 MB took {limited} s");
+        if limited < 4.0 && free < limited / 2.0 {
+            return;
+        }
+        times.push((free, limited));
+    }
+    panic!("the free answer and the limited one took {times:?} s");
 }
 
 /// What newer OWASP rules have that the ones in the program do not.

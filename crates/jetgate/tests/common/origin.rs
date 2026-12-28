@@ -84,7 +84,7 @@ impl Notes {
     pub fn wait(&self, text: &str) {
         let start = Instant::now();
         while !self.has(text) {
-            assert!(start.elapsed() < Duration::from_secs(12), "no {text:?} in {:?}", self.0.lock().unwrap());
+            assert!(start.elapsed() < super::PATIENCE, "no {text:?} in {:?}", self.0.lock().unwrap());
             thread::sleep(Duration::from_millis(5));
         }
     }

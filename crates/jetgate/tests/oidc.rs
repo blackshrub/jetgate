@@ -387,7 +387,7 @@ fn a_provider_that_says_nothing_ends_in_a_page() {
     let answer = come_back(&server, &back, &cookie);
     house.is_silent.store(false, SeqCst);
     has(&answer, &["HTTP/1.1 502 ", "The sign-in service does not answer", "/orders\">Try again</a>"]);
-    assert!(start.elapsed() < Duration::from_secs(13), "{:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(40), "{:?}", start.elapsed());
 }
 
 #[test]

@@ -190,6 +190,8 @@ impl Keeper {
                 // Whoever has waited for the restart, and asks the new server next, finds these requests counted there.
                 self.tell_busy();
                 calls.into_iter().for_each(|call| call.answer(&Ok(news.clone())));
+                // The one that was next until now may have ended before this came.
+                self.bury();
             }
             ("reopen", _) => _ = self.reopen(),
             ("pause" | "resume", _) => self.follow_pause(rest, word == "pause"),

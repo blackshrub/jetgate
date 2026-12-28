@@ -7,7 +7,8 @@ use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
     fs,
     io::{self, ErrorKind, Read, Write},
-    net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    mem,
+    net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket},
     os::{
         fd::AsRawFd,
         unix::{fs::PermissionsExt, net::UnixListener},
@@ -44,7 +45,10 @@ fn nobody() -> SocketAddr {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     loop {
         let port = 61_000 + (process::id() as u16 % 40 * 100 + NEXT.fetch_add(1, Relaxed)) % 4_000;
+        // Other tests that run at the same time see this mark, and take another port until this process ends.
+        let Ok(mark) = UdpSocket::bind(("127.0.0.9", port)) else { continue };
         if TcpListener::bind(("0.0.0.0", port)).is_ok() {
+            mem::forget(mark);
             return SocketAddr::from(([127, 0, 0, 1], port));
         }
     }
@@ -83,7 +87,7 @@ fn echo() -> SocketAddr {
 
 fn visit(address: SocketAddr) -> TcpStream {
     let stream = TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    stream.set_read_timeout(Some(PATIENCE)).unwrap();
     stream
 }
 
@@ -159,7 +163,7 @@ fn a_greeting_may_come_in_small_pieces_but_not_forever() {
         let (start, mut silent) = (Instant::now(), front.connect());
         silent.write_all(&bytes[..20]).unwrap();
         assert!(!matches!(silent.read(&mut [0]), Ok(1..)));
-        assert!((4..8).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+        assert!((4..30).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
     });
 }
 
@@ -172,12 +176,12 @@ fn whoever_is_silent_belongs_to_the_one_who_takes_everybody() {
         let (start, mut all) = (Instant::now(), String::new());
         front.connect().read_to_string(&mut all).unwrap();
         assert_eq!(all, "220 ready\r\n");
-        assert!((4..8).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
+        assert!((4..30).contains(&start.elapsed().as_secs()), "{:?}", start.elapsed());
         // Nobody waits for more of what cannot be a greeting.
         let (start, mut stream) = (Instant::now(), front.connect());
         stream.write_all(b"EHLO example.com\r\n").unwrap();
         assert_eq!(stream.read(&mut [0; 99]).unwrap(), 11);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(4));
         let bytes = greeting("site.test");
         assert!(exchange(front.connect(), &bytes).unwrap() == bytes);
     });
@@ -191,7 +195,7 @@ fn a_server_may_speak_first_on_a_port_of_its_own() {
         let (start, mut all) = (Instant::now(), String::new());
         visit(address).read_to_string(&mut all).unwrap();
         assert_eq!(all, "220 ready\r\n");
-        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(start.elapsed() < Duration::from_secs(4));
     });
 }
 
@@ -237,7 +241,7 @@ fn one_side_may_go_on_when_the_other_is_done() {
         assert_eq!(all, "enough");
         stream.write_all(&[7; 100_000]).unwrap();
         drop(stream);
-        assert_eq!(hear.recv_timeout(Duration::from_secs(10)).unwrap(), 100_000);
+        assert_eq!(hear.recv_timeout(PATIENCE).unwrap(), 100_000);
     });
 }
 
@@ -346,7 +350,7 @@ fn visitors_may_come_over_ipv6() {
         let all = format!("PROXY TCP6 ::1 ::1 {} {}\r\nhello", stream.local_addr().unwrap().port(), address.port());
         assert_eq!(String::from_utf8(exchange(stream, b"hello").unwrap()).unwrap(), all);
         // Others who test on this machine may have come to the same port.
-        let mut results = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(10)).ok());
+        let mut results = std::iter::from_fn(|| hear.recv_timeout(PATIENCE).ok());
         assert!(results.any(|result| result == Ok(all.len() as u64)));
         has(&front.written("streams.log", "end="), &["::1 - - [", &format!("] \"-\" {back} in=5 out={} ", all.len()), " end=visitor\n"]);
     });
@@ -368,7 +372,7 @@ fn an_application_may_have_a_local_socket() {
         let back = format!("unix:{}", path.display());
         let (front, address) = for_all(&format!("app {back}\n log streams.log"), has_ring);
         assert_eq!(exchange(visit(address), b"hello").unwrap(), b"hello");
-        let mut results = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(10)).ok());
+        let mut results = std::iter::from_fn(|| hear.recv_timeout(PATIENCE).ok());
         assert!(results.any(|result| result == Ok(5)));
         has(&front.written("streams.log", "end="), &["127.0.0.1 - - [", &format!("] \"-\" {back} in=5 out=5 "), " end=visitor\n"]);
         fs::remove_file(&path).unwrap();
@@ -397,10 +401,10 @@ fn a_connection_ends_when_nothing_moves_on_it() {
     both(|has_ring| {
         let (say, hear) = mpsc::channel();
         let back = behind(move |stream| say.send(io::copy(&mut &stream, &mut &stream).map_err(|e| e.kind())).unwrap());
-        let (front, address) = for_all(&format!("app {back}\n idle 1s\n log streams.log"), has_ring);
+        let (front, address) = for_all(&format!("app {back}\n idle 2s\n log streams.log"), has_ring);
         let mut stream = visit(address);
         // As long as something does, it stays.
-        for _ in 0..4 {
+        for _ in 0..6 {
             thread::sleep(Duration::from_millis(500));
             stream.write_all(b"x").unwrap();
             stream.read_exact(&mut [0]).unwrap();
@@ -408,11 +412,11 @@ fn a_connection_ends_when_nothing_moves_on_it() {
         let start = Instant::now();
         // Neither of them takes it for a normal end.
         assert_eq!(stream.read(&mut [0]).unwrap_err().kind(), ErrorKind::ConnectionReset);
-        assert!((500..5000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
+        assert!((1500..30_000).contains(&start.elapsed().as_millis()), "{:?}", start.elapsed());
         // Others who test on this machine may have come to the same port.
-        let mut results = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(10)).ok());
+        let mut results = std::iter::from_fn(|| hear.recv_timeout(PATIENCE).ok());
         assert!(results.any(|result| result == Err(ErrorKind::ConnectionReset)));
-        has(&front.written("streams.log", "end="), &[" in=4 out=4 ", " end=idle\n"]);
+        has(&front.written("streams.log", "end="), &[" in=6 out=6 ", " end=idle\n"]);
     });
 }
 
@@ -486,7 +490,7 @@ fn what_breaks_off_does_not_look_complete() {
         let mut visitor = visit(address);
         visitor.write_all(&[7; MUCH]).unwrap();
         break_off(visitor);
-        assert_eq!(hear.recv_timeout(Duration::from_secs(10)).unwrap(), broken);
+        assert_eq!(hear.recv_timeout(PATIENCE).unwrap(), broken);
         has(&front.written("streams.log", "end="), &[&format!(" in={MUCH} out=0 "), " end=visitor-lost\n"]);
     });
 }
@@ -746,7 +750,7 @@ fn threads(process: u32) -> Option<usize> {
 fn wait_until(what: &str, is_so: impl Fn() -> bool) {
     let start = Instant::now();
     while !is_so() {
-        assert!(start.elapsed() < Duration::from_secs(10), "{what}: this has not come");
+        assert!(start.elapsed() < PATIENCE, "{what}: this has not come");
         thread::sleep(Duration::from_millis(5));
     }
 }

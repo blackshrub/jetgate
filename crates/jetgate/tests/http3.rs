@@ -18,7 +18,7 @@ use rustls::{
 use std::{
     collections::HashMap,
     io::{BufReader, ErrorKind, Write},
-    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    net::{SocketAddr, TcpStream, UdpSocket},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -168,7 +168,7 @@ impl Client {
         let start = Instant::now();
         while !is_enough(self) {
             assert!(self.left.is_none(), "the connection ended: {:?}", self.left);
-            assert!(start.elapsed() < Duration::from_secs(10), "nothing comes any more: {:?}", self.answers);
+            assert!(start.elapsed() < PATIENCE, "nothing comes any more: {:?}", self.answers);
             self.step();
         }
     }
@@ -178,7 +178,7 @@ impl Client {
     fn end(&mut self) {
         let start = Instant::now();
         while self.left.is_none() {
-            assert!(start.elapsed() < Duration::from_secs(10), "the connection stays");
+            assert!(start.elapsed() < PATIENCE, "the connection stays");
             self.step();
         }
         // H3_NO_ERROR
@@ -219,7 +219,7 @@ impl Client {
                 Err(WriteError::Stopped(_)) => return,
                 Err(e) => panic!("{e}"),
             }
-            assert!(start.elapsed() < Duration::from_secs(10), "the server takes no more");
+            assert!(start.elapsed() < PATIENCE, "the server takes no more");
         }
         if is_last {
             self.quic.send_stream(stream).finish().unwrap();
@@ -413,20 +413,16 @@ fn rules_and_limits_hold() {
         client.data(stream, b"q=attack", true);
         assert_eq!(client.answer(stream).status(), "403");
         // Somebody who does not want the answer any more, and somebody who leaves.
-        let slow = client.get("/slow/700");
+        let held = client.get("/held/one");
         let other = client.get("/slow/100");
-        while !application.saw("/slow/700") {
-            client.step();
-        }
-        let _ = client.quic.recv_stream(slow).stop(VarInt::from_u32(0x10c));
-        client.quic.send_stream(slow).reset(VarInt::from_u32(0x10c)).unwrap_or_default();
+        client.until(|_| application.saw("/held/one"));
+        let _ = client.quic.recv_stream(held).stop(VarInt::from_u32(0x10c));
+        client.quic.send_stream(held).reset(VarInt::from_u32(0x10c)).unwrap_or_default();
         assert_eq!(client.answer(other).body, b"slow");
-        client.get("/slow/600");
-        while !application.saw("/slow/600") {
-            client.step();
-        }
+        client.get("/held/two");
+        client.until(|_| application.saw("/held/two"));
         drop(client);
-        for path in ["/slow/700", "/slow/600"] {
+        for path in ["/held/one", "/held/two"] {
             has(&server.written("access.log", path), &[&format!("\"GET {path} HTTP/3.0\" 499 ")]);
         }
         application.seen.lock().unwrap().clear();
@@ -552,9 +548,9 @@ fn browsers_hear_that_there_is_http3() {
 
 #[test]
 fn without_the_port_there_is_no_http3() {
-    let taken: Vec<_> = (0..20).map(|_| socket()).collect();
-    let is_free = |address: &SocketAddr| TcpListener::bind(address).is_ok();
-    let address = taken.iter().map(|socket| socket.local_addr().unwrap()).find(is_free).unwrap();
+    // Nobody else uses this address, so that the port is free for TCP and stays so.
+    let taken = UdpSocket::bind("127.0.0.5:0").unwrap();
+    let address = taken.local_addr().unwrap();
     let config = format!("site.test {{\n listen {address} tls\n rules off\n certificate a.pem a.key\n respond 200\n}}\n");
     let server = Server::with(&config, &certificates());
     let port = address.port();
@@ -572,7 +568,7 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
     let app = application.address;
     let site = |more: &str, word: &str| {
         format!(
-            "site.test {{\nlisten 127.0.0.1:0 tls\nrules off\ncertificate a.pem a.key\n{more}\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n}}\n"
+            "site.test {{\nlisten 127.0.0.1:0 tls\nrules off\ncertificate a.pem a.key\n{more}\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n/held/* {{\napp {app}\n}}\n}}\n"
         )
     };
     for has_ring in [true, false] {
@@ -606,11 +602,12 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
         assert_eq!((client.text("/"), idle.text("/")), ("four".to_owned(), "four".to_owned()));
 
         // At the end of the server, whoever has asked for something gets it.
-        let slow = client.get("/slow/500");
-        client.step();
+        let held = client.get(&format!("/held/end-{has_ring}"));
+        client.until(|_| application.saw(&format!("GET /held/end-{has_ring} ")));
         server.signal(libc::SIGQUIT);
         idle.end();
-        assert_eq!(client.answer(slow).body, b"slow");
+        application.let_go(&format!("/held/end-{has_ring}"));
+        assert_eq!(client.answer(held).body, b"held");
         client.end();
         assert_eq!(server.ended().0, Some(0));
     }
@@ -679,7 +676,7 @@ fn uploads_go_on_while_other_servers_take_over() {
         let stream = lost.get("/");
         while lost.left.is_none() {
             lost.step();
-            assert!(start.elapsed() < Duration::from_secs(3), "{:?}", lost.answers[&stream]);
+            assert!(start.elapsed() < Duration::from_secs(20), "{:?}", lost.answers[&stream]);
         }
         assert!(matches!(lost.left, Some(ConnectionError::Reset)), "{:?}", lost.left);
         let _ = first;
@@ -735,10 +732,15 @@ fn another_number_of_workers_harms_nobody() {
             has(&said, &["HTTP/1.1 200", "fine"]);
         }
         assert!(told(&server, "site.test", &["site.test"])[0].is_some());
+        // A client gives up a connection on which nobody has said anything for half a minute.
+        for (client, stream) in &mut waiting {
+            client.write(*stream, &frame(DATA as u8, b"more "), false);
+            client.step();
+        }
     }
     for (client, stream) in &mut waiting {
         client.write(*stream, &frame(DATA as u8, b"last"), true);
-        assert_eq!(client.answer(*stream).body, b"first last");
+        assert_eq!(client.answer(*stream).body, b"first more more more last");
     }
 }
 
@@ -804,7 +806,7 @@ fn others_are_asked_and_get_copies_over_http3_too() {
     assert_eq!((answer.status(), answer.field("set-cookie"), &answer.body[..]), ("200", "fresh=1", &b"/a"[..]));
     let start = Instant::now();
     while second.count("/a") < 1 {
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < PATIENCE);
         thread::sleep(Duration::from_millis(2));
     }
     for head in house.asked("/a").iter().chain(&second.asked("/a")) {
@@ -970,7 +972,8 @@ fn a_call_over_http3_may_be_silent() {
     let said = client.answer(call);
     assert!(said.field("grpc-status") == "0" && said.body == b"still here", "{said:?}");
     let start = Instant::now();
-    while client.left.is_none() && start.elapsed() < Duration::from_secs(5) {
+    // Where answers are slow, a client waits for three of its own time limits instead (RFC 9000, 10.1).
+    while client.left.is_none() && start.elapsed() < PATIENCE {
         client.step();
     }
     assert!(client.left.is_some());

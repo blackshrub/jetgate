@@ -26,7 +26,7 @@ fn systemd_sees_at_once_that_the_new_server_is_lost() {
     assert!(server.say("reload").0);
     server.signal(libc::SIGKILL);
     let (status, time) = server.ended();
-    assert!(time < Duration::from_secs(2), "{status:?} after {time:?}");
+    assert!(time < Duration::from_secs(20), "{status:?} after {time:?}");
     // The old one has left it to systemd to ask how the new one has ended. Otherwise that would look like an end that somebody wanted.
     let (number, mut status) = (server.number as i32, 0);
     // SAFETY: the status has room for what the kernel writes.

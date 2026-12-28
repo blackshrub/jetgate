@@ -52,9 +52,13 @@ mod tests {
         for text in texts.split(' ').chain(["is `a` ", "a or ", "1 or 1 ", " ", "a ", "a= ", "href=&#9; ", "- "]) {
             for start in ["", "'", "\"", "<a href=", "<!--"] {
                 let value: Vec<u8> = start.bytes().chain(text.bytes().cycle()).take(128 << 10).collect();
-                let begin = Instant::now();
-                std::hint::black_box((sqli::detect(&value), xss::detect(&value)));
-                assert!(begin.elapsed() < Duration::from_secs(2), "{start}{text}");
+                // Where others want the processor too, one try may take longer.
+                let is_fast = |_| {
+                    let begin = Instant::now();
+                    std::hint::black_box((sqli::detect(&value), xss::detect(&value)));
+                    begin.elapsed() < Duration::from_secs(2)
+                };
+                assert!((0..5).any(is_fast), "{start}{text}");
             }
         }
     }

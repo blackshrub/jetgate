@@ -123,7 +123,7 @@ fn links_are_followed_where_they_may_be() {
     let closed = || (403, String::new());
     let start = Instant::now();
     while ask("all", "/a.txt") != good("a") {
-        assert!(start.elapsed() < Duration::from_secs(5), "the folder is not there");
+        assert!(start.elapsed() < PATIENCE, "the folder is not there");
         thread::sleep(Duration::from_millis(20));
     }
     for (path, text) in [("/near.txt", "a"), ("/far.txt", "out"), ("/other/", "page"), ("/folder/", "page"), ("/b.txt", "small")] {

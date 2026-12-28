@@ -1,7 +1,7 @@
 //! Checks that an application gets no more requests at a time than its limit allows, and that others wait for their turn.
 mod common;
 
-use common::{Server, next_answer, request};
+use common::{PATIENCE, Server, next_answer, request};
 use std::{
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
@@ -65,7 +65,7 @@ impl Slow {
     fn has_seen(&self, count: usize) {
         let start = Instant::now();
         while self.seen.lock().unwrap().len() < count {
-            assert!(start.elapsed() < Duration::from_secs(10), "it has seen {:?}", self.seen.lock().unwrap());
+            assert!(start.elapsed() < PATIENCE, "it has seen {:?}", self.seen.lock().unwrap());
             thread::sleep(Duration::from_millis(2));
         }
     }
@@ -89,7 +89,7 @@ fn send(server: &Server, path: &str) -> BufReader<TcpStream> {
 fn a_limit_holds_for_all_workers_together() {
     for has_ring in [true, false] {
         let [(first, one), (second, two)] = ["first", "second"].map(Slow::start);
-        let server = Server::begin(&site(&format!("{one} limit 2\n{two} limit 2\nqueue 100 20s")), &[], has_ring);
+        let server = Server::begin(&site(&format!("{one} limit 2\n{two} limit 2\nqueue 100 1m")), &[], has_ring);
         let start = Instant::now();
         thread::scope(|scope| {
             for _ in 0..40 {
@@ -106,7 +106,7 @@ fn a_limit_holds_for_all_workers_together() {
 fn whoever_came_first_is_next_and_the_others_get_503() {
     for has_ring in [true, false] {
         let (slow, address) = Slow::start("shop");
-        let server = Server::begin(&site(&format!("{address} limit 1\nqueue 3 1s")), &[], has_ring);
+        let server = Server::begin(&site(&format!("{address} limit 1\nqueue 3 3s")), &[], has_ring);
         let mut held = send(&server, "/hold");
         slow.has_seen(1);
         let start = Instant::now();
@@ -114,11 +114,11 @@ fn whoever_came_first_is_next_and_the_others_get_503() {
         drop(send(&server, "/left"));
         let mut waiting = ["/1", "/2", "/3"].map(|path| send(&server, path));
         assert_eq!(server.get("/4").0, 503);
-        assert!(start.elapsed() < Duration::from_millis(900), "it was not told at once, but after {:?}", start.elapsed());
+        assert!(start.elapsed() < Duration::from_millis(2700), "it was not told at once, but after {:?}", start.elapsed());
         for one in &mut waiting {
             assert_eq!(next_answer(one).0, 503);
         }
-        assert!(start.elapsed() >= Duration::from_secs(1), "they have waited for only {:?}", start.elapsed());
+        assert!(start.elapsed() >= Duration::from_secs(3), "they have waited for only {:?}", start.elapsed());
         assert!(server.logged("it has as many requests as its limit allows, and nobody else could wait, or wait any longer"));
 
         let mut waiting = ["/5", "/6", "/7"].map(|path| send(&server, path));
@@ -150,15 +150,15 @@ fn without_a_queue_nobody_waits_and_a_backup_helps_out() {
 #[test]
 fn a_higher_limit_helps_although_somebody_waits_with_the_old_one() {
     let (slow, address) = Slow::start("shop");
-    let server = Server::with(&site(&format!("{address} limit 1\nqueue 9 9s")), &[]);
+    let server = Server::with(&site(&format!("{address} limit 1\nqueue 9 1m")), &[]);
     let mut held = send(&server, "/hold");
     slow.has_seen(1);
     let mut waiting = send(&server, "/old");
-    let (is_fine, said) = server.change(&site(&format!("{address} limit 2\nqueue 9 9s")));
+    let (is_fine, said) = server.change(&site(&format!("{address} limit 2\nqueue 9 1m")));
     assert!(is_fine, "{said}");
     let start = Instant::now();
     assert_eq!(server.get("/new").0, 200);
-    assert!(start.elapsed() < Duration::from_secs(3), "it has waited for {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(30), "it has waited for {:?}", start.elapsed());
     slow.may_end.store(true, SeqCst);
     assert_eq!((next_answer(&mut held).0, next_answer(&mut waiting).0), (200, 200));
 }

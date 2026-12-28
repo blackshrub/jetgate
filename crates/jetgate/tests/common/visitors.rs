@@ -37,7 +37,7 @@ fn teach(ask: &mut Ask) {
             return;
         }
         assert_eq!(coding, "zstd", "{visitor}");
-        assert!(start.elapsed() < Duration::from_secs(50), "{visitor} visitors have come");
+        assert!(start.elapsed() < super::PATIENCE, "{visitor} visitors have come");
         if visitor > 24 {
             thread::sleep(Duration::from_millis(20));
         }

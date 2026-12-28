@@ -10,7 +10,7 @@ use std::{
         unix::net::{SocketAddr, UnixListener, UnixStream},
     },
     process,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The name is this, the number of the process, and where that number counts.
@@ -18,11 +18,17 @@ const NAME: &str = "jetgate/";
 /// How long the other side may take for a line.
 const PATIENCE: Duration = Duration::from_secs(5);
 
+/// How long a server may take to say which one it is. It may have to read a large configuration first.
+pub const LONG_ENOUGH: Duration = Duration::from_secs(10);
+
 /// The longest line, which may name a page.
 const LONGEST: u64 = 100_000;
 
 /// What a command says to find out which server this is.
 pub const WHO: &str = "who";
+
+/// What is known about a server that has said nothing in all this time.
+pub const SILENT: &str = "It does not answer.";
 
 /// Where the server hears commands.
 pub struct Control(UnixListener);
@@ -91,10 +97,8 @@ impl Call {
 pub struct Server {
     name: String,
     number: String,
-    /// It belongs to whoever asks, and not to somebody else.
-    pub is_own: bool,
-    /// What it says about its configuration.
-    pub path: String,
+    /// Where it has its configuration from, or why nobody knows.
+    pub path: Result<String, &'static str>,
 }
 
 impl Server {
@@ -109,46 +113,108 @@ impl Server {
         // A connection to it is in the list too.
         names.sort_unstable();
         names.dedup();
-        names.into_iter().filter_map(|name| Self::of(name[NAME.len()..].strip_suffix(&*ending)?)).collect()
+        Self::with(names.into_iter().filter_map(|name| name[NAME.len()..].strip_suffix(&*ending)), LONG_ENOUGH)
     }
 
     /// The one with this process, if it runs.
     pub fn of(number: &str) -> Option<Self> {
-        let mut new = Self { name: format!("{NAME}{number}{}", ending()), number: number.to_owned(), is_own: false, path: String::new() };
-        let (stream, is_own) = new.reach().ok()?;
-        let path = converse(stream, WHO).ok()?.unwrap_or_default();
-        (new.is_own, new.path) = (is_own, path.trim().to_owned());
-        Some(new)
+        Self::with([number].into_iter(), LONG_ENOUGH).pop()
+    }
+
+    /// Those with these processes, if they run. All of them are asked before the first answer is waited for: one that is busy holds up
+    /// nobody else, and one that hangs does so only for this long.
+    fn with<'a>(numbers: impl Iterator<Item = &'a str>, time: Duration) -> Vec<Self> {
+        let ask = |number: &str| {
+            let new = Self { name: format!("{NAME}{number}{}", ending()), number: number.to_owned(), path: Err(SILENT) };
+            let stream = new.reach().ok()?;
+            say(&stream, WHO).ok()?;
+            Some((new, stream))
+        };
+        let asked: Vec<_> = numbers.filter_map(ask).collect();
+        let until = Instant::now() + time;
+        let hear = |(server, stream)| {
+            let path = match hear(stream, Some(until)) {
+                Ok(answer) => answer.ok().filter(|path| !path.trim().is_empty()).ok_or("It belongs to somebody else."),
+                Err(e) if matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => Err(SILENT),
+                // It has ended meanwhile.
+                Err(_) => return None,
+            };
+            Some(Self { path: path.map(|path| path.trim().to_owned()), ..server })
+        };
+        asked.into_iter().filter_map(hear).collect()
     }
 
     pub fn number(&self) -> &str {
         &self.number
     }
 
-    /// A connection to it, and whether it belongs to whoever asks.
-    fn reach(&self) -> io::Result<(UnixStream, bool)> {
+    /// A connection to it.
+    fn reach(&self) -> io::Result<UnixStream> {
         let stream = UnixStream::connect_addr(&SocketAddr::from_abstract_name(&self.name)?)?;
-        let who = rights::other_end(&stream)?;
         // Anybody could take such a name, but nobody the number of another process.
-        if who.pid.to_string() != self.number {
+        if rights::other_end(&stream)?.pid.to_string() != self.number {
             return Err(io::ErrorKind::ConnectionRefused.into());
         }
-        Ok((stream, rights::is_own(who.uid)))
+        Ok(stream)
     }
 
     /// Has it do something, and waits until it is done.
     pub fn ask(&self, word: &str) -> io::Result<Result<String, String>> {
-        converse(self.reach()?.0, word)
+        let stream = self.reach()?;
+        say(&stream, word)?;
+        hear(stream, None)
     }
 }
 
-fn converse(mut stream: UnixStream, word: &str) -> io::Result<Result<String, String>> {
-    stream.write_all(format!("{word}\n").as_bytes())?;
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer)?;
+fn say(mut stream: &UnixStream, word: &str) -> io::Result<()> {
+    stream.write_all(format!("{word}\n").as_bytes())
+}
+
+/// What it answers until it closes the connection. With such a time, this is a short answer, and later only what is there already counts.
+fn hear(mut stream: UnixStream, until: Option<Instant>) -> io::Result<Result<String, String>> {
+    let (mut answer, mut part) = (Vec::new(), [0; 4096]);
+    loop {
+        if let Some(until) = until {
+            let left = until.saturating_duration_since(Instant::now());
+            stream.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+            if answer.len() as u64 > LONGEST {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+        }
+        match stream.read(&mut part) {
+            Ok(0) => break,
+            Ok(length) => answer.extend_from_slice(&part[..length]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     let answer = String::from_utf8_lossy(&answer);
     let (word, text) = answer.split_once('\n').ok_or(io::ErrorKind::UnexpectedEof)?;
     // It goes to a terminal, and anybody could wait behind such a name.
     let text = text.chars().filter(|&c| c == '\n' || !c.is_control()).collect();
     Ok(if word == "yes" { Ok(text) } else { Err(text) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn a_server_that_hangs_is_waited_for_only_for_a_while() {
+        let (control, number) = (Control::open().unwrap(), process::id().to_string());
+        let ask = |milliseconds| Server::with([&*number].into_iter(), Duration::from_millis(milliseconds)).pop().map(|server| server.path);
+        assert_eq!(ask(50), Some(Err(SILENT)));
+        let path = thread::scope(|scope| {
+            let asked = scope.spawn(|| ask(60_000));
+            while !asked.is_finished() {
+                control.next().into_iter().for_each(|call| call.answer(&Ok("/etc/jetgate/jetgate.conf\n".to_owned())));
+                thread::sleep(Duration::from_millis(1));
+            }
+            asked.join().unwrap()
+        });
+        assert_eq!(path, Some(Ok("/etc/jetgate/jetgate.conf".to_owned())));
+        drop(control);
+        assert_eq!(ask(50), None);
+    }
 }

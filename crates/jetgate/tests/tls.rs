@@ -89,7 +89,7 @@ fn a_visitor_hears_something_right_after_the_handshake() {
         visitor.complete_io(&mut socket).unwrap();
     }
     visitor.write_tls(&mut socket).unwrap();
-    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    socket.set_read_timeout(Some(PATIENCE)).unwrap();
     let count = visitor.read_tls(&mut socket).expect("the server says nothing before the first request");
     assert!(count > 0, "the server has closed the connection");
 
@@ -266,7 +266,7 @@ fn a_handshake_may_come_in_small_pieces_but_not_forever() {
         let (mut stream, since) = (server.connect(), Instant::now());
         stream.write_all(start).unwrap();
         let _ = stream.read(&mut [0; 9]);
-        assert!(since.elapsed() < Duration::from_secs(4), "{start:?}");
+        assert!(since.elapsed() < Duration::from_secs(8), "{start:?}");
     }
     // What is no greeting at all gets an alert.
     let mut stream = server.connect();

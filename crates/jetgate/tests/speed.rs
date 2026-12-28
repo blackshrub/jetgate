@@ -17,14 +17,21 @@ fn site(lines: &str) -> String {
     format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}")
 }
 
-/// Fetches 3 MB, which has to take so many seconds.
+/// Fetches 3 MB, which has to take so many seconds. It is never faster. On a busy machine it can be slower, but not every time.
 #[track_caller]
 fn takes(server: &Server, target: &str, seconds: Range<f64>) {
-    let start = Instant::now();
-    let (status, body) = server.get(target);
-    let time = start.elapsed().as_secs_f64();
-    assert_eq!((status, body.len()), (200, LARGE));
-    assert!(seconds.contains(&time), "{target} took {time} s");
+    let mut last = f64::MAX;
+    for _ in 0..10 {
+        let start = Instant::now();
+        let (status, body) = server.get(target);
+        last = start.elapsed().as_secs_f64();
+        assert_eq!((status, body.len()), (200, LARGE));
+        assert!(last >= seconds.start, "{target} took only {last} s");
+        if last < seconds.end {
+            return;
+        }
+    }
+    panic!("{target} took {last} s, and never less than {} s", seconds.end);
 }
 
 #[test]

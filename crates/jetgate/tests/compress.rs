@@ -480,6 +480,10 @@ fn files_get_smaller_too() {
 fn what_is_sent_again_gets_smaller() {
     // It has to be one that people have written. Made up ones have too little in common with those that Brotli is made for.
     let text = include_str!("../../../README.md").to_owned();
+    let (mut encoder, mut best) = (::compress::Encoder::new(::compress::Coding::Brotli, 11), Vec::new());
+    encoder.begin(Some(text.len() as u64));
+    encoder.add(text.as_bytes(), ::compress::Then::More, &mut best);
+    encoder.add(b"", ::compress::Then::Nothing, &mut best);
     let origin = application(text.clone());
     let files = [("www/index.html", &*text)];
     for has_ring in [true, false] {
@@ -496,15 +500,16 @@ fn what_is_sent_again_gets_smaller() {
                     assert!(steps.len() < 2 || step.1 < steps[steps.len() - 1].1, "{path} {number}: {step:?} after {steps:?}");
                     steps.push(step);
                 }
-                if number > 2 && steps.len() > 2 {
+                if steps[steps.len() - 1].1 == best.len() {
                     break;
                 }
                 // Each of the many workers would need more for itself.
                 assert!(number < 200, "{path}: {steps:?}");
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(if number < 100 { 20 } else { 500 }));
             }
             let codings: Vec<&str> = steps.iter().map(|(coding, _)| &**coding).collect();
-            assert_eq!(codings, ["zstd", "br", "br"], "{path}: {steps:?}");
+            // The best one is made by another thread, which may be quicker than the one for the good one.
+            assert!(matches!(*codings, ["zstd", "br"] | ["zstd", "br", "br"]), "{path}: {steps:?}, best {}", best.len());
         }
     }
 }
@@ -521,7 +526,7 @@ fn a_file_that_changes_is_made_again() {
         if seen.text == page(6000).as_bytes() {
             return;
         }
-        assert!(seen.text == page(5000).as_bytes() && start.elapsed() < Duration::from_secs(10));
+        assert!(seen.text == page(5000).as_bytes() && start.elapsed() < PATIENCE);
         thread::sleep(Duration::from_millis(20));
     }
 }
@@ -599,7 +604,7 @@ fn everybody_gets_an_answer_when_there_are_many() {
     is_open.store(true, Ordering::Relaxed);
     let start = Instant::now();
     while get(&server, "/", ALL).coding != "zstd" {
-        assert!(start.elapsed() < Duration::from_secs(10), "the encoders have not come back");
+        assert!(start.elapsed() < PATIENCE, "the encoders have not come back");
         thread::sleep(Duration::from_millis(20));
     }
     for _ in 0..300 {

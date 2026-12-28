@@ -78,7 +78,7 @@ fn talks_to_php() {
     let path = script.to_str().unwrap();
     let connect = || {
         let connection = UnixStream::connect(&socket).unwrap();
-        connection.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        connection.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         connection
     };
 

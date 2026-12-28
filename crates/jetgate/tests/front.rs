@@ -54,7 +54,7 @@ fn the_server_in_front_says_who_comes() {
         if lines == addresses {
             break;
         }
-        assert!(start.elapsed() < Duration::from_secs(5), "{lines:?}");
+        assert!(start.elapsed() < PATIENCE, "{lines:?}");
         thread::sleep(Duration::from_millis(20));
     }
 }

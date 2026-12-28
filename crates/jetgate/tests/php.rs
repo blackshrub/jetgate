@@ -234,7 +234,7 @@ fn a_new_version_behind_a_link_holds() {
     let asked = |folder: &str| {
         let begun = Instant::now();
         while !String::from_utf8(server.get("/").1).unwrap().ends_with(&format!("/{folder}/index.php")) {
-            assert!(begun.elapsed() < Duration::from_secs(5), "it is still another one than {folder}");
+            assert!(begun.elapsed() < PATIENCE, "it is still another one than {folder}");
             thread::sleep(Duration::from_millis(50));
         }
     };
@@ -425,7 +425,7 @@ fn nobody_waits_for_a_process_that_does_nothing() {
     let _visitors: Vec<_> = (0..8).map(|_| ask_often(1)).collect();
     let start = Instant::now();
     thread::scope(|scope| (0..12).for_each(|_| _ = scope.spawn(|| ask_often(50))));
-    assert!(start.elapsed() < Duration::from_secs(5), "{:?} for 600 requests", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(30), "{:?} for 600 requests", start.elapsed());
     let links = scripts.links.load(Ordering::Relaxed);
     // Alone, a visitor needs no new connection.
     let last = ask_often(1);

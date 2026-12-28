@@ -309,7 +309,7 @@ fn a_slow_visitor_learns_that_the_answer_is_over() {
     client.until(|client| client.answers[&small].body == b"hello");
     let large = client.get("/large");
     thread::sleep(Duration::from_millis(900));
-    client.stream.get_ref().set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    client.stream.get_ref().set_read_timeout(Some(PATIENCE)).unwrap();
     assert!(client.answer(large).body == body(LARGE));
     assert_eq!(client.answer(small).body, b"hello");
 }
@@ -390,21 +390,17 @@ fn rules_and_limits_hold() {
 fn a_client_can_change_its_mind() {
     let (application, server) = start(Some(RULES));
     let mut client = Client::new(&server);
-    let slow = client.get("/slow/700");
+    let held = client.get("/held/one");
     let other = client.get("/slow/100");
-    while !application.saw("/slow/700") {
-        thread::sleep(Duration::from_millis(5));
-    }
-    client.frame(RESET, 0, slow, &8u32.to_be_bytes());
+    application.wait_for("/held/one");
+    client.frame(RESET, 0, held, &8u32.to_be_bytes());
     assert_eq!(client.answer(other).body, b"slow");
-    has(&server.written("access.log", "/slow/700"), &["\"GET /slow/700 HTTP/2.0\" 499 "]);
+    has(&server.written("access.log", "/held/one"), &["\"GET /held/one HTTP/2.0\" 499 "]);
     // It also counts as such when the whole connection is gone.
-    client.get("/slow/600");
-    while !application.saw("/slow/600") {
-        thread::sleep(Duration::from_millis(5));
-    }
+    client.get("/held/two");
+    application.wait_for("/held/two");
     drop(client);
-    has(&server.written("access.log", "/slow/600"), &["\"GET /slow/600 HTTP/2.0\" 499 "]);
+    has(&server.written("access.log", "/held/two"), &["\"GET /held/two HTTP/2.0\" 499 "]);
 }
 
 #[test]
@@ -568,7 +564,9 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
     let application = Application::start();
     let app = application.address;
     let site = |doors: &str, word: &str| {
-        format!("example.org {{\n{doors}rules off\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n/upgrade {{\napp {app}\n}}\n}}\n")
+        format!(
+            "example.org {{\n{doors}rules off\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n/held/* {{\napp {app}\n}}\n/upgrade {{\napp {app}\n}}\n}}\n"
+        )
     };
     for has_ring in [true, false] {
         let door = "listen 127.0.0.1:0\n";
@@ -583,13 +581,14 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
         assert_eq!(client.left, None);
 
         // Its door is closed: it hears that it has to leave, and gets what it has asked for until then.
-        let slow = client.get("/slow/300");
-        client.until(|_| application.saw("GET /slow/300 "));
+        let held = client.get(&format!("/held/door-{has_ring}"));
+        application.wait_for(&format!("GET /held/door-{has_ring} "));
         assert!(server.change(&site(&format!("listen unix:{}\n", server.folder.join("door.sock").display()), "three")).0);
         client.until(|client| client.left.is_some());
         assert_eq!(client.left, Some(0));
-        assert!(!client.answers[&slow].is_over);
-        assert_eq!(client.answer(slow).body, b"slow");
+        assert!(!client.answers[&held].is_over);
+        application.let_go(&format!("/held/door-{has_ring}"));
+        assert_eq!(client.answer(held).body, b"held");
         while client.read() {}
 
         // The same at the end of the server, which waits for the answers.
@@ -597,13 +596,14 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
         assert!(is_done, "{said}");
         server.address = said.lines().find_map(|line| line.strip_prefix("listening on ")).unwrap().parse().unwrap();
         let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
-        let (slow, first) = (client.get("/slow/500"), idle.get("/"));
+        let (held, first) = (client.get(&format!("/held/end-{has_ring}")), idle.get("/"));
         assert_eq!(idle.answer(first).body, b"four");
-        thread::sleep(Duration::from_millis(100));
+        application.wait_for(&format!("GET /held/end-{has_ring} "));
         server.signal(libc::SIGQUIT);
         while idle.read() {}
         assert_eq!(idle.left, Some(0));
-        assert_eq!(client.answer(slow).body, b"slow");
+        application.let_go(&format!("/held/end-{has_ring}"));
+        assert_eq!(client.answer(held).body, b"held");
         while client.read() {}
         assert_eq!((client.left, server.ended().0), (Some(0), Some(0)));
     }
@@ -611,25 +611,24 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
 
 #[test]
 fn a_connection_ends_politely_when_another_server_takes_over() {
-    let application = Application::start();
-    let app = application.address;
-    let site = |word: &str| format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nrespond 200 {word}\n/slow/* {{\napp {app}\n}}\n}}\n");
     for has_ring in [true, false] {
+        let application = Application::start();
+        let app = application.address;
+        let site =
+            |word: &str| format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nrespond 200 {word}\n/held/* {{\napp {app}\n}}\n}}\n");
         let mut server = Server::begin(&site("one"), &[], has_ring);
         let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
         let first = idle.get("/");
         assert_eq!(idle.answer(first).body, b"one");
-        let slow = client.get("/slow/2500");
-        while !application.saw("GET /slow/2500 ") {
-            thread::sleep(Duration::from_millis(1));
-        }
-        application.seen.lock().unwrap().clear();
+        let held = client.get("/held/one");
+        application.wait_for("GET /held/one ");
         server.write(&site("two"));
         let (is_done, said) = server.restart();
         assert!(is_done, "{said}");
         client.until(|client| client.left.is_some());
-        assert!(!client.answers[&slow].is_over);
-        assert_eq!(client.answer(slow).body, b"slow");
+        assert!(!client.answers[&held].is_over);
+        application.let_go("/held/one");
+        assert_eq!(client.answer(held).body, b"held");
         while client.read() {}
         assert_eq!(client.left, Some(0));
         // Whoever waits for nothing has to leave as well.
@@ -691,7 +690,7 @@ fn others_are_asked_and_get_copies_over_http2_too() {
     }
     let start = Instant::now();
     while second.count("/a") < 2 {
-        assert!(start.elapsed() < Duration::from_secs(10));
+        assert!(start.elapsed() < PATIENCE);
         thread::sleep(Duration::from_millis(2));
     }
     for head in house.asked("/a").iter().chain(&second.asked("/a")) {

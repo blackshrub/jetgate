@@ -451,16 +451,18 @@ impl Keeper {
             _ if heard.is_passed_on && self.ending.as_ref().is_some_and(|ending| !ending.is_leaving) => {}
             libc::SIGQUIT => self.end(self.live.config.finish, false, &because),
             libc::SIGTERM | libc::SIGINT => self.end(Some(SOON), true, &because),
-            // As the first process of a container, or the first of several servers, this one gets those that nobody else has. How the next
-            // server has ended is asked for when its line ends.
-            libc::SIGCHLD => {
-                let heir = self.heir.as_ref().map(|heir| heir.number as i32);
-                for child in handover::children().into_iter().filter(|child| Some(*child) != heir) {
-                    // SAFETY: nobody wants to know how it has ended.
-                    unsafe { libc::waitpid(child, ptr::null_mut(), libc::WNOHANG) };
-                }
-            }
+            libc::SIGCHLD => self.bury(),
             _ => {}
+        }
+    }
+
+    /// Leaves nothing of the processes that have ended. As the first process of a container, or the first of several servers, this one gets
+    /// those that nobody else has. How the next server has ended is asked for when its line ends.
+    fn bury(&self) {
+        let heir = self.heir.as_ref().map(|heir| heir.number as i32);
+        for child in handover::children().into_iter().filter(|child| Some(*child) != heir) {
+            // SAFETY: nobody wants to know how it has ended.
+            unsafe { libc::waitpid(child, ptr::null_mut(), libc::WNOHANG) };
         }
     }
 

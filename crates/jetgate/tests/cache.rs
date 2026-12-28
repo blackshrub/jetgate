@@ -39,7 +39,7 @@ fn until(server: &Server, target: &str, wanted: &str) -> String {
         if how(&answer) == wanted {
             return answer;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "no {wanted}, only\n{answer}");
+        assert!(start.elapsed() < PATIENCE, "no {wanted}, only\n{answer}");
         thread::sleep(Duration::from_millis(5));
     }
 }

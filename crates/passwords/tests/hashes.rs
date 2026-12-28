@@ -155,18 +155,19 @@ fn a_line_that_lets_nobody_in_is_named() {
 fn an_unknown_name_takes_as_long_as_a_wrong_password() {
     let hash = HASHES.iter().find(|(_, hash)| hash.starts_with("$2a$06")).unwrap().1;
     let all = one(&format!("alice:{hash}"));
-    let time = |name: &[u8]| {
-        let once = |_| {
+    // The shortest of many tries, in turns, because others want the processor too.
+    let mut least = [Duration::MAX; 3];
+    for _ in 0..20 {
+        let tries = [(&b"alice"[..], &b"wrong"[..]), (b"mallory", b"wrong"), (b"alice", &[b'a'; 512])];
+        for (least, (name, password)) in least.iter_mut().zip(tries) {
             let start = Instant::now();
-            assert!(!all.check(name, b"wrong"));
-            start.elapsed()
-        };
-        (0..20).map(once).min().unwrap()
-    };
-    let (wrong, unknown) = (time(b"alice"), time(b"mallory"));
+            assert!(!all.check(name, password));
+            *least = start.elapsed().min(*least);
+        }
+    }
+    let [wrong, unknown, long] = least;
     assert!(unknown > wrong / 2 && unknown < wrong * 2 && wrong > Duration::from_micros(200), "{wrong:?} {unknown:?}");
-    let start = Instant::now();
-    assert!(!all.check(b"alice", &[b'a'; 512]) && start.elapsed() < wrong, "nobody has such a long password");
+    assert!(long < wrong, "nobody has such a long password");
 }
 
 #[test]

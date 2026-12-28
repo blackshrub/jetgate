@@ -47,7 +47,7 @@ fn alone(folder: &Path, commands: &str) -> Option<String> {
     let flag = ["-n", "-rn"].into_iter().find(works)?;
     let script = format!(
         "ip link set lo up\n\"$1\" \"$2\" 2> \"$2/log\" &\nserver=$!\n\
-         for n in $(seq 200); do curl -s -o /dev/null http://{HOME}/ && break; sleep 0.05; done\n{commands}\nkill $server\n"
+         for n in $(seq 1200); do curl -s -o /dev/null http://{HOME}/ && break; sleep 0.05; done\n{commands}\nkill $server\n"
     );
     let mut command = Command::new("unshare");
     command.args([flag, "bash", "-c", &script, "bash", env!("CARGO_BIN_EXE_jetgate")]).arg(folder);
@@ -66,7 +66,7 @@ fn the_site_is_there_before_its_certificate_and_a_stored_one_is_used_at_once() {
     fs::write(folder.join("jetgate.conf"), config).unwrap();
     let ask = |more: &str| {
         let resolve = format!("--resolve example.com:80:{HOME} --resolve example.com:443:{HOME}");
-        format!("curl -s -m 5 {resolve} -w ' %{{http_code}} %{{redirect_url}} %{{exitcode}}\\n' {more}\n")
+        format!("curl -s -m 60 {resolve} -w ' %{{http_code}} %{{redirect_url}} %{{exitcode}}\\n' {more}\n")
     };
     let commands = [
         ask("http://example.com/"),
@@ -130,7 +130,7 @@ fn a_proof_that_is_handed_on_reaches_the_other_program() {
     let names = ["example.com", "www.example.com"];
     let ask = |name: &str, more: &str| {
         let resolve = format!("--resolve {name}:80:{HOME} --resolve {name}:443:{HOME}");
-        format!("curl -s -m 5 {resolve} -w ' %{{http_code}} %{{redirect_url}}\\n' {more}\n")
+        format!("curl -s -m 60 {resolve} -w ' %{{http_code}} %{{redirect_url}}\\n' {more}\n")
     };
     let commands = names.map(|name| {
         let all = [format!("http://{name}{proof}"), format!("-o /dev/null http://{name}/a?b"), format!("-k https://{name}/")];
@@ -138,7 +138,7 @@ fn a_proof_that_is_handed_on_reaches_the_other_program() {
     });
     let Some(all) = alone(&folder, &commands.concat()) else { return eprintln!("skipped: no network of its own is allowed here") };
     let wanted = names.map(|name| format!("proof {proof} 200 \n 301 https://{name}/a?b\nhome 200 \n"));
-    assert_eq!(all, wanted.concat());
+    assert_eq!(all, wanted.concat(), "{}", fs::read_to_string(folder.join("log")).unwrap());
     fs::remove_dir_all(folder).unwrap();
 }
 
@@ -177,7 +177,7 @@ fn what_another_program_got_is_used_at_once_and_kept() {
             let connection = ClientConnection::new(client.clone(), ServerName::try_from(name.clone()).unwrap()).unwrap();
             assert_eq!(ask(&mut StreamOwned::new(connection, server.connect()), &name), (200, kind.into()));
             let live = state.join("certificates/live").join(&name);
-            let end = Instant::now() + Duration::from_secs(10);
+            let end = Instant::now() + PATIENCE;
             while !live.join("key.pem").exists() {
                 assert!(Instant::now() < end, "other programs do not find {name}");
                 thread::sleep(Duration::from_millis(20));
@@ -264,8 +264,15 @@ fn a_new_certificate_in_the_files_needs_no_reload() {
 
 #[test]
 fn a_certificate_with_fewer_names_is_better_than_one_that_has_ended() {
-    let end = Instant::now() + Duration::from_secs(12);
-    let (chain, key) = signed_for(&["site.test", "www.site.test", "gone.test"], -86_400, 10);
+    // It has to be good until the first questions have an answer, and nobody knows how busy the machine is.
+    assert!([10, 40].into_iter().any(replace_one_that_ends), "this machine is too busy to try it");
+}
+
+/// Tries it with a certificate that is good for so many seconds. False if that was not enough.
+fn replace_one_that_ends(seconds: i64) -> bool {
+    let start = Instant::now();
+    let (chain, key) = signed_for(&["site.test", "www.site.test", "gone.test"], -86_400, seconds);
+    let end = Instant::now() + Duration::from_secs(seconds as u64 + 2);
     let config = "site.test, www.site.test {\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200\n}\n";
     let server = Server::with(config, &[("a.pem", &chain), ("a.key", &key)]);
     let put = |(chain, key): (String, String)| {
@@ -275,10 +282,11 @@ fn a_certificate_with_fewer_names_is_better_than_one_that_has_ended() {
     let first = shown(&server, "site.test");
     put(signed_again("site.test"));
     let (is_fine, list) = server.say("certificates");
-    assert!(
-        !is_fine && list.contains("a.pem is not for www.site.test, and the one in use is.") && shown(&server, "site.test") == first,
-        "{list}"
-    );
+    let is_first = shown(&server, "site.test") == first;
+    if start.elapsed() > Duration::from_secs(seconds as u64 - 1) {
+        return false;
+    }
+    assert!(!is_fine && list.contains("a.pem is not for www.site.test, and the one in use is.") && is_first, "{list}");
     thread::sleep(end.saturating_duration_since(Instant::now()));
     let (_, list) = server.say("certificates");
     assert!(
@@ -291,6 +299,7 @@ fn a_certificate_with_fewer_names_is_better_than_one_that_has_ended() {
     put(signed_for(&["site.test", "www.site.test"], -86_400, 86_400 * 30));
     let before = shown(&server, "site.test");
     assert!(server.say("certificates").0 && shown(&server, "www.site.test") != before);
+    true
 }
 
 #[test]
@@ -382,7 +391,7 @@ impl Lab {
         lab.start(&programs.join("pebble-challtestsrv"), &[&none[..], &["-dnsserver", &questions, "-management", &dns]].concat());
         let settings = lab.folder.join("pebble.json");
         lab.start(&programs.join("pebble"), &["-strict", "-config", settings.to_str().unwrap(), "-dnsserver", &questions]);
-        let end = Instant::now() + Duration::from_secs(10);
+        let end = Instant::now() + PATIENCE;
         while TcpStream::connect((HOME, pebble)).is_err() || TcpStream::connect((HOME, issuer)).is_err() {
             assert!(Instant::now() < end, "Pebble does not start.");
             thread::sleep(Duration::from_millis(20));
@@ -417,7 +426,7 @@ impl Lab {
         let config = Arc::new(config.with_root_certificates(roots).with_no_client_auth());
         let mut connection = ClientConnection::new(config, ServerName::try_from("a.example.com").unwrap()).unwrap();
         let mut socket = TcpStream::connect((HOME, self.tls)).unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        socket.set_read_timeout(Some(PATIENCE)).unwrap();
         while connection.is_handshaking() {
             connection.complete_io(&mut socket).ok()?;
         }

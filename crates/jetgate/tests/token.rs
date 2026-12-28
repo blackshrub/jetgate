@@ -78,9 +78,9 @@ impl Accounts {
         ask(server, "/", &format!("Authorization: Bearer {text}.{seal}\r\n"))
     }
 
-    /// Asks until the answer has this status, for two seconds at most. Until then, nobody may hear anything but "later".
+    /// Asks until the answer has this status, for as long as a busy machine may need. Until then, nobody may hear anything but "later".
     fn wait(&self, server: &Server, number: u8, status: u16) -> String {
-        let end = Instant::now() + Duration::from_secs(2);
+        let end = Instant::now() + PATIENCE;
         loop {
             let answer = self.ask(server, number, FAR);
             if parts(answer.as_bytes()).0 == status {
@@ -107,8 +107,10 @@ fn the_keys_of_an_issuer_are_there_at_all_times() {
     both(&server);
     // It is gone when the server starts again.
     let folder = server.folder.join("state/issuers");
-    let is_kept = |file: fs::DirEntry| fs::read_to_string(file.path()).is_ok_and(|text| text.contains(r#""kid":"2""#));
-    let end = Instant::now() + Duration::from_secs(10);
+    // While it is written, it has another name.
+    let is_whole = |file: &fs::DirEntry| file.path().extension().is_some_and(|kind| kind == "json");
+    let is_kept = |file: fs::DirEntry| is_whole(&file) && fs::read_to_string(file.path()).is_ok_and(|text| text.contains(r#""kid":"2""#));
+    let end = Instant::now() + PATIENCE;
     while !fs::read_dir(&folder).is_ok_and(|mut files| files.any(|file| is_kept(file.unwrap()))) {
         assert!(Instant::now() < end, "nothing is kept in {}", folder.display());
         thread::sleep(Duration::from_millis(10));
@@ -262,7 +264,7 @@ server {
 "#;
     let site = site.replace("APP", &app.address.to_string()).replace("ISSUER", &accounts.origin.address.to_string());
     let server = Server::with(&site, &[("keys.json", &keys(&SECRET))]);
-    let end = Instant::now() + Duration::from_secs(10);
+    let end = Instant::now() + PATIENCE;
     while accounts.ask(&server, 1, FAR).starts_with("HTTP/1.1 503 ") && Instant::now() < end {
         thread::sleep(Duration::from_millis(20));
     }

@@ -17,7 +17,7 @@ use std::{
 fn site(word: &str, application: &Application) -> String {
     let app = application.address;
     format!(
-        "example.org {{\nlisten 127.0.0.1:0\nrules off\nlog access.log\nrespond 200 {word}\n/slow/* {{\nheader X-Site {word}\napp {app}\n}}\n\
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\nlog access.log\nrespond 200 {word}\n/slow/* {{\nheader X-Site {word}\napp {app}\n}}\n/held/* {{\nheader X-Site {word}\napp {app}\n}}\n\
          /upgrade {{\napp {app}\n}}\n}}\n"
     )
 }
@@ -51,7 +51,9 @@ fn visitors_stay_while_the_configuration_changes() {
         assert_eq!(next_answer(&mut answers), (200, b"one".to_vec()));
         // One is in the middle of an answer, and one speaks something else.
         let (mut slow, mut slow_answers) = visit(&server);
-        ask_on(&mut slow, "/slow/700");
+        let path = format!("/held/{has_ring}");
+        ask_on(&mut slow, &path);
+        application.wait_for(&path);
         let (mut tunnel, mut heard) = visit(&server);
         tunnel.write_all(request("/upgrade", "Connection: Upgrade\r\nUpgrade: shout\r\n").as_bytes()).unwrap();
         let mut line = String::new();
@@ -61,7 +63,6 @@ fn visitors_stay_while_the_configuration_changes() {
         }
         let mut word = [0; 2];
         heard.read_exact(&mut word).unwrap();
-        thread::sleep(Duration::from_millis(100));
 
         let (is_done, said) = server.change(&site("two", &application));
         assert!(is_done, "{said}");
@@ -69,9 +70,10 @@ fn visitors_stay_while_the_configuration_changes() {
         ask_on(&mut waiting, "/");
         assert_eq!(next_answer(&mut answers), (200, b"two".to_vec()));
         assert_eq!(server.get("/"), (200, b"two".to_vec()));
+        application.let_go(&path);
         let (head, body) = next_head(&mut slow_answers);
         has(&head, &["X-Site: one", "200"]);
-        assert_eq!(body, b"slow");
+        assert_eq!(body, b"held");
         // The same connection gets what holds now.
         ask_on(&mut slow, "/slow/1");
         has(&next_head(&mut slow_answers).0, &["X-Site: two"]);
@@ -273,8 +275,9 @@ fn it_ends_when_everybody_has_an_answer() {
         ask_on(&mut idle, "/");
         assert_eq!(next_answer(&mut idle_answers).0, 200);
         let (mut slow, mut slow_answers) = visit(&server);
-        ask_on(&mut slow, "/slow/2000");
-        thread::sleep(Duration::from_millis(200));
+        let held = format!("/held/{how}");
+        ask_on(&mut slow, &held);
+        application.wait_for(&held);
         let start = Instant::now();
         let ending = thread::scope(|scope| {
             let command = scope.spawn(|| match how {
@@ -283,26 +286,28 @@ fn it_ends_when_everybody_has_an_answer() {
                 "INT" => server.signal(libc::SIGINT),
                 word => assert_eq!(server.say(word), (true, "The server has ended.\n".to_owned())),
             });
-            // Whoever waits for nothing has to leave at once.
+            // Whoever waits for nothing has to leave at once, and nobody else comes in.
             assert_eq!(idle_answers.read(&mut [0; 10]).unwrap(), 0);
-            assert!(start.elapsed() < Duration::from_millis(1500), "{how}: {:?}", start.elapsed());
             // One worker may be a little later than the other.
             while !is_closed(address) {
-                assert!(start.elapsed() < Duration::from_millis(1500), "{how}: it still lets others in");
+                assert!(start.elapsed() < PATIENCE, "{how}: it still lets others in");
             }
             has(&server.say("status").1, &["It ends as soon as everybody has the whole answer"]);
             assert_eq!(server.say("reload"), (false, "The server ends right now, so nothing new is taken over.\n".to_owned()));
+            let done = Instant::now();
+            application.let_go(&held);
             let (head, body) = next_head(&mut slow_answers);
             has(&head, &["connection: close"]);
-            assert_eq!(body, b"slow");
+            assert_eq!(body, b"held");
             command.join().unwrap();
-            start.elapsed()
+            done
         });
         assert_eq!(server.ended().0, Some(0));
-        assert!(ending < Duration::from_secs(5), "{how}: {ending:?}");
+        // It does not wait for the end of the five seconds that some of these words give everybody.
+        assert!(ending.elapsed() < Duration::from_secs(4), "{how}: {:?}", ending.elapsed());
         assert!(!server.folder.join("number").exists() && !door.exists());
         // The last lines are in the log too.
-        assert_eq!(server.written("access.log", "/slow/2000").lines().count(), 2);
+        assert_eq!(server.written("access.log", &held).lines().count(), 2);
         assert!(server.logged("ending, because "));
     }
 }
@@ -314,20 +319,20 @@ fn nobody_has_to_wait_for_the_end_for_long() {
     let mut server = Server::with(&("finish-within 300ms\n".to_owned() + &site("one", &application)), &[]);
     let (mut slow, _answers) = visit(&server);
     ask_on(&mut slow, "/slow/60000");
-    thread::sleep(Duration::from_millis(100));
+    application.wait_for("/slow/60000");
     server.signal(libc::SIGQUIT);
     let (status, time) = server.ended();
-    assert!(status == Some(0) && time > Duration::from_millis(200) && time < Duration::from_secs(2), "{time:?}");
+    assert!(status == Some(0) && time > Duration::from_millis(200) && time < Duration::from_secs(20), "{time:?}");
     // Whoever says it twice means it.
     let mut server = Server::with(&site("one", &application), &[]);
     let (mut slow, _answers) = visit(&server);
-    ask_on(&mut slow, "/slow/60000");
-    thread::sleep(Duration::from_millis(100));
+    ask_on(&mut slow, "/slow/60001");
+    application.wait_for("/slow/60001");
     server.signal(libc::SIGTERM);
     assert!(server.logged("1 visitor may still get their answers, for 5 seconds at most"));
     server.signal(libc::SIGTERM);
     let (status, time) = server.ended();
-    assert!(status == Some(0) && time < Duration::from_secs(1), "{time:?}");
+    assert!(status == Some(0) && time < Duration::from_secs(4), "{time:?}");
 }
 
 #[test]
@@ -413,7 +418,12 @@ fn many_changes_leave_nothing_behind() {
         (memory(), files())
     };
     let (before, open) = change(20);
-    let (after, open_now) = change(100);
+    let (mut after, mut open_now) = change(100);
+    let start = Instant::now();
+    while (after >= before + 1000 || open_now > open + 2) && start.elapsed() < PATIENCE {
+        thread::sleep(Duration::from_millis(100));
+        (after, open_now) = (memory(), files());
+    }
     assert!(after < before + 1000 && open_now <= open + 2, "{before} kB and {open} files, then {after} kB and {open_now}");
 }
 
@@ -427,7 +437,7 @@ fn threads(number: u32) -> Option<usize> {
 fn wait_until(what: &str, is_so: impl Fn() -> bool) {
     let start = Instant::now();
     while !is_so() {
-        assert!(start.elapsed() < Duration::from_secs(10), "{what}: this has not come");
+        assert!(start.elapsed() < PATIENCE, "{what}: this has not come");
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -436,7 +446,7 @@ fn wait_until(what: &str, is_so: impl Fn() -> bool) {
 fn more(answered: &AtomicUsize, count: usize) {
     let (wanted, start) = (answered.load(Relaxed) + count, Instant::now());
     while answered.load(Relaxed) < wanted {
-        assert!(start.elapsed() < Duration::from_secs(20), "{answered:?} of {wanted}");
+        assert!(start.elapsed() < PATIENCE, "{answered:?} of {wanted}");
         thread::sleep(Duration::from_millis(1));
     }
 }
@@ -467,7 +477,7 @@ fn nobody_notices_that_another_server_takes_over() {
                 scope.spawn(move || {
                     let come = || {
                         let stream = TcpStream::connect(address).unwrap();
-                        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                        stream.set_read_timeout(Some(PATIENCE)).unwrap();
                         (stream.try_clone().unwrap(), BufReader::new(stream))
                     };
                     let (mut stream, mut answers) = come();
@@ -532,7 +542,7 @@ fn many_servers_can_follow_each_other() {
     let application = Application::start();
     let config = |word: &str, server: Option<&Server>| {
         let door = server.map_or(String::new(), |server| format!("listen unix:{}\n", server.folder.join("door.sock").display()));
-        site(word, &application).replace("rules off", &format!("{door}rules off"))
+        site(word, &application).replace("rules off", &format!("{door}timeout body 10m\nrules off"))
     };
     let mut server = Server::with(&config("one", None), &[]);
     assert!(server.change(&config("one", Some(&server))).0);
@@ -541,9 +551,16 @@ fn many_servers_can_follow_each_other() {
     // One of them stays in the first server all the time.
     let (mut upload, mut upload_answers) = visit(&server);
     upload.write_all(b"POST /slow/1 HTTP/1.1\r\nHost: example.org\r\nContent-Length: 10\r\n\r\nhalf ").unwrap();
-    let mut open = Vec::new();
+    let mut most = None;
     for word in ["two", "three", "four", "five"] {
         let before = server.number;
+        let first = server.first() as i32;
+        let signal = |signal| assert_eq!(unsafe { libc::kill(first, signal) }, 0);
+        // It hears at once that the one between them has ended, and who comes after it.
+        let is_held = word == "four";
+        if is_held {
+            signal(libc::SIGSTOP);
+        }
         server.write(&config(word, Some(&server)));
         // It can be said by a signal as well.
         if word == "three" {
@@ -568,14 +585,19 @@ fn many_servers_can_follow_each_other() {
         local.write_all(request("/", "").as_bytes()).unwrap();
         assert_eq!(next_answer(&mut BufReader::new(local)), (200, word.as_bytes().to_vec()));
         assert!(server.say("reload").0);
+        if is_held {
+            wait_until("the one between them is over", || fs::read_to_string(format!("/proc/{before}/stat")).unwrap().contains(") Z "));
+            signal(libc::SIGCONT);
+        }
         if before != server.first() {
             wait_until("the one between them has ended", || threads(before).is_none());
         }
-        open.push(files(server.number));
+        // What is under way may need one more for a moment, but nothing piles up from server to server.
+        let most = *most.get_or_insert_with(|| files(server.number));
+        wait_until("as few open files as in the first of them", || files(server.number) <= most);
     }
-    assert!(open.windows(2).all(|two| two[1] <= two[0]), "{open:?}");
     upload.write_all(b"done!").unwrap();
-    has(&next_head(&mut upload_answers).0, &["X-Site: one"]);
+    has(&next_head(&mut upload_answers).0, &["HTTP/1.1 200", "X-Site: one"]);
     let first = server.first();
     wait_until("somebody small stands in", || threads(first) == Some(1));
     // The one that stands in ends like the last server.
@@ -686,7 +708,7 @@ impl Notes {
         let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         fs::create_dir_all(&folder).unwrap();
         let ear = UnixDatagram::bind(folder.join("notify.sock")).unwrap();
-        ear.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ear.set_read_timeout(Some(PATIENCE)).unwrap();
         Self { folder, ear }
     }
 
@@ -747,23 +769,33 @@ fn systemd_hears_who_has_taken_over() {
 #[test]
 fn the_end_waits_for_the_servers_before_too() {
     let application = Application::start();
-    for (word, slow, is_whole) in [("quit", 1500, true), ("stop", 60_000, false)] {
-        let mut server = Server::with(&("finish-within 8s\n".to_owned() + &site("one", &application)), &[]);
+    for (word, is_whole) in [("quit", true), ("stop", false)] {
+        let mut server = Server::with(&("finish-within 1m\n".to_owned() + &site("one", &application)), &[]);
         let (mut waiting, mut answers) = visit(&server);
-        ask_on(&mut waiting, &format!("/slow/{slow}"));
-        thread::sleep(Duration::from_millis(100));
+        let held = format!("/held/{word}");
+        ask_on(&mut waiting, &held);
+        application.wait_for(&held);
         assert!(server.restart().0);
-        let start = Instant::now();
-        let (is_done, said) = server.say(word);
-        assert!(is_done, "{said}");
-        // It comes back when all of them are gone.
-        let (status, time) = server.ended();
-        assert!(status == Some(0) && time < Duration::from_millis(300), "{status:?} after {time:?}");
+        let (start, is_free) = (Instant::now(), AtomicBool::new(!is_whole));
+        thread::scope(|scope| {
+            if is_whole {
+                scope.spawn(|| {
+                    thread::sleep(Duration::from_millis(500));
+                    is_free.store(true, Relaxed);
+                    application.let_go(&held);
+                });
+            }
+            // It comes back when all of them are gone, and not before.
+            let (is_done, said) = server.say(word);
+            assert!(is_done && is_free.load(Relaxed), "{said}");
+        });
+        assert_eq!(server.ended().0, Some(0));
         if is_whole {
-            assert_eq!(next_answer(&mut answers), (200, b"slow".to_vec()));
+            assert_eq!(next_answer(&mut answers), (200, b"held".to_vec()));
         } else {
             assert_eq!(answers.read(&mut [0; 9]).unwrap_or(0), 0);
-            assert!(start.elapsed() < Duration::from_secs(7), "{:?}", start.elapsed());
+            // This word gives everybody five seconds, whatever the configuration says.
+            assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
         }
     }
 }

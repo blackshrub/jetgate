@@ -288,7 +288,10 @@ fn a_kept_connection_belongs_to_its_name_and_its_check() {
 
 /// A server with one site, and the group `pair` beside it.
 fn with_group(lines: &str, members: &str) -> Server {
-    Server::with(&format!("group pair {{\n{members}\n}}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}\n"), &[])
+    Server::with(
+        &format!("group pair {{\n{members}\n}}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\ntimeout connect 1m\n{lines}\n}}\n"),
+        &[],
+    )
 }
 
 #[test]

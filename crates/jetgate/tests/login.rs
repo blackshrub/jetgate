@@ -80,7 +80,7 @@ fn a_changed_file_counts_without_a_reload() {
     let wait = |who: &str, status: u16| {
         let start = Instant::now();
         while get(&server, "/", who).0 != status {
-            assert!(start.elapsed() < Duration::from_secs(10), "{who} does not get {status}");
+            assert!(start.elapsed() < PATIENCE, "{who} does not get {status}");
             thread::sleep(Duration::from_millis(50));
         }
     };

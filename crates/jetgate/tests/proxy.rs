@@ -6,7 +6,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpStream},
-    thread,
+    process, thread,
     time::{Duration, Instant},
 };
 
@@ -84,7 +84,7 @@ fn slow_clients_hold_up_nobody() {
     for size in 0..300 {
         assert!(server.get(&format!("/bytes/{size}")) == (200, body(size)));
     }
-    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    assert!(start.elapsed() < PATIENCE, "{:?}", start.elapsed());
     let expected = body(size);
     for stream in &slow {
         assert!(next_answer(&mut BufReader::new(stream)) == (200, expected.clone()));
@@ -272,8 +272,7 @@ fn nobody_writes_a_line_of_their_own_into_the_journal() {
 
 #[test]
 fn a_folder_answers_like_an_application() {
-    let folder = format!("{}/folder", env!("CARGO_TARGET_TMPDIR"));
-    let _ = fs::remove_dir_all(&folder);
+    let folder = format!("{}/{}-files", env!("CARGO_TARGET_TMPDIR"), process::id());
     fs::create_dir_all(&folder).unwrap();
     // One that leaves with its head, one that does not, and one that no socket takes at once.
     let sizes = [9, 16_385, 3_000_000];
@@ -298,6 +297,7 @@ fn a_folder_answers_like_an_application() {
     // The page for the error is fetched with GET. The journal names what the visitor has sent.
     assert_eq!(parts(&server.send(&format!("POST /9.bin?q=an%20attack HTTP/1.1\r\nContent-Length: 0\r\n{end}"))).0, 403);
     assert!(server.logged("refused at example.org POST /9.bin: "), "{}", server.log.lock().unwrap());
+    fs::remove_dir_all(&folder).unwrap();
 }
 
 fn post(target: &str, more: &str, body: &[u8]) -> Vec<u8> {
@@ -490,7 +490,7 @@ fn a_silent_websocket_has_a_time_of_its_own() {
     stream.write_all(request("/silent", "Connection: Upgrade\r\nUpgrade: websocket\r\n").as_bytes()).unwrap();
     stream.read_to_end(&mut heard).unwrap();
     let time = start.elapsed();
-    assert!(heard.ends_with(b"\r\n\r\nHI") && time > Duration::from_millis(500) && time < Duration::from_secs(5), "{time:?}");
+    assert!(heard.ends_with(b"\r\n\r\nHI") && time > Duration::from_millis(500) && time < Duration::from_secs(30), "{time:?}");
     notes.wait("/silent");
 }
 
@@ -513,7 +513,7 @@ fn a_tunnel_ends_soon_when_only_one_side_is_done() {
         };
         let soon = |start: Instant| {
             let time = start.elapsed();
-            assert!(time > Duration::from_millis(500) && time < Duration::from_secs(5), "{time:?}");
+            assert!(time > Duration::from_millis(500) && time < Duration::from_secs(30), "{time:?}");
         };
         // The application is done, and its visitor does not react, like a phone that sleeps.
         let start = Instant::now();

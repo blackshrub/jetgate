@@ -11,7 +11,7 @@ use crate::{
     smaller,
     tags::{self, names, unmarked},
 };
-use cache::{Budget, FORMS, Forms, KINDS, Room, Which};
+use cache::{Budget, Forms, KINDS, Room, Which};
 use compress::{Coding, Codings};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -233,10 +233,7 @@ impl File {
                 let Some(text) = read.as_ref().or(shared.bytes.as_ref().map(|(bytes, _)| bytes)).filter(|text| !text.is_empty()) else {
                     return;
                 };
-                let bytes = smaller::at_once(which, level, [&text[..]].into_iter());
-                if let Some(room) = shared.budget.take(bytes.len() as u64 + FORMS) {
-                    shared.forms.add(which, bytes, room);
-                }
+                smaller::make(&shared.forms, which, level, [&text[..]].into_iter(), |bytes| shared.budget.take(bytes));
             }))
         });
     }

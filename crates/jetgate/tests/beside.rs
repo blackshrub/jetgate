@@ -246,7 +246,7 @@ fn came(origin: &Origin, target: &str, count: usize) -> Vec<String> {
             assert_eq!(all.len(), count, "{all:?}");
             return all;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "{target}: {} of {count}", all.len());
+        assert!(start.elapsed() < PATIENCE, "{target}: {} of {count}", all.len());
         thread::sleep(Duration::from_millis(2));
     }
 }
@@ -304,7 +304,7 @@ fn a_second_application_gets_copies_and_nobody_waits_for_it() {
         has(&ask(&server, "/last", ""), &["HTTP/1.1 200 "]);
         came(&second, "/last", 1);
         assert_eq!(second.seen.lock().unwrap().len(), before + 1);
-        assert!(start.elapsed() < Duration::from_secs(15), "somebody has waited for a copy");
+        assert!(start.elapsed() < PATIENCE, "somebody has waited for a copy");
     }
 }
 

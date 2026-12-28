@@ -1,7 +1,7 @@
 //! What the command line asks for.
 use crate::{
     USUAL,
-    control::Server,
+    control::{self, Server},
     epoll, fail,
     handover::{Line, Program},
     keeper, log, login, net,
@@ -450,8 +450,20 @@ impl Asked {
         Place { path, folder, given: self.given.clone() }
     }
 
-    /// The running server that is meant.
+    /// The running server that is meant, if it answers.
     fn server(&mut self, word: &str) -> Server {
+        let server = self.meant(word);
+        if server.path == Err(control::SILENT) {
+            let (number, time) = (server.number(), control::LONG_ENOUGH.as_secs());
+            fail(format_args!(
+                "The jetgate of process {number} runs, but has not answered within {time} seconds. It may be busy: try it again in a \
+                 moment. If that does not help, its messages may say what it did last, and this ends it: kill -9 {number}"
+            ));
+        }
+        server
+    }
+
+    fn meant(&mut self, word: &str) -> Server {
         // Two names are one too many, whatever runs here.
         let path = self.place().path.display().to_string();
         // Its process is as good a name as its configuration, and the only one if two have the same.
@@ -470,12 +482,12 @@ impl Asked {
         }
         let list = |servers: &[Server]| {
             let one = |server: &Server| {
-                let path = if server.path.is_empty() { "It belongs to somebody else." } else { &server.path };
+                let path = server.path.as_deref().unwrap_or_else(|why| why);
                 format!("\n  {:<8} {path}", server.number())
             };
             servers.iter().map(one).collect::<String>()
         };
-        let mut fitting: Vec<usize> = (0..servers.len()).filter(|&at| servers[at].path == path).collect();
+        let mut fitting: Vec<usize> = (0..servers.len()).filter(|&at| servers[at].path.as_ref() == Ok(&path)).collect();
         let is_said = self.file.is_some() || self.folder.is_some() || !self.free.is_empty();
         if !is_said && servers.len() == 1 {
             fitting = vec![0];

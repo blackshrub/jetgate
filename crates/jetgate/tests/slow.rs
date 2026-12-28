@@ -149,12 +149,14 @@ fn answers_that_get_smaller_wait_too() {
         hold_little(stream, libc::SO_SNDBUF);
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Accel-Buffering: yes\r\nConnection: close\r\n\r\n");
         // It says a random number with each line, so that not much is left out.
-        let mut seed = 1u32;
+        let (mut seed, mut said) = (1u32, Vec::new());
         for line in whole.as_bytes().chunks(53) {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            if stream.write_all(&[line, format!("{seed:x}\n").as_bytes()].concat()).is_err() {
-                return;
-            }
+            said.extend_from_slice(line);
+            said.extend_from_slice(format!("{seed:x}\n").as_bytes());
+        }
+        if stream.write_all(&said).is_err() {
+            return;
         }
         all.add("done");
         let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -366,7 +368,7 @@ fn an_answer_may_come_before_a_body_from_a_file_has_left() {
     // It answers as soon as it has the head, and reads no more.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
-    let (sender, told) = mpsc::channel();
+    let ((sender, told), (done, is_done)) = (mpsc::channel(), mpsc::channel::<()>());
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -375,18 +377,19 @@ fn an_answer_may_come_before_a_body_from_a_file_has_left() {
             assert!(stream.read(&mut head).unwrap() > 0);
             let _ = stream.write_all(b"HTTP/1.1 403 No\r\nContent-Length: 5\r\nConnection: close\r\n\r\nNever");
             sender.send(()).unwrap();
-            // It stays open for a while, as many do.
-            thread::sleep(Duration::from_secs(1));
+            // It stays open until the visitor has the answer, as many do.
+            let _ = is_done.recv_timeout(PATIENCE);
         }
     });
     let server = Server::answering(&format!("app {address}\nbuffer requests unlimited\ntimeout app-send 3s"), None);
     let mut stream = server.connect();
     let head = format!("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: a/b\r\nConnection: close\r\nContent-Length: {LARGE}\r\n\r\n");
     stream.write_all(&[head.as_bytes(), &body(LARGE)].concat()).unwrap();
-    told.recv_timeout(Duration::from_secs(10)).unwrap();
+    told.recv_timeout(PATIENCE).unwrap();
     let mut answer = Vec::new();
     stream.read_to_end(&mut answer).unwrap();
     assert_eq!(parts(&answer), (403, b"Never".to_vec()));
+    drop(done);
 }
 
 #[test]
@@ -416,7 +419,7 @@ fn files_have_no_names_and_are_gone_with_their_visitors() {
     drop(stream);
     let start = std::time::Instant::now();
     while open() > 0 {
-        assert!(start.elapsed() < Duration::from_secs(10), "the file is still open");
+        assert!(start.elapsed() < PATIENCE, "the file is still open");
         thread::sleep(Duration::from_millis(10));
     }
 }

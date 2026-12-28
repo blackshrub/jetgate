@@ -1,7 +1,7 @@
 //! Checks that visitors stay with the application that answered them first, and that their cookie does not tell where that is.
 mod common;
 
-use common::{Server, ask};
+use common::{PATIENCE, Server, ask};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
@@ -133,16 +133,19 @@ fn whoever_finds_no_room_comes_back() {
         let cookie = cookie_of(&server, "first");
         thread::scope(|scope| {
             scope.spawn(|| assert_eq!(visit(&server, "/hold", &cookie).0, "first"));
-            thread::sleep(Duration::from_millis(100));
+            while !first.seen.lock().unwrap().iter().any(|head| head.starts_with("get /hold")) {
+                thread::sleep(Duration::from_millis(1));
+            }
             let own = scope.spawn(|| {
                 let start = Instant::now();
                 (visit(&server, "/", &cookie), start.elapsed())
             });
-            thread::sleep(Duration::from_millis(100));
-            let start = Instant::now();
-            assert_eq!(visit(&server, "/", "").0, "second", "whoever waits for one does not hold up the others");
-            assert!(start.elapsed() < Duration::from_millis(200), "{:?}", start.elapsed());
             if queue.ends_with("20s") {
+                // It waits by now. Whoever waits for one does not hold up the others.
+                thread::sleep(Duration::from_millis(100));
+                let start = Instant::now();
+                assert_eq!(visit(&server, "/", "").0, "second");
+                assert!(start.elapsed() < PATIENCE && !own.is_finished(), "{:?}", start.elapsed());
                 first.may_end.store(true, SeqCst);
                 assert_eq!(own.join().unwrap().0, ("first".to_owned(), None));
             } else {

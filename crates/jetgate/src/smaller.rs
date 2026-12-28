@@ -462,17 +462,32 @@ impl Improver {
             let (page, store) = (page.is_fresh(clock::since_1970() + SOON).then(|| Arc::downgrade(page))?, store.clone());
             Some(Box::new(move || {
                 let Some(page) = page.upgrade() else { return };
-                let bytes = at_once(which, level, page.pieces().iter().map(|piece| &piece[..]));
-                if let Some(room) = store.room(bytes.len() as u64 + FORMS, clock::since_1970()) {
-                    page.forms().add(which, bytes, room);
-                }
+                let room = |bytes| store.room(bytes, clock::since_1970());
+                make(page.forms(), which, level, page.pieces().iter().map(|piece| &piece[..]), room);
             }))
         });
     }
 }
 
-/// Makes a form of a text whose parts are all here.
-pub fn at_once<'a>(which: Which, level: u8, parts: impl Iterator<Item = &'a [u8]> + Clone) -> Vec<u8> {
+/// Makes a form of a text whose parts are all here, if there is room for it. Nobody needs a good one any more where the best one was
+/// quicker.
+pub fn make<'a>(
+    forms: &Forms,
+    which: Which,
+    level: u8,
+    parts: impl Iterator<Item = &'a [u8]> + Clone,
+    room: impl FnOnce(u64) -> Option<Room>,
+) {
+    if !forms.bytes(Which { is_better: true, ..which }).is_empty() {
+        return;
+    }
+    let bytes = at_once(which, level, parts);
+    if let Some(room) = room(bytes.len() as u64 + FORMS) {
+        forms.add(which, bytes, room);
+    }
+}
+
+fn at_once<'a>(which: Which, level: u8, parts: impl Iterator<Item = &'a [u8]> + Clone) -> Vec<u8> {
     let (mut encoder, mut out) = (Encoder::new(Coding::ALL[which.kind], level), Vec::new());
     encoder.begin(Some(parts.clone().map(|part| part.len() as u64).sum()));
     parts.for_each(|part| encoder.add(part, Then::More, &mut out));

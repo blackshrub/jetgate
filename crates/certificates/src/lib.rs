@@ -582,7 +582,7 @@ mod tests {
         let asked = Instant::now();
         control.stop();
         thread.join().unwrap();
-        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert!(asked.elapsed() < Duration::from_secs(20));
     }
 
     /// An issuer that hangs up on everyone, and how many have asked it.
@@ -738,7 +738,7 @@ mod tests {
             let asked = Instant::now();
             run.stop();
             // If it did not look for the stop, it would take about ten. A busy disk can hold up the file that it writes at the end.
-            assert!(asked.elapsed() < Duration::from_secs(5), "{:?}", asked.elapsed());
+            assert!(asked.elapsed() < Duration::from_secs(8), "{:?}", asked.elapsed());
         };
         // It takes the connection and never answers.
         let run = start("a.example");

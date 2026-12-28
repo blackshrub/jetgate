@@ -2,7 +2,7 @@
 mod common;
 
 use common::{
-    Server, has, next_answer,
+    PATIENCE, Server, has, next_answer,
     origin::{Origin, reply, target},
     request,
 };
@@ -119,7 +119,7 @@ fn who(server: &Server, count: usize) -> Vec<String> {
 fn until(what: &str, is_so: impl Fn() -> bool) {
     let start = Instant::now();
     while !is_so() {
-        assert!(start.elapsed() < Duration::from_secs(15), "{what}");
+        assert!(start.elapsed() < PATIENCE, "{what}");
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -346,7 +346,7 @@ fn what_is_left_on_a_paused_server_ends() {
         assert_eq!(code, 0, "{said}");
         has(&said, &["Ended there: 3 requests.", "Nothing is under way there any more."]);
         for stream in &mut held {
-            assert!(!stays(stream, Duration::from_secs(1)), "it is still open");
+            assert!(!stays(stream, PATIENCE), "it is still open");
         }
         assert!(since.elapsed() < Duration::from_secs(4), "{:?}", since.elapsed());
         // One without an answer gets it from the other server.
