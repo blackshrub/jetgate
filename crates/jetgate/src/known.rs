@@ -164,6 +164,8 @@ pub struct Known<'s> {
     pub is_beside: bool,
     /// It is a copy of a request, for a second application. No visitor waits for its answer.
     pub is_copy: bool,
+    /// It asks for a part of a page.
+    pub within: Option<Within>,
     /// Who has to say first whether it may pass, and who has said so already.
     pub question: Option<&'s Ask>,
     pub agreed: Option<&'s Ask>,
@@ -318,6 +320,15 @@ pub fn host(name: &[u8]) -> Vec<u8> {
     bare(name).to_ascii_lowercase()
 }
 
+/// What a part of a page knows of the pages around it.
+#[derive(Clone)]
+pub struct Within {
+    /// So many pages are around it.
+    pub deep: u8,
+    /// So many parts may still be fetched for the visitor, for all these pages together.
+    pub left: Rc<Cell<u32>>,
+}
+
 /// What a request that goes out beside another one knows from it.
 pub struct Carried {
     client: SocketAddr,
@@ -415,6 +426,7 @@ impl<'s> Known<'s> {
             reply: Reply::default(),
             is_beside: false,
             is_copy: false,
+            within: None,
             question: None,
             agreed: None,
             cookies: Vec::new(),

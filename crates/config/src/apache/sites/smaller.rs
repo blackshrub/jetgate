@@ -1,5 +1,9 @@
 //! What Apache makes smaller before it goes out.
-use super::{Line, Sites, Word, all, make, marks, word};
+use super::{
+    Line, Sites, all, make, marks,
+    parts::{self, is_anywhere},
+    word,
+};
 use crate::types;
 
 /// What holds in one place: nothing gets smaller, or these types do beside the texts.
@@ -60,19 +64,8 @@ fn type_of(ending: &str, places: &[&[Line]]) -> Option<String> {
     said.map(|line| line.words[1].text.clone()).or_else(|| types::known().remove(&ending))
 }
 
-/// Whether a line like this stands anywhere in the file.
-fn is_anywhere(lines: &[Line], is: &dyn Fn(&Line) -> bool) -> bool {
-    lines.iter().any(|line| is(line) || line.block.as_deref().is_some_and(|inner| is_anywhere(inner, is)))
-}
-
 fn is_none(line: &Line) -> bool {
     line.name() == "setoutputfilter" && line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case("none"))
-}
-
-/// Lets pages be put together of parts. This is off unless a line says so.
-fn allows_parts(line: &Line) -> bool {
-    let is_one = |word: &Word| ["all", "includes", "includesnoexec"].contains(&&*word.text.trim_start_matches('+').to_ascii_lowercase());
-    line.name() == "options" && line.words[1..].iter().any(is_one)
 }
 
 impl Smaller {
@@ -118,7 +111,7 @@ impl<'a> Sites<'a> {
             self.exception(line, &places, &own);
         }
         let (is_off, is_section) = (own.off || own.marked, around.len() > 1);
-        let has_filter = lines.iter().any(is_filter);
+        let has_filter = lines.iter().any(|line| is_none(line) || makes_smaller(line));
         // A section around this one may say "off", and `around` only has the lines outside of all sections.
         let differs = own != outer || is_section && has_filter && is_anywhere(self.main, &is_none);
         let is_back = differs || all(lines, "unsetenv").any(is_marked);
@@ -180,11 +173,12 @@ impl<'a> Sites<'a> {
                 "DEFLATE" | "BROTLI_COMPRESS" => continue,
                 "NONE" if is_all => continue,
                 // Red Hat has this for .shtml in every file, and nobody allows it.
-                "INCLUDES" if !is_anywhere(self.main, &allows_parts) => {
+                "INCLUDES" if !is_anywhere(self.main, &parts::is_allowed) => {
                     self.once(line.at(), format!("{shown} does nothing, because no line allows it with \"Options Includes\""), None);
                     continue;
                 }
-                "INCLUDES" => "Let the application put the parts of these pages together, or write whole pages.",
+                "INCLUDES" if line.name() != "addoutputfilterbytype" => continue,
+                "INCLUDES" => "Write it into the site in our own language: includes responses on",
                 "SUBSTITUTE" => "Write it into the site in our own language: replace \"old\" \"new\"",
                 "RATE_LIMIT" => "Write it into the site in our own language: speed 400KB",
                 _ => "Take the line out if you can do without it.",

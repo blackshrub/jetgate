@@ -5,7 +5,7 @@ use crate::{
     model::REQUEST_HEAD,
     tree::{At, Ends, Fix, Line, Problem, Sources, Word, as_value, nearest, sorted},
     types,
-    value::VALUES,
+    value::{self, VALUES, Value},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -531,6 +531,9 @@ const NOT_NEEDED: &[&str] = &[
     "server_names_hash_bucket_size",
     "server_names_hash_max_size",
     "server_tokens",
+    "ssi_min_file_chunk",
+    "ssi_silent_errors",
+    "ssi_value_length",
     "ssl",
     "ssl_buffer_size",
     "ssl_certificate_cache",
@@ -695,7 +698,6 @@ const MODULES: &[(&str, &str)] = &[
     ("rtmp", "only HTTP is passed on"),
     ("secure_link_secret", "links are only signed in the newer way: with secure_link and secure_link_md5"),
     ("session_log", "there is one log line for each request, not for each visit"),
-    ("ssi", "there are no server side includes"),
     ("tunnel_", "the server is no proxy for browsers"),
     ("userid", "no cookies are made for statistics"),
     ("vod_", "videos are sent as files"),
@@ -1113,17 +1115,7 @@ impl<'a> Translator<'a> {
         if name == "invalid_referer" {
             return Some(name.to_owned());
         }
-        if let Some((_, own)) = VARIABLES.iter().find(|(known, _)| *known == name) {
-            return Some((*own).to_owned());
-        }
-        let starts = [("http_", "header."), ("sent_http_", "answer."), ("upstream_http_", "app.header.")];
-        for (start, own) in starts {
-            if let Some(rest) = name.strip_prefix(start) {
-                return Some(format!("{own}{}", rest.replace('_', "-")));
-            }
-        }
-        let exact = [("cookie_", "cookie."), ("arg_", "query."), ("jwt_claim_", "token."), ("jwt_header_", "token-header.")];
-        exact.iter().find_map(|(start, own)| Some(format!("{own}{}", name.strip_prefix(start)?)))
+        own_name(name)
     }
 
     /// Puts our names into a text. `or` stands for what nobody knows here, otherwise that is a problem.
@@ -1812,6 +1804,8 @@ impl Translator<'_> {
                 }
                 out.push(make(line, "links", words));
             }
+            "ssi" | "ssi_types" | "ssi_last_modified" if once("includes") => self.includes(level, line, out),
+            "ssi" | "ssi_types" | "ssi_last_modified" => {}
             "sub_filter" | "sub_filter_once" | "sub_filter_types" | "sub_filter_last_modified" if once("replace") => {
                 self.replacements(level, line, out);
             }
@@ -2122,6 +2116,28 @@ impl Translator<'_> {
     }
 
     /// Texts that others take the place of.
+    /// Pages with includes. nginx looks for them in the answers of applications as well.
+    fn includes(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        let own = |text: &str| word(&first.words[0], text);
+        if !level.is_on("ssi") {
+            out.push(make(first, "includes", vec![own("off")]));
+            return;
+        }
+        let mut words = vec![own("responses"), own("on")];
+        let types = level.one("ssi_types").map_or(&[][..], |line| &line.words[1..]);
+        if types.iter().any(|word| word.text == "*") {
+            words.extend(["in", "*"].map(own));
+        } else if types.iter().any(|word| word.text != "text/html") {
+            words.extend(["in", "text/html"].map(own));
+            words.extend(types.iter().filter(|word| word.text != "text/html").cloned());
+        }
+        out.push(make(first, "includes", words));
+        if level.is_on("ssi_last_modified") {
+            let text = "a page with includes has no Last-Modified, because it is no longer as old as its file";
+            self.note(first.at(), text);
+        }
+    }
+
     fn replacements(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
         if level.has_above(&["sub_filter"]) {
             out.push(make(first, "replace", vec![word(&first.words[0], "none")]));
@@ -2764,12 +2780,57 @@ fn is_done_with(name: &str) -> bool {
         "mirror_request_body",
         "secure_link",
         "secure_link_md5",
+        "ssi",
+        "ssi_types",
+        "ssi_last_modified",
         "sub_filter",
         "sub_filter_once",
         "sub_filter_types",
         "sub_filter_last_modified",
     ]
     .contains(&name)
+}
+
+/// What a variable that everybody knows is called here.
+fn own_name(name: &str) -> Option<String> {
+    if let Some((_, own)) = VARIABLES.iter().find(|(known, _)| *known == name) {
+        return Some((*own).to_owned());
+    }
+    let starts = [("http_", "header."), ("sent_http_", "answer."), ("upstream_http_", "app.header.")];
+    for (start, own) in starts {
+        if let Some(rest) = name.strip_prefix(start) {
+            return Some(format!("{own}{}", rest.replace('_', "-")));
+        }
+    }
+    let exact = [("cookie_", "cookie."), ("arg_", "query."), ("jwt_claim_", "token."), ("jwt_header_", "token-header.")];
+    exact.iter().find_map(|(start, own)| Some(format!("{own}{}", name.strip_prefix(start)?)))
+}
+
+/// The value that a page with includes asks for: by our name, such as `client.country`, or by the names that such pages have had for
+/// decades, such as `REMOTE_ADDR` and `arg_id`. What only concerns this server stays unknown, because visitors read the page.
+pub fn value_for_page(name: &str) -> Option<Value> {
+    let own = |name: &str| value::value(name, &|_| None);
+    let small = || match name.to_ascii_lowercase().as_str() {
+        "script_name" => Some("path".to_owned()),
+        "user_name" => Some("user".to_owned()),
+        "query_string_unescaped" => Some("query".to_owned()),
+        // The names behind these beginnings keep their capital letters.
+        small if small.starts_with("arg_") || small.starts_with("cookie_") => own_name(name).or_else(|| own_name(small)),
+        small => own_name(small),
+    };
+    let found = small().and_then(|name| own(&name)).or_else(|| own(name))?;
+    let is_inner = matches!(
+        found,
+        Value::File
+            | Value::Root
+            | Value::RealRoot
+            | Value::App
+            | Value::ServerName
+            | Value::AppHeader(_)
+            | Value::Answer(_)
+            | Value::Group(_)
+    );
+    (!is_inner).then_some(found)
 }
 
 // Servers and locations.
@@ -4079,6 +4140,32 @@ mod tests {
             [copies("/"), copies("/own"), copies("/short"), copies("/none")],
             ["/one true, /two true", "/three false", "/one false, /two false", ""]
         );
+    }
+
+    #[test]
+    fn pages_with_parts_come_along() {
+        let (new, config) = good(
+            r#"
+            server {
+                listen 80;
+                root /var/www;
+                ssi on;
+                ssi_types text/xml text/html;
+                ssi_silent_errors on;
+                ssi_value_length 512;
+                ssi_min_file_chunk 2k;
+                location /plain/ { ssi off; }
+                location /app/ { ssi_types *; proxy_pass http://127.0.0.1:3000; }
+                location /off/ { ssi_types text/css; ssi off; }
+            }"#,
+        );
+        let of = |path: &str| config.sites[0].find(path.as_bytes()).settings.includes.clone();
+        let types = |path: &str| of(path).map(|includes| (includes.of_apps, includes.types.join(" ")));
+        assert_eq!(types("/a.html"), Some((true, "text/html text/xml".to_owned())), "{new}");
+        assert_eq!((types("/plain/a"), types("/off/a")), (None, None), "{new}");
+        assert_eq!(types("/app/a"), Some((true, "*".to_owned())), "{new}");
+        let (new, _) = good("server { listen 80; root /var/www; ssi_types text/css; location /a/ { ssi on; } }");
+        assert!(new.contains("includes responses on in text/html text/css"), "{new}");
     }
 
     #[test]

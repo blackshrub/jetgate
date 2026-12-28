@@ -295,7 +295,8 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         return Some(Next::Refuse(404));
     }
     known.question = None;
-    if known.is_beside {
+    // A page shows no more than its visitor may open. nginx does not look at that again for the parts of a page.
+    if known.is_beside && (known.within.is_none() || settings.like_nginx) {
         return None;
     }
     if settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass) && !known.is_page {

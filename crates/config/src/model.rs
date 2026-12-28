@@ -800,6 +800,7 @@ pub struct Settings {
     /// So many bytes of it leave as fast as they can before that.
     pub speed_after: u64,
     pub replace: Vec<Replace>,
+    pub includes: Option<Includes>,
 
     // Files.
     pub root: Option<Folder>,
@@ -924,6 +925,15 @@ pub struct Signed {
     pub is_md5: bool,
     /// Nobody is kept out: `{signed}` says how it is, and the steps of the configuration decide.
     pub lets_pass: bool,
+}
+
+/// Pages have commands in comments that the server carries out (server-side includes).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Includes {
+    /// Also in the answers of applications. A visitor may have written a part of them.
+    pub of_apps: bool,
+    /// The types of pages in small letters, or `*`.
+    pub types: Vec<String>,
 }
 
 /// A text in answers that another one takes the place of. Small and capital letters are the same.
@@ -1313,6 +1323,7 @@ impl Default for Settings {
             speed: 0,
             speed_after: 0,
             replace: Vec::new(),
+            includes: None,
             root: None,
             index: Vec::new(),
             tries: None,

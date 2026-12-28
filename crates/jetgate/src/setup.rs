@@ -319,9 +319,10 @@ impl Lines {
         ready.wants_answer = has_records && audit.is_some_and(|audit| audit.is_possible)
             || later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
         // A page for everybody is asked for as it is, and gets smaller here. The rules would have to unpack an answer that is
-        // compressed, and nothing can be replaced in it.
+        // compressed, and nothing can be replaced or filled in.
         let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
-        if settings.cache.store.is_some() && gets_smaller || is_read || !settings.replace.is_empty() {
+        let is_filled_in = settings.includes.as_ref().is_some_and(|includes| includes.of_apps);
+        if settings.cache.store.is_some() && gets_smaller || is_read || !settings.replace.is_empty() || is_filled_in {
             ready.replaced.add(CODINGS);
         }
         let is_told = |(name, _): &(String, Text)| name.eq_ignore_ascii_case(CODINGS);

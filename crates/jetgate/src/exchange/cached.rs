@@ -1,6 +1,7 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Client, Plan, Read, Sender, Shape, codings_for, conclude, forward, hints, is_replaced, prepare_as, send_smaller, tell_forms, write_path,
+    Changes, Client, Plan, Read, Sender, Shape, codings_for, conclude, forward, hints, is_replaced, prepare_as, send_smaller, tell_forms,
+    write_path,
 };
 use crate::{
     http::{self, Body, Head, write_field},
@@ -186,7 +187,7 @@ pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
 /// Answers with a page from the store.
 pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Made>) -> Way {
     let (known, age) = (&mut plan.known, page.age(here().time()));
-    let is_usual = page.status() == 200 && known.page_status.is_none() && known.is_plain() && known.area.settings.replace.is_empty();
+    let is_usual = page.status() == 200 && known.page_status.is_none() && known.is_plain() && !Changes::are_wanted(known, true);
     let shaped = if is_usual { Ok(usual(known, page, made, age)) } else { reshaped(known, app, page.status(), page.head(), age) };
     let mut sender = match shaped {
         Ok(sender) => sender,

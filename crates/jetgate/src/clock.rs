@@ -90,6 +90,63 @@ fn local_time(second: u64) -> libc::tm {
     }
 }
 
+/// Writes a time as a page wants it, with signs such as `%d` that stand for its parts. What nobody knows stays as it is.
+pub fn written(format: &str, second: u64, is_local: bool) -> Vec<u8> {
+    const LONG_DAYS: [&str; 7] = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"];
+    const LONG_MONTHS: [&str; 12] =
+        ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    let offset = if is_local { local_offset(second) } else { 0 };
+    let here = second.saturating_add_signed(offset);
+    let (days, rest) = ((here / 86_400) as i64, here % 86_400);
+    let ((year, month, date), long_day) = (civil(days), LONG_DAYS[(days % 7) as usize]);
+    let (hour, minute, rest, short) = (rest / 3600, rest / 60 % 60, rest % 60, year % 100);
+    let (twelve, half) = ((hour + 11) % 12 + 1, if hour < 12 { "AM" } else { "PM" });
+    // January and February come before the leap day.
+    let is_leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let of_year = (367 * (month as i64 + 1) - 362) / 12 + date - if month < 2 { 0 } else { 2 - i64::from(is_leap) };
+    let zone = format!("{}{:02}{:02}", if offset < 0 { '-' } else { '+' }, offset.abs() / 3600, offset.abs() / 60 % 60);
+    let number = month + 1;
+    let (mut out, mut parts) = (Vec::new(), format.split('%'));
+    out.extend_from_slice(parts.next().unwrap_or_default().as_bytes());
+    while let Some(part) = parts.next() {
+        let mut signs = part.chars();
+        let _ = match signs.next() {
+            Some('a') => write!(out, "{}", &long_day[..3]),
+            Some('A') => write!(out, "{long_day}"),
+            Some('b' | 'h') => write!(out, "{}", MONTHS[month]),
+            Some('B') => write!(out, "{}", LONG_MONTHS[month]),
+            Some('d') => write!(out, "{date:02}"),
+            Some('D') => write!(out, "{number:02}/{date:02}/{short:02}"),
+            Some('e') => write!(out, "{date:2}"),
+            Some('F') => write!(out, "{year}-{number:02}-{date:02}"),
+            Some('H') => write!(out, "{hour:02}"),
+            Some('I') => write!(out, "{twelve:02}"),
+            Some('j') => write!(out, "{of_year:03}"),
+            Some('m') => write!(out, "{number:02}"),
+            Some('M') => write!(out, "{minute:02}"),
+            Some('n') => writeln!(out),
+            Some('p') => write!(out, "{half}"),
+            Some('r') => write!(out, "{twelve:02}:{minute:02}:{rest:02} {half}"),
+            Some('R') => write!(out, "{hour:02}:{minute:02}"),
+            Some('s') => write!(out, "{second}"),
+            Some('S') => write!(out, "{rest:02}"),
+            Some('t') => write!(out, "\t"),
+            Some('T') => write!(out, "{hour:02}:{minute:02}:{rest:02}"),
+            Some('u') => write!(out, "{}", (days + 3) % 7 + 1),
+            Some('w') => write!(out, "{}", (days + 4) % 7),
+            Some('y') => write!(out, "{short:02}"),
+            Some('Y') => write!(out, "{year}"),
+            Some('z') => write!(out, "{zone}"),
+            Some('Z') => write!(out, "{}", if is_local { &zone } else { "GMT" }),
+            Some(other) => write!(out, "%{other}"),
+            // Two of them stand for one, and the text between them and the next one follows.
+            None => write!(out, "%{}", parts.next().unwrap_or_default()),
+        };
+        out.extend_from_slice(signs.as_str().as_bytes());
+    }
+    out
+}
+
 /// The seconds that local time is ahead of UTC, which change with summer time.
 pub fn local_offset(second: u64) -> i64 {
     local_time(second).tm_gmtoff
@@ -122,6 +179,24 @@ pub fn local(iso: bool, out: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dates_are_written_as_a_page_wants_them() {
+        // 29 February 2028, 13:05:09
+        let second = 1_835_442_309;
+        for (format, expected) in [
+            ("%A, %d-%b-%Y %H:%M:%S %Z", "Tuesday, 29-Feb-2028 13:05:09 GMT"),
+            ("%a %e %B %y, %I:%M %p", "Tue 29 February 28, 01:05 PM"),
+            ("%F %T %z %j %u %w %s", "2028-02-29 13:05:09 +0000 060 2 2 1835442309"),
+            ("100%% %q %", "100% %q %"),
+            ("%%d%d", "%d29"),
+            ("", ""),
+        ] {
+            assert_eq!(String::from_utf8_lossy(&written(format, second, false)), expected, "{format}");
+        }
+        assert_eq!(written("%j", 1_798_675_200, false), b"365", "31 December 2026");
+        assert_eq!(written("%j", 1_861_833_600, false), b"366", "31 December 2028");
+    }
 
     #[test]
     fn writes_and_reads_dates() {

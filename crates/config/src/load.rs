@@ -2599,6 +2599,7 @@ impl Loader {
             "app-underscore" => settings.underscores = self.switch(line),
             "replace" if words.len() == 1 && is_none => settings.replace.clear(),
             "replace" => self.replace(line, settings),
+            "includes" => settings.includes = self.includes(line),
             "expires" => {
                 settings.expires = match first.map(|word| &*word.text) {
                     Some("off") => None,
@@ -2921,6 +2922,28 @@ impl Loader {
         }
         let (from, to) = (self.text(from), self.text(to));
         settings.replace.push(Replace { from, to, is_once, types });
+    }
+
+    /// `includes [responses] on [in TYPE...]`, or `includes off`
+    fn includes(&mut self, line: &Line) -> Option<Includes> {
+        let is = |word: &Word, text: &str| word.text == text && !word.quoted;
+        let words = &line.words[1..];
+        let of_apps = words.first().is_some_and(|word| is(word, "responses"));
+        let types = match &words[usize::from(of_apps)..] {
+            [word] if !of_apps && is(word, "off") => return None,
+            [word] if is(word, "on") => vec!["text/html".to_owned()],
+            [on, word, types @ ..] if is(on, "on") && is(word, "in") && !types.is_empty() => {
+                if let Some(word) = types.iter().find(|word| word.text != "*" && !word.text.contains('/')) {
+                    return self.needs(line, Some(word), "types like text/html after in, or * for all").unwrap_or_default();
+                }
+                types.iter().map(|word| word.text.to_lowercase()).collect()
+            }
+            rest => {
+                let what = "on or off, or the words responses on, and after them nothing or in and types like text/xml";
+                return self.needs(line, rest.iter().find(|word| !is(word, "on")), what).unwrap_or_default();
+            }
+        };
+        Some(Includes { of_apps, types })
     }
 
     /// `signed SIGNATURE [until TIME] of TEXT [md5] [pass]`

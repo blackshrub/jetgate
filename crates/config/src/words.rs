@@ -112,6 +112,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "replace \"</head>\" \"<script src=/extra.js></script></head>\" once\nreplace http://localhost:3000 https://example.com in text/html text/css",
         "Changes a text in answers, in all places or only once. Without in and types: in pages, which are text/html.",
     ),
+    (
+        "includes",
+        Anywhere,
+        "includes on\nincludes responses on\nincludes on in text/html text/xml\nincludes off",
+        "Fills in what pages ask for in comments, such as <!--#include virtual=\"/menu.html\" -->: in files, and with the word responses in \
+         the answers of applications too. Without in and types: in pages, which are text/html.",
+    ),
     // Who may do what.
     ("allow", Anywhere, "allow 10.0.0.0/8\nallow private\nallow all", "Lets these addresses in, and nobody else."),
     ("deny", Anywhere, "deny 203.0.113.7\ndeny all", "Keeps these addresses out."),
@@ -470,6 +477,7 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("jwt", "token"),
     ("secure_link", "signed"),
     ("disable_symlinks", "links"),
+    ("ssi", "includes"),
     ("sub_filter", "replace"),
     ("forward_auth", "ask"),
     ("mirror", "copy"),

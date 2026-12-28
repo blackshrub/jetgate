@@ -272,6 +272,52 @@ example.com {
   compresses the result.
 - A response that may be changed has no `ETag` and no `Last-Modified` header, and range requests are not available for it.
 
+## Includes
+
+A menu or a footer that belongs to every page is written once and included by the pages, with a command in a comment:
+
+```html
+<!--#include virtual="/menu.html" -->
+<!--#include virtual="/cart?user=$cookie_id" stub="empty" -->
+```
+
+`includes on` fills in these commands when a page is sent, so the cache and the files keep the page as it was written:
+
+```jetgate
+example.com {
+  files /var/www
+  includes on
+  /shop/* {
+    app 127.0.0.1:3000
+    includes responses on
+  }
+}
+```
+
+`includes on` applies to files. `includes responses on` also applies to the responses of an application. Use it only for applications that
+encode `<` in the text of their users, because a comment in such a text would be a command as well.
+
+| Command | Effect |
+| --- | --- |
+| `include virtual="/menu.html"` | Inserts the response to this address of the same site: a file, or the response of an application. `file="menu.html"` counts from the folder of the page |
+| `… set="menu"`, `… wait="yes"` | Keeps the text in a variable instead, or waits for it before the page continues |
+| `block name="empty"` … `endblock`, `… stub="empty"` | The text between them replaces an included part that is empty or not available |
+| `echo var="client" default="none"` | Writes a [value](configuration.md), encoded for HTML. `encoding="url"` and `encoding="none"` select another form |
+| `set var="title" value="Shop"` | Sets a variable. An included page can read it, and what an included file sets is available afterwards |
+| `if expr="$arg_lang = de"`, `elif`, `else`, `endif` | Conditions, also with patterns: `$arg_lang = /^(de\|at)$/` |
+| `config timefmt="%d.%m.%Y" errmsg=""` | The form of dates, and the text that appears instead of a part that is not available |
+
+- jetgate fetches up to eight parts from applications at the same time and sends them in the order of the page. What stands before the first
+  of them reaches the browser at once.
+- A page shows its visitor only what the visitor may open: `deny`, `login` and `ask` also apply to included addresses. A path with
+  `internal` can be included and not be opened.
+- A part that is not available leaves a gap, and the log names the page, the part and the reason.
+- Without `in`, only the type `text/html` is searched. `includes on in text/html text/xml` selects other types, `in *` all of them.
+- A page with commands has no `ETag` and no `Last-Modified` header, and range requests are not available for it. Compression works.
+- Pages include each other up to 10 deep, with at most 500 parts for one request. A part has up to 8 MB. A page of more than
+  1 MB is sent as it is.
+- A page cannot start programs: `exec` is refused.
+
 ## Redirects and cookies
 
 An application often does not know the host name and the path that visitors use. jetgate corrects its redirects without configuration: an
@@ -471,6 +517,7 @@ For a site or a path:
 | `app-redirect http://localhost:3000/ /` | Replaces the beginning of the address in [redirects from the application server](#redirects-and-cookies). | its own address |
 | `app-cookie path /webshop/ /shop/` | Changes path, domain or flags of the [cookies of the application server](#redirects-and-cookies). Also `off`. | |
 | `hide X-Cache-Status` | A response header that is [not sent to clients](headers.md). | |
+| `includes on` | Fills in [parts of other pages](#includes), `<!--#include virtual="/menu.html" -->`. `includes responses on` also in responses of the application. | `off` |
 | `replace old new once` | Replaces text in responses. `off` disables the replacements of the site. | |
 
 Request headers whose names contain characters other than letters, digits and hyphens are not forwarded. Many application servers treat
@@ -497,12 +544,14 @@ For a group:
 ## Migrating from nginx
 
 jetgate reads `proxy_pass`, `upstream`, `proxy_next_upstream`, `proxy_ignore_client_abort`, `proxy_buffering`, `limit_rate`,
-`limit_rate_after`, `sub_filter` and the related directives unchanged. Two differences apply:
+`limit_rate_after`, `sub_filter`, `ssi` and the related directives unchanged. Three differences apply:
 
 - **Buffering:** nginx holds a response back until a buffer is full, so event streams require `proxy_buffering off`. jetgate forwards data
   as it arrives and buffers only for slow clients. The nginx sizes are kept: complete requests, and up to 1 GB of a response.
 - **Rewriting:** `sub_filter` in nginx does not find text in a compressed response, so `Accept-Encoding` has to be removed in the
   configuration. jetgate requires no such line.
+- **Includes:** the pages can stay as they are, with the names of the nginx variables in them. In such a configuration, `deny` and a login
+  do not apply to included addresses, as in nginx. In the language of jetgate they do.
 
 `sticky cookie` is translated to [`sticky`](#sticky-sessions). `sticky route` and `sticky learn` recognize a session by the cookie of the
 application. jetgate uses its own cookie for both, which assigns the client with the first response.

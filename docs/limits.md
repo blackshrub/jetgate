@@ -13,7 +13,6 @@ Linux container or in a virtual machine.
 | Not available | Alternative |
 | --- | --- |
 | Programs in Lua, JavaScript or Perl, and modules that are loaded at the start | An application behind jetgate. With [`ask`](access.md#external-authentication) it can also decide about each request. |
-| Server-side includes | The application. [`replace`](applications.md#response-rewriting) changes texts in a response. |
 | Conversion of images, XSLT for XML documents | A service for this purpose behind jetgate, with the [cache](cache.md) in front of it |
 | Writing files over WebDAV | An application that accepts the uploads |
 | Conversion between text encodings | UTF-8 in the application |

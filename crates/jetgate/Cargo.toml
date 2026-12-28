@@ -17,6 +17,7 @@ disk = { path = "../disk" }
 fastcgi = { path = "../fastcgi" }
 firewall = { path = "../firewall" }
 grpcweb = { path = "../grpcweb" }
+includes = { path = "../includes" }
 messages = { path = "../messages" }
 io-uring = "0.7.17"
 libc = "0.2"

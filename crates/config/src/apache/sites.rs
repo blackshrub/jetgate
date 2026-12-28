@@ -14,6 +14,7 @@ mod https;
 mod logins;
 mod logs;
 mod marks;
+mod parts;
 mod paths;
 mod proxy;
 mod sections;
@@ -75,7 +76,7 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
     typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote \
     deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
-    brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ";
+    brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ssietag ssilastmodified ssiaccessenable ";
 
 /// What `translate` looks at in its own places.
 pub(super) const DONE: &str = " secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
@@ -420,6 +421,19 @@ impl<'a> Sites<'a> {
         if is_in(DONE, name) || name.contains(' ') || proxy::is_open(line) || groups::is_about_one(line) {
             return;
         }
+        if parts::about(line).is_some() {
+            return;
+        }
+        if name == "xbithack" {
+            if !values(line).eq_ignore_ascii_case("off") {
+                self.once(
+                    line.at(),
+                    "XBitHack fills in pages by the rights of their files, and jetgate goes by the names".to_owned(),
+                    Some("Give these pages an ending of their own, and write: AddOutputFilter INCLUDES .shtml"),
+                );
+            }
+            return;
+        }
         if name == "sethandler" && values(line).eq_ignore_ascii_case("balancer-manager") {
             let text = "jetgate has no page that shows and changes the servers of a balancer".to_owned();
             let fix = "Take the section out. \"jetgate pause\" takes a server out for a while, and in our own language the line \"metrics\" \
@@ -553,6 +567,9 @@ impl<'a> Sites<'a> {
                 lines.extend(root.map(|root| make(host.line, "files", vec![root])));
                 self.kept(host.lines, &mut lines);
                 let mut own = Vec::new();
+                for line in self.main {
+                    self.filled_in(line, (host.lines, None), &mut own);
+                }
                 if !std::ptr::eq(host.lines, self.main) {
                     self.sections(host.lines, (host.lines, &[]), None, &mut own);
                 }

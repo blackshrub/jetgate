@@ -135,7 +135,7 @@ fn is_for_all(name: &str, path: &[u8]) -> bool {
 fn may_open(known: &Known) -> bool {
     let (settings, is_get) = (&known.area.settings, !known.sends() && !known.is_head());
     // Where jetgate changes the text, a page may need other files than it says.
-    let is_wanted = settings.early_hints && settings.replace.is_empty() && is_get;
+    let is_wanted = settings.early_hints && settings.replace.is_empty() && settings.includes.is_none() && is_get;
     is_wanted && known.header(b"sec-fetch-dest").next().is_none_or(|what| what == b"document")
 }
 

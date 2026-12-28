@@ -81,7 +81,7 @@ Each page of this documentation names the directives that jetgate reads unchange
 
 | Subject | Directives | Details |
 | --- | --- | --- |
-| Reverse proxy and load balancing | `proxy_pass`, `upstream`, `proxy_next_upstream`, `sub_filter` | [Applications](applications.md#migrating-from-nginx) |
+| Reverse proxy and load balancing | `proxy_pass`, `upstream`, `proxy_next_upstream`, `sub_filter`, `ssi` | [Applications](applications.md#migrating-from-nginx) |
 | PHP | `fastcgi_pass`, `fastcgi_param`, `fastcgi_cache` | [PHP](php.md#migrating-from-nginx) |
 | Cache | `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_purge` | [Cache](cache.md#migrating-from-nginx) |
 | Access | `allow`, `deny`, `auth_request`, `satisfy`, `limit_req`, `limit_conn`, `secure_link` | [Access control](access.md#migrating-from-nginx) |
@@ -115,6 +115,8 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
 - **Order:** Apache uses the first `ProxyPass` that matches, and jetgate the longest address. If a line is never reached in Apache,
   `jetgate check` names it.
 - **Applications with HTTPS:** Apache does not verify their certificates by default. jetgate keeps this and recommends `checked` instead.
+- **Pages with includes:** `AddOutputFilter INCLUDES .shtml` applies in the folders that allow it with `Options +Includes`, as before. A page
+  cannot start programs with `exec`, and `XBitHack` is not supported.
 
 `RewriteRule`, balancers (`balancer://`) and the handlers for PHP are not translated yet, except for a redirect to HTTPS. `jetgate check`
 reports each of them with file and line. In the language of jetgate, a site with an application and PHP needs four lines:
@@ -170,7 +172,7 @@ Without `/` at the beginning of that value it counts from the folder of the new 
 These functions do not exist in jetgate, and `jetgate check` reports every line that asks for one of them:
 
 - programs inside the server: Lua, JavaScript and Perl
-- server side includes, and changes to pictures and XML
+- changes to pictures and XML
 - memcached, SCGI and the uwsgi protocol. uWSGI is reached over HTTP with its option `--http-socket`
 - file changes over WebDAV
 - mail proxying

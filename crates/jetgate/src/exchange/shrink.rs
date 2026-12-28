@@ -1,5 +1,5 @@
 //! Answers that get smaller on their way to the visitor.
-use super::{Client, Sender};
+use super::{Client, Sender, includes};
 use crate::{
     http::{self, Body, Headers, write_field},
     known::Known,
@@ -94,6 +94,15 @@ impl Sender {
 /// Sends all of a text in a smaller form, which is made first unless somebody has done that already. One in which something changes is
 /// made anew for each visitor.
 pub async fn send_smaller(client: &mut Client<'_>, known: &mut Known<'_>, whole: Whole, mut sender: Sender) -> io::Result<()> {
+    if sender.changes.as_ref().is_some_and(|changes| changes.fills_in) {
+        match includes::all_of(&whole, includes::LONGEST_PAGE).await? {
+            Some(text) => {
+                let modified = if let Whole::File(file) = &whole { file.date.as_bytes() } else { b"" };
+                return Box::pin(includes::send(client, known, &text, modified, sender)).await;
+            }
+            None => includes::leave(known),
+        }
+    }
     let length = whole.length();
     if length <= LONGEST && sender.changes.is_none() {
         let mut head = sender.head.take().unwrap_or_default();

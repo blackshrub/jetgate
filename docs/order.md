@@ -25,8 +25,9 @@ application is still creating a page, jetgate relies on earlier responses:
 - If nobody has requested the page yet, jetgate announces the files that the last two pages of the same host had in common.
 - After a new version of the site, the old file names are announced once more at most.
 
-jetgate sends the hints to browsers that open a page over HTTP/2 or HTTP/3. It sends none where [`replace`](applications.md) changes the
-text of the responses. If the application sends a 103 response of its own, jetgate forwards its `Link` headers to the browser as well.
+jetgate sends the hints to browsers that open a page over HTTP/2 or HTTP/3. It sends none where
+[`replace`](applications.md#response-rewriting) or [`includes`](applications.md#includes) changes the page. If the application sends a 103
+response of its own, jetgate forwards its `Link` headers to the browser as well.
 
 ## Paint-First Delivery
 

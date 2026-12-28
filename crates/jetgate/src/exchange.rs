@@ -52,6 +52,7 @@ mod cookies;
 pub mod fault;
 mod grpc;
 pub mod hints;
+mod includes;
 pub mod purge;
 mod replace;
 mod script;
@@ -852,7 +853,7 @@ async fn say(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, to: Op
     let (kind, mut text) = text;
     let settings = &known.area.settings;
     if !settings.replace.is_empty()
-        && let Some(mut changes) = Changes::in_type(known, route::kind_or(settings, known.path(), kind).as_bytes())
+        && let Some(mut changes) = Changes::in_type(known, route::kind_or(settings, known.path(), kind).as_bytes(), true)
     {
         text = changes.apply(Text::from(text).into(), true).to_vec();
     }
@@ -934,6 +935,10 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
     match client {
         Client::One(client) => client.send_file(head, file.descriptor(), range).await,
         Client::Many(client) => client.send_file(head, file.descriptor(), range).await,
+        Client::Aside(aside) if known.within.is_some() => match includes::all_of(&Whole::File(file), includes::LONGEST_PART).await? {
+            Some(text) => aside.answer(head, &text),
+            None => Err(ErrorKind::OutOfMemory.into()),
+        },
         // Nobody asks a large file whether somebody may pass.
         Client::Nobody | Client::Aside(_) => Ok(()),
     }
@@ -1998,6 +2003,24 @@ async fn deliver<'s>(
             }
         }
     }
+    let mut fills_in = sender.changes.as_ref().is_some_and(|changes| changes.fills_in) && !matches!(client, Client::Nobody);
+    if fills_in {
+        // A page is filled in once all of it is here.
+        source.link.kind.set(Kind::Long);
+        while !last && part.len() <= includes::LONGEST_PAGE {
+            match source.next().await {
+                Ok((more, is_last)) => {
+                    part.append(&more);
+                    last = is_last;
+                }
+                Err(e) => return Ok(Some(broken(plan, app, &e))),
+            }
+        }
+        if !last || part.len() > includes::LONGEST_PAGE {
+            fills_in = false;
+            includes::leave(&plan.known);
+        }
+    }
     plan.known.reply.size = part.len() as u64;
     let mut fill = plan.fill.take();
     if fill.is_some() {
@@ -2012,7 +2035,11 @@ async fn deliver<'s>(
             Reused::new(send_smaller(client, &mut plan.known, whole, sender)).await?;
             return Ok(None);
         }
-        sender.send(client, &mut plan.known, part, Then::Nothing).await?;
+        if fills_in {
+            Box::pin(includes::send(client, &mut plan.known, &part, b"", sender)).await?;
+        } else {
+            sender.send(client, &mut plan.known, part, Then::Nothing).await?;
+        }
         return Ok(None);
     }
     let setup = plan.known.setup;

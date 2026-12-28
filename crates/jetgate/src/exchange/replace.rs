@@ -15,6 +15,8 @@ pub struct Changes {
     pairs: Vec<Pair>,
     /// The end of what has come so far, if one of the texts may begin there.
     held: Vec<u8>,
+    /// Commands in it are carried out first.
+    pub fills_in: bool,
 }
 
 struct Pair {
@@ -27,16 +29,16 @@ struct Pair {
 impl Changes {
     /// What changes in an answer of an application. Nothing if it stays as it is.
     pub fn new(known: &Known, status: u16, head: &(impl Headers + ?Sized)) -> Option<Box<Self>> {
-        if known.area.settings.replace.is_empty() || matches!(status, 100..=199 | 204 | 304) || head.first(b"content-length") == Some(b"0")
-        {
+        if !Self::are_wanted(known, true) || matches!(status, 100..=199 | 204 | 304) || head.first(b"content-length") == Some(b"0") {
             return None;
         }
-        let changes = Self::in_type(known, head.first(b"content-type")?)?;
+        let changes = Self::in_type(known, head.first(b"content-type")?, true)?;
         if let Some(how) = head.all(b"content-encoding").find(|how| !how.eq_ignore_ascii_case(b"identity")) {
             let how = String::from_utf8_lossy(how);
             let line = format!(
-                "An application compresses its answers with {how} although it is not asked to, and \"replace\" finds no text in them. \
-                 Switch that off in the application: jetgate compresses them for visitors"
+                "An application compresses its answers with {how} although it is not asked to, and \"{}\" finds no text in them. \
+                 Switch that off in the application: jetgate compresses them for visitors",
+                if changes.fills_in { "includes" } else { "replace" }
             );
             fault::say(line, known);
             return None;
@@ -44,15 +46,23 @@ impl Changes {
         Some(changes)
     }
 
+    /// Whether answers here may change: those of applications, or files.
+    pub fn are_wanted(known: &Known, is_of_app: bool) -> bool {
+        let settings = &known.area.settings;
+        !settings.replace.is_empty() || settings.includes.as_ref().is_some_and(|includes| includes.of_apps || !is_of_app)
+    }
+
     /// What changes in answers of this type.
-    pub fn in_type(known: &Known, kind: &[u8]) -> Option<Box<Self>> {
+    pub fn in_type(known: &Known, kind: &[u8], is_of_app: bool) -> Option<Box<Self>> {
         let kind = types::bare(kind);
         let is_meant = |wanted: &String| wanted == "*" || wanted.as_bytes().eq_ignore_ascii_case(kind);
+        let includes = known.area.settings.includes.as_ref().filter(|includes| includes.of_apps || !is_of_app);
+        let fills_in = includes.is_some_and(|includes| includes.types.iter().any(is_meant));
         let all = known.area.settings.replace.iter().filter(|one| one.types.iter().any(is_meant));
         let pairs =
             all.map(|one| Pair { from: known.filled(&one.from).to_ascii_lowercase(), to: known.filled(&one.to), is_once: one.is_once });
         let pairs: Vec<Pair> = pairs.filter(|pair| !pair.from.is_empty()).collect();
-        (!pairs.is_empty()).then(|| Box::new(Self { pairs, held: Vec::new() }))
+        (fills_in || !pairs.is_empty()).then(|| Box::new(Self { pairs, held: Vec::new(), fills_in }))
     }
 
     /// Puts the new texts into the next part of an answer. What may be the beginning of a text waits for the part after it.
@@ -137,7 +147,7 @@ mod tests {
 
     fn changes(pairs: &[(&str, &str, bool)]) -> Changes {
         let pair = |&(from, to, is_once): &(&str, &str, bool)| Pair { from: from.into(), to: to.into(), is_once };
-        Changes { pairs: pairs.iter().map(pair).collect(), held: Vec::new() }
+        Changes { pairs: pairs.iter().map(pair).collect(), held: Vec::new(), fills_in: false }
     }
 
     fn part(text: &str) -> Part {

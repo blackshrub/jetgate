@@ -8,6 +8,7 @@ use super::{
     logins::{self, How, Login},
     make,
     marks::{Asker, When, goes_by, is_set},
+    parts::{self, About},
     paths::block,
     word,
 };
@@ -202,6 +203,9 @@ pub(super) struct Section<'a> {
     /// How somebody logs in.
     how: Vec<&'a Line>,
     list: Option<bool>,
+    /// Whether pages may have parts, and whether these pages have them. Both have to be so.
+    may_fill: Option<bool>,
+    fills: Option<bool>,
     lines: Vec<Line>,
     is_used: Cell<bool>,
 }
@@ -214,6 +218,8 @@ struct State<'a> {
     any: bool,
     how: How<'a>,
     list: bool,
+    may_fill: bool,
+    fills: bool,
     /// The last section with a rule about visitors.
     rule: Option<&'a Line>,
     lines: Vec<Line>,
@@ -228,6 +234,8 @@ impl<'a> State<'a> {
         self.how.extend(section.how.iter().map(|&line| (line.name(), line)));
         self.old = section.old.clone().or(self.old.take());
         self.list = section.list.unwrap_or(self.list);
+        self.may_fill = section.may_fill.unwrap_or(self.may_fill);
+        self.fills = section.fills.unwrap_or(self.fills);
         self.lines.retain(|line| !section.lines.iter().any(|new| kind(new) == kind(line)));
         self.lines.extend(section.lines.iter().cloned());
     }
@@ -492,15 +500,17 @@ impl<'a> Sites<'a> {
         Some(if allow_wins { allow.or(others) } else { allow.and(others) })
     }
 
-    /// Whether folders without a start page show their files.
-    fn options(&mut self, line: &'a Line) -> Option<bool> {
-        let mut list = None;
+    /// Whether folders without a start page show their files, and whether pages may have parts.
+    fn options(&mut self, line: &'a Line) -> [Option<bool>; 2] {
+        let (mut list, mut may_fill) = (None, None);
         for word in &line.words[1..] {
             let (sign, name) = word.text.split_at(usize::from(word.text.starts_with(['+', '-'])));
             let name = name.to_ascii_lowercase();
             match (&*name, sign) {
-                ("indexes" | "all", _) => list = Some(sign != "-"),
-                ("execcgi" | "includes" | "includesnoexec", "" | "+") => {
+                ("indexes", _) => list = Some(sign != "-"),
+                ("includes" | "includesnoexec", _) => may_fill = Some(sign != "-"),
+                ("all", _) => (list, may_fill) = (Some(sign != "-"), Some(sign != "-")),
+                ("execcgi", "" | "+") => {
                     let text = format!("\"{}\" lets files run as programs, and jetgate does not do that", self.shown(line));
                     let fix = format!("Take {} out if no page needs it, or let an app answer these addresses", word.text);
                     self.once(line.at(), text, Some(&fix));
@@ -516,11 +526,50 @@ impl<'a> Sites<'a> {
                 _ => {}
             }
             // Without a sign the line starts anew.
-            if sign.is_empty() && list.is_none() {
-                list = Some(false);
+            if sign.is_empty() {
+                (list, may_fill) = (list.or(Some(false)), may_fill.or(Some(false)));
             }
         }
-        list
+        [list, may_fill]
+    }
+
+    /// Notes which pages have parts, if a line says that and another one allows it.
+    pub(super) fn filled_in(
+        &mut self,
+        line: &'a Line,
+        (site, within): (&'a [Line], Option<&Section<'a>>),
+        all: &mut Vec<Section<'a>>,
+    ) -> Option<bool> {
+        if !parts::is_anywhere(self.main, &parts::is_allowed) {
+            return None;
+        }
+        let endings = match parts::about(line)? {
+            About::All(fills) => return Some(fills),
+            About::Endings(endings) => endings,
+        };
+        let (below, folder, rank) = match within.map(|section| (&section.place, section.rank)) {
+            None => ("", None, (2, 0)),
+            // Names of files count after the folder that they are in.
+            Some((Place::Folder(folder), (_, depth))) => ("", Some(folder.clone()), (2, 1 + depth)),
+            Some((Place::Address(url), rank)) => (&**url, None, rank),
+            Some(_) => {
+                self.once(
+                    line.at(),
+                    format!("\"{}\" stands in a section for a pattern, and this version cannot put both together", self.shown(line)),
+                    Some("Write it into the section of the folder"),
+                );
+                return None;
+            }
+        };
+        let Some(head) = parts::pattern(endings, below, [self.main, site]) else {
+            let text = format!("\"{}\" is not whole", self.shown(line));
+            self.once(line.at(), text, Some("Write it like: AddOutputFilter INCLUDES .shtml"));
+            return None;
+        };
+        let section = Section::new(line, Place::Pattern(head, folder), rank);
+        section.is_used.set(true);
+        all.push(Section { fills: Some(true), ..section });
+        None
     }
 
     /// The sections among these lines, and `Options` outside of them.
@@ -534,8 +583,18 @@ impl<'a> Sites<'a> {
         for line in lines {
             if within.is_none() && line.name() == "options" {
                 let place = Place::Address(String::new());
-                let list = self.options(line);
-                all.push(Section { list, ..Section::new(line, place, (0, 0)) });
+                let [list, may_fill] = self.options(line);
+                all.push(Section { list, may_fill, ..Section::new(line, place, (0, 0)) });
+            }
+            // Each site has its own start pages, so names that stand above the sites come again with every one.
+            let is_for_each = std::ptr::eq(site, self.main) && matches!(parts::about(line), Some(About::Endings(_)));
+            if within.is_none()
+                && !is_for_each
+                && let Some(fills) = self.filled_in(line, (site, None), all)
+            {
+                let section = Section::new(line, Place::Address(String::new()), (0, 0));
+                section.is_used.set(true);
+                all.push(Section { fills: Some(fills), ..section });
             }
             if within.is_none() && line.name() == htaccess::ENDED {
                 self.once(line.at(), line.words[1].text.clone(), Some(&line.words[2].text));
@@ -607,7 +666,10 @@ impl<'a> Sites<'a> {
                     }
                     "order" | "allow" | "deny" | "satisfy" => old.push(line),
                     name if is_in(logins::NAMES, name) => section.how.push(line),
-                    "options" => section.list = self.options(line).or(section.list),
+                    "options" => {
+                        let [list, may_fill] = self.options(line);
+                        (section.list, section.may_fill) = (list.or(section.list), may_fill.or(section.may_fill));
+                    }
                     "allowoverride" | "allowoverridelist" => {
                         if !logins::is(line, "none") && self.is_new("access files") {
                             let text = "the files .htaccess are read together with the configuration, so a later change to one of them \
@@ -657,6 +719,9 @@ impl<'a> Sites<'a> {
             self.kept(inner, &mut section.lines);
             self.smaller(inner, &[self.main, lines], &mut section.lines);
             self.marks(inner);
+            for line in inner {
+                section.fills = self.filled_in(line, (site, Some(&section)), all).or(section.fills);
+            }
             // `*.txt` is also about A.TXT here, so a rule that lets people in says it exactly.
             let lets_in = [&section.new, &section.old].into_iter().flatten().any(|who| !who.is_nobody());
             if let Place::Pattern(head, _) = &mut section.place
@@ -807,7 +872,9 @@ impl<'a> Sites<'a> {
         for (number, section) in all.iter().enumerate() {
             let is_inside = |start: &String| node.folder.as_deref().is_some_and(|folder| below(folder, start).is_some());
             let mut head = match &section.place {
-                Place::Pattern(..) if has_no_files && section.line.name().starts_with("files") => continue,
+                Place::Pattern(..) if has_no_files && (section.line.name().starts_with("files") || section.line.block.is_none()) => {
+                    continue;
+                }
                 Place::Pattern(head, within) if within.as_ref().is_none_or(is_inside) => head.clone(),
                 Place::Folders(_) if parts[number].is_some() => Vec::new(),
                 _ => continue,
@@ -917,6 +984,18 @@ impl<'a> Sites<'a> {
         if state.list != outer.list {
             out.push(make(from, "list", vec![word(&from.words[0], if state.list { "on" } else { "off" })]));
         }
+        let (fills, before) = (state.may_fill && state.fills, outer.may_fill && outer.fills);
+        // The names around this block may have parts, and here they may not.
+        let ends = outer.may_fill && !state.may_fill && parts::is_anywhere(self.main, &parts::fills);
+        if fills != before || ends {
+            // Names are about files. All other places may also belong to an application.
+            let words = match () {
+                () if !fills => vec!["off"],
+                () if from.block.is_none() => vec!["on"],
+                () => vec!["responses", "on"],
+            };
+            out.push(make(from, "includes", words.into_iter().map(|text| word(&from.words[0], text)).collect()));
+        }
         let known: Vec<_> = outer.lines.iter().map(|line| text(std::slice::from_ref(line))).collect();
         out.extend(state.lines.iter().filter(|line| !known.contains(&text(std::slice::from_ref(line)))).cloned());
         out
@@ -959,6 +1038,8 @@ impl<'a> Section<'a> {
             any: false,
             how: Vec::new(),
             list: None,
+            may_fill: None,
+            fills: None,
             lines: Vec::new(),
             is_used: Cell::new(false),
         }

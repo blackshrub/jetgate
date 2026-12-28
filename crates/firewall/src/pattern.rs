@@ -160,6 +160,27 @@ fn syntax() -> syntax::Config {
     syntax::Config::new().unicode(false).utf8(false).dot_matches_new_line(true)
 }
 
+/// A pattern that comes with a page while the server runs. It cannot get large, and nothing of it is left when it is let go.
+pub struct Small(Regex);
+
+impl Small {
+    const MOST: usize = 256 << 10;
+
+    /// Nothing if it cannot be read or is too large.
+    pub fn new(pattern: &[u8]) -> Option<Self> {
+        let config = Config::new().utf8_empty(false).nfa_size_limit(Some(Self::MOST)).hybrid_cache_capacity(Self::MOST);
+        Regex::builder().configure(config).syntax(syntax()).build(&translate(pattern)).ok().map(Self)
+    }
+
+    /// What the pattern and each of its groups have found, if it fits.
+    pub fn groups<'t>(&self, text: &'t [u8]) -> Option<Vec<&'t [u8]>> {
+        let mut found = self.0.create_captures();
+        self.0.captures(text, &mut found);
+        let group = |number| found.get_group(number).map_or(&[][..], |span| &text[span.range()]);
+        found.is_match().then(|| (0..found.group_len()).map(group).collect())
+    }
+}
+
 fn compile(text: &str) -> Result<Regex, String> {
     let config = Config::new().utf8_empty(false).nfa_size_limit(Some(64 << 20)).hybrid_cache_capacity(Built::MOST_PER_PATTERN);
     let regex = Regex::builder().configure(config).syntax(syntax()).build(text);

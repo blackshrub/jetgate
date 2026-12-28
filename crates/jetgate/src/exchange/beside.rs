@@ -46,6 +46,14 @@ fn like(known: &Known, method: &[u8], is_left_out: impl Fn(&[u8]) -> bool) -> Te
     head
 }
 
+/// The head of a request for a part of the page that the visitor gets.
+pub fn for_part(known: &Known) -> Text {
+    let other = ["accept-encoding", "range", "connection", "upgrade"];
+    let mut head = like(known, b"GET", |name| has(&ABOUT_BODIES, name) || has(&CONDITIONS, name) || has(&other, name));
+    head.extend_from_slice(b"\r\n");
+    head
+}
+
 /// The application of a block that was made for it.
 fn application<'s>(known: &mut Known<'s>, area: &'s Area) -> Next<'s> {
     known.area = area;
@@ -57,20 +65,30 @@ fn application<'s>(known: &mut Known<'s>, area: &'s Area) -> Next<'s> {
 pub struct Aside {
     head: Text,
     body: Vec<u8>,
+    /// It is a part of a page and has so many bytes at most. Otherwise only what follows a no is read.
+    most: Option<usize>,
 }
 
 impl Aside {
+    pub fn for_page(most: usize) -> Self {
+        Self { most: Some(most), ..Self::default() }
+    }
+
+    pub fn into_parts(self) -> (Text, Vec<u8>) {
+        (self.head, self.body)
+    }
+
     pub fn answer(&mut self, head: Text, first: &[u8]) -> io::Result<()> {
         self.head = head;
         self.send(first)
     }
 
     pub fn send(&mut self, part: &[u8]) -> io::Result<()> {
-        // With a yes, nobody reads what else was said.
-        if self.head.get(9) == Some(&b'2') {
+        // With a yes, nobody reads what else was said. A page shows nothing else.
+        if (self.head.get(9) == Some(&b'2')) != self.most.is_some() {
             return Ok(());
         }
-        if self.body.len() + part.len() > MOST_ASIDE {
+        if self.body.len() + part.len() > self.most.unwrap_or(MOST_ASIDE) {
             return Err(ErrorKind::OutOfMemory.into());
         }
         self.body.extend_from_slice(part);
@@ -151,7 +169,7 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
         keep(&["www-authenticate"], &mut known.extra);
         return Ok(Some(Next::Refuse(if question.is_short && !is_no { 500 } else { status })));
     }
-    let Aside { mut head, body } = aside;
+    let (mut head, body) = aside.into_parts();
     known.status = status;
     without(&mut head, b"content-length");
     let _ = write!(head, "content-length: {}\r\n", body.len());

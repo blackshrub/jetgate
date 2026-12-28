@@ -91,7 +91,7 @@ pub struct File {
     pub length: u64,
     modified: u64,
     /// The same as a date, and the name of this very content.
-    date: String,
+    pub date: String,
     etag: String,
     content: Content,
     shared: Arc<Shared>,
@@ -432,7 +432,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     }
     let (settings, ready) = (&known.area.settings, known.setup.ready(known.area));
     let kind = route::kind_of(settings, known.path());
-    let changes = Changes::in_type(known, kind.as_bytes()).filter(|_| plain.length > 0);
+    let changes = Changes::in_type(known, kind.as_bytes(), false).filter(|_| plain.length > 0);
     let is_changed = changes.is_some();
     let lying = if settings.compress.ready_made && !is_changed { &entry.lying[..] } else { &[] };
     let own = ready.smaller.as_ref().filter(|own| own.fits_file(kind, plain.length));

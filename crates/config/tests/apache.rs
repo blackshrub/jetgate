@@ -792,6 +792,55 @@ fn rules_that_would_leave_a_folder_open_are_refused() {
     }
 }
 
+/// Apache asks for two things: a line that fills in the parts of a page, and one that allows it in that folder.
+#[test]
+fn pages_with_parts_stay_what_they_are() {
+    let (written, notes) = said(
+        "parts",
+        "Listen 80\n\
+         AddType text/html .shtml\n\
+         AddOutputFilter INCLUDES .shtml\n\
+         <VirtualHost *:80>\n\
+         ServerName example.com\n\
+         DocumentRoot /var/www\n\
+         DirectoryIndex index.shtml index.html\n\
+         <Directory /var/www>\n\
+         Options +Includes\n\
+         </Directory>\n\
+         <Directory /var/www/upload>\n\
+         Options -Includes\n\
+         </Directory>\n\
+         ProxyPass /app/ http://127.0.0.1:3000/\n\
+         <Location /app/>\n\
+         SetOutputFilter INCLUDES\n\
+         Options +IncludesNoExec\n\
+         </Location>\n\
+         </VirtualHost>\n\
+         <VirtualHost *:80>\n\
+         ServerName old.example.com\n\
+         DocumentRoot /var/old\n\
+         <Directory /var/old/pages>\n\
+         Options Includes\n\
+         AddHandler server-parsed .html .htm\n\
+         XBitHack off\n\
+         </Directory>\n\
+         </VirtualHost>\n\
+         ",
+    );
+    assert_eq!(
+        written,
+        "type text/html shtml\n\nhttp://example.com, http://* {\n    index index.shtml index.html\n    files /var/www\n\n    \
+         /app/* {\n        app http://127.0.0.1:3000/\n        app-header Host 127.0.0.1:3000\n        includes responses on\n    }\n\n    \
+         /app {\n        includes responses on\n    }\n\n    \
+         /upload/* {\n        includes off\n    }\n\n    \
+         ~* (?:\\.shtml|/)$ {\n        includes on\n    }\n}\n\n\
+         http://old.example.com {\n    files /var/old\n\n    \
+         /pages/* {\n        ~* (?:\\.(?:html|htm)|/)$ {\n            includes on\n        }\n\n        \
+         ~* \\.shtml$ {\n            includes on\n        }\n    }\n}\n"
+    );
+    assert_eq!(notes, [""; 0]);
+}
+
 /// Texts get smaller without a line for it, so only what differs from that becomes one.
 #[test]
 fn compression_becomes_a_line_only_where_it_differs() {
@@ -882,7 +931,7 @@ fn filters_that_do_something_else_say_what_to_write() {
          AddOutputFilter DEFLATE .xyzzy\n\
          AddOutputFilterByType DEFLATE\n\
          SetOutputFilter RATE_LIMIT\n\
-         AddOutputFilter INCLUDES .shtml\n\
+         AddOutputFilterByType INCLUDES text/html\n\
          SetOutputFilter proxy-html\n\
          <Location />\n\
          Options +Includes\n\
@@ -914,22 +963,17 @@ fn filters_that_do_something_else_say_what_to_write() {
          | ^^^^^^^^^^^^^^^\n  \
          Write it into the site in our own language: speed 400KB\n\
          \n\
-         httpd.conf:9:1: \"AddOutputFilter INCLUDES .shtml\" sends answers through \"INCLUDES\", which jetgate does not have\n  \
-         9 | AddOutputFilter INCLUDES .shtml\n    \
-         | ^^^^^^^^^^^^^^^\n  \
-         Let the application put the parts of these pages together, or write whole pages.\n\
+         httpd.conf:9:1: \"AddOutputFilterByType INCLUDES text/html\" sends answers through \"INCLUDES\", which jetgate does not have\n  \
+         9 | AddOutputFilterByType INCLUDES text/html\n    \
+         | ^^^^^^^^^^^^^^^^^^^^^\n  \
+         Write it into the site in our own language: includes responses on\n\
          \n\
          httpd.conf:10:1: \"SetOutputFilter proxy-html\" sends answers through \"proxy-html\", which jetgate does not have\n  \
          10 | SetOutputFilter proxy-html\n     \
          | ^^^^^^^^^^^^^^^\n  \
          Take the line out if you can do without it.\n\
          \n\
-         httpd.conf:12:1: \"Options +Includes\" lets files run as programs, and jetgate does not do that\n  \
-         12 | Options +Includes\n     \
-         | ^^^^^^^\n  \
-         Take +Includes out if no page needs it, or let an app answer these addresses\n\
-         \n\
-         7 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
+         6 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
          Change the lines above, then look again with: jetgate check FOLDER\n\
          "
     );

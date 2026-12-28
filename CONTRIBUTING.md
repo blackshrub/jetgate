@@ -59,6 +59,7 @@ target/quick/jetgate example.conf
 | `crates/certificates` | Ordering and renewing certificates |
 | `crates/cache` | The cache |
 | `crates/disk` | The place of the cache on the disk |
+| `crates/includes` | The reader for commands in pages, such as `<!--#include virtual="/menu.html" -->` |
 | `crates/compress` | Compression |
 | `crates/fastcgi` | FastCGI, SCGI and uwsgi |
 | `crates/tokens`, `crates/passwords`, `crates/signin` | JSON Web Tokens, password files and OpenID Connect |
