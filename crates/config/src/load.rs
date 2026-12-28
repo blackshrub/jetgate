@@ -367,6 +367,10 @@ impl Loader {
 
     /// A word that is left out without a sound would be a trap.
     fn has_too_many(&mut self, line: &Line) -> bool {
+        // A login has a file and a title, and after `for` as many names as there are.
+        if line.name() == "login" && line.words.iter().skip(2).take(2).any(|word| word.text == "for") {
+            return false;
+        }
         let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text));
         let Some(word) = most.checked_add(1).and_then(|first| line.words.get(first)) else { return false };
         let (_, fix) = if self.trial { (None, Fix::Nothing) } else { self.right(line, Some(word), "") };
@@ -2104,8 +2108,15 @@ impl Loader {
             "login" if is_off => settings.login = None,
             "login" => match first {
                 Some(file) => {
-                    let realm = words.get(1).map_or_else(|| Text::fixed("Login"), |word| self.text(word));
-                    settings.login = Some(Login { realm, file: PathBuf::from(&file.text) });
+                    let at = words.iter().skip(1).take(2).position(|word| word.text == "for").map(|at| at + 1);
+                    let names: Vec<_> = words.iter().skip(at.map_or(words.len(), |at| at + 1)).map(|word| word.text.clone()).collect();
+                    // Without a name it would be everybody.
+                    if at.is_some() && names.is_empty() {
+                        self.needs(line, words.last(), "a name after \"for\"").unwrap_or_default()
+                    }
+                    let title = words.get(1).filter(|_| at != Some(1));
+                    let realm = title.map_or_else(|| Text::fixed("Login"), |word| self.text(word));
+                    settings.login = Some(Login { realm, file: PathBuf::from(&file.text), names });
                 }
                 None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
             },

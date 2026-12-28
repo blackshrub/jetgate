@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 mod headers;
 mod https;
+mod logins;
 mod logs;
 mod marks;
 mod paths;
@@ -34,13 +35,7 @@ const LATER: &[(&str, &[&str])] = &[
             "If",
             "ElseIf",
             "Else",
-            "Satisfy",
             "AllowMethods",
-            "AuthType",
-            "AuthName",
-            "AuthUserFile",
-            "AuthGroupFile",
-            "AuthBasicProvider",
             "SSLVerifyClient",
             "SSLVerifyDepth",
             "SSLCACertificateFile",
@@ -108,7 +103,7 @@ const DONE: &str = " customlog transferlog logformat directoryindex redirect red
     directory directorymatch files filesmatch location locationmatch require requireall requireany requirenone \
     order allow deny allowoverride allowoverridelist options \
     addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \
-    unsetenv passenv ";
+    unsetenv passenv satisfy authtype authname authuserfile authgroupfile authbasicprovider ";
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
@@ -381,6 +376,10 @@ impl<'a> Sites<'a> {
     /// Says why a line stays out: it has no meaning here, it comes later, or nobody knows it.
     fn other(&mut self, line: &'a Line) {
         let name = line.name();
+        if is_in(logins::NAMES, name) || name == "satisfy" {
+            let text = format!("\"{}\" stands outside of a section, where Apache does not know it", self.shown(line));
+            return self.wrong(line.at(), text, "Write it into the <Directory> or <Location> that it is about");
+        }
         if is_in(DONE, name) {
             return;
         }

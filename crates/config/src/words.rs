@@ -113,8 +113,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "login",
         Anywhere,
-        "login /etc/jetgate/users\nlogin /etc/jetgate/users \"Members only\"\nlogin off",
-        "Asks for a name and a password.",
+        "login /etc/jetgate/users\nlogin /etc/jetgate/users \"Members only\"\nlogin /etc/jetgate/users for alice bob\nlogin off",
+        "Asks for a name and a password. After \"for\" stand the only names that get in.",
     ),
     (
         "token",
