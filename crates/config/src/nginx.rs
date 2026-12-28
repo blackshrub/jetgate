@@ -404,9 +404,6 @@ const NOT_NEEDED: &[&str] = &[
     "aio",
     "aio_write",
     "auth_delay",
-    "autoindex_exact_size",
-    "autoindex_format",
-    "autoindex_localtime",
     "brotli_buffers",
     "brotli_comp_level",
     "brotli_min_length",
@@ -1552,6 +1549,9 @@ const TRANSLATED: &[&str] = &[
     "auth_basic_user_file",
     "auth_request",
     "autoindex",
+    "autoindex_exact_size",
+    "autoindex_format",
+    "autoindex_localtime",
     "brotli",
     "charset",
     "client_max_body_size",
@@ -1680,7 +1680,24 @@ impl Translator<'_> {
             }
             "charset" => out.push(make(line, "charset", vec![first.clone()])),
             "default_type" => out.push(make(line, "default-type", vec![first.clone()])),
-            "autoindex" => out.push(make(line, "list", vec![first.clone()])),
+            "autoindex" | "autoindex_format" if once("list") => {
+                let how = match level.word("autoindex_format").map(|word| &*word.text) {
+                    _ if level.word("autoindex").is_none_or(|word| &*word.text != "on") => "off",
+                    Some("json") => "json",
+                    None | Some("html") => "on",
+                    Some(other) => {
+                        self.note(line.at(), format!("what is in a folder is shown as a page or as JSON, and not as {other}"));
+                        "on"
+                    }
+                };
+                out.push(make(line, "list", vec![own(how)]));
+            }
+            "autoindex" | "autoindex_format" => {}
+            "autoindex_exact_size" if &*first.text == "on" => {
+                self.note(line.at(), "the page of a folder shows sizes in kB and MB, and \"list json\" has them in bytes");
+            }
+            "autoindex_localtime" if &*first.text == "on" => self.note(line.at(), "the times in the page of a folder are in UTC"),
+            "autoindex_exact_size" | "autoindex_localtime" => {}
             "disable_symlinks" => {
                 let how = match &*first.text {
                     "off" => "on",
@@ -2588,7 +2605,20 @@ fn is_challenge(line: &Line) -> bool {
 /// Whether another program needs such a path. A folder for its files is only left over once jetgate gets the certificates. Whatever
 /// else stands there may hand the question on, and then somebody waits for it.
 fn is_needed(line: &Line, is_renewed: bool) -> bool {
-    let of_a_folder = ["root", "alias", "index", "autoindex", "default_type", "types", "charset", "add_header", "expires"];
+    let of_a_folder = [
+        "root",
+        "alias",
+        "index",
+        "autoindex",
+        "autoindex_exact_size",
+        "autoindex_format",
+        "autoindex_localtime",
+        "default_type",
+        "types",
+        "charset",
+        "add_header",
+        "expires",
+    ];
     let of_everybody = ["allow", "satisfy", "auth_basic", "auth_request", "modsecurity", "access_log", "log_not_found"];
     let is_only_a_folder = line.block.iter().flatten().all(|line| match line.name() {
         "try_files" => line.words.last().is_some_and(|last| last.text.starts_with('=')),

@@ -2045,7 +2045,14 @@ impl Loader {
                 };
                 settings.tries = Some((self.texts(before), otherwise));
             }
-            "list" => settings.list = self.switch(line),
+            "list" => {
+                settings.list = match first.map(|word| &*word.text) {
+                    None | Some("on") => List::Page,
+                    Some("json") => List::Json,
+                    Some("off" | "none") => List::No,
+                    _ => self.needs(line, first, "on, off or json").unwrap_or_default(),
+                }
+            }
             "links" => {
                 settings.links = match first.map(|word| &*word.text) {
                     Some("on") => Links::Followed,

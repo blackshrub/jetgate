@@ -327,8 +327,41 @@ could publish the files of another user in this way. The `links` line restricts 
 
 A request for a file that is excluded by this line receives status 403, and the log names the file. `try` continues with its next entry.
 
+## Folder listings
+
+A request for a folder without an index page receives status 404. `list` sends the contents of the folder instead:
+
+```jetgate
+example.com {
+  files /var/www/example
+  /downloads/* {
+    list on
+  }
+}
+```
+
+| Line | Description |
+| --- | --- |
+| `list on` | Shows folders and files with their size and the time of their last change. A program that asks for `application/json` receives JSON. |
+| `list json` | Sends JSON to everybody. |
+| `list off` | Sends no listing. This is the default. |
+
+The JSON is an array with one object for each entry: `name`, `type` (`directory` or `file`), `mtime` and, for a file, `size` in bytes.
+
+The rules for the files of a folder also apply to its listing. If the files require authentication, so does the listing. It leaves out:
+
+- names that begin with a dot
+- symbolic links that the `links` line excludes
+- entries whose own block denies the address of the client, or requires authentication or a signature that the folder does not require
+
+A listing has at most 10,000 entries. If the folder contains more, the page says so and the response has the header `x-incomplete: true`.
+
 ## Migrating from nginx
 
 jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `secure_link` and `disable_symlinks` unchanged
 and responds with the same status codes as nginx. Links that were signed for nginx remain valid. One difference applies: a request that
 passes from one `location` to another is sent to the authentication service only once.
+
+`autoindex on` becomes `list on`, or `list json` with `autoindex_format json`. The formats `xml` and `jsonp` are not available, and jetgate
+sends the page instead. It shows sizes in kB and MB, and times in UTC. The listing names every entry of the folder, also those whose own
+`location` requires authentication.

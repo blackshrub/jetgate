@@ -648,7 +648,7 @@ pub struct Settings {
     pub tries: Option<(Vec<Text>, Otherwise)>,
     /// What is looked for is a folder only if it ends with a slash, and nobody may see a folder without an index.
     pub like_nginx: bool,
-    pub list: bool,
+    pub list: List,
     /// Whether files may be links, and below which folder that counts. Nothing: below that of the site.
     pub links: Links,
     pub links_from: Option<Text>,
@@ -721,6 +721,17 @@ pub enum Links {
     /// Only if the link and what it leads to belong to the same user.
     OfOneOwner,
     Refused,
+}
+
+/// What somebody gets who opens a folder without an index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum List {
+    /// An error.
+    #[default]
+    No,
+    /// A page, or JSON if a program asks for it.
+    Page,
+    Json,
 }
 
 /// Links that this server lets in only with the right signature.
@@ -1074,7 +1085,7 @@ impl Default for Settings {
             index: Vec::new(),
             tries: None,
             like_nginx: false,
-            list: false,
+            list: List::No,
             links: Links::Followed,
             links_from: None,
             signed: None,

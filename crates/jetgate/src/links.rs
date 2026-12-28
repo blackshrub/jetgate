@@ -28,6 +28,21 @@ fn refused() -> io::Error {
 
 /// What there is about a place, and the file itself if it is one that can be read.
 pub fn open(path: &[u8], rule: Rule) -> io::Result<(Metadata, Option<File>)> {
+    let (about, place, is_file) = reach(path, rule)?;
+    Ok((about, is_file.then_some(place)))
+}
+
+/// A folder, to read what is in it. Nothing stands against links unless there is a rule.
+pub fn folder(path: &[u8], rule: Option<Rule>) -> io::Result<File> {
+    let how = libc::O_RDONLY | libc::O_DIRECTORY;
+    match rule {
+        None => open_at(None, path, how),
+        Some(rule) => open_at(Some(&reach(path, rule)?.1), b".", how),
+    }
+}
+
+/// Goes to a place, and says whether it is a file, which is open for reading then.
+fn reach(path: &[u8], rule: Rule) -> io::Result<(Metadata, File, bool)> {
     let is_below = |rest: &[u8]| rest.is_empty() || rest[0] == b'/' || rule.from.ends_with(b"/");
     let from = path.strip_prefix(rule.from).filter(|rest| is_below(rest)).map_or(0, |_| rule.from.len());
     let start: &[u8] = match (from, path.first()) {
@@ -60,10 +75,10 @@ pub fn open(path: &[u8], rule: Rule) -> io::Result<(Metadata, Option<File>)> {
             let (file, now) = found(open_at(Some(&folder), name, libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | follows)?)?;
             // Behind a link there may be something else by now.
             let is_good = now.is_file() && (follows != 0 || now.uid() == about.uid());
-            return if is_good { Ok((now, Some(file))) } else { Err(refused()) };
+            return if is_good { Ok((now, file, true)) } else { Err(refused()) };
         }
     }
-    Ok((about, None))
+    Ok((about, place, false))
 }
 
 fn found(file: File) -> io::Result<(File, Metadata)> {

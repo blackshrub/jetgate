@@ -6,7 +6,7 @@ use crate::{
 };
 use config::{
     model::{
-        Access, Answer, App, Area, Ask, Beside, Kind, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut, Test, Then, To,
+        Access, Answer, App, Area, Ask, Beside, Kind, List, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut, Test, Then, To,
     },
     pattern::Pattern,
     types,
@@ -41,6 +41,8 @@ pub enum Next<'s> {
     Ask(&'s Ask),
     /// Pages have to leave a cache.
     Purge(&'s TakeOut),
+    /// What is in a folder: its path, and where it lies.
+    List(Vec<u8>, Vec<u8>),
     /// The numbers of the server, all of them or the few that nginx has.
     Numbers(bool),
     /// An error, for which there may be a page.
@@ -482,22 +484,35 @@ fn is_hidden(path: &[u8], shows_hidden: bool) -> bool {
     !names.all(is_known)
 }
 
-/// A folder is answered with its index. Without a slash at the end of its path, links in it would lead elsewhere.
-fn folder<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Option<Next<'s>> {
+/// A folder is answered with its index, or with a list of what is in it. Without a slash at the end of its path, links in it would lead
+/// elsewhere.
+fn folder<'s>(known: &mut Known<'s>, mut path: Vec<u8>) -> Option<Next<'s>> {
     let settings = &known.area.settings;
-    if path.last() != Some(&b'/') {
-        let mut with_slash = path.clone();
-        with_slash.push(b'/');
-        index(known, &settings.index, &with_slash)?;
+    let mut has_slash = path.last() == Some(&b'/');
+    if !has_slash {
+        path.push(b'/');
+    }
+    let found = index(known, &settings.index, &path);
+    if found.is_none() {
+        if settings.list == List::No {
+            return None;
+        }
+        // The slash may come from the configuration, and a browser knows only what it has asked for.
+        has_slash &= known.target().split(|&c| c == b'?').next().is_some_and(|asked| asked.ends_with(b"/"));
+    }
+    if !has_slash {
         let mut to = Vec::new();
-        encode(&with_slash, &mut to);
+        encode(&path, &mut to);
         if let Some(query) = known.query() {
             to.push(b'?');
             to.extend_from_slice(query);
         }
         return Some(Next::Move(301, to));
     }
-    let (new, file) = index(known, &settings.index, &path)?;
+    let Some((new, file)) = found else {
+        let place = known.file(&path)?;
+        return Some(Next::List(path, place));
+    };
     if known.site.find(&new).number == known.area.number || file.is_none() && known.turns == TURNS {
         known.find_at(new);
         return file.map(Next::File);

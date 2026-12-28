@@ -1,7 +1,6 @@
 //! What people read who get an error instead of a page: what has happened, whether it is their fault, and what to do now. A site with
 //! pages of its own for errors never shows this one. Programs get it in their own form.
 use crate::{http, known::Known};
-use config::types::bare;
 
 const PAGE: &str = include_str!("errors.html");
 const HOME: &str = "<p><a href=\"/\">Go to the home page</a></p>";
@@ -99,12 +98,11 @@ const fn sent(status: u16) -> (&'static str, &'static str) {
 /// The type and the text of an error, in the form that somebody has asked for.
 pub fn text(known: &Known, status: u16) -> (&'static str, String) {
     let reason = http::reason(status);
-    let is_there = |is_it: &dyn Fn(&[u8]) -> bool| known.header(b"accept").any(|list| list.split(|&c| c == b',').map(bare).any(is_it));
     // Behind a request that cannot be read there is mostly a browser, with cookies that have become too large.
-    if known.method().is_empty() || is_there(&|kind| kind.eq_ignore_ascii_case(b"text/html")) {
+    if known.method().is_empty() || known.accepts(|kind| kind.eq_ignore_ascii_case(b"text/html")) {
         return ("text/html; charset=utf-8", page(known, status));
     }
-    if is_there(&|kind| kind.to_ascii_lowercase().ends_with(b"json")) {
+    if known.accepts(|kind| kind.to_ascii_lowercase().ends_with(b"json")) {
         // RFC 9457.
         return ("application/problem+json", format!("{{\"title\":\"{reason}\",\"status\":{status}}}\n"));
     }

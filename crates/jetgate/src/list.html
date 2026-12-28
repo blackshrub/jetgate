@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="color-scheme" content="light dark">
+<title>Files in {path}</title>
+<style>
+:root{--ink:#16181d;--quiet:#5a6170;--line:#e4e7ec;--paper:#fff}
+@media(prefers-color-scheme:dark){:root{--ink:#eceef2;--quiet:#9ba2af;--line:#2a2e36;--paper:#121417}}
+body{margin:0;padding:clamp(24px,6vw,5rem) max(clamp(24px,6vw,5rem),50vw - 28rem);background:var(--paper);color:var(--ink);font:1.0625rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+h1{margin:0 0 1.5rem;font-size:clamp(1.5rem,1.2rem + 1.5vw,2.25rem);font-weight:650;line-height:1.15;letter-spacing:-.02em}
+p{margin:0 0 1.5rem}
+ul{margin:0 -.75rem;padding:0;list-style:none}
+li{border-top:1px solid var(--line)}
+a{display:grid;grid-template-columns:minmax(0,1fr) 5rem 10rem;gap:0 1.5rem;align-items:baseline;padding:.7rem .75rem;color:inherit;text-decoration:none}
+a:hover{background:var(--line)}
+a:hover>:first-child{text-decoration:underline;text-underline-offset:.25em}
+a:focus-visible{outline:2px solid;outline-offset:-2px}
+b{font-weight:650}
+a>*+*{color:var(--quiet);font-size:.9375rem;text-align:right;font-variant-numeric:tabular-nums}
+a>*+:last-child{grid-column:3}
+footer{margin-top:1.5rem;color:var(--quiet);font-size:.9375rem}
+@media(max-width:40rem){a{grid-template-columns:1fr auto}a>:first-child{grid-column:1/-1}a>*+*{grid-area:2/2}a>*+:last-child{grid-area:2/1;text-align:left}}
+</style>
+<main><h1>Files in {path}</h1>{note}
+<ul role="list">
+{rows}</ul></main>
+{end}

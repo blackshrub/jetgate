@@ -28,6 +28,7 @@ mod later;
 mod learned;
 mod limits;
 mod links;
+mod list;
 mod log;
 mod mail;
 mod memory;

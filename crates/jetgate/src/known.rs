@@ -603,16 +603,11 @@ impl<'s> Known<'s> {
 
     /// What lies at a place, as far as the links of this block may be followed.
     pub fn look(&self, area: &Area, path: &[u8]) -> Rc<Entry> {
-        let Settings { links, links_from, root, .. } = &area.settings;
+        let links = &area.settings.links;
         if *links == Links::Followed {
             return self.setup.look(path, None);
         }
-        let mut from = Vec::new();
-        match (links_from, root) {
-            (Some(text), _) => self.fill(text, &mut from),
-            (None, Some(folder)) => _ = self.root(folder, &mut from),
-            (None, None) => {}
-        }
+        let from = self.links_from(area);
         let found = self.setup.look(path, Some(Rule { links: *links, from: &from }));
         if matches!(found.what, What::Link) {
             let path = String::from_utf8_lossy(path);
@@ -626,6 +621,23 @@ impl<'s> Known<'s> {
             fault::say(format!("{path} {why}, or write: links on"), self);
         }
         found
+    }
+
+    /// The first part of every path of this block, for which its rule about links does not count.
+    pub fn links_from(&self, area: &Area) -> Vec<u8> {
+        let Settings { links_from, root, .. } = &area.settings;
+        let mut from = Vec::new();
+        match (links_from, root) {
+            (Some(text), _) => self.fill(text, &mut from),
+            (None, Some(folder)) => _ = self.root(folder, &mut from),
+            (None, None) => {}
+        }
+        from
+    }
+
+    /// Whether the visitor accepts a type like this by its name.
+    pub fn accepts(&self, is_it: impl Fn(&[u8]) -> bool) -> bool {
+        self.header(b"accept").any(|list| list.split(|&c| c == b',').map(config::types::bare).any(&is_it))
     }
 
     /// The file that belongs to a path. Nothing if the block has no folder.

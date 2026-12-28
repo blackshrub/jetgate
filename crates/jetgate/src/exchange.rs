@@ -8,7 +8,7 @@ use crate::{
     http1,
     known::{Known, Reply, Visitor, bare, encode, is_condition, port},
     limits::{self, Counter},
-    net,
+    list, net,
     numbers::{self, Counting, Reason},
     part::{Part, Pieces, Text},
     reuse::Reused,
@@ -685,6 +685,10 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
             Next::Move(status, to) => return say(client, &mut plan.known, status, Some(&to), ("", Vec::new())).await,
             Next::Secure(status, to) => return lead_to_tls(client, &mut plan.known, status, &to).await,
             Next::Purge(what) => purge::take_out(&plan.known, what),
+            Next::List(path, place) => match list::of(&plan.known, path, place).await {
+                Ok(made) => return send_list(client, &mut plan.known, made).await,
+                Err(status) => Next::Refuse(status),
+            },
             Next::Numbers(is_short) => match numbers::page(is_short).await {
                 Some(text) => return send_numbers(client, &mut plan.known, is_short, text).await,
                 None => Next::Refuse(503),
@@ -767,6 +771,19 @@ async fn send_numbers(client: &mut Client<'_>, known: &mut Known<'_>, is_short: 
         write_field(b"cache-control", b"no-store", &mut head);
     }
     send_text(client, known, 200, head, text.into_bytes()).await
+}
+
+/// Answers with what is in a folder.
+async fn send_list(client: &mut Client<'_>, known: &mut Known<'_>, made: list::Made) -> io::Result<()> {
+    let mut head = Text::new();
+    http::write_start(200, made.text.len(), &mut head);
+    write_field(b"content-type", made.kind, &mut head);
+    write_field(b"vary", b"accept", &mut head);
+    if made.is_cut {
+        // A program cannot read the line that people see.
+        write_field(b"x-incomplete", b"true", &mut head);
+    }
+    send_text(client, known, 200, head, made.text.into_bytes()).await
 }
 
 async fn send_text(client: &mut Client<'_>, known: &mut Known<'_>, status: u16, mut head: Text, text: Vec<u8>) -> io::Result<()> {

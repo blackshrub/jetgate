@@ -424,6 +424,21 @@ jetgate.conf:6:11: "allow" needs addresses like 10.0.0.0/8, or all, or private
 4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== list has three forms
+example.com {
+    files /var/www
+    list all
+}
+---
+jetgate.conf:3:10: "list" needs on, off or json
+  3 |     list all
+    |          ^^^
+  Write this instead:
+    |     list on
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === words of nginx for one line each
 example.com {
     root /var/www;
