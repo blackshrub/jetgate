@@ -537,8 +537,11 @@ impl Reader {
                         return Err(format!("{} has to be in the first rule of a chain", a.name));
                     }
                     "phase" if phase(&a.value)? != r.phase => return Err("a chain runs in the phase of its first rule".into()),
+                    // Said once more, as some files of the OWASP project do.
+                    name if r.links[0].action(name) == Some(&a.value) => {}
                     "msg" | "logdata" | "severity" | "ver" | "tag" | "log" | "nolog" | "auditlog" | "noauditlog" => {
-                        self.notes.push(format!("{}: only the first rule of a chain says what to log", a.name));
+                        self.notes
+                            .push(format!("rule {}: {} has no effect here, only the first rule of a chain says what to log", r.id, a.name));
                     }
                     _ => {}
                 }
@@ -1029,6 +1032,17 @@ mod tests {
         assert!(matches!(p.rules[2].outcome, Outcome::Deny(409)) && matches!(p.rules[4].outcome, Outcome::Deny(409)));
         assert_eq!(p.sets[0].iter().collect::<Vec<_>>(), [3, 4]);
         assert!(!p.rules[1].log && !p.rules[1].audit);
+    }
+
+    #[test]
+    fn says_what_a_later_rule_of_a_chain_cannot_do() {
+        let notes = |later: &str| {
+            let first = "SecRuleEngine On\nSecRule ARGS a \"id:7,phase:2,pass,nolog,tag:x,chain\"";
+            load(&format!("{first}\nSecRule ARGS b \"{later}\"")).unwrap().notes
+        };
+        assert!(notes("t:none,nolog,tag:x").is_empty());
+        assert_eq!(notes("tag:y").len(), 1);
+        assert_eq!(notes("log"), ["rule 7: log has no effect here, only the first rule of a chain says what to log"]);
     }
 
     #[test]
