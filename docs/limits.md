@@ -10,17 +10,17 @@ Linux container or in a virtual machine.
 
 ## Functions inside the server
 
-| Not available | Alternative |
-| --- | --- |
-| Programs in Lua, JavaScript or Perl, and modules that are loaded at the start | An application behind jetgate. With [`ask`](access.md#external-authentication) it can also decide about each request. |
-| Conversion of images, XSLT for XML documents | A service for this purpose behind jetgate, with the [cache](cache.md) in front of it |
+| Not available | Reason | Alternative |
+| --- | --- | --- |
+| Programs in Lua, JavaScript or Perl, and modules that are loaded at the start | A fault in one of them would stop every site. | An application behind jetgate. With [`ask`](access.md#external-authentication) it can also decide about each request. |
+| Conversion of images, XSLT for XML documents | Image files from strangers are a frequent way to attack the program that opens them. This belongs in a process of its own. | A service for this purpose behind jetgate, with the [cache](cache.md) in front of it |
 
 ## Protocols
 
-| Not available | Alternative |
-| --- | --- |
-| Mail proxy with a login of its own | [TCP forwarding](tcp.md) of the mail ports |
-| HTTP/3 to applications | HTTP/1.1 or [HTTP/2](applications.md#applications-over-http2) |
+| Not available | Reason | Alternative |
+| --- | --- | --- |
+| Mail proxy with a login of its own | Mail servers check the login themselves. | [TCP forwarding](tcp.md) of the mail ports |
+| HTTP/3 to applications | Its advantage is a line that loses data. Between servers in one network that is rare. | HTTP/1.1 or [HTTP/2](applications.md#applications-over-http2) |
 
 ## TLS
 
@@ -36,7 +36,7 @@ Linux container or in a virtual machine.
 
 - The rules check requests. They check [responses](firewall.md#responses) and [WebSocket messages](firewall.md#websocket-messages) only where
   a line enables this.
-- The content of gRPC messages, and of TCP and UDP services, is not checked.
+- The content of gRPC messages, and of TCP and UDP services, is not checked. Only the service itself knows what their fields mean.
 - [Limitations](firewall.md#limitations) lists the differences from ModSecurity.
 
 ## Assurance

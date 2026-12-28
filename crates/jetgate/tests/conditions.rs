@@ -65,6 +65,27 @@ fn only_the_first_of_a_chain_that_is_met_counts() {
 }
 
 #[test]
+fn one_of_several_conditions_is_enough() {
+    let lines = "respond 200 none\n\
+                 if {query.a} and {query.b} or {query.c} is 1 2 { header X-First 1 }\n\
+                 if not {query.a} or not {query.b} and {query.c} { header X-Second 1 }\n\
+                 if {query.d} ~ ^(x+)$ or {query.d} ~ ^y(.*)$ { respond 201 \"found {1}\" }\n\
+                 /in/* {\nif {path} is /in/a /in/b or {query.c} { header X-In 1 }\n}";
+    let server = Server::answering(lines, None);
+    for query in 0..8 {
+        let (a, b, c) = (query & 1 > 0, query & 2 > 0, query & 4 > 0);
+        let answer = ask(&server, &format!("/in/a?a={}&b={}&c={}", u8::from(a), u8::from(b), u8::from(c)), "");
+        let is_there = |name: &str| !all(&answer, name).is_empty();
+        assert_eq!([is_there("x-first"), is_there("x-second"), is_there("x-in")], [a && b || c, !a || !b && c, true], "{query}");
+    }
+    assert_eq!(all(&ask(&server, "/in/c", ""), "x-in"), [""; 0]);
+    assert_eq!(all(&ask(&server, "/in/c?c=1", ""), "x-in"), ["1"]);
+    has(&ask(&server, "/?d=xx", ""), &["HTTP/1.1 201 ", "\r\n\r\nfound xx"]);
+    has(&ask(&server, "/?d=yes", ""), &["HTTP/1.1 201 ", "\r\n\r\nfound es"]);
+    has(&ask(&server, "/?d=no", ""), &["HTTP/1.1 200 ", "\r\n\r\nnone"]);
+}
+
+#[test]
 fn a_limit_in_several_cases_is_one_limit() {
     let lines = "respond 200 ok\nlimit 3/h per client burst 2\nif {query.a} { header X-A 1 }\nif {query.b} {\nheader X-B 1\n}\n\
                  /b/* {\nlimit none\nif {query.few} {\nlimit 3/h per client burst 1\nif {query.a} { header X-In 1 }\n}\n}";

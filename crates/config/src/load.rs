@@ -4385,22 +4385,18 @@ impl Loader {
         }
     }
 
-    /// One condition, or several with `and` between them.
+    /// One condition, or several with `and` and `or` between them. What `and` joins belongs together.
     fn tests(&mut self, line: &Line, words: &[Word], is_of_nginx: bool) -> Option<Test> {
-        let is_joint = |word: &&Word| !word.quoted && matches!(&*word.text, "and" | "or");
-        if let Some(word) = words.iter().find(|word| is_joint(word) && word.text == "or") {
-            let fix = if line.name() == "log" {
-                "Values stand behind each other, without a word between them: {status} is 404 500. \
-                 A pattern covers more of them: {status} ~ ^[45]"
-            } else {
-                "Values stand behind each other, without a word between them: {method} is GET POST. \
-                 For two conditions, write the second one behind the first: if ... { } else if ... { }"
-            };
-            self.wrong(word.at, "there is no \"or\" in a condition", Fix::Do(fix.to_owned()));
-            return None;
+        let mut any = Vec::new();
+        for part in words.split(|word| !word.quoted && word.text == "or") {
+            any.push(self.all_of(line, part, is_of_nginx)?);
         }
+        if any.len() > 1 { Some(Test::Any(any)) } else { any.pop() }
+    }
+
+    fn all_of(&mut self, line: &Line, words: &[Word], is_of_nginx: bool) -> Option<Test> {
         let mut all = Vec::new();
-        for part in words.split(|word| is_joint(&word)) {
+        for part in words.split(|word| !word.quoted && word.text == "and") {
             let test = self.test(line, part, is_of_nginx)?;
             if !self.alone && test.is_always_the_same() {
                 let text = format!("\"{}\" is the same for all requests, so nothing is asked here", as_written(part, false));

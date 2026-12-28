@@ -2680,8 +2680,8 @@ Change the lines above, then look again with: jetgate check jetgate.conf
 example.com {
     files /var/www
     else { respond 403 }
-    if {method} is POST or {method} is PUT { respond 403 }
-    if {method} is GET and POST { header X-A 1 }
+    if {method} is POST or { respond 403 }
+    if {method} is GET or POST { header X-A 1 }
     if {cookie.a} is 1 {
         /api/* app 127.0.0.1:3000
         php unix:/run/php.sock
@@ -2695,14 +2695,15 @@ jetgate.conf:3:5: there is no "if" right before this "else"
     |     ^^^^
   Write it right behind the block of an "if": if {method} is POST { ... } else { ... }
 
-jetgate.conf:4:25: there is no "or" in a condition
-  4 |     if {method} is POST or {method} is PUT { respond 403 }
-    |                         ^^
-  Values stand behind each other, without a word between them: {method} is GET POST. For two conditions, write the second one behind the first: if ... { } else if ... { }
+jetgate.conf:4:5: "if" needs a condition
+  4 |     if {method} is POST or { respond 403 }
+    |     ^^
+  Write this instead:
+    |     if {method} is POST {
 
-jetgate.conf:5:28: "POST" is the same for all requests, so nothing is asked here
-  5 |     if {method} is GET and POST { header X-A 1 }
-    |                            ^^^^
+jetgate.conf:5:27: "POST" is the same for all requests, so nothing is asked here
+  5 |     if {method} is GET or POST { header X-A 1 }
+    |                           ^^^^
   Values stand behind each other, without a word between them: {method} is GET POST. What is asked for stands in braces, such as {path} or {header.x-name}.
 
 jetgate.conf:7:9: a condition cannot hold a block for a path
@@ -3380,13 +3381,11 @@ example.com {
   log lost.log if {status} is 404 or {status} is 410
 }
 ---
-jetgate.conf:3:35: there is no "or" in a condition
-  3 |   log lost.log if {status} is 404 or {status} is 410
-    |                                   ^^
-  Values stand behind each other, without a word between them: {status} is 404 500. A pattern covers more of them: {status} ~ ^[45]
+jetgate.conf is valid: 1 site in 1 file.
 
-1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
-Change the lines above, then look again with: jetgate check jetgate.conf
+  example.com  https  app 127.0.0.1:3000
+
+Start it with: jetgate jetgate.conf
 
 === a folder that anybody could change
 example.com {

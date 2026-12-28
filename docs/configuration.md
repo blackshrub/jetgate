@@ -159,8 +159,9 @@ example.com {
 | `file /var/www/closed.html` | The file exists. `folder` asks for a folder, `program` for a file that can be run, and `exists` for any of them |
 | `not {cookie.session}` | The condition behind `not` is not met |
 | `{scheme} is http and {query.id}` | Both conditions are met |
+| `{client} is 192.0.2.7 or {cookie.beta} is 1` | At least one of them is met |
 
-There is no `or`: a pattern such as `~ ^/(shop|cart)/` or a further `else if` takes its place.
+`and` joins more closely than `or`: `A and B or C` is met if both `A` and `B` are, or if `C` is.
 
 ## Values
 

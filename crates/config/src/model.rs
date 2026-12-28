@@ -710,6 +710,8 @@ pub enum Test {
     Not(Box<Test>),
     /// Each of these holds.
     All(Vec<Test>),
+    /// At least one of these holds.
+    Any(Vec<Test>),
 }
 
 impl Test {
@@ -719,7 +721,7 @@ impl Test {
             Self::Holds(text) | Self::Matches(text, _) | Self::Fits(text, _) | Self::Exists(text, _) => vec![text],
             Self::Is(one, others) => std::iter::once(one).chain(others).collect(),
             Self::Not(test) => test.texts(),
-            Self::All(tests) => tests.iter().flat_map(Self::texts).collect(),
+            Self::All(tests) | Self::Any(tests) => tests.iter().flat_map(Self::texts).collect(),
         }
     }
 
@@ -729,6 +731,7 @@ impl Test {
             Self::Matches(text, pattern) => Self::Fits(text, pattern),
             Self::Not(test) => Self::Not(Box::new(test.without_groups())),
             Self::All(tests) => Self::All(tests.into_iter().map(Self::without_groups).collect()),
+            Self::Any(tests) => Self::Any(tests.into_iter().map(Self::without_groups).collect()),
             other => other,
         }
     }
@@ -751,6 +754,7 @@ impl Test {
             }
             Self::Matches(text, pattern) | Self::Fits(text, pattern) => text.reads_path() && is_near(beginning(pattern.text())),
             Self::All(tests) => self.reads_path() && tests.iter().filter(|test| test.reads_path()).all(|test| test.judges_below(start)),
+            Self::Any(tests) => self.reads_path() && tests.iter().any(|test| !test.reads_path() || test.judges_below(start)),
             _ => self.reads_path(),
         }
     }
@@ -763,7 +767,7 @@ impl Test {
             Self::Is(one, others) => is_fixed(one) && others.iter().all(is_fixed),
             Self::Exists(..) => false,
             Self::Not(test) => test.is_always_the_same(),
-            Self::All(tests) => tests.iter().all(Self::is_always_the_same),
+            Self::All(tests) | Self::Any(tests) => tests.iter().all(Self::is_always_the_same),
         }
     }
 }

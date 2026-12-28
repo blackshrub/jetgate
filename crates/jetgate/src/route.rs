@@ -289,6 +289,7 @@ pub fn holds(known: &mut Known, test: &Test) -> bool {
         }
         Test::Not(test) => !holds(known, test),
         Test::All(tests) => tests.iter().all(|test| holds(known, test)),
+        Test::Any(tests) => tests.iter().any(|test| holds(known, test)),
     }
 }
 
