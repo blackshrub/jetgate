@@ -398,6 +398,7 @@ shop.example.com {
 
 All four kinds of calls are supported: single messages, streams from the client, streams from the server, and streams in both directions.
 Each message is forwarded as soon as it arrives. Clients connect over HTTP/2 or HTTP/3, and a client with HTTP/1.1 receives status 505.
+[Web pages](#calls-from-web-pages) can use every protocol.
 
 | Subject | Behaviour |
 | --- | --- |
@@ -413,8 +414,35 @@ Each message is forwarded as soon as it arrives. Clients connect over HTTP/2 or 
 - **Health checks:** `check grpc shop.Cart` calls the standard service `grpc.health.v1.Health` and asks for the service `shop.Cart`. Without a
   name it asks for the server as a whole. If the application does not implement the health service, add `status 12`: the server then counts
   as healthy as long as it answers calls.
-- **Not supported:** gRPC-Web, which browsers use. A path for calls does not store, copy or buffer responses, so `cache`, `copy` and `buffer`
-  are rejected there.
+- **Not supported:** a path for calls does not store, copy or buffer responses, so `cache`, `copy` and `buffer` are rejected there.
+
+### Calls from web pages
+
+A browser does not let a page send gRPC calls. Libraries such as `grpc-web` and Connect therefore use gRPC-Web: the same messages in an ordinary
+`POST` request. An address with `grpc://` accepts these calls too. jetgate translates them, so the application receives ordinary gRPC calls and
+needs neither an extension nor another proxy beside it. No line has to be added to the configuration.
+
+- **Forms:** the binary form (`application/grpc-web`) and the text form (`application/grpc-web-text`), over HTTP/1.1, HTTP/2 and HTTP/3.
+- **Kinds of calls:** single messages and streams from the server, where the page receives each message at once. gRPC-Web has no streams from
+  the client.
+- **Requests:** the application receives a request when it is complete. One that cannot be decoded is refused with status 400. `upload` limits
+  the size, to 100 MB if the line is absent.
+- **Another host name:** a page may call its own host name without further lines. For the pages of another one, the browser asks for
+  permission first (CORS):
+
+```jetgate
+calls.example.com {
+  app grpc://10.0.0.5:50051
+  header Access-Control-Allow-Origin https://shop.example.com
+  header Access-Control-Expose-Headers "grpc-status, grpc-message"
+
+  if {method} is OPTIONS {
+    header Access-Control-Allow-Headers "content-type, grpc-timeout, x-grpc-web, x-user-agent"
+    header Access-Control-Max-Age 7200
+    respond 204
+  }
+}
+```
 
 ## Directive reference
 

@@ -1,6 +1,7 @@
 //! Calls with gRPC go to the application and come back, in both directions at once.
 mod common;
 use common::{authority::*, calls::*, *};
+use std::io::{Read, Write};
 
 fn start(rules: Option<&str>) -> (Calls, Server) {
     let calls = Calls::start();
@@ -182,15 +183,19 @@ fn the_built_in_rules_let_calls_pass_and_refuse_attacks() {
     let site = "http://example.org {\nlisten 127.0.0.1:0\nrules on\n";
     let server = Server::with(&format!("{site}app http://{}\n/shop.Cart/* app grpc://{}\n}}\n", application.address, calls.address), &[]);
     let mut caller = Caller::new(&server);
-    for kind in ["application/grpc", "application/grpc+proto", "Application/GRPC+json"] {
+    let web = ["application/grpc-web", "application/grpc-web+proto", "Application/GRPC-web-text"];
+    for kind in ["application/grpc", "application/grpc+proto", "Application/GRPC+json"].iter().chain(&web) {
         let call = caller.call_of("/shop.Cart/Get", kind, &[("user-agent", "grpc-go/1.80.0"), ("grpc-accept-encoding", "gzip")]);
-        caller.send(call, b"\0\0\0\0\x02\x08\x01", true);
+        let message = b"\0\0\0\0\x02\x08\x01";
+        caller.send(call, if kind.ends_with("text") { b"AAAAAAIIAQ==" } else { message }, true);
         let said = caller.end(call);
-        assert!(has(&said, 0), "{kind}: {said:?}");
+        assert!(said.status == 200 && (web.contains(kind) || has(&said, 0)), "{kind}: {said:?}");
     }
     let refused = [
         ("/shop.Cart/Get", "application/evil", ("x-note", "1")),
-        ("/shop.Cart/Get", "application/grpc-web", ("x-note", "1")),
+        ("/shop.Cart/Get", "application/grpc-webs", ("x-note", "1")),
+        ("/shop.Cart/Get", "application/grpc-web; boundary=1", ("x-note", "1")),
+        ("/shop.Cart/Get", "application/grpc-web", ("x-note", "() { :; }; /bin/bash -c id")),
         ("/shop.Cart/Get", "application/grpc+proto; boundary=1", ("x-note", "1")),
         ("/shop.Cart/Get", "application/grpc", ("x-note", "() { :; }; /bin/bash -c id")),
         ("/shop.Cart/Get?q=%3Cscript%3Ealert(1)%3C/script%3E", "application/grpc", ("x-note", "1")),
@@ -201,7 +206,197 @@ fn the_built_in_rules_let_calls_pass_and_refuse_attacks() {
         caller.send(call, b"\0\0\0\0\x02\x08\x01", true);
         assert_eq!(caller.end(call).status, 403, "{path} {kind} {more:?}");
     }
-    assert_eq!(calls.count(":path: "), 3);
+    assert_eq!(calls.count(":path: "), 6);
+}
+
+/// What a browser gets of a call: the head of the answer, the messages, and the fields that a call has at its end.
+struct Heard {
+    head: String,
+    messages: Vec<u8>,
+    end: String,
+}
+
+/// Unpacks the body of an answer. The application of these tests sends what it likes instead of messages, so only the last piece has a head.
+fn heard(head: String, body: &[u8]) -> Heard {
+    let mut text = Vec::new();
+    if head.to_ascii_lowercase().contains("grpc-web-text") {
+        // Each piece may have an end of its own.
+        body.chunks(4).for_each(|group| {
+            let value = |c: u8| b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().position(|&sign| sign == c);
+            let bits = group.iter().fold(0, |bits, &c| bits << 6 | value(c).unwrap_or(0));
+            text.extend_from_slice(&bits.to_be_bytes()[5..][..3 - group.iter().filter(|&&c| c == b'=').count()]);
+        });
+    } else {
+        text = body.to_vec();
+    }
+    let is_end =
+        |at: &usize| text[*at] == 0x80 && text.get(at + 1..at + 5).is_some_and(|size| size == ((text.len() - at - 5) as u32).to_be_bytes());
+    let at = (0..text.len()).rev().find(is_end).unwrap_or(text.len());
+    let end = String::from_utf8_lossy(text.get(at + 5..).unwrap_or_default()).into_owned();
+    Heard { head, messages: text[..at].to_vec(), end }
+}
+
+/// Reads one answer with HTTP/1.1.
+fn read_one(stream: &mut (impl Read + ?Sized)) -> Heard {
+    let (mut head, mut byte) = (Vec::new(), [0]);
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(head.contains("transfer-encoding: chunked\r\n"), "{head}");
+    let mut body = Vec::new();
+    loop {
+        let mut line = Vec::new();
+        while !line.ends_with(b"\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            line.push(byte[0]);
+        }
+        let size = usize::from_str_radix(str::from_utf8(&line).unwrap().trim_end(), 16).unwrap();
+        let mut piece = vec![0; size + 2];
+        stream.read_exact(&mut piece).unwrap();
+        body.extend_from_slice(&piece[..size]);
+        if size == 0 {
+            return heard(head, &body);
+        }
+    }
+}
+
+fn from_browser(path: &str, kind: &str, more: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!("POST {path} HTTP/1.1\r\nhost: example.org\r\ncontent-type: {kind}\r\ncontent-length: {}\r\n{more}\r\n", body.len());
+    [head.as_bytes(), body].concat()
+}
+
+const BINARY: &str = "application/grpc-web+proto";
+const TEXT: &str = "application/grpc-web-text";
+
+#[test]
+fn a_browser_calls_over_any_protocol() {
+    let (calls, server) = start(None);
+    let mut stream = server.connect();
+    for (kind, body) in [(BINARY, &b"hello"[..]), (TEXT, b"aGVsbG8="), (TEXT, b"aGU=bGxv")] {
+        stream
+            .write_all(&from_browser("/talk", kind, "x-grpc-web: 1\r\nx-user-agent: grpc-web-javascript/0.1\r\nte: gzip\r\n", body))
+            .unwrap();
+        let said = read_one(&mut stream);
+        assert!(
+            said.head.starts_with("HTTP/1.1 200 ") && said.messages == b"hello" && said.end == "grpc-status: 0\r\n",
+            "{} {}",
+            said.head,
+            said.end
+        );
+        assert!(said.head.contains(if kind == TEXT {
+            "content-type: application/grpc-web-text+proto\r\n"
+        } else {
+            "content-type: application/grpc-web+proto\r\n"
+        }));
+    }
+    let mut caller = Caller::new(&server);
+    for (kind, body) in [(BINARY, &b"hello"[..]), (TEXT, b"aGVsbG8")] {
+        let call = caller.call_of("/many", kind, &[("x-grpc-web", "1")]);
+        caller.send(call, body, true);
+        let said = caller.end(call);
+        let said = heard(said.fields, &said.body);
+        assert_eq!(
+            (&*said.messages, &*said.end),
+            (&b"piece 0;piece 1;piece 2;piece 3;piece 4;"[..], "grpc-status: 0\r\n"),
+            "{}",
+            said.head
+        );
+    }
+    // The application sees calls like all others.
+    assert_eq!((calls.count("content-type: application/grpc+proto\n"), calls.count("content-type: application/grpc\n")), (2, 3));
+    assert_eq!((calls.count("te: trailers\n"), calls.count("x-user-agent: ")), (5, 3));
+    assert_eq!(["x-grpc-web", "content-length", "connection: k", "te: gzip"].map(|name| calls.count(name)), [0; 4]);
+    // The browser may want the answer in the other form.
+    stream.write_all(&from_browser("/talk", BINARY, &format!("accept: {TEXT}\r\n"), b"hello")).unwrap();
+    let said = read_one(&mut stream);
+    assert!(said.head.contains(TEXT) && said.messages == b"hello", "{}", said.head);
+}
+
+#[test]
+fn a_browser_learns_how_its_call_went() {
+    let (calls, server) = start(None);
+    let ask = |path: &str, kind: &str, more: &str, body: &[u8]| {
+        let mut stream = server.connect();
+        stream.write_all(&from_browser(path, kind, more, body)).unwrap();
+        read_one(&mut stream)
+    };
+    for kind in [BINARY, TEXT] {
+        let said = ask("/none", kind, "", b"");
+        assert!(said.head.contains("grpc-status: 5\r\n") && said.messages.is_empty() && said.end.is_empty(), "{} {}", said.head, said.end);
+        let said = ask("/die", kind, "", b"aGVsbG8=");
+        assert!(said.messages == b"half" && said.end.starts_with("grpc-status: 14\r\ngrpc-message: "), "{} {}", said.head, said.end);
+        let said = ask("/silent", kind, "grpc-timeout: 300m\r\n", b"");
+        assert!(said.head.contains("grpc-status: 4\r\n") && said.head.contains("content-type: application/grpc-web"), "{}", said.head);
+    }
+    // What is no answer to a call goes to the browser as it is.
+    let said = ask("/page", TEXT, "", b"");
+    assert!(said.head.starts_with("HTTP/1.1 503 ") && said.head.contains("text/plain") && said.messages == b"away", "{}", said.head);
+    for wrong in ["aGVsbG8=!", "aGVsb", "a=bc"] {
+        let mut stream = server.connect();
+        stream.write_all(&from_browser("/wrong", TEXT, "connection: close\r\n", wrong.as_bytes())).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 400 "), "{wrong}: {answer}");
+    }
+    assert_eq!(calls.count("/wrong"), 0);
+    let away = Server::answering("log access.log\napp grpc://127.0.0.1:1", None);
+    let mut stream = away.connect();
+    stream.write_all(&from_browser("/one", BINARY, "", b"hello")).unwrap();
+    let said = read_one(&mut stream);
+    assert!(said.head.starts_with("HTTP/1.1 200 ") && said.head.contains("grpc-status: 14\r\n"), "{}", said.head);
+    assert!(away.written("access.log", " 502 ").contains("\"POST /one HTTP/1.1\" 502 "));
+}
+
+#[test]
+fn large_messages_of_a_browser_need_no_memory() {
+    let calls = Calls::start();
+    let server = Server::answering(&format!("log access.log\nupload 9MB\napp grpc://{}", calls.address), None);
+    let mut stream = server.connect();
+    let large: Vec<u8> = (0..6u32 << 18).flat_map(|number| number.to_be_bytes()[1..].to_vec()).collect();
+    stream.write_all(&from_browser("/collect", BINARY, "", &large)).unwrap();
+    assert_eq!(read_one(&mut stream).messages, large.len().to_string().as_bytes());
+    stream.write_all(&from_browser("/collect", TEXT, "", &[b'A'; 8 << 20])).unwrap();
+    assert_eq!(read_one(&mut stream).messages, (6 << 20).to_string().as_bytes());
+    for kind in [BINARY, TEXT] {
+        stream.write_all(&from_browser("/big", kind, "", b"aGVsbG8=")).unwrap();
+        let said = read_one(&mut stream);
+        assert!(said.messages == vec![7; 1 << 20] && said.end == "grpc-status: 0\r\n", "{} {}", said.messages.len(), said.end);
+    }
+    let mut chunks = String::from(
+        "POST /collect HTTP/1.1\r\nhost: example.org\r\ncontent-type: application/grpc-web\r\ntransfer-encoding: chunked\r\n\r\n",
+    );
+    (0..10).for_each(|_| chunks += &format!("100000\r\n{}\r\n", "x".repeat(1 << 20)));
+    let mut stream = server.connect();
+    // It may end the connection before all of this has left.
+    let _ = stream.write_all(chunks.as_bytes());
+    let said = read_one(&mut stream);
+    assert!(said.head.contains("grpc-status: 8\r\n"), "{}", said.head);
+    assert!(server.written("access.log", " 413 ").contains("\"POST /collect HTTP/1.1\" 413 "));
+}
+
+#[test]
+fn an_application_learns_that_a_browser_has_left() {
+    let (calls, server) = start(None);
+    for path in ["/silent", "/first"] {
+        let mut stream = server.connect();
+        stream.write_all(&from_browser(path, BINARY, "", b"hello")).unwrap();
+        assert!(calls.saw(&format!(":path: {path}\n")));
+        if path == "/first" {
+            let mut some = [0; 512];
+            while !some.windows(5).any(|some| some == b"first") {
+                assert!(stream.read(&mut some).unwrap() > 0);
+            }
+        }
+        drop(stream);
+        assert!(calls.saw(&format!("gone {path}")), "{path}");
+    }
+    // One that only says that it sends nothing more still gets its answer.
+    let mut stream = server.connect();
+    stream.write_all(&from_browser("/talk", BINARY, "", b"hello")).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    assert_eq!(read_one(&mut stream).messages, b"hello");
 }
 
 #[test]

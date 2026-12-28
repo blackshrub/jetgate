@@ -65,7 +65,7 @@ pub use replace::Changes;
 use script::Records;
 pub use script::{Param, params};
 use shrink::{codings_for, send_smaller, tell_forms};
-use upload::{Filed, Framing, Hold, MOST_HELD, hold_body, send_body};
+use upload::{Filed, Framing, Hold, Kept, MOST_HELD, hold_body, send_body};
 
 /// The head of an answer may be this long.
 const ANSWER_HEAD: usize = 64 * 1024;
@@ -1553,7 +1553,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         let has_to_end = app.fcgi().is_some() && length.is_none();
         let most = if has_to_end { u64::MAX } else { settings.held_request(app.fcgi().is_some(), length.is_some()) };
         if length.map_or(most > 0, |length| length <= most && length > plan.has_come()) {
-            let hold = Hold { most, memory: IN_MEMORY, otherwise: if has_to_end { MOST_HELD } else { 0 } };
+            let hold = Hold { most, memory: IN_MEMORY, otherwise: if has_to_end { MOST_HELD } else { 0 }, packed: None };
             match Reused::new(hold_body(client, plan, hold)).await? {
                 Ok(false) if has_to_end => return Ok(Some(Next::Refuse(413))),
                 Ok(_) => {}

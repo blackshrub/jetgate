@@ -155,6 +155,10 @@ fn serve(mut stream: impl Read + Write, seen: &Mutex<Vec<String>>, health: &Atom
                     note(fields);
                     match &*path {
                         "/none" => connection.respond(number, 200, [KIND, (b"grpc-status", b"5")], true),
+                        "/page" => {
+                            connection.respond(number, 503, [(&b"content-type"[..], &b"text/plain"[..]), (b"content-length", b"4")], false);
+                            connection.send(number, b"away", true);
+                        }
                         "/silent" | "/collect" => {}
                         _ => connection.respond(number, 200, [KIND], false),
                     }
@@ -168,12 +172,14 @@ fn serve(mut stream: impl Read + Write, seen: &Mutex<Vec<String>>, health: &Atom
                         call.left = [0, 0, 0, 0, 2, 8, health.load(Relaxed)].to_vec();
                     } else if call.path.starts_with("/talk") {
                         connection.send(number, &bytes, false);
+                    } else if call.path == "/first" {
+                        connection.send(number, b"first", false);
                     } else if call.path == "/die" {
                         connection.send(number, b"half", false);
                         return stream.write_all(connection.output());
                     }
                 }
-                Event::End if matches!(&*call.path, "/none" | "/silent") => {}
+                Event::End if matches!(&*call.path, "/none" | "/silent" | "/first" | "/page") => {}
                 Event::End if call.path.ends_with("/Check") && health.load(Relaxed) == 0 => {
                     connection.trailers(number, [(&b"grpc-status"[..], &b"5"[..])]);
                 }

@@ -14,6 +14,7 @@ compress = { path = "../compress" }
 config = { path = "../config" }
 fastcgi = { path = "../fastcgi" }
 firewall = { path = "../firewall" }
+grpcweb = { path = "../grpcweb" }
 io-uring = "0.7.17"
 libc = "0.2"
 passwords = { path = "../passwords" }

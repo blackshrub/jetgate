@@ -415,6 +415,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "grpcweb"
+version = "0.0.1"
+
+[[package]]
 name = "hashbrown"
 version = "0.15.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -473,6 +477,7 @@ dependencies = [
  "config",
  "fastcgi",
  "firewall",
+ "grpcweb",
  "http",
  "io-uring",
  "libc",

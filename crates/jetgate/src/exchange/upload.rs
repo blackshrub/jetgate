@@ -120,6 +120,8 @@ pub struct Hold {
     pub memory: u64,
     /// The most without a file.
     pub otherwise: u64,
+    /// A browser has packed it, and what is held is what was in there.
+    pub packed: Option<grpcweb::Request>,
 }
 
 /// Takes in a body before it goes anywhere. Returns whether all of it is here, or the status if it does not come as it should. What is
@@ -141,6 +143,16 @@ pub async fn hold_body(client: &mut Client<'_>, plan: &mut Plan<'_>, mut hold: H
             return Ok(Err(413));
         }
         is_whole = part.is_empty() || length == Some(size);
+        let part = match &mut hold.packed {
+            Some(packed) => {
+                let mut out = Text::new();
+                if packed.read(&part, &mut out).is_err() {
+                    return Ok(Err(400));
+                }
+                out.into()
+            }
+            None => part,
+        };
         let fits = plan.filed.is_none() && size <= hold.memory && !Weight::is_too_much();
         let part = if fits {
             part
@@ -166,7 +178,10 @@ pub async fn hold_body(client: &mut Client<'_>, plan: &mut Plan<'_>, mut hold: H
         }
     }
     if is_whole {
-        plan.body = Body::Length(size);
+        if hold.packed.is_some_and(|packed| packed.end().is_err()) {
+            return Ok(Err(400));
+        }
+        plan.body = Body::Length(plan.has_come());
     }
     Ok(Ok(is_whole))
 }
@@ -182,6 +197,40 @@ async fn file(plan: &mut Plan<'_>, part: Part) -> Option<(io::Error, Part)> {
     plan.filed.as_mut()?.write(part).await
 }
 
+/// What is here of a body, piece by piece.
+pub struct Kept {
+    first: Part,
+    more: Pieces,
+    filed: Option<Box<Filed>>,
+    /// How much of the file has been read.
+    at: u64,
+    _weight: Weight,
+}
+
+impl Kept {
+    pub fn of(plan: &mut Plan<'_>) -> Self {
+        let (first, weight) = (mem::replace(&mut plan.held, Part::EMPTY), mem::take(&mut plan.weight));
+        Self { first, more: mem::take(&mut plan.more), filed: plan.filed.take(), at: 0, _weight: weight }
+    }
+
+    /// The next piece, or an empty one at the end.
+    pub async fn next(&mut self) -> io::Result<Part> {
+        if !self.first.is_empty() {
+            return Ok(mem::replace(&mut self.first, Part::EMPTY));
+        }
+        if let Some(next) = self.more.next() {
+            return Ok(next);
+        }
+        let Some(filed) = &mut self.filed else { return Ok(Part::EMPTY) };
+        if self.at < filed.size {
+            let part = filed.spool.read(self.at..filed.size).await?;
+            self.at += part.len() as u64;
+            return Ok(part);
+        }
+        Ok(filed.after.next().unwrap_or(Part::EMPTY))
+    }
+}
+
 /// What has become of the part of a body that is here.
 enum Held {
     Sent,
@@ -193,34 +242,22 @@ enum Held {
 
 async fn send_held(plan: &mut Plan<'_>, link: &Socket, framing: Framing) -> io::Result<Held> {
     let time = plan.settings().times.app_send;
-    let mut held = mem::replace(&mut plan.held, Part::EMPTY);
-    let (mut more, mut filed, mut at) = (mem::take(&mut plan.more), plan.filed.take(), 0);
-    let _weight = mem::take(&mut plan.weight);
-    loop {
-        if !held.is_empty() {
-            here().limit(time);
-            if link.send(framing.frame(held), false).await.is_err() {
-                return Ok(Held::Refused);
-            }
+    let mut kept = Kept::of(plan);
+    let mut part = kept.next().await?;
+    while !part.is_empty() {
+        here().limit(time);
+        if link.send(framing.frame(part), false).await.is_err() {
+            return Ok(Held::Refused);
         }
         // The next piece is read while the last one leaves.
-        held = if let Some(next) = more.next() {
-            next
-        } else if let Some(filed) = &mut filed
-            && at < filed.size
+        part = kept.next().await?;
+        if !part.is_empty()
+            && let Either::First(answer) = first_of(pin!(link.receive()), pin!(ready(()))).await
         {
-            let part = filed.spool.read(at..filed.size).await?;
-            at += part.len() as u64;
-            part
-        } else if let Some(next) = filed.as_mut().and_then(|filed| filed.after.next()) {
-            next
-        } else {
-            return Ok(Held::Sent);
-        };
-        if let Either::First(answer) = first_of(pin!(link.receive()), pin!(ready(()))).await {
             return Ok(Held::Answered(answer));
         }
     }
+    Ok(Held::Sent)
 }
 
 /// Passes on a body while it comes in. Returns the start of the answer, which may come before the body has ended, or what has gone wrong.
