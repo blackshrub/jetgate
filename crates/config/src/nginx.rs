@@ -3002,11 +3002,16 @@ impl Translator<'_> {
                 let after = to.text.split_once("://").map_or(&*to.text, |(_, rest)| rest);
                 let path = after.find('/').filter(|_| !after.starts_with("unix:")).map(|at| &after[at..]);
                 let has_variables = to.text.contains('$');
-                if has_variables && path.is_some_and(|path| !path.contains('$')) {
-                    let text = "with a variable in the address, nginx sends every request to this one path";
-                    self.wrong(to.at, text, Fix::Here(format!("{}$request_uri", to.text.trim_end_matches(path.unwrap_or("")))));
+                let mut to = to.clone();
+                if let Some(path) = path.filter(|path| has_variables && !path.contains('$')).map(str::to_owned) {
+                    // With a variable in the address, nginx sends every request to this one path, and without its query.
+                    if !matches!(reach, Reach::Exact(_)) {
+                        self.note(line.at(), format!("because of the variable in the address, every request goes to {path}, as in nginx"));
+                    }
+                    to.text.truncate(to.text.len() - path.len());
+                    out.push(make(line, "rewrite", vec![word(&to, "^"), word(&to, format!("{path}?")), word(&to, "stop")]));
                 }
-                let mut to = self.fill(to);
+                let mut to = self.fill(&to);
                 if let Some(rest) = to.text.strip_prefix("http://").map(str::to_owned) {
                     to.text.clone_from(&rest);
                     // A group knows its ports. Without a port, an address has 80.

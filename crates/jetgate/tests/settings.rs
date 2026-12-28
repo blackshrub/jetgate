@@ -725,6 +725,35 @@ fn an_application_is_told_what_nginx_tells_it() {
 }
 
 #[test]
+fn a_variable_in_the_address_makes_its_path_the_only_one() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "", head.lines().next().unwrap_or_default().as_bytes()));
+    let at = origin.address;
+    let config = format!(
+        r#"events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:0;
+                location = /health {{ set $to {at}; proxy_pass http://$to/live; }}
+                location /all/ {{ proxy_pass http://$to/one?b=2; set $to {at}; if ($arg_no) {{ return 403; }} }}
+                location /asked/ {{ set $to {at}; proxy_pass http://$to$request_uri; }}
+                location ~ ^/like/ {{ set $to {at}; proxy_pass http://$to/; }}
+                location /bare/ {{ rewrite ^/bare/(.*)$ /new/$1? break; proxy_pass http://{at}; }}
+                location /kept/ {{ rewrite ^/kept/(.*)$ /new/$1?b=2 break; proxy_pass http://{at}; }}
+            }}
+        }}"#
+    );
+    let server = Server::with(&config, &[]);
+    let got = |path: &str| ask(&server, path, "").split("\r\n\r\n").nth(1).unwrap_or_default().trim().to_owned();
+    assert_eq!(got("/health?a=1"), "GET /live HTTP/1.1");
+    assert_eq!(got("/all/of/them?a=1"), "GET /one?b=2 HTTP/1.1");
+    assert!(ask(&server, "/all/?no=1", "").starts_with("HTTP/1.1 403"), "a step that stands behind the address counts too");
+    assert_eq!(got("/asked/a%20b?a=1"), "GET /asked/a%20b?a=1 HTTP/1.1");
+    assert_eq!(got("/like/x?a=1"), "GET / HTTP/1.1");
+    assert_eq!(got("/bare/x?a=1"), "GET /new/x HTTP/1.1", "a question mark at the end leaves the query out");
+    assert_eq!(got("/kept/x?a=1"), "GET /new/x?b=2&a=1 HTTP/1.1");
+}
+
+#[test]
 fn what_nginx_never_sends_stays_here() {
     let origin = Origin::new(|head, _, stream| reply(stream, 200, "", format!("app {}", target(head)).as_bytes()));
     // Nobody listens for scripts, so 502 says that one would have been asked.

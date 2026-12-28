@@ -176,7 +176,13 @@ fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
                 match then {
                     Then::Redirect(status) => return Turn::Done(Next::Move(*status, to)),
                     _ if is_address => return Turn::Done(Next::Move(302, to)),
-                    _ => known.go_to(&to),
+                    _ => {
+                        // A path without a query leaves the old one there.
+                        if ends && !has_query {
+                            to.push(b'?');
+                        }
+                        known.go_to(&to);
+                    }
                 }
                 match then {
                     Then::Again => return Turn::Again,
