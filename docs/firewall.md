@@ -154,6 +154,8 @@ SecRule REQUEST_METHOD "@streq POST" "id:1002,phase:1,nolog,pass,chain"
 SecRule IP:LOGINS "@gt 5" "id:1003,phase:1,deny,status:429,msg:'Too many logins'"
 ```
 
+When a key is a public IPv6 address, its network (the first 64 bits) counts as one visitor.
+
 | Action or directive | Effect |
 | --- | --- |
 | `initcol:ip=KEY` | Opens what is stored under a key. The other collections are `global`, `session`, `user` and `resource`. |
@@ -163,8 +165,9 @@ SecRule IP:LOGINS "@gt 5" "id:1003,phase:1,deny,status:429,msg:'Too many logins'
 | `SecCollectionTimeout 3600` | Removes a collection that has not changed for this number of seconds. The default is one hour. |
 | `SecWebAppId shop` | Separates the collections of this rule file from those of other sites. |
 
-All sites share up to 64 MB for their collections. When this memory is used up, the collections that expire first make room. They remain
-after a change of the configuration, an upgrade and a restart. The servers of a [cluster](cluster.md) count separately.
+All sites share up to 64 MB for their collections. When this memory is used up, the site that holds the most loses the collections that
+expire first, and sites that hold less keep theirs. `SecWebAppId` distinguishes the sites: all sites without it count as one. Collections
+remain after a change of the configuration, an upgrade and a restart. The servers of a [cluster](cluster.md) count separately.
 Without rules, [`limit`](access.md#rate-limits) restricts the number of requests or of failed logins.
 
 ## Log

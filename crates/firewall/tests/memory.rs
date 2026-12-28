@@ -264,6 +264,49 @@ fn visitors_cannot_fill_the_memory() {
     }
 }
 
+/// A visitor with IPv6 has a whole network of addresses, and each of them would start from zero.
+#[test]
+fn a_network_counts_as_one_visitor() {
+    let rules = OPEN.to_owned()
+        + &when(2, "REMOTE_ADDR", "@streq 2001:db8:1:2::9", 410)
+        + &on("/", 3, "setvar:ip.n=+1")
+        + &when(4, "IP:n", "@eq 3", 403);
+    let mut site = Site::new(&rules, Some(&Arc::new(Memory::new(1 << 20))));
+    for (addresses, last) in [
+        (["2001:db8:1:2::1", "2001:db8:1:2::2", "2001:db8:1:2:ffff::3"], 403),
+        (["2001:db8:1:3::1", "2001:db8:1:4::1", "2001:db8:1:5::1"], 200),
+        // In a private network each address is a machine of its own.
+        (["fd00::1", "fd00::2", "fd00::3"], 200),
+        // IPv4 inside IPv6 is IPv4.
+        ([ONE, "::ffff:192.0.2.1", ONE], 403),
+        (["::ffff:192.0.2.3", "::ffff:192.0.2.4", "::ffff:192.0.2.5"], 200),
+    ] {
+        assert_eq!(addresses.map(|address| site.ask(address, "/")), [200, 200, last], "{addresses:?}");
+    }
+    assert_eq!(site.ask("2001:db8:1:2::9", "/"), 410, "rules see the address itself");
+}
+
+/// The site with the flood makes room, although the other one has what expires first.
+#[test]
+fn a_flood_at_one_site_spares_the_others() {
+    const ROOM: usize = 1 << 20;
+    let rules = "SecAction \"id:1,phase:1,nolog,pass,initcol:resource=%{ARGS.key}\"\n".to_owned()
+        + &when(2, "RESOURCE:n", "@eq 1", 409)
+        + "SecAction \"id:3,phase:1,nolog,pass,setvar:resource.n=1\"\n";
+    let memory = Arc::new(Memory::new(ROOM));
+    let [mut shop, mut blog] = ["shop", "blog"].map(|own| Site::new(&format!("SecWebAppId {own}\n{rules}"), Some(&memory)));
+    let ask = |site: &mut Site, key: usize| site.ask(ONE, &format!("/?key={key}"));
+    assert!((0..64).all(|key| ask(&mut shop, key) == 200));
+    memory.advance(10);
+    for key in 0..5000 {
+        assert_eq!(ask(&mut blog, key), 200);
+        assert!(memory.size() <= ROOM);
+    }
+    assert!(memory.size() > ROOM / 2 && memory.len() < 4000, "{} collections take {} bytes", memory.len(), memory.size());
+    assert_eq!((0..64).filter(|key| ask(&mut shop, *key) == 409).count(), 64, "the shop still knows all of its own");
+    assert_eq!(ask(&mut blog, 4999), 409);
+}
+
 /// Two firewalls see the same request while new rules are on trial.
 #[test]
 fn a_second_judgement_does_not_count_again() {
@@ -350,6 +393,8 @@ fn the_example_of_the_documentation_works() {
     );
     memory.advance(601);
     assert_eq!(site.ask(ONE, "POST /login"), 200);
+    let network = [1, 2, 3, 4, 5, 6].map(|n| site.ask(&format!("2001:db8::{n}"), "POST /login"));
+    assert_eq!(network, [200, 200, 200, 200, 200, 429], "an IPv6 network is one visitor");
 }
 
 #[test]

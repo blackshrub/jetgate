@@ -3,6 +3,7 @@ use crate::{template::number, vars::Var};
 use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
+    net::{IpAddr, Ipv6Addr},
     num::NonZeroU64,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -36,13 +37,24 @@ pub struct Memory {
 
 #[derive(Default)]
 struct Shard {
-    places: HashMap<Arc<[u8]>, usize>,
-    entries: Vec<Entry>,
+    places: HashMap<Arc<[u8]>, Place>,
+    applications: Vec<Application>,
     /// About how many bytes the collections take, and how many they may.
     size: usize,
     most: usize,
     random: u64,
 }
+
+/// What one application has here. Each has a list of its own, so the one that takes too much makes room from it.
+struct Application {
+    /// Its number, as it stands in the keys.
+    number: [u8; 8],
+    entries: Vec<Entry>,
+    size: usize,
+}
+
+/// An application and one of its collections.
+type Place = (usize, usize);
 
 /// One collection, such as everything about one address. Times are seconds since 1970.
 struct Entry {
@@ -106,7 +118,7 @@ pub(crate) struct Facts {
 }
 
 impl Memory {
-    /// Room for about this many bytes. When they are used up, the collections that expire first make room.
+    /// Room for about this many bytes. When they are used up, the application that holds the most loses what expires first.
     pub fn new(most: usize) -> Self {
         let hasher = RandomState::new();
         let shards = (0..SHARDS).map(|i| Mutex::new(Shard { most: most / SHARDS, random: hasher.hash_one(i), ..Shard::default() }));
@@ -115,7 +127,7 @@ impl Memory {
 
     /// How many collections it holds. Expired ones count until others need their room.
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| lock(s).entries.len()).sum()
+        self.shards.iter().map(|s| lock(s).places.len()).sum()
     }
 
     /// About how many bytes they take.
@@ -166,7 +178,7 @@ impl Memory {
                     lasts: e.lasts,
                 })
             };
-            lock(shard).entries.iter().filter_map(copy).collect::<Vec<_>>()
+            lock(shard).applications.iter().flat_map(|a| &a.entries).filter_map(copy).collect::<Vec<_>>()
         })
     }
 
@@ -181,12 +193,14 @@ impl Memory {
             return;
         }
         let place = shard.make(&key, now);
-        let e = &mut shard.entries[place];
+        let e = &mut shard.applications[place.0].entries[place.1];
         (e.variables, e.made, e.changed, e.changes, e.lasts) = (from.variables, from.made, from.changed, from.changes, from.lasts);
         shard.has_changed(place);
     }
 
     pub(crate) fn opened(&self, store: Var, owner: u64, key: &[u8]) -> Opened {
+        let network = network_of(key);
+        let key = network.as_ref().map_or(key, String::as_bytes);
         let mut text = Vec::with_capacity(1 + size_of_val(&owner) + key.len().min(LONGEST_KEY));
         text.push(store as u8);
         text.extend_from_slice(&owner.to_ne_bytes());
@@ -208,7 +222,8 @@ impl Memory {
     pub(crate) fn read(&self, at: &Opened, mut each: impl FnMut(&[u8], &Kept)) -> Option<Facts> {
         let now = self.now();
         let shard = self.shard(&at.key);
-        let e = &shard.entries[shard.find(&at.key, now)?];
+        let (a, i) = shard.find(&at.key, now)?;
+        let e = &shard.applications[a].entries[i];
         e.variables.iter().filter(|v| v.is_left(e.lasts, now)).for_each(|v| each(&v.name, &v.value));
         Some(Facts { made: e.made, changed: e.changed, changes: e.changes })
     }
@@ -218,11 +233,11 @@ impl Memory {
         let now = self.now();
         let mut shard = self.shard(&at.key);
         let place = match shard.find(&at.key, now) {
-            Some(i) => i,
+            Some(place) => place,
             None if make => shard.make(&at.key, now),
             None => return None,
         };
-        let e = &mut shard.entries[place];
+        let e = &mut shard.applications[place.0].entries[place.1];
         let lasts = e.lasts;
         e.variables.retain(|v| v.is_left(lasts, now));
         let result = f(&mut e.variables, now)?;
@@ -295,63 +310,80 @@ impl Memory {
 }
 
 impl Shard {
-    fn find(&self, key: &[u8], now: u64) -> Option<usize> {
-        self.places.get(key).copied().filter(|i| self.entries[*i].ends > now)
+    fn find(&self, key: &[u8], now: u64) -> Option<Place> {
+        self.places.get(key).copied().filter(|(a, i)| self.applications[*a].entries[*i].ends > now)
     }
 
     /// An empty collection, in the place of the expired one with this key or in a new place.
-    fn make(&mut self, key: &[u8], now: u64) -> usize {
+    fn make(&mut self, key: &[u8], now: u64) -> Place {
         let fresh = |key, size| Entry { key, variables: Vec::new(), made: now, changed: now, changes: 0, lasts: 0, ends: 0, size };
-        if let Some(i) = self.places.get(key).copied() {
-            let old = &self.entries[i];
-            self.entries[i] = fresh(old.key.clone(), old.size);
-            return i;
+        if let Some(place) = self.places.get(key).copied() {
+            let old = &mut self.applications[place.0].entries[place.1];
+            *old = fresh(old.key.clone(), old.size);
+            return place;
         }
-        let (key, place): (Arc<[u8]>, _) = (key.into(), self.entries.len());
-        self.entries.push(fresh(key.clone(), 0));
+        let number = *key[1..].first_chunk().expect("the number of the application is part of every key");
+        let a = self.applications.iter().position(|a| a.number == number).unwrap_or_else(|| {
+            self.applications.push(Application { number, entries: Vec::new(), size: 0 });
+            self.applications.len() - 1
+        });
+        let entries = &mut self.applications[a].entries;
+        let (key, place): (Arc<[u8]>, _) = (key.into(), (a, entries.len()));
+        entries.push(fresh(key.clone(), 0));
         self.places.insert(key, place);
         place
     }
 
     /// Counts a collection anew.
-    fn has_changed(&mut self, place: usize) {
-        let e = &mut self.entries[place];
+    fn has_changed(&mut self, place: Place) {
+        let own = &mut self.applications[place.0];
+        let e = &mut own.entries[place.1];
         // A time from `expirevar` holds also when it is longer than that of the collection.
         e.ends = e.variables.iter().filter_map(|v| v.ends).fold(e.lasts, u64::max);
         let size = e.takes();
         let before = std::mem::replace(&mut e.size, size);
+        own.size = own.size - before + size;
         self.size = self.size - before + size;
         self.make_room(place);
     }
 
-    /// Takes others away until this one fits.
-    fn make_room(&mut self, mut stays: usize) {
-        while self.size > self.most && self.entries.len() > 1 {
-            let mut first = self.other(stays);
+    /// Takes others away until this one fits, always from the application that holds the most. A flood at one spares all that hold less.
+    fn make_room(&mut self, mut stays: Place) {
+        while self.size > self.most {
+            let spare = |a: &usize| {
+                let own = &self.applications[*a];
+                own.size - if *a == stays.0 { own.entries[stays.1].size } else { 0 }
+            };
+            let Some(from) = (0..self.applications.len()).filter(|a| spare(a) > 0).max_by_key(spare) else { return };
+            let mut first = self.other(from, stays);
             for _ in 1..COMPARED {
-                let i = self.other(stays);
-                if self.entries[i].ends < self.entries[first].ends {
+                let i = self.other(from, stays);
+                let entries = &self.applications[from].entries;
+                if entries[i].ends < entries[first].ends {
                     first = i;
                 }
             }
-            let gone = self.entries.swap_remove(first);
+            let own = &mut self.applications[from];
+            let gone = own.entries.swap_remove(first);
             self.places.remove(&gone.key);
+            own.size -= gone.size;
             self.size -= gone.size;
             // The last one is in its place now.
-            if let Some(moved) = self.entries.get(first) {
-                *self.places.get_mut(&moved.key).expect("every collection has a place") = first;
+            if let Some(moved) = own.entries.get(first) {
+                self.places.get_mut(&moved.key).expect("every collection has a place").1 = first;
             }
-            if stays == self.entries.len() {
-                stays = first;
+            if stays == (from, own.entries.len()) {
+                stays.1 = first;
             }
         }
     }
 
-    /// A place by chance, but not this one. There have to be two.
-    fn other(&mut self, not: usize) -> usize {
+    /// One of an application by chance, but not the one that stays. There has to be another.
+    fn other(&mut self, from: usize, stays: Place) -> usize {
         self.random = self.random.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-        let i = (self.random >> 32) as usize % (self.entries.len() - 1);
-        i + usize::from(i >= not)
+        let is_home = from == stays.0;
+        let i = (self.random >> 32) as usize % (self.applications[from].entries.len() - usize::from(is_home));
+        i + usize::from(is_home && i >= stays.1)
     }
 }
 
@@ -387,6 +419,22 @@ fn variable<'a>(variables: &'a mut Vec<Variable>, name: &[u8], now: u64) -> Opti
         variables.push(Variable { name: name.into(), value: Kept::Number(0), ends: None, since: now });
     }
     variables.get_mut(place)
+}
+
+/// What one visitor has: with IPv6 all addresses with the same first 64 bits. In a private network each address is a machine of its own.
+pub fn network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) if !ip.is_loopback() && !ip.is_unique_local() && !ip.is_unicast_link_local() => {
+            Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into()
+        }
+        ip => ip,
+    }
+}
+
+/// The key for an IPv6 address. A visitor who takes another address of the same network does not start from zero.
+fn network_of(key: &[u8]) -> Option<String> {
+    let ip: Ipv6Addr = std::str::from_utf8(key).ok()?.parse().ok()?;
+    Some(network(ip.into()).to_string())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

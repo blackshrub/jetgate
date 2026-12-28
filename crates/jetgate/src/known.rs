@@ -19,12 +19,13 @@ use config::{
     pattern::Pattern,
     value::{Piece, Text, Value},
 };
+use firewall::memory::network;
 use std::{
     cell::{Cell, RefCell},
     hash::{BuildHasher, Hasher, RandomState},
     io::Write,
     mem,
-    net::{IpAddr, Ipv6Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     rc::Rc,
     time::Instant,
 };
@@ -1185,16 +1186,6 @@ impl Groups {
 
 fn write(out: &mut Vec<u8>, what: impl std::fmt::Display) {
     let _ = write!(out, "{what}");
-}
-
-/// What one visitor has: with IPv6 all addresses with the same first 64 bits. In a private network each address is a machine of its own.
-fn network(ip: IpAddr) -> IpAddr {
-    match ip.to_canonical() {
-        IpAddr::V6(ip) if !ip.is_loopback() && !ip.is_unique_local() && !ip.is_unicast_link_local() => {
-            Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into()
-        }
-        ip => ip,
-    }
 }
 
 fn write_ip(ip: IpAddr, out: &mut Vec<u8>) {
