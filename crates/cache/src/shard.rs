@@ -1,4 +1,5 @@
 //! One part of the store, behind one lock.
+use crate::carry::{Leaving, PageId};
 use crate::room::Budget;
 use crate::stored::Stored;
 use crate::vary::Form;
@@ -185,6 +186,28 @@ impl Shard {
         let forms: Vec<u64> = entry.map(|entry| entry.pages.iter().map(|page| page.form).collect()).unwrap_or_default();
         for form in forms {
             gone.extend(self.take((number, form)).map(|page| page.stored));
+        }
+    }
+
+    pub fn list(&self, out: &mut Vec<(u64, PageId)>) {
+        let all = self.entries.iter().flat_map(|(number, entry)| entry.pages.iter().map(|page| (*number, page)));
+        out.extend(all.map(|(number, page)| (page.used.load(Relaxed), PageId((number, page.form)))));
+    }
+
+    pub fn leaving(&self, id: Id) -> Option<Leaving> {
+        let entry = self.entries.get(&id.0)?;
+        let page = entry.pages.iter().find(|page| page.form == id.1)?;
+        let form = Form { names: entry.names.clone(), text: page.text.clone(), number: page.form };
+        let (used, regular) = (page.used.load(Relaxed), page.regular || page.again.load(Relaxed));
+        Some(Leaving { id, key: entry.key.clone(), form, stored: page.stored.clone(), used, regular })
+    }
+
+    /// Whether there is a page in the place of one from another store that is not older, or one whose forms are told apart by other names.
+    pub fn has_newer(&self, number: u64, key: &[u8], form: &Form, came: u64) -> bool {
+        match self.look(number, key, form) {
+            Look::Page(page) => page.stored.came() >= came,
+            Look::Varies(_) => true,
+            Look::Nothing => false,
         }
     }
 

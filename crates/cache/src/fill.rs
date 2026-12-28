@@ -5,7 +5,7 @@ use crate::store::Errand;
 use crate::stored::{Body, Front, Stored};
 use crate::vary::Form;
 use crate::wait::{End, Fetching};
-use crate::{Stale, heads};
+use crate::{News, PageId, Stale, heads};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, OnceLock};
 
@@ -214,9 +214,11 @@ impl Job {
         }
         let stopped = shard.stop(|place, _| (place.0, place.1) == (number, asked));
         shard.note(number, now, errand.store.idle()).alone = false;
-        shard.put(New { id: (number, form.number), key: errand.key, form, stored, regular: self.regular }, now, &mut gone);
+        let form_number = form.number;
+        shard.put(New { id: (number, form_number), key: errand.key, form, stored, regular: self.regular }, now, &mut gone);
         drop(shard);
         stopped.iter().for_each(|fetching| fetching.finish(End::Kept));
+        errand.store.watchers.tell(|| News::Page(PageId((number, form_number))));
         true
     }
 

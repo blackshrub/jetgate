@@ -41,7 +41,7 @@ Linux container or in a virtual machine.
 
 ## Cache
 
-- Responses are stored in memory only. After a restart or an upgrade the cache is empty and fills again.
+- Responses are stored in memory. They remain after [upgrades and restarts](cache.md#upgrades-and-restarts), but not after a crash.
 
 ## Firewall
 

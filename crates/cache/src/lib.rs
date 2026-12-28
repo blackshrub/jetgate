@@ -3,6 +3,7 @@
 //!
 //! It does no input or output and has no clock: every call gets `now`, in milliseconds since 1970.
 #![forbid(unsafe_code)]
+pub mod carry;
 mod coming;
 mod dates;
 mod fill;
@@ -17,7 +18,9 @@ mod store;
 mod stored;
 mod vary;
 mod wait;
+mod watch;
 
+pub use carry::{Arrived, Leaving, News, PageId};
 pub use coming::{Coming, More};
 pub use fill::Fill;
 pub use forms::{FORMS, Forms, KINDS, Making, Which};

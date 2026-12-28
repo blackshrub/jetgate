@@ -88,7 +88,7 @@ the [exceptions are listed](docs/firewall.md). The requests above and their resu
 </picture>
 </p>
 
-A new version takes over the connections while requests run. If it fails within its first ten seconds, the previous version is back by
+A new version takes over the connections and the cache while requests run. If it fails within its first ten seconds, the previous version is back by
 itself. The clients of this test set the pace, so the height of the band is no measure of speed. The test is
 [`bench/changes.py`](bench/changes.py).
 

@@ -215,7 +215,7 @@ fn link(name: &[u8], out: &mut String) {
 }
 
 /// A size as people read it.
-fn short(bytes: u64) -> String {
+pub fn short(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "kB", "MB", "GB", "TB"];
     let (mut size, mut unit) = (bytes as f64, 0);
     // What would be rounded to 1000 is 1 of the next unit.

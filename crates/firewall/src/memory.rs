@@ -28,6 +28,8 @@ const OF_VARIABLE: usize = 96;
 pub struct Memory {
     shards: Box<[Mutex<Shard>]>,
     hasher: RandomState,
+    /// The applications by their numbers, which another process does not know.
+    owners: Mutex<Vec<(u64, Arc<str>)>>,
     /// How many seconds the clock is ahead. Only tests move it.
     ahead: AtomicU64,
 }
@@ -57,17 +59,31 @@ struct Entry {
     size: usize,
 }
 
-struct Variable {
-    name: Box<[u8]>,
-    value: Kept,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Variable {
+    pub name: Box<[u8]>,
+    pub value: Kept,
     /// The time that `expirevar` gave it.
-    ends: Option<u64>,
+    pub ends: Option<u64>,
     /// `deprecatevar` took off what was due until then.
-    since: u64,
+    pub since: u64,
+}
+
+/// A collection on its way to the memory of another process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Collection {
+    pub store: Var,
+    pub application: Arc<str>,
+    pub key: Box<[u8]>,
+    pub variables: Vec<Variable>,
+    pub made: u64,
+    pub changed: u64,
+    pub changes: u64,
+    pub lasts: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Kept {
+pub enum Kept {
     Number(i64),
     Text(Box<[u8]>),
 }
@@ -94,7 +110,7 @@ impl Memory {
     pub fn new(most: usize) -> Self {
         let hasher = RandomState::new();
         let shards = (0..SHARDS).map(|i| Mutex::new(Shard { most: most / SHARDS, random: hasher.hash_one(i), ..Shard::default() }));
-        Self { shards: shards.collect(), hasher, ahead: AtomicU64::new(0) }
+        Self { shards: shards.collect(), hasher, owners: Mutex::default(), ahead: AtomicU64::new(0) }
     }
 
     /// How many collections it holds. Expired ones count until others need their room.
@@ -123,7 +139,51 @@ impl Memory {
 
     /// A number for an application, which has collections of its own.
     pub(crate) fn owner(&self, application: &str) -> u64 {
-        self.hasher.hash_one(application)
+        let number = self.hasher.hash_one(application);
+        let mut owners = lock(&self.owners);
+        if !owners.iter().any(|(known, _)| *known == number) {
+            owners.push((number, application.into()));
+        }
+        number
+    }
+
+    /// Copies of all collections that hold, except those with a key so long that only this process knows it.
+    pub fn all(&self) -> impl Iterator<Item = Collection> {
+        let (now, owners) = (self.now(), lock(&self.owners).clone());
+        self.shards.iter().flat_map(move |shard| {
+            let copy = |e: &Entry| {
+                let (store, rest) = e.key.split_first()?;
+                let (owner, key) = rest.split_first_chunk()?;
+                let (_, application) = owners.iter().find(|(number, _)| *number == u64::from_ne_bytes(*owner))?;
+                (e.ends > now && key.len() < LONGEST_KEY).then(|| Collection {
+                    store: Var::ALL[usize::from(*store)],
+                    application: application.clone(),
+                    key: key.into(),
+                    variables: e.variables.iter().filter(|v| v.is_left(e.lasts, now)).cloned().collect(),
+                    made: e.made,
+                    changed: e.changed,
+                    changes: e.changes,
+                    lasts: e.lasts,
+                })
+            };
+            lock(shard).entries.iter().filter_map(copy).collect::<Vec<_>>()
+        })
+    }
+
+    /// Puts in a collection from another process, unless this one has counted for the same key already.
+    pub fn take(&self, from: Collection) {
+        if from.key.len() >= LONGEST_KEY || from.variables.len() > MOST_VARIABLES {
+            return;
+        }
+        let (key, now) = (self.opened(from.store, self.owner(&from.application), &from.key).key, self.now());
+        let mut shard = self.shard(&key);
+        if shard.find(&key, now).is_some() {
+            return;
+        }
+        let place = shard.make(&key, now);
+        let e = &mut shard.entries[place];
+        (e.variables, e.made, e.changed, e.changes, e.lasts) = (from.variables, from.made, from.changed, from.changes, from.lasts);
+        shard.has_changed(place);
     }
 
     pub(crate) fn opened(&self, store: Var, owner: u64, key: &[u8]) -> Opened {
@@ -169,12 +229,7 @@ impl Memory {
         e.changed = now;
         e.changes += u64::from(!std::mem::replace(&mut at.changed, true));
         e.lasts = now.saturating_add(timeout);
-        // A time from `expirevar` holds also when it is longer than that of the collection.
-        e.ends = e.variables.iter().filter_map(|v| v.ends).fold(e.lasts, u64::max);
-        let size = e.takes();
-        let before = std::mem::replace(&mut e.size, size);
-        shard.size = shard.size - before + size;
-        shard.make_room(place);
+        shard.has_changed(place);
         Some(result)
     }
 
@@ -258,6 +313,17 @@ impl Shard {
         place
     }
 
+    /// Counts a collection anew.
+    fn has_changed(&mut self, place: usize) {
+        let e = &mut self.entries[place];
+        // A time from `expirevar` holds also when it is longer than that of the collection.
+        e.ends = e.variables.iter().filter_map(|v| v.ends).fold(e.lasts, u64::max);
+        let size = e.takes();
+        let before = std::mem::replace(&mut e.size, size);
+        self.size = self.size - before + size;
+        self.make_room(place);
+    }
+
     /// Takes others away until this one fits.
     fn make_room(&mut self, mut stays: usize) {
         while self.size > self.most && self.entries.len() > 1 {
@@ -323,6 +389,6 @@ fn variable<'a>(variables: &'a mut Vec<Variable>, name: &[u8], now: u64) -> Opti
     variables.get_mut(place)
 }
 
-fn lock(shard: &Mutex<Shard>) -> MutexGuard<'_, Shard> {
-    shard.lock().unwrap_or_else(PoisonError::into_inner)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

@@ -10,6 +10,12 @@ pub type Job = Box<dyn FnOnce() + Send>;
 /// More jobs than this are not worth waiting for.
 const MOST: usize = 256;
 
+/// How much this thread lets others go first from now on, from 0 to 19.
+pub fn let_others_go_first(nice: i32) {
+    // SAFETY: this only changes how often this thread gets a processor.
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+}
+
 /// A thread that does one job after the other, or several that share the jobs. They begin with the first one.
 pub struct Later {
     name: &'static str,
@@ -40,8 +46,7 @@ impl Later {
         let work = move || {
             // A worker has started it, which may have a core of its own that it needs for its visitors.
             net::stay_on(net::cores());
-            // SAFETY: this only changes how often this thread gets a processor.
-            unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, nice) };
+            let_others_go_first(nice);
             loop {
                 // Whoever has a job lets the next one wait for another.
                 let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();

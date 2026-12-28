@@ -41,7 +41,7 @@ const SHORTEST_KEY: usize = 32;
 /// More purges than this do not wait for the others.
 const MOST_WAITING: usize = 10_000;
 /// In thousandths of a second. After a longer silence nobody knows which purges were lost.
-const LONGEST_SILENCE: u64 = 60_000;
+pub const LONGEST_SILENCE: u64 = 60_000;
 /// So long a purge is repeated. It is a little more, so that everybody hears it who is back before that.
 const REPEATED: u64 = LONGEST_SILENCE + 2_000;
 /// An issuer of certificates is asked to look for a proof after this time, whether the others have it or not.
@@ -314,7 +314,10 @@ impl Running {
 /// not hear them at once.
 pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
     let shared = live.mates.as_ref().map(|mates| shared(live, &mates.secret)).unwrap_or_default();
-    let is_same = |before: &Running| live.mates.as_ref().is_some_and(|mates| Arc::ptr_eq(mates, &before.mates));
+    let is_same = |before: &Running| {
+        let is_same = live.mates.as_ref().is_some_and(|mates| Arc::ptr_eq(mates, &before.mates));
+        is_same && !before.is_over.load(Ordering::Relaxed)
+    };
     let before = match before {
         Some(before) if is_same(&before) => {
             *lock(&before.shared) = shared;

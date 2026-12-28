@@ -216,6 +216,42 @@ fn a_purge_goes_to_all_servers() {
     }
 }
 
+#[test]
+fn a_new_server_hears_the_others_while_the_one_before_still_works() {
+    let (meeting, application) = (Meeting::new(), application());
+    let start = |number| Server::with(&meeting.caching(number, "127.0.0.1 127.0.0.2", application), &[]);
+    let (mut one, two) = (start(1), start(2));
+    // This visitor has asked for half of a page, and the server before waits for the rest.
+    let mut visitor = one.connect();
+    visitor.write_all(b"GET /held HTTP/1.1\r\nHost: example.org\r\n").unwrap();
+    thread::sleep(TOLD);
+    let before = one.number;
+    for round in 0..2 {
+        let page = get(&one, "/page");
+        assert_eq!(get(&one, "/page"), page);
+        assert!(one.restart().0);
+        thread::sleep(TOLD);
+        assert_eq!(get(&one, "/page"), page, "the next server has it too");
+        purge(&two, "example.org/page");
+        thread::sleep(TOLD);
+        assert_ne!(get(&one, "/page"), page, "round {round}");
+        assert!(one.say("reload").0);
+    }
+    assert!(Path::new(&format!("/proc/{before}")).exists(), "the first one is still there");
+    // If the next one falls over, the one before hears the others again.
+    let second = one.number;
+    let page = get(&one, "/page");
+    assert!(one.restart().0);
+    one.signal(libc::SIGKILL);
+    one.number = second;
+    assert!(one.logged("The new server has fallen over"));
+    thread::sleep(TOLD);
+    assert_eq!(get(&one, "/page"), page);
+    purge(&two, "example.org/page");
+    thread::sleep(TOLD);
+    assert_ne!(get(&one, "/page"), page);
+}
+
 /// The server 127.0.0.3, which the test plays itself.
 struct Played {
     cluster: Cluster,

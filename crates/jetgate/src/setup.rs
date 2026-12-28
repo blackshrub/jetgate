@@ -48,7 +48,7 @@ use std::{
     ops::Deref,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
     time::Duration,
 };
 
@@ -92,7 +92,12 @@ pub struct Live {
 }
 
 /// What rules know about visitors from their requests before. It stays when the configuration changes.
-static REMEMBERED: LazyLock<Arc<Memory>> = LazyLock::new(|| Arc::new(Memory::new(64 << 20)));
+static REMEMBERED: OnceLock<Arc<Memory>> = OnceLock::new();
+
+/// None if no rule has asked for it so far.
+pub fn remembered() -> Option<&'static Memory> {
+    REMEMBERED.get().map(|memory| &**memory)
+}
 
 /// A firewall, and where its rules come from.
 struct Judge {
@@ -395,7 +400,7 @@ impl Judge {
         let remembers = program.remembers();
         let mut firewall = Firewall::new(program);
         if remembers {
-            firewall = firewall.with_memory(REMEMBERED.clone());
+            firewall = firewall.with_memory(REMEMBERED.get_or_init(|| Arc::new(Memory::new(64 << 20))).clone());
         }
         Ok(Arc::new(Self { set: set.clone(), owasp, seen, firewall }))
     }

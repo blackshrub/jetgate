@@ -1,11 +1,14 @@
 //! What the keeper does when another server takes the place of this one, and what it does as that other one.
-use super::{Ending, Keeper, SOON, Trial};
+use super::{
+    Ending, Keeper, SOON, Trial,
+    pages::{self, Kept, Moving},
+};
 use crate::{
     application::health,
     certificates,
     control::{Call, Control},
-    handover::{self, Gift, LANGUAGE, Line, Older, Said},
-    issuers, rules, say, systemd,
+    handover::{self, Gift, LANGUAGE, Line, Message, Older, Said},
+    issuers, mates, rules, say, systemd,
 };
 use config::report::count;
 use std::{
@@ -146,7 +149,7 @@ impl Keeper {
     pub(super) fn hear_heir(&mut self) {
         while let Some(heir) = &mut self.heir {
             match heir.line.hear_now() {
-                Ok(Some(message)) => self.follow(&message.text),
+                Ok(Some(message)) => self.follow(message),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 _ => self.lose_heir(None),
             }
@@ -163,9 +166,9 @@ impl Keeper {
         self.tell_busy();
     }
 
-    fn follow(&mut self, text: &str) {
+    fn follow(&mut self, message: Message) {
         let Some(heir) = &mut self.heir else { return };
-        let (word, rest) = text.split_once(' ').unwrap_or((text, ""));
+        let (word, rest) = message.text.split_once(' ').unwrap_or((&message.text, ""));
         match (word, heir.stage) {
             ("hello", Stage::Starting) => {
                 let (language, version) = rest.split_once(' ').unwrap_or_default();
@@ -178,6 +181,10 @@ impl Keeper {
                 if let Err(e) = Gift::send(&heir.line, self.shared, &mut self.doors, &self.older) {
                     self.lose_heir(Some(format!("The open ports cannot be handed over: {e}.\n")));
                 }
+            }
+            // If it is not sent what it asks for, it hears that nothing comes.
+            ("pages", Stage::Starting) if rest == pages::FORMAT => {
+                self.moving = message.sockets.into_iter().next().and_then(|way| Moving::begin(&self.live, way));
             }
             ("ready", Stage::Starting) => self.hand_over(&rest.split(' ').filter_map(|number| number.parse().ok()).collect::<Vec<_>>()),
             ("well", Stage::Trying) => self.let_go(),
@@ -212,6 +219,8 @@ impl Keeper {
         let due = self.live.config.finish.map(|limit| Instant::now() + limit);
         self.ending = Some(Ending { due, is_soon: false, is_leaving: true, calls: Vec::new() });
         self.certificates.iter().chain(&self.issuers).chain(&self.rules).for_each(certificates::Running::stop);
+        // The next one can only hear the others of a cluster when their port is free.
+        self.mates.iter().for_each(mates::Running::stop);
         // Commands and scripts find the new one from now on.
         (self.control, self.pid_file) = (None, None);
         // If it has gone in the meantime, this one hears that next, and goes on.
@@ -236,6 +245,7 @@ impl Keeper {
         let Some(heir) = &mut self.heir else { return };
         (heir.stage, heir.since) = (Stage::Settled, Instant::now());
         let number = heir.number;
+        self.moving.iter().for_each(Moving::settle);
         self.doors.leave();
         self.older.clear();
         self.notify(&format!("MAINPID={number}"));
@@ -246,6 +256,7 @@ impl Keeper {
     /// The new server is gone, or has to go. `why` says it if it cannot say so by itself.
     fn lose_heir(&mut self, why: Option<String>) {
         let Some(mut heir) = self.heir.take() else { return };
+        self.moving.take().iter().for_each(Moving::stop);
         if heir.stage == Stage::Settled {
             if systemd::is_there() {
                 // systemd looks at the new one, but does not hear that it is gone while its parent, this one, is there. Until then nobody
@@ -277,6 +288,7 @@ impl Keeper {
         self.certificates = certificates::start(self.live.clone(), &self.base, self.certificates.take());
         self.issuers = issuers::start(&self.live, self.issuers.take());
         self.rules = rules::start(&self.live, self.rules.take());
+        self.mates = mates::start(&self.live, self.mates.take());
         self.control = Control::open().ok();
         let trouble = self.write_number().err().map_or(String::new(), |why| why + "\n");
         let why = why.unwrap_or_else(|| format!("It has ended {how}, after {}.\n", count(time as usize, "second")));
@@ -289,6 +301,7 @@ impl Keeper {
     /// The new server hears it too, or it is not wanted any more.
     pub(super) fn end_heir(&mut self) {
         if let Some(heir) = self.heir.take_if(|heir| heir.stage == Stage::Starting) {
+            self.moving.take().iter().for_each(Moving::stop);
             end_of(heir.number);
             let text = "The server ends right now, so no other one is started.\n".to_owned();
             heir.calls.into_iter().for_each(|call| call.answer(&Err(text.clone())));
@@ -314,6 +327,7 @@ impl Keeper {
             }
         }
         self.is_main = true;
+        self.kept = Kept::begin(&self.place.path, &self.live, false);
         self.pulse = systemd::pulse();
         self.notify(&format!("READY=1\nSTATUS={}", self.about()));
     }

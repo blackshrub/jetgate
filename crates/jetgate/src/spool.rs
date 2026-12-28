@@ -145,8 +145,8 @@ fn open(folder: &Path) -> io::Result<File> {
     }
 }
 
-/// Fails if the disk of a file has no room for more. Its last tenth belongs to others.
-fn has_room(file: &File) -> io::Result<()> {
+/// So many bytes the disk of a file has room for. Its last tenth belongs to others.
+pub fn free(file: &File) -> io::Result<u64> {
     let mut about = MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: the kernel fills it in if it says so.
     let about = unsafe {
@@ -155,7 +155,12 @@ fn has_room(file: &File) -> io::Result<()> {
         }
         about.assume_init()
     };
-    if about.f_bavail > about.f_blocks / 10 { Ok(()) } else { Err(ErrorKind::StorageFull.into()) }
+    Ok(about.f_bavail.saturating_sub(about.f_blocks / 10) as u64 * about.f_frsize as u64)
+}
+
+/// Fails if the disk of a file has no room for more.
+fn has_room(file: &File) -> io::Result<()> {
+    if free(file)? > 0 { Ok(()) } else { Err(ErrorKind::StorageFull.into()) }
 }
 
 /// Says why files cannot be made in a folder, if that is so. Whoever makes them has to ask.

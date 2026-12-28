@@ -1670,6 +1670,7 @@ const TRANSLATED: &[&str] = &[
     "proxy_cache_key",
     "proxy_cache_path",
     "proxy_cache_valid",
+    "proxy_bind",
     "proxy_connect_timeout",
     "proxy_cookie_domain",
     "proxy_cookie_flags",

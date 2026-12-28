@@ -297,6 +297,8 @@ pub struct Server {
     start: String,
     /// It has ended because the test wanted it to.
     has_ended: bool,
+    program: PathBuf,
+    variables: Vec<(String, String)>,
 }
 
 impl Server {
@@ -359,13 +361,29 @@ impl Server {
             fs::create_dir_all(file.parent().unwrap()).unwrap();
             fs::write(file, text).unwrap();
         }
+        let variables: Vec<_> = variables.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
+        let (process, address, log) = Self::run(program, &folder, &variables);
+        let number = process.id();
+        let guarded = !config.contains("rules off");
+        Self { address, folder, process, number, log, guarded, start, has_ended: false, program: program.to_owned(), variables }
+    }
+
+    /// Starts it once more after its end, in the same folder.
+    pub fn again(&mut self) {
+        assert!(self.has_ended);
+        (self.process, self.address, self.log) = Self::run(&self.program, &self.folder, &self.variables);
+        (self.number, self.has_ended) = (self.process.id(), false);
+    }
+
+    /// Runs the program until it listens. What it says after that goes into the text.
+    fn run(program: &Path, folder: &Path, variables: &[(String, String)]) -> (Child, SocketAddr, Arc<Mutex<String>>) {
         let mut command = Command::new(program);
         // With a group of its own, all that comes after it can be ended together.
         // What it keeps does not go to where a jetgate that serves this machine has its own.
         command
             .env("JETGATE_STATE", folder.join("state"))
-            .envs(variables.iter().copied())
-            .arg(&folder)
+            .envs(variables.iter().map(|(name, value)| (name, value)))
+            .arg(folder)
             .stderr(Stdio::piped())
             .process_group(0);
         let mut process = command.spawn().unwrap();
@@ -382,8 +400,7 @@ impl Server {
         let log = Arc::new(Mutex::new(said));
         let lines = log.clone();
         thread::spawn(move || stderr.lines().for_each(|l| *lines.lock().unwrap() += &(l.unwrap() + "\n")));
-        let number = process.id();
-        Self { address, folder, process, number, log, guarded: !config.contains("rules off"), start, has_ended: false }
+        (process, address, log)
     }
 
     /// Writes another configuration, which no server knows yet.

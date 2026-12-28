@@ -109,6 +109,22 @@ example.com {
 `curl -H 'X-Purge-Key: example.com/news/*' https://example.com/purge` removes all pages below `/news/`. `default` is the name of the
 standard store, and `or 404` sets the status of the response if no page was found.
 
+## Upgrades and restarts
+
+The cache remains filled when the server is replaced or started again. Applications do not have to generate its pages a second time.
+
+| Event | What happens to the cache |
+| --- | --- |
+| Upgrade with `jetgate restart` | The new process receives the pages and their compressed forms before it answers the first request. If a large cache takes more than two seconds, the remaining pages follow while it already works. |
+| Stop and start, for example when the machine restarts | The server writes the pages into a file when it ends, and reads them when it starts. |
+| Crash or power failure | The cache is empty and fills again. |
+
+- The pages requested most recently are transferred first. Each page keeps its time to live.
+- A page that is removed during the change does not return.
+- The file is in the folder `/var/lib/jetgate/cache`. Only the user who starts the server can read it, and it is deleted as soon as the next
+  server has opened it. The server writes for at most three seconds and uses at most half of the free space.
+- `jetgate purge '*'` before the stop empties the cache, so that nothing is written.
+
 ## Directive reference
 
 | Line | Description | Default |
@@ -152,7 +168,8 @@ jetgate reads `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cac
 `fastcgi_` directives unchanged. `proxy_cache_purge` is supported in its three forms: with `PURGE from`, with a zone and a key, and with a
 variable. Three differences apply:
 
-- Responses are stored in memory only, with a maximum of 256 MB for each `proxy_cache_path`. The cache is empty after a restart.
+- Responses are stored in memory, with a maximum of 256 MB for each `proxy_cache_path`. They remain available after
+  [upgrades and restarts](#upgrades-and-restarts).
 - Request coalescing, background updates and conditional requests to the application server are always enabled. In nginx, each requires a
   directive.
 - Responses from the cache have an `Age` header, as specified in RFC 9111.

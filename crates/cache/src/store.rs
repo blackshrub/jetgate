@@ -5,7 +5,8 @@ use crate::shard::{Changes, Id, Look, Note, Oldest, Shard};
 use crate::stored::Stored;
 use crate::vary::{self, Form};
 use crate::wait::{End, Fetching, Ticket};
-use crate::{Settings, Stale, rules};
+use crate::watch::Watchers;
+use crate::{News, Settings, Stale, rules};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -16,7 +17,7 @@ const SAMPLES: usize = 8;
 
 /// The memory of answers. A clone is the same store.
 #[derive(Clone)]
-pub struct Store(Arc<Inner>);
+pub struct Store(pub(crate) Arc<Inner>);
 
 pub struct Inner {
     pub budget: Arc<Budget>,
@@ -28,6 +29,7 @@ pub struct Inner {
     lanes: Box<[Lane]>,
     hand: AtomicUsize,
     serial: AtomicU64,
+    pub watchers: Watchers,
 }
 
 /// On cache lines of its own, so that threads in different parts do not slow each other down.
@@ -138,7 +140,8 @@ impl Store {
         std::mem::forget(budget.take(((size_of::<Part>() + notes * size_of::<Note>()) * parts + LANES * size_of::<Lane>()) as u64));
         let (hand, serial) = (AtomicUsize::new(0), AtomicU64::new(0));
         let (idle, page_limit, mixer) = (AtomicU64::new(millis(idle)), AtomicU64::new(page), RandomState::new());
-        Self(Arc::new(Inner { budget, idle, page_limit, mixer, parts: all, changes, lanes, hand, serial }))
+        let watchers = Watchers::default();
+        Self(Arc::new(Inner { budget, idle, page_limit, mixer, parts: all, changes, lanes, hand, serial, watchers }))
     }
 
     /// Whether it works well with so many bytes too. What it finds its pages with was made for those that it had first.
@@ -152,6 +155,11 @@ impl Store {
         self.0.idle.store(millis(idle), Relaxed);
         self.0.page_limit.store(bytes / 8, Relaxed);
         drop(self.0.make_room(0, now));
+    }
+
+    /// No body of a page is larger than this.
+    pub fn largest(&self) -> u64 {
+        self.0.page_limit()
     }
 
     pub(crate) fn number(&self, key: &[u8]) -> u64 {
@@ -203,14 +211,24 @@ impl Store {
     /// Forgets a page in all its forms. An answer that is on its way is not kept either: it may be from before.
     /// Gives the number of forms.
     pub fn purge(&self, key: &[u8]) -> usize {
-        let number = self.0.mixer.hash_one(key);
-        self.0.part(number).purge(|_| vec![number], |other| other == key)
+        self.0.watchers.tell(|| News::Gone { key: key.into(), is_beginning: false });
+        self.remove(key, false)
     }
 
     /// The same for all keys that begin like this.
     pub fn purge_beginning(&self, beginning: &[u8]) -> usize {
-        let fits = |key: &[u8]| key.starts_with(beginning);
-        self.0.parts.iter().map(|part| part.purge(|shard| shard.matching(fits), fits)).sum()
+        self.0.watchers.tell(|| News::Gone { key: beginning.into(), is_beginning: true });
+        self.remove(beginning, true)
+    }
+
+    /// The same for one key or for all that begin like it, and nobody who watches this store hears of it.
+    pub fn remove(&self, key: &[u8], is_beginning: bool) -> usize {
+        if is_beginning {
+            let fits = |other: &[u8]| other.starts_with(key);
+            return self.0.parts.iter().map(|part| part.purge(|shard| shard.matching(fits), fits)).sum();
+        }
+        let number = self.0.mixer.hash_one(key);
+        self.0.part(number).purge(|_| vec![number], |other| other == key)
     }
 
     pub fn purge_all(&self) -> usize {
@@ -242,7 +260,7 @@ impl Store {
 }
 
 impl Part {
-    fn read(&self) -> RwLockReadGuard<'_, Shard> {
+    pub fn read(&self) -> RwLockReadGuard<'_, Shard> {
         self.0.read().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -282,6 +300,10 @@ impl Inner {
     /// Other bits than the table inside uses.
     fn place(&self, number: u64) -> usize {
         (number >> 40) as usize & (self.parts.len() - 1)
+    }
+
+    pub fn parts(&self) -> impl Iterator<Item = &Part> {
+        self.parts.iter()
     }
 
     pub fn part(&self, number: u64) -> &Part {

@@ -73,7 +73,8 @@ A purge reaches the other servers with the next message, within about a tenth of
 - **A message is lost:** a purge is repeated until every server has confirmed it, for 62 seconds.
 - **A server was unreachable for more than one minute:** it may have missed a purge. As soon as it is heard again, the caches on both sides
   are emptied, so that no client receives a page that has been purged. This also applies to a server that joins later.
-- **A server is stopped or updated:** it informs the others. They empty nothing when it returns.
+- **A server is stopped or updated:** it informs the others. They empty nothing when it returns. A server that was stopped for more than one
+  minute begins with an empty cache, because it may have missed a purge.
 - **Many purges at once:** up to 10,000 purges wait for their confirmation. If there are more, the oldest ones are omitted, and
   `jetgate_cluster_purges_lost_total` counts them. For a large number of pages, use one purge with an asterisk at the end.
 

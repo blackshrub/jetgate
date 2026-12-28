@@ -44,6 +44,7 @@ remains until its last client has received everything.
 | HTTP/3 | The new process forwards the packets that belong to the old one. |
 | WebSocket | The connection remains open until one of the two sides closes it, or for as long as `finish-within` permits. |
 | Returning client | TLS continues without another full handshake, because the new process has the keys. |
+| Pages in the cache | The new process receives them, so the applications do not have to generate them again. [More](cache.md#upgrades-and-restarts) |
 
 **A new version that does not work causes no outage.** If it does not start, the command states the reason, and the old process has answered
 requests without interruption. If it fails within the first ten seconds, the old process takes over again automatically. `jetgate status`

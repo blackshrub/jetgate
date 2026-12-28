@@ -1,6 +1,7 @@
 //! Looks after the server while the workers serve: it hears signals and commands, takes over what has changed, and ends everything.
 mod apps;
 mod heir;
+mod pages;
 
 use crate::{
     CONNECTIONS,
@@ -25,6 +26,7 @@ use crate::{
 };
 use config::{model::Address, report::count};
 use heir::{Heir, PASSED_ON, Stage, TRIAL};
+use pages::{Coming, Kept, Moving};
 use std::{
     fmt::Write as _,
     fs::{self, File},
@@ -152,6 +154,9 @@ struct Keeper {
     older: Vec<Older>,
     trial: Option<Trial>,
     heir: Option<Heir>,
+    /// The cache on its way to the server that takes over, and its place on the disk while no server runs.
+    moving: Option<Moving>,
+    kept: Option<Kept>,
     /// Whoever watches over the servers, like systemd, looks at this one.
     is_main: bool,
     /// It may end when it likes, because somebody stands where the first server stood, or systemd knows the next one.
@@ -187,9 +192,12 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     complain(rights.as_ref(), &live, &base).iter().for_each(|text| say::warning!("{text}"));
     net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
     let mut gift = line.as_ref().map(|line| Gift::receive(line).unwrap_or_else(|why| fail(why)));
+    let coming = line.as_ref().and_then(|line| Coming::ask(line, &live));
     let mut doors = gift.as_mut().map_or_else(Doors::default, |gift| mem::take(&mut gift.doors));
     doors.open(&mut live, &base, workers, &mut |text| say::warning!("{text}")).unwrap_or_else(|why| fail(why));
     let taken = doors.taken();
+    // Nobody else serves these addresses now.
+    let kept = if gift.is_none() { Kept::begin(&place.path, &live, true) } else { None };
     live.lookup.keep_fresh();
     let mut secret = [0; 32];
     if let Some(gift) = &gift {
@@ -231,6 +239,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     drop(is_ready);
     // It ends with an error when all of them have what they need.
     let _ = all_ready.recv();
+    coming.into_iter().for_each(Coming::wait);
     if let (Some(line), Some(gift)) = (&line, &gift) {
         let taken: String = taken.iter().map(|number| format!(" {number}")).collect();
         let answer = line.say(&format!("ready{taken}")).and_then(|()| line.hear());
@@ -280,6 +289,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         older,
         trial,
         heir: None,
+        moving: None,
+        kept,
         is_main,
         is_followed,
         fallen: None,
@@ -769,8 +780,9 @@ impl Keeper {
         let has_time = ending.due.is_none_or(|due| due > Instant::now());
         let has_visitors = self.shared.clients() > 0;
         if ending.is_leaving {
-            // The next server could still fall over.
-            return self.has_left() && !(has_visitors && has_time);
+            // The next server could still fall over, and it wants the whole cache.
+            let has_sent_all = self.moving.as_ref().is_none_or(Moving::has_sent_all);
+            return self.has_left() && has_sent_all && !(has_visitors && has_time);
         }
         !has_time || !has_visitors && self.older.is_empty()
     }
@@ -813,8 +825,12 @@ impl Keeper {
 
     fn finish(&mut self) -> ! {
         self.mates.take().into_iter().for_each(mates::Running::part);
+        self.moving.take().into_iter().for_each(Moving::part);
         self.shared.write_logs();
         self.remove_number();
+        if self.heir.is_none() && self.is_main {
+            Kept::write(self.kept.take(), &self.place.path, &self.live);
+        }
         for call in self.ending.iter_mut().flat_map(|ending| mem::take(&mut ending.calls)) {
             call.answer_at_the_end("The server has ended.\n");
         }

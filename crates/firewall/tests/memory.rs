@@ -351,3 +351,40 @@ fn the_example_of_the_documentation_works() {
     memory.advance(601);
     assert_eq!(site.ask(ONE, "POST /login"), 200);
 }
+
+#[test]
+fn collections_go_along_to_another_process() {
+    let rules = [
+        on("/a", 1, "initcol:ip=%{REMOTE_ADDR},setvar:ip.count=+1,setvar:ip.text=some words,expirevar:ip.text=50"),
+        on("/b", 2, "initcol:global=all,setvar:global.count=-3"),
+        when(3, "IP:COUNT", "@gt 2", 429),
+    ];
+    let rules = format!("SecWebAppId shop\nSecCollectionTimeout 100\n{}", rules.concat());
+    let (before, after) = (Arc::new(Memory::new(1 << 20)), Arc::new(Memory::new(1 << 20)));
+    let (mut one, mut other) = (Site::new(&rules, Some(&before)), Site::new(&rules, Some(&after)));
+    for _ in 0..2 {
+        one.ask("192.0.2.1", "/a");
+    }
+    one.ask("192.0.2.2", "/b");
+    // This one has been here already, and what the new process knows about it counts.
+    one.ask("192.0.2.3", "/a");
+    for _ in 0..2 {
+        other.ask("192.0.2.3", "/a");
+    }
+    before.all().for_each(|collection| after.take(collection));
+    let sorted = |memory: &Memory| {
+        let mut all: Vec<_> = memory.all().filter(|one| *one.key != *b"192.0.2.3").collect();
+        all.sort_by(|a, b| a.key.cmp(&b.key));
+        all
+    };
+    assert_eq!(sorted(&before), sorted(&after));
+    assert_eq!((sorted(&after).len(), after.len()), (2, 3));
+    assert!(before.size() == after.size() && *sorted(&after)[0].application == *"shop");
+    assert_eq!([other.ask("192.0.2.1", "/a"), other.ask("192.0.2.1", "/a")], [429, 429]);
+    assert_eq!(other.ask("192.0.2.3", "/a"), 429);
+    // They end when they would have ended there.
+    after.advance(60);
+    assert!(after.all().all(|one| one.variables.iter().all(|variable| *variable.name != *b"text")));
+    after.advance(100);
+    assert_eq!(after.all().count(), 0);
+}

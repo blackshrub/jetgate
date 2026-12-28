@@ -80,8 +80,11 @@ fn can_answer(rows: &[Row], number: usize, without: &str) -> bool {
     rows.iter().any(|row| row.number == number && row.address != without && row.can_answer())
 }
 
-/// Where it stands which applications of a configuration are paused.
-fn file(config: &Path) -> PathBuf {
+/// The folder that says for each configuration which applications are paused.
+const PAUSED: &str = "paused";
+
+/// Where a server with this configuration keeps something of this kind.
+pub(super) fn file(kind: &str, config: &Path) -> PathBuf {
     let mut name = String::new();
     for &byte in config.as_os_str().as_bytes() {
         match byte {
@@ -89,13 +92,13 @@ fn file(config: &Path) -> PathBuf {
             _ => _ = write!(name, "%{byte:02x}"),
         }
     }
-    certificates::state().join("paused").join(name)
+    certificates::state().join(kind).join(name)
 }
 
 /// Goes on without the applications that were paused when the server ran last.
 pub(super) fn remember(path: &Path, config: &Config) {
     let known: BTreeSet<String> = config.groups.iter().flat_map(|group| &group.members).map(|member| written(&member.address)).collect();
-    let text = fs::read_to_string(file(path)).unwrap_or_default();
+    let text = fs::read_to_string(file(PAUSED, path)).unwrap_or_default();
     let paused = text.lines().filter_map(|line| line.rsplit_once(' '));
     for (address, since) in paused.filter(|(address, _)| known.contains(*address)) {
         if since == health::ENDED {
@@ -109,7 +112,7 @@ pub(super) fn remember(path: &Path, config: &Config) {
 }
 
 fn save(path: &Path) -> Result<(), String> {
-    let (file, paused) = (file(path), health::paused());
+    let (file, paused) = (file(PAUSED, path), health::paused());
     let result = if paused.is_empty() {
         fs::remove_file(&file).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
     } else {

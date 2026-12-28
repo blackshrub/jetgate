@@ -136,7 +136,7 @@ SecRule IP:LOGINS "@gt 5" "id:1003,phase:1,deny,status:429,msg:'Too many logins'
 | `SecWebAppId shop` | Separates the collections of this rule file from those of other sites. |
 
 All sites share up to 64 MB for their collections. When this memory is used up, the collections that expire first make room. They remain
-during a change of the configuration. A restart and an upgrade empty them, and the servers of a [cluster](cluster.md) count separately.
+after a change of the configuration, an upgrade and a restart. The servers of a [cluster](cluster.md) count separately.
 Without rules, [`limit`](access.md#rate-limits) restricts the number of requests or of failed logins.
 
 ## Log

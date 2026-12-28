@@ -1,3 +1,4 @@
+use crate::carry::{Fields, push, push_text};
 use crate::room::Room;
 use crate::rules::{self, Life};
 use crate::vary::{self, Form};
@@ -153,6 +154,35 @@ impl Front {
             heads::push(&mut self.head, b"Content-Length", length.to_string().as_bytes());
         }
         self.head.shrink_to_fit();
+    }
+
+    pub fn came(&self) -> u64 {
+        self.came
+    }
+
+    pub fn names(&self) -> Option<Arc<[u8]>> {
+        self.names.clone()
+    }
+
+    /// Writes all of it down for `from_fields`.
+    pub fn write(&self, out: &mut Vec<u8>) {
+        let Life { fresh, while_renewing, after_trouble, strict } = self.life;
+        for number in [self.status.into(), self.came, self.older, fresh, while_renewing, after_trouble, strict.into()] {
+            push(out, number);
+        }
+        for text in [Some(&self.head[..]), self.names.as_deref(), self.accel.as_deref()] {
+            push_text(out, text.unwrap_or_default());
+        }
+    }
+
+    pub fn from_fields(fields: &mut Fields) -> Option<Self> {
+        let status = u16::try_from(fields.number()?).ok()?;
+        let (came, older) = (fields.number()?, fields.number()?);
+        let (fresh, while_renewing, after_trouble) = (fields.number()?, fields.number()?, fields.number()?);
+        let life = Life { fresh, while_renewing, after_trouble, strict: fields.number()? != 0 };
+        let head = fields.text()?.to_vec();
+        let (names, accel) = (fields.some_text()?.map(Into::into), fields.some_text()?.map(Into::into));
+        Some(Self { status, head, names, came, older, life, accel })
     }
 
     pub fn bytes(&self) -> u64 {
