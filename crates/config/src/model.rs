@@ -44,6 +44,8 @@ pub struct Config {
     pub logs: Vec<LogFile>,
     /// Every set of rules that a block uses.
     pub rules: Vec<RuleSet>,
+    /// The files for records about what rules find.
+    pub rule_logs: Vec<PathBuf>,
     /// The rules that the server brings with it stay as they are, and no newer ones are fetched.
     pub keeps_rules: bool,
     pub caches: Vec<CacheStore>,
@@ -807,6 +809,10 @@ pub struct Settings {
     pub rules: Option<usize>,
     /// The rules only write into the log, and let everybody pass.
     pub watch: bool,
+    /// Which file gets a record about each request that the rules find something in.
+    pub rule_log: Option<usize>,
+    /// Whether the rules read the answers as well. Nothing: as their files say.
+    pub rule_responses: Option<bool>,
     /// Who is believed about the address of a visitor when a header says it, and that header.
     pub trust: Vec<Net>,
     pub trust_header: Option<String>,
@@ -959,6 +965,10 @@ pub struct RuleSet {
     /// Those that the server brings with it.
     pub built_in: bool,
     pub files: Vec<PathBuf>,
+    /// Whether they read the answers as well. Nothing: as the files say.
+    pub responses: Option<bool>,
+    /// They write records about what they find.
+    pub is_logged: bool,
     /// The first line that asks for them.
     pub at: At,
 }
@@ -966,7 +976,8 @@ pub struct RuleSet {
 impl PartialEq for RuleSet {
     /// They are the same wherever they are written.
     fn eq(&self, other: &Self) -> bool {
-        (self.built_in, &self.files) == (other.built_in, &other.files)
+        let same = |set: &Self| (set.built_in, set.responses, set.is_logged);
+        same(self) == same(other) && self.files == other.files
     }
 }
 
@@ -1300,6 +1311,8 @@ impl Default for Settings {
             limit_status: 429,
             rules: Some(0),
             watch: false,
+            rule_log: None,
+            rule_responses: None,
             trust: Vec::new(),
             trust_header: None,
             trust_front: Vec::new(),

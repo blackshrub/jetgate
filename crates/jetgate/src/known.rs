@@ -909,6 +909,11 @@ impl<'s> Known<'s> {
         self.depth.set(self.depth.get() - 1);
     }
 
+    /// The number of the request, 32 letters and digits.
+    pub fn written_id(&self) -> String {
+        format!("{:032x}", self.id())
+    }
+
     fn id(&self) -> u128 {
         if self.id.get() == 0 {
             thread_local!(static KEYS: (RandomState, RandomState, Cell<u64>) = (RandomState::new(), RandomState::new(), Cell::new(0)));
@@ -1054,7 +1059,7 @@ impl<'s> Known<'s> {
             Value::User => &self.user,
             Value::RequestSize => return write(out, self.size()),
             Value::Id => {
-                let _ = write!(out, "{:032x}", self.id());
+                out.extend_from_slice(self.written_id().as_bytes());
                 return;
             }
             Value::Signed => self.signed(),

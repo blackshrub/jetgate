@@ -1,6 +1,8 @@
 //! Runs the regression tests of ModSecurity 3. Point `MODSECURITY_DIR` at a checkout of owasp-modsecurity/ModSecurity.
 use firewall::{
+    audit::{self, About},
     engine::{Firewall, Inspection, Request, Verdict},
+    pattern::Pattern,
     program::load_text,
 };
 use serde_json::Value;
@@ -55,8 +57,8 @@ fn status(v: &Verdict) -> Option<u16> {
     }
 }
 
-/// The status a test ends with, 200 when nothing objects.
-fn run(f: &Firewall, t: &Value) -> u16 {
+/// The status a test ends with, 200 when nothing objects, and its record in the audit log.
+fn run(f: &Firewall, t: &Value) -> (u16, Vec<u8>) {
     let (mut w, mut i) = (f.worker(), Inspection::default());
     let (request, response) = (&t["request"], &t["response"]);
     let (sent, received) = (body(request), body(response));
@@ -85,7 +87,24 @@ fn run(f: &Firewall, t: &Value) -> u16 {
         println!("{} {seen:?}", i.summary(&f.program));
         i.dump();
     }
-    seen.iter().find_map(status).unwrap_or(200)
+    let (status, mut record) = (seen.iter().find_map(status).unwrap_or(200), Vec::new());
+    if i.is_for_audit(&f.program, status) {
+        let Request { method, target, protocol, headers, client, server, .. } = head;
+        let answer_headers = &borrow(&list)[..];
+        let (id, time) = ("a1B2c3D4", 1_798_465_800);
+        let about = About { id, time, client, server, method, target, protocol, headers, status, answer_headers };
+        audit::write(&f.program, &i, &about, &mut record);
+    }
+    (status, record)
+}
+
+/// Whether a record is what a test expects. In its patterns `\Q...\E` stands for itself, and so does a `{` without a number.
+fn fits(pattern: &str, record: &[u8]) -> bool {
+    if let Some(text) = pattern.strip_prefix(r"\Q").and_then(|p| p.strip_suffix(r"\E")) {
+        return memchr::memmem::find(record, text.as_bytes()).is_some();
+    }
+    let pattern = regex::Regex::new(r"(^|[^\\])\{([^0-9])").unwrap().replace_all(pattern, r"$1\{$2").into_owned();
+    Pattern::new(&pattern).is_ok_and(|p| p.is_match(record))
 }
 
 /// Where the engine does something else on purpose: the tests, the status they end with here, and why.
@@ -114,6 +133,16 @@ const DEVIATIONS: &[(&[&str], u16, &str)] = &[
     (&["request-target-forms 1", "request-target-forms 10"], 200, "REQUEST_URI is not decoded, as in ModSecurity 2"),
     (&["variable-MATCHED_VAR 4", "variable-MATCHED_VAR_NAME 6"], 403, "the next rules can see the last match, as in ModSecurity 2"),
     (&["variable-MULTIPART_PART_HEADERS-limit 12"], 400, "the limit counts everything that is kept"),
+];
+
+/// Records of the audit log that differ on purpose: the tests and why.
+const OTHER_RECORDS: &[(&[&str], &str)] = &[
+    (&["auditlog-producer 1"], "the program is jetgate"),
+    (&["auditlog 10"], "SecAuditLogPrefix has no effect"),
+    (
+        &["operator-rxGlobal 10", "operator-validate-byte-range 2", "operator-validate-byte-range 3"],
+        "a record does not say where in a value the match is",
+    ),
 ];
 
 /// Settings without a meaning here load with any value, and a setting given twice counts as given last.
@@ -208,16 +237,27 @@ fn regression_tests() {
                 }
             };
             ran += 1;
-            let got = run(&Firewall::new(program).with_memory(std::sync::Arc::new(firewall::memory::Memory::new(1 << 20))), t);
+            let (got, record) = run(&Firewall::new(program).with_memory(std::sync::Arc::new(firewall::memory::Memory::new(1 << 20))), t);
             let deviation = DEVIATIONS.iter().find(|d| d.0.contains(&&id[..]));
             deviating += usize::from(deviation.is_some());
             let want = deviation.map_or_else(|| t["expected"]["http_code"].as_u64().unwrap_or(200) as u16, |d| d.1);
             if got != want {
                 wrong.push(format!("{id} ends with {got} instead of {want}: {title}"));
             }
+            if OTHER_RECORDS.iter().any(|d| d.0.contains(&&id[..])) {
+                deviating += 1;
+            } else if let Some(pattern) = t["expected"]["audit_log"].as_str().filter(|p| !p.is_empty())
+                && !fits(pattern, &record)
+            {
+                wrong.push(format!("{id} has another record: {title}\n  {pattern}\n  {}", record.escape_ascii()));
+            }
         }
     }
     println!("{ran} tests, {deviating} of them different on purpose, {left_out} more need what the engine leaves out");
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
-    assert!(!only.is_empty() || deviating == DEVIATIONS.iter().map(|d| d.0.len()).sum::<usize>(), "a listed test did not run");
+    assert!(
+        !only.is_empty()
+            || deviating == DEVIATIONS.iter().map(|d| d.0).chain(OTHER_RECORDS.iter().map(|d| d.0)).map(<[_]>::len).sum::<usize>(),
+        "a listed test did not run"
+    );
 }

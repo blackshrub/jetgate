@@ -115,7 +115,7 @@ impl Fold {
             let changed: Vec<_> = (0..p.names.len() as u16).filter(changes).collect();
             let jump = matched && rule.next > at;
             let crossed = jump && ends.iter().any(|end| (at..rule.next).contains(end));
-            let plain = !rule.log && rule.severity.is_none() && matches!(rule.outcome, Outcome::Pass);
+            let plain = !rule.log && !rule.audit && rule.severity.is_none() && matches!(rule.outcome, Outcome::Pass);
             let settable = i >= unsure && changed.iter().all(|s: &u16| !slots.touched[usize::from(*s)]);
             if !changed.is_empty() || crossed {
                 active.set(i);

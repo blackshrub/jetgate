@@ -271,7 +271,9 @@ async fn send_on(
             Duration::from_millis(here().now() - since).as_secs_f64(),
             ended.word(),
         );
-        logs.iter().for_each(|&log| setup.log_lines.add_line(&line, log, &setup.live.logs[log]));
+        for &log in logs {
+            setup.log_lines.add_with(log, &setup.live.logs[log], |lines| lines.extend_from_slice(format!("{line}\n").as_bytes()));
+        }
         setup.tidy();
     }
 }

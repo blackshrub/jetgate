@@ -12,6 +12,7 @@ use crate::{
     numbers::{self, Counting, Reason},
     pace::Pace,
     part::{Part, Pieces, Text},
+    records,
     reuse::Reused,
     route::{self, Next},
     runtime::{give_way, here, sleep},
@@ -109,6 +110,8 @@ pub struct Plan<'s> {
     upgrade: Option<Vec<u8>>,
     /// The number of the rules that watch it, and what they have seen.
     inspection: Option<(usize, Box<Inspection>)>,
+    /// Where the record about it goes, if they find something.
+    records: records::Target,
     /// The rules have refused it, so nobody asks them again.
     is_judged: bool,
     /// Takes the answer into the store.
@@ -174,6 +177,7 @@ impl<'s> Plan<'s> {
             hint: None,
             upgrade: None,
             inspection: None,
+            records: records::Target::default(),
             is_judged: false,
             fill: None,
             old: None,
@@ -387,7 +391,7 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
     if verdict == Verdict::Pass && is_whole {
         verdict = firewall.request_body(&mut watch.borrow_mut(), &mut t, b"");
     }
-    plan.inspection = Some((number, t));
+    (plan.inspection, plan.records) = (Some((number, t)), setup.records(number, settings));
     let verdict = plan.second_opinion(verdict, is_whole, |_, _, _, _| Verdict::Pass);
     plan.follow(&verdict)
 }
@@ -691,6 +695,7 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
     let mut verdict = None;
     if let Some((number, mut t)) = plan.inspection.take() {
         verdict = Some(conclude(setup, number, &mut t, &plan.known, plan.is_judged, ""));
+        records::write(setup, &setup.firewall(number).0.program, &t, &plan.known, plan.records);
         setup.inspections.borrow_mut().push(t);
     }
     if has_logs || counting.is_some() {

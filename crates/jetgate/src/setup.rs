@@ -17,6 +17,7 @@ use crate::{
     mates::{self, Mates},
     memory,
     numbers::{OfSite, OfStream},
+    records::{self, Target},
     runtime::{here, sleep},
     say,
     secure::Ports,
@@ -41,7 +42,7 @@ use rules::{
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::Write,
     fs::File,
     net::SocketAddr,
@@ -75,6 +76,12 @@ pub struct Live {
     pub logs: Vec<Log>,
     /// Those of each stream, as places in `logs`.
     pub stream_logs: Vec<Vec<usize>>,
+    /// Those of `config.rule_logs`, as places in `logs`.
+    rule_logs: Vec<usize>,
+    /// Where the records of each firewall go if a block says nothing else.
+    records: Vec<Target>,
+    /// What somebody should know who has written the rules.
+    pub rule_notes: Vec<(At, String)>,
     pub lookup: Lookup,
     /// The names of applications stay known because of these.
     _found: Vec<Found>,
@@ -300,7 +307,11 @@ impl Lines {
         of_logins.iter().for_each(|name| ready.replaced.add(name));
         let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
         let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
-        ready.wants_answer = later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
+        // A record about a request has the lines of the answer in it.
+        let audit = settings.rules.map(|rules| &firewalls[rules].firewall.program.settings.audit);
+        let has_records = settings.rule_log.is_some() || audit.is_some_and(|audit| audit.file.is_some() || audit.folder.is_some());
+        ready.wants_answer = has_records && audit.is_some_and(|audit| audit.is_possible)
+            || later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
         // A page for everybody is asked for as it is, and gets smaller here. The rules cannot read an answer that is compressed either,
         // and nothing can be replaced in it.
         let is_read = settings.rules.is_some_and(|rules| firewalls[rules].firewall.program.settings.response_body);
@@ -383,6 +394,14 @@ impl Judge {
             return Ok(same.clone());
         }
         let mut text = String::new();
+        if set.is_logged {
+            // The files may ask for more, and for another form.
+            text += "SecAuditEngine RelevantOnly\nSecAuditLogType Serial\nSecAuditLogFormat JSON\nSecAuditLogParts ABFHZ\n";
+        }
+        if set.responses == Some(true) {
+            // A long page leaves after its start is judged. Otherwise nobody would get it.
+            text += "SecResponseBodyLimitAction ProcessPartial\n";
+        }
         if let Some(owasp) = &owasp {
             let _ = writeln!(text, "Include {}", owasp.display());
         }
@@ -394,9 +413,16 @@ impl Judge {
             }
             let _ = writeln!(text, "Include {}", path.display());
         }
+        if let Some(reads) = set.responses {
+            let _ = writeln!(text, "SecResponseBodyAccess {}", if reads { "On" } else { "Off" });
+        }
         let (program, seen) = Seen::during(|| program::load_text(&text, Path::new("")));
         let mut program = program.map_err(|errors| errors.iter().fold(String::new(), |all, error| format!("{all}{error}\n")))?;
         program.settings.local_offset = clock::local_offset;
+        program.settings.secrets.add_usual();
+        if set.is_logged && !program.settings.audit.is_possible {
+            program.notes.push("SecAuditEngine is Off, so the log of the rules stays empty. Take that line out".to_owned());
+        }
         let remembers = program.remembers();
         let mut firewall = Firewall::new(program);
         if remembers {
@@ -499,8 +525,8 @@ fn same_counter(config: &Config, number: usize, before: &Config) -> Option<usize
 }
 
 impl Live {
-    /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is.
-    pub fn new(config: Config, base: &Path, place: &dyn Fn(At) -> String, before: Option<&Self>) -> Result<Self, String> {
+    /// Makes a configuration ready. `before` is the one that holds until now, and stays as it is. A check creates no files.
+    pub fn new(config: Config, base: &Path, place: &dyn Fn(At) -> String, before: Option<&Self>, is_check: bool) -> Result<Self, String> {
         let Judges { all: firewalls, trial, owasp } =
             judges(&config.rules, base, place, before.map_or(&[][..], |before| &before.firewalls))?;
         let learner = before.map(|before| before.learner.clone()).unwrap_or_default();
@@ -560,10 +586,11 @@ impl Live {
         let lookup = before.map(|before| before.lookup.clone()).unwrap_or_default();
         let found = lookup.add(&config);
         // The last step, because it cannot be taken back.
+        let logs_before = before.map_or(&[][..], |before| &before.logs);
         let mut logs = Vec::new();
         for log in &config.logs {
             let path = base.join(&log.path);
-            let log = Log::open(path.clone(), config.formats[log.format].1.clone(), before.map_or(&[], |before| &before.logs));
+            let log = Log::open(path.clone(), config.formats[log.format].1.clone(), log::USUAL, logs_before);
             logs.push(log.map_err(|e| log::trouble(&path, &e))?);
         }
         let mut stream_logs = Vec::new();
@@ -573,12 +600,33 @@ impl Live {
                 let known = logs.iter().skip(config.logs.len()).position(|log: &Log| log.path() == path);
                 own.push(known.map_or(logs.len(), |place| config.logs.len() + place));
                 if known.is_none() {
-                    let log = Log::open(path.clone(), Text(Vec::new()), before.map_or(&[], |before| &before.logs));
+                    let log = Log::open(path.clone(), Text(Vec::new()), log::USUAL, logs_before);
                     logs.push(log.map_err(|e| log::trouble(&path, &e))?);
                 }
             }
             stream_logs.push(own);
         }
+        let mut open = |path, mode| records::place(path, mode, &mut logs, logs_before);
+        let rule_logs: Result<_, _> = config.rule_logs.iter().map(|path| open(base.join(path), records::MODE)).collect();
+        let rule_logs = rule_logs?;
+        let (mut rule_notes, mut noted) = (Vec::new(), HashSet::new());
+        let records = firewalls.iter().enumerate().map(|(number, judge)| {
+            let program = &judge.firewall.program;
+            let (target, trouble) = Target::named(program, base, |path, mode| match is_check {
+                true => log::can_write(&path).map(|()| None).map_err(|e| log::trouble(&path, &e)),
+                false => open(path, mode).map(Some),
+            });
+            // Those behind them are the same sets with the rules before.
+            for note in program.notes.iter().chain(&trouble).filter(|_| number < config.rules.len()) {
+                // Many sites may share a file, or have one of their own with the same line in it.
+                if noted.insert(note.clone()) {
+                    let files: Vec<_> = judge.set.files.iter().map(|file| file.display().to_string()).collect();
+                    rule_notes.push((judge.set.at, format!("the rules in {}: {note}", files.join(" and "))));
+                }
+            }
+            target
+        });
+        let records = records.collect();
         let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
         let tokens = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.token.as_deref());
         let rules = || blocks(&config).into_iter().filter_map(|(_, area)| area.settings.sign_in.as_ref());
@@ -602,6 +650,9 @@ impl Live {
             mates,
             logs,
             stream_logs,
+            rule_logs,
+            records,
+            rule_notes,
             lookup,
             _found: found,
             stores,
@@ -624,6 +675,16 @@ impl Live {
             Some(base.join(whole))
         };
         blocks(&self.config).into_iter().filter_map(|(_, area)| folder(area)).collect()
+    }
+
+    /// What somebody should know who starts the server with it.
+    pub fn notes(&self) -> impl Iterator<Item = &String> {
+        self.ports.notes.iter().chain(self.rule_notes.iter().map(|(_, note)| note))
+    }
+
+    /// The folders for records of the firewalls that get a file each.
+    pub fn record_folders(&self, base: &Path) -> BTreeSet<PathBuf> {
+        self.firewalls.iter().filter_map(|judge| Some(base.join(records::folder(&judge.firewall.program)?))).collect()
     }
 
     /// Whether more may have to wait for a slow visitor than fits into memory.
@@ -762,6 +823,12 @@ impl Setup {
 
     pub fn firewall(&self, number: usize) -> (&Firewall, &RefCell<engine::Worker>) {
         (&self.live.firewalls[number].firewall, &self.watches[number])
+    }
+
+    /// Where the record about a request goes that this firewall judges in this block.
+    pub fn records(&self, number: usize, settings: &Settings) -> Target {
+        let named = self.live.records[number];
+        Target { log: settings.rule_log.map(|log| self.live.rule_logs[log]).or(named.log), ..named }
     }
 
     /// For a firewall with new rules on trial: what the log says then, and the number of the one with the rules before.

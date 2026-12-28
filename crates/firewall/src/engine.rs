@@ -1,5 +1,6 @@
 //! Runs compiled rules on requests and responses.
 use crate::{
+    audit::{self, Kind, Parts},
     bits::Bits,
     body::{self, json, multipart, xml},
     filter::{Filter, Known, Quick, Scratch, Views, What},
@@ -9,6 +10,7 @@ use crate::{
     operator::Operator,
     pattern::Pattern,
     program::{Change, Control, Link, Mode, Name, Outcome, PHASES, Pick, Processor, Program, Remember, Rule, SetVar, Target},
+    secret,
     template::{Names, Piece, Template, number},
     transform::{Transform, base64_decode, percent_decode},
     vars::{Source, Var, VarSet},
@@ -160,8 +162,12 @@ impl Hits {
 /// A rule that matched and is to be logged.
 pub struct Event {
     pub rule: usize,
-    message: Span,
-    data: Span,
+    pub(crate) message: Span,
+    pub(crate) data: Span,
+    /// What matched, in words. Only the audit log needs it.
+    pub(crate) found: Span,
+    /// The rule ended the request.
+    pub(crate) denies: bool,
 }
 
 /// What a thread keeps from one request to the next. It changes how long the work takes, never the result.
@@ -203,7 +209,16 @@ pub struct Inspection {
     /// How many values went through the filter, and the rules they were tried on.
     scanned: usize,
     covered: Bits,
-    mode: Mode,
+    pub(crate) mode: Mode,
+    audit: audit::Engine,
+    /// The bodies of the request and of the answer, if a record shows them.
+    pub(crate) sent: Vec<u8>,
+    pub(crate) received: Vec<u8>,
+    /// Values that no log shows, and how many of `values` were looked at for them.
+    concealed: Vec<Span>,
+    looked_at: usize,
+    /// What a record of the audit log holds.
+    pub(crate) parts: Parts,
     content_type: Span,
     /// The request line and the headers, if a rule looks at the whole request.
     head: Span,
@@ -227,6 +242,10 @@ pub struct Inspection {
     matched: Option<Item>,
     matches: Vec<Item>,
     events: Vec<Event>,
+    /// What only the audit log shows, each with the number of `events` before it.
+    quiet: Vec<(usize, Event)>,
+    /// A rule ended the request.
+    is_denied: bool,
     /// The first phase that runs again after an `allow`.
     resume: usize,
     started: Instant,
@@ -266,6 +285,12 @@ impl Default for Inspection {
             scanned: 0,
             covered: Bits::default(),
             mode: Mode::Off,
+            audit: audit::Engine::Off,
+            sent: Vec::new(),
+            received: Vec::new(),
+            concealed: Vec::new(),
+            looked_at: 0,
+            parts: audit::Audit::default().parts,
             content_type: Span::default(),
             head: Span::default(),
             arguments_left: 0,
@@ -285,6 +310,8 @@ impl Default for Inspection {
             matched: None,
             matches: Vec::new(),
             events: Vec::new(),
+            quiet: Vec::new(),
+            is_denied: false,
             resume: 0,
             started: Instant::now(),
             client: NOWHERE,
@@ -448,6 +475,7 @@ impl Firewall {
             }
             t.add(&self.program, Var::InboundDataError, b"", if is_cut { b"1" } else { b"0" });
             t.read_body(&self.program, seen);
+            t.keep_for_audit(b'C', seen);
         }
         t.join_request(&self.program, seen);
         self.phase(w, t, 2)
@@ -473,6 +501,7 @@ impl Firewall {
             t.add(&self.program, Var::OutboundDataError, b"", if is_cut { b"1" } else { b"0" });
             t.add(&self.program, Var::ResponseContentLength, b"", seen.len().to_string().as_bytes());
             t.add(&self.program, Var::ResponseBody, b"", seen);
+            t.keep_for_audit(b'E', seen);
         }
         self.phase(w, t, 4)
     }
@@ -711,10 +740,14 @@ impl Firewall {
         if let Some(severity) = rule.severity {
             t.highest_severity = t.highest_severity.min(severity);
         }
-        if rule.log
-            && let Some(e) = event
-        {
-            t.events.push(e);
+        if let Some(mut e) = event {
+            e.denies = t.mode == Mode::On && matches!(rule.outcome, Outcome::Deny(_) | Outcome::Drop | Outcome::Redirect(..));
+            t.is_denied |= e.denies;
+            if rule.log {
+                t.events.push(e);
+            } else if rule.audit {
+                t.quiet.push((t.events.len(), e));
+            }
         }
         true
     }
@@ -779,19 +812,34 @@ impl Firewall {
     }
 
     fn describe(&self, t: &mut Inspection, index: usize, rule: &Rule) -> Event {
-        if !rule.log {
-            return Event { rule: index, message: Span::default(), data: Span::default() };
+        let nothing = Span::default();
+        if !rule.log && !rule.audit {
+            return Event { rule: index, message: nothing, data: nothing, found: nothing, denies: false };
         }
+        t.find_secrets(&self.program);
         let mut write = |template: &Template| {
             let mut buffer = std::mem::take(&mut t.buffer);
             buffer.clear();
-            t.expand(&self.program, template, &mut buffer);
+            t.expand_for_log(&self.program, template, &mut buffer);
             buffer.truncate(LONGEST_MESSAGE);
             let span = store(&mut t.arena, &buffer);
             t.buffer = buffer;
             span
         };
-        Event { rule: index, message: write(&rule.message), data: write(&rule.data) }
+        let (message, data) = (write(&rule.message), write(&rule.data));
+        let found = if rule.audit { self.found(t, rule) } else { nothing };
+        Event { rule: index, message, data, found, denies: false }
+    }
+
+    /// Says what the last link of a rule matched just now.
+    fn found(&self, t: &mut Inspection, rule: &Rule) -> Span {
+        let said = rule.links.last().and_then(|l| l.said.as_ref());
+        let (Some((operator, param)), Some(item)) = (said, t.matched) else { return Span::default() };
+        let (mut text, mut name) = (Vec::new(), Vec::new());
+        t.expand_for_log(&self.program, param, &mut text);
+        t.write_name(&self.program, item, &mut name);
+        let found = audit::finding(operator, &text, &name, &t.shown(&self.program, item, &mut [0; 20]));
+        store(&mut t.arena, &found)
     }
 }
 
@@ -841,6 +889,10 @@ impl Inspection {
         self.hidden.clear();
         self.has_hidden.reset(p.rules.len());
         self.mode = p.settings.mode;
+        (self.audit, self.parts) = (p.settings.audit.engine, p.settings.audit.parts);
+        (self.sent, self.received) = (Vec::new(), Vec::new());
+        self.concealed.clear();
+        self.looked_at = 0;
         (self.content_type, self.head) = (Span::default(), Span::default());
         (self.arguments_left, self.arguments_size) = (p.settings.arguments, 0);
         self.processor = None;
@@ -859,6 +911,8 @@ impl Inspection {
         self.matched = None;
         self.matches.clear();
         self.events.clear();
+        self.quiet.clear();
+        self.is_denied = false;
         self.resume = 0;
         self.started = Instant::now();
     }
@@ -1481,6 +1535,8 @@ impl Inspection {
             Control::ForceRequestBody => self.force_body = true,
             Control::RequestBody(on) => self.request_body = *on,
             Control::ResponseBody(on) => self.response_body = *on,
+            Control::Audit(engine) => self.audit = *engine,
+            Control::AuditParts(edit) => self.parts = self.parts.edited(*edit),
             Control::Remove(set) => self.removed.add(&p.sets[*set]),
             Control::RemoveTargets(set, _) => {
                 let at = p.rules[self.rule].links.iter().position(|l| std::ptr::eq(l, link)).unwrap_or(0);
@@ -1556,29 +1612,94 @@ impl Inspection {
         }
     }
 
-    pub(crate) fn expand(&self, p: &Program, t: &Template, out: &mut Vec<u8>) {
-        let mut digits = [0; 20];
+    /// Remembers the values that no log shows, because rules may have put one of them into a variable of their own.
+    fn find_secrets(&mut self, p: &Program) {
+        let secrets = &p.settings.secrets;
+        for v in self.values.iter().skip(self.looked_at) {
+            let var = [Var::Args, Var::RequestCookies, Var::RequestHeaders].into_iter().find(|var| v.source.is(*var));
+            if var.is_some_and(|var| secrets.has(var, &self.arena[v.name.range()])) && v.data.len() > 0 {
+                self.concealed.push(v.data);
+            }
+        }
+        self.looked_at = self.values.len();
+    }
+
+    /// What the log shows of a value that a rule matched.
+    fn shown<'a>(&'a self, p: &'a Program, item: Item, digits: &'a mut [u8; 20]) -> Cow<'a, [u8]> {
+        let name = match item.name {
+            Label::None => &b""[..],
+            Label::Text(s) => &self.arena[s.range()],
+            Label::Slot(i) => p.names.name(i),
+        };
+        p.settings.secrets.shown(item.var, name, self.bytes(item.data, digits), self.has_form(), p.settings.separator)
+    }
+
+    /// Writes a text for a log.
+    fn expand_for_log(&self, p: &Program, t: &Template, out: &mut Vec<u8>) {
+        let secrets = &p.settings.secrets;
+        if secrets.is_empty() {
+            return self.expand(p, t, out);
+        }
+        let mut matches = self.matches.iter().chain(&self.matched);
+        let has_secret = matches.any(|item| matches!(self.shown(p, *item, &mut [0; 20]), Cow::Owned(_)));
         for piece in &t.0 {
             match piece {
-                Piece::Text(s) => out.extend_from_slice(s),
-                Piece::Slot(i) => out.extend_from_slice(self.bytes(self.slots[usize::from(*i)], &mut digits)),
-                Piece::Var(Var::Rule, key) => {
-                    let rule = &p.rules[self.rule];
-                    match key.as_deref().unwrap_or_default() {
-                        b"id" => out.extend_from_slice(rule.id.to_string().as_bytes()),
-                        b"ver" => out.extend_from_slice(rule.version.as_bytes()),
-                        b"severity" => out.extend_from_slice(rule.severity.map(|s| s.to_string()).unwrap_or_default().as_bytes()),
-                        _ => {}
+                // What a pattern has found in a secret is a part of it.
+                Piece::Slot(0..=9) if has_secret => out.extend_from_slice(secret::STARS),
+                Piece::Var(Var::MatchedVar, _) => {
+                    let item = self.matched;
+                    item.iter().for_each(|item| out.extend_from_slice(&self.shown(p, *item, &mut [0; 20])));
+                }
+                Piece::Var(v, key) if !v.is_live() && *v != Var::Rule => {
+                    if let Some(s) = self.find(*v, key.as_deref()) {
+                        let (name, value) = (key.as_deref().unwrap_or_default(), &self.arena[s.range()]);
+                        out.extend_from_slice(&secrets.shown(*v, name, value, self.has_form(), p.settings.separator));
                     }
                 }
-                Piece::Var(v, _) if v.is_live() => match self.live_number(*v) {
-                    Some(n) => out.extend_from_slice(self.bytes(Data::Number(n), &mut digits)),
-                    None => self.live_text(p, *v, out),
-                },
-                Piece::Var(v, key) => {
-                    if let Some(s) = self.find(*v, key.as_deref()) {
-                        out.extend_from_slice(&self.arena[s.range()]);
-                    }
+                Piece::Text(text) => out.extend_from_slice(text),
+                piece => {
+                    let mut text = Vec::new();
+                    self.expand_piece(p, piece, &mut text);
+                    let concealed = self.concealed.iter().map(|s| &self.arena[s.range()]);
+                    secret::copy_without(&text, concealed, LONGEST_MESSAGE, out);
+                }
+            }
+        }
+    }
+
+    /// Keeps what the audit log shows of a body.
+    fn keep_for_audit(&mut self, part: u8, body: &[u8]) {
+        if self.audit != audit::Engine::Off && self.parts.has(part) {
+            let kept = if part == b'C' { &mut self.sent } else { &mut self.received };
+            kept.extend_from_slice(body);
+        }
+    }
+
+    pub(crate) fn expand(&self, p: &Program, t: &Template, out: &mut Vec<u8>) {
+        t.0.iter().for_each(|piece| self.expand_piece(p, piece, out));
+    }
+
+    fn expand_piece(&self, p: &Program, piece: &Piece, out: &mut Vec<u8>) {
+        let mut digits = [0; 20];
+        match piece {
+            Piece::Text(s) => out.extend_from_slice(s),
+            Piece::Slot(i) => out.extend_from_slice(self.bytes(self.slots[usize::from(*i)], &mut digits)),
+            Piece::Var(Var::Rule, key) => {
+                let rule = &p.rules[self.rule];
+                match key.as_deref().unwrap_or_default() {
+                    b"id" => out.extend_from_slice(rule.id.to_string().as_bytes()),
+                    b"ver" => out.extend_from_slice(rule.version.as_bytes()),
+                    b"severity" => out.extend_from_slice(rule.severity.map(|s| s.to_string()).unwrap_or_default().as_bytes()),
+                    _ => {}
+                }
+            }
+            Piece::Var(v, _) if v.is_live() => match self.live_number(*v) {
+                Some(n) => out.extend_from_slice(self.bytes(Data::Number(n), &mut digits)),
+                None => self.live_text(p, *v, out),
+            },
+            Piece::Var(v, key) => {
+                if let Some(s) = self.find(*v, key.as_deref()) {
+                    out.extend_from_slice(&self.arena[s.range()]);
                 }
             }
         }
@@ -1607,6 +1728,42 @@ impl Inspection {
 
     pub fn events(&self) -> &[Event] {
         &self.events
+    }
+
+    /// What the audit log shows of the rules, in the order in which they matched.
+    pub(crate) fn audited<'a>(&'a self, p: &'a Program) -> impl Iterator<Item = &'a Event> {
+        let from = |n: usize| self.quiet.partition_point(|(before, _)| *before < n);
+        let all = (0..=self.events.len()).flat_map(move |n| {
+            let quiet = self.quiet[from(n)..from(n + 1)].iter().map(|q| &q.1);
+            quiet.chain(self.events.get(n))
+        });
+        all.filter(|e| p.rules[e.rule].audit)
+    }
+
+    /// Whether the audit log gets a record of this request, which was answered with `status`. Known after `finish`.
+    pub fn is_for_audit(&self, p: &Program, status: u16) -> bool {
+        let audit = &p.settings.audit;
+        if self.mode == Mode::Off || audit.kind == Kind::Https {
+            return false;
+        }
+        match self.audit {
+            audit::Engine::Off => false,
+            audit::Engine::On => true,
+            audit::Engine::RelevantOnly => {
+                let is_relevant = |r: &Pattern| r.is_match(status.to_string().as_bytes());
+                audit.relevant.as_ref().is_some_and(is_relevant) || self.refused.is_some() || self.audited(p).next().is_some()
+            }
+        }
+    }
+
+    /// The body of the request is a form.
+    pub(crate) fn has_form(&self) -> bool {
+        self.processor == Some(Processor::UrlEncoded)
+    }
+
+    /// The firewall ended the request.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        self.is_denied || self.refused.is_some()
     }
 
     /// Why the request was refused, when it was not a rule that did it.
@@ -1658,7 +1815,7 @@ fn now() -> Duration {
 }
 
 /// The part of a local time that one of the variables `TIME...` stands for.
-fn time(var: Var, second: i64) -> String {
+pub(crate) fn time(var: Var, second: i64) -> String {
     let (days, second) = (second.div_euclid(86_400), second.rem_euclid(86_400));
     let (hour, minute, second) = (second / 3600, second / 60 % 60, second % 60);
     // Years start in March here, which makes a leap day the last day of its year.

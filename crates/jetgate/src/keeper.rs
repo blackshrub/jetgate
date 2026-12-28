@@ -16,7 +16,7 @@ use crate::{
     handover::{self, Gift, Line, Older, Program},
     issuers,
     log::{self, Log},
-    mates, memory, net, numbers,
+    mates, memory, net, numbers, records,
     rights::Rights,
     rules::{self, Wish},
     say,
@@ -185,7 +185,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
     let cores = net::cores();
     let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
-    live.ports.notes.iter().for_each(|note| say::warning!("{note}"));
+    live.notes().for_each(|note| say::warning!("{note}"));
     mates::find(&live).unwrap_or_else(|why| fail(why));
     // A folder that somebody only wants to see is often one that nobody else may read.
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };
@@ -348,6 +348,11 @@ pub fn complain(rights: Option<&Rights>, live: &Live, base: &Path) -> Vec<String
     if live.needs_files() {
         let check = || spool::check(&live.temporary);
         all.extend(rights.map_or_else(check, |rights| rights.with(check).flatten()));
+    }
+    let folders = live.record_folders(base);
+    if !folders.is_empty() {
+        let check = || folders.iter().filter_map(|folder| records::check(folder)).collect::<Vec<_>>();
+        all.extend(rights.map_or_else(check, |rights| rights.with(check).unwrap_or_default()));
     }
     all
 }
@@ -596,7 +601,7 @@ impl Keeper {
         }
         self.settle();
         let (path, base) = (self.place.path.display().to_string(), self.base.clone());
-        let live = Live::new(self.live.config.clone(), &base, &|_| path.clone(), Some(&self.live));
+        let live = Live::new(self.live.config.clone(), &base, &|_| path.clone(), Some(&self.live), false);
         let mut said = String::new();
         match live.and_then(|live| self.take_over(live, base, &mut said)) {
             Ok(_) => self.forget_paused(&mut said),
@@ -620,7 +625,7 @@ impl Keeper {
         say::as_json(live.config.messages_json);
         self.doors.sweep();
         let closed = complain(self.rights.as_ref(), &live, &base);
-        live.ports.notes.iter().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
+        live.notes().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
         live.resize_stores();
         let live = Arc::new(live);
         self.certificates = certificates::start(live.clone(), &base, self.certificates.take());
@@ -660,7 +665,7 @@ impl Keeper {
     /// The messages go on in the file with this name, as it is now.
     fn write_messages(&self) -> Result<(), String> {
         let Some(path) = &self.messages else { return Ok(()) };
-        log::open(path).map(|file| handover::write_errors_to(&file)).map_err(|e| log::trouble(path, &e))
+        log::open(path, log::USUAL).map(|file| handover::write_errors_to(&file)).map_err(|e| log::trouble(path, &e))
     }
 
     /// Goes on in new files, after somebody has moved the logs away.

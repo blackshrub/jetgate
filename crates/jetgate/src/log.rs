@@ -3,9 +3,13 @@ use crate::known::Known;
 use config::value::{Piece, Text};
 use std::{
     cell::RefCell,
+    ffi::CString,
     fs::File,
     io::{self, Write},
-    os::fd::AsRawFd,
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -13,31 +17,36 @@ use std::{
 /// Lines are written together once there is so much of them, and at least every second.
 const TOGETHER: usize = 32 * 1024;
 
+/// Who may read a log: everybody, as far as the system lets new files be read.
+pub const USUAL: u32 = 0o666;
+
 pub struct Log {
     path: PathBuf,
     format: Text,
     /// Those who write to the same place share it, also from one configuration to the next.
     file: Arc<File>,
     is_json: bool,
+    /// Who may read a new file, and write there.
+    mode: u32,
 }
 
 impl Log {
     /// Opens a log. Whoever writes to the same one already goes on in the new file with this name, if there is a new one.
-    pub fn open(path: PathBuf, format: Text, before: &[Self]) -> io::Result<Self> {
+    pub fn open(path: PathBuf, format: Text, mode: u32, before: &[Self]) -> io::Result<Self> {
         let is_json = matches!(format.0.first(), Some(Piece::Fixed(text)) if text.starts_with('{'));
         let file = match before.iter().find(|log| log.path == path) {
             Some(log) => {
                 log.reopen()?;
                 log.file.clone()
             }
-            None => Arc::new(open(&path)?),
+            None => Arc::new(open(&path, mode)?),
         };
-        Ok(Self { path, format, file, is_json })
+        Ok(Self { path, format, file, is_json, mode })
     }
 
     /// Goes on in the file that has this name now. The old one was moved away, and somebody wants to pack it.
     pub fn reopen(&self) -> io::Result<()> {
-        let new = open(&self.path)?;
+        let new = open(&self.path, self.mode)?;
         // SAFETY: both are open. Whoever writes right now is done with one of them or the other.
         match unsafe { libc::dup3(new.as_raw_fd(), self.file.as_raw_fd(), libc::O_CLOEXEC) } {
             0.. => Ok(()),
@@ -48,10 +57,33 @@ impl Log {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// The file, for another thread that writes there later.
+    pub fn file(&self) -> Arc<File> {
+        self.file.clone()
+    }
 }
 
-pub fn open(path: &Path) -> io::Result<File> {
-    File::options().append(true).create(true).open(path)
+pub fn open(path: &Path, mode: u32) -> io::Result<File> {
+    File::options().append(true).create(true).mode(mode).open(path)
+}
+
+/// Whether a file can be written, without creating it.
+pub fn can_write(path: &Path) -> io::Result<()> {
+    match File::options().append(true).open(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => can_create(path),
+        other => other.map(|_| ()),
+    }
+}
+
+/// Whether the folder of this file takes new ones.
+pub fn can_create(path: &Path) -> io::Result<()> {
+    let folder = CString::new(path.parent().unwrap_or(path).as_os_str().as_bytes())?;
+    // SAFETY: the text ends with a zero, and lives until the call is over.
+    match unsafe { libc::faccessat(libc::AT_FDCWD, folder.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } {
+        0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// What to say about a log that cannot be written.
@@ -69,40 +101,33 @@ pub struct Lines(RefCell<Vec<Vec<u8>>>);
 
 impl Lines {
     pub fn add(&self, known: &Known, number: usize, log: &Log) {
-        let mut lines = self.0.borrow_mut();
-        if lines.len() <= number {
-            lines.resize(number + 1, Vec::new());
-        }
-        let line = &mut lines[number];
-        for piece in &log.format.0 {
-            if let Piece::Fixed(text) = piece {
-                line.extend_from_slice(text.as_bytes());
-                continue;
+        self.add_with(number, log, |line| {
+            for piece in &log.format.0 {
+                if let Piece::Fixed(text) = piece {
+                    line.extend_from_slice(text.as_bytes());
+                    continue;
+                }
+                let from = line.len();
+                known.fill(&Text(vec![piece.clone()]), line);
+                if line.len() == from {
+                    line.extend_from_slice(if log.is_json { b"" } else { b"-" });
+                } else if line[from..].iter().any(|&c| is_odd(c)) {
+                    let value = line.split_off(from);
+                    escape(&value, log.is_json, line);
+                }
             }
-            let from = line.len();
-            known.fill(&Text(vec![piece.clone()]), line);
-            if line.len() == from {
-                line.extend_from_slice(if log.is_json { b"" } else { b"-" });
-            } else if line[from..].iter().any(|&c| is_odd(c)) {
-                let value = line.split_off(from);
-                escape(&value, log.is_json, line);
-            }
-        }
-        line.push(b'\n');
-        if line.len() > TOGETHER {
-            write(line, log);
-        }
+            line.push(b'\n');
+        });
     }
 
-    /// Adds a line that somebody else has written, without its end.
-    pub fn add_line(&self, text: &str, number: usize, log: &Log) {
+    /// Adds what somebody else writes, with the end of its line.
+    pub fn add_with(&self, number: usize, log: &Log, add: impl FnOnce(&mut Vec<u8>)) {
         let mut lines = self.0.borrow_mut();
         if lines.len() <= number {
             lines.resize(number + 1, Vec::new());
         }
         let line = &mut lines[number];
-        line.extend_from_slice(text.as_bytes());
-        line.push(b'\n');
+        add(line);
         if line.len() > TOGETHER {
             write(line, log);
         }

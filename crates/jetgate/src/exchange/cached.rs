@@ -6,6 +6,7 @@ use crate::{
     http::{self, Body, Head, write_field},
     known::{Known, bare},
     part::{Part, Text},
+    records,
     reuse::Reused,
     route::Next,
     runtime::{self, here},
@@ -496,6 +497,7 @@ fn renew(known: &Known, key: Text, old: Arc<Stored>, fill: Fill) {
         if let Some((number, mut inspection)) = plan.inspection.take() {
             if plan.is_judged {
                 conclude(&setup, number, &mut inspection, &plan.known, true, "");
+                records::write(&setup, &setup.firewall(number).0.program, &inspection, &plan.known, plan.records);
             }
             setup.inspections.borrow_mut().push(inspection);
         }

@@ -329,7 +329,7 @@ impl Loader {
             "combined".to_owned(),
             loader.known_text("{client} - {user} [{time}] \"{request}\" {status} {sent.body} \"{header.referer}\" \"{header.user-agent}\""),
         )];
-        loader.sets.push(RuleSet { built_in: true, files: Vec::new(), at: At::default() });
+        loader.sets.push(RuleSet { built_in: true, files: Vec::new(), responses: None, is_logged: false, at: At::default() });
         let mut base = Base::default();
         base.settings.types = Arc::new(crate::types::known());
         base.settings.index = vec![Text::fixed("index.html")];
@@ -2193,7 +2193,10 @@ impl Loader {
     /// Makes a block of what holds in one case.
     fn finish(&mut self, own: &Base, at: At, title: &str) -> Area {
         let mut settings = own.settings.clone();
-        settings.rules = settings.rules.map(|number| number_of(&mut self.config.rules, self.sets[number].clone()));
+        settings.rules = settings.rules.map(|number| {
+            let (responses, is_logged) = (settings.rule_responses, settings.rule_log.is_some());
+            number_of(&mut self.config.rules, RuleSet { responses, is_logged, ..self.sets[number].clone() })
+        });
         settings.like_nginx = self.alone;
         if self.alone && own.answer.fcgi().is_some() {
             // nginx has lines of their own for these.
@@ -2441,6 +2444,27 @@ impl Loader {
         }
     }
 
+    /// What rules do besides, whichever they are.
+    fn about_rules(&mut self, line: &Line, settings: &mut Settings) {
+        match &line.words[1..] {
+            [what, word] if what.text == "log" && word.text == "off" && !word.quoted => settings.rule_log = None,
+            [what, file] if what.text == "log" => {
+                let path = self.file(file);
+                settings.rule_log = Some(number_of(&mut self.config.rule_logs, path));
+            }
+            [what, word] if what.text == "responses" && matches!(&*word.text, "on" | "off") => {
+                settings.rule_responses = Some(word.text == "on");
+            }
+            words => {
+                let (text, new) = match words.first() {
+                    Some(what) if what.text == "log" => ("\"rules log\" needs one file, or off", "rules log /var/log/jetgate/firewall.log"),
+                    _ => ("\"rules responses\" needs on or off, and nothing more", "rules responses on"),
+                };
+                self.wrong(line.at(), text, Fix::Line(new.to_owned()));
+            }
+        }
+    }
+
     fn switch(&mut self, line: &Line) -> bool {
         match line.words.get(1).map(|word| &*word.text) {
             None | Some("on") => true,
@@ -2637,6 +2661,9 @@ impl Loader {
                 let text = "\"rules update\" holds for the whole server, so it does not belong to one site";
                 self.wrong(line.at(), text, Fix::Do("Move this line out of the block, to the beginning of the file.".to_owned()));
             }
+            "rules" if first.is_some_and(|word| matches!(&*word.text, "log" | "responses") && !word.quoted) => {
+                self.about_rules(line, settings);
+            }
             "rules" if is_off => settings.rules = None,
             "rules" if words.is_empty() => self.needs(line, None, "on, watch, off, or files").unwrap_or_default(),
             "rules" => {
@@ -2644,7 +2671,7 @@ impl Loader {
                 let is_file = |word: &&Word| word.quoted || !matches!(&*word.text, "on" | "watch");
                 let files: Vec<_> = words.iter().filter(is_file).map(|word| self.file(word)).collect();
                 let built_in = files.is_empty() || words.iter().any(|word| word.text == "on");
-                let set = RuleSet { built_in, files, at: line.at() };
+                let set = RuleSet { built_in, files, responses: None, is_logged: false, at: line.at() };
                 settings.rules = Some(number_of(&mut self.sets, set));
             }
             "trust" => {
@@ -4174,6 +4201,14 @@ mod tests {
         assert_eq!(sets("rules off\na.test {\nfiles /a\n}\n"), []);
         assert_eq!(sets("a.test {\nfiles /a\n/b {\nrules off\n}\n}\n"), [(true, 0)]);
         assert_eq!(sets("a.test {\nrules on own.conf\nfiles /a\n/b {\nrules own.conf\n}\n}\n"), [(true, 1), (false, 1)]);
+        // Two files for records need no second set, and a site without a record needs one.
+        let text = "rules log a.log\na.test { files /a }\nb.test { rules log b.log; rules responses on; files /a }\n";
+        let config = good(&format!("{text}c.test {{ rules log b.log; files /a; /b {{ rules log off }} }}\n"));
+        let sets: Vec<_> = config.rules.iter().map(|set| (set.is_logged, set.responses)).collect();
+        assert_eq!(sets, [(true, None), (true, Some(true)), (false, None)]);
+        assert_eq!(config.rule_logs, [PathBuf::from("a.log"), PathBuf::from("b.log")]);
+        let logs: Vec<_> = config.sites.iter().map(|site| site.area.settings.rule_log).collect();
+        assert_eq!(logs, [Some(0), Some(1), Some(1)]);
     }
 
     #[test]

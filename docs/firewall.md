@@ -15,6 +15,9 @@ rules own.conf             # only the rules of the file
 rules off
 ```
 
+A file that is used alone, as in the third line, begins with `SecRuleEngine On`. Without this setting, none of its rules runs, and
+`jetgate check` says so.
+
 ## What is checked
 
 The address, the header fields and the body of every request. In a body, the rules look into the values of a form, the fields of an upload,
@@ -38,17 +41,17 @@ Add it with `rules on /etc/jetgate/large.conf`, best only for the path that need
 
 ### Responses
 
-The rules for responses are part of the built-in rule set, but the content of responses is only checked if a rule file enables it. A page
-that shows an error message of a database, the source code of an application or a listing of a folder is then replaced by status 403:
+The firewall can check the pages that a site sends as well. A page that shows an error message of a database, the source code of an
+application or a listing of a folder is then replaced by status 403, so an attacker learns nothing from it. One line enables this for all
+sites, for one site or for a path:
 
-```modsecurity
-SecResponseBodyAccess On
-SecResponseBodyLimitAction ProcessPartial
+```jetgate
+rules responses on
 ```
 
-Add the file with `rules on /etc/jetgate/responses.conf`. HTML pages and plain texts are checked, up to 512 KB of each. The second line
-delivers a longer page after its first 512 KB have been checked. Without it, a longer page receives status 500. The client receives a page
-only after the check.
+HTML pages and plain texts are checked, up to 512 KB of each. A longer page is delivered after its first 512 KB have been checked. The client
+receives a page only after the check, so the line is best placed at paths that do not send their pages piece by piece. A rule file can set
+other limits with `SecResponseBodyLimit` and `SecResponseBodyMimeType`.
 
 ## Rule set and paranoia level
 
@@ -154,6 +157,32 @@ firewall: client 203.0.113.9 refused at example.com GET /index.html: [file "buil
 - Host and path end after 200 bytes. A space, a quotation mark, a backslash and every byte outside printable ASCII appear as `\xNN`, so no
   request can add a line of its own.
 
+### Audit log
+
+The journal names the rule and the path. To find out what exactly a client sent, for example to tell a false alarm from an attack, give the
+firewall a file of its own:
+
+```jetgate
+rules log /var/log/jetgate/firewall.log
+```
+
+Each request that a rule reports becomes one line of JSON with the request, its headers, the status and the headers of the response, and every
+rule that matched, in the format of ModSecurity 3. Programs that read its audit log can read this one too. `rules log off` excludes a path.
+
+Secrets are not written, neither to this file nor to the journal:
+
+- Values of cookies, of `Authorization` and of every parameter, form field and header whose name points to a password, a token, a key or a
+  card number appear as `***`. The names remain.
+- A rule file can hide further values with `sanitiseArg`, `sanitiseRequestHeader` and `sanitiseResponseHeader`.
+- The body of a request is not recorded. A rule file that adds it with `SecAuditLogParts` receives a form without its secrets. Any other body
+  that contains the name of a secret is left out.
+- Only the owner of the file and its group can read it. After a rotation, `jetgate reopen` continues in a new file with the same permissions.
+
+Rule files for ModSecurity can be used unchanged: `SecAuditLog`, `SecAuditEngine`, `SecAuditLogParts`, `SecAuditLogFormat` and
+`SecAuditLogRelevantStatus` have the same effect as there. With `SecAuditLogType Concurrent`, each record is written to a file of its own below
+`SecAuditLogStorageDir`. The user that runs the workers must be allowed to write to this folder, and `jetgate check` reports if this is not
+the case. A `rules log` line takes precedence over `SecAuditLog`.
+
 ## Performance
 
 The firewall reduces the cost of each request as follows:
@@ -182,7 +211,7 @@ identical.
   `SETS` and `SEED` select others.
 - **Operators and transformations** return the correct result for the 4,482 test vectors of ModSecurity 2 and 3, except for those listed in
   [`crates/firewall/tests/language.rs`](../crates/firewall/tests/language.rs).
-- **ModSecurity 3.0.19:** 1,371 of its 1,736 regression tests run in jetgate. Of these, 1,345 have the same result, and 26 differ
+- **ModSecurity 3.0.19:** 1,371 of its 1,736 regression tests run in jetgate. Of these, 1,340 have the same result, and 31 differ
   intentionally, as explained in [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs). The other 365 require
   functions that this firewall does not support.
 - **SQL and script injection:** the detectors use the method and the tables of [libinjection](https://github.com/libinjection/libinjection),
@@ -203,8 +232,8 @@ A rule file that requires one of the following functions is not loaded, and the 
   365 of the 1,736 tests of ModSecurity require a function from this list. `NOT_SUPPORTED` in
   [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs) lists all that these tests use.
 
-Settings without effect are reported at the start. The most important of them concern the audit log, which is not available yet. The
-findings of the firewall are written to standard error.
+Settings without effect are reported by `jetgate check` and at the start. The same applies to a rule file without `SecRuleEngine On`, whose
+rules would not run. The audit log is written to files only, not to another server (`SecAuditLogType HTTPS`) or to a program.
 
 ## Migrating from ModSecurity
 

@@ -1,9 +1,11 @@
 //! Turns the directives of rule files into rules that are ready to run.
 use crate::{
+    audit::{self, Audit, Parts},
     bits::Bits,
     operator::Operator,
     pattern::Pattern,
     seclang::{self, Action, Directive, Error, Key, Place, Selector},
+    secret::Secrets,
     source,
     template::{Names, Template, key_of},
     transform::{Transform, UnicodeMap},
@@ -59,6 +61,9 @@ pub struct Settings {
     pub separator: u8,
     pub unicode: Option<UnicodeMap>,
     pub web_app_id: String,
+    pub audit: Audit,
+    /// What no log shows.
+    pub secrets: Secrets,
     /// The seconds that local time is ahead of UTC at a given second since 1970. The server knows the time zone.
     pub local_offset: fn(u64) -> i64,
 }
@@ -82,6 +87,8 @@ impl Default for Settings {
             separator: b'&',
             unicode: None,
             web_app_id: String::new(),
+            audit: Audit::default(),
+            secrets: Secrets::default(),
             local_offset: |_| 0,
         }
     }
@@ -150,6 +157,9 @@ pub enum Control {
     ForceRequestBody,
     RequestBody(bool),
     ResponseBody(bool),
+    Audit(audit::Engine),
+    /// The parts of a record that stay, and those that are added.
+    AuditParts((Parts, Parts)),
     /// Turns off the rules of a set, given by its index in `Program::sets`.
     Remove(usize),
     /// Hides targets from the rules of a set.
@@ -170,6 +180,8 @@ pub struct Link {
     /// Each with the number of `sets` that come before it.
     pub remembers: Vec<(usize, Remember)>,
     pub controls: Vec<Control>,
+    /// The operator and its parameter for the audit log, if there is one.
+    pub said: Option<(String, Template)>,
 }
 
 pub enum Outcome {
@@ -188,6 +200,7 @@ pub struct Rule {
     pub links: Vec<Link>,
     pub outcome: Outcome,
     pub log: bool,
+    /// A match goes into the audit log. Never set while nothing turns that log on.
     pub audit: bool,
     pub severity: Option<u8>,
     pub message: Template,
@@ -350,6 +363,15 @@ fn size(value: &str) -> Result<usize, String> {
     value.parse().map_err(|_| format!("{value:?} is not a number"))
 }
 
+/// Reads the permissions of a file. `None` stands for those that jetgate chooses.
+fn permissions(value: &str) -> Result<Option<u32>, String> {
+    if value.eq_ignore_ascii_case("default") {
+        return Ok(None);
+    }
+    let mode = u32::from_str_radix(value, 8).ok().filter(|m| *m <= 0o7777);
+    mode.map(Some).ok_or_else(|| format!("{value:?} is not a set of permissions, such as 0640"))
+}
+
 fn phase(value: &str) -> Result<usize, String> {
     match &value.to_ascii_lowercase()[..] {
         "1" => Ok(1),
@@ -459,8 +481,29 @@ impl Reader {
                         let seconds = arg(0)?.parse().map_err(|_| "SecCollectionTimeout needs a number of seconds, such as 3600")?;
                         s.collection_timeout = seconds;
                     }
-                    "seccomponentsignature"
-                    | "secstatusengine"
+                    "secauditengine" => s.audit.engine = audit::Engine::parse(arg(0)?)?,
+                    "secauditlogparts" => s.audit.parts = s.audit.parts.edited(Parts::edit(arg(0)?)?),
+                    "secauditlogrelevantstatus" => s.audit.relevant = Some(audit::statuses(arg(0)?)?),
+                    "secauditlogtype" => {
+                        s.audit.kind = audit::Kind::parse(arg(0)?)?;
+                        if s.audit.kind == audit::Kind::Https {
+                            self.notes.push(format!("{} HTTPS: records only go to files, so there is no audit log", d.name));
+                        }
+                    }
+                    "secauditlogformat" => {
+                        s.audit.is_json = match &arg(0)?.to_ascii_lowercase()[..] {
+                            "json" => true,
+                            "native" => false,
+                            _ => return Err(format!("{:?} is not JSON or Native", d.args[0])),
+                        }
+                    }
+                    "secauditlog" => s.audit.file = Some(arg(0)?.to_owned()),
+                    "secauditlog2" => s.audit.second = Some(arg(0)?.to_owned()),
+                    "secauditlogstoragedir" => s.audit.folder = Some(arg(0)?.to_owned()),
+                    "secauditlogfilemode" => s.audit.file_mode = permissions(arg(0)?)?.unwrap_or(Audit::default().file_mode),
+                    "secauditlogdirmode" => s.audit.folder_mode = permissions(arg(0)?)?.unwrap_or(Audit::default().folder_mode),
+                    "seccomponentsignature" => s.audit.components.push(arg(0)?.to_owned()),
+                    "secstatusengine"
                     | "sectmpdir"
                     | "secdatadir"
                     | "secrequestbodyinmemorylimit"
@@ -472,17 +515,7 @@ impl Reader {
                     | "sectmpsaveuploadedfiles"
                     | "secdebuglog"
                     | "secdebugloglevel"
-                    | "secauditengine"
-                    | "secauditlog"
-                    | "secauditlog2"
-                    | "secauditlogparts"
-                    | "secauditlogprefix"
-                    | "secauditlogrelevantstatus"
-                    | "secauditlogtype"
-                    | "secauditlogformat"
-                    | "secauditlogstoragedir"
-                    | "secauditlogdirmode"
-                    | "secauditlogfilemode" => {
+                    | "secauditlogprefix" => {
                         self.notes.push(format!("{}: the server decides this, not the rules", d.name));
                     }
                     _ => return Err(format!("{} is not supported", d.name)),
@@ -572,16 +605,28 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
             errors.push(Error { place, message });
         }
     }
-    let Reader { items, settings, mut notes, .. } = reader;
+    let Reader { items, mut settings, mut notes, .. } = reader;
     if settings.mode == Mode::Off {
-        notes.push("SecRuleEngine is Off or missing, so no rule runs".into());
+        notes.push("SecRuleEngine is Off or missing, so no rule runs. Write \"SecRuleEngine On\" into the file".into());
+    }
+    let turns_on = |a: &Action| {
+        let value = a.value.split_once('=').filter(|(name, _)| a.name == "ctl" && name.trim().eq_ignore_ascii_case("auditengine"));
+        value.is_some_and(|(_, v)| !v.eq_ignore_ascii_case("off"))
+    };
+    let has_audit = settings.audit.engine != audit::Engine::Off
+        || items.iter().any(|i| matches!(i, Item::Rule(r) if r.links.iter().flat_map(|l| &l.actions).any(turns_on)));
+    settings.audit.is_possible = has_audit;
+    if has_audit {
+        notes.extend(settings.audit.trouble());
     }
     let mut b = Builder {
+        has_audit,
         names: Names::default(),
         used: VarSet::default(),
         sets: Vec::new(),
         known: HashMap::new(),
         patterns: HashMap::new(),
+        secrets: Secrets::default(),
         notes,
     };
     let mut starts = [0; PHASES + 1];
@@ -616,6 +661,7 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
             slots.extend(b.names.iter().filter(|(_, store, name)| *store == t.var && regex.is_match(name)).map(|n| n.0));
         }
     }
+    settings.secrets = b.secrets;
     let mut notes = b.notes;
     notes.sort();
     notes.dedup();
@@ -630,6 +676,9 @@ struct Builder {
     known: HashMap<Which, usize>,
     /// The patterns that pick names, by their text.
     patterns: HashMap<String, Pattern>,
+    /// The audit log is on, or a rule can turn it on.
+    has_audit: bool,
+    secrets: Secrets,
     notes: Vec<String>,
 }
 
@@ -663,6 +712,7 @@ impl Builder {
             looks_back,
         };
         self.outcome(&mut rule, raw, index, end, after).map_err(at(&first.place))?;
+        rule.audit &= self.has_audit;
         Ok(rule)
     }
 
@@ -727,6 +777,7 @@ impl Builder {
             sets: Vec::new(),
             remembers: Vec::new(),
             controls: Vec::new(),
+            said: None,
         };
         if let Some((selectors, operator)) = &raw.test {
             for s in selectors {
@@ -747,6 +798,9 @@ impl Builder {
             };
             link.negated = negated;
             link.operator = Operator::parse(name, param, &raw.place.file, &mut self.names)?;
+            if self.has_audit {
+                link.said = Some((name.to_owned(), Template::parse(param, &mut self.names).unwrap_or_default()));
+            }
             if let Operator::IpMatch { negated: n, .. } = &mut link.operator {
                 *n = negated;
             }
@@ -795,7 +849,11 @@ impl Builder {
                 | "sanitizematchedbytes"
                 | "sanitizerequestheader"
                 | "sanitizeresponseheader" => {
-                    self.notes.push(format!("{}: bodies and headers are never written to a log", a.name));
+                    // Always, and not only when the rule matches: nobody wants to read a password at other times.
+                    if !self.secrets.add(&a.name, value) {
+                        self.notes
+                            .push(format!("{}: only sanitiseArg, sanitiseRequestHeader and sanitiseResponseHeader hide a value", a.name));
+                    }
                 }
                 other => return Err(format!("the action {other} is not supported")),
             }
@@ -920,10 +978,8 @@ impl Builder {
             "ruleremovetargetbyid" => targets(self, &Which::ids)?,
             "ruleremovetargetbytag" => targets(self, &|t| Ok(Which::Tag(t.into())))?,
             "ruleremovetargetbymsg" => targets(self, &|t| Ok(Which::Message(t.into())))?,
-            "auditengine" | "auditlogparts" => {
-                self.notes.push(format!("ctl:{name}: the server decides this, not the rules"));
-                return Ok(None);
-            }
+            "auditengine" => Control::Audit(audit::Engine::parse(value)?),
+            "auditlogparts" => Control::AuditParts(Parts::edit(value)?),
             _ => return Err(format!("ctl:{name} is not supported")),
         }))
     }

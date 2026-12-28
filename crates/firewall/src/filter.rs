@@ -185,7 +185,7 @@ impl Guard {
     fn of(index: usize, rule: &Rule) -> Option<Self> {
         let [link] = &rule.links[..] else { return None };
         let [Target { var, pick: Some(Pick::Slot(slot)), count: false }] = &link.targets[..] else { return None };
-        let quiet = !rule.log && rule.severity.is_none() && matches!(rule.outcome, Outcome::Pass) && !link.capture;
+        let quiet = !rule.log && !rule.audit && rule.severity.is_none() && matches!(rule.outcome, Outcome::Pass) && !link.capture;
         let plain = link.sets.is_empty()
             && link.remembers.is_empty()
             && link.controls.is_empty()

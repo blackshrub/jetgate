@@ -16,10 +16,9 @@ use config::{
 };
 use std::{
     cell::RefCell,
-    ffi::{CString, OsStr, OsString},
+    ffi::{OsStr, OsString},
     fmt::{Display, Write as _},
-    fs::File,
-    io::{self, ErrorKind, Write as _},
+    io::{self, Write as _},
     net::ToSocketAddrs,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
@@ -667,14 +666,14 @@ impl Found {
         }
         let mut wrong = String::new();
         if is_check {
-            let of_streams = config.streams.iter_mut().flat_map(|stream| &mut stream.logs);
-            for path in config.logs.iter_mut().map(|log| &mut log.path).chain(of_streams) {
+            let others = config.streams.iter_mut().flat_map(|stream| &mut stream.logs).chain(&mut config.rule_logs);
+            for path in config.logs.iter_mut().map(|log| &mut log.path).chain(others) {
                 let path = self.base.join(std::mem::replace(path, "/dev/null".into()));
-                let error = can_write(&path).err();
+                let error = log::can_write(&path).err();
                 error.iter().for_each(|e| wrong += &(log::trouble(&path, e) + "\n"));
             }
             let path = config.pid_file.as_ref().map(|path| self.base.join(path));
-            let error = path.as_deref().and_then(|path| Some((path, can_write(path).err()?)));
+            let error = path.as_deref().and_then(|path| Some((path, log::can_write(path).err()?)));
             error.iter().for_each(|(path, e)| wrong += &(keeper::trouble(path, e) + "\n"));
         }
         let seen = RefCell::new(Vec::new());
@@ -684,7 +683,7 @@ impl Found {
             sources.place(at)
         };
         let open = if is_check { setup::open_numbers(&config) } else { Vec::new() };
-        let live = Live::new(config, &self.base, &place, before);
+        let live = Live::new(config, &self.base, &place, before, is_check);
         self.checked.notes.extend(open.into_iter().map(|at| Problem::note(at, OPEN_NUMBERS)));
         match &live {
             Ok(live) if is_check => {
@@ -692,8 +691,8 @@ impl Found {
                 if let Err(why) = mates::find(live) {
                     wrong += &(why + "\n");
                 }
-                let notes = login::notes(live, &self.base);
-                self.checked.notes.extend(notes.into_iter().map(|(at, text)| Problem::note(at, text)));
+                let notes = login::notes(live, &self.base).into_iter().chain(live.rule_notes.clone());
+                self.checked.notes.extend(notes.map(|(at, text)| Problem::note(at, text)));
                 match Rights::find(&live.config) {
                     Ok(rights) => {
                         let closed = keeper::complain(rights.as_ref(), live, &self.base);
@@ -727,7 +726,7 @@ fn addresses(live: &Live, base: &Path, wrong: &mut String) {
                 let path = base.join(path);
                 (
                     format!("unix:{}", path.display()),
-                    can_create(&path).err(),
+                    log::can_create(&path).err(),
                     "Its folder has to be there, and jetgate has to be allowed to write in it",
                 )
             }
@@ -749,24 +748,6 @@ fn problems(text: &str, seen: &[At], place: &dyn Fn(At) -> String) -> Vec<Proble
         }
     }
     all
-}
-
-/// Whether a file can be written, without creating it.
-fn can_write(path: &Path) -> io::Result<()> {
-    match File::options().append(true).open(path) {
-        Err(e) if e.kind() == ErrorKind::NotFound => can_create(path),
-        other => other.map(|_| ()),
-    }
-}
-
-/// Whether the folder of this file takes new ones.
-fn can_create(path: &Path) -> io::Result<()> {
-    let folder = CString::new(path.parent().unwrap_or(path).as_os_str().as_bytes())?;
-    // SAFETY: the text ends with a zero, and lives until the call is over.
-    match unsafe { libc::faccessat(libc::AT_FDCWD, folder.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } {
-        0 => Ok(()),
-        _ => Err(io::Error::last_os_error()),
-    }
 }
 
 fn check(asked: &mut Asked) -> bool {

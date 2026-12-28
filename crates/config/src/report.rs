@@ -562,7 +562,14 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
         Some(set) => {
             let mut text: Vec<String> = set.built_in.then(|| "built in".to_owned()).into_iter().collect();
             text.extend(set.files.iter().map(|file| file.display().to_string()));
-            text.join(", ") + if settings.watch { ", only written to the log" } else { "" }
+            if settings.watch {
+                text.push("only written to the log".to_owned());
+            }
+            if let Some(reads) = set.responses {
+                text.push(if reads { "for answers too" } else { "not for answers" }.to_owned());
+            }
+            text.extend(settings.rule_log.map(|log| format!("with records in {}", config.rule_logs[log].display())));
+            text.join(", ")
         }
     };
     line("rules", rules);

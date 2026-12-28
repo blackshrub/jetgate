@@ -45,9 +45,9 @@ Linux container or in a virtual machine.
 
 ## Firewall
 
-- The rules check requests. They check [responses](firewall.md#what-is-checked) only if a rule file enables this.
+- The rules check requests. They check [responses](firewall.md#responses) only where a line enables this.
 - The content of WebSocket connections, gRPC messages and TCP services is not checked.
-- The audit log of ModSecurity is not available. [Limitations](firewall.md#limitations) lists every other difference.
+- [Limitations](firewall.md#limitations) lists the differences from ModSecurity.
 
 ## Assurance
 
