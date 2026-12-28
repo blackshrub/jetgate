@@ -1,5 +1,5 @@
 //! The smaller lines of Caddy: those that send visitors away, and those that hold for a whole site.
-use super::Sites;
+use super::{Sites, fields::Change};
 use crate::{
     load,
     nginx::{make, word},
@@ -8,7 +8,13 @@ use crate::{
 use std::net::{IpAddr, Ipv4Addr};
 
 /// Lines that say nothing about who answers.
-pub(super) const WHOLE: &[&str] = &["tls", "bind", "encode", "request_body"];
+pub(super) const WHOLE: &[&str] = &["tls", "bind", "encode", "request_body", "log"];
+
+/// Our log for a site of Caddy that names no file.
+const LOG: &str = "/var/log/jetgate/access.log";
+
+/// A line of a log as JSON.
+const JSON: &str = r#"\{"time":"{time.iso}","client":"{client}","host":"{host}","request":"{method} {path}","status":{status},"bytes":{sent.body},"seconds":{seconds}}"#;
 
 const EVERYWHERE: &str = "jetgate compresses texts for every request, and not only for those that are named here";
 
@@ -126,6 +132,9 @@ impl Sites<'_> {
         for line in lines.iter().filter(|line| line.name() == "request_body") {
             self.request_body(line, out);
         }
+        for line in lines.iter().filter(|line| line.name() == "log") {
+            self.log(line, out);
+        }
         let all: Vec<_> = lines.iter().filter(|line| line.name() == "encode").collect();
         if let Some(first) = all.first() {
             let words = self.encode(first, &all);
@@ -136,6 +145,67 @@ impl Sites<'_> {
                 "Caddy compresses only with \"encode\", and jetgate compresses texts by itself unless a site has \"compress off\"",
             );
         }
+    }
+
+    /// "log" gives a site a log of its own.
+    fn log(&mut self, line: &Line, out: &mut Vec<Line>) {
+        let (mut file, mut is_json) = (None, false);
+        for option in line.block.iter().flatten() {
+            let what = option.words.get(1).map_or("", |word| &*word.text);
+            match (option.name(), what) {
+                ("output", "file") if option.words.len() == 3 => {
+                    file = Some(self.path(&option.words[2]));
+                    for roll in option.block.iter().flatten() {
+                        if roll.name().starts_with("roll_") {
+                            self.note(
+                                roll.at(),
+                                "Caddy itself starts new files for its logs. Here logrotate does that, see docs/running.md",
+                            );
+                        } else {
+                            self.unread(roll, "\"output file\"");
+                        }
+                    }
+                }
+                ("output", "stdout" | "stderr") | ("format", "console") => {}
+                ("output", "discard") => file = Some(word(&option.words[1], "off")),
+                ("format", "json") => is_json = true,
+                ("level", level) if ["debug", "info"].contains(&&*level.to_lowercase()) => {}
+                ("level", _) => self.note(option.at(), "jetgate writes every request into this log, and not only those with an error"),
+                (name @ ("output" | "format"), _) => {
+                    if name == "output" {
+                        file = Some(word(&option.words[0], LOG));
+                    }
+                    let fix = match name {
+                        "output" => "Write output file /var/log/jetgate/shop.log, and let another program read that file",
+                        _ => "Write format json or format console. In the language of jetgate \"log-format\" says what a line holds",
+                    };
+                    self.wrong(option.at(), format!("jetgate does not read \"{name} {what}\" of \"log\""), fix);
+                }
+                _ => self.unread(option, "\"log\""),
+            }
+        }
+        let file = file.unwrap_or_else(|| {
+            self.note(line.at(), "Caddy writes this log to its own output, and jetgate into /var/log/jetgate/access.log");
+            word(&line.words[0], LOG)
+        });
+        let format = (is_json && file.text != "off").then(|| word(&line.words[0], "json"));
+        if format.is_some() && !self.top.iter().any(|line| line.name() == "log-format") {
+            self.note(line.at(), "\"log-format\" says what a line of this log holds as JSON, and its names are not those of Caddy");
+            self.top.push(Line::new(line.at(), ["log-format", "json", JSON]));
+        }
+        out.push(make(line, "log", std::iter::once(file).chain(format).collect()));
+    }
+
+    /// "log_skip" leaves requests out of the logs. A block has the lines of those around it, and jetgate has none that takes "log off"
+    /// back, so the paths have to stand in the line itself.
+    pub(super) fn log_skip(&mut self, line: &Line, is_inside: bool) -> Option<Change> {
+        let name = line.name();
+        if is_inside {
+            let fix = format!("Move it out of that block, with the whole path behind it: {name} /health");
+            self.wrong(line.at(), format!("jetgate does not read \"{name}\" inside another block"), fix);
+            return None;
+        }
+        Some(Change { lines: vec![make(line, "log", vec![word(&line.words[0], "off")])], is_late: false })
     }
 
     fn request_body(&mut self, line: &Line, out: &mut Vec<Line>) {

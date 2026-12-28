@@ -11,6 +11,7 @@ use std::{
 };
 
 mod answers;
+mod fields;
 mod options;
 mod proxy;
 mod smaller;
@@ -23,9 +24,7 @@ pub const LATER: &[(&[&str], &str)] = &[
     (&["handle_errors", "intercept"], "errors 404 /404.html"),
     (&["basic_auth", "basicauth"], "login /etc/jetgate/users"),
     (&["forward_auth"], "ask 127.0.0.1:9091/verify { pass Remote-User }"),
-    (&["header"], "header X-Frame-Options DENY"),
-    (&["request_header"], "app-header X-Real-IP {client}"),
-    (&["log", "log_append", "log_name", "log_skip", "skip_log"], "log /var/log/jetgate/access.log"),
+    (&["log_append", "log_name"], "log /var/log/jetgate/shop.log \"{client} {status}\""),
     (&["vars"], "set {name} {header.x-name}"),
     (&["map"], "map {mobile} from {header.user-agent} { ~*phone 1 }"),
     (&["metrics"], "metrics"),
@@ -49,6 +48,11 @@ const DONE: &[&str] = &[
     "encode",
     "request_body",
     "bind",
+    "header",
+    "request_header",
+    "log",
+    "log_skip",
+    "skip_log",
 ];
 
 /// Settings that change nothing for visitors.

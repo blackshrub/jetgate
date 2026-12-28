@@ -444,7 +444,7 @@ fn options_that_are_not_read() {
         ("lb_policy weighted_round_robin 3 1 1", "3 \"weighted_round_robin\" has 3 numbers for 2 addresses"),
         ("header_up +X-A b", "3 jetgate gives an application each header once"),
         ("header_up X-A a b", "3 \"header_up\" changes a part of a value here, and jetgate writes whole values"),
-        ("header_down -X-*", "3 \"header_down\" needs the name of a header and a value, or - and a name"),
+        ("header_down -X-*", "3 jetgate takes out a header by its whole name"),
         (&format!("header_up X-A {version}"), &format!("3 jetgate does not read what Caddy puts in for each request here: {version}")),
         ("header_up Host {upstream_hostport}", names),
         ("health_interval 1.5s", "3 \"health_interval\" needs a time in whole numbers"),
@@ -543,6 +543,23 @@ fn smaller_lines_that_are_not_read() {
         ("abort /a now", "2 \"abort\" takes one matcher and nothing else".to_owned()),
         ("error /a 302", "2 \"error\" needs a status from 400 to 599, and 302 is not one".to_owned()),
         ("encode lz4", "2 jetgate does not compress with \"lz4\"".to_owned()),
+        ("header", "2 \"header\" needs the name of a header and a value, or - and a name".to_owned()),
+        ("header ?X-A b", "2 \"?X-A\" is for answers without that header, and jetgate writes a header into every answer".to_owned()),
+        ("header /a X-A a b", "2 \"header\" changes a part of a value here, and jetgate writes whole values".to_owned()),
+        ("header {\n\t\t-X-*\n\t}", "3 jetgate takes out a header by its whole name".to_owned()),
+        (
+            "header {\n\t\tX-A b\n\t\tmatch status 2xx\n\t}",
+            "4 \"match\" picks the answers that get these headers, and jetgate writes them into every answer".to_owned(),
+        ),
+        ("header X-A {re.old.1}", format!("{placeholder} {{re.old.1}}")),
+        ("handle_path /old/* {\n\t\theader X-A {uri}\n\t\trespond OK\n\t}", format!("3 {cut}")),
+        ("log {\n\t\toutput net 10.0.0.9:514\n\t}", "3 jetgate does not read \"output net\" of \"log\"".to_owned()),
+        ("log {\n\t\tformat filter {\n\t\t\tuser_id delete\n\t\t}\n\t}", "3 jetgate does not read \"format filter\" of \"log\"".to_owned()),
+        ("log {\n\t\tsampling {\n\t\t\tfirst 9\n\t\t}\n\t}", "3 jetgate does not read \"sampling\" of \"log\"".to_owned()),
+        ("log {\n\t\thostnames a.example.com\n\t}", "3 jetgate does not read \"hostnames\" of \"log\"".to_owned()),
+        ("request_header +X-A b", "2 jetgate gives an application each header once".to_owned()),
+        ("request_header X-A a b", "2 \"request_header\" changes a part of a value here, and jetgate writes whole values".to_owned()),
+        ("handle /a/* {\n\t\tlog_skip\n\t}", "3 jetgate does not read \"log_skip\" inside another block".to_owned()),
         ("request_body /a {\n\t}", "2 jetgate reads \"request_body\" only for a whole site, without a matcher".to_owned()),
         ("request_body {\n\t\tmax_size ten\n\t}", "3 \"ten\" is not a size".to_owned()),
         ("handle /a {\n\t\trequest_body\n\t}", "3 \"request_body\" is for a whole site, and here it stands in a block".to_owned()),
@@ -560,4 +577,85 @@ fn smaller_lines_that_are_not_read() {
         let checked = check_text("jetgate.conf", format!("example.com {{\n{line}\n/ok respond 204\n}}"), "");
         assert!(checked.problems.is_empty(), "{line}: {:#?}", checked.problems);
     }
+}
+
+#[test]
+fn headers_go_into_every_answer_that_they_fit() {
+    let text = "\theader X-A site\n\theader /api/* {\n\t\tX-B \"a b\"\n\t\t+X-C {host}\n\t}\n\theader /api/* >X-D late\n\trespond /health OK\n\treverse_proxy :3000\n";
+    let app = ["app 127.0.0.1:3000", FOR, LONG];
+    let api = ["/api/* {", "header +X-C {host}", "header X-B \"a b\"", "header X-D late"];
+    let health = ["/health {", "respond 200 OK", "}"];
+    assert_eq!(inside("headers", text), [&["header X-A site"][..], &app, &api, &app, &["}"], &health].concat());
+
+    // Caddy looks at the line with the path first, so the one for the whole site wins, unless the other one waits for the answer.
+    let text = "\theader X-A site\n\theader /a/* X-A path\n\theader /b/* >X-A path\n\trespond OK\n";
+    let (site, path, ok) = ("header X-A site", "header X-A path", "respond 200 OK");
+    let found = ["/a/* {", "header none", path, site, ok, "}", "/b/* {", "header none", site, path, ok, "}"];
+    assert_eq!(inside("headers-twice", text), [&[site, ok][..], &found].concat());
+}
+
+#[test]
+fn headers_of_blocks_stay_there() {
+    let text =
+        "\theader -Server\n\thandle /a/* {\n\t\theader X-A b\n\t\trespond A\n\t}\n\thandle /b/* {\n\t\theader X-B b\n\t}\n\trespond OK\n";
+    let blocks = ["/a/* {", "header X-A b", "respond 200 A", "}", "/b/* {", "header X-B b", "respond 200 OK", "}"];
+    assert_eq!(inside("headers-handle", text), [&["header -Server", "respond 200 OK"][..], &blocks].concat());
+
+    let text = "\t@assets path *.css *.js\n\theader @assets Cache-Control max-age=3600\n\troot * /srv\n\tfile_server\n";
+    let files = ["files /srv", "index index.html index.txt"];
+    let cache = "header Cache-Control max-age=3600";
+    let found = [&files[..], &["*.css {", cache], &files, &["}", "*.js {", cache], &files, &["}"]].concat();
+    assert_eq!(inside("headers-assets", text), found);
+}
+
+#[test]
+fn an_application_gets_the_headers_of_a_request() {
+    let text = "\trequest_header X-Real-IP {remote_host}\n\trequest_header /api/* -Cookie\n\treverse_proxy :3000\n";
+    let app = ["app-header X-Real-IP {peer}", "app 127.0.0.1:3000", FOR, LONG];
+    assert_eq!(inside("request-headers", text), [&app[..], &["/api/* {", "app-header -Cookie"], &app, &["}"]].concat());
+}
+
+/// The example of Caddy's documentation.
+#[test]
+fn headers_for_the_security_of_a_site() {
+    let block = "# enable HSTS\n\t\tStrict-Transport-Security max-age=31536000;\n\n\t\t# keep the type\n\t\tX-Content-Type-Options nosniff\n\t\t-Server\n";
+    let text = format!("\theader {{\n\t\t{block}\t}}\n\tredir /old /new\n\troot * /var/www\n\tfile_server\n");
+    let headers = ["header Strict-Transport-Security \"max-age=31536000;\"", "header X-Content-Type-Options nosniff", "header -Server"];
+    let files = ["files /var/www", "index index.html index.txt", "/old {", "redirect 302 /new", "}"];
+    assert_eq!(inside("headers-security", &text), [&headers[..], &files].concat());
+}
+
+#[test]
+fn a_site_has_a_log_of_its_own() {
+    let log = |name: &str, options: &str| inside(name, &format!("\tlog{options}\n\trespond OK\n"))[0].clone();
+    assert_eq!(log("log", ""), "log /var/log/jetgate/access.log");
+    assert_eq!(log("log-output", " {\n\t\toutput stderr\n\t}"), "log /var/log/jetgate/access.log");
+    assert_eq!(log("log-off", " {\n\t\toutput discard\n\t\tformat json\n\t}"), "log off");
+    let file = " shop {\n\t\toutput file /var/log/shop.log {\n\t\t\troll_size 1gb\n\t\t}\n\t\tlevel INFO\n\t\tformat console\n\t}";
+    assert_eq!(log("log-file", file), "log /var/log/shop.log");
+    let (_, checked) = folder("log-notes", &[("Caddyfile", &format!("example.com {{\n\tlog{file}\n\trespond OK\n}}\n"))]);
+    assert!(checked.notes.iter().any(|note| note.at.line == 4 && note.text.contains("logrotate")), "{:#?}", checked.notes);
+
+    let site = |name: &str| {
+        format!("{name}.example.com {{\n\tlog {{\n\t\toutput file /var/log/{name}.json\n\t\tformat json\n\t}}\n\trespond OK\n}}\n")
+    };
+    let (_, checked) = folder("log-json", &[("Caddyfile", &[site("a"), site("b")].concat())]);
+    let all = write(&checked.lines);
+    assert!(checked.problems.is_empty(), "{:#?}\n{all}", checked.problems);
+    let formats: Vec<_> = all.lines().filter(|line| line.starts_with("log-format ")).collect();
+    let fields = r#""client":"{client}","host":"{host}","request":"{method} {path}","status":{status}"#;
+    let format = format!(r#"\{{"time":"{{time.iso}}",{fields},"bytes":{{sent.body}},"seconds":{{seconds}}}}"#).replace('"', "\\\"");
+    assert_eq!(formats, [format!("log-format json \"{format}\"")]);
+    assert!(all.contains("    log /var/log/a.json json\n") && all.contains("    log /var/log/b.json json\n"), "{all}");
+}
+
+#[test]
+fn requests_stay_out_of_the_logs() {
+    let text = "\tlog {\n\t\toutput file /var/log/shop.log\n\t}\n\tlog_skip /health\n\trespond OK\n";
+    let found = ["log /var/log/shop.log", "respond 200 OK", "/health {", "log off", "respond 200 OK", "}"];
+    assert_eq!(inside("log-skip", text), found);
+    assert_eq!(
+        inside("skip-log", "\tskip_log\n\trespond /a A\n\trespond OK\n"),
+        ["log off", "respond 200 OK", "/a {", "respond 200 A", "}"]
+    );
 }

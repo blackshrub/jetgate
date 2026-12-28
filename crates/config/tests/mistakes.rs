@@ -15,7 +15,11 @@ fn everybody_sees_what_is_wrong_and_what_is_right() {
     for case in text.split("=== ").skip(1) {
         let (title, rest) = case.split_once('\n').unwrap();
         let (input, _) = rest.split_once("\n---\n").unwrap_or((rest.trim_end(), ""));
-        let name = if title.starts_with("nginx") { "nginx.conf" } else { "jetgate.conf" };
+        let name = match title {
+            _ if title.starts_with("nginx") => "nginx.conf",
+            _ if title.starts_with("Caddy") => "Caddyfile",
+            _ => "jetgate.conf",
+        };
         let file = folder.join(name);
         fs::write(&file, format!("{input}\n")).unwrap();
         let checked = check(&file);

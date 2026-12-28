@@ -126,18 +126,29 @@ pub(super) fn begin_anew<'a>(around: impl Iterator<Item = &'a Line>, block: &mut
         line.words.len() >= words.len() && line.words.iter().zip(words).all(|(word, text)| word.text == *text)
     };
     let field = |line: &Line| line.words[1].text.trim_start_matches(['-', '+']).to_lowercase();
-    // The headers that hold here, since the last line that takes all of them back.
-    let fields = |name: &str, end: &str| -> Vec<String> {
+    // The lines for headers that hold here, since the last one that takes all of them back.
+    let held = |name: &str, end: &str| -> Vec<&Line> {
         let start = around.iter().rposition(|line| starts(line, &[name, end])).map_or(0, |number| number + 1);
-        around[start..].iter().filter(|line| line.name() == name).map(|line| field(line)).collect()
+        around[start..].iter().filter(|line| line.name() == name).copied().collect()
     };
     let mut usual = Vec::new();
-    if !fields("header", "none").is_empty() {
+    // A block with all the headers around it leaves them to those lines, unless it says something else about one of them.
+    let texts = |line: &Line| line.words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
+    let said = held("header", "none");
+    let is_said = |line: &Line| said.iter().any(|said| texts(said) == texts(line));
+    let (same, own): (Vec<&Line>, Vec<_>) = block.iter().filter(|line| line.name() == "header").partition(|line| is_said(line));
+    let has_all = same.into_iter().map(texts).eq(said.iter().copied().map(texts));
+    if has_all && !own.iter().any(|line| said.iter().any(|said| field(said) == field(line))) {
+        block.retain(|line| !is_said(line));
+    } else {
         usual.push(Line::new(at, ["header", "none"]));
+    }
+    if around.iter().any(|line| starts(line, &["log", "off"])) {
+        block.retain(|line| !starts(line, &["log", "off"]));
     }
     if block.iter().any(|line| line.name() == "app") {
         let own: Vec<_> = block.iter().filter(|line| line.name() == "app-header").map(field).collect();
-        if fields("app-header", "default").iter().any(|name| !own.contains(name)) {
+        if held("app-header", "default").iter().any(|line| !own.contains(&field(line))) {
             usual.push(Line::new(at, ["app-header", "default"]));
         }
         for &(words, value) in USUAL {
@@ -319,40 +330,18 @@ impl Sites<'_> {
 
     /// Reads "header_up" and "header_down".
     fn field(&mut self, option: &Line, all: &mut Options) {
-        let name = option.name();
-        let is_up = name == "header_up";
-        let is_name = |text: &str| {
-            let is_fine = |sign: u8| sign.is_ascii_alphanumeric() || b"-_".contains(&sign);
-            !text.is_empty() && !text.starts_with('-') && text.bytes().all(is_fine)
-        };
-        let words = match &option.words[1..] {
-            [field] if field.text.strip_prefix('-').is_some_and(is_name) => vec![field.clone()],
-            [field, value] if is_up && field.text.eq_ignore_ascii_case("host") => {
-                all.host = match &*value.text {
-                    ITSELF | "{http.reverse_proxy.upstream.hostport}" => Some(word(value, ITSELF)),
-                    "{host}" | "{hostport}" => Some(word(value, "{header.host}")),
-                    _ => self.value(value),
-                };
-                return;
-            }
-            [field, value] if is_name(field.text.strip_prefix('+').filter(|_| !is_up).unwrap_or(&field.text)) => {
-                let Some(value) = self.value(value) else { return };
-                vec![field.clone(), value]
-            }
-            [field, _] if is_up && field.text.starts_with('+') => {
-                let fix = "Write all of its values into one line: header_up X-A \"a, b\"";
-                return self.wrong(option.at(), "jetgate gives an application each header once", fix);
-            }
-            [_, _, _, ..] => {
-                let text = format!("\"{name}\" changes a part of a value here, and jetgate writes whole values");
-                return self.wrong(option.at(), text, format!("Write the value itself: {name} X-A value"));
-            }
-            _ => {
-                let text = format!("\"{name}\" needs the name of a header and a value, or - and a name");
-                return self.wrong(option.at(), text, format!("Write {name} X-A value, or {name} -X-A"));
-            }
-        };
-        all.then.push(make(option, if is_up { "app-header" } else { "header" }, words));
+        let words = &option.words[1..];
+        if let ("header_up", [field, value]) = (option.name(), words)
+            && field.text.eq_ignore_ascii_case("host")
+        {
+            all.host = match &*value.text {
+                ITSELF | "{http.reverse_proxy.upstream.hostport}" => Some(word(value, ITSELF)),
+                "{host}" | "{hostport}" => Some(word(value, "{header.host}")),
+                _ => self.value(value),
+            };
+            return;
+        }
+        all.then.extend(self.one_field(option, option.name(), words));
     }
 
     /// A value with our names for what Caddy puts in for each request.

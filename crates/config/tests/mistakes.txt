@@ -2390,3 +2390,86 @@ nginx.conf:10:33: nginx uses the address of the visitor here, and the network ha
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check nginx.conf
 
+=== Caddy changes headers and writes logs
+example.com {
+    header ?Cache-Control max-age=3600
+    header Location http:// https://
+    header -X-*
+    header {
+        X-Frame-Options DENY
+        match status 2xx
+    }
+    request_header +X-Shop one
+    log {
+        output net 10.0.0.9:514
+        format filter
+        hostnames shop.example.com
+    }
+    handle /health {
+        log_skip
+        respond OK
+    }
+    handle_path /old/* {
+        header X-Path {path}
+        respond OK
+    }
+    reverse_proxy 127.0.0.1:3000
+}
+---
+Caddyfile:2:5: "?Cache-Control" is for answers without that header, and jetgate writes a header into every answer
+  2 |     header ?Cache-Control max-age=3600
+    |     ^^^^^^
+  Take the question mark out if every answer may have this value
+
+Caddyfile:3:5: "header" changes a part of a value here, and jetgate writes whole values
+  3 |     header Location http:// https://
+    |     ^^^^^^
+  Write the value itself: header X-A value
+
+Caddyfile:4:5: jetgate takes out a header by its whole name
+  4 |     header -X-*
+    |     ^^^^^^
+  Write a line for each of them: header -X-A
+
+Caddyfile:7:9: "match" picks the answers that get these headers, and jetgate writes them into every answer
+  7 |         match status 2xx
+    |         ^^^^^
+  Take "match" out if every answer may have them
+
+Caddyfile:9:5: jetgate gives an application each header once
+  9 |     request_header +X-Shop one
+    |     ^^^^^^^^^^^^^^
+  Write all of its values into one line: request_header X-A "a, b"
+
+Caddyfile:11:9: jetgate does not read "output net" of "log"
+  11 |         output net 10.0.0.9:514
+     |         ^^^^^^
+  Write output file /var/log/jetgate/shop.log, and let another program read that file
+
+Caddyfile:12:9: jetgate does not read "format filter" of "log"
+  12 |         format filter
+     |         ^^^^^^
+  Write format json or format console. In the language of jetgate "log-format" says what a line holds
+
+Caddyfile:13:9: jetgate does not read "hostnames" of "log"
+  13 |         hostnames shop.example.com
+     |         ^^^^^^^^^
+  Take it out if the site can do without it, or write the site in the language of jetgate
+
+Caddyfile:16:9: jetgate does not read "log_skip" inside another block
+  16 |         log_skip
+     |         ^^^^^^^^
+  Move it out of that block, with the whole path behind it: log_skip /health
+
+Caddyfile:20:9: in "handle_path" Caddy leaves out the start of the path here, and jetgate puts in the whole path
+  20 |         header X-Path {path}
+     |         ^^^^^^
+  Write the value without {path} and {uri}, or take "handle" instead of "handle_path"
+
+10 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check Caddyfile
+
+Notes:
+  Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
+  Caddyfile:17: Caddy takes /health in large and small letters, and jetgate only as it is written here
+
