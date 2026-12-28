@@ -648,22 +648,18 @@ const MISSING: &[(&str, &str)] = &[
     ("num_map", "a map compares texts, not the size of numbers"),
     ("override_charset", "texts are not changed from one encoding into another"),
     ("random_index", "a folder has a fixed index"),
-    ("scgi_pass", "SCGI is not spoken"),
     ("slice", "large answers are not fetched in slices"),
     ("source_charset", "texts are not changed from one encoding into another"),
     ("state", "the addresses of a group stand in the configuration"),
     ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
     ("stream", "it has to stand beside \"http\", not in it"),
     ("upstream_conf", "the addresses of a group stand in the configuration"),
-    ("uwsgi_pass", "uWSGI is reached over HTTP: start it with --http-socket and use \"app\""),
     ("status", "the numbers of the server are where a line \"metrics\" stands"),
 ];
 
 /// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
 const MISSING_THERE: &[(&str, &str)] = &[
     ("method", "the method of a request is not changed"),
-    ("modifier1", "the server does not speak uWSGI yet"),
-    ("modifier2", "the server does not speak uWSGI yet"),
     ("pass_trailers", "nothing can be sent behind an answer yet"),
     ("set_body", "the body of a request is not changed"),
     ("ssl_certificate", "the certificate for an application cannot be chosen with a variable"),
@@ -732,6 +728,26 @@ const PARAMS: &[(&str, &[&str])] = &[
     ("SERVER_PROTOCOL", &["$server_protocol"]),
     ("SERVER_SOFTWARE", &["nginx/$nginx_version", "nginx", "Angie/$angie_version"]),
 ];
+
+/// The name of something that an application is told, its value, and whether it is only told if there is one.
+type Param<'l> = (&'l Word, &'l Word, bool);
+
+/// What an application is told in a block. The last line about a name counts.
+fn params<'l>(level: &Level<'l>, key: &str) -> Vec<Param<'l>> {
+    let mut params: Vec<Param> = Vec::new();
+    for line in level.list(&[key]) {
+        if let (Some(name), Some(value)) = (line.words.get(1), line.words.get(2)) {
+            let only_if_there = line.words.get(3).is_some_and(|word| word.text == "if_not_empty");
+            params.retain(|(known, ..)| known.text != name.text);
+            params.push((name, value, only_if_there));
+        }
+    }
+    params
+}
+
+fn is_usual(name: &str, value: &str) -> bool {
+    PARAMS.iter().any(|(known, values)| *known == name && values.contains(&value))
+}
 
 /// What becomes of a line that has no translation.
 enum Fate {
@@ -1641,6 +1657,8 @@ const TRANSLATED: &[&str] = &[
     "expires",
     "fastcgi_cache",
     "fastcgi_pass",
+    "scgi_pass",
+    "uwsgi_pass",
     "geo",
     "grpc_pass",
     "grpc_read_timeout",
@@ -1938,7 +1956,8 @@ impl Translator<'_> {
                 Some((family, rest)) => {
                     let key = |rest: &str| format!("{family}{rest}");
                     match rest {
-                        "pass" | "param" if family != "uwsgi_" && family != "scgi_" => {}
+                        "pass" | "param" => {}
+                        "modifier1" | "modifier2" if family == "uwsgi_" => {}
                         "set_header" if once("app-header") => self.app_headers(level, line, out),
                         "hide_header" | "pass_header" if once("hide") => {
                             let [hidden, shown] = [key("hide_header"), key("pass_header")];
@@ -2082,8 +2101,6 @@ impl Translator<'_> {
                                 out.push(make(line, "app-client-certificate", words));
                             }
                         }
-                        // These belong to "uwsgi_pass" and "scgi_pass", which cannot be done yet.
-                        "param" => {}
                         _ if is_done_with(rest) => {}
                         _ => self.other(line),
                     }
@@ -2694,7 +2711,8 @@ impl Translator<'_> {
 }
 
 /// Lines that say who answers.
-const ANSWERS: &[&str] = &["return", "proxy_pass", "grpc_pass", "fastcgi_pass", "stub_status", "api", "prometheus"];
+const ANSWERS: &[&str] =
+    &["return", "proxy_pass", "grpc_pass", "fastcgi_pass", "uwsgi_pass", "scgi_pass", "stub_status", "api", "prometheus"];
 
 /// Whether this line or one in its block fills in where the files are.
 fn is_about_folder(line: &Line) -> bool {
@@ -2957,7 +2975,8 @@ fn place(line: &Line) -> Option<(&str, Word)> {
 /// If an application answers at `/shop/`, nginx sends whoever asks for `/shop` there, before it looks at patterns and at who somebody is.
 /// Only a block for `/shop` itself comes first. This makes the block that does the same, in the words of nginx.
 fn way_to_slash(line: &Line, beside: &[&Line]) -> Option<Line> {
-    let has_app = line.block.iter().flatten().any(|line| matches!(line.name(), "proxy_pass" | "grpc_pass" | "fastcgi_pass"));
+    let is_app = |name: &str| matches!(name, "proxy_pass" | "grpc_pass" | "fastcgi_pass" | "uwsgi_pass" | "scgi_pass");
+    let has_app = line.block.iter().flatten().any(|line| is_app(line.name()));
     let (_, path) = place(line).filter(|(sign, _)| has_app && matches!(*sign, "" | "^~") && !is_challenge(line))?;
     let short = path.text.strip_suffix('/').filter(|short| short.starts_with('/') && !short.contains(['*', '{']))?;
     if beside.iter().filter_map(|line| place(line)).any(|(sign, other)| !sign.starts_with('~') && other.text == short) {
@@ -3481,6 +3500,7 @@ impl Translator<'_> {
                 self.tell_nothing(level, line, out);
             }
             "fastcgi_pass" => self.php(level, line, out),
+            "uwsgi_pass" | "scgi_pass" => self.program(level, line, out),
             name => {
                 if name == "api" {
                     self.note(line.at(), API);
@@ -3503,15 +3523,7 @@ impl Translator<'_> {
     fn php(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
         let Some(to) = line.words.get(1) else { return };
         let to = self.fill(to);
-        let mut params: Vec<(&Word, &Word, bool)> = Vec::new();
-        for line in level.list(&["fastcgi_param"]) {
-            if let (Some(name), Some(value)) = (line.words.get(1), line.words.get(2)) {
-                let only_if_there = line.words.get(3).is_some_and(|word| word.text == "if_not_empty");
-                params.retain(|(known, ..)| known.text != name.text);
-                params.push((name, value, only_if_there));
-            }
-        }
-        let is_usual = |name: &str, value: &str| PARAMS.iter().any(|(known, values)| *known == name && values.contains(&value));
+        let params = params(level, "fastcgi_param");
         let script = params.iter().find(|(name, ..)| name.text == "SCRIPT_FILENAME");
         // An application in a container sees the folder at another place.
         let other_root =
@@ -3538,18 +3550,56 @@ impl Translator<'_> {
                 lines.push(make(line, "split", vec![split.clone()]));
             }
         }
-        for (name, value, only_if_there) in params {
+        for param in params {
+            let (name, value, _) = param;
             let is_root =
                 other_root.is_some_and(|root| name.text == "SCRIPT_FILENAME" || name.text == "DOCUMENT_ROOT" && value.text == root);
-            if is_php && (is_root || is_usual(&name.text, &value.text)) {
-                continue;
+            if !(is_php && (is_root || is_usual(&name.text, &value.text))) {
+                lines.push(self.param(line, param));
             }
-            let mut words = vec![name.clone(), self.fill(value)];
-            words.extend(only_if_there.then(|| word(name, "if-not-empty")));
-            lines.push(make(line, "param", words));
         }
         let block = Some(lines).filter(|lines| !lines.is_empty());
         out.push(Line { block, ..make(line, if is_php { "php" } else { "fastcgi" }, vec![to]) });
+    }
+
+    /// An application behind uwsgi or SCGI. One program has all the pages there, so nothing is said about scripts.
+    fn program(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        let (Some(to), Some((name, _))) = (line.words.get(1), line.name().split_once('_')) else { return };
+        let mut to = self.fill(to);
+        if to.text.starts_with("suwsgi://") {
+            let fix =
+                "Write the address without suwsgi:// if uWSGI runs on this machine, or let it speak HTTPS and write proxy_pass https://";
+            return self.wrong(line.at(), "uWSGI is not asked over TLS", Fix::Do(fix.to_owned()));
+        }
+        if let Some(address) = to.text.strip_prefix("uwsgi://") {
+            to.text = address.to_owned();
+        }
+        let mut lines = Vec::new();
+        let modifiers = ["uwsgi_modifier1", "uwsgi_modifier2"].map(|key| level.word(key).filter(|_| name == "uwsgi"));
+        if modifiers.iter().flatten().any(|word| word.text != "0") {
+            let words = modifiers.map(|one| one.cloned().unwrap_or_else(|| word(&line.words[0], "0")));
+            lines.push(make(line, "modifier", words.into()));
+        }
+        for param in params(level, &format!("{name}_param")) {
+            let is_told = match (&*param.0.text, &*param.1.text) {
+                ("PATH_INFO", value) => matches!(value, "$document_uri" | "$uri"),
+                ("SCRIPT_NAME", value) => value.is_empty(),
+                ("SCGI", _) => name == "scgi",
+                ("SCRIPT_FILENAME" | "PATH_TRANSLATED", _) => false,
+                (name, value) => is_usual(name, value),
+            };
+            if !is_told {
+                lines.push(self.param(line, param));
+            }
+        }
+        let block = Some(lines).filter(|lines| !lines.is_empty());
+        out.push(Line { block, ..make(line, name, vec![to]) });
+    }
+
+    fn param(&mut self, line: &Line, (name, value, only_if_there): Param) -> Line {
+        let mut words = vec![name.clone(), self.fill(value)];
+        words.extend(only_if_there.then(|| word(name, "if-not-empty")));
+        make(line, "param", words)
     }
 }
 
@@ -3558,7 +3608,7 @@ mod tests {
     use super::*;
     use crate::{
         load::load,
-        model::{Answer, Config, IN_MEMORY, Links},
+        model::{Answer, Config, Dialect, IN_MEMORY, Links},
         tree::write,
         value::Text,
     };
@@ -3588,6 +3638,36 @@ mod tests {
         let start = text.find(head).unwrap_or_else(|| panic!("no {head} in\n{text}"));
         let end = text[start..].find("\n    }").map_or(text.len(), |end| start + end);
         &text[start..end]
+    }
+
+    #[test]
+    fn programs_behind_uwsgi_and_scgi_come_along() {
+        // As the file `uwsgi_params` of nginx says it, and what others add.
+        let usual = "uwsgi_param QUERY_STRING $query_string; uwsgi_param REQUEST_METHOD $request_method; uwsgi_param CONTENT_TYPE \
+            $content_type; uwsgi_param CONTENT_LENGTH $content_length; uwsgi_param REQUEST_URI $request_uri; uwsgi_param PATH_INFO \
+            $document_uri; uwsgi_param DOCUMENT_ROOT $document_root; uwsgi_param SERVER_PROTOCOL $server_protocol; uwsgi_param \
+            REQUEST_SCHEME $scheme; uwsgi_param HTTPS $https if_not_empty; uwsgi_param REMOTE_ADDR $remote_addr; uwsgi_param \
+            REMOTE_PORT $remote_port; uwsgi_param SERVER_PORT $server_port; uwsgi_param SERVER_NAME $server_name;";
+        let (new, config) = good(&format!(
+            "http {{ upstream django {{ server unix:///run/django.sock; server 10.0.0.5:3031; }} server {{ listen 80; server_name a.example; \
+             location / {{ {usual} uwsgi_pass django; uwsgi_read_timeout 300; uwsgi_buffering off; }} \
+             location /shop/ {{ {usual} uwsgi_param SCRIPT_NAME /shop; uwsgi_param APP_ENV $http_x_env if_not_empty; uwsgi_modifier1 30; \
+                 uwsgi_pass uwsgi://127.0.0.1:3032; }} \
+             location /old {{ scgi_param SCGI 1; scgi_param PATH_INFO $uri; scgi_param SCRIPT_NAME \"\"; scgi_pass localhost:4000; }} }} }}"
+        ));
+        assert!(new.contains("uwsgi django\n") && new.contains("scgi localhost:4000\n"), "{new}");
+        assert!(new.contains("uwsgi 127.0.0.1:3032 {") && new.contains("modifier 30 0"), "{new}");
+        assert!(new.contains("param SCRIPT_NAME /shop") && new.contains("param APP_ENV {header.x-env} if-not-empty"), "{new}");
+        assert_eq!(new.matches("param ").count(), 2, "what every program is told needs no line\n{new}");
+        let kind =
+            |path: &str| config.sites[0].find(path.as_bytes()).answer.fcgi().map(|fcgi| (fcgi.dialect, fcgi.modifiers, fcgi.params.len()));
+        assert_eq!(kind("/a"), Some((Dialect::Uwsgi, [0, 0], 0)));
+        assert_eq!(kind("/shop/a"), Some((Dialect::Uwsgi, [30, 0], 2)));
+        assert_eq!(kind("/old"), Some((Dialect::Scgi, [0, 0], 0)));
+        // nginx sends whoever asks for the address without its slash there.
+        assert!(new.contains("/shop {\n        redirect /shop/{?query}\n"), "{new}");
+        let problems = say("http { server { listen 80; location / { uwsgi_pass suwsgi://10.0.0.5:3031; } } }").1;
+        assert_eq!(problems, ["uWSGI is not asked over TLS"]);
     }
 
     #[test]

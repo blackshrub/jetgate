@@ -6,7 +6,10 @@ use super::{
     paths::{SPECIAL, block, quoted, redirect},
     values,
 };
-use crate::nginx::{make, word};
+use crate::{
+    haproxy::conditions::escape,
+    nginx::{make, word},
+};
 
 /// What may stand in a `<Location>` about an application.
 pub(super) const IN_SECTIONS: &str = " proxypass proxypassreverse proxypassreversecookiedomain proxypassreversecookiepath \
@@ -21,6 +24,8 @@ type Change<'a> = (Option<&'a Word>, Vec<String>);
 /// An application as Apache names it.
 pub(super) struct Target {
     pub(super) is_tls: bool,
+    /// Our line for an application that does not speak HTTP.
+    pub(super) program: Option<&'static str>,
     /// The file of a Unix socket.
     pub(super) socket: Option<String>,
     /// A name or an address, with the port if one stands there, or the name of a group.
@@ -37,14 +42,40 @@ impl Target {
             None => (None, text),
         };
         let (scheme, rest) = url.split_once("://")?;
-        let is_tls = match &*scheme.to_ascii_lowercase() {
-            "http" | "ws" => false,
-            "https" | "wss" if socket.is_none() => true,
+        let (is_tls, program) = match &*scheme.to_ascii_lowercase() {
+            "http" | "ws" => (false, None),
+            "https" | "wss" if socket.is_none() => (true, None),
+            "uwsgi" => (false, Some("uwsgi")),
+            "scgi" => (false, Some("scgi")),
             _ => return None,
         };
         let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         let is_plain = !host.is_empty() && !text.contains(['$', '?', '#', '%', '{', '}', '@']);
-        is_plain.then(|| Self { is_tls, socket, host: host.to_owned(), path: path.to_owned(), own_name: Some(host.to_owned()) })
+        // One that is told its path in variables has none of its own.
+        let is_plain = is_plain && (program.is_none() || matches!(path, "" | "/"));
+        let mut target = Self { is_tls, program, socket, host: host.to_owned(), path: path.to_owned(), own_name: Some(host.to_owned()) };
+        if program.is_some() {
+            let (name, port) = split(host, target.usual_port());
+            target.host = format!("{name}:{port}");
+        }
+        is_plain.then_some(target)
+    }
+
+    pub(super) fn usual_port(&self) -> u16 {
+        match self.program {
+            Some("uwsgi") => 3031,
+            Some(_) => 4000,
+            None if self.is_tls => 443,
+            None => 80,
+        }
+    }
+
+    /// The line that leads to an application which does not speak HTTP. It is told where it begins: `/shop`, or nothing.
+    fn program(&self, name: &str, start: &str, place: &Word) -> Line {
+        let make = |words: &[&str]| Line { words: words.iter().map(|text| word(place, *text)).collect(), ..Line::default() };
+        let address = self.socket.as_ref().map_or_else(|| self.host.clone(), |socket| format!("unix:{socket}"));
+        let split = (!start.is_empty()).then(|| vec![make(&["split", &format!("^({})(/.*)?$", escape(start))])]);
+        Line { block: split, ..make(&[name, &address]) }
     }
 
     /// The address for a line `app`. The path takes the place of the one that the block is about.
@@ -63,9 +94,9 @@ impl Target {
 
     /// Whether another address leads to the same application.
     fn is_same(&self, other: &Self) -> bool {
-        let usual = if self.is_tls { ":443" } else { ":80" };
-        let host = |target: &Self| target.host.strip_suffix(usual).unwrap_or(&target.host).to_ascii_lowercase();
-        self.is_tls == other.is_tls && host(self) == host(other)
+        let usual = format!(":{}", self.usual_port());
+        let host = |target: &Self| target.host.strip_suffix(&usual).unwrap_or(&target.host).to_ascii_lowercase();
+        (self.is_tls, self.program) == (other.is_tls, other.program) && host(self) == host(other)
     }
 }
 
@@ -230,7 +261,7 @@ impl<'a> Sites<'a> {
             let place = &way.line.words[0];
             let line = |words: &[&str]| Line { words: words.iter().map(|text| word(place, *text)).collect(), ..Line::default() };
             let mut beside = Vec::new();
-            if !about.keeps_host {
+            if !about.keeps_host && target.program.is_none() {
                 let Some(host) = &target.own_name else {
                     let text = format!(
                         "\"{}\" tells each server its own address as Host, and jetgate tells all of them the same",
@@ -264,7 +295,10 @@ impl<'a> Sites<'a> {
             }
             let (start, is_kept) = (way.start(), way.start() == target.start());
             let mut add = |head: String, path: &str| {
-                let app = make(way.line, "app", vec![word(place, target.app(path))]);
+                let app = match target.program {
+                    Some(name) => target.program(name, start, place),
+                    None => make(way.line, "app", vec![word(place, target.app(path))]),
+                };
                 blocks.push(block(vec![word(way.from, head)], [vec![app], beside.clone()].concat()));
             };
             if !ends {
@@ -288,7 +322,8 @@ impl<'a> Sites<'a> {
             let scheme = text.rsplit('|').next().and_then(|url| url.split_once("://")).map_or("", |(scheme, _)| scheme);
             let yet = "this version cannot translate";
             let (what, fix) = match &*scheme.to_ascii_lowercase() {
-                "fcgi" | "scgi" => (
+                "uwsgi" | "scgi" => (yet, "Write the address without a path, such as uwsgi://127.0.0.1:3031/"),
+                "fcgi" => (
                     yet,
                     "It decides who answers, so nothing goes on without it. Write the sites in our own language for now. See all words with: jetgate words",
                 ),
@@ -390,7 +425,7 @@ impl<'a> Sites<'a> {
             // Apache asks for the name that the visitor asked for then.
             _ if keeps_host => last(own, "servername").map(name),
             // No certificate has the name of a group.
-            Some(server) if *server != target.host => Some(word(place, split(server, true).0)),
+            Some(server) if *server != target.host => Some(word(place, split(server, 443).0)),
             _ => None,
         };
         if asked.is_none() && target.own_name.is_none() && words.last().is_some_and(|word| word.text != "any") {

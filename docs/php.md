@@ -123,6 +123,34 @@ example.com {
 }
 ```
 
+## Python, Ruby and Perl behind uWSGI or SCGI
+
+`uwsgi` and `scgi` lead to applications that speak one of these protocols. uWSGI runs Django, Flask and other Python applications:
+
+```jetgate
+example.com {
+  /static/* { files /var/www/shop/static; expires 30d }
+  uwsgi unix:/run/shop.sock
+}
+```
+
+- **Start of uWSGI:** `uwsgi --socket /run/shop.sock --chmod-socket=660 --wsgi-file shop/wsgi.py`. The user of jetgate needs access to the
+  socket.
+- **Values:** the application receives the path as `PATH_INFO`, an empty `SCRIPT_NAME`, and the values that every script receives. `param`
+  adds others.
+- **Below a path:** `split` separates the path of the application from the rest. Django then writes its links with `/shop`:
+
+  ```jetgate
+  example.com {
+    /shop/* uwsgi 127.0.0.1:3031 { split "^(/shop)(/.*)$" }
+  }
+  ```
+
+- **Long requests:** uWSGI accepts 4 KB of values for one request. If it reports `invalid request block size`, start it with
+  `--buffer-size 32768`.
+- **Uploads:** both protocols state the length of an upload first. If a client sends one without its length, jetgate receives all of it
+  before the application gets the request.
+
 ## Directive reference
 
 | Line | Description |
@@ -134,11 +162,15 @@ example.com {
 | `php 127.0.0.1:9000 { split "^(.+\.php5)(/.*)$" }` | The pattern that separates the script in a path from its `PATH_INFO`. |
 | `php 127.0.0.1:9000 { keep }` | Keeps the connection open for the next request. |
 | `fastcgi 127.0.0.1:9100` | The address of another FastCGI application. `param` and `keep` apply here as well. |
+| `uwsgi 127.0.0.1:3031` | The address of an application that speaks the uwsgi protocol. `param`, `split`, `index` and `root` apply here as well. |
+| `uwsgi 127.0.0.1:3031 { modifier 5 }` | The plugin of uWSGI that runs the application, for example 5 for Perl. A second number is possible. |
+| `scgi 127.0.0.1:4000` | The address of an application that speaks SCGI. `param`, `split`, `index` and `root` apply here as well. |
 
 ## Migrating from nginx
 
 jetgate reads `fastcgi_pass`, `fastcgi_param`, `fastcgi_split_path_info`, `fastcgi_index`, `fastcgi_keep_conn`, `fastcgi_cache` and the
-related directives unchanged, including those in `snippets/fastcgi-php.conf`. `jetgate check /etc/nginx` shows how it interprets them.
+related directives unchanged, including those in `snippets/fastcgi-php.conf`, and the same directives for `uwsgi` and `scgi`.
+`jetgate check /etc/nginx` shows how it interprets them.
 Scripts receive all values of `$_SERVER` that nginx and Apache set. Two differences apply:
 
 - **Uploaded files:** nginx requires an additional directive so that a path such as `/uploads/cat.jpg/x.php` does not reach PHP, and many

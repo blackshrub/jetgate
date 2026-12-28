@@ -39,6 +39,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Passes requests on over FastCGI.",
     ),
     (
+        "uwsgi",
+        Anywhere,
+        "uwsgi 127.0.0.1:3031\nuwsgi unix:/run/app.sock { param UWSGI_SCHEME https }",
+        "Passes requests on over uwsgi, the protocol of uWSGI.",
+    ),
+    ("scgi", Anywhere, "scgi 127.0.0.1:4000\nscgi unix:/run/app.sock { param APP_ENV production }", "Passes requests on over SCGI."),
+    (
         "redirect",
         Anywhere,
         "redirect https://example.com{uri}\nredirect 302 /new",

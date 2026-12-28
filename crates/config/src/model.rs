@@ -437,8 +437,38 @@ pub enum NewPath {
     Whole(Text),
 }
 
+/// The protocol of an application that is told its requests in variables.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Dialect {
+    #[default]
+    FastCgi,
+    Uwsgi,
+    Scgi,
+}
+
+impl Dialect {
+    /// What an application behind a line of this name speaks.
+    pub fn of(line: &str) -> Option<Self> {
+        Some(match line {
+            "php" | "fastcgi" => Self::FastCgi,
+            "uwsgi" => Self::Uwsgi,
+            "scgi" => Self::Scgi,
+            _ => return None,
+        })
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::FastCgi => "FastCGI",
+            Self::Uwsgi => "uwsgi",
+            Self::Scgi => "SCGI",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Fcgi {
+    pub dialect: Dialect,
     /// What stands for a folder.
     pub index: Option<Text>,
     /// Finds the script and what follows it in a path.
@@ -451,11 +481,13 @@ pub struct Fcgi {
     pub is_checked: bool,
     /// Its connections stay open for the next request.
     pub keeps: bool,
+    /// Which plugin of uWSGI runs the program.
+    pub modifiers: [u8; 2],
     pub params: Vec<(String, Text, bool)>,
 }
 
 impl Answer {
-    /// The application, if it speaks FastCGI.
+    /// The application, if it speaks FastCGI, uwsgi or SCGI.
     pub fn fcgi(&self) -> Option<&Fcgi> {
         if let Self::App(app) = self { app.fcgi() } else { None }
     }
@@ -468,7 +500,7 @@ impl PartialEq for Area {
 }
 
 impl Area {
-    /// The application of this block that speaks FastCGI.
+    /// The application of this block that speaks FastCGI, uwsgi or SCGI.
     pub fn fcgi(&self) -> Option<&Fcgi> {
         let other = || if let Some((_, Otherwise::Answer(answer))) = &self.settings.tries { answer.fcgi() } else { None };
         self.answer.fcgi().or_else(other)

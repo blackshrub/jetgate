@@ -25,7 +25,7 @@ use crate::{
 };
 use cache::{Fill, Stale, Stored};
 use compress::{Codings, Packing, Then};
-use config::model::{App, Fits, Hosts, IN_MEMORY, NewPath, Settings, Target, To};
+use config::model::{App, Dialect, Fits, Hosts, IN_MEMORY, NewPath, Settings, Target, To};
 use firewall::engine::{self, Inspection, Verdict};
 use messages::Frames;
 use std::{
@@ -1526,10 +1526,10 @@ impl Rest {
             Self::Records(records) => {
                 // What came with the head is unpacked already.
                 if !with_head {
+                    records.unpack(part)?;
                     if came == 0 && !records.is_done() {
                         return Err(ErrorKind::UnexpectedEof.into());
                     }
-                    records.unpack(part)?;
                 }
                 return Ok((records.cut(part)?, false));
             }
@@ -1610,7 +1610,10 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     }
     // What is here as a whole goes at once, and can go again.
     let whole = plan.known.gets || plan.is_together();
-    let mut request = Part::from(complete(plan, app, whole));
+    let mut request = match outgoing(plan, app, whole) {
+        Ok(request) => request,
+        Err(status) => return Ok(Some(Next::Refuse(status))),
+    };
     let is_repeatable = whole && (plan.known.is_safe() || retry.unsafe_too);
     let key = group.key().map_or(Vec::new(), |text| plan.known.filled(text));
     let most = if retry.tries == 0 { group.members().len() } else { retry.tries as usize };
@@ -1681,7 +1684,10 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     }
                     Asked::Again(asks_page) => {
                         (plan.fill, plan.old, plan.asks_page) = (None, None, asks_page);
-                        request = Part::from(complete(plan, app, whole));
+                        request = match outgoing(plan, app, whole) {
+                            Ok(request) => request,
+                            Err(status) => return Ok(Some(Next::Refuse(status))),
+                        };
                         again = Some((number, busy));
                         continue;
                     }
@@ -1692,9 +1698,11 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     }
                     Asked::Nothing(fault) => {
                         request = link.take_back().await;
-                        if link.is_secure() {
-                            // What went out was encrypted for this connection only.
-                            request = Part::from(complete(plan, app, whole));
+                        // What went out was encrypted for this connection only.
+                        if link.is_secure()
+                            && let Ok(anew) = outgoing(plan, app, whole)
+                        {
+                            request = anew;
                         }
                         // It may have closed the connection before it saw the request.
                         if !is_fresh && is_repeatable && fault.status == 502 && !busy.is_over() {
@@ -1720,11 +1728,16 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     }
 }
 
+/// What an application is sent. Or the status for the visitor, if its protocol has no way to say all of that.
+fn outgoing(plan: &mut Plan<'_>, app: &App, whole: bool) -> Result<Part, u16> {
+    match app.fcgi() {
+        Some(fcgi) => script::request(plan, app, fcgi, whole).map(Part::from),
+        None => Ok(complete(plan, app, whole).into()),
+    }
+}
+
 /// The request as it is sent: with what it says about its body, and with the body if all of it is here.
 fn complete(plan: &mut Plan<'_>, app: &App, whole: bool) -> Text {
-    if let Some(fcgi) = app.fcgi() {
-        return script::request(plan, app, fcgi, whole);
-    }
     let mut text = plan.text.take().unwrap_or_else(|| {
         // It was meant for somebody else first.
         let mut fields = http::Fields::new();
@@ -1767,7 +1780,12 @@ async fn ask<'s>(
     let came = if whole {
         first_words(client, link, time).await?
     } else {
-        let framing = if app.fcgi().is_some() { Framing::Records } else { Framing::of(plan.body) };
+        let framing = match app.fcgi().map(|fcgi| fcgi.dialect) {
+            Some(Dialect::FastCgi) => Framing::Records,
+            // The length is known, because a body in chunks was taken in as a whole before.
+            Some(_) => Framing::Plain,
+            None => Framing::of(plan.body),
+        };
         Reused::new(send_body(client, plan, link, framing)).await?
     };
     let mut part = match came {

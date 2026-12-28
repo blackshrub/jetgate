@@ -2800,6 +2800,25 @@ Notes:
   Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
   Caddyfile:2: jetgate also sends the files next to the scripts, and Caddy does so only with "file_server"
 
+=== a connection to uwsgi or SCGI that is to stay open
+example.com {
+    uwsgi 127.0.0.1:3031 { param APP_ENV production; keep }
+    /old/* scgi unix:/run/old.sock { folder /srv }
+}
+---
+jetgate.conf:2:54: with uwsgi, the connection ends with each answer, so there is none to keep
+  2 |     uwsgi 127.0.0.1:3031 { param APP_ENV production; keep }
+    |                                                      ^^^^
+  Take this line out.
+
+jetgate.conf:3:38: this cannot stand in the block of scgi
+  3 |     /old/* scgi unix:/run/old.sock { folder /srv }
+    |                                      ^^^^^^
+  Only these can: root /var/www/html, index index.php, split PATTERN, param NAME VALUE.
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a value of a place without a file for it
 example.com {
     if {client.country} is not ID SG { deny all }

@@ -43,8 +43,7 @@ pub(super) fn is_about_one(line: &Line) -> bool {
 }
 
 /// Splits `10.0.0.5:8080`. Without a port it is the usual one.
-pub(super) fn split(host: &str, is_tls: bool) -> (&str, u16) {
-    let usual = if is_tls { 443 } else { 80 };
+pub(super) fn split(host: &str, usual: u16) -> (&str, u16) {
     host.rsplit_once(':').and_then(|(name, port)| Some((name, port.parse().ok()?))).unwrap_or((host, usual))
 }
 
@@ -79,6 +78,7 @@ impl Group<'_> {
         let first = self.servers.first()?;
         Some(Target {
             is_tls: first.is_tls,
+            program: first.program,
             socket: None,
             host: self.group.clone(),
             path: format!("{}{path}", first.start()),
@@ -149,7 +149,8 @@ impl<'a> Sites<'a> {
         let mut times = None;
         for (line, words) in parts.servers {
             let Some(target) = self.target(line, words.first()) else { continue };
-            if group.servers.first().is_some_and(|first| (first.is_tls, first.start()) != (target.is_tls, target.start())) {
+            let kind = |target: &Target| (target.is_tls, target.program, target.start().to_owned());
+            if group.servers.first().is_some_and(|first| kind(first) != kind(&target)) {
                 let text = format!("\"{}\" has another scheme or path than the first server of its balancer", self.shown(line));
                 let fix = "Give all of them the same scheme and path, such as http://10.0.0.5:8080/shop and http://10.0.0.6:8080/shop";
                 self.once(line.at(), text, Some(fix));
@@ -241,7 +242,7 @@ impl<'a> Sites<'a> {
     /// Writes the line for one server. Gives back its times, which are the same for all servers here.
     fn server(&mut self, line: &Line, words: &[Word], target: &Target, keys: &mut Vec<Word>, block: &mut Vec<Line>) -> Vec<String> {
         let to = &words[0];
-        let (host, port) = split(&target.host, target.is_tls);
+        let (host, port) = split(&target.host, target.usual_port());
         let mut out = vec![word(to, target.socket.as_ref().map_or(format!("{host}:{port}"), |socket| format!("unix:{socket}")))];
         // Apache leaves a server alone for a minute after a failure, and jetgate for ten seconds.
         let (mut pause, mut is_backup, mut is_down) = (60, false, false);

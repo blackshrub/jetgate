@@ -2130,6 +2130,32 @@ fn applications_get_what_proxypass_sends_them() {
             "",
         ),
         (
+            "proxy-programs",
+            "ProxyPass /shop/ uwsgi://127.0.0.1:3031/ timeout=300\nProxyPass /old scgi://localhost\n\
+             ProxyPass / \"unix:/run/site.sock|uwsgi://site/\"\n",
+            "    /shop/* {
+        uwsgi 127.0.0.1:3031 {
+            split ^(/shop)(/.*)?$
+        }
+        timeout answer 300s
+    }
+    /old {
+        scgi localhost:4000 {
+            split ^(/old)(/.*)?$
+        }
+    }
+    /old/* {
+        scgi localhost:4000 {
+            split ^(/old)(/.*)?$
+        }
+    }
+    /* {
+        uwsgi unix:/run/site.sock
+    }
+",
+            "",
+        ),
+        (
             "proxy-all",
             "ProxyRequests Off\nProxyPreserveHost On\nProxyPass / http://10.0.0.5:8080/ retry=0 timeout=300 connectiontimeout=500ms\n\
              ProxyPassReverse / http://10.0.0.5:8080/\n<Proxy *>\nOrder deny,allow\nAllow from all\n</Proxy>\n",

@@ -1,4 +1,4 @@
-//! Applications that speak FastCGI, as PHP does. What they are told, and what they answer in place of a head as HTTP has it.
+//! Applications that speak FastCGI, as PHP does, uwsgi or SCGI. What they are told, and what they answer in place of a head as HTTP has it.
 use super::{ANSWER_HEAD, Plan, fault::Fault};
 use crate::{
     application::sticky,
@@ -10,7 +10,7 @@ use crate::{
     tags,
 };
 use config::{
-    model::{App, Fcgi},
+    model::{App, Dialect, Fcgi},
     value::{Text, Value},
 };
 use fastcgi::{BODY_END, MAX_RECORD, Params, Reader, stdin};
@@ -43,10 +43,16 @@ enum What {
 pub fn params(fcgi: &Fcgi, replaced: &mut Names) -> Vec<Param> {
     let is = |value: Value| What::Text(Text::from(value));
     let fixed = |text: &str| What::Text(Text::fixed(text));
+    // Behind uwsgi and SCGI, one program has all the pages. It finds them by PATH_INFO, and SCRIPT_NAME says where it begins.
+    let is_one = fcgi.dialect != Dialect::FastCgi && fcgi.split.is_none() && fcgi.index.is_none();
+    let (path, script, rest) = match is_one {
+        true => (fixed(""), fixed(""), is(Value::Path)),
+        false => (What::File, What::Script, What::Rest),
+    };
     let usual = [
-        ("SCRIPT_FILENAME", What::File, true),
-        ("SCRIPT_NAME", What::Script, false),
-        ("PATH_INFO", What::Rest, true),
+        ("SCRIPT_FILENAME", path, true),
+        ("SCRIPT_NAME", script, false),
+        ("PATH_INFO", rest, true),
         ("DOCUMENT_ROOT", What::Folder, true),
         ("DOCUMENT_URI", is(Value::Path), false),
         ("REQUEST_METHOD", What::Method, false),
@@ -108,8 +114,9 @@ fn folder(known: &Known, root: &Text, out: &mut Vec<u8>) {
     }
 }
 
-/// Writes a request: what the script is told, and the body if all of it is here.
-pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Bytes {
+/// Writes a request: what the script is told, and the body if all of it is here. Or the status for the visitor, if the protocol has no way
+/// to say that.
+pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<Bytes, u16> {
     let known = &plan.known;
     let ready = known.setup.ready(known.area);
     let replaced = if plan.asks_page { &ready.replaced_for_all } else { &ready.replaced };
@@ -121,7 +128,12 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Bytes {
         _ => None,
     };
     let mut out = Bytes::new();
-    let mut params = Params::fastcgi(length, fcgi.keeps, &mut out);
+    let mut params = match fcgi.dialect {
+        Dialect::FastCgi => Params::fastcgi(length, fcgi.keeps, &mut out),
+        // These are told a length in any case.
+        Dialect::Uwsgi => Params::uwsgi(fcgi.modifiers, length.unwrap_or_default(), &mut out),
+        Dialect::Scgi => Params::scgi(length.unwrap_or_default(), &mut out),
+    };
     let (script, rest) = known.script();
     let mut value = Bytes::new();
     for param in &ready.params {
@@ -191,15 +203,23 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Bytes {
         let is_known = [(&b"if-none-match"[..], old.etag()), (b"if-modified-since", old.last_modified())];
         is_known.iter().filter_map(|(name, value)| Some((name, (*value)?))).for_each(|(name, value)| _ = params.header(name, value));
     }
-    // What is too long for the protocol is not sent, and the application ends the connection.
-    let _ = params.end();
-    if whole {
-        if length.is_some() {
-            write_body(&plan.held, &mut out);
+    // A part of it would be another request.
+    params.end().map_err(|e| if e == fastcgi::Error::Nul { 400u16 } else { 431 })?;
+    match fcgi.dialect {
+        _ if !whole => {}
+        Dialect::FastCgi => {
+            if length.is_some() {
+                write_body(&plan.held, &mut out);
+            }
+            out.extend_from_slice(&BODY_END);
         }
-        out.extend_from_slice(&BODY_END);
+        Dialect::Uwsgi | Dialect::Scgi => {
+            if length.is_some() {
+                out.extend_from_slice(&plan.held);
+            }
+        }
     }
-    out
+    Ok(out)
 }
 
 /// Writes a piece of the body in records.
@@ -213,6 +233,8 @@ pub fn write_body(piece: &[u8], out: &mut Vec<u8>) {
 /// Reads what a script answers.
 pub struct Records {
     reader: Reader,
+    /// There are none: the answer comes as it is, and ends with the connection.
+    is_plain: bool,
     is_done: bool,
     /// The application has had no room for the request.
     is_refused: bool,
@@ -230,6 +252,7 @@ impl Records {
     pub fn new(known: &Known, fcgi: &Fcgi) -> Self {
         Self {
             reader: Reader::default(),
+            is_plain: fcgi.dialect != Dialect::FastCgi,
             is_done: false,
             is_refused: false,
             keeps: fcgi.keeps,
@@ -259,6 +282,10 @@ impl Records {
 
     /// Leaves in a part only what the script has written for the visitor.
     pub fn unpack(&mut self, part: &mut Part) -> io::Result<()> {
+        if self.is_plain {
+            self.is_done |= part.is_empty();
+            return Ok(());
+        }
         if part.bytes_mut().is_none() {
             *part = Bytes::from(part.to_vec()).into();
         }

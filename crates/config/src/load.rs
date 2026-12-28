@@ -722,7 +722,8 @@ impl Loader {
     // The server.
 
     fn is_site(&self, line: &Line) -> bool {
-        line.block.is_some() && !matches!(line.name(), "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "if" | "else")
+        line.block.is_some()
+            && !matches!(line.name(), "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "uwsgi" | "scgi" | "if" | "else")
     }
 
     fn top(&mut self, line: &Line, base: &mut Base) {
@@ -3409,9 +3410,13 @@ impl Loader {
     /// Finds the lines of a block that mean nothing to its application, because it speaks FastCGI or gRPC.
     fn beside_app(&mut self, lines: &[&Line]) {
         let has = |names: &[&str]| lines.iter().any(|line| names.contains(&line.name()));
-        if has(&["php", "fastcgi"]) && !has(&["app"]) {
+        let dialect = lines.iter().find_map(|line| Dialect::of(line.name()));
+        if let Some(dialect) = dialect.filter(|_| !has(&["app"])) {
             for line in lines.iter().filter(|line| line.name() == "app-proxy" && line.words.iter().all(|word| word.text != "off")) {
-                let text = "a program behind FastCGI gets the address of the visitor as REMOTE_ADDR, and does not know the PROXY protocol";
+                let text = format!(
+                    "a program behind {} gets the address of the visitor as REMOTE_ADDR, and does not know the PROXY protocol",
+                    dialect.name()
+                );
                 self.wrong(line.at(), text, Fix::Do("Take this line out.".to_owned()));
             }
         }
@@ -3799,7 +3804,8 @@ impl Loader {
             }
             "app" if words.first().is_some_and(|first| is_grpc(&first.text)) => self.grpc(line, words).map(Answer::App),
             "app" => self.app(line, words, head).map(Answer::App),
-            "php" | "fastcgi" => {
+            "php" | "fastcgi" | "uwsgi" | "scgi" => {
+                let (name, dialect) = (line.name(), Dialect::of(line.name()).unwrap_or_default());
                 if words.is_empty() {
                     return self.needs(line, None, "an address or a socket");
                 }
@@ -3808,13 +3814,15 @@ impl Loader {
                     && let Some(check) = &self.config.groups[number].check
                     && let Some(path) = check.path.clone().or_else(|| check.grpc.as_ref().map(|_| "grpc".to_owned()))
                 {
-                    let text =
-                        format!("this group is checked with \"{path}\", which is a question in HTTP, and here it is asked in FastCGI");
+                    let text = format!(
+                        "this group is checked with \"{path}\", which is a question in HTTP, and here it is asked in {}",
+                        dialect.name()
+                    );
                     let cure = "Write \"check\" without a path in the group. A connection is enough then.";
                     self.wrong(line.at(), text, Fix::Do(cure.to_owned()));
                 }
-                let is_php = line.name() == "php";
-                let mut fcgi = Fcgi::default();
+                let is_php = name == "php";
+                let mut fcgi = Fcgi { dialect, ..Fcgi::default() };
                 if is_php {
                     fcgi.index = Some(Text::fixed("index.php"));
                     fcgi.split = Pattern::new("^(.+?\\.php)(/.*)$", false).ok();
@@ -3824,18 +3832,32 @@ impl Loader {
                         ("index", Some(word), _) => fcgi.index = Some(self.text(word)),
                         ("split", Some(word), _) => fcgi.split = self.pattern(word, false),
                         ("root", Some(word), _) => fcgi.root = Some(self.text(word)),
+                        ("keep", ..) if dialect != Dialect::FastCgi => {
+                            let text = format!("with {}, the connection ends with each answer, so there is none to keep", dialect.name());
+                            self.wrong(line.at(), text, Fix::Do("Take this line out.".to_owned()));
+                        }
                         ("keep", None, _) => fcgi.keeps = true,
+                        ("modifier", Some(first), second) if dialect == Dialect::Uwsgi => {
+                            let numbers = [Some(first), second].map(|word| word.map_or(Ok(0), |word| word.text.parse::<u8>()));
+                            match numbers {
+                                [Ok(first), Ok(second)] => fcgi.modifiers = [first, second],
+                                _ => self.needs(line, None, "one or two numbers from 0 to 255").unwrap_or_default(),
+                            }
+                        }
                         ("param", Some(name), Some(value)) => {
                             let only_if_there = line.words.get(3).is_some_and(|word| word.text == "if-not-empty");
                             fcgi.params.push((name.text.clone(), self.text(value), only_if_there));
                         }
-                        _ => self.wrong(
-                            line.at(),
-                            "this cannot stand in the block of php",
-                            Fix::Do(
-                                "Only these can: root /var/www/html, index index.php, split PATTERN, param NAME VALUE, keep.".to_owned(),
-                            ),
-                        ),
+                        _ => {
+                            let more = match dialect {
+                                Dialect::FastCgi => ", keep",
+                                Dialect::Uwsgi => ", modifier NUMBER",
+                                Dialect::Scgi => "",
+                            };
+                            let cure =
+                                format!("Only these can: root /var/www/html, index index.php, split PATTERN, param NAME VALUE{more}.");
+                            self.wrong(line.at(), format!("this cannot stand in the block of {name}"), Fix::Do(cure));
+                        }
                     }
                 }
                 fcgi.is_whole = self.alone;

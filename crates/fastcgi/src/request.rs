@@ -62,8 +62,11 @@ impl<'a> Params<'a> {
         params
     }
 
-    pub fn uwsgi(body: u64, out: &'a mut Vec<u8>) -> Self {
-        Self::new(Protocol::Uwsgi, out.len(), 4, Some(body), out)
+    /// The two modifiers tell uWSGI which of its plugins runs the program. Both are 0 for Python, and usually for others too.
+    pub fn uwsgi(modifiers: [u8; 2], body: u64, out: &'a mut Vec<u8>) -> Self {
+        let params = Self::new(Protocol::Uwsgi, out.len(), 4, Some(body), out);
+        (params.out[params.start], params.out[params.start + 3]) = (modifiers[0], modifiers[1]);
+        params
     }
 
     fn new(protocol: Protocol, begin: usize, head: usize, body: Option<u64>, out: &'a mut Vec<u8>) -> Self {
@@ -404,7 +407,7 @@ mod tests {
     #[test]
     fn writes_uwsgi() {
         let mut out = vec![];
-        let mut params = Params::uwsgi(5, &mut out);
+        let mut params = Params::uwsgi([0, 0], 5, &mut out);
         params.add(b"A", &[b'v'; 300]);
         params.end().unwrap();
         assert_eq!(out[..4 + 2 + 14 + 2 + 1 + 2 + 1 + 2], *b"\0\x44\x01\0\x0e\0CONTENT_LENGTH\x01\x005\x01\0A\x2c\x01");
@@ -413,7 +416,7 @@ mod tests {
         // 19 bytes for the length of the body and 5 for this one.
         for (length, fits) in [(65_535 - 24, true), (65_536 - 24, false), (65_535, false), (65_536, false)] {
             let mut out = b"before".to_vec();
-            let mut params = Params::uwsgi(5, &mut out);
+            let mut params = Params::uwsgi([0, 0], 5, &mut out);
             params.add(b"A", &vec![b'v'; length]);
             assert_eq!(params.end().is_ok(), fits, "{length}");
             assert_eq!(out.len(), if fits { 6 + 4 + 65_535 } else { 6 });
