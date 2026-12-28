@@ -834,6 +834,6 @@ fn machine() -> String {
         version("rustls"),
         version("aws-lc-rs"),
         std::env::consts::ARCH,
-        report::count(net::cores().len(), "core")
+        report::count(net::usual_workers(), "core")
     )
 }

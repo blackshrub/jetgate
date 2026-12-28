@@ -170,7 +170,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let Start { place, base, mut live, shown, program, messages, caller, .. } = start;
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
     let cores = net::cores();
-    let workers = live.config.workers.unwrap_or(cores.len()).clamp(1, MOST_WORKERS);
+    let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
     live.ports.notes.iter().for_each(|note| eprintln!("{note}"));
     // A folder that somebody only wants to see is often one that nobody else may read.
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };

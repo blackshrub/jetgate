@@ -363,6 +363,25 @@ pub fn cores() -> &'static [usize] {
     })
 }
 
+/// How many workers there are without a line `workers`: one for each core, but no more than may run at once in this container or service.
+pub fn usual_workers() -> usize {
+    let groups = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    cores().len().min(allowed(Path::new("/sys/fs/cgroup"), &groups).unwrap_or(usize::MAX)).max(1)
+}
+
+/// The cores that `docker run --cpus` or systemd's `CPUQuota=` leave to this group, and to those it is a part of.
+fn allowed(root: &Path, groups: &str) -> Option<usize> {
+    // Version 1 of the control groups has no such line, and then nothing is known of a limit.
+    let own = groups.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let limit = |folder: &Path| {
+        let text = std::fs::read_to_string(folder.join("cpu.max")).ok()?;
+        let (time, of) = text.trim().split_once(' ')?;
+        // Without a limit it says `max`.
+        Some(time.parse::<u64>().ok()?.div_ceil(of.parse::<u64>().ok()?.max(1)).max(1) as usize)
+    };
+    root.join(own).ancestors().take_while(|folder| folder.starts_with(root)).filter_map(limit).min()
+}
+
 /// Keeps this thread on these cores. A thread begins on those of the one that has started it.
 pub fn stay_on(cores: &[usize]) {
     // SAFETY: as above. If it fails, the scheduler goes on choosing.
@@ -462,4 +481,30 @@ fn splice(from: RawFd, mut at: Option<i64>, to: RawFd, most: usize, flags: u32) 
     let at = at.as_mut().map_or(ptr::null_mut(), |at| &raw mut *at);
     // SAFETY: the place lives until the call has returned, and the other pointer is empty.
     moved(unsafe { libc::splice(from, at, to, ptr::null_mut(), most, flags | libc::SPLICE_F_NONBLOCK) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn the_smallest_limit_around_a_group_counts() {
+        let root = std::env::temp_dir().join(format!("jetgate-cores-{}", std::process::id()));
+        let own = root.join("shop.slice/web.service");
+        fs::create_dir_all(&own).unwrap();
+        let limit = |folder: &Path, text: &str| fs::write(folder.join("cpu.max"), text).unwrap();
+        limit(&own, "max 100000\n");
+        let groups = "12:cpuset:/elsewhere\n0::/shop.slice/web.service\n";
+        assert_eq!(allowed(&root, groups), None);
+        limit(&own, "250000 100000\n");
+        assert_eq!(allowed(&root, groups), Some(3), "a part of a core is worth a worker");
+        limit(own.parent().unwrap(), "50000 100000\n");
+        assert_eq!(allowed(&root, groups), Some(1));
+        // In a container its own group is the top, and a path of the machine leads nowhere.
+        limit(&root, "200000 100000\n");
+        assert_eq!((allowed(&root, "0::/\n"), allowed(&root, "0::/docker/1234\n")), (Some(2), Some(2)));
+        assert_eq!(allowed(&root, "4:cpu,cpuacct:/docker/1234\n"), None);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

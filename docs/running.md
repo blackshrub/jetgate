@@ -168,7 +168,7 @@ They stand above the sites.
 
 | Line | What it does | Without it |
 | --- | --- | --- |
-| `workers 4` | How many cores to use. | all of them |
+| `workers 4` | How many cores to use. | all of them, or as many as the container or service may use (`--cpus`, `CPUQuota=`) |
 | `user www-data` | Who the server becomes once its ports are open, if root has started it. | the first of `jetgate`, `www-data` and `nobody` that exists |
 | `pid-file /run/jetgate.pid` | Where scripts find the number of the process. | none |
 | `finish-within 1h` | How long the last answers may take. | as long as they need |
