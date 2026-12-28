@@ -29,6 +29,8 @@ const STEPS: usize = 5;
 const MOST: usize = 1 << 20;
 /// Seconds that an issuer can ask to wait: a day.
 const LONGEST_WAIT: u64 = 86400;
+/// What jetgate says about itself to whoever it has something to do with, and what it wants to hear.
+const OWN: &str = concat!("User-Agent: jetgate/", env!("CARGO_PKG_VERSION"), "\r\nAccept: application/json");
 
 /// The parts of an answer that an order needs.
 #[derive(Debug, Default, PartialEq)]
@@ -147,9 +149,17 @@ impl Client {
     /// is not asked. Only this machine itself is asked without TLS. Returns the status, for how many seconds the answer is good if it
     /// says so, and the body.
     pub fn fetch(&self, url: &str, most: usize) -> Result<(u16, Option<u64>, Vec<u8>), String> {
-        let headers = concat!("User-Agent: jetgate/", env!("CARGO_PKG_VERSION"), "\r\nAccept: application/json");
-        let answer = self.get(url, headers, most, WHOLE, Instant::now() + WHOLE)?;
+        let answer = self.once(("GET", url), OWN, "", most, (WHOLE, Instant::now() + WHOLE))?;
         Ok((answer.status, answer.max_age, answer.body))
+    }
+
+    /// Sends a form to an address in the same way. `authorization` is the value of the header with this name. Returns the status and the
+    /// body.
+    pub fn post(&self, url: &str, authorization: Option<&str>, form: &str, most: usize) -> Result<(u16, Vec<u8>), String> {
+        let who = authorization.map(|value| format!("\r\nAuthorization: {value}")).unwrap_or_default();
+        let headers = format!("{OWN}{who}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}", form.len());
+        let answer = self.once(("POST", url), &headers, form, most, (WHOLE, Instant::now() + WHOLE))?;
+        Ok((answer.status, answer.body))
     }
 
     /// The address that this one leads to. That one is not asked.
@@ -178,17 +188,25 @@ impl Client {
         if !url.starts_with("https://") {
             return Err(format!("{url:?} is not asked. The address has to begin with https://."));
         }
-        self.get(url, "User-Agent: https-client\r\nAccept: */*", most, FILE, until)
+        self.once(("GET", url), "User-Agent: https-client\r\nAccept: */*", "", most, (FILE, until))
     }
 
-    fn get(&self, url: &str, headers: &str, most: usize, limit: Duration, until: Instant) -> Result<Answer, String> {
+    /// `limit` is how long it may take in all, for the message, and `until` when that is over.
+    fn once(
+        &self,
+        (method, url): (&str, &str),
+        headers: &str,
+        body: &str,
+        most: usize,
+        (limit, until): (Duration, Instant),
+    ) -> Result<Answer, String> {
         let wrong = || format!("{url:?} cannot be asked. The address has to begin with https://.");
         let (scheme, rest) = url.split_once("://").filter(|_| is_safe(url)).ok_or_else(wrong)?;
         let is_plain = scheme == "http";
         let (place, path) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
         let (host, port) = split(place, if is_plain { 80 } else { 443 }).ok_or_else(wrong)?;
         let request = format!(
-            "GET {}{path} HTTP/1.1\r\nHost: {place}\r\n{headers}\r\nConnection: close\r\n\r\n",
+            "{method} {}{path} HTTP/1.1\r\nHost: {place}\r\n{headers}\r\nConnection: close\r\n\r\n{body}",
             if path.starts_with('/') { "" } else { "/" }
         );
         let secure = match ServerName::try_from(host.to_string()) {

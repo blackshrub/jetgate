@@ -99,12 +99,12 @@ pub async fn of(known: &Known<'_>, path: Vec<u8>, place: Vec<u8>) -> Result<Made
 }
 
 /// What a block wants to see before it answers.
-fn demands(settings: &Settings) -> [bool; 4] {
-    [settings.login.is_some(), settings.token.is_some(), settings.ask.is_some(), settings.signed.is_some()]
+fn demands(settings: &Settings) -> [bool; 5] {
+    [settings.login.is_some(), settings.token.is_some(), settings.sign_in.is_some(), settings.ask.is_some(), settings.signed.is_some()]
 }
 
 /// Whether a block lets in whoever has `given` this much for the folder. If it asks for more, its names are not for everybody.
-fn lets_in(settings: &Settings, client: IpAddr, given: [bool; 4]) -> bool {
+fn lets_in(settings: &Settings, client: IpAddr, given: [bool; 5]) -> bool {
     let is_enough = demands(settings).into_iter().zip(given).all(|(is_asked, is_given)| is_given || !is_asked);
     is_enough && !settings.internal && route::says(&settings.access, client) != Some(false)
 }

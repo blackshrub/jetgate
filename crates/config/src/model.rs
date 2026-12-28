@@ -16,6 +16,8 @@ use std::{
 #[derive(Clone, Default)]
 pub struct Config {
     pub workers: Option<usize>,
+    /// The claims that a text of this configuration names as `{login.NAME}`. A session has to keep them.
+    pub login_claims: Vec<String>,
     /// Who the server becomes once it has opened its ports.
     pub user: Option<(String, Option<String>)>,
     /// Where the number of the process is written for scripts.
@@ -689,6 +691,8 @@ pub struct Settings {
     pub signed: Option<Signed>,
     pub access: Access,
     pub login: Option<Login>,
+    /// Never beside a `login`: the inner one of the two counts.
+    pub sign_in: Option<Arc<SignIn>>,
     pub token: Option<Arc<Token>>,
     pub ask: Option<Ask>,
     /// One of the four above is enough.
@@ -976,6 +980,27 @@ pub struct Login {
     pub names: Vec<String>,
 }
 
+/// A login with a provider that speaks OpenID Connect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignIn {
+    pub at: At,
+    /// The address of the provider, letter by letter as it was written: its tokens have to name the same one.
+    pub issuer: String,
+    pub client: String,
+    /// The file with the secret of the client, as it was written. A client can also have none.
+    pub secret: Option<PathBuf>,
+    /// What the provider is asked for. `openid` always stands first.
+    pub scopes: Vec<String>,
+    /// Claims with their good values. One value of each has to be there.
+    pub needs: Vec<(String, Vec<String>)>,
+    /// So long a session holds.
+    pub keep: Duration,
+    /// The path to which the provider sends the visitor back.
+    pub back: String,
+    /// The file with the key of the sessions, as it was written, if several servers share them.
+    pub key: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limit {
     pub counter: usize,
@@ -1145,6 +1170,7 @@ impl Default for Settings {
             signed: None,
             access: Vec::new(),
             login: None,
+            sign_in: None,
             token: None,
             ask: None,
             copies: Vec::new(),

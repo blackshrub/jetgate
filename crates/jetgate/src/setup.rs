@@ -18,6 +18,7 @@ use crate::{
     runtime::{here, sleep},
     say,
     secure::Ports,
+    signin::{self, SignIns},
     smaller::{Encoders, Improver, Smaller},
 };
 use cache::{Near, Store};
@@ -55,6 +56,7 @@ pub struct Live {
     pub ports: Ports,
     /// Those whose tokens let visitors in.
     pub issuers: Issuers,
+    pub sign_ins: SignIns,
     /// The files with the passwords of visitors.
     pub books: Books,
     firewalls: Vec<Arc<Judge>>,
@@ -172,6 +174,18 @@ fn is_of_address(value: &Value, maps: &[model::Map], depth: usize) -> bool {
         || matches!(value, ServerAddress | ServerPort | ServerName | Site | File | Script | ScriptRest | Root | RealRoot | App | AppPort)
 }
 
+/// Whether this comes from the provider of a login, also by way of a map.
+fn is_of_login(value: &Value, maps: &[model::Map], depth: usize) -> bool {
+    match value {
+        Value::Login(_) => true,
+        Value::Map(number) if depth > 0 => {
+            let texts = maps.get(*number).into_iter().flat_map(|map| [&map.from, &map.other].into_iter().chain(&map.values));
+            texts.flat_map(Text::values).any(|value| is_of_login(value, maps, depth - 1))
+        }
+        _ => false,
+    }
+}
+
 /// How a block wants to have its answers kept.
 fn keeping(cache: &model::Cache, one_coding: bool) -> Option<(usize, Arc<cache::Settings>)> {
     let stale = cache.stale.iter().map(|why| match why {
@@ -255,6 +269,12 @@ impl Ready {
                 Some((value, None)) => ready.added_filled.push((name.clone(), value.clone())),
             }
         }
+        // An application believes these headers, so nobody brings one along, also where no login stands in front of it.
+        for (name, text) in site.areas().into_iter().flat_map(|area| &area.settings.app_headers) {
+            if text.iter().flat_map(Text::values).any(|value| is_of_login(value, &config.maps, 4)) {
+                ready.replaced.add(name);
+            }
+        }
         let formats = settings.logs.iter().map(|&(log, _)| &config.formats[config.logs[log].format].1);
         let later: Vec<&Value> = formats.chain(ready.filled.iter().map(|(_, text, _)| text)).flat_map(Text::values).collect();
         ready.wants_answer = later.iter().any(|value| matches!(value, Value::Answer(_) | Value::Map(_)));
@@ -299,6 +319,7 @@ pub fn open_numbers(config: &Config) -> Vec<At> {
         let asks = settings.internal
             || settings.login.is_some()
             || settings.token.is_some()
+            || settings.sign_in.is_some()
             || settings.ask.is_some()
             || settings.signed.is_some();
         let for_all = settings.access.iter().find(|(_, net)| net.is_none()).map(|&(allow, _)| allow);
@@ -510,7 +531,9 @@ impl Live {
         }
         let temporary = base.join(config.temporary.as_deref().unwrap_or(Path::new("/var/tmp"))).into();
         let tokens = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.token.as_deref());
-        let issuers = issuers::of(tokens, before.map(|before| &before.issuers));
+        let rules = || blocks(&config).into_iter().filter_map(|(_, area)| area.settings.sign_in.as_ref());
+        let issuers = issuers::of(tokens, rules(), before.map(|before| &before.issuers));
+        let sign_ins = signin::doors(rules(), &config, base, &issuers)?;
         let logins = blocks(&config).into_iter().filter_map(|(_, area)| area.settings.login.as_ref());
         let books = login::books(logins, base, before.map(|before| &before.books));
         Ok(Self {
@@ -519,6 +542,7 @@ impl Live {
             doors: Vec::new(),
             ports,
             issuers,
+            sign_ins,
             books,
             firewalls,
             trial,

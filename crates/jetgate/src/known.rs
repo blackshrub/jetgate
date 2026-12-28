@@ -10,7 +10,7 @@ use crate::{
     runtime::here,
     secure::Secure,
     setup::Setup,
-    signature,
+    signature, signin,
     token::Checked,
     told::Told,
 };
@@ -128,6 +128,8 @@ pub struct Known<'s> {
     /// The same for names that only a table knows, which is asked while a text is written.
     by_maps: RefCell<Vec<(usize, Vec<u8>)>>,
     pub user: Vec<u8>,
+    /// Who has signed in at the provider of `login with`.
+    pub signed_in: Option<::signin::Session>,
     id: Cell<u128>,
     /// When it began, in thousandths of a second.
     pub began: u64,
@@ -283,6 +285,7 @@ pub struct Carried {
     id: u128,
     slots: Vec<Vec<u8>>,
     user: Vec<u8>,
+    signed_in: Option<::signin::Session>,
     path: Option<Vec<u8>>,
     query: Option<Vec<u8>>,
     is_rewritten: bool,
@@ -298,6 +301,7 @@ impl<'s> Known<'s> {
             id: self.id(),
             slots: self.slots.clone(),
             user: self.user.clone(),
+            signed_in: self.signed_in.clone(),
             path: self.path.clone(),
             query: self.query.clone(),
             is_rewritten: self.is_rewritten,
@@ -310,6 +314,7 @@ impl<'s> Known<'s> {
         (self.is_beside, self.is_inside) = (true, true);
         (self.client, self.began, self.slots, self.user) = (from.client, from.began, from.slots, from.user);
         (self.path, self.query, self.is_rewritten, self.is_final) = (from.path, from.query, from.is_rewritten, from.is_final);
+        self.signed_in = from.signed_in;
         self.id.set(from.id);
     }
 
@@ -348,6 +353,7 @@ impl<'s> Known<'s> {
             by_maps: RefCell::default(),
             slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![Vec::new(); setup.config().slots.len()] },
             user: Vec::new(),
+            signed_in: None,
             id: Cell::new(0),
             began: here().now(),
             body: 0,
@@ -830,6 +836,10 @@ impl<'s> Known<'s> {
     pub fn value(&self, value: &Value, out: &mut Vec<u8>) {
         let part = match value {
             // As with `$http_api_key` in nginx, which takes only these two by their exact names.
+            Value::Header(name) if name.eq_ignore_ascii_case("cookie") && signin::has_own(self.lines()) => {
+                let all: Vec<_> = self.header(b"cookie").map(signin::others).filter(|one| !one.is_empty()).collect();
+                return join(all.iter().map(Vec::as_slice), between(name), out);
+            }
             Value::Header(name)
                 if self.area.settings.underscores
                     && !["user-agent", "x-forwarded-for"].iter().any(|exact| exact.eq_ignore_ascii_case(name)) =>
@@ -925,6 +935,12 @@ impl<'s> Known<'s> {
             }
             Value::Answer(name) => return join(values(&self.answer_lines, name.as_bytes()), between(name), out),
             Value::AppHeader(name) => return join(values(&self.reply.lines, name.as_bytes()), between(name), out),
+            Value::Login(name) => {
+                if let Some(session) = &self.signed_in {
+                    signin::write(session, name, out);
+                }
+                return;
+            }
             Value::Token(name) => {
                 if let Some(token) = self.token() {
                     token.write(name, out);

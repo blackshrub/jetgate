@@ -10,6 +10,15 @@ const LATER: &str = "This is not your fault. Try again in a few minutes.";
 const ELSEWHERE: &str = "Go back and try again, or go on from the home page.";
 const REFUSED: &str = "The site did not accept what you sent.";
 
+/// The page for somebody whose sign-in did not work. The link leads to the page that they wanted.
+pub fn signed_out(status: u16, what: &str, now: &str, to: &str) -> Vec<u8> {
+    let to = to.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;").replace('>', "&gt;");
+    let (number, link) = (status.to_string(), format!("<p><a href=\"{to}\">Try again</a></p>"));
+    // The link comes last, because nothing in it stands for something else.
+    let parts = [("{title}", what), ("{what}", what), ("{now}", now), ("{number}", number.as_str()), ("{link}", link.as_str())];
+    parts.iter().fold(PAGE.to_owned(), |page, (mark, text)| page.replace(mark, text)).into_bytes()
+}
+
 /// For somebody who wanted to open a page: what has happened, what to do now, and where a click leads. The browser asks for a name and a
 /// password by itself if the answer `asks` for them.
 const fn opened(status: u16, asks: bool) -> (&'static str, &'static str, &'static str) {

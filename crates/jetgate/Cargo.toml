@@ -19,6 +19,7 @@ passwords = { path = "../passwords" }
 protocols = { path = "../http", package = "http" }
 rules = { path = "../rules" }
 tls = { path = "../tls" }
+signin = { path = "../signin" }
 tokens = { path = "../tokens" }
 
 [dev-dependencies]

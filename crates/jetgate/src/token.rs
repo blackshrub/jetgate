@@ -81,7 +81,7 @@ impl<'s> Checked<'s> {
     }
 }
 
-fn write(value: Option<&Value>, out: &mut Vec<u8>) {
+pub fn write(value: Option<&Value>, out: &mut Vec<u8>) {
     let all = match value {
         Some(Value::List(all)) => &all[..],
         Some(value) => slice::from_ref(value),
@@ -151,7 +151,7 @@ fn has(claims: &Claims, name: &str, wanted: &[String]) -> bool {
 }
 
 /// What a value says. A list or an object has no text of its own.
-fn text(value: &Value) -> Option<&str> {
+pub fn text(value: &Value) -> Option<&str> {
     match value {
         Value::Text(text) | Value::Number(text) => Some(text),
         Value::Bool(true) => Some("true"),

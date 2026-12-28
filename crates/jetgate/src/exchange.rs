@@ -771,6 +771,8 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
                 Some(text) => return send_numbers(client, &mut plan.known, is_short, text).await,
                 None => Next::Refuse(503),
             },
+            Next::Wait(rule) => Box::pin(crate::signin::wait(&mut plan.known, rule)).await,
+            Next::Back => Box::pin(crate::signin::come_back(&mut plan.known)).await,
             Next::Check(login) => {
                 Box::pin(login::check(&mut plan.known, login)).await;
                 route::come_in(&mut plan.known)
@@ -915,6 +917,9 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
     if is_own {
         head.extend_from_slice(&known.extra);
         setup.write_date(head);
+    } else if known.signed_in.is_some() && http::values(head, b"cache-control").next().is_none() {
+        // The application may not know that only some people get this. A cache on the way has to hear it.
+        write_field(b"cache-control", b"private", head);
     }
     head.extend_from_slice(&known.cookies);
     let keep_lines = |known: &mut Known, head: &[u8]| {

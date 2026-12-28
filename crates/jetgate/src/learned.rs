@@ -347,7 +347,7 @@ fn visitor(known: &Known) -> IpAddr {
 }
 
 /// The network that an address belongs to. In a private one each address is a machine of its own.
-fn network(address: IpAddr) -> IpAddr {
+pub fn network(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
         IpAddr::V4(own) if own.is_private() || own.is_loopback() || own.is_link_local() => own.into(),
         IpAddr::V4(public) => Ipv4Addr::from_bits(public.to_bits() & !0xff).into(),

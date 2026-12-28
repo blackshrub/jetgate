@@ -145,8 +145,9 @@ pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Bytes {
     let is_replaced = |name: &[u8]| replaced.has(name) || tags.iter().any(|(tag, _)| tag.as_bytes().eq_ignore_ascii_case(name));
     // A name with an underscore has no variable of its own. If such names pass, they have the one of the same name with hyphens.
     let with_hyphens = |(name, value)| Some((http::with_hyphens(name, replaced)?, value));
-    let more: Vec<_> = http::lines(known.lines()).filter(|_| known.area.settings.underscores).filter_map(with_hyphens).collect();
-    let all: Vec<Field> = http::lines(known.lines()).chain(more.iter().map(|(name, value)| (&name[..], *value))).collect();
+    let cleaned = crate::signin::without_own(known.lines());
+    let more: Vec<_> = http::lines(&cleaned).filter(|_| known.area.settings.underscores).filter_map(with_hyphens).collect();
+    let all: Vec<Field> = http::lines(&cleaned).chain(more.iter().map(|(name, value)| (&name[..], *value))).collect();
     // Which names may be there more than once.
     let (_, twice) = all.iter().map(|(name, _)| http::mark(name)).fold((0, 0), |(once, twice), mark| (once | mark, twice | once & mark));
     let mut has_host = false;

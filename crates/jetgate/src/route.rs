@@ -3,7 +3,7 @@ use crate::{
     files::{Entry, What},
     http::write_field,
     known::{Known, clean, encode},
-    login,
+    login, signin,
 };
 use config::{
     model::{
@@ -43,6 +43,10 @@ pub enum Next<'s> {
     Ask(&'s Ask),
     /// A password has to be checked, which takes a while.
     Check(&'s Login),
+    /// The provider of a login has not answered yet.
+    Wait(&'s Arc<config::model::SignIn>),
+    /// The provider of a login has sent the visitor back.
+    Back,
     /// Pages have to leave a cache.
     Purge(&'s TakeOut),
     /// What is in a folder: its path, and where it lies.
@@ -87,6 +91,10 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
     });
     if moved.is_some() && known.method() != b"PURGE" {
         return moved;
+    }
+    // This path belongs to no block, so that no rule comes in between and no application gets to see the code.
+    if moved.is_none() && signin::is_return(known) {
+        return Some(Next::Back);
     }
     let found = if let Turn::Done(next) = steps(known, &site.steps) { Some(next) } else { find(known) };
     // Whoever may take pages out needs no TLS for it.
@@ -276,10 +284,11 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     // Everybody may see the page for an error, but not with a site like nginx.
     let ask = settings.ask.as_ref().filter(|ask| ask.is_short || !known.is_page);
     let has_token = settings.token.is_some() && (settings.like_nginx || !known.is_page);
+    let sign_in = settings.sign_in.as_ref().filter(|_| !known.is_page);
     // In a site like nginx, a variable can say that some visitors need no password.
     let is_off = |login: &Login| settings.like_nginx && known.filled(&login.realm) == b"off";
     let login = settings.login.as_ref().filter(|login| (settings.like_nginx || !known.is_page) && !is_off(login));
-    if said == Some(false) && !(settings.any && (ask.is_some() || has_token || login.is_some())) {
+    if said == Some(false) && !(settings.any && (ask.is_some() || has_token || login.is_some() || sign_in.is_some())) {
         return Some(Next::Refuse(403));
     }
     if let Some(purge) = &settings.cache.purge {
@@ -316,7 +325,7 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         match known.token().and_then(|token| token.refusal(known)) {
             None => is_enough = settings.any,
             // Whoever is asked next may still let them in.
-            Some(_) if settings.any && ask.is_some() => {}
+            Some(_) if settings.any && (ask.is_some() || sign_in.is_some()) => {}
             Some((status, name, how)) => {
                 if !known.is_page {
                     write_field(name, how.as_bytes(), &mut known.extra);
@@ -326,6 +335,18 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
                 }
                 return Some(Next::Refuse(status));
             }
+        }
+    }
+    if let Some(rule) = sign_in.filter(|_| !is_enough) {
+        match signin::session(known, rule) {
+            Some(session) => {
+                if known.signed_in.replace(session).is_none() {
+                    write_field(b"cache-control", b"private", &mut known.extra);
+                }
+                is_enough = settings.any;
+            }
+            None if settings.any && ask.is_some() => {}
+            None => return Some(signin::refusal(known, rule)),
         }
     }
     known.question = ask.filter(|ask| !is_enough && !known.agreed.is_some_and(|agreed| is_same(agreed, ask)));
@@ -493,6 +514,7 @@ fn numbers<'s>(known: &Known<'s>, is_short: bool) -> Next<'s> {
     let (settings, client) = (&known.area.settings, known.client.ip());
     let asks_who = settings.login.is_some()
         || settings.token.is_some()
+        || settings.sign_in.is_some()
         || settings.ask.is_some()
         || settings.signed.as_ref().is_some_and(|rule| !rule.lets_pass);
     let is_known = || known.visitor.secure.as_ref().is_some_and(|secure| secure.identity.is_some());

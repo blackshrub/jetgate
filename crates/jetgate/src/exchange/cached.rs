@@ -13,7 +13,10 @@ use crate::{
 };
 use cache::{Ask, Coming, Fill, Found, KINDS, Look, More, Settings, Stale, Store, Stored, Which};
 use compress::{Coding, Codings, Then};
-use config::model::{App, To};
+use config::{
+    model::{App, To},
+    value::{Text as Words, Value},
+};
 use std::{
     cell::{Cell, OnceCell},
     io::{self, ErrorKind, Write},
@@ -79,7 +82,18 @@ pub enum Way {
 pub fn store_for<'s>(plan: &Plan<'s>) -> Option<&'s (usize, Arc<Settings>)> {
     let known = &plan.known;
     let is_meant = (known.gets || plan.body == Body::NONE) && plan.upgrade.is_none() && matches!(known.method(), b"GET" | b"HEAD");
-    known.setup.ready(known.area).cache.as_ref().filter(|_| is_meant)
+    known.setup.ready(known.area).cache.as_ref().filter(|_| is_meant && !lacks_claim(known))
+}
+
+/// Whether the key names a claim that this visitor does not have. Everybody without it would get the page of the first of them.
+fn lacks_claim(known: &Known) -> bool {
+    let is_empty = |value: &Value| {
+        let mut text = Vec::new();
+        known.value(value, &mut text);
+        text.is_empty()
+    };
+    let mut values = known.area.settings.cache.key.iter().flat_map(Words::values);
+    values.any(|value| matches!(value, Value::Login(_) | Value::Token(_)) && is_empty(value))
 }
 
 /// The store for the answers of this block.
@@ -132,7 +146,7 @@ pub fn look<'s>(plan: &mut Plan<'s>, app: &'s App) -> Way {
     plan.known.store = *number;
     let known = &plan.known;
     let setup = known.setup;
-    let holds = |texts: &[config::value::Text]| texts.iter().any(|text| known.holds(text));
+    let holds = |texts: &[Words]| texts.iter().any(|text| known.holds(text));
     let (is_skipped, is_left_out) = (holds(&known.area.settings.cache.skip), holds(&setup.ready(known.area).left_out));
     if is_skipped && is_left_out {
         plan.known.cache = "BYPASS";

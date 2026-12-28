@@ -751,7 +751,9 @@ impl Request<'_> {
             let stays = |n: &usize| odd >> n & 1 != 0 && with_hyphens(self.headers[*n].0, without).is_none();
             odd = (0..self.headers.len()).filter(stays).fold(0, |all, n| all | 1 << n);
         }
+        let start = out.len();
         self.lines.write(self.headers, odd, without.marks, |name, _| without.has(name), out);
+        crate::signin::clean(out, start);
     }
 }
 

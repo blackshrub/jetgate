@@ -29,3 +29,15 @@ fn tokens_come_from_the_issuer_in_the_line_unless_the_block_says_another() {
         assert_eq!(*place, Place { address: home.to_owned(), names, keys: keys.map(str::to_owned) }, "{block}");
     }
 }
+
+#[test]
+fn the_explanation_of_a_page_names_who_asks_for_the_login() {
+    use config::report::{check, explain};
+    let file = std::env::temp_dir().join(format!("jetgate-login-with-{}.conf", std::process::id()));
+    let login = "login with https://accounts.example.com/ { client my-shop }";
+    std::fs::write(&file, format!("example.com {{\n  {login}\n  app :3000\n  /public/* login off\n}}\n")).unwrap();
+    let checked = check(&file);
+    std::fs::remove_file(&file).unwrap();
+    let says = |url: &str| explain(&checked, url).unwrap().lines().any(|line| line.ends_with("asks for a login with accounts.example.com"));
+    assert!(says("https://example.com/") && !says("https://example.com/public/a"));
+}

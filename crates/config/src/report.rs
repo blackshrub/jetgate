@@ -567,6 +567,10 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
         let only = if login.names.is_empty() { String::new() } else { format!(", and lets in only {}", login.names.join(", ")) };
         line("login", format!("asks for a name and a password{only}"));
     }
+    if let Some(sign_in) = &settings.sign_in {
+        let provider = sign_in.issuer.split_once("://").map_or(&*sign_in.issuer, |(_, rest)| rest);
+        line("login", format!("asks for a login with {}", provider.trim_end_matches('/')));
+    }
     for limit in &settings.limits {
         line("limit", format!("per {}", limit_text(limit)));
     }

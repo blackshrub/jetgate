@@ -48,6 +48,7 @@ mod secure;
 mod server;
 mod setup;
 mod signature;
+mod signin;
 mod slab;
 mod smaller;
 mod socket;

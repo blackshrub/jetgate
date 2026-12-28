@@ -209,6 +209,8 @@ struct Loader {
     ports: HashMap<(Address, bool), usize>,
     /// The addresses that a line with `listen` names.
     chosen: HashSet<Address>,
+    /// The websites that others reach only without TLS.
+    open: Vec<usize>,
     /// The site that is being read sends connections on, with no HTTP in them.
     passes_on: bool,
     /// Only reads a line that is about to be offered to somebody.
@@ -326,6 +328,7 @@ impl Loader {
             let fix = Fix::Add("below".to_owned(), "example.com {\n    files /var/www\n}".to_owned());
             loader.problems.push(Problem::new(at, "there is no site here, so nobody would get an answer", fix));
         }
+        loader.protect_sessions();
         loader.stay_inside();
         loader.ask_nobody_in_vain();
         loader.config.listeners.sort_by_key(|listener| format!("{:?}", listener.address));
@@ -368,8 +371,8 @@ impl Loader {
 
     /// A word that is left out without a sound would be a trap.
     fn has_too_many(&mut self, line: &Line) -> bool {
-        // A login has a file and a title, and after `for` as many names as there are.
-        if line.name() == "login" && line.words.iter().skip(2).take(2).any(|word| word.text == "for") {
+        // A login has a file and a title, and after `for` as many names as there are. One with a provider counts its words itself.
+        if line.name() == "login" && (is_sign_in(line) || line.words.iter().skip(2).take(2).any(|word| word.text == "for")) {
             return false;
         }
         let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text));
@@ -393,7 +396,9 @@ impl Loader {
     /// Whether a line has a block that nobody would ever read. `title` is the line of the site or block it stands in.
     fn has_lost_block(&mut self, line: &Line, title: &Line) -> bool {
         let known = examples(line.name());
-        if line.block.is_none() || known.is_empty() || known.contains(" { ") {
+        // Of the two kinds of a login, only the one with a provider has a block.
+        let has_own = known.contains(" { ") && (line.name() != "login" || is_sign_in(line));
+        if line.block.is_none() || known.is_empty() || has_own {
             return false;
         }
         let (at, own) = (line.at(), as_written(&line.words, false));
@@ -606,6 +611,12 @@ impl Loader {
         match Text::parse(&word.text, &|name| self.known.get(name).cloned()) {
             Ok(text) => {
                 self.parts += usize::from(text.has_parts());
+                for value in text.values() {
+                    match value {
+                        Value::Login(name) if !self.config.login_claims.contains(name) => self.config.login_claims.push(name.clone()),
+                        _ => {}
+                    }
+                }
                 text
             }
             Err((offset, name)) => {
@@ -1296,6 +1307,15 @@ impl Loader {
             }
         }
         let with_tls = ports.iter().any(|(_, tls, ..)| *tls);
+        let is_inside = |address: &Address| match address {
+            Address::Ip(ip, _) => ip.is_loopback(),
+            Address::Name(..) => false,
+            Address::Unix(_) => true,
+        };
+        // Behind the PROXY protocol stands another server, which has the TLS.
+        if !with_tls && ports.iter().any(|(address, _, proxy, .., host)| !proxy && !is_inside(address) && !is_this_machine(&host.name)) {
+            self.open.push(site);
+        }
         if with_tls && (!draft.has_certificate || draft.renews.is_some()) {
             let star = ports.iter().find(|(_, tls, .., host)| *tls && host.name.starts_with("*.")).map(|(.., host)| *host);
             self.automatic(line, &hosts.iter().collect::<Vec<_>>(), star, draft);
@@ -1702,10 +1722,23 @@ impl Loader {
         taken.and_then(stream).map(|see| (text, fix, see))
     }
 
+    /// Whoever reads a session on its way is logged in with it.
+    fn protect_sessions(&mut self) {
+        for site in self.open.iter().filter_map(|number| self.config.sites.get(*number)) {
+            let areas = site.areas();
+            // A trusted server in front has the TLS.
+            let mut all = areas.iter().map(|area| &area.settings).filter(|own| own.trust.is_empty());
+            let Some(sign_in) = all.find_map(|own| own.sign_in.as_ref()) else { continue };
+            let text = "the session would travel in the open, because this website has only plain http";
+            let fix = "Write its name without \"http://\", or name its certificate with \"certificate\". \
+                       If a server in front of this one has the TLS, name that server with \"trust\".";
+            self.problems.push(Problem::new(sign_in.at, text, Fix::Do(fix.to_owned())));
+        }
+    }
+
     /// A port whose sites have names that only this machine can mean is not opened for others.
     fn stay_inside(&mut self) {
-        let is_loopback = |name: &str| name.trim_start_matches('[').trim_end_matches(']').parse().is_ok_and(|ip: IpAddr| ip.is_loopback());
-        let is_ours = |name: &String| name == "localhost" || name.ends_with(".localhost") || is_loopback(name);
+        let is_ours = |name: &String| is_this_machine(name);
         let taken: HashSet<Address> = self.config.listeners.iter().map(|listener| listener.address.clone()).collect();
         for Listener { address, hosts, streams, .. } in &mut self.config.listeners {
             let Address::Ip(ip, port) = *address else { continue };
@@ -1879,13 +1912,17 @@ impl Loader {
             // nginx has lines of their own for these.
             settings.app_headers.clear();
         }
-        // Everybody with a token would get what the first of them got.
-        let tells_apart = settings.cache.key.iter().flat_map(Text::values).any(|value| matches!(value, Value::Token(_)));
-        if let Some(at) = settings.token.as_ref().filter(|_| settings.cache.store.is_some() && !tells_apart).map(|token| token.at) {
+        // Everybody with a token or a session would get what the first of them got.
+        let has = |is_claim: fn(&Value) -> bool| settings.cache.key.iter().flat_map(Text::values).any(is_claim);
+        let token = settings.token.as_ref().filter(|_| !has(|value| matches!(value, Value::Token(_)))).map(|own| (own.at, "token"));
+        let login = settings.sign_in.as_ref().filter(|_| !has(|value| matches!(value, Value::Login(_)))).map(|own| (own.at, "login"));
+        if let Some((at, kind)) = token.or(login).filter(|_| settings.cache.store.is_some()) {
             settings.cache.store = None;
             if self.notes.iter().all(|note| note.at != at) {
-                let text = "the cache keeps no pages behind this line, because its key holds no claim. \
-                            With one, all visitors have pages of their own: cache-key {host}{uri}{token.sub}";
+                let text = format!(
+                    "the cache keeps no pages behind this line, because its key holds no claim. \
+                     With one, all visitors have pages of their own: cache-key {{host}}{{uri}}{{{kind}.sub}}"
+                );
                 self.notes.push(Problem::new(at, text, Fix::Nothing));
             }
         }
@@ -2167,7 +2204,12 @@ impl Loader {
             }
             "token" if is_off => settings.token = None,
             "token" => settings.token = self.token(line).map(Arc::new).or(settings.token.take()),
-            "login" if is_off => settings.login = None,
+            "login" if is_off => (settings.login, settings.sign_in) = (None, None),
+            "login" if is_sign_in(line) => {
+                if let Some(sign_in) = self.sign_in(line) {
+                    (settings.login, settings.sign_in) = (None, Some(Arc::new(sign_in)));
+                }
+            }
             "login" => match first {
                 Some(file) => {
                     let at = words.iter().skip(1).take(2).position(|word| word.text == "for").map(|at| at + 1);
@@ -2180,6 +2222,7 @@ impl Loader {
                     let title = words.get(1).filter(|_| at != Some(1));
                     let realm = title.map_or_else(|| Text::fixed("Login"), |word| self.text(word));
                     settings.login = Some(Login { realm, file: PathBuf::from(&file.text), names });
+                    settings.sign_in = None;
                 }
                 None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
             },
@@ -2983,6 +3026,109 @@ impl Loader {
         }
     }
 
+    /// Reads which provider asks the visitor, and what it has to say.
+    fn sign_in(&mut self, line: &Line) -> Option<SignIn> {
+        /// What each line of the block says, and how it is right.
+        const RIGHT: [(&str, &str, &str); 7] = [
+            ("client", "gives one name, the client ID from the provider", "client my-shop"),
+            ("secret", "names the file with the secret of the client", "secret file /etc/jetgate/shop.secret"),
+            ("scope", "says what the provider is asked for beside openid", "scope email profile"),
+            ("for", "names a claim, and the values that are good", "for groups staff admin"),
+            ("keep", "says how long a session holds", "keep 12h"),
+            ("back", "names the path to which the provider sends the visitor back", "back /.jetgate/login"),
+            ("key", "names the file with the key that several servers share", "key file /etc/jetgate/session.key"),
+        ];
+        let [issuer] = &line.words[2..] else {
+            return self.needs(line, line.words.get(3), "the address of one provider after \"with\"");
+        };
+        self.is_provider(issuer);
+        let (mut client, mut secret, mut key, mut needs) = (None, None, None, Vec::new());
+        let (mut scopes, mut keep) = (vec!["openid".to_owned()], Duration::from_secs(12 * 60 * 60));
+        let mut back = "/.jetgate/login".to_owned();
+        for own in line.block.iter().flatten() {
+            match (own.name(), &own.words[1..]) {
+                ("client", [word]) if client.is_none() => client = Some(word.text.clone()),
+                ("secret", [kind, path]) if kind.text == "file" => secret = Some(PathBuf::from(&path.text)),
+                ("key", [kind, path]) if kind.text == "file" => key = Some(PathBuf::from(&path.text)),
+                // The message shows the line above: messages go to the journal, and the secret would go with them.
+                (name, [kind, ..]) if (name.contains("secret") || name == "key") && kind.text != "file" => {
+                    let (what, right) =
+                        if name == "key" { ("key of the sessions", RIGHT[6].2) } else { ("secret of the client", RIGHT[1].2) };
+                    let text = format!("the {what} stands in this block, and a configuration is read by many");
+                    self.wrong(line.at(), text, Fix::Do(format!("Save it in a file of its own, and write: {right}")));
+                }
+                // All of them may also stand in one text.
+                ("scope", words @ [_, ..]) => {
+                    for scope in words.iter().flat_map(|word| word.text.split_whitespace()) {
+                        if scopes.iter().all(|known| known != scope) {
+                            scopes.push(scope.to_owned());
+                        }
+                    }
+                }
+                ("for", [claim, values @ ..]) if !values.is_empty() && !claim.text.contains('{') => {
+                    needs.push((claim.text.clone(), values.iter().map(|word| word.text.clone()).collect()));
+                }
+                ("keep", [word]) if time(&word.text).is_some_and(|time| time.is_zero()) => {
+                    self.wrong(word.at, "a session that ends at once would let nobody in", Fix::Here("12h".to_owned()));
+                }
+                ("keep", [word]) if time(&word.text).is_some() => keep = time(&word.text).unwrap_or(keep),
+                ("back", [path]) if path.text.starts_with('/') && !path.text.contains(['?', '#', '{']) => back.clone_from(&path.text),
+                ("back", [path]) => {
+                    let after =
+                        path.text.split_once("://").map_or(&*path.text, |(_, rest)| rest.split_once('/').map_or("", |(_, path)| path));
+                    let after = after.trim_start_matches('/').split(['?', '#', '{']).next().filter(|after| !after.is_empty());
+                    let text = "the way back is a path of this website: it begins with \"/\" and has no query";
+                    self.wrong(path.at, text, Fix::Here(format!("/{}", after.unwrap_or(".jetgate/login"))));
+                }
+                (name, _) => {
+                    let known = RIGHT.iter().find(|(known, ..)| *known == name);
+                    let near = nearest(name, RIGHT.iter().map(|(known, ..)| *known));
+                    let right = known.or_else(|| RIGHT.iter().find(|(known, ..)| near == Some(known)));
+                    let all = "this block says how visitors log in, with client, secret, scope, for, keep, back and key";
+                    let out = "Take this line out. What holds for the website stands outside of this block.";
+                    let text = known.map_or_else(|| all.to_owned(), |(_, says, _)| format!("\"{name}\" {says}"));
+                    let fix = right.map_or_else(|| Fix::Do(out.to_owned()), |(.., right)| Fix::Line((*right).to_owned()));
+                    self.wrong(own.at(), text, fix);
+                }
+            }
+        }
+        let Some(client) = client else {
+            // A line that says it wrongly has its message already.
+            if line.block.iter().flatten().all(|own| own.name() != "client") {
+                let fix = match line.block {
+                    Some(_) => Fix::Add("to its block".to_owned(), format!("    {}", RIGHT[0].2)),
+                    None => Fix::Line(format!("{} {{\n    {}\n}}", as_written(&line.words, false), RIGHT[0].2)),
+                };
+                self.wrong(line.at(), "this login needs the client ID that the provider has given to this website", fix);
+            }
+            return None;
+        };
+        Some(SignIn { at: line.at(), issuer: issuer.text.clone(), client, secret, scopes, needs, keep, back, key })
+    }
+
+    /// Looks whether this can be the address of a provider.
+    fn is_provider(&mut self, issuer: &Word) {
+        let text = &*issuer.text;
+        let front = text.split_once("/.well-known/").map(|(front, _)| front);
+        let (scheme, rest) = front.unwrap_or(text).split_once("://").unwrap_or(("", front.unwrap_or(text)));
+        let says = match (is_safe(text), front) {
+            (true, None) => return,
+            (true, Some(front)) => {
+                let end = &text[front.len()..];
+                self.wrong(
+                    issuer.at,
+                    format!("the file about a provider is found by itself, so \"{end}\" is left out"),
+                    Fix::Here(front.to_owned()),
+                );
+                return;
+            }
+            (false, _) if scheme == "http" => "a provider is asked only over https, because anybody on the way could answer in its place",
+            (false, _) => "a provider is named by its address, with https:// and the name of its host",
+        };
+        let safe = Some(format!("https://{rest}")).filter(|safe| is_safe(safe) && rest.contains('.'));
+        self.wrong(issuer.at, says, Fix::Here(safe.unwrap_or_else(|| "https://accounts.example.com".to_owned())));
+    }
+
     /// Whether keys can come from this issuer, and from the address of its key set, if the block names one.
     fn is_issuer(&mut self, issuer: &Word, set: Option<&Word>) -> bool {
         let before = self.problems.len();
@@ -3417,6 +3563,17 @@ fn statuses_of_grpc(text: &str) -> Option<(u16, u16)> {
     let (first, last) = text.split_once('-').unwrap_or((text, text));
     let read = |text: &str| text.parse().ok().filter(|number| (1..=16).contains(number));
     Some((read(first)?, read(last)?)).filter(|(first, last)| first <= last)
+}
+
+/// Whether a provider asks for the login. A file with the name "with" stands in quotation marks.
+fn is_sign_in(line: &Line) -> bool {
+    line.words.get(1).is_some_and(|word| word.text == "with" && !word.quoted)
+}
+
+/// Whether only this machine itself can mean this name.
+fn is_this_machine(name: &str) -> bool {
+    let is_loopback = |name: &str| name.trim_start_matches('[').trim_end_matches(']').parse().is_ok_and(|ip: IpAddr| ip.is_loopback());
+    name == "localhost" || name.ends_with(".localhost") || is_loopback(name)
 }
 
 /// Whether this can be the name of a header.
@@ -3932,6 +4089,119 @@ mod tests {
             let Answer::App(app) = &config.sites[0].area.answer else { panic!("{address}") };
             assert!(app.is_grpc() && app.tls == tls, "{address}");
             assert!(matches!(config.groups[0].members[0].address, Address::Ip(_, own) if own == port), "{address}");
+        }
+    }
+
+    #[test]
+    fn a_login_with_a_provider_needs_only_the_client() {
+        let config = good("example.com {\n  login with https://accounts.example.com { client my-shop }\n  app :3000\n}");
+        let own = config.sites[0].area.settings.sign_in.clone().unwrap();
+        let usual = SignIn {
+            at: own.at,
+            issuer: "https://accounts.example.com".to_owned(),
+            client: "my-shop".to_owned(),
+            secret: None,
+            scopes: vec!["openid".to_owned()],
+            needs: Vec::new(),
+            keep: Duration::from_secs(12 * 60 * 60),
+            back: "/.jetgate/login".to_owned(),
+            key: None,
+        };
+        assert_eq!(*own, usual);
+    }
+
+    #[test]
+    fn a_login_with_a_provider_keeps_what_its_block_says() {
+        let config = good(
+            "example.com {
+                login with http://localhost:8080/realms/shop/ {
+                    client my-shop
+                    secret file shop.secret
+                    scope email openid
+                    scope \"profile email\"
+                    for groups staff admin
+                    for email_verified true
+                    keep 1h30m
+                    back /welcome
+                    key file /etc/jetgate/session.key
+                }
+                app :3000
+                app-header remote-user {login.email}
+            }",
+        );
+        let own = config.sites[0].area.settings.sign_in.clone().unwrap();
+        assert_eq!((&*own.issuer, &*own.back), ("http://localhost:8080/realms/shop/", "/welcome"));
+        assert_eq!(
+            (own.secret.as_deref(), own.key.as_deref()),
+            (Some(Path::new("shop.secret")), Some(Path::new("/etc/jetgate/session.key")))
+        );
+        assert_eq!(own.scopes, ["openid", "email", "profile"]);
+        let need = |claim: &str, values: &[&str]| (claim.to_owned(), values.iter().map(|value| (*value).to_owned()).collect::<Vec<_>>());
+        assert_eq!(own.needs, [need("groups", &["staff", "admin"]), need("email_verified", &["true"])]);
+        assert_eq!(own.keep, Duration::from_secs(90 * 60));
+        let email = Text::from(Value::Login("email".to_owned()));
+        assert!(config.sites[0].area.settings.app_headers.iter().any(|(_, text)| text.as_ref() == Some(&email)));
+    }
+
+    #[test]
+    fn of_two_logins_the_inner_one_counts() {
+        let config = good(
+            "a.example.com {
+                login with https://accounts.example.com { client all }
+                app :3000
+                /shop/* login with https://accounts.example.com { client shop }
+                /staff/* login /etc/jetgate/users
+                /public/* login off
+            }
+            b.example.com {
+                login /etc/jetgate/users
+                app :3000
+                /shop/* login with https://accounts.example.com { client shop }
+                /file/* login \"with\"
+                /public/* login off
+            }",
+        );
+        for (site, path, file, client) in [
+            (0, "/", None, Some("all")),
+            (0, "/shop/a", None, Some("shop")),
+            (0, "/staff/a", Some("/etc/jetgate/users"), None),
+            (0, "/public/a", None, None),
+            (1, "/", Some("/etc/jetgate/users"), None),
+            (1, "/shop/a", None, Some("shop")),
+            (1, "/file/a", Some("with"), None),
+            (1, "/public/a", None, None),
+        ] {
+            let settings = &config.sites[site].find(path.as_bytes()).settings;
+            assert_eq!(settings.login.as_ref().map(|login| &*login.file), file.map(Path::new), "{site} {path}");
+            assert_eq!(settings.sign_in.as_ref().map(|sign_in| &*sign_in.client), client, "{site} {path}");
+        }
+    }
+
+    #[test]
+    fn a_session_does_not_travel_in_the_open() {
+        let site = |head: &str, line: &str| {
+            read(&format!("{head} {{\n  {line}\n  login with https://accounts.example.com {{ client my-shop }}\n  app :3000\n}}"))
+        };
+        for head in ["http://example.com", "example.com:80", "http://192.0.2.1", ":8080"] {
+            assert!(site(head, "").is_err_and(|text| text.contains("in the open")), "{head}");
+        }
+        for head in ["example.com", "http://example.com, https://example.com", "localhost", "http://127.0.0.1:81", "http://a.localhost:81"]
+        {
+            assert!(site(head, "").is_ok(), "{head}");
+        }
+        // Another server has the TLS.
+        for (head, line) in [("example.com", "listen 127.0.0.1:81"), ("http://example.com", "trust 10.0.0.1")] {
+            assert!(site(head, line).is_ok(), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_page_behind_a_login_with_a_provider_is_kept_only_with_a_claim_in_the_key() {
+        for (key, is_kept) in [("", false), ("cache-key {host}{uri}{token.sub}", false), ("cache-key {host}{uri}{login.sub}", true)] {
+            let login = "login with https://accounts.example.com { client my-shop }";
+            let (config, notes) = read(&format!("example.com {{\n  {login}\n  app :3000\n  cache 1m\n  {key}\n}}")).unwrap();
+            assert_eq!(config.sites[0].area.settings.cache.store.is_some(), is_kept, "{key}");
+            assert_eq!(notes.len(), usize::from(!is_kept), "{key}");
         }
     }
 }

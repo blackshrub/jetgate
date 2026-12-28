@@ -118,8 +118,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "login",
         Anywhere,
-        "login /etc/jetgate/users\nlogin /etc/jetgate/users \"Members only\"\nlogin /etc/jetgate/users for alice bob\nlogin off",
-        "Asks for a name and a password. After \"for\" stand the only names that get in.",
+        "login /etc/jetgate/users\nlogin /etc/jetgate/users \"Members only\"\nlogin /etc/jetgate/users for alice bob\nlogin with https://accounts.example.com { client my-shop; secret file /etc/jetgate/shop.secret; for groups staff admin }\nlogin off",
+        "Asks for a name and a password. After \"for\" stand the only names that get in. Or lets a provider ask, over OpenID Connect. Its block has client, secret, scope, for, keep, back and key.",
     ),
     (
         "token",

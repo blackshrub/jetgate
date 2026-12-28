@@ -3,9 +3,11 @@ use crate::{
     certificates::{Running, roots, state},
     clock, say,
     setup::Live,
+    signin,
 };
+use ::signin::Provider;
 use certificates::{Client, Control, entry, write};
-use config::model::{Token, TokenKeys};
+use config::model::{SignIn, Token, TokenKeys};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -37,6 +39,10 @@ pub struct Source {
     talk: Mutex<(Issuer, String)>,
     /// The workers need these two, so nobody holds them for longer than it takes to put something in or to take it out.
     keys: RwLock<Option<Arc<Keys>>>,
+    issuer: String,
+    /// The address where the issuer describes itself. `None` when the configuration names that of its keys.
+    description: Option<String>,
+    provider: RwLock<Option<Result<Arc<Provider>, String>>>,
     missing: Mutex<Missing>,
     /// Makes short names of long ones.
     names: RandomState,
@@ -55,18 +61,34 @@ struct Missing {
 }
 
 /// The issuers of these tokens. What is known about one from before stays known.
-pub fn of<'a>(tokens: impl Iterator<Item = &'a Token>, before: Option<&Issuers>) -> Issuers {
-    let places = tokens.filter_map(|token| match &token.keys {
-        TokenKeys::Issuer(place) => Some(place),
+pub fn of<'a>(
+    tokens: impl Iterator<Item = &'a Token>,
+    sign_ins: impl Iterator<Item = &'a Arc<SignIn>>,
+    before: Option<&Issuers>,
+) -> Issuers {
+    let tokens = tokens.filter_map(|token| match &token.keys {
+        TokenKeys::Issuer(place) => Some(place.clone()),
         TokenKeys::File(_) => None,
     });
-    let known = |place| before.and_then(|before| before.get(place)).cloned();
-    places.map(|place| (place.clone(), known(place).unwrap_or_else(|| Arc::new(Source::new(place))))).collect()
+    let known = |place: &Place| before.and_then(|before| before.get(place)).cloned();
+    let source = |place: Place| (known(&place).unwrap_or_else(|| Arc::new(Source::new(&place))), place);
+    tokens.chain(sign_ins.map(|rule| place(rule))).map(source).map(|(source, place)| (place, source)).collect()
+}
+
+/// Where the provider of a login says what it can do and which keys it has.
+pub fn place(rule: &SignIn) -> Place {
+    // Some write their own name with a slash at the end.
+    Place {
+        address: rule.issuer.clone(),
+        names: ["", "/"].map(|end| rule.issuer.trim_end_matches('/').to_owned() + end).into(),
+        keys: None,
+    }
 }
 
 /// Has a thread look after the keys of all issuers. Those from before a restart are in use at once. The thread from `before` ends first.
 pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
     before.iter().for_each(Running::stop);
+    signin::unlock(&live.sign_ins);
     let sources: Vec<_> = live.issuers.values().cloned().collect();
     if sources.is_empty() {
         return None;
@@ -106,6 +128,10 @@ impl Source {
             file: entry(&place.names, &place.address, place.keys.as_deref()) + ".json",
             talk: Mutex::new((Issuer::new(place.clone()), String::new())),
             keys: RwLock::default(),
+            issuer: place.address.clone(),
+            // It is the first thing that is asked for.
+            description: place.keys.is_none().then(|| Issuer::new(place.clone()).question().1),
+            provider: RwLock::default(),
             missing: Mutex::default(),
             names: RandomState::new(),
         }
@@ -175,6 +201,10 @@ impl Source {
             issuer.answer(now, &Answer { status, max_age, body: &body })?;
             Ok(body)
         });
+        if self.description.as_ref() == Some(&address) {
+            let about = set.as_ref().map_err(String::clone);
+            self.describe(about.and_then(|about| Provider::read(&self.issuer, about)));
+        }
         let trouble = match set {
             Ok(_) if is_same(before.as_ref(), issuer.keys()) => return,
             Ok(set) => {
@@ -219,6 +249,19 @@ impl Source {
             return Ok(());
         }
         write(&folder, &[(&self.file, String::from_utf8_lossy(set).into_owned())])
+    }
+
+    /// What the issuer says about its login, or why that is not enough. `None` until it has answered.
+    pub fn provider(&self) -> Option<Result<Arc<Provider>, String>> {
+        self.provider.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Keeps what a login needs. Trouble does not replace what was good.
+    fn describe(&self, found: Result<Provider, String>) {
+        let mut provider = self.provider.write().unwrap_or_else(PoisonError::into_inner);
+        if found.is_ok() || !matches!(*provider, Some(Ok(_))) {
+            *provider = Some(found.map(Arc::new));
+        }
     }
 }
 

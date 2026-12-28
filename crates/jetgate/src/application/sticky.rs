@@ -5,7 +5,7 @@ use crate::{
     certificates, clock,
     http::{Names, Response},
     known::Known,
-    say,
+    say, signin,
 };
 use aws_lc_rs::{hmac, rand};
 use config::model::App;
@@ -137,7 +137,7 @@ pub fn cookies_for(known: &Known, app: &App, replaced: &Names) -> Option<Vec<u8>
     known.cookie(name)?;
     let is_ours = |pair: &&[u8]| pair.strip_prefix(name.as_bytes()).is_some_and(|rest| rest.starts_with(b"="));
     let pairs = known.header(b"cookie").flat_map(|line| line.split(|&c| c == b';')).map(<[u8]>::trim_ascii);
-    let others: Vec<&[u8]> = pairs.filter(|pair| !pair.is_empty() && !is_ours(pair)).collect();
+    let others: Vec<&[u8]> = pairs.filter(|pair| !pair.is_empty() && !is_ours(pair) && !signin::is_own(pair)).collect();
     Some(others.join(&b"; "[..]))
 }
 

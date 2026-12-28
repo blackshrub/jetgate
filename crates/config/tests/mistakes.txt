@@ -1977,3 +1977,106 @@ jetgate.conf:5:48: nothing may follow "own.key" here
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a login with a provider
+example.com {
+    app :3000
+    login with https://accounts.example.com { scope email }
+    /a/* login with http://accounts.example.com { client my-shop }
+    /b/* login with https://accounts.example.com/.well-known/openid-configuration { client my-shop }
+    /c/* login with accounts.example.com
+    /d/* login with https://accounts.example.com {
+        client my-shop
+        secret 9f2b51c07e
+    }
+    /e/* login with https://accounts.example.com {
+        client my-shop
+        scopes email
+        redirect /welcome
+        for groups
+        back https://example.com/welcome?from=login
+        keep 0
+    }
+    /f/* login with { client my-shop }
+    /g/* login /etc/jetgate/users { client my-shop }
+}
+http://old.example.com {
+    app :3000
+    login with https://accounts.example.com { client my-shop }
+}
+---
+jetgate.conf:3:5: this login needs the client ID that the provider has given to this website
+  3 |     login with https://accounts.example.com { scope email }
+    |     ^^^^^
+  Add this to its block:
+    |         client my-shop
+  1 more like this: jetgate.conf:6
+
+jetgate.conf:4:21: a provider is asked only over https, because anybody on the way could answer in its place
+  4 |     /a/* login with http://accounts.example.com { client my-shop }
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     /a/* login with https://accounts.example.com { client my-shop }
+
+jetgate.conf:5:21: the file about a provider is found by itself, so "/.well-known/openid-configuration" is left out
+  5 |     /b/* login with https://accounts.example.com/.well-known/openid-configuration { client my-shop }
+    |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     /b/* login with https://accounts.example.com { client my-shop }
+
+jetgate.conf:6:21: a provider is named by its address, with https:// and the name of its host
+  6 |     /c/* login with accounts.example.com
+    |                     ^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+    |     /c/* login with https://accounts.example.com
+
+jetgate.conf:7:10: the secret of the client stands in this block, and a configuration is read by many
+  7 |     /d/* login with https://accounts.example.com {
+    |          ^^^^^
+  Save it in a file of its own, and write: secret file /etc/jetgate/shop.secret
+
+jetgate.conf:13:9: this block says how visitors log in, with client, secret, scope, for, keep, back and key
+  13 |         scopes email
+     |         ^^^^^^
+  Write this instead:
+     |         scope email profile
+  1 more like this: jetgate.conf:14
+
+jetgate.conf:15:9: "for" names a claim, and the values that are good
+  15 |         for groups
+     |         ^^^
+  Write this instead:
+     |         for groups staff admin
+
+jetgate.conf:16:14: the way back is a path of this website: it begins with "/" and has no query
+  16 |         back https://example.com/welcome?from=login
+     |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  Write this instead:
+     |         back /welcome
+
+jetgate.conf:17:14: a session that ends at once would let nobody in
+  17 |         keep 0
+     |              ^
+  Write this instead:
+     |         keep 12h
+
+jetgate.conf:19:10: "login" needs the address of one provider after "with"
+  19 |     /f/* login with { client my-shop }
+     |          ^^^^^
+  Write this instead:
+     |     login with https://accounts.example.com {
+
+jetgate.conf:20:10: "login" has no block of its own, so nobody would read what stands in it
+  20 |     /g/* login /etc/jetgate/users { client my-shop }
+     |          ^^^^^
+  Write this instead:
+     |     /g/* {
+     |         login /etc/jetgate/users
+
+jetgate.conf:24:5: the session would travel in the open, because this website has only plain http
+  24 |     login with https://accounts.example.com { client my-shop }
+     |     ^^^^^
+  Write its name without "http://", or name its certificate with "certificate". If a server in front of this one has the TLS, name that server with "trust".
+
+14 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
