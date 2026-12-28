@@ -188,8 +188,13 @@ impl Pair {
 
     /// Brings the client a datagram of the server.
     fn deliver(&mut self, datagram: BytesMut) {
-        match self.client.handle(self.now, server_address(), None, None, datagram, &mut Vec::new()) {
+        let mut reset = Vec::new();
+        match self.client.handle(self.now, server_address(), None, None, datagram, &mut reset) {
             Some(DatagramEvent::ConnectionEvent(_, event)) => self.quic.handle_event(event),
+            // The client has ended its connection, and the network lost what says so. This tells the server (RFC 9000, section 10.3).
+            Some(DatagramEvent::Response(_)) if self.quic.is_drained() => {
+                self.server.receive(self.now, client_address(), None, None, BytesMut::from(&reset[..]), &mut self.app);
+            }
             other => assert!(other.is_none()),
         }
     }
