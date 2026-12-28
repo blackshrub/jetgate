@@ -4438,7 +4438,29 @@ impl Loader {
         let (is_not, sign) = sign.strip_prefix('!').filter(|sign| !sign.is_empty()).map_or((false, sign), |sign| (true, sign));
         let test = match (sign, rest.get(1)) {
             ("", _) => Test::Holds(value),
-            ("is" | "=", Some(_)) => Test::Is(value, rest[1..].iter().map(|other| self.asked(line, other)).collect()),
+            ("is" | "=", Some(_)) => {
+                let (mut nets, mut others) = (Vec::new(), Vec::new());
+                for word in &rest[1..] {
+                    let is_text = is_of_nginx || word.quoted || word.text.contains('{');
+                    match net(&word.text).filter(|_| value.is_address() || word.text.contains('/')) {
+                        _ if is_text => others.push(self.asked(line, word)),
+                        Some(net) => nets.push(net),
+                        None if !value.is_address() => others.push(self.asked(line, word)),
+                        None if word.text == "private" => nets.extend(PRIVATE.iter().filter_map(|text| net(text))),
+                        None => {
+                            let text = format!("{} is neither an address nor a network, so this would never be met", word.text);
+                            let fix = format!("Compare it with those: {} is 192.0.2.7 10.0.0.0/8 private", first.text);
+                            self.wrong(word.at, text, Fix::Do(fix));
+                            return None;
+                        }
+                    }
+                }
+                match (nets.is_empty(), others.is_empty()) {
+                    (true, _) => Test::Is(value, others),
+                    (_, true) => Test::Within(value, nets),
+                    _ => Test::Any(vec![Test::Within(value.clone(), nets), Test::Is(value, others)]),
+                }
+            }
             ("~" | "~*", Some(pattern)) => {
                 let advice = "Write several patterns as one, with | between them, and put quotes around a pattern with spaces.";
                 if !self.is_last(pattern, rest.get(2), advice) {

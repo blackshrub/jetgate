@@ -293,6 +293,12 @@ impl Text {
     pub fn values(&self) -> impl Iterator<Item = &Value> {
         self.0.iter().filter_map(|piece| if let Piece::Value(value) = piece { Some(value) } else { None })
     }
+
+    /// Whether it is an address and nothing else.
+    pub fn is_address(&self) -> bool {
+        use Value::{Client, FrontAddress, FrontClient, Peer, ServerAddress};
+        matches!(self.0[..], [Piece::Value(Client | Peer | ServerAddress | FrontAddress | FrontClient)])
+    }
 }
 
 impl From<Value> for Text {

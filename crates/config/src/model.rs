@@ -703,6 +703,8 @@ pub enum Test {
     Holds(Text),
     /// Is one of these.
     Is(Text, Vec<Text>),
+    /// Is an address in one of these networks.
+    Within(Text, Vec<Net>),
     Matches(Text, Pattern),
     /// The same, but what the groups of another pattern have found stays.
     Fits(Text, Pattern),
@@ -718,7 +720,7 @@ impl Test {
     /// Everything that it looks at.
     pub fn texts(&self) -> Vec<&Text> {
         match self {
-            Self::Holds(text) | Self::Matches(text, _) | Self::Fits(text, _) | Self::Exists(text, _) => vec![text],
+            Self::Holds(text) | Self::Within(text, _) | Self::Matches(text, _) | Self::Fits(text, _) | Self::Exists(text, _) => vec![text],
             Self::Is(one, others) => std::iter::once(one).chain(others).collect(),
             Self::Not(test) => test.texts(),
             Self::All(tests) | Self::Any(tests) => tests.iter().flat_map(Self::texts).collect(),
@@ -763,7 +765,7 @@ impl Test {
     pub fn is_always_the_same(&self) -> bool {
         let is_fixed = |text: &Text| text.as_fixed().is_some();
         match self {
-            Self::Holds(text) | Self::Matches(text, _) | Self::Fits(text, _) => is_fixed(text),
+            Self::Holds(text) | Self::Within(text, _) | Self::Matches(text, _) | Self::Fits(text, _) => is_fixed(text),
             Self::Is(one, others) => is_fixed(one) && others.iter().all(is_fixed),
             Self::Exists(..) => false,
             Self::Not(test) => test.is_always_the_same(),

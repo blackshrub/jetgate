@@ -2725,6 +2725,33 @@ jetgate.conf:9:12: only "if" and a condition may follow "else"
 6 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== an address that is compared with something else
+example.org {
+  listen 80
+  respond 200
+  if {client} is localhost { respond 403 }
+  if {client} is 10.0.0.0/40 { respond 403 }
+  if {peer} is not all { respond 403 }
+}
+---
+jetgate.conf:4:18: localhost is neither an address nor a network, so this would never be met
+  4 |   if {client} is localhost { respond 403 }
+    |                  ^^^^^^^^^
+  Compare it with those: {client} is 192.0.2.7 10.0.0.0/8 private
+
+jetgate.conf:5:18: 10.0.0.0/40 is neither an address nor a network, so this would never be met
+  5 |   if {client} is 10.0.0.0/40 { respond 403 }
+    |                  ^^^^^^^^^^^
+  Compare it with those: {client} is 192.0.2.7 10.0.0.0/8 private
+
+jetgate.conf:6:20: all is neither an address nor a network, so this would never be met
+  6 |   if {peer} is not all { respond 403 }
+    |                    ^^^
+  Compare it with those: {peer} is 192.0.2.7 10.0.0.0/8 private
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === more conditions than a block can have
 example.com {
     files /var/www

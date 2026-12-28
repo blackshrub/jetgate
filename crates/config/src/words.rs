@@ -330,7 +330,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "if",
         Inside,
-        "if {method} is POST { respond 405 }\nif {host} is a.example.com and {scheme} is http { header X-Old 1 }",
+        "if {method} is POST { respond 405 }\nif {host} is a.example.com and {scheme} is http { header X-Old 1 }\n\
+         if {path} ~ ^/staff/ and {client} is not 10.0.0.0/8 private { respond 403 }",
         "Does this only for some requests.",
     ),
     (

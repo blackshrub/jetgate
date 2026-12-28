@@ -155,6 +155,7 @@ example.com {
 | --- | --- |
 | `{query.page}` | The value is neither empty nor `0` |
 | `{method} is GET POST` | The value equals one of these words, with the same capital letters. With `is not` it equals none of them |
+| `{client} is 10.0.0.0/8 private` | The address lies in one of these networks. The word `private` stands for private networks |
 | `{path} ~ ^/shop/` | The value matches the pattern. `~*` ignores capital letters, `!~` and `!~*` mean the opposite |
 | `file /var/www/closed.html` | The file exists. `folder` asks for a folder, `program` for a file that can be run, and `exists` for any of them |
 | `not {cookie.session}` | The condition behind `not` is not met |

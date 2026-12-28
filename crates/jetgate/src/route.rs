@@ -273,6 +273,7 @@ pub fn holds(known: &mut Known, test: &Test) -> bool {
             let one = known.filled(one);
             others.iter().any(|other| one == known.filled(other))
         }
+        Test::Within(text, nets) => known.ip(text).is_some_and(|ip| nets.iter().any(|net| net.holds(ip))),
         Test::Matches(text, pattern) => {
             let (value, is_path) = (known.filled(text), known.is_path(text));
             known.fits(pattern, &value, is_path)

@@ -86,6 +86,32 @@ fn one_of_several_conditions_is_enough() {
 }
 
 #[test]
+fn an_address_can_be_in_a_network() {
+    let lines = "respond 200 {client}\ntrust 127.0.0.0/8 from X-Forwarded-For\n\
+                 if {client} is 192.0.2.0/24 2001:db8::/32 198.51.100.7 { header X-In 1 }\n\
+                 if {client} is not private and {peer} is private { header X-Outside 1 }\n\
+                 if {header.x-own} is 10.0.0.0/8 here { header X-Own 1 }";
+    let server = Server::answering(lines, None);
+    for (client, is_in, is_outside) in [
+        ("192.0.2.7", true, true),
+        ("192.0.3.7", false, true),
+        ("198.51.100.7", true, true),
+        ("198.51.100.70", false, true),
+        ("2001:DB8:0::5", true, true),
+        ("2001:db9::5", false, true),
+        ("10.1.2.3", false, false),
+        ("::1", false, false),
+    ] {
+        let answer = ask(&server, "/", &format!("X-Forwarded-For: {client}\r\n"));
+        let is_there = |name: &str| !all(&answer, name).is_empty();
+        assert_eq!([is_there("x-in"), is_there("x-outside")], [is_in, is_outside], "{client}");
+    }
+    for (own, wanted) in [("10.200.0.1", true), ("11.0.0.1", false), ("here", true), ("10.0.0.0/8", false), ("", false)] {
+        assert_eq!(!all(&ask(&server, "/", &format!("X-Own: {own}\r\n")), "x-own").is_empty(), wanted, "{own}");
+    }
+}
+
+#[test]
 fn a_limit_in_several_cases_is_one_limit() {
     let lines = "respond 200 ok\nlimit 3/h per client burst 2\nif {query.a} { header X-A 1 }\nif {query.b} {\nheader X-B 1\n}\n\
                  /b/* {\nlimit none\nif {query.few} {\nlimit 3/h per client burst 1\nif {query.a} { header X-In 1 }\n}\n}";
