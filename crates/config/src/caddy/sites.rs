@@ -13,14 +13,12 @@ use std::{
 mod answers;
 mod fields;
 mod options;
+mod paths;
 mod proxy;
 mod smaller;
 
 /// Directives that are not read yet, and a line of ours that does the same.
 pub const LATER: &[(&[&str], &str)] = &[
-    (&["php_fastcgi"], "php /run/php/php-fpm.sock"),
-    (&["try_files"], "try {path} {path}/ /index.html"),
-    (&["rewrite", "uri"], "rewrite ^/old/(.*)$ /new/{1}"),
     (&["handle_errors", "intercept"], "errors 404 /404.html"),
     (&["basic_auth", "basicauth"], "login /etc/jetgate/users"),
     (&["forward_auth"], "ask 127.0.0.1:9091/verify { pass Remote-User }"),
@@ -53,6 +51,10 @@ const DONE: &[&str] = &[
     "log",
     "log_skip",
     "skip_log",
+    "try_files",
+    "rewrite",
+    "uri",
+    "php_fastcgi",
 ];
 
 /// Settings that change nothing for visitors.

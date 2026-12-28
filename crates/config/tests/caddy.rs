@@ -659,3 +659,132 @@ fn requests_stay_out_of_the_logs() {
         ["log off", "respond 200 OK", "/a {", "respond 200 A", "}"]
     );
 }
+
+#[test]
+fn files_that_are_looked_for() {
+    let text = "example.com {\n root * /var/www/app\n try_files {path} /index.html\n file_server\n}\n";
+    assert_eq!(
+        sites("single-page", text),
+        r"example.com {
+    try {path} /index.html
+    files /var/www/app
+    index index.html index.txt
+}"
+    );
+}
+
+#[test]
+fn files_in_blocks() {
+    let text = "example.com {\n root * /var/www\n handle_path /app/* {\n  try_files {path} /index.html\n  file_server\n }\n handle /static/* {\n  file_server\n }\n handle {\n  try_files {path} {path}.html\n  file_server\n }\n}\n";
+    assert_eq!(
+        sites("try-in-blocks", text),
+        r"example.com {
+    try {path} {path}.html {path}/ 404
+    files /var/www
+    index index.html index.txt
+
+    /static/* {
+        try {path} {path}/ 404
+        files /var/www/static
+        index index.html index.txt
+    }
+
+    /app/* {
+        try {path} /app/index.html
+        files /var/www
+        index index.html index.txt
+    }
+}"
+    );
+}
+
+#[test]
+fn php_for_a_whole_site() {
+    let text = "example.com {\n root * /var/www/wordpress\n encode\n php_fastcgi unix//run/php/php-fpm.sock\n file_server\n}\n";
+    assert_eq!(
+        sites("wordpress", text),
+        r"example.com {
+    compress zstd gzip
+    files /var/www/wordpress
+    php /run/php/php-fpm.sock
+}"
+    );
+    let text =
+        "example.com {\n root * /var/www\n header /media/* X-Kind media\n php_fastcgi 127.0.0.1:9000 {\n  root /app\n }\n file_server\n}\n";
+    assert_eq!(
+        sites("php-below-a-path", text),
+        r"example.com {
+    files /var/www
+
+    php 127.0.0.1:9000 {
+        root /app
+    }
+
+    /media/* {
+        header X-Kind media
+        files /var/www/media
+
+        php 127.0.0.1:9000 {
+            root /app/media
+        }
+    }
+}"
+    );
+}
+
+#[test]
+fn php_next_to_files() {
+    let text = "example.com {\n root * /var/www\n handle_path /blog/* {\n  root * /var/www/blog\n  php_fastcgi localhost:9000 10.0.0.5:9000 {\n   root /app/public\n   env APP_ENV production\n  }\n  file_server\n }\n file_server\n}\n";
+    assert_eq!(
+        sites("php-next-to-files", text),
+        r"example.com {
+    files /var/www
+    index index.html index.txt
+
+    *.php {
+        respond 404
+    }
+
+    /blog/* {
+        files /var/www/blog
+        try {path} {path}/ /blog/index.php{?query}
+
+        php localhost:9000, 10.0.0.5:9000 {
+            root /app/public
+            param APP_ENV production
+        }
+    }
+}"
+    );
+}
+
+#[test]
+fn other_paths() {
+    let text = "example.com {\n root * /var/www\n rewrite /old /new\n rewrite /docs/* /docs/index.html\n handle /api/* {\n  uri strip_prefix /api\n  reverse_proxy app:3000\n }\n file_server\n}\n";
+    assert_eq!(
+        sites("other-paths", text),
+        r"example.com {
+    files /var/www
+    index index.html index.txt
+
+    /docs/* {
+        rewrite ^ /docs/index.html
+    }
+
+    /docs/index.html {
+        files /var/www/docs
+        index index.html index.txt
+    }
+
+    /old {
+        rewrite ^ /new
+    }
+
+    /api/* {
+        app app:3000/
+        app-header X-Forwarded-For {client}
+        timeout answer 1h
+    }
+}"
+    );
+}

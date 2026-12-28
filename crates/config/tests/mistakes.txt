@@ -2553,3 +2553,161 @@ Notes:
   Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
   Caddyfile:17: Caddy takes /health in large and small letters, and jetgate only as it is written here
 
+=== Caddy: files that it looks for, and other paths
+example.com {
+    root * /var/www
+    header /old X-Old 1
+    rewrite /old /new
+    rewrite /v1/* /v2{uri}
+    rewrite /a /b /c
+    uri query -token
+    uri path_regexp /+ /
+    handle /shop/* {
+        rewrite /shop/old /shop/new
+        uri strip_prefix /sho
+        try_files
+        reverse_proxy shop:3000
+    }
+    handle /news/* {
+        try_files {path} /index.html {
+            policy most_recently_modified
+        }
+        reverse_proxy news:3000
+    }
+    handle /app/* {
+        try_files {path} /index.php?{query}&p={path}
+        file_server
+    }
+    file_server
+}
+---
+Caddyfile:4:5: jetgate changes the path first, and then only the lines for /new count
+  4 |     rewrite /old /new
+    |     ^^^^^^^
+  Write the other lines for /new as well, or send visitors on: redir /old /new
+
+Caddyfile:5:19: jetgate reads "rewrite" with a fixed path, and not /v2{uri}
+  5 |     rewrite /v1/* /v2{uri}
+    |                   ^^^^^^^^
+  Write the whole path, such as /new. jetgate has a line for the rest: rewrite ^/old/(.*)$ /new/{1}
+
+Caddyfile:6:5: "rewrite" needs one path to go to
+  6 |     rewrite /a /b /c
+    |     ^^^^^^^
+  Write rewrite /old /new
+
+Caddyfile:7:5: jetgate does not change the query of a request
+  7 |     uri query -token
+    |     ^^^
+  Take the line out if the application does without it
+
+Caddyfile:8:5: jetgate does not change a part of a path with "uri"
+  8 |     uri path_regexp /+ /
+    |     ^^^
+  jetgate has a line for that: rewrite ^/old/(.*)$ /new/{1}
+
+Caddyfile:10:9: jetgate does not read "rewrite" inside another block
+  10 |         rewrite /shop/old /shop/new
+     |         ^^^^^^^
+  Move it out of that block, with the whole path in front of it: rewrite /old/* /new
+
+Caddyfile:11:9: jetgate leaves out the start of a path for a whole block, and here it is not the path of the block
+  11 |         uri strip_prefix /sho
+     |         ^^^
+  Write handle_path /api/* { reverse_proxy app:3000 }, which leaves out /api
+
+Caddyfile:12:9: "try_files" needs the files to look for
+  12 |         try_files
+     |         ^^^^^^^^^
+  Write try_files {path} /index.html
+
+Caddyfile:16:9: "try_files" looks for files here, and an application answers these paths
+  16 |         try_files {path} /index.html {
+     |         ^^^^^^^^^
+  Give each a block of its own: handle /api/* { reverse_proxy app:3000 } and handle { file_server }, with this line in the second
+
+Caddyfile:17:13: jetgate does not read "policy" of "try_files"
+  17 |             policy most_recently_modified
+     |             ^^^^^^
+  Take it out if the site can do without it, or write the site in the language of jetgate
+
+Caddyfile:22:26: "try_files" writes a new query here, and jetgate goes on with the one of the request
+  22 |         try_files {path} /index.php?{query}&p={path}
+     |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  Write /index.php without a query. PHP finds the path in REQUEST_URI
+
+11 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check Caddyfile
+
+Notes:
+  Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
+  Caddyfile:25: Caddy takes /old in large and small letters, and jetgate only as it is written here
+
+=== Caddy: PHP for some of the paths
+example.com {
+    root * /var/www
+    php_fastcgi /blog* 127.0.0.1:9000 {
+        index off
+        split .php .php5
+        lb_policy random
+    }
+    php_fastcgi /api/* 127.0.0.1:9001
+    php_fastcgi /shop/*
+    file_server
+}
+---
+Caddyfile:3:5: jetgate runs PHP below a folder, and /blog* also takes paths such as /blogs
+  3 |     php_fastcgi /blog* 127.0.0.1:9000 {
+    |     ^^^^^^^^^^^
+  Write /blog/* here, and redir /blog /blog/ for the folder itself
+
+Caddyfile:4:9: jetgate does not read "index" of "php_fastcgi"
+  4 |         index off
+    |         ^^^^^
+  Take it out if the site can do without it, or write the site in the language of jetgate
+
+Caddyfile:5:9: jetgate does not read "split" of "php_fastcgi"
+  5 |         split .php .php5
+    |         ^^^^^
+  Take it out if the site can do without it, or write the site in the language of jetgate
+
+Caddyfile:6:9: jetgate does not read "lb_policy" of "php_fastcgi"
+  6 |         lb_policy random
+    |         ^^^^^^^^^
+  Take it out if the site can do without it, or write the site in the language of jetgate
+
+Caddyfile:8:5: "php_fastcgi" gives what is not there to /index.php, and that path is not below /api/
+  8 |     php_fastcgi /api/* 127.0.0.1:9001
+    |     ^^^^^^^^^^^
+  Write php_fastcgi without a path, give PHP a site of its own, or a folder of its own with handle_path
+
+Caddyfile:9:5: "php_fastcgi" needs the address of PHP-FPM
+  9 |     php_fastcgi /shop/*
+    |     ^^^^^^^^^^^
+  Write php_fastcgi unix//run/php/php-fpm.sock, or php_fastcgi 127.0.0.1:9000
+
+6 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check Caddyfile
+
+Notes:
+  Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
+  Caddyfile:3: scripts outside of "php_fastcgi" get status 404, and Caddy sends their text
+  Caddyfile:3: Caddy takes /blog in large and small letters, and jetgate only as it is written here
+
+=== Caddy: PHP without a folder
+example.com {
+    php_fastcgi 127.0.0.1:9000
+}
+---
+Caddyfile:2:5: "php_fastcgi" has no folder with the scripts
+  2 |     php_fastcgi 127.0.0.1:9000
+    |     ^^^^^^^^^^^
+  Write root * /var/www in the line above
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check Caddyfile
+
+Notes:
+  Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
+  Caddyfile:2: jetgate also sends the files next to the scripts, and Caddy does so only with "file_server"
+

@@ -5,6 +5,7 @@ use super::{
     fields::{self, Change},
     has_placeholder,
     options::begin_anew,
+    paths::{Php, SCRIPT, strips, usual_try},
     proxy::App,
     smaller::WHOLE,
 };
@@ -24,6 +25,9 @@ const ORDER: &[&str] = &[
     "log_skip",
     "header",
     "redir",
+    "rewrite",
+    "uri",
+    "try_files",
     "request_header",
     "handle",
     "route",
@@ -31,6 +35,7 @@ const ORDER: &[&str] = &[
     "error",
     "respond",
     "reverse_proxy",
+    "php_fastcgi",
     "file_server",
 ];
 
@@ -60,6 +65,8 @@ enum Does {
     Root(Word),
     Answer(usize),
     Change(usize),
+    /// A change of the path, and the path from then on.
+    Path(usize, String),
     /// The lines of a block, and the start of the path that they do not see.
     Block(Vec<Route>, String),
 }
@@ -68,6 +75,7 @@ enum Answer {
     Respond(Line),
     Files { index: Line, root: Option<Word>, lists: bool },
     App(App),
+    Php(Php),
 }
 
 /// Some paths of a site: exactly one, or all that begin and end in the same way.
@@ -89,6 +97,9 @@ struct Found {
     cut: usize,
     /// A "handle_path" that fits and does not answer.
     open: Option<At>,
+    /// "php_fastcgi" answers, and leaves what is no script to the "file_server" behind it.
+    is_php: bool,
+    files: Option<usize>,
 }
 
 /// All parts of a site that may have an answer of their own.
@@ -127,6 +138,7 @@ impl Answer {
         match self {
             Self::Respond(line) | Self::Files { index: line, .. } => line.at(),
             Self::App(app) => app.at(),
+            Self::Php(php) => php.line.at(),
         }
     }
 
@@ -154,9 +166,13 @@ impl Found {
 }
 
 impl Parts {
-    fn new(routes: &[Route], answers: &[Answer]) -> Self {
+    /// `closed` is the answer for a script that would go out as a text.
+    fn new(routes: &[Route], answers: &[Answer], closed: Option<usize>) -> Self {
         let mut parts = Self { paths: vec![("/".to_owned(), false)], ends: Vec::new(), found: Vec::new() };
         parts.collect(routes);
+        if closed.is_some() && !parts.ends.iter().any(|end| end.eq_ignore_ascii_case(".php")) {
+            parts.ends.push(".php".to_owned());
+        }
         parts.ends.sort_by_key(|end| Reverse(end.len()));
         for (path, is_exact) in &parts.paths {
             let ends = std::iter::once("").chain(parts.ends.iter().map(|end| &**end));
@@ -164,8 +180,11 @@ impl Parts {
                 let mut found = Found::default();
                 find(routes, Part { path, is_exact: *is_exact, end }, &mut found);
                 match found.answer.map(|number| &answers[number]) {
+                    Some(Answer::Files { .. }) if closed.is_some() && finishes(if *is_exact { path.as_str() } else { end }, ".php") => {
+                        (found.answer, found.root) = (closed, None);
+                    }
                     Some(Answer::Files { root: Some(own), .. }) => found.root = Some(own.clone()),
-                    Some(Answer::Files { .. }) => {}
+                    Some(Answer::Files { .. } | Answer::Php(_)) => {}
                     _ => found.root = None,
                 }
                 found
@@ -193,8 +212,10 @@ impl Parts {
                     self.paths.push(path);
                 }
             }
-            if let Does::Block(inner, _) = &route.does {
-                self.collect(inner);
+            match &route.does {
+                Does::Block(inner, _) => self.collect(inner),
+                Does::Path(_, to) if !self.paths.contains(&(to.clone(), true)) => self.paths.push((to.clone(), true)),
+                _ => {}
             }
         }
     }
@@ -232,16 +253,31 @@ fn finishes(path: &str, end: &str) -> bool {
 }
 
 /// Goes through the lines as Caddy does it. Of "root" and "handle" only the first one that fits counts.
-fn find(routes: &[Route], part: Part<'_>, found: &mut Found) {
+fn find<'p>(routes: &'p [Route], mut part: Part<'p>, found: &mut Found) {
     let mut had = HashSet::new();
-    for route in routes.iter().filter(|route| route.fits.is_empty() || route.fits.iter().any(|fit| part.fits(fit))) {
-        if matches!(route.name, "root" | "handle") && !had.insert(route.name) {
+    for route in routes {
+        let is_fit = route.fits.is_empty() || route.fits.iter().any(|fit| part.fits(fit));
+        if !is_fit || (found.is_php && route.name != "file_server") {
+            continue;
+        }
+        if matches!(route.name, "root" | "handle" | "rewrite") && !had.insert(route.name) {
             continue;
         }
         match &route.does {
             Does::Root(folder) => found.root = Some(folder.clone()),
-            Does::Answer(number) => found.answer = Some(*number),
+            Does::Answer(number) if found.is_php => found.files = Some(*number),
+            Does::Answer(number) => {
+                found.answer = Some(*number);
+                found.is_php = route.name == "php_fastcgi";
+            }
             Does::Change(number) => found.changes.push(*number),
+            Does::Path(number, to) => {
+                // A path that stays what it is needs no line, and would come here again and again.
+                if !part.is_exact || part.path != to {
+                    found.changes.push(*number);
+                }
+                part = Part { path: to, is_exact: true, end: "" };
+            }
             Does::Block(inner, cut) => {
                 found.cut = cut.len();
                 find(inner, part, found);
@@ -251,10 +287,41 @@ fn find(routes: &[Route], part: Part<'_>, found: &mut Found) {
                 }
             }
         }
-        if found.answer.is_some() {
+        if found.answer.is_some() && !(found.is_php && found.files.is_none()) {
             return;
         }
     }
+}
+
+/// Whether the path changes on the way to the answer.
+fn is_moved(changes: &[Change], found: &Found) -> bool {
+    found.changes.iter().any(|&number| changes[number].lines.iter().any(|line| line.name() == "rewrite"))
+}
+
+/// The part of a folder that a block stands for.
+fn below(rest: &str, is_exact: bool) -> &str {
+    if is_exact { &rest[..rest.rfind('/').unwrap_or(0)] } else { rest.trim_end_matches('/') }
+}
+
+/// The lines for the folder of an answer. They come from its "index", or from "php", which has an index of its own.
+fn folder(answers: &[Answer], found: &Found, block: Option<(&String, bool)>, from: &Line, lists: bool) -> Vec<Line> {
+    let Some(root) = &found.root else { return Vec::new() };
+    let own = |text: String| word(&from.words[0], text);
+    let (rest, is_exact) = block.map_or(("", false), |(path, is_exact)| (&path[found.cut..], is_exact));
+    // Caddy shows the folder itself here. The links in its page need the slash.
+    if let (Some((path, _)), "", 1..) = (block, rest, found.cut) {
+        return vec![make(from, "redirect", vec![own("308".to_owned()), own(format!("{path}/"))])];
+    }
+    // Our folder is the one for the path of the block, and Caddy names the one for the whole site.
+    let below = below(rest, is_exact);
+    let folder = if below.is_empty() { root.text.clone() } else { format!("{}{below}", root.text.trim_end_matches('/')) };
+    let mut lines = vec![make(from, "files", vec![word(root, folder)])];
+    lines.extend(Some(from).filter(|line| line.name() == "index").cloned());
+    // A block has the lines of those around it, so it says when it is different.
+    if lists || answers.iter().any(|answer| matches!(answer, Answer::Files { lists: true, .. })) {
+        lines.push(make(from, "list", vec![own(if lists { "on" } else { "off" }.to_owned())]));
+    }
+    lines
 }
 
 /// Whether Caddy looks at a line before another one.
@@ -290,25 +357,33 @@ impl Sites<'_> {
         let (mut answers, mut changes) = (Vec::new(), Vec::new());
         let mut routes = self.routes(lines, &Named::new(), None, &mut answers, &mut changes);
         sort(&mut routes);
-        let mut parts = Parts::new(&routes, &answers);
+        let has_php = answers.iter().any(|answer| matches!(answer, Answer::Php(_)));
+        let closed = has_php.then_some(answers.len());
+        answers.extend(closed.map(|_| Answer::Respond(Line::new(site.at(), ["respond", "404"]))));
+        let mut parts = Parts::new(&routes, &answers, closed);
         let found = || parts.found.iter().flatten();
         for (number, answer) in answers.iter().enumerate() {
-            if !found().any(|found| found.answer == Some(number)) {
+            if Some(number) != closed && !found().any(|found| [found.answer, found.files].contains(&Some(number))) {
                 let text = "nobody gets to this line, because the lines before it answer every request";
                 self.said.notes.push(Problem::note(answer.at(), text));
             }
         }
+        self.check_paths(&routes, &parts, &answers, &changes, closed);
         if let Some(at) = found().find_map(|found| found.open) {
             let fix =
                 "Write a line that answers into the block, such as respond 404. jetgate does not go on behind it with the shorter path";
             self.wrong(at, "the lines in this \"handle_path\" do not answer every request", fix);
         }
-        let is_bare = |answer: &&Answer| matches!(answer, Answer::Files { .. });
+        let is_bare = |answer: &&Answer| matches!(answer, Answer::Files { .. } | Answer::Php(_));
         let bare = found().filter(|found| found.root.is_none()).filter_map(|found| Some(&answers[found.answer?])).find(is_bare);
         if let Some(files) = bare
             && self.said.problems.len() == before
         {
-            self.wrong(files.at(), "\"file_server\" has no folder to send files from", "Write root * /var/www in the line above");
+            let text = match files {
+                Answer::Php(_) => "\"php_fastcgi\" has no folder with the scripts",
+                _ => "\"file_server\" has no folder to send files from",
+            };
+            self.wrong(files.at(), text, "Write root * /var/www in the line above");
         }
         let empty: Vec<_> = parts.found.iter_mut().flatten().filter(|found| found.answer.is_none()).collect();
         if !empty.is_empty() && self.said.problems.len() == before {
@@ -336,17 +411,20 @@ impl Sites<'_> {
         for path in std::iter::once(0).chain(open) {
             let (text, is_exact) = &parts.paths[path];
             // Our folder ends with a slash, so in a block for `/img*` it does not fit. A pattern gets the whole path.
-            let is_files = parts.found[path][0].answer.is_some_and(|number| matches!(answers[number], Answer::Files { .. }));
-            let is_loose = is_files && !is_exact && !text.ends_with('/');
+            let here = &parts.found[path][0];
+            let is_files = here.answer.is_some_and(|number| matches!(answers[number], Answer::Files { .. } | Answer::Php(_)));
+            let is_loose = is_files && !is_exact && !text.ends_with('/') && !is_moved(&changes, here);
             let own = (path > 0).then_some((text, *is_exact));
             let mut block = if is_loose { Vec::new() } else { self.lines(&answers, &changes, &parts.found[path][0], own) };
             if path > 0 {
                 begin_anew(out.iter(), &mut block);
+                usual_try(out.iter(), &mut block);
             }
             let mut add = |words: &[&str], found: &Found| {
                 let mut inner = self.lines(&answers, &changes, found, None);
                 if !inner.is_empty() {
                     begin_anew(out.iter().chain(&block), &mut inner);
+                    usual_try(out.iter().chain(&block), &mut inner);
                     block.push(Line::new(from(found), words.iter().copied()).with_block(inner));
                 }
             };
@@ -375,11 +453,77 @@ impl Sites<'_> {
         out.append(&mut blocks);
     }
 
+    /// What is not the same as in Caddy where paths change and scripts run.
+    fn check_paths(&mut self, routes: &[Route], parts: &Parts, answers: &[Answer], changes: &[Change], closed: Option<usize>) {
+        let found = || parts.found.iter().flatten();
+        let is_app = |found: &&Found| found.answer.is_some_and(|number| matches!(answers[number], Answer::App(_)));
+        let mut told = HashSet::new();
+        for line in found().filter(is_app).flat_map(|found| &found.changes).filter(|&change| told.insert(change)) {
+            let Some(line) = changes[*line].lines.first().filter(|line| line.name() == "try") else { continue };
+            let text = "\"try_files\" looks for files here, and an application answers these paths";
+            let fix = "Give each a block of its own: handle /api/* { reverse_proxy app:3000 } and handle { file_server }, with this line in the second";
+            self.wrong(line.at(), text, fix);
+        }
+        for route in routes {
+            let Does::Path(number, to) = &route.does else { continue };
+            let Some(new) = parts.paths.iter().position(|(path, is_exact)| *is_exact && path == to) else { continue };
+            let (new, is_for_all) = (&parts.found[new][0], parts.found[0][0].changes.contains(number));
+            let is_same = |found: &Found| {
+                let mut old = found.clone();
+                old.changes.retain(|change| change != number);
+                old.is_like(new) || !(is_for_all || found.changes.contains(number))
+            };
+            if !found().all(is_same) {
+                let text = format!("jetgate changes the path first, and then only the lines for {to} count");
+                self.wrong(route.at, text, format!("Write the other lines for {to} as well, or send visitors on: redir /old {to}"));
+            }
+        }
+        for (path, (text, is_exact)) in parts.paths.iter().enumerate().skip(1) {
+            let here = &parts.found[path][0];
+            let Some(Answer::Php(php)) = here.answer.map(|number| &answers[number]) else { continue };
+            if *is_exact || here.cut > 0 || !parts.is_new(path) || is_moved(changes, here) {
+                continue;
+            }
+            let mut front = Found::default();
+            find(routes, Part { path: SCRIPT, is_exact: true, end: "" }, &mut front);
+            // The script for all that is not there has the lines of its own path.
+            (front.cut, front.changes) = (here.cut, here.changes.clone());
+            if !text.ends_with('/') {
+                let text = text.as_str();
+                let what = format!("jetgate runs PHP below a folder, and {text}* also takes paths such as {text}s");
+                self.wrong(php.line.at(), what, format!("Write {text}/* here, and redir {text} {text}/ for the folder itself"));
+            } else if !front.is_like(here) {
+                let what = format!("\"php_fastcgi\" gives what is not there to {SCRIPT}, and that path is not below {text}");
+                let fix = "Write php_fastcgi without a path, give PHP a site of its own, or a folder of its own with handle_path";
+                self.wrong(php.line.at(), what, fix);
+            }
+        }
+        let Some(php) = answers.iter().find(|answer| matches!(answer, Answer::Php(_))).map(Answer::at) else { return };
+        if found().any(|found| found.is_php && found.cut > 0) {
+            self.note(php, "PHP gets the whole path in SCRIPT_NAME, and Caddy leaves out the start of it in \"handle_path\"");
+        }
+        if found().any(|found| found.answer == closed) {
+            self.note(php, "scripts outside of \"php_fastcgi\" get status 404, and Caddy sends their text");
+        }
+        if found().any(|found| found.is_php && found.files.is_none()) {
+            self.note(php, "jetgate also sends the files next to the scripts, and Caddy does so only with \"file_server\"");
+        }
+    }
+
     /// The lines for an answer, and before them those that change something on the way to it.
     fn lines(&mut self, answers: &[Answer], changes: &[Change], found: &Found, block: Option<(&String, bool)>) -> Vec<Line> {
+        let mut before = fields::lines(changes, &found.changes);
+        // The block of the new path has all the other lines.
+        if is_moved(changes, found) {
+            before.retain(|line| line.name() == "rewrite");
+            return before;
+        }
         let mut lines = self.own_lines(answers, found, block);
         if !lines.is_empty() {
-            lines.splice(0..0, fields::lines(changes, &found.changes));
+            // The first "try" finds something, and Caddy stays with that in the next one.
+            let mut is_first = lines.iter().any(|line| line.name() == "files");
+            lines.splice(0..0, before);
+            lines.retain(|line| line.name() != "try" || std::mem::take(&mut is_first));
         }
         lines
     }
@@ -388,7 +532,7 @@ impl Sites<'_> {
     fn own_lines(&mut self, answers: &[Answer], found: &Found, block: Option<(&String, bool)>) -> Vec<Line> {
         let Some(answer) = found.answer.map(|number| &answers[number]) else { return Vec::new() };
         // The path of the block as the lines of Caddy see it.
-        let (rest, is_exact) = block.map_or(("", false), |(path, is_exact)| (&path[found.cut..], is_exact));
+        let rest = block.map_or("", |(path, _)| &path[found.cut..]);
         match answer {
             Answer::Respond(line) => vec![line.clone()],
             _ if found.cut > 0 && block.is_none() => {
@@ -400,20 +544,13 @@ impl Sites<'_> {
                 let by = (found.cut > 0).then_some(if rest.is_empty() { "/" } else { rest });
                 app.lines(by, answers.iter().any(|answer| matches!(answer, Answer::App(app) if app.host.is_some())))
             }
-            Answer::Files { index, lists, .. } => {
-                let Some(root) = &found.root else { return Vec::new() };
-                let own = |text: String| word(&index.words[0], text);
-                // Caddy shows the folder itself here. The links in its page need the slash.
-                if let (Some((path, _)), "", 1..) = (block, rest, found.cut) {
-                    return vec![make(index, "redirect", vec![own("308".to_owned()), own(format!("{path}/"))])];
-                }
-                // Our folder is the one for the path of the block, and Caddy names the one for the whole site.
-                let below = if is_exact { &rest[..rest.rfind('/').unwrap_or(0)] } else { rest.trim_end_matches('/') };
-                let folder = if below.is_empty() { root.text.clone() } else { format!("{}{below}", root.text.trim_end_matches('/')) };
-                let mut lines = vec![make(index, "files", vec![word(root, folder)]), index.clone()];
-                // A block has the lines of those around it, so it says when it is different.
-                if *lists || answers.iter().any(|answer| matches!(answer, Answer::Files { lists: true, .. })) {
-                    lines.push(make(index, "list", vec![own(if *lists { "on" } else { "off" }.to_owned())]));
+            Answer::Files { index, lists, .. } => folder(answers, found, block, index, *lists),
+            Answer::Php(php) => {
+                let mut lines = folder(answers, found, block, &php.line, false);
+                // The other line that comes alone is the redirect to the folder.
+                if lines.first().is_some_and(|line| line.name() == "files") {
+                    let (path, is_exact) = block.map_or(("", false), |(path, is_exact)| (path.as_str(), is_exact));
+                    lines.extend(php.lines(&path[..found.cut], below(&path[found.cut..], is_exact)));
                 }
                 lines
             }
@@ -445,8 +582,8 @@ impl Sites<'_> {
                 self.unknown(line, cut.is_some());
                 continue;
             };
-            // The only word of "root" is the folder, although it begins with a slash.
-            let is_folder = name == "root" && line.words.len() == 2;
+            // The only word of "root" is the folder, although it begins with a slash, and "try_files" has no matcher.
+            let is_folder = name == "try_files" || (matches!(name, "root" | "rewrite") && line.words.len() == 2);
             let front = if is_folder { Some((Vec::new(), &line.words[1..])) } else { self.front(line, &named) };
             let Some((fits, words)) = front else { continue };
             let written = fits.iter().map(Fit::written).collect();
@@ -456,11 +593,20 @@ impl Sites<'_> {
                 "respond" => self.respond(line, words).map(Answer::Respond),
                 "file_server" => self.files(line, words),
                 "reverse_proxy" => self.proxy(line, words).map(Answer::App),
+                "php_fastcgi" => self.php(line, words, cut.unwrap_or_default()).map(Answer::Php),
                 _ => None,
             };
             let change = match place {
                 "header" | "request_header" => Some(self.fields(line, words, cut.is_some_and(|cut| !cut.is_empty()))),
                 "log_skip" => self.log_skip(line, cut.is_some()),
+                "try_files" => {
+                    let own = self.tries(line, words, cut.unwrap_or_default());
+                    own.map(|own| Change { lines: vec![own], is_late: false })
+                }
+                "uri" => {
+                    self.uri(line, words);
+                    None
+                }
                 _ => None,
             };
             let does = match (place, words) {
@@ -472,6 +618,10 @@ impl Sites<'_> {
                     changes.extend(change);
                     Some(Does::Change(changes.len() - 1))
                 }
+                ("rewrite", _) => self.rewrite(line, words, cut.is_some()).map(|(own, to)| {
+                    changes.push(Change { lines: vec![own], is_late: false });
+                    Does::Path(changes.len() - 1, to)
+                }),
                 ("root", [folder]) => Some(Does::Root(self.path(folder))),
                 ("root", _) => {
                     self.wrong(line.at(), "\"root\" needs one folder", "Write root * /var/www");
@@ -507,7 +657,10 @@ impl Sites<'_> {
             self.wrong(line.at(), format!("\"{name}\" needs {what} and a block"), format!("Write {name} /api/* {{ respond 404 }}"));
             return None;
         };
-        if name == "handle_path" {
+        let start = line.words.get(1).map_or("", |path| path.text.trim_end_matches('*').trim_end_matches('/'));
+        let strip = (name == "handle" && has_path).then(|| strips(block, start)).flatten();
+        let block: Vec<_> = block.iter().enumerate().filter(|(number, _)| Some(*number) != strip).map(|(_, line)| line.clone()).collect();
+        if name == "handle_path" || strip.is_some() {
             *fits = match fits.pop()? {
                 Fit::Start(start) if !start.is_empty() && !start.ends_with('/') => {
                     self.note(
@@ -529,7 +682,7 @@ impl Sites<'_> {
                 }
             };
         }
-        let mut inner = self.routes(block, named, Some(&cut), answers, changes);
+        let mut inner = self.routes(&block, named, Some(&cut), answers, changes);
         if name != "route" {
             sort(&mut inner);
         }

@@ -120,7 +120,8 @@ fn own_name(name: &str) -> Option<String> {
 
 /// Takes back what the lines around a block say. They hold in it as well, and Caddy gives an application only its own.
 pub(super) fn begin_anew<'a>(around: impl Iterator<Item = &'a Line>, block: &mut Vec<Line>) {
-    let Some(at) = block.first().map(Line::at) else { return };
+    // The lines of the new path count behind a "rewrite".
+    let Some(at) = block.first().filter(|line| line.name() != "rewrite").map(Line::at) else { return };
     let around: Vec<_> = around.collect();
     let starts = |line: &Line, words: &[&str]| {
         line.words.len() >= words.len() && line.words.iter().zip(words).all(|(word, text)| word.text == *text)
