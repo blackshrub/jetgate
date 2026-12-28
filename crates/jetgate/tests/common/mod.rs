@@ -97,7 +97,9 @@ pub fn content(head: &str, from: &mut impl BufRead) -> std::io::Result<Vec<u8>> 
     } else if small.contains("\r\ntransfer-encoding: chunked\r\n") {
         loop {
             let mut line = String::new();
-            from.read_line(&mut line)?;
+            if from.read_line(&mut line)? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
             let length = usize::from_str_radix(line.trim_end(), 16).unwrap_or_else(|_| panic!("{line:?} is no length"));
             let mut chunk = vec![0; length + 2];
             from.read_exact(&mut chunk)?;

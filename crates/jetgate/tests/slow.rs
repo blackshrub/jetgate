@@ -4,10 +4,13 @@ mod common;
 use common::{authority::*, forms::open, origin::*, *};
 use rustls::{ClientConnection, StreamOwned};
 use std::{
+    ffi::CString,
     fs,
     io::{BufRead, BufReader, Read, Write},
+    mem::MaybeUninit,
     net::{TcpListener, TcpStream},
-    os::unix::fs::PermissionsExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    path::Path,
     sync::mpsc,
     thread,
     time::Duration,
@@ -392,6 +395,18 @@ fn an_answer_may_come_before_a_body_from_a_file_has_left() {
     drop(done);
 }
 
+/// Whether the server may put files on this disk. The last tenth of it belongs to others.
+fn has_room(folder: &Path) -> bool {
+    let folder = CString::new(folder.as_os_str().as_bytes()).unwrap();
+    let mut about = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the path ends with a zero, and the kernel fills in the rest if it returns 0.
+    let about = unsafe {
+        assert_eq!(libc::statvfs(folder.as_ptr(), about.as_mut_ptr()), 0);
+        about.assume_init()
+    };
+    about.f_bavail > about.f_blocks / 10
+}
+
 #[test]
 fn files_have_no_names_and_are_gone_with_their_visitors() {
     let (origin, notes) = large_answers();
@@ -413,6 +428,11 @@ fn files_have_no_names_and_are_gone_with_their_visitors() {
         all.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok()).filter(|path| path.starts_with(&folder)).count()
     };
     let stream = visitor(&server, "/chunks", "");
+    if !has_room(&folder) {
+        assert!(server.logged("less than a tenth of the disk is free. Applications wait instead."));
+        assert_eq!(open(), 0);
+        return;
+    }
     notes.wait("/chunks is done");
     assert_eq!(open(), 1);
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "only the file that was there");

@@ -420,6 +420,18 @@ fn tokens(v: &[u8]) -> impl Iterator<Item = &[u8]> {
     v.split(|&c| c == b',').map(|t| t.trim_ascii()).filter(|t| !t.is_empty())
 }
 
+/// What `Connection` cannot take away. Without the first one the body would be read as the start of the next request, which is somebody
+/// else's.
+const NEEDED: [&[u8]; 2] = [b"content-length", b"host"];
+/// So many further headers may end here. Nobody names more than two or three.
+const MOST_NOMINATED: u8 = 10;
+
+/// Whether `Connection` says that this header ends here.
+fn is_nominated(name: &[u8], headers: &[Field]) -> bool {
+    let mut connection = headers.iter().filter(|h| is(h.0, b"connection"));
+    connection.any(|h| tokens(h.1).any(|t| t.eq_ignore_ascii_case(name)))
+}
+
 /// Whether a header says something about the connection, so it ends here.
 pub fn hop_by_hop(name: &[u8]) -> bool {
     mark(name) & OWN_MARKS != 0 && OWN[2..].iter().any(|own| own.eq_ignore_ascii_case(name))
@@ -457,6 +469,7 @@ struct Lines<'a> {
     /// The name that is asked for, as it came.
     host: &'a [u8],
     length: Option<u64>,
+    lengths: usize,
     chunked: bool,
     close: bool,
     keep: bool,
@@ -465,8 +478,8 @@ struct Lines<'a> {
     /// `Connection` asks for another protocol, and `Upgrade` names it.
     wants_upgrade: bool,
     upgrade: Option<&'a [u8]>,
-    /// `Connection` names further headers that end here.
-    nominated: bool,
+    /// How many further headers `Connection` names, which end here too.
+    nominated: u8,
 }
 
 impl<'a> Lines<'a> {
@@ -528,7 +541,7 @@ impl<'a> Lines<'a> {
                 if self.length.is_some_and(|old| old != length) {
                     return None;
                 }
-                self.length = Some(length);
+                (self.lengths, self.length) = (self.lengths + 1, Some(length));
                 return Some(());
             }
             6 if is(name, b"expect") => self.expects |= value.eq_ignore_ascii_case(b"100-continue"),
@@ -544,8 +557,10 @@ impl<'a> Lines<'a> {
                             self.keep = true;
                         } else if t.eq_ignore_ascii_case(b"upgrade") {
                             self.wants_upgrade = true;
+                        } else if self.nominated == MOST_NOMINATED || NEEDED.iter().any(|name| t.eq_ignore_ascii_case(name)) {
+                            return None;
                         } else {
-                            self.nominated = true;
+                            self.nominated += 1;
                         }
                     }
                 }
@@ -566,7 +581,7 @@ impl<'a> Lines<'a> {
 
     /// Writes the headers that are for the other side too, without the odd ones here and some whose names have these marks.
     fn write(&self, headers: &[Field], odd: u128, marks: u64, is_out: impl Fn(&[u8], &[u8]) -> bool, out: &mut Vec<u8>) {
-        if !self.unusual && !self.nominated {
+        if !self.unusual && self.nominated == 0 {
             let mut ends = self.ends | odd;
             if marks & self.names != 0 {
                 ends |= headers.iter().enumerate().fold(0, |ends, (n, (name, value))| ends | u128::from(is_out(name, value)) << n);
@@ -582,12 +597,9 @@ impl<'a> Lines<'a> {
             }
             return out.extend_from_slice(&self.raw[from..]);
         }
-        let is_nominated = |name: &[u8]| {
-            let mut connection = headers.iter().filter(|h| is(h.0, b"connection"));
-            connection.any(|h| tokens(h.1).any(|t| t.eq_ignore_ascii_case(name)))
-        };
         for (n, (name, value)) in headers.iter().enumerate() {
-            if odd >> n & 1 == 0 && !hop_by_hop(name) && !is_out(name, value) && !(self.nominated && is_nominated(name)) {
+            let is_over = |name| hop_by_hop(name) || self.nominated > 0 && is_nominated(name, headers);
+            if odd >> n & 1 == 0 && !is_over(name) && !is_out(name, value) {
                 write_field(name, value, out);
             }
         }
@@ -612,6 +624,7 @@ pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>>
         // The firewall does not look behind a #.
         || !target.iter().fold(true, |are_fine, &c| are_fine & (c > 0x20) & (c < 0x7f) & (c != b'#'))
         || lines.hosts > 1
+        || lines.lengths > 1
         || (http11 && lines.hosts == 0)
     {
         return Head::Bad;
@@ -721,17 +734,22 @@ impl Request<'_> {
         self.lines.names
     }
 
-    /// Writes the head as it came, with the empty line at its end, and notes where its lines are.
+    /// Writes the head as it came, with the empty line at its end, and notes where its lines are. What `Connection` names is left out:
+    /// the application does not get it, so nothing here may count on it, such as the form of a page in the cache.
     pub fn copy(&self, out: &mut Vec<u8>, places: &mut Places) {
         out.clear();
         [self.method, b" ", self.target, b" ", self.version, b"\r\n"].iter().for_each(|part| out.extend_from_slice(part));
-        places.count = self.headers.len();
-        if self.lines.unusual {
-            for ((name, value), at) in self.headers.iter().zip(&mut places.at) {
-                *at = out.len() as u16;
-                write_field(name, value, out);
+        if self.lines.unusual || self.lines.nominated > 0 {
+            places.count = 0;
+            for (name, value) in self.headers {
+                if self.lines.nominated == 0 || !is_nominated(name, self.headers) {
+                    places.at[places.count] = out.len() as u16;
+                    places.count += 1;
+                    write_field(name, value, out);
+                }
             }
         } else {
+            places.count = self.headers.len();
             let from = out.len().wrapping_sub(self.lines.raw.as_ptr() as usize);
             for ((name, _), at) in self.headers.iter().zip(&mut places.at) {
                 *at = from.wrapping_add(name.as_ptr() as usize) as u16;
@@ -750,6 +768,11 @@ impl Request<'_> {
         if odd != 0 && underscores {
             let stays = |n: &usize| odd >> n & 1 != 0 && with_hyphens(self.headers[*n].0, without).is_none();
             odd = (0..self.headers.len()).filter(stays).fold(0, |all, n| all | 1 << n);
+        }
+        if self.body != Body::NONE {
+            // A number with zeros in front is not the same for everybody. The application gets the length without them.
+            let has_zeros = |(name, value): &Field| is(name, b"content-length") && value.len() > 1 && value.starts_with(b"0");
+            odd = self.headers.iter().enumerate().fold(odd, |odd, (n, header)| odd | u128::from(has_zeros(header)) << n);
         }
         let start = out.len();
         self.lines.write(self.headers, odd, without.marks, |name, _| without.has(name), out);
@@ -974,6 +997,23 @@ mod tests {
     fn strips_hop_by_hop_and_nominated_headers() {
         let out = req("GET /a?b=1 HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, X-Secret\r\nX-Secret: 1\r\nAccept: */*\r\n\r\n");
         assert_eq!(out.unwrap(), "GET /a?b=1 HTTP/1.1\r\nHost: x\r\nAccept: */*\r\n\r\n");
+        // Nobody takes away what says where the request ends and for whom it is, or names more than anybody needs.
+        let names = |names: &str| req(&format!("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: {names}\r\n\r\n"));
+        assert!(names("close, X-A").is_some() && names(&"a,".repeat(10)).is_some());
+        for wrong in ["Content-Length", "close,CONTENT-length", "host", "X-A , Host,", &"a,".repeat(11)] {
+            assert_eq!(names(wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_copy_has_only_what_goes_on() {
+        let whole = "GET / HTTP/1.1\r\nHost: x\r\nA: 1\r\nConnection: a, b\r\nC: 2\r\nB: 3\r\na: 4\r\nD: 5\r\n\r\n";
+        let (mut out, mut places, mut fields) = (Vec::new(), Places::nothing(0), Fields::new());
+        let Head::Ok(r) = request(whole.as_bytes(), &mut fields) else { panic!("{whole}") };
+        r.copy(&mut out, &mut places);
+        assert_eq!(out, b"GET / HTTP/1.1\r\nHost: x\r\nConnection: a, b\r\nC: 2\r\nD: 5\r\n\r\n");
+        let lines: Vec<_> = places.lines(&out).collect();
+        assert_eq!(lines, [&b"Host: x"[..], b"Connection: a, b", b"C: 2", b"D: 5"]);
     }
 
     #[test]

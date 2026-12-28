@@ -173,8 +173,9 @@ fn heads_follow_the_rules() {
         "GET /head HTTP/1.1\r\nHost: example.org\r\nAccept: a/b\r\n\
         X-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: example.org\r\n\r\n"
     );
-    let two_lengths = "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n";
-    assert_eq!(parts(&server.send(&request("/smuggled", two_lengths))).0, 400);
+    for lengths in ["Content-Length: 3\r\nTransfer-Encoding: chunked\r\n", "Content-Length: 3\r\nContent-Length: 3\r\n"] {
+        assert_eq!(parts(&server.send(&request("/smuggled", lengths))).0, 400);
+    }
     let (endless, longest) = (format!("GET /long HTTP/1.1\r\nX: {}", "x".repeat(32 << 10)), format!("GET /long{}", "x".repeat(32 << 10)));
     assert_eq!(parts(&server.send(&endless[..32 << 10])).0, 431);
     assert_eq!(parts(&server.send(&longest[..32 << 10])).0, 414);
@@ -351,6 +352,31 @@ fn bodies_reach_the_application() {
             assert!(next_answer(&mut reader) == (200, body(size)));
             assert!(next_answer(&mut reader) == (200, body(20)));
         }
+    }
+}
+
+/// The connection to the application is kept, so whatever it does not take for a body would be the start of somebody else's request.
+#[test]
+fn a_body_never_becomes_the_next_request() {
+    let application = Application::start();
+    let lines = "app-header -Content-Length\ncache 1m\ncache in pages";
+    let site = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp http://{}\n{lines}\n}}\n", application.address);
+    let server = Server::with(&format!("cache-store pages 10MB\n{site}"), &[]);
+    let inner = request("/inner", "");
+    let with = |names: &str| post("/echo", &format!("Content-Length: {}\r\nConnection: {names}\r\n", inner.len()), inner.as_bytes());
+    // Here the client takes away the line that says where the body ends, and there the configuration does.
+    assert_eq!(send_in_halves(&server, &with("close, Content-Length"), 100).0, 400);
+    for _ in 0..3 {
+        assert!(send_in_halves(&server, &with("close"), 100) == (200, inner.clone().into_bytes()));
+        assert!(server.get("/bytes/20") == (200, body(20)) && !application.saw("GET /inner"));
+    }
+    let zeros = post("/echo", "Content-Length: 0010\r\nConnection: close\r\n", &body(10));
+    assert!(send_in_halves(&server, &zeros, 100) == (200, body(10)));
+    assert!(application.saw("content-length: 10\r\n") && !application.saw("0010"));
+    // The application does not get what `Connection` names, so its page is not the one for whoever really sends it.
+    for (more, count) in [("X-Own: a\r\nConnection: X-Own\r\n", 1), ("X-Own: a\r\n", 2), ("", 2)] {
+        has(&ask(&server, "/says/200?Vary:%20X-Own", more), &["HTTP/1.1 200 ", "said"]);
+        assert_eq!(application.seen.lock().unwrap().iter().filter(|head| head.contains("/says/")).count(), count, "{more}");
     }
 }
 

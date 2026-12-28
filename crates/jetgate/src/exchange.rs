@@ -1675,7 +1675,9 @@ fn complete(plan: &mut Plan<'_>, app: &App, whole: bool) -> Text {
         write_field(b"upgrade", protocol, &mut text);
     }
     let has_body = !plan.known.gets;
-    if plan.in_chunks && has_body {
+    // The application learns where the body ends, whatever the configuration makes of that line. It would take the rest for a request.
+    let is_open = |text: &Text| !http::lines(text).any(|(name, _)| name.eq_ignore_ascii_case(b"content-length"));
+    if has_body && (plan.in_chunks || plan.body != Body::NONE && is_open(&text)) {
         match plan.body {
             Body::Length(length) => drop(write!(text, "content-length: {length}\r\n")),
             _ => text.extend_from_slice(b"transfer-encoding: chunked\r\n"),

@@ -842,7 +842,7 @@ impl Anybody {
                     let size = self.below(6000);
                     bytes.extend((0..size).map(|_| one_of(&mut self.random, 256) as u8));
                 }
-                1 => bytes.extend_from_slice(&long_get([10, 4000, 70_000][self.below(3)])),
+                1 => bytes.extend_from_slice(&long_get([200, 4000, 70_000][self.below(3)])),
                 _ => bytes.extend_from_slice(known[self.below(known.len())]),
             }
         }
@@ -894,7 +894,7 @@ fn broken_rules() {
 /// A GET with a long cookie. The whole frame has `size` bytes and four more.
 fn long_get(size: usize) -> Vec<u8> {
     let cookie = size - 16 - 5;
-    let mut head = vec![1, 0x80, 0, (size >> 8) as u8, size as u8];
+    let mut head = vec![1, 0x80, (size >> 16) as u8, (size >> 8) as u8, size as u8];
     head.extend_from_slice(&GET[2..]);
     // Index 5 is the name `cookie`, and the length follows in base 128 from the part that did not fit into 7 bits.
     head.extend_from_slice(&[0x55, 0x7f, (cookie - 127) as u8 | 0x80, ((cookie - 127) >> 7) as u8 | 0x80, ((cookie - 127) >> 14) as u8]);
