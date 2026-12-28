@@ -2627,7 +2627,8 @@ impl Loader {
             _ => return self.needs(line, words.first(), "how often, like 20/s, or how many connections").unwrap_or_default(),
         };
         let mut limit = Limit { counter: 0, burst, waiting: 0, statuses: Vec::new() };
-        let mut key = Text::from(Value::Client);
+        // With IPv6 a visitor has a whole network of addresses, and could come from another one each time.
+        let mut key = Text::from(Value::ClientNetwork);
         let (mut name, mut waits) = (None, None);
         while let Some(word) = words.get(at) {
             let next = words.get(at + 1);

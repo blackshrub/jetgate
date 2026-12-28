@@ -220,6 +220,29 @@ fn limits_hold() {
     has(&ask(&server, "/one/bytes/1", ""), &["200 "]);
 }
 
+#[test]
+fn a_network_of_ipv6_counts_as_one_visitor() {
+    let server = site(
+        "trust 127.0.0.0/8 from X-Forwarded-For\nrespond 200 {client.network}\n/all/* { limit 1/m per client; respond 200 ok }\n\
+         /each/* { limit 1/m per {client}; respond 200 ok }",
+    );
+    let ask = |target: &str, from: &str| ask(&server, target, &format!("X-Forwarded-For: {from}\r\n"));
+    for (from, network) in [
+        ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"),
+        ("203.0.113.7", "203.0.113.7"),
+        ("::ffff:203.0.113.7", "203.0.113.7"),
+        // Nobody comes from there but those of the own house.
+        ("fd00::1:2:3:4", "fd00::1:2:3:4"),
+    ] {
+        assert!(ask("/", from).ends_with(&format!("\r\n\r\n{network}")), "{from}");
+    }
+    // Two may come at once.
+    let is_good = |target: &str, from: &str| ask(target, from).starts_with("HTTP/1.1 200");
+    let many = ["2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "2001:db8:1:2:3:4:5:6", "2001:db8:1:2::1", "2001:db8:1:3::1", "203.0.113.7"];
+    assert_eq!(many.map(|from| is_good("/all/x", from)), [true, true, false, false, true, true]);
+    assert_eq!(many.map(|from| is_good("/each/x", from)), [true; 6]);
+}
+
 /// The numbers of the answers to so many forms that are sent at once.
 fn forms(server: &Server, target: &str, count: usize) -> Vec<String> {
     let text = request(target, "Content-Length: 0\r\nConnection: close\r\n").replacen("GET", "POST", 1);

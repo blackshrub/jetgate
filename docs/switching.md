@@ -84,7 +84,7 @@ Each page of this documentation names the directives that jetgate reads unchange
 | Reverse proxy and load balancing | `proxy_pass`, `upstream`, `proxy_next_upstream`, `sub_filter` | [Applications](applications.md#migrating-from-nginx) |
 | PHP | `fastcgi_pass`, `fastcgi_param`, `fastcgi_cache` | [PHP](php.md#migrating-from-nginx) |
 | Cache | `proxy_cache_path`, `proxy_cache`, `proxy_cache_valid`, `proxy_cache_purge` | [Cache](cache.md#migrating-from-nginx) |
-| Access | `allow`, `deny`, `auth_request`, `satisfy`, `secure_link` | [Access control](access.md#migrating-from-nginx) |
+| Access | `allow`, `deny`, `auth_request`, `satisfy`, `limit_req`, `limit_conn`, `secure_link` | [Access control](access.md#migrating-from-nginx) |
 | Compression | `gzip`, `gzip_types`, the lines of the Brotli and Zstandard modules | [Compression](compression.md#migrating-from-nginx) |
 | Headers | `add_header`, `expires`, `proxy_hide_header` | [Headers](headers.md#migrating-from-nginx) |
 | Error pages | `error_page`, `proxy_intercept_errors` | [Error pages](errors.md#migrating-from-nginx) |

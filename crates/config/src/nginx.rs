@@ -2167,8 +2167,7 @@ impl Translator<'_> {
             } else {
                 vec![own(line.words.get(2).map_or("1", |word| &word.text)), own("connections")]
             };
-            let key = self.fill(&zone.words[1]);
-            words.extend([own("per"), if key.text == "{client}" { own("client") } else { key }]);
+            words.extend([own("per"), self.fill(&zone.words[1])]);
             if is_rate {
                 let burst: u32 = option(line, "burst").and_then(|text| text.parse().ok()).unwrap_or(0);
                 let at_once = option(line, "delay").and_then(|text| text.parse().ok()).unwrap_or(0);
@@ -3596,7 +3595,7 @@ mod tests {
             "pick least-busy",
             "10.0.0.5:8080 weight 3 failures 2 pause 10s",
             "10.0.0.6:80",
-            "limit 10/s per client burst 20 as each",
+            "limit 10/s per {client} burst 20 as each",
             "limit 100 connections per {site} as all",
             "limit-status 503",
             "map {client_} from {host}",

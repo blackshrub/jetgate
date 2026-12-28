@@ -56,6 +56,7 @@ values! {
     "request.size" RequestSize "How many bytes the request had.",
     "id" Id "A number for this request, 32 characters.",
     "client" Client "The address of the visitor.",
+    "client.network" ClientNetwork "The same, but for IPv6 the network of its first 64 bits, which belongs to one visitor as a whole.",
     "client.port" ClientPort "The port of the visitor.",
     "peer" Peer "The address that the connection comes from.",
     "forwarded-for" ForwardedFor "The header X-Forwarded-For with this visitor added.",

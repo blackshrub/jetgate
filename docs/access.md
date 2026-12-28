@@ -263,6 +263,39 @@ app.example.com {
 }
 ```
 
+## Rate limits
+
+`limit` restricts how many requests a client can send. A request over the limit receives status 429 and does not reach the application
+server:
+
+```jetgate
+example.com {
+  app 127.0.0.1:3000
+  limit 20/s per client burst 40
+
+  /search limit 5/s per client burst 20 wait 15
+  /downloads/* limit 2 connections per client
+  /health limit none
+}
+```
+
+| Part | Meaning | Default |
+| --- | --- | --- |
+| `20/s` | Requests per second. Other units are `m` for minutes, `h` for hours and `d` for days, for example `100/h`. | required |
+| `per client` | The value by which requests are counted. Instead of the client address, it can be any other value: `per {header.x-api-key}`, `per {token.sub}`, `per {host}`. Requests without this value are not limited. | `per client` |
+| `burst 40` | So many further requests are admitted at once before the rate applies. | the number of the rate, for example 20 for `20/s` |
+| `wait 15` | The last 15 requests of the burst are delayed until they comply with the rate. | no request is delayed |
+| `as NAME` | Lines with the same name use the same count, for example in several sites. | each line has a count of its own |
+| `for 401 403` | Only requests whose response has one of these status codes are counted, as described in the next section. | all requests |
+
+- **Connections:** `limit 10 connections per client` restricts how many requests of a client are processed at the same time. Use it for
+  downloads and for pages that take long to create.
+- **Several limits:** the limits of a path apply in addition to those of the site. `limit none` removes all limits that were set before it.
+- **Status code:** `limit-status 503` replaces the status 429.
+- **IPv6:** a connection receives a whole network of addresses, and a client could send each request from another one. All addresses of a
+  network with 64 bits therefore count as one client. `per {client}` counts each address separately.
+- **Scope:** all workers share the counters, and a reload keeps them.
+
 ## Brute-force protection
 
 A rate limit with `for` counts only requests whose response has one of the listed status codes. WordPress responds to a wrong password with
@@ -402,9 +435,12 @@ A listing has at most 10,000 entries. If the folder contains more, the page says
 
 ## Migrating from nginx
 
-jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `secure_link` and `disable_symlinks` unchanged
-and responds with the same status codes as nginx. Links that were signed for nginx remain valid. One difference applies: a request that
-passes from one `location` to another is sent to the authentication service only once.
+jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `limit_req`, `limit_conn`, `secure_link` and
+`disable_symlinks` unchanged and responds with the same status codes as nginx. Links that were signed for nginx remain valid. One difference
+applies: a request that passes from one `location` to another is sent to the authentication service only once.
+
+`limit_req_zone $binary_remote_addr` becomes `per {client}` and counts each IPv6 address separately, as in nginx. Use `per client` to count
+all addresses of an IPv6 network as one client.
 
 `autoindex on` becomes `list on`, or `list json` with `autoindex_format json`. The formats `xml` and `jsonp` are not available, and jetgate
 sends the page instead. It shows sizes in kB and MB, and times in UTC. The listing names every entry of the folder, also those whose own
