@@ -275,6 +275,9 @@ pub struct OfMember {
     answers: Vec<(u16, u64)>,
     times: Times,
     failures: [u64; REASONS.len()],
+    /// The same for copies of requests: no visitor has noticed what went wrong with these.
+    copies: Vec<(u16, u64)>,
+    lost_copies: [u64; REASONS.len()],
     /// How it is at the moment, which is only written here when somebody asks.
     pub busy: u64,
     pub idle: u64,
@@ -284,19 +287,26 @@ pub struct OfMember {
 }
 
 impl OfMember {
-    pub fn answered(&mut self, status: u16, time: Duration) {
-        count(&mut self.answers, status, 1);
+    pub fn answered(&mut self, status: u16, time: Duration, is_copy: bool) {
+        count(if is_copy { &mut self.copies } else { &mut self.answers }, status, 1);
         self.times.add(time);
     }
 
-    pub fn failed(&mut self, reason: Reason) {
-        self.failures[reason as usize] += 1;
+    pub fn failed(&mut self, reason: Reason, is_copy: bool) {
+        let failures = if is_copy { &mut self.lost_copies } else { &mut self.failures };
+        failures[reason as usize] += 1;
+    }
+
+    fn has_copies(&self) -> bool {
+        !self.copies.is_empty() || self.lost_copies != [0; REASONS.len()]
     }
 
     fn join(&mut self, other: &Self) {
         join(&mut self.answers, &other.answers);
         self.times.join(&other.times);
         self.failures.iter_mut().zip(other.failures).for_each(|(own, more)| *own += more);
+        join(&mut self.copies, &other.copies);
+        self.lost_copies.iter_mut().zip(other.lost_copies).for_each(|(own, more)| *own += more);
         self.busy += other.busy;
         self.idle += other.idle;
         // All workers know the same, but they are not asked at the same moment.
@@ -442,7 +452,10 @@ impl Sum {
             site.answers.sort_unstable();
             site.cached.sort_unstable();
         });
-        sum.members.values_mut().for_each(|member| member.answers.sort_unstable());
+        for member in sum.members.values_mut() {
+            member.answers.sort_unstable();
+            member.copies.sort_unstable();
+        }
         sum.handshakes.done.sort_unstable();
         Some(sum)
     }
@@ -583,7 +596,7 @@ const HISTOGRAM: &str = "histogram";
 type Number = (&'static str, &'static str, &'static str, fn(&mut Page, &Sum));
 
 /// All numbers, in the order in which they are written.
-const NUMBERS: [Number; 46] = [
+const NUMBERS: [Number; 48] = [
     ("jetgate_info", GAUGE, "Version of the server.", |page, _| page.line(&[("version", env!("CARGO_PKG_VERSION"))], 1)),
     ("jetgate_workers", GAUGE, "Worker threads that serve requests.", |page, sum| page.line(&[], sum.shared.loads.len())),
     (
@@ -741,6 +754,29 @@ const NUMBERS: [Number; 46] = [
         |page, sum| {
             for ((group, member), own) in &sum.members {
                 let all = REASONS.iter().zip(own.failures);
+                all.for_each(|(why, number)| page.line(&[("application", group), ("member", member), ("reason", why)], number));
+            }
+        },
+    ),
+    (
+        "jetgate_application_copy_requests_total",
+        COUNTER,
+        "Responses of the application servers to copies of requests, by status.",
+        |page, sum| {
+            for ((group, member), own) in &sum.members {
+                for (code, number) in &own.copies {
+                    page.line(&[("application", group), ("member", member), ("code", &code.to_string())], number);
+                }
+            }
+        },
+    ),
+    (
+        "jetgate_application_copy_failures_total",
+        COUNTER,
+        "Copies of requests that an application server did not answer properly, by reason.",
+        |page, sum| {
+            for ((group, member), own) in sum.members.iter().filter(|(_, own)| own.has_copies()) {
+                let all = REASONS.iter().zip(own.lost_copies);
                 all.for_each(|(why, number)| page.line(&[("application", group), ("member", member), ("reason", why)], number));
             }
         },

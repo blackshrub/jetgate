@@ -335,10 +335,10 @@ async fn pass_answer(
         Ok(start) => start,
         Err(end) => return Ok(Some(end)),
     };
-    let reply = &mut plan.known.reply;
+    let (is_copy, reply) = (plan.known.is_copy, &mut plan.known.reply);
     (reply.status, reply.head) = (status, here().now() - started);
     reply.connected = marks.connected.get().unwrap_or_default();
-    reply.count();
+    reply.count(is_copy);
     reply.member.iter().for_each(|member| member.health.has_answered());
     let mut text = Text::new();
     let _ = write!(text, "HTTP/1.1 {status} {}\r\n", http::reason(status));

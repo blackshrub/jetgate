@@ -1622,7 +1622,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     asked => asked?,
                 };
                 drop(wait);
-                plan.known.reply.count();
+                plan.known.reply.count(plan.known.is_copy);
                 match asked {
                     Asked::Answer(answer, part) => {
                         member.health.has_answered();

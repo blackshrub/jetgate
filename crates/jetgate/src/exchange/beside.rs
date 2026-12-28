@@ -231,7 +231,7 @@ pub async fn copy<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, copies: &'s 
             };
             here().spawn(send(known.setup.clone(), known.visitor.clone(), site, head, known.carried(), whom, body, room));
         } else if let Some(why) = why {
-            fault::say(format!("{}: a copy for it was left out: {why}", name(known, &copy.who)), known);
+            fault::say_of_copy(format!("{}: a copy for it was left out: {why}", name(known, &copy.who)), known);
         }
     }
     Ok(None)
@@ -267,6 +267,7 @@ async fn send(
     let Some(r) = http::request_again(&head, &mut fields) else { return };
     plan.known.read(&r);
     plan.known.carry_on(carried);
+    plan.known.is_copy = true;
     if let Some(body) = body {
         let length = body.len();
         // The head does not say how long it is any more.

@@ -550,10 +550,12 @@ fn messages_may_be_json() {
     let server = Server::with(&config(""), &[]);
     assert_eq!(server.get("/hello?secret=1").0, 502);
     assert_eq!(server.get("/?file=../../../../etc/passwd").0, 403);
-    assert!(server.change(&config("compress off")).0);
+    assert!(server.change(&config("copy 127.0.0.1:1")).0);
+    assert_eq!(server.get("/again").0, 502);
+    let copied = "\"request\":\"GET /again\",\"copy\":\"yes\",\"text\":\"127.0.0.1:1: ";
     let refused = "\"client\":\"127.0.0.1\",\"site\":\"example.org\",\"request\":\"GET /\",\"firewall\":\"refused\",\"text\":\"firewall: client 127.0.0.1 refused at example.org GET /: [file ";
     let away = "\"level\":\"error\",\"client\":\"127.0.0.1\",\"site\":\"example.org\",\"request\":\"GET /hello\",\"text\":\"127.0.0.1:1: ";
-    for text in [refused, away, "\"level\":\"info\",\"text\":\"listening on ", " is in use as it is now: "] {
+    for text in [refused, away, copied, "\"level\":\"info\",\"text\":\"listening on ", " is in use as it is now: "] {
         assert!(server.logged(text), "{text}\n{}", server.log.lock().unwrap());
     }
     let log = server.log.lock().unwrap();

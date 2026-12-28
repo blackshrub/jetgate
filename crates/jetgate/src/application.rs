@@ -348,8 +348,8 @@ impl Member {
     }
 
     /// Counts an answer, and how long it took until its head was here.
-    pub fn count_answer(&self, status: u16, time: Duration) {
-        self.numbers.borrow_mut().answered(status, time);
+    pub fn count_answer(&self, status: u16, time: Duration, is_copy: bool) {
+        self.numbers.borrow_mut().answered(status, time, is_copy);
         self.took(status, time);
     }
 
@@ -377,8 +377,8 @@ impl Member {
         }
     }
 
-    pub fn count_failure(&self, why: Reason) {
-        self.numbers.borrow_mut().failed(why);
+    pub fn count_failure(&self, why: Reason, is_copy: bool) {
+        self.numbers.borrow_mut().failed(why, is_copy);
     }
 
     /// Sees to it that a request gets a process, until what this returns is dropped: connections that nobody uses give way.
@@ -858,7 +858,7 @@ mod tests {
         assert_eq!(first.iter().map(|(n, _)| 1 << n).sum::<i32>(), 7);
         let known = group.choose(b"", 0, None).unwrap();
         drop((first, known));
-        [40, 5, 10].iter().zip(&group.members).for_each(|(&time, member)| member.count_answer(200, Duration::from_millis(time)));
+        [40, 5, 10].iter().zip(&group.members).for_each(|(&time, member)| member.count_answer(200, Duration::from_millis(time), false));
         assert_eq!(shares(&group, 50), [0, 50, 0]);
         // What it is working on counts as well: twice as fast with twice as much to do is the same.
         let busy: Vec<_> = (0..6).map(|_| group.choose(b"", 0, None).unwrap()).collect();
@@ -866,7 +866,7 @@ mod tests {
         assert_eq!(got, [0, 4, 2]);
         drop(busy);
         // One that only says that it is broken is quick, but not fast.
-        (0..200).for_each(|_| group.members[1].count_answer(503, Duration::from_micros(50)));
+        (0..200).for_each(|_| group.members[1].count_answer(503, Duration::from_micros(50), false));
         assert_eq!(shares(&group, 50), [0, 0, 50]);
     }
 

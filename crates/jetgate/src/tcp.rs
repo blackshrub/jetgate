@@ -311,7 +311,7 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Conn
             }
             Err(e) => {
                 let fault = Fault::away(&e, stream.connect);
-                member.count_failure(Reason::Unreachable);
+                member.count_failure(Reason::Unreachable, false);
                 member.has_failed(|| fault.why().to_owned());
                 complain(stream, &member.name, fault.why());
             }

@@ -22,6 +22,9 @@ const PAUSE: u64 = 60_000;
 const MOST: usize = 1000;
 const CLOSED: &str = "it closed the connection without an answer. The log of the application may say why";
 
+/// The lines of the last minute, and whether they were about copies: until when each is not written again, and how often it would have been.
+type Said = HashMap<(String, bool), (u64, u64)>;
+
 /// Why there is no answer.
 pub struct Fault {
     pub status: u16,
@@ -94,7 +97,7 @@ impl Fault {
     /// Counts it, and writes down why, with the request that has shown it.
     pub fn log(&self, known: &Known) {
         let Some(member) = &known.reply.member else { return };
-        self.reason.into_iter().for_each(|reason| member.count_failure(reason));
+        self.reason.into_iter().for_each(|reason| member.count_failure(reason, known.is_copy));
         if self.why.is_empty() {
             return;
         }
@@ -108,7 +111,7 @@ impl Fault {
 pub fn cut(known: &Known, e: &io::Error) {
     // If somebody has ended what was under way there, the log says that once.
     let Some(member) = known.reply.member.as_ref().filter(|member| !member.health.is_ended()) else { return };
-    member.count_failure(Reason::Cut);
+    member.count_failure(Reason::Cut, known.is_copy);
     let why: Cow<'static, str> = match e.kind() {
         ErrorKind::TimedOut => "it stopped in the middle of its answer, and nothing more came for a long time".into(),
         ErrorKind::InvalidData => "the body of its answer is not written as HTTP has it, so nobody knows where it ends".into(),
@@ -136,17 +139,26 @@ pub fn full(group: &Group, known: &Known) {
     say(format!("{}: {all} limit allows{more}", names.join(", ")), known);
 }
 
-/// Writes a line into the log, with the request that it is about. The same one comes once a minute at most.
+/// Writes a line into the log, with the request that it is about. The same one comes once a minute at most, and once about copies: those
+/// say nothing about visitors.
 pub fn say(line: String, known: &Known) {
-    /// Until when a line is not written again, and how often it would have been.
-    static SAID: LazyLock<Mutex<HashMap<String, (u64, u64)>>> = LazyLock::new(Mutex::default);
+    say_about(line, known, known.is_copy);
+}
+
+/// The same about a copy of this request.
+pub fn say_of_copy(line: String, known: &Known) {
+    say_about(line, known, true);
+}
+
+fn say_about(line: String, known: &Known, is_copy: bool) {
+    static SAID: LazyLock<Mutex<Said>> = LazyLock::new(Mutex::default);
     let now = clock::now();
     let more = {
         let mut all = SAID.lock().unwrap_or_else(PoisonError::into_inner);
         if all.len() >= MOST {
             all.clear();
         }
-        let (until, more) = all.entry(line.clone()).or_default();
+        let (until, more) = all.entry((line.clone(), is_copy)).or_default();
         if now < *until {
             *more += 1;
             return;
@@ -155,8 +167,11 @@ pub fn say(line: String, known: &Known) {
         mem::take(more)
     };
     let more = if more > 0 { format!(", and {more} more since the last time") } else { String::new() };
-    let text = format!("{line} ({}{more})", fastcgi::log_line(&known.asked()));
-    say::write(Level::Error, &text, &known.about(&mut Vec::new()));
+    let what = if is_copy { "a copy of " } else { "" };
+    let text = format!("{line} ({what}{}{more})", fastcgi::log_line(&known.asked()));
+    let mut place = Vec::new();
+    let [client, site, request] = known.about(&mut place);
+    say::write(Level::Error, &text, &[client, site, request, ("copy", if is_copy { b"yes" } else { b"" })]);
 }
 
 /// Whether an address is one where PHP-FPM usually listens.

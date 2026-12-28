@@ -152,7 +152,7 @@ fn the_documentation_has_all_of_them() {
     let (port, key) = (held.local_addr().unwrap().port(), key.display());
     let config = format!(
         "cluster 127.0.0.1 127.0.0.2 {{\nkey {key}\nport {port}\n}}\ncache-store pages 10MB\ntcp://other.test {{\nlisten 127.0.0.1:0\napp 127.0.66.9:9\n}}\nsite.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\nrules on own.conf\n\
-         app http://{}\ncache 1m\ncache in pages\n/numbers {{\nmetrics\n}}\n}}\n",
+         app http://{0}\ncopy {0}\ncache 1m\ncache in pages\n/numbers {{\nmetrics\n}}\n}}\n",
         application.address
     );
     let files: Vec<_> =
@@ -240,7 +240,8 @@ fn an_application_that_fails_is_counted_by_the_reason() {
     let closed: SocketAddr = "127.0.66.9:9".parse().unwrap();
     let lines = format!(
         "rules off\napp http://{0}\ntimeout answer 300ms\n/kept {{\napp http://{0}\ncache 1m\n}}\n\
-         /twice {{\napp two\nretry failure 502\n}}\n/away {{\napp http://{closed}\n}}",
+         /twice {{\napp two\nretry failure 502\n}}\n/away {{\napp http://{closed}\n}}\n\
+         /copied {{\napp http://{0}\ncopy {closed}\ncopy {0}\n}}",
         origin.address
     );
     let other = Application::start();
@@ -260,6 +261,12 @@ fn an_application_that_fails_is_counted_by_the_reason() {
         format!("jetgate_application_failures_total{{application=\"{address}\",member=\"{address}\",reason=\"{reason}\"}}")
     };
     let all = wait(&server, &failures(origin.address, "cut"), 3.0);
+    // What goes wrong with a copy is no failure of a request.
+    assert_eq!(server.get("/copied").0, 200);
+    let of_copies = |address, more: &str| format!("jetgate_application_copy_{more}{{application=\"{address}\",member=\"{address}\"");
+    wait(&server, &format!("{},code=\"200\"}}", of_copies(origin.address, "requests_total")), 1.0);
+    let lost = format!("{},reason=\"unreachable\"}}", of_copies(closed, "failures_total"));
+    assert_eq!(wait(&server, &lost, 1.0)[&failures(closed, "unreachable")], 1.0);
     check(
         &all,
         &[

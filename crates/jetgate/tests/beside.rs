@@ -289,7 +289,8 @@ fn a_second_application_gets_copies_and_nobody_waits_for_it() {
         has(&String::from_utf8_lossy(&server.send(&post("/short/a", "", "a body"))), &["HTTP/1.1 200 ", "house /short/a"]);
         let copy = came(&second, "/short/a", 1).remove(0);
         has(&copy, &["\r\n\r\na body"]);
-        assert!(server.logged("127.0.0.1:1: "));
+        assert!(server.logged("127.0.0.1:1: nobody listens there"));
+        assert!(server.logged("(a copy of POST example.org/short/a)"));
 
         has(&ask(&server, "/other/a?b=1", ""), &["HTTP/1.1 200 ", "house /other/a?b=1"]);
         came(&second, "/moved/place?b=1", 1);

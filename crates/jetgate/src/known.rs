@@ -159,6 +159,8 @@ pub struct Known<'s> {
     pub reply: Reply,
     /// It is a request of the server's own that goes out beside that of a visitor, who has been let in already or is asked about.
     pub is_beside: bool,
+    /// It is a copy of a request, for a second application. No visitor waits for its answer.
+    pub is_copy: bool,
     /// Who has to say first whether it may pass, and who has said so already.
     pub question: Option<&'s Ask>,
     pub agreed: Option<&'s Ask>,
@@ -406,6 +408,7 @@ impl<'s> Known<'s> {
             extra: Vec::new(),
             reply: Reply::default(),
             is_beside: false,
+            is_copy: false,
             question: None,
             agreed: None,
             cookies: Vec::new(),
@@ -1133,9 +1136,9 @@ impl Reply {
     }
 
     /// Counts what it has answered, if it has.
-    pub fn count(&self) {
+    pub fn count(&self, is_copy: bool) {
         if let (Some(member), Some(since), 1..) = (&self.member, self.since, self.status) {
-            member.count_answer(self.status, since.elapsed());
+            member.count_answer(self.status, since.elapsed(), is_copy);
         }
     }
 

@@ -145,6 +145,7 @@ Elasticsearch read it without a pattern:
 
 - `time`, `level` and `text` are always present. The level is `info`, `warning` or `error`.
 - `client`, `site` and `request` are present in a message about a request. The request has its method and its path, without the query.
+- `copy` is present with the value `yes` in a message about [a copy of a request](copy.md). It concerns no visitor.
 - `firewall` is present in a message of the firewall, with the value `refused` or `noticed`.
 
 The access log has [formats of its own](#access-log).

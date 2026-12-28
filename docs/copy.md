@@ -13,6 +13,9 @@ example.com {
 Clients receive only the responses of the first application. No client waits for the second application, and its responses are discarded. If
 it is slow, faulty or unavailable, only its own log and the log of jetgate show this.
 
+Every message about a copy says so, for example `(a copy of GET example.com/cart)`, and copies have
+[metrics of their own](metrics.md#reference). An alert about failed requests therefore never concerns a copy.
+
 ## Use cases
 
 - **New versions:** the new version receives the same requests as the current one. Compare the logs and the response times, and switch when
