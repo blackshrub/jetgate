@@ -159,12 +159,12 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
             return say(client, &mut plan.known, 505, None, ("text/plain", text)).await.map(|()| None);
         }
     };
-    let Some((group, contact)) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
+    let Some((group, contact)) = group_for(&plan.known, app, false) else { return Ok(Some(plan.failed(app, 502))) };
     let contact = Rc::new(contact);
     let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
     let text = complete(plan, app, false);
-    let mut fields = fields_of(&text, contact.secured.is_some());
+    let mut fields = crate::grpc::fields_of(&text, contact.secured.is_some(), true);
     if let Some(web) = &web {
         fields.retain(|(name, _)| !Web::takes(name));
         fields.push((b"content-type", &web.kind));
@@ -276,26 +276,6 @@ pub fn is_call(r: &http::Request) -> bool {
     let rest = behind(rest, b"-web-text").or_else(|| behind(rest, b"-web")).unwrap_or(rest);
     let is_form = |form: &[u8]| (1..=32).contains(&form.len()) && form.iter().all(|c| c.is_ascii_alphanumeric() || b"-._".contains(c));
     rest.is_empty() || rest.strip_prefix(b"+").is_some_and(is_form)
-}
-
-/// The fields of a request with HTTP/2, out of its text.
-fn fields_of(text: &[u8], is_secure: bool) -> Vec<(&[u8], &[u8])> {
-    let mut lines = text.split(|&c| c == b'\n').map(<[u8]>::trim_ascii_end).filter(|line| !line.is_empty());
-    let mut start = lines.next().unwrap_or_default().splitn(3, |&c| c == b' ');
-    let mut next = || start.next().unwrap_or_default();
-    let scheme: &[u8] = if is_secure { b"https" } else { b"http" };
-    let mut fields = vec![(&b":method"[..], next()), (b":scheme", scheme), (b":authority", b""), (b":path", next())];
-    for line in lines {
-        let Some(at) = line.iter().position(|&c| c == b':') else { continue };
-        let (name, value) = (&line[..at], line[at + 1..].trim_ascii());
-        if name.eq_ignore_ascii_case(b"host") {
-            fields[2].1 = value;
-        } else if !name.eq_ignore_ascii_case(b"te") {
-            fields.push((name, value));
-        }
-    }
-    fields.push((b"te", b"trailers"));
-    fields
 }
 
 /// Reads `grpc-timeout`: up to eight digits and a unit.

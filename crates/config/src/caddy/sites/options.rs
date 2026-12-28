@@ -72,7 +72,10 @@ pub(super) struct Options {
     /// More addresses.
     pub(super) to: Vec<Word>,
     pub(super) is_tls: bool,
+    /// HTTP/2 without TLS.
     pub(super) is_h2c: bool,
+    /// Where there is TLS, HTTP/2 and nothing else.
+    pub(super) is_h2: bool,
     /// Whether "app" leads to a group, which has a name of its own.
     pub(super) is_group: bool,
     /// Who vouches for the certificate of the application, and the name in it.
@@ -258,7 +261,9 @@ impl Sites<'_> {
             },
             ("local_address", [address]) => all.shown.extend(self.local(option, address)),
             ("versions", [_, ..]) if values.iter().all(|version| matches!(&*version.text, "1.1" | "2" | "h2c")) => {
-                all.is_h2c |= values.iter().any(|version| version.text == "h2c");
+                // Without TLS, Caddy speaks HTTP/1.1 also where "2" stands alone.
+                let has = |wanted: &str| values.iter().any(|version| version.text == wanted);
+                (all.is_h2c, all.is_h2) = (has("h2c"), !has("1.1"));
             }
             ("keepalive" | "keepalive_idle_conns" | "compression" | "write_timeout" | "max_conns_per_host", _) => {}
             _ => self.one_value(option, "\"transport http\"", all),

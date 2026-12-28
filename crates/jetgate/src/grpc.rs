@@ -1,4 +1,4 @@
-//! Connections for calls with gRPC. They speak HTTP/2, so many calls share one: each worker has one for each member of a group, and a
+//! Connections for calls with gRPC, and for requests to applications that speak HTTP/2. They speak HTTP/2 themselves, so many calls share one: each worker has one for each member of a group, and a
 //! second one only when the first takes no more calls.
 use crate::{
     application::{Contact, Member},
@@ -38,6 +38,8 @@ const LONG_SILENCE: u64 = 310_000;
 /// So long it may take to say so.
 const PATIENCE: u64 = 10_000;
 const PING: [u8; 17] = *b"\0\0\x08\x06\0\0\0\0\0jetgate?";
+/// So many answers before the real one are kept until somebody reads them.
+const MOST_EARLY: usize = 8;
 
 /// How a call ended.
 #[derive(Clone)]
@@ -83,6 +85,8 @@ pub enum Piece {
 
 #[derive(Default)]
 struct Came {
+    /// What the application says before its answer.
+    early: Vec<Fields>,
     start: Option<Start>,
     body: Vec<u8>,
     after: Option<Fields>,
@@ -108,6 +112,10 @@ pub struct Link {
     bell: Bell,
     is_up: Cell<bool>,
     is_over: Cell<bool>,
+    /// Why it is over.
+    why: RefCell<Option<Rc<io::Error>>>,
+    /// They wait until the application has said that it speaks HTTP/2.
+    waiting: RefCell<Vec<Rc<Bell>>>,
 }
 
 struct Ears<'a>(&'a [Rc<Line>]);
@@ -122,7 +130,15 @@ impl Ears<'_> {
 }
 
 impl Answers for Ears<'_> {
-    fn informational(&mut self, _: u32, _: u16, _: Fields) {}
+    fn informational(&mut self, stream: u32, status: u16, fields: Fields) {
+        if status == 103 {
+            self.tell(stream, |came| {
+                if came.early.len() < MOST_EARLY {
+                    came.early.push(fields);
+                }
+            });
+        }
+    }
 
     fn head(&mut self, stream: u32, status: u16, fields: Fields, end: bool) {
         self.tell(stream, |came| (came.start, came.end) = (Some((status, fields, end)), end.then_some(End::Whole)));
@@ -140,7 +156,8 @@ impl Answers for Ears<'_> {
     }
 
     fn reset(&mut self, stream: u32, code: Code) {
-        self.tell(stream, |came| came.end = Some(End::Reset(code)));
+        // An answer that is complete stays so. The application only wants nothing more of the request.
+        self.tell(stream, |came| _ = came.end.get_or_insert(End::Reset(code)));
     }
 
     fn refused(&mut self, stream: u32) {
@@ -164,6 +181,8 @@ impl Link {
             bell: Bell::default(),
             is_up: Cell::new(false),
             is_over: Cell::new(false),
+            why: RefCell::default(),
+            waiting: RefCell::default(),
         });
         let (own, member) = (link.clone(), member.clone());
         here().spawn(async move {
@@ -178,12 +197,19 @@ impl Link {
                 Err(e) => End::Away(Rc::new(e)),
             };
             own.is_over.set(true);
+            own.why.replace(Some(end.why()));
+            own.waiting.take().iter().for_each(|bell| bell.ring());
             for line in own.lines.borrow().iter() {
                 line.came.borrow_mut().end.get_or_insert_with(|| end.clone());
                 line.bell.ring();
             }
         });
         link
+    }
+
+    /// Whether one more call can start on it.
+    fn takes(&self, contact: &Contact) -> bool {
+        !self.is_over.get() && self.contact.is_same(contact) && self.client.borrow().room() > 0
     }
 
     /// Everything between the application and its calls goes through here, until the connection is of no more use.
@@ -242,7 +268,11 @@ impl Link {
 
     fn hear(&self, socket: &Socket, bytes: &[u8]) -> io::Result<()> {
         let mut client = self.client.borrow_mut();
-        client.receive(bytes, &mut Ears(&self.lines.borrow())).map_err(|e| {
+        let heard = client.receive(bytes, &mut Ears(&self.lines.borrow()));
+        if client.is_greeted() {
+            self.waiting.take().iter().for_each(|bell| bell.ring());
+        }
+        heard.map_err(|e| {
             // The application learns why.
             if !socket.is_sending() {
                 let _ = socket.send_all(client.output());
@@ -252,23 +282,89 @@ impl Link {
     }
 }
 
+/// These are about one connection with HTTP/1.1, and have no meaning with HTTP/2 (RFC 9113, 8.2.2).
+pub const OF_CONNECTION: [&[u8]; 6] =
+    [b"connection", b"keep-alive", b"proxy-connection", b"transfer-encoding", b"upgrade", b"http2-settings"];
+
+/// The fields of a request with HTTP/2, out of its text.
+pub fn fields_of(text: &[u8], is_secure: bool, mut wants_trailers: bool) -> Vec<(&[u8], &[u8])> {
+    let mut lines = text.split(|&c| c == b'\n').map(<[u8]>::trim_ascii_end).filter(|line| !line.is_empty());
+    let mut start = lines.next().unwrap_or_default().splitn(3, |&c| c == b' ');
+    let mut next = || start.next().unwrap_or_default();
+    let scheme: &[u8] = if is_secure { b"https" } else { b"http" };
+    let mut fields = vec![(&b":method"[..], next()), (b":scheme", scheme), (b":authority", b""), (b":path", next())];
+    let mut listed = Vec::new();
+    for line in lines {
+        let Some(at) = line.iter().position(|&c| c == b':').filter(|&at| at > 0) else { continue };
+        let (name, value) = (&line[..at], line[at + 1..].trim_ascii());
+        let is = |other: &[u8]| name.eq_ignore_ascii_case(other);
+        let mut words = value.split(|&c| c == b',').map(<[u8]>::trim_ascii);
+        if is(b"host") {
+            fields[2].1 = value;
+        } else if is(b"connection") {
+            listed.extend(words);
+        } else if is(b"te") {
+            wants_trailers |= words.any(|word| word.eq_ignore_ascii_case(b"trailers"));
+        } else if !OF_CONNECTION.iter().any(|own| is(own)) {
+            fields.push((name, value));
+        }
+    }
+    let is_listed = |name: &[u8]| listed.iter().any(|own: &&[u8]| name.eq_ignore_ascii_case(own));
+    fields.retain(|(name, value)| if *name == b":authority" { !value.is_empty() } else { !is_listed(name) });
+    if wants_trailers {
+        fields.push((b"te", b"trailers"));
+    }
+    fields
+}
+
 /// One call. Without it the application need not go on.
 pub struct Call {
     link: Rc<Link>,
     line: Rc<Line>,
 }
 
-/// Starts a call at a member of a group. `is_whole` says that the request has no body.
-pub fn call(member: &Rc<Member>, time: Duration, contact: &Rc<Contact>, fields: &[(&[u8], &[u8])], is_whole: bool) -> Option<Call> {
+/// The connection for the next call at a member of a group. It may still have to be made.
+fn link_for(member: &Rc<Member>, time: Duration, contact: &Rc<Contact>) -> Rc<Link> {
     let mut links = member.links.borrow_mut();
     links.retain(|link| !link.is_over.get() && !link.client.borrow().is_leaving());
-    let has_place = |link: &&Rc<Link>| link.contact.is_same(contact) && link.client.borrow().room() > 0;
-    let found = links.iter().find(has_place).cloned();
-    let link = found.unwrap_or_else(|| {
+    let found = links.iter().find(|link| link.takes(contact)).cloned();
+    found.unwrap_or_else(|| {
         let link = Link::start(member, time, contact.clone());
         links.push(link.clone());
         link
-    });
+    })
+}
+
+/// Whether a call can start at this member at once.
+pub fn has_room(member: &Member, contact: &Contact) -> bool {
+    member.links.borrow().iter().any(|link| link.takes(contact) && link.client.borrow().is_greeted())
+}
+
+/// Waits until there is a connection to this member, and the application has said how many calls it takes there.
+pub async fn reach(member: &Rc<Member>, time: Duration, contact: &Rc<Contact>) -> io::Result<()> {
+    let (link, bell) = (link_for(member, time, contact), Rc::new(Bell::default()));
+    if !link.client.borrow().is_greeted() {
+        link.waiting.borrow_mut().push(bell.clone());
+    }
+    let look = || {
+        let client = link.client.borrow();
+        match &*link.why.borrow() {
+            Some(why) => Some(Some(why.clone())),
+            None if !client.is_greeted() => None,
+            None if client.is_idle() && client.room() == 0 => Some(Some(Rc::new(io::Error::other("it takes no requests")))),
+            None => Some(None),
+        }
+    };
+    match bell.wait(look).await? {
+        // Several may wait, and each of them gets an error of its own.
+        Some(why) => Err(why.raw_os_error().map_or_else(|| io::Error::new(why.kind(), why.to_string()), io::Error::from_raw_os_error)),
+        None => Ok(()),
+    }
+}
+
+/// Starts a call at a member of a group. `is_whole` says that the request has no body.
+pub fn call(member: &Rc<Member>, time: Duration, contact: &Rc<Contact>, fields: &[(&[u8], &[u8])], is_whole: bool) -> Option<Call> {
+    let link = link_for(member, time, contact);
     let stream = link.client.borrow_mut().request(fields.iter().copied(), is_whole)?;
     let line = Rc::new(Line { stream, bell: Bell::default(), came: RefCell::default(), waits: Cell::new(false) });
     link.lines.borrow_mut().push(line.clone());
@@ -280,6 +376,11 @@ impl Call {
     /// There is a connection.
     pub fn is_up(&self) -> bool {
         self.link.is_up.get()
+    }
+
+    /// Nobody has asked over this connection before.
+    pub fn is_first(&self) -> bool {
+        self.line.stream == 1
     }
 
     /// Takes as much of the request's body as there is room for, at least one byte.
@@ -306,6 +407,15 @@ impl Call {
             None => drop(client.send(self.line.stream, b"", true)),
         }
         self.link.bell.ring();
+    }
+
+    /// What the application says before its answer. Nothing as soon as that is there, or will not come.
+    pub async fn early(&self) -> Option<Fields> {
+        self.wait(|came| match came.early.is_empty() {
+            true => (came.start.is_some() || came.end.is_some()).then_some(None),
+            false => Some(Some(came.early.remove(0))),
+        })
+        .await
     }
 
     pub async fn start(&self) -> Result<Start, End> {
@@ -349,5 +459,25 @@ impl Drop for Call {
         self.link.client.borrow_mut().reset(self.line.stream, Code::Cancel);
         self.link.lines.borrow_mut().retain(|line| line.stream != self.line.stream);
         self.link.bell.ring();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fields_of;
+
+    #[test]
+    fn what_is_about_a_connection_stays_behind() {
+        let start = "POST /cart?a=b HTTP/1.1\r\nHost: shop.test\r\nConnection: keep-alive, X-Own\r\nKeep-Alive: 5\r\nX-Own: 1\r\n";
+        let more =
+            "Proxy-Connection: x\r\nTransfer-Encoding: chunked\r\nUpgrade: h2c\r\nHTTP2-Settings: AA\r\nTE: gzip\r\nX-Other: 2\r\n\r\n";
+        let shown = |text: &str, wants_trailers| {
+            let fields = fields_of(text.as_bytes(), true, wants_trailers);
+            fields.iter().map(|(name, value)| format!("{}={};", name.escape_ascii(), value.escape_ascii())).collect::<String>()
+        };
+        let right = ":method=POST;:scheme=https;:authority=shop.test;:path=/cart?a=b;X-Other=2;";
+        assert_eq!(shown(&format!("{start}{more}"), false), right);
+        assert_eq!(shown(&format!("{start}{more}"), true), format!("{right}te=trailers;"));
+        assert_eq!(shown("GET / HTTP/1.1\r\nTE: gzip, trailers\r\n\r\n", false), ":method=GET;:scheme=https;:path=/;te=trailers;");
     }
 }

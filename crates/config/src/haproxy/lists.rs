@@ -4,8 +4,6 @@ pub const PROGRAM: &str = "These lines are about the program of HAProxy itself";
 pub const CONNECTIONS: &str = "jetgate looks after its connections without these lines";
 pub const TLS: &str = "TLS is safe here without these lines";
 pub const PROTOCOLS: &str = "HTTP/1.1, HTTP/2 and HTTP/3 are on without these lines";
-pub const CALLS: &str = "app grpc:// is for gRPC calls only. For another application take these words out, and jetgate speaks \
-                         HTTP/1.1 to it";
 pub const LOG: &str = "The lines of the log have a form of their own here, without these lines";
 pub const FAILURES: &str = "When a server fails, the next one gets the request at once, without these lines";
 pub const NUMBERS: &str = "\"jetgate apps\" and the metrics say how the servers are, in place of these lines";

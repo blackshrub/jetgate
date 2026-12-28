@@ -24,6 +24,8 @@ type Change<'a> = (Option<&'a Word>, Vec<String>);
 /// An application as Apache names it.
 pub(super) struct Target {
     pub(super) is_tls: bool,
+    /// Whether it is asked over HTTP/2.
+    pub(super) is_h2: bool,
     /// Our line for an application that does not speak HTTP.
     pub(super) program: Option<&'static str>,
     /// The file of a Unix socket.
@@ -42,9 +44,11 @@ impl Target {
             None => (None, text),
         };
         let (scheme, rest) = url.split_once("://")?;
-        let (is_tls, program) = match &*scheme.to_ascii_lowercase() {
-            "http" | "ws" => (false, None),
-            "https" | "wss" if socket.is_none() => (true, None),
+        let scheme = scheme.to_ascii_lowercase();
+        let is_h2 = matches!(&*scheme, "h2" | "h2c");
+        let (is_tls, program) = match &*scheme {
+            "http" | "ws" | "h2c" => (false, None),
+            "https" | "wss" | "h2" if socket.is_none() => (true, None),
             "uwsgi" => (false, Some("uwsgi")),
             "scgi" => (false, Some("scgi")),
             _ => return None,
@@ -53,7 +57,8 @@ impl Target {
         let is_plain = !host.is_empty() && !text.contains(['$', '?', '#', '%', '{', '}', '@']);
         // One that is told its path in variables has none of its own.
         let is_plain = is_plain && (program.is_none() || matches!(path, "" | "/"));
-        let mut target = Self { is_tls, program, socket, host: host.to_owned(), path: path.to_owned(), own_name: Some(host.to_owned()) };
+        let mut target =
+            Self { is_tls, is_h2, program, socket, host: host.to_owned(), path: path.to_owned(), own_name: Some(host.to_owned()) };
         if program.is_some() {
             let (name, port) = split(host, target.usual_port());
             target.host = format!("{name}:{port}");
@@ -80,10 +85,17 @@ impl Target {
 
     /// The address for a line `app`. The path takes the place of the one that the block is about.
     fn app(&self, path: &str) -> String {
+        let scheme = match (self.is_h2, self.is_tls) {
+            (true, true) => "h2://",
+            (true, false) => "h2c://",
+            (false, true) => "https://",
+            (false, false) if self.socket.is_some() => "",
+            (false, false) => "http://",
+        };
         match &self.socket {
-            Some(socket) if path.is_empty() => format!("unix:{socket}"),
-            Some(socket) => format!("unix:{socket}:{path}"),
-            None => format!("{}://{}{path}", if self.is_tls { "https" } else { "http" }, self.host),
+            Some(socket) if path.is_empty() => format!("{scheme}unix:{socket}"),
+            Some(socket) => format!("{scheme}unix:{socket}:{path}"),
+            None => format!("{scheme}{}{path}", self.host),
         }
     }
 
@@ -92,7 +104,7 @@ impl Target {
         self.path.trim_end_matches('/')
     }
 
-    /// Whether another address leads to the same application.
+    /// Whether another address leads to the same application. `ProxyPassReverse` says `http://` where `ProxyPass` says `h2c://`.
     fn is_same(&self, other: &Self) -> bool {
         let usual = format!(":{}", self.usual_port());
         let host = |target: &Self| target.host.strip_suffix(&usual).unwrap_or(&target.host).to_ascii_lowercase();
@@ -328,9 +340,6 @@ impl<'a> Sites<'a> {
                     "It decides who answers, so nothing goes on without it. Write the sites in our own language for now. See all words with: jetgate words",
                 ),
                 "ajp" => (yet, "Let the application speak HTTP as well, and write that address, such as http://10.0.0.5:8080/"),
-                "h2" | "h2c" => {
-                    (yet, "Write https:// instead of h2://, and http:// instead of h2c://, if the application also speaks HTTP/1.1")
-                }
                 _ => ("jetgate finds no application in", "Write its whole address, such as http://10.0.0.5:8080/"),
             };
             self.once(line.at(), format!("{what} \"{}\"", self.shown(line)), Some(fix));

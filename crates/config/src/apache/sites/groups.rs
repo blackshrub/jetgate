@@ -78,6 +78,7 @@ impl Group<'_> {
         let first = self.servers.first()?;
         Some(Target {
             is_tls: first.is_tls,
+            is_h2: first.is_h2,
             program: first.program,
             socket: None,
             host: self.group.clone(),
@@ -149,7 +150,7 @@ impl<'a> Sites<'a> {
         let mut times = None;
         for (line, words) in parts.servers {
             let Some(target) = self.target(line, words.first()) else { continue };
-            let kind = |target: &Target| (target.is_tls, target.program, target.start().to_owned());
+            let kind = |target: &Target| (target.is_tls, target.is_h2, target.program, target.start().to_owned());
             if group.servers.first().is_some_and(|first| kind(first) != kind(&target)) {
                 let text = format!("\"{}\" has another scheme or path than the first server of its balancer", self.shown(line));
                 let fix = "Give all of them the same scheme and path, such as http://10.0.0.5:8080/shop and http://10.0.0.6:8080/shop";

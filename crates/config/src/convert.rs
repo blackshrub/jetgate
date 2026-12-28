@@ -62,3 +62,13 @@ fn is_same(one: &[Line], other: &[Line]) -> bool {
                 }
         })
 }
+
+pub const CALLS: &str = "app grpc:// is for gRPC calls only. For another application write h2c:// in its place, and h2:// in place of \
+                         grpcs://";
+pub const HTTP2: &str = "app h2c:// and app h2:// ask an application over HTTP/2. If it answers gRPC calls, write grpc:// in place of \
+                         h2c://, and grpcs:// in place of h2://";
+
+/// Whether a name or an address in another configuration means gRPC calls. No line there says so, and most examples have this port.
+pub fn names_grpc(text: &str) -> bool {
+    text.to_ascii_lowercase().contains("grpc") || text.ends_with(":50051")
+}

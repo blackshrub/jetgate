@@ -207,6 +207,11 @@ impl Client {
         }
     }
 
+    /// The application has said that it speaks HTTP/2, and how many requests it takes.
+    pub fn is_greeted(&self) -> bool {
+        self.greeted
+    }
+
     /// No request is open.
     pub fn is_idle(&self) -> bool {
         self.streams.is_empty()

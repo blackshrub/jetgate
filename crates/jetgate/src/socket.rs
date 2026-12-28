@@ -126,6 +126,14 @@ impl Socket {
         Self::new(descriptor, true)
     }
 
+    /// Two ends of a connection that never leaves this process.
+    pub fn pair() -> io::Result<(Self, Self)> {
+        let (one, other) = std::os::unix::net::UnixStream::pair()?;
+        one.set_nonblocking(true)?;
+        other.set_nonblocking(true)?;
+        Ok((Self::new(one.into_raw_fd(), false), Self::new(other.into_raw_fd(), false)))
+    }
+
     fn new(descriptor: RawFd, always: bool) -> Self {
         Self {
             descriptor,

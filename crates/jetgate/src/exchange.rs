@@ -1574,7 +1574,7 @@ fn seen_from_outside(known: &Known, app: &App, to: &[u8]) -> Option<Vec<u8>> {
     let group = || if let To::Group(number) = &app.to { after(&known.setup.config().groups[*number].name) } else { None };
     // Nobody knows any more which of the applications has given an answer that comes from the store.
     let others =
-        || group_for(known, app).filter(|_| known.reply.member.is_none())?.0.members().iter().find_map(|member| after(&member.name));
+        || group_for(known, app, false).filter(|_| known.reply.member.is_none())?.0.members().iter().find_map(|member| after(&member.name));
     let rest = member.or_else(group).or_else(others)?;
     match &app.path {
         Some(NewPath::Start { skip, by }) => {
@@ -1648,12 +1648,14 @@ enum Asked<'s> {
 }
 
 /// The applications that may answer, and how they are contacted.
-fn group_for(known: &Known, app: &App) -> Option<(Rc<Group>, Contact)> {
+/// Another protocol only follows on HTTP/1.1, so a request that `upgrades` gets a connection of its own.
+fn group_for(known: &Known, app: &App, upgrades: bool) -> Option<(Rc<Group>, Contact)> {
     let settings = &known.area.settings;
     let from = settings.app_from.as_ref().and_then(|text| known.ip(text));
     // Scripts would take it for a part of the request.
     let told = settings.app_proxy.filter(|_| app.fcgi().is_none()).map(|version| (version, Some(known.told())));
-    let contact = Contact { secured: None, from, told };
+    let is_translated = app.is_http2() && !upgrades;
+    let contact = Contact { secured: None, from, told, is_translated };
     let (group, address) = match &app.to {
         To::Group(number) if !app.tls => return Some((known.setup.groups[*number].clone(), contact)),
         To::Group(number) => (known.setup.groups[*number].clone(), known.setup.config().groups[*number].name.clone()),
@@ -1670,7 +1672,7 @@ fn group_for(known: &Known, app: &App) -> Option<(Rc<Group>, Contact)> {
     };
     let name = settings.app_name.as_ref().map(|name| String::from_utf8_lossy(&known.filled(name)).into_owned());
     let client = known.setup.client(settings);
-    let client = if app.is_grpc() { client.for_http2() } else { client };
+    let client = if app.is_grpc() || is_translated { client.for_http2() } else { client };
     let secured = Some(Secured::new(client, name, &address, &group));
     Some((group, Contact { secured, ..contact }))
 }
@@ -1682,7 +1684,10 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     }
     let settings = plan.settings();
     let (retry, times) = (&settings.retry, &settings.times);
-    let Some((group, contact)) = group_for(&plan.known, app) else { return Ok(Some(plan.failed(app, 502))) };
+    // Whoever changed to HTTP/2 there would talk to the application past all that is looked at here.
+    let is_h2c = |name: &[u8]| name.trim_ascii().eq_ignore_ascii_case(b"h2c");
+    plan.upgrade = plan.upgrade.take().filter(|names| !names.split(|&c| c == b',').any(is_h2c));
+    let Some((group, contact)) = group_for(&plan.known, app, plan.upgrade.is_some()) else { return Ok(Some(plan.failed(app, 502))) };
     hints::tell(client, plan);
     // Others get what goes into the store.
     client.hold(settings.app_finishes || plan.fill.is_some());
@@ -1715,7 +1720,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     // An application that signs in connections has to find the visitor on the one that it knows.
     let seat = plan.known.seat().filter(|_| matches!(client, Client::One(_)));
     let bound = seat.as_ref().and_then(|seat| seat.place_in(&group));
-    let signs_in = app.fcgi().is_none() && bound::signs_in(&plan.known);
+    let signs_in = app.fcgi().is_none() && !contact.is_translated && bound::signs_in(&plan.known);
     let most = if signs_in && bound.is_some() {
         // Nobody else knows the first half of it.
         1
@@ -1788,7 +1793,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     Asked::Answer(answer, part) => {
                         member.health.has_answered();
                         plan.known.reply.head = here().now() - started;
-                        if let Some(is_all) = answer.offer {
+                        if let Some(is_all) = answer.offer.filter(|_| !contact.is_translated) {
                             bound::reserve(client, &plan.known, &link);
                             // Where many requests share a connection, nobody can sign in like that.
                             if is_all && matches!(client, Client::Many(many) if many.send_back()) {

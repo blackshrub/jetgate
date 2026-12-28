@@ -1223,10 +1223,13 @@ impl Loader {
         let scheme = first
             .text
             .split_once("://")
-            .filter(|(scheme, _)| scheme.starts_with('{') || scheme.bytes().all(|byte| byte.is_ascii_alphabetic()));
+            .filter(|(scheme, _)| scheme.starts_with('{') || scheme.bytes().all(|byte| byte.is_ascii_alphanumeric()));
         let (tls, rest) = match scheme {
             Some(("http", rest)) => (false, rest),
             Some(("https", rest)) => (true, rest),
+            // The programs behind FastCGI and the like do not speak HTTP.
+            Some(("h2c", rest)) if Dialect::of(line.name()).is_none() => (false, rest),
+            Some(("h2", rest)) if Dialect::of(line.name()).is_none() => (true, rest),
             Some(_) if !first.text.starts_with('{') => return self.needs(line, Some(first), "an address with http:// or https://"),
             _ => (false, &*first.text),
         };
@@ -1270,6 +1273,10 @@ impl Loader {
 
 fn is_grpc(address: &str) -> bool {
     address.starts_with("grpc://") || address.starts_with("grpcs://")
+}
+
+fn is_http2(address: &str) -> bool {
+    address.starts_with("h2c://") || address.starts_with("h2://")
 }
 
 /// Whether browsers and applications all read it as the name of a cookie.
@@ -3763,6 +3770,7 @@ impl Loader {
     /// An application, and the path that takes the place of the block's own.
     fn app(&mut self, line: &Line, words: &[Word], head: Option<&Head>) -> Option<App> {
         let Some(first) = words.first() else { return self.needs(line, None, "an address") };
+        self.same_scheme(words)?;
         let (to, tls, by) = self.target(line, words)?;
         self.ask_for(&to);
         let path = match by {
@@ -3779,11 +3787,30 @@ impl Loader {
                 None => Some(NewPath::Start { skip: 1, by }),
             },
         };
-        Some(App { to, tls, path, speaks: Speaks::Http })
+        let speaks = if is_http2(&first.text) { Speaks::Http2 } else { Speaks::Http };
+        Some(App { to, tls, path, speaks })
+    }
+
+    /// All addresses of a list are asked in the same way. One without a scheme is asked like the first.
+    fn same_scheme(&mut self, words: &[Word]) -> Option<()> {
+        let scheme = |word: &Word| word.text.split_once("://").map(|(scheme, _)| scheme.to_owned());
+        let first = words.first()?;
+        let asked = scheme(first).unwrap_or_else(|| "http".to_owned());
+        for other in items(words).skip(1).filter_map(|words| words.first()) {
+            let differs = scheme(other).is_some_and(|own| own != asked);
+            if differs && (is_http2(&first.text) || is_http2(&other.text)) {
+                let bare = other.text.split_once("://").map_or("", |(_, rest)| rest);
+                let text = format!("all addresses of a list are asked in the same way, and the first one is asked with {asked}://");
+                self.wrong(other.at, text, Fix::Here(format!("{asked}://{bare}")));
+                return None;
+            }
+        }
+        Some(())
     }
 
     /// An application that speaks gRPC. Its address is read like any other.
     fn grpc(&mut self, line: &Line, words: &[Word]) -> Option<App> {
+        self.same_scheme(words)?;
         let mut plain = words.to_vec();
         // This is as long as before, so marks stay in their places.
         plain[0].text.replace_range(..4, "http");
@@ -5195,6 +5222,21 @@ mod tests {
             let Answer::App(app) = &config.sites[0].area.answer else { panic!("{address}") };
             assert!(app.is_grpc() && app.tls == tls, "{address}");
             assert!(matches!(config.groups[0].members[0].address, Address::Ip(_, own) if own == port), "{address}");
+        }
+    }
+
+    #[test]
+    fn an_application_can_be_asked_with_http2() {
+        let all =
+            [("h2c://10.0.0.1", false, 80), ("h2://10.0.0.1/shop/", true, 443), ("h2c://10.0.0.1:8080, h2c://10.0.0.2:8080", false, 8080)];
+        for (address, tls, port) in all {
+            let config = good(&format!("http://a.test {{\n  app {address}\n}}\n"));
+            let Answer::App(app) = &config.sites[0].area.answer else { panic!("{address}") };
+            assert!(app.is_http2() && app.tls == tls && app.path.is_some() == address.contains("/shop/"), "{address}");
+            assert!(
+                config.groups[0].members.iter().all(|member| matches!(member.address, Address::Ip(_, own) if own == port)),
+                "{address}"
+            );
         }
     }
 

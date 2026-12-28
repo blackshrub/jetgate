@@ -1000,6 +1000,11 @@ pub(crate) fn word(from: &Word, text: impl Into<String>) -> Word {
     Word { text: text.into(), at: from.at, ..Word::default() }
 }
 
+/// What stands behind `proxy_http_version`.
+fn asks_http2(version: &Word) -> bool {
+    matches!(&*version.text, "2" | "2.0")
+}
+
 /// The end of a line whose key is locked.
 fn password(file: Option<&Word>) -> impl Iterator<Item = Word> {
     file.into_iter().flat_map(|file| [word(file, "password"), file.clone()])
@@ -1239,6 +1244,8 @@ impl<'a> Translator<'a> {
     fn other(&mut self, line: &Line) {
         let name = line.name();
         match fate(name) {
+            // The line `app` says it.
+            Fate::NotNeeded if name == "proxy_http_version" && line.words.get(1).is_some_and(asks_http2) => {}
             Fate::NotNeeded => {
                 let mut sizes = line.words.iter().skip(1).filter_map(|word| load::size(&word.text));
                 let most = sizes.next().zip(sizes.next()).map_or(0, |(count, size)| count.saturating_mul(size));
@@ -3573,7 +3580,21 @@ impl Translator<'_> {
                     out.push(make(line, "rewrite", vec![word(&to, "^"), word(&to, format!("{path}?")), word(&to, "stop")]));
                 }
                 let mut to = self.fill(&to);
-                if let Some(rest) = to.text.strip_prefix("http://").map(str::to_owned) {
+                if level.word("proxy_http_version").is_some_and(asks_http2) {
+                    let own = to.text.split_once("://").and_then(|(scheme, rest)| match scheme {
+                        "http" => Some(format!("h2c://{rest}")),
+                        "https" => Some(format!("h2://{rest}")),
+                        _ => None,
+                    });
+                    let Some(own) = own else {
+                        let text = "whether the way to an application with HTTP/2 is encrypted has to be known before a request comes, so \
+                                    http:// or https:// stands before the variable and not in it";
+                        let bare = line.words[1].text.split_once("://").map_or(&*line.words[1].text, |(_, rest)| rest);
+                        self.wrong(line.at(), text, Fix::Do(format!("Take it out of the variable, and write: proxy_pass http://{bare};")));
+                        return;
+                    };
+                    to.text = own;
+                } else if let Some(rest) = to.text.strip_prefix("http://").map(str::to_owned) {
                     to.text.clone_from(&rest);
                     // A group knows its ports. Without a port, an address has 80.
                     let end = rest.find('/').unwrap_or(rest.len());
@@ -4115,6 +4136,39 @@ mod tests {
         for lines in [by_header, "sticky cookie;", "sticky_strict on;", "server 10.0.0.7:8080 drain;"] {
             assert_eq!(say(&shop(lines)).1.len(), 1, "{lines}");
         }
+    }
+
+    #[test]
+    fn an_application_with_http2_is_asked_over_it() {
+        let group = "upstream shop { server 10.0.0.5:8080; }";
+        for (theirs, own) in [
+            ("http://10.0.0.5:3000", "h2c://10.0.0.5:3000"),
+            ("http://shop.internal/a/", "h2c://shop.internal/a/"),
+            ("http://shop", "h2c://shop"),
+            ("https://10.0.0.5", "h2://10.0.0.5"),
+            ("http://unix:/run/app.sock:/a/", "h2c://unix:/run/app.sock:/a/"),
+            ("http://$http_x_to", "h2c://{header.x-to}"),
+        ] {
+            let read = |above: &str, site: &str, here: &str| {
+                let text = format!("{above} {group} server {{ listen 80; {site} location / {{ {here} proxy_pass {theirs}; }} }}");
+                let (new, config) = good(&text);
+                let app = new.lines().find_map(|line| line.trim().strip_prefix("app ")).unwrap_or_default().to_owned();
+                let is_http2 = matches!(&config.sites[0].find(b"/").answer, crate::model::Answer::App(app) if app.is_http2());
+                assert_eq!(is_http2, app == own, "{new}");
+                (new, is_http2)
+            };
+            let (new, is_http2) = read("proxy_http_version 2;", "", "");
+            assert!(is_http2 && read("", "proxy_http_version 2;", "").1 && read("", "", "proxy_http_version 2.0;").1, "{new}");
+            let (old, is_http2) = read("proxy_http_version 2;", "proxy_http_version 1.1;", "");
+            assert!(!is_http2, "{old}");
+            if theirs.starts_with("https") {
+                assert_eq!(new, old.replace("app https://", "app h2://"));
+            }
+        }
+        let (_, problems, notes) =
+            say("server { listen 80; proxy_http_version 2; set $to http://10.0.0.5:3000; location / { proxy_pass $to; } }");
+        assert!(problems.len() == 1 && problems[0].contains("stands before the variable"), "{problems:?}");
+        assert!(!notes.iter().any(|note| note.contains("proxy_http_version")), "{notes:?}");
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "app",
         Inside,
-        "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com\napp grpc://127.0.0.1:50051",
+        "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com\napp h2c://10.0.0.1:8080\napp grpc://127.0.0.1:50051",
         "Passes requests on to an application. Several addresses share the work.",
     ),
     (

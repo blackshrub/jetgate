@@ -422,7 +422,28 @@ The same applies to the files of `app-certificate`.
 - **Health checks:** a group that receives requests only over HTTPS is checked over HTTPS.
 - **Errors:** if the TLS connection fails, the next server in the group receives the request. If no server is left, the client receives the
   status 502, and the log states the reason.
-- **Protocol:** HTTP/1.1. Applications that speak [gRPC](#grpc) are reached over HTTP/2.
+- **Protocol:** HTTP/1.1. With `h2://` in place of `https://` it is [HTTP/2](#applications-over-http2).
+
+## Applications over HTTP/2
+
+Most applications are reached over HTTP/1.1, which is also the fastest way to one on the same machine. An application that accepts only
+HTTP/2, or that should receive many requests over few connections, gets `h2c://` in front of its address, or `h2://` for HTTP/2 over TLS:
+
+```jetgate
+example.com {
+  app h2c://10.0.0.5:8080
+}
+```
+
+- **Everything else stays the same:** the cache, compression, health checks, retries, limits, includes and the firewall work as with
+  HTTP/1.1. All addresses of a group are reached in the same way.
+- **Connections:** requests share a connection, up to the number that the application allows at the same time. If the application closes it
+  before it has seen a request, the request is sent again.
+- **WebSocket:** these connections go to the same address over HTTP/1.1.
+- **Early Hints:** a 103 response of the application is forwarded to the browser.
+
+A visitor cannot switch to HTTP/2 with the application itself: jetgate removes `Upgrade: h2c` from every request, whatever the protocol
+of the application. Otherwise the requests that follow would pass by the login and the firewall.
 
 ## Source address and PROXY protocol
 
@@ -567,7 +588,7 @@ For a site or a path:
 
 | Line | Description | Default |
 | --- | --- | --- |
-| `app 127.0.0.1:3000` | The application server: an address, a group or a Unix socket such as `unix:/run/app.sock`. With `grpc://` in front, it receives [gRPC calls](#grpc). | |
+| `app 127.0.0.1:3000` | The application server: an address, a group or a Unix socket such as `unix:/run/app.sock`. With `h2c://` or `h2://` in front, it is reached [over HTTP/2](#applications-over-http2). With `grpc://`, it receives [gRPC calls](#grpc). | |
 | `timeout connect 5s` | Maximum time to establish a connection. | `5s` |
 | `timeout answer 5m` | Maximum time without data from the application server before the client receives [an error](errors.md). | `60s` |
 | `timeout websocket 1h` | Maximum time without data in both directions on a WebSocket connection. | the longer of `timeout answer` and `5m` |
@@ -650,6 +671,9 @@ Without `proxy_ssl_verify on`, an application with `https://` may present any ce
 `proxy_bind`, `fastcgi_bind` and `grpc_bind` are translated to [`app-from`](#source-address-and-proxy-protocol). A fixed port and
 `transparent` are not supported, and `jetgate check` reports them.
 
+`proxy_http_version 2` is translated to [`h2c://`](#applications-over-http2) in the `app` line, and to `h2://` for an application with
+`https://`. The versions 1.0 and 1.1 need no line.
+
 `grpc_pass` is translated to an `app` line with [`grpc://`](#grpc), and the related directives such as `grpc_set_header` and
 `grpc_read_timeout` are supported. As in nginx, `client_max_body_size` limits a call to 1 MB unless the configuration sets another value.
 
@@ -671,7 +695,8 @@ the response. `jetgate check` reports the lines that require more.
 | `balance leastconn`, `balance source` | `pick least-busy`, `pick by {client}` |
 | `server a 10.0.0.5:8080 slowstart 30s` | `10.0.0.5:8080 slow-start 30s` |
 | `server a 10.0.0.5:8080 maxconn 100` with `timeout queue 30s` | `10.0.0.5:8080 limit 100`, and for the group `queue 10000 30s` |
-| `server a 10.0.0.5:50051 proto h2`, also with `ssl` | `app grpc://10.0.0.5:50051`, `app grpcs://10.0.0.5:50051`, for [gRPC calls](#grpc) only |
+| `server a 10.0.0.5:8080 proto h2`, also with `ssl` | `app h2c://10.0.0.5:8080`, `app h2://10.0.0.5:8080`: [HTTP/2](#applications-over-http2) |
+| the same in a backend whose name or lines contain `grpc`, or with port 50051 | `app grpc://10.0.0.5:50051`, `app grpcs://10.0.0.5:50051`, for [gRPC calls](#grpc) only. A note names the other choice |
 | `server a 10.0.0.5:8443 ssl crt /etc/ssl/jetgate.pem` | `app https://10.0.0.5:8443` and `app-client-certificate /etc/ssl/jetgate.pem` |
 | `source 10.0.0.9` in a backend or behind a server | `app-from 10.0.0.9` |
 | `send-proxy-v2`, `send-proxy` | [`app-proxy v2`, `app-proxy v1`](#source-address-and-proxy-protocol) |

@@ -95,15 +95,19 @@ fn say(member: &Member, level: Level, what: impl FnOnce() -> String) {
 }
 
 /// Asks once, and says what is wrong.
-async fn ask(member: &Member, check: &Check, contact: &Contact) -> Result<(), String> {
+async fn ask(member: &Rc<Member>, check: &Check, contact: &Contact) -> Result<(), String> {
     let result = answer(member, check, contact).await;
     here().unlimited();
     result
 }
 
-async fn answer(member: &Member, check: &Check, contact: &Contact) -> Result<(), String> {
+async fn answer(member: &Rc<Member>, check: &Check, contact: &Contact) -> Result<(), String> {
     if let Some(service) = &check.grpc {
         return serves(member, check, service, contact).await;
+    }
+    if check.path.is_none() && contact.is_translated {
+        // Requests share connections there, and one that is open says nothing about the next.
+        return member.open(check.within, contact).await.map(drop).map_err(|e| Fault::away(&e, check.within).why().to_owned());
     }
     // The time counts until the end of the answer.
     let link = member.connect(check.within, contact).await.map_err(|e| Fault::away(&e, check.within).why().to_owned())?;

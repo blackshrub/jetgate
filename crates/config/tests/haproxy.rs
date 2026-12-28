@@ -981,17 +981,26 @@ fn servers_are_reached_as_before() {
         "queue 10000 5s\n",
         "app https://shop\n    app-certificate any\n    app-client-certificate /etc/ssl/shop.pem\n",
         "timeout websocket 1h\n",
-        "app grpcs://api\n",
+        "app h2://api\n",
         "app-client-certificate off\n",
         "app grpc://calls\n",
         "timeout websocket 5m\n",
     ] {
         assert!(said.lines.contains(line), "{line}{}", said.lines);
     }
-    assert!(said.notes.iter().any(|note| note.contains("for gRPC calls only") && note.ends_with("proto h2, alpn h2")), "{:?}", said.notes);
+    for (about, word) in [("for gRPC calls only", ": proto h2"), ("ask an application over HTTP/2", ": alpn h2")] {
+        assert!(said.notes.iter().any(|note| note.contains(about) && note.ends_with(word)), "{:?}", said.notes);
+    }
     let checked = text.replace("backend calls\n", "backend calls\noption httpchk GET /health\n");
     let problem = "17: a server for gRPC calls has no page that a check can ask for";
     assert_eq!(file("reached-check", &checked).problems, [problem]);
+    let others =
+        [(":50051", ":8080", "app h2c://calls\n"), ("server a 10.0.0.7:50051", "server grpc1 10.0.0.7:8080", "app grpc://calls\n")];
+    for (number, (old, new, line)) in others.into_iter().chain([("alpn h2\n", "alpn h2,http/1.1\n", "app https://api\n")]).enumerate() {
+        let said = file(&format!("reached-{number}"), &text.replace(old, new));
+        assert!(said.problems.is_empty() && said.lines.contains(line), "{line}{}", said.lines);
+    }
+    assert_eq!(file("reached-h2c-check", &checked.replace(":50051", ":8080")).problems, [""; 0]);
     let off = text.replace("mode http\n", "mode http\noption httpchk GET /health\n");
     let off = off.replace("backend calls\n", "backend calls\nno option httpchk\n");
     assert_eq!(file("reached-off", &off).problems, [""; 0]);

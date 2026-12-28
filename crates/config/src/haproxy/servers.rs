@@ -5,6 +5,7 @@ use super::{
     sites::{Part, Sites, time},
 };
 use crate::{
+    convert::{CALLS, HTTP2, names_grpc},
     nginx::{make, word},
     tree::{Line, Word},
 };
@@ -43,7 +44,8 @@ pub(super) struct Group {
 /// One server, with what "default-server" says about it.
 struct Server<'a> {
     slow: Option<Word>,
-    is_h2: bool,
+    /// The word that asks for HTTP/2.
+    h2: Option<&'a Word>,
     /// The version of the PROXY protocol that it hears.
     told: Option<(&'a Word, &'static str)>,
     /// The address that connections to it come from.
@@ -96,13 +98,18 @@ impl<'a> Sites<'a> {
             let time = part.timeout("queue").or_else(|| part.timeout("connect"));
             block.push(Line { words: [word(limit, "queue"), word(limit, WAITING)].into_iter().chain(time).collect(), ..Line::default() });
         }
-        if let Some(line) = part.option("httpchk").filter(|_| servers.iter().any(|server| server.is_h2 && server.is_checked)) {
+        let is_grpc = std::iter::once(part.name()).chain(said(part.own)).any(names_grpc);
+        for asked in servers.iter().filter_map(|server| server.h2) {
+            self.note(asked.at, if is_grpc { CALLS } else { HTTP2 }, &format!("{} h2", asked.text));
+        }
+        let has_calls = is_grpc && servers.iter().any(|server| server.h2.is_some() && server.is_checked);
+        if let Some(line) = part.option("httpchk").filter(|_| has_calls) {
             let what = "Write \"no option httpchk\" into this backend, and the check only connects.";
             self.wrong(line.at(), "a server for gRPC calls has no page that a check can ask for", what);
         }
         let (mut scheme, mut way) = ("", Vec::new());
         for (number, server) in servers.iter().enumerate() {
-            let own = self.way_to(server);
+            let own = self.way_to(server, is_grpc);
             if number == 0 {
                 (scheme, way) = own;
             } else if own.0 != scheme || said(&own.1) != said(&way) {
@@ -149,7 +156,7 @@ impl<'a> Sites<'a> {
             sni: None,
             host: None,
             slow: None,
-            is_h2: false,
+            h2: None,
             told: None,
             from: None,
             identity: None,
@@ -216,10 +223,7 @@ impl<'a> Sites<'a> {
             self.wrong(option.at, text, "Write send-proxy as well, or take this word out.");
         }
         // Without TLS nobody is asked about the protocol.
-        if let Some(option) = proto.or(alpn.filter(|_| new.is_tls)) {
-            new.is_h2 = true;
-            self.note(option.at, lists::CALLS, &format!("{} h2", option.text));
-        }
+        new.h2 = proto.or(alpn.filter(|_| new.is_tls));
         Some(new)
     }
 
@@ -347,12 +351,19 @@ impl<'a> Sites<'a> {
     }
 
     /// What stands in front of the name of a server, and the lines about its TLS.
-    fn way_to(&mut self, server: &Server<'a>) -> (&'static str, Vec<Line>) {
+    fn way_to(&mut self, server: &Server<'a>, is_grpc: bool) -> (&'static str, Vec<Line>) {
         let mut lines = Vec::new();
         lines.extend(server.from.clone().map(|from| make(server.line, "app-from", vec![from])));
         lines.extend(server.told.map(|(at, version)| make(server.line, "app-proxy", vec![word(at, version)])));
         if !server.is_tls {
-            return (if server.is_h2 { "grpc://" } else { "" }, lines);
+            let scheme = if server.h2.is_none() {
+                ""
+            } else if is_grpc {
+                "grpc://"
+            } else {
+                "h2c://"
+            };
+            return (scheme, lines);
         }
         lines.push(make(server.line, "app-certificate", self.trust(server)));
         if let Some(file) = server.identity {
@@ -360,7 +371,16 @@ impl<'a> Sites<'a> {
             line.words[0] = word(file, "app-client-certificate");
             lines.push(line);
         }
-        (if server.is_h2 { "grpcs://" } else { "https://" }, lines)
+        (
+            if server.h2.is_none() {
+                "https://"
+            } else if is_grpc {
+                "grpcs://"
+            } else {
+                "h2://"
+            },
+            lines,
+        )
     }
 
     /// The address of this machine that connections come from. Nothing means any.

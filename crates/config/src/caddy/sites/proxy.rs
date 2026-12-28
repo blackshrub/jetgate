@@ -1,6 +1,7 @@
 //! The applications behind Caddy.
 use super::{Sites, options::ITSELF};
 use crate::{
+    convert::{CALLS, HTTP2, names_grpc},
     nginx::{make, word},
     tree::{At, Line, Word},
 };
@@ -19,7 +20,11 @@ pub(super) struct App {
 
 /// An address as it stands behind "app". The port of HTTPS goes without saying.
 pub(super) fn shown<'a>(scheme: &str, server: &'a Word) -> &'a str {
-    server.text.strip_suffix(":443").filter(|_| scheme == "https://").unwrap_or(&server.text)
+    server.text.strip_suffix(":443").filter(|_| is_tls(scheme)).unwrap_or(&server.text)
+}
+
+fn is_tls(scheme: &str) -> bool {
+    matches!(scheme, "https://" | "h2://" | "grpcs://")
 }
 
 impl App {
@@ -67,19 +72,27 @@ impl Sites<'_> {
         }
         let scheme = match scheme {
             "" if options.is_tls => "https://",
-            "" if options.is_h2c => "grpc://",
+            "" if options.is_h2c => "h2c://",
             scheme => scheme,
         };
-        if scheme == "grpc://" {
-            let text = "app grpc:// is for gRPC calls only. For another application write its address without h2c://, and jetgate speaks HTTP/1.1 to it";
-            self.note(line.at(), text);
+        let is_grpc = self.has_calls || line.words.iter().chain(&servers).any(|word| names_grpc(&word.text));
+        let scheme = match scheme {
+            "h2c://" if is_grpc => "grpc://",
+            "https://" if options.is_h2 && is_grpc => "grpcs://",
+            "https://" if options.is_h2 => "h2://",
+            scheme => scheme,
+        };
+        match scheme {
+            "grpc://" | "grpcs://" => self.note(line.at(), CALLS),
+            "h2c://" | "h2://" => self.note(line.at(), HTTP2),
+            _ => {}
         }
         let line = Line { block: None, ..line.clone() };
         let host = self.host(line.at(), scheme, &servers, options.host.take());
         let own = |text: &str| word(&line.words[0], text);
         let written = self.servers(&line, scheme, &servers, &mut options);
         let mut first = Vec::new();
-        if scheme == "https://" {
+        if is_tls(scheme) {
             let authority = options.authority.take().unwrap_or_else(|| own("checked"));
             let mut name = options.name.take();
             if name.is_none() && options.is_group {
@@ -130,7 +143,7 @@ impl Sites<'_> {
                 own
             }
             Some(name) => Some(name.text),
-            None if scheme != "https://" => None,
+            None if !is_tls(scheme) => None,
             None => {
                 let text = if own.is_some() {
                     "over HTTPS Caddy 2.11 asks an application for its own name, and older versions for the one that visitors ask for. \
@@ -159,7 +172,7 @@ impl Sites<'_> {
         let (scheme, usual) = match scheme {
             "" | "http" => ("", 80),
             "https" => ("https://", 443),
-            "h2c" => ("grpc://", 80),
+            "h2c" => ("h2c://", 80),
             _ => {
                 let fix = "Write http://, https:// or h2c:// in front of the address, or nothing";
                 self.wrong(from.at, format!("jetgate does not read an address with {scheme}://"), fix);

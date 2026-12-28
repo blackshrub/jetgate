@@ -20,7 +20,7 @@ Linux container or in a virtual machine.
 | Not available | Alternative |
 | --- | --- |
 | Mail proxy with a login of its own | [TCP forwarding](tcp.md) of the mail ports |
-| HTTP/2 and HTTP/3 to applications | HTTP/1.1 over persistent connections. [gRPC](applications.md#grpc) uses HTTP/2. |
+| HTTP/3 to applications | HTTP/1.1 or [HTTP/2](applications.md#applications-over-http2) |
 
 ## TLS
 
@@ -36,7 +36,7 @@ Linux container or in a virtual machine.
 
 - The rules check requests. They check [responses](firewall.md#responses) and [WebSocket messages](firewall.md#websocket-messages) only where
   a line enables this.
-- The content of gRPC messages and TCP services is not checked.
+- The content of gRPC messages, and of TCP and UDP services, is not checked.
 - [Limitations](firewall.md#limitations) lists the differences from ModSecurity.
 
 ## Assurance

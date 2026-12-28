@@ -426,6 +426,8 @@ pub enum Speaks {
     Fcgi(Box<Fcgi>),
     /// gRPC, and so HTTP/2.
     Grpc,
+    /// HTTP/2. All else is as with HTTP/1.1.
+    Http2,
 }
 
 impl App {
@@ -435,6 +437,10 @@ impl App {
 
     pub fn is_grpc(&self) -> bool {
         matches!(self.speaks, Speaks::Grpc)
+    }
+
+    pub fn is_http2(&self) -> bool {
+        matches!(self.speaks, Speaks::Http2)
     }
 }
 

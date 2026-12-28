@@ -2535,3 +2535,22 @@ fn a_balancer_that_a_group_cannot_replace_is_refused() {
     let said = checked.report(&folder, true);
     assert!(!checked.is_fine() && said.contains("ServerName shop.example.com"), "{said}");
 }
+
+#[test]
+fn applications_with_http2_are_asked_over_it() {
+    for (theirs, own) in [("http", "h2c"), ("https", "h2")] {
+        let read = |scheme: &str| {
+            let servers = format!("BalancerMember {scheme}://10.0.0.6:8081\nBalancerMember {scheme}://10.0.0.7:8081\n");
+            let site = one_site(&format!(
+                "SSLProxyEngine on\nProxyPreserveHost On\n<Proxy balancer://both>\n{servers}</Proxy>\nProxyPass /shop/ {scheme}://10.0.0.5:8443/shop/\n\
+                 ProxyPassReverse /shop/ {theirs}://10.0.0.5:8443/shop/\nProxyPass / balancer://both/\n"
+            ));
+            said(&format!("http2-{scheme}"), &site).0
+        };
+        let new = read(own);
+        assert_eq!(new, read(theirs).replace(&format!("app {theirs}://"), &format!("app {own}://")));
+        assert_eq!(new.matches(&format!("app {own}://")).count(), 2, "{new}");
+    }
+    let socket = said("http2-socket", &one_site("ProxyPass / unix:/run/app.sock|h2c://localhost/\n")).0;
+    assert!(socket.contains("app h2c://unix:/run/app.sock\n"), "{socket}");
+}

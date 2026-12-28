@@ -264,7 +264,11 @@ fn applications_are_reached_as_caddy_does_it() {
     assert_eq!(one("no-port", "* http://shop.internal"), ["app shop.internal:80", FOR, LONG]);
     assert_eq!(one("socket", "unix//run/app.sock"), ["app unix:/run/app.sock", FOR, LONG]);
     assert_eq!(one("several", "10.0.0.5:8080 [fd00::2]:8080"), ["app 10.0.0.5:8080, [fd00::2]:8080", FOR, LONG]);
-    assert_eq!(one("h2c", "h2c://10.0.0.5:50051"), ["app grpc://10.0.0.5:50051", FOR, LONG]);
+    assert_eq!(one("h2c", "h2c://10.0.0.5:8080 h2c://10.0.0.6"), ["app h2c://10.0.0.5:8080, h2c://10.0.0.6:80", FOR, LONG]);
+    assert_eq!(one("grpc", "h2c://10.0.0.5:50051"), ["app grpc://10.0.0.5:50051", FOR, LONG]);
+    assert_eq!(one("grpc-name", "h2c://grpc.internal:9000"), ["app grpc://grpc.internal:9000", FOR, LONG]);
+    let named = sites("grpc-site", "grpc.example.com {\n\treverse_proxy h2c://10.0.0.5:9000\n}\n");
+    assert!(named.contains("app grpc://10.0.0.5:9000\n"), "{named}");
     let https = ["app-certificate checked", FOR, LONG];
     assert_eq!(one("two-https", "https://10.0.0.5 https://10.0.0.6")[1..], https);
     // A block has the headers of the site around it.
@@ -395,11 +399,13 @@ fn transports_say_how_an_application_is_reached() {
     let files = ["tls_trust_pool file /etc/ssl/ca.pem", "tls_client_auth /etc/ssl/app.pem /etc/ssl/app.key"];
     let own = ["app-certificate /etc/ssl/ca.pem", "app-client-certificate /etc/ssl/app.pem /etc/ssl/app.key"];
     one("files", &files, &[app, own[0], own[1], FOR, host, LONG]);
+    one("h2", &[&files[..], &["versions 2"]].concat(), &[&app.replace("https://", "h2://"), own[0], own[1], FOR, host, LONG]);
     let times = ["dial_timeout 5s", "response_header_timeout 2m", "read_timeout 90s", "write_timeout 10s"];
     let others = ["versions 1.1 2", "keepalive 2m", "keepalive_idle_conns 10", "compression off", "max_conns_per_host 9"];
     let own = ["app 10.0.0.5:8443", FOR, "timeout connect 5s", "timeout answer 2m"];
     one("times", &[&times[..], &others].concat(), &own);
-    one("grpc", &["versions h2c 2"], &["app grpc://10.0.0.5:8443", FOR, LONG]);
+    one("h2c", &["versions h2c 2"], &["app h2c://10.0.0.5:8443", FOR, LONG]);
+    one("h2-without-tls", &["versions 2"], &["app 10.0.0.5:8443", FOR, LONG]);
     let own = ["app 10.0.0.5:8443", "app-proxy v2", "app-from 10.0.0.9", FOR, LONG];
     for (number, address) in ["10.0.0.9", "10.0.0.9:0", "tcp4/10.0.0.9"].iter().enumerate() {
         one(&format!("told-{number}"), &["proxy_protocol v2", &format!("local_address {address}")], &own);
@@ -420,6 +426,9 @@ fn options_hold_for_their_own_application_only() {
 
 #[test]
 fn options_that_are_not_read() {
+    let calls = "request_buffers 1MB\n\t\ttransport http {\n\t\t\tversions h2c\n\t\t}";
+    let calls = problems("calls-held-back", &format!(":8080 {{\n\treverse_proxy 10.0.0.5:50051 {{\n\t\t{calls}\n\t}}\n}}\n"));
+    assert_eq!(calls, ["3 gRPC passes every message on at once, so nothing is held back here"]);
     let one = |name: &str, option: &str| {
         let app = format!("reverse_proxy 10.0.0.5:80 10.0.0.6:80 {{\n\t\t{option}\n\t}}");
         let all = problems(name, &format!(":8080 {{\n\t{app}\n}}\n"));
@@ -448,10 +457,6 @@ fn options_that_are_not_read() {
         (&format!("header_up X-A {version}"), &format!("3 jetgate does not read what Caddy puts in for each request here: {version}")),
         ("header_up Host {upstream_hostport}", names),
         ("health_interval 1.5s", "3 \"health_interval\" needs a time in whole numbers"),
-        (
-            "request_buffers 1MB\n\t\ttransport http {\n\t\t\tversions h2c\n\t\t}",
-            "3 gRPC passes every message on at once, so nothing is held back here",
-        ),
         ("health_status ok", "3 \"health_status\" needs a status"),
         ("transport fastcgi", "3 jetgate does not read \"transport fastcgi\" of \"reverse_proxy\""),
         ("transport http {\n\t\t\tresolvers 10.0.0.53\n\t\t}", "4 jetgate does not read \"resolvers\" of \"transport http\""),

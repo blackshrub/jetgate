@@ -98,11 +98,14 @@ struct Sites<'a> {
     /// Certificates come from an authority of Caddy itself.
     inside: bool,
     told: HashSet<&'static str>,
+    /// Whether the name of the site that is read says gRPC.
+    has_calls: bool,
 }
 
 pub fn translate(sources: &Sources, blocks: &[Line], said: Translated) -> Translated {
     let (top, told) = (Vec::new(), HashSet::new());
-    let mut sites = Sites { sources, said, top, http: 80, https: 443, http3: true, leads: true, gets: true, inside: false, told };
+    let mut sites =
+        Sites { sources, said, top, http: 80, https: 443, http3: true, leads: true, gets: true, inside: false, told, has_calls: false };
     let is_server = |block: &&Line| block.name() == "{" && !block.words[0].quoted;
     for option in blocks.iter().filter(is_server).flat_map(|block| block.block.iter().flatten()) {
         sites.setting(option);
@@ -266,6 +269,7 @@ impl<'a> Sites<'a> {
     }
 
     fn site(&mut self, site: &Line, addresses: &[Address], (taken, usual): (&HashSet<&str>, &HashSet<&str>), out: &mut Vec<Line>) {
+        self.has_calls = site.words.iter().any(|word| crate::convert::names_grpc(&word.text));
         let lines = site.block.as_deref().unwrap_or_default();
         let (mut names, mut leads, mut block) = (Vec::new(), Vec::new(), Vec::new());
         let (has_files, inside) = self.tls(lines, &mut block);

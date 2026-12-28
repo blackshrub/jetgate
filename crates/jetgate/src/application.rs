@@ -3,6 +3,7 @@ pub mod check;
 pub mod health;
 pub mod queue;
 pub mod sticky;
+mod translate;
 
 use crate::{
     clock, faults,
@@ -202,8 +203,9 @@ impl Usual {
     }
 }
 
-fn no_http2() -> io::Error {
-    io::Error::new(ErrorKind::Unsupported, "it does not speak HTTP/2 there, and gRPC needs it")
+fn no_http2(contact: &Contact) -> io::Error {
+    let why = if contact.is_translated { "its address begins with h2://" } else { "gRPC needs it" };
+    io::Error::new(ErrorKind::Unsupported, format!("it does not speak HTTP/2 there, and {why}"))
 }
 
 /// How an application is contacted. A connection that was made in another way does not do.
@@ -215,6 +217,8 @@ pub struct Contact {
     pub from: Option<IpAddr>,
     /// What it hears first: who the visitor is, or that this is only a check. Such a connection serves nobody else.
     pub told: Option<(ProxyProtocol, Option<Told>)>,
+    /// The application speaks HTTP/2, and whoever asks for the connection HTTP/1.1.
+    pub is_translated: bool,
 }
 
 impl Contact {
@@ -237,6 +241,8 @@ pub struct Connected {
     is_for_one: Cell<bool>,
     /// Where that visitor finds it again.
     seat: RefCell<Weak<Seat>>,
+    /// It only leads to a translator, which contacts the application like this.
+    translated: Option<Rc<Contact>>,
 }
 
 impl Connected {
@@ -455,7 +461,8 @@ impl Member {
     /// A connection that is still open, and that has carried requests before. One that is encrypted belongs to its name and its kind of
     /// check.
     pub fn used(&self, contact: &Contact) -> Option<Connected> {
-        if contact.told.is_some() {
+        // A new one shows first whether the application is there.
+        if contact.told.is_some() || contact.is_translated && !crate::grpc::has_room(self, contact) {
             return None;
         }
         let mut idle = self.idle.borrow_mut();
@@ -470,6 +477,9 @@ impl Member {
 
     /// Whether the connection was made in the way that is needed now.
     fn fits(&self, link: &Connected, contact: &Contact) -> bool {
+        if contact.is_translated || link.translated.is_some() {
+            return contact.is_translated && link.translated.as_ref().is_some_and(|own| own.is_same(contact));
+        }
         link.from == contact.from
             && match &contact.secured {
                 Some(secured) => link.with_tls(|tls| tls.is_by(&secured.by, secured.name(self))) == Some(true),
@@ -478,7 +488,10 @@ impl Member {
     }
 
     /// A new connection, with the handshake of TLS if it is to be encrypted, all within this time.
-    pub async fn connect(&self, time: Duration, contact: &Contact) -> io::Result<Connected> {
+    pub async fn connect(self: &Rc<Self>, time: Duration, contact: &Contact) -> io::Result<Connected> {
+        if contact.is_translated {
+            return translate::connect(self, time, contact).await;
+        }
         let (link, came) = self.open(time, contact).await?;
         if came.is_empty() { Ok(link) } else { Err(io::Error::new(ErrorKind::InvalidData, "it sends something before it is asked")) }
     }
@@ -500,14 +513,15 @@ impl Member {
         if let Some(connection) = secured {
             came = socket.encrypt(connection, Part::EMPTY).await.map_err(|e| match e.kind() {
                 ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => ErrorKind::UnexpectedEof.into(),
-                _ if e.get_ref().and_then(|e| e.downcast_ref()).is_some_and(tls::Error::is_about_protocols) => no_http2(),
+                _ if e.get_ref().and_then(|e| e.downcast_ref()).is_some_and(tls::Error::is_about_protocols) => no_http2(contact),
                 _ => e,
             })?;
             if is_http2 && socket.with_tls(|tls| tls.alpn() == Some(b"h2".as_slice())) != Some(true) {
-                return Err(no_http2());
+                return Err(no_http2(contact));
             }
         }
-        Ok((Connected { socket, from: contact.from, is_for_one: Cell::new(contact.told.is_some()), seat: RefCell::default() }, came))
+        let is_for_one = Cell::new(contact.told.is_some());
+        Ok((Connected { socket, from: contact.from, is_for_one, seat: RefCell::default(), translated: None }, came))
     }
 
     /// A socket for datagrams to one of its addresses. None if there are no more of them.

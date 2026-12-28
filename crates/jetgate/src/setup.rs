@@ -980,7 +980,8 @@ impl Setup {
         let told = versions.and_then(|versions| Some((*versions.first()?, None)));
         let is_open = !streams.is_empty() || uses.iter().any(|(_, app)| !app.tls);
         let secured = if is_open { None } else { self.secured_for(about, group, &uses) };
-        Contact { secured, from, told }
+        let is_translated = streams.is_empty() && !uses.is_empty() && uses.iter().all(|(_, app)| app.is_http2());
+        Contact { secured, from, told, is_translated }
     }
 
     /// The encryption for a check, with the certificate that the requests want.
@@ -989,7 +990,8 @@ impl Setup {
         let mut by = self.client(settings);
         let check = about.check.as_ref()?;
         // Some that speak gRPC do not let anybody in who does not say so at once.
-        if check.grpc.is_some() || check.path.is_none() && uses.iter().all(|(_, app)| app.is_grpc()) {
+        let is_http2 = |app: &model::App| app.is_http2() || app.is_grpc() && check.path.is_none();
+        if check.grpc.is_some() || uses.iter().all(|(_, app)| is_http2(app)) {
             by = by.for_http2();
         }
         let (by, name) = match settings.app_name.as_ref().map(|name| name.as_fixed()) {
