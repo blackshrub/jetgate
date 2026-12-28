@@ -1,5 +1,5 @@
-//! Visitors who stay with the application that answered them first. A cookie says which one it was, as a hash that only this server can
-//! make, so nobody learns an address from it or can try whether a guess is right.
+//! Visitors who stay with the application that answered them first. A cookie says which one it was, as a hash that only this server and
+//! the others of its cluster can make, so nobody learns an address from it or can try whether a guess is right.
 use super::{Busy, Group, Member, group_of};
 use crate::{
     certificates, clock,
@@ -32,8 +32,8 @@ pub struct Sticky {
     values: Vec<String>,
 }
 
-/// The key of this server. All workers have the same, and it is in a file, so the next start has it too.
-fn key() -> &'static hmac::Key {
+/// The key of a server without a cluster. All workers have the same, and it is in a file, so the next start has it too.
+fn own_key() -> &'static hmac::Key {
     static KEY: OnceLock<hmac::Key> = OnceLock::new();
     KEY.get_or_init(|| {
         let path = certificates::state().join(FILE);
@@ -78,9 +78,14 @@ fn kept(path: &Path) -> io::Result<Secret> {
 }
 
 impl Sticky {
-    pub(super) fn new(name: &str, time: Option<Duration>, members: &[Rc<Member>]) -> Self {
+    /// `shared` is the key of the cluster, with which every server of it has the same cookie for an address.
+    pub(super) fn new(name: &str, time: Option<Duration>, members: &[Rc<Member>], shared: Option<&hmac::Key>) -> Self {
+        let key = match shared {
+            Some(key) => key,
+            None => own_key(),
+        };
         let value = |member: &Rc<Member>| {
-            let tag = hmac::sign(key(), member.name.as_bytes());
+            let tag = hmac::sign(key, member.name.as_bytes());
             tag.as_ref()[..8].iter().fold(String::new(), |mut value, byte| {
                 let _ = write!(value, "{byte:02x}");
                 value

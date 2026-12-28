@@ -101,6 +101,12 @@ impl Cluster {
         self.secret
     }
 
+    /// For the cookies that say with which application a visitor stays: every server of the cluster has the same key and knows the visitors
+    /// of the others.
+    pub fn sticky(&self) -> StickyKey {
+        StickyKey(derive(&self.root, &[b"sticky"]))
+    }
+
     /// A number for a [`Message::Proof`] or a [`Message::Purge`]. Each start of a server counts from another random number, so that no answer
     /// is taken for the answer to someone else.
     pub fn number(&mut self) -> u64 {
@@ -197,6 +203,15 @@ impl Secret {
         let mut hasher = std::hash::SipHasher::new_with_keys(self.0[0], self.0[1]);
         hasher.write(key);
         hasher.finish()
+    }
+}
+
+/// A key for the cookies of sticky sessions. It has no `Debug`, so that it does not get into a log.
+pub struct StickyKey([u8; 32]);
+
+impl StickyKey {
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 }
 
@@ -406,5 +421,16 @@ mod tests {
         // The example in the paper on SipHash.
         let secret = Secret([0x0706_0504_0302_0100, 0x0f0e_0d0c_0b0a_0908]);
         assert_eq!(secret.hash_of(&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]), 0xa129_ca61_49be_45e5);
+    }
+
+    #[test]
+    fn each_purpose_has_a_secret_of_its_own() {
+        let other: &[u8] = b"another key that is long enough for this test";
+        let [one, same, other] = [(KEY, 1), (KEY, 2), (other, 1)].map(|(key, own)| Cluster::new(key, own, [0; 16], NOW).unwrap());
+        let sticky = *one.sticky().bytes();
+        assert_eq!(sticky, *same.sticky().bytes());
+        assert_ne!(sticky, *other.sticky().bytes());
+        let hash = one.secret().0.map(u64::to_be_bytes).concat();
+        assert_ne!(sticky[..16], hash[..]);
     }
 }

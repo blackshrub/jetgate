@@ -16,6 +16,7 @@ use crate::{
     socket::{Either, Socket, first_of},
     told::{self, Told},
 };
+use aws_lc_rs::hmac;
 use config::model::{self, Config, Pick, ProxyProtocol};
 use health::Health;
 use queue::{Front, Queue};
@@ -576,8 +577,8 @@ impl Drop for Busy {
 
 impl Group {
     /// Members that were in the group before, just as they are now, go on with their connections and with what is known about them. Of
-    /// one that is different now, only what was counted stays.
-    pub fn new(group: &model::Group, names: &Names, before: Option<&Self>) -> Self {
+    /// one that is different now, only what was counted stays. `key` is that of the cluster, for sticky sessions.
+    pub fn new(group: &model::Group, names: &Names, key: Option<&hmac::Key>, before: Option<&Self>) -> Self {
         let mut before = before.map_or_else(Vec::new, |before| before.members.clone());
         let members = group.members.iter().map(|member| {
             let mut new = Member::new(member, group, names);
@@ -591,7 +592,7 @@ impl Group {
         });
         let members: Vec<_> = members.collect();
         let queue = group.queue.map(|(most, time)| (Queue::of(&group.name), most, time));
-        let sticky = group.sticky.as_ref().map(|(name, time)| Sticky::new(name, *time, &members));
+        let sticky = group.sticky.as_ref().map(|(name, time)| Sticky::new(name, *time, &members, key));
         Self { members, pick: group.pick.clone(), turn: Cell::new(0), queue, sticky }
     }
 
@@ -792,7 +793,7 @@ pub fn single(text: &str, names: &Names) -> Option<Group> {
     };
     let name = text.to_owned();
     let group = model::Group { name, members: vec![member], keep: 64, keep_time: Duration::from_secs(60), ..Default::default() };
-    Some(Group::new(&group, names, None))
+    Some(Group::new(&group, names, None, None))
 }
 
 #[cfg(test)]
@@ -816,7 +817,7 @@ mod tests {
             slow_start: Duration::from_millis(slow),
         };
         let members = members.iter().enumerate().map(member).collect();
-        Group::new(&model::Group { name: name.to_owned(), members, pick, ..model::Group::default() }, &Names::default(), None)
+        Group::new(&model::Group { name: name.to_owned(), members, pick, ..model::Group::default() }, &Names::default(), None, None)
     }
 
     /// How many of so many requests each gets that end before the next one comes.

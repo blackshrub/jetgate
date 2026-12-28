@@ -158,7 +158,7 @@ All functions are part of the one program and need no additional module.
 | [Applications](docs/applications.md) | HTTP, HTTPS with certificate verification, WebSocket, [gRPC](docs/applications.md#grpc), also [from web pages](docs/applications.md#calls-from-web-pages), [PHP-FPM, FastCGI, uWSGI and SCGI](docs/php.md), [includes in pages](docs/applications.md#includes), [a copy of each request](docs/copy.md) for a test system |
 | [Delivery](docs/compression.md) | HTTP/1.1, HTTP/2 and HTTP/3, Zstandard, Brotli and gzip, [prioritised delivery and 103 Early Hints](docs/order.md) |
 | [TCP and TLS forwarding](docs/tcp.md) | Databases, mail and other protocols, by port or by server name |
-| [Act-as-One Cluster](docs/cluster.md) | Several servers share their rate limits, their blocked clients, cache purges and the proofs for certificates, directly and without a database |
+| [Act-as-One Cluster](docs/cluster.md) | Several servers share their rate limits, their blocked clients, sticky sessions, cache purges and the proofs for certificates, directly and without a database |
 | [Operation](docs/running.md) | Configuration changes and upgrades without interrupting requests, [Prometheus metrics](docs/metrics.md), [error responses](docs/errors.md) for browsers and for programs, return to the previous version if a new one fails |
 
 <details>

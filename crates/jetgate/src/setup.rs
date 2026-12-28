@@ -778,9 +778,10 @@ impl Setup {
     /// Takes over what still fits from the one before, which nobody new gets from now on.
     pub fn new(live: Arc<Live>, before: Option<&Self>) -> Self {
         before.iter().for_each(|before| before.is_old.set(true));
+        let key = live.mates.as_ref().map(|mates| &mates.sticky);
         let groups = live.config.groups.iter().map(|group| {
             let same = before.and_then(|before| before.groups.iter().zip(&before.config().groups).find(|(_, old)| old.name == group.name));
-            Rc::new(Group::new(group, &live.lookup, same.map(|(group, _)| &**group)))
+            Rc::new(Group::new(group, &live.lookup, key, same.map(|(group, _)| &**group)))
         });
         let watches = live.firewalls.iter().map(|judge| {
             let same =

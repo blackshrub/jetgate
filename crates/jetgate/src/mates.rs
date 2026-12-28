@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use aws_lc_rs::rand;
+use aws_lc_rs::{hmac, rand};
 use cache::Store;
 use certificates::Answers;
 use cluster::{Cluster, Due, EVERY_STORE, LONGEST, LONGEST_KEY, Message, Pending, Secret};
@@ -63,6 +63,8 @@ pub struct Mates {
     members: Vec<(u32, SocketAddr)>,
     key: Vec<u8>,
     pub secret: Secret,
+    /// For the cookies of sticky sessions.
+    pub sticky: hmac::Key,
     /// The place of this server among them.
     own: OnceLock<usize>,
     /// What the thread has not sent yet.
@@ -104,7 +106,8 @@ impl Mates {
             return Err(format!("{at}: the key {path} is shorter than {SHORTEST_KEY} characters. {cure}."));
         }
         // The one that speaks for this server is made later, when it is known which of them this is.
-        let secret = Cluster::new(&key, 0, [0; 16], 0).map_err(|why| format!("{at}: {why}"))?.secret();
+        let cluster = Cluster::new(&key, 0, [0; 16], 0).map_err(|why| format!("{at}: {why}"))?;
+        let (secret, sticky) = (cluster.secret(), hmac::Key::new(hmac::HMAC_SHA256, cluster.sticky().bytes()));
         let mut members: Vec<(u32, SocketAddr)> = Vec::new();
         for ip in line.members.iter().map(IpAddr::to_canonical) {
             let number = match ip {
@@ -127,6 +130,7 @@ impl Mates {
                 members,
                 key,
                 secret,
+                sticky,
                 own: OnceLock::new(),
                 queue: Mutex::default(),
                 heard: Mutex::new(Heard::since(clock::since_1970())),

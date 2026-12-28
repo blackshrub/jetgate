@@ -34,6 +34,7 @@ the same to a [monitoring system](metrics.md).
 | --- | --- |
 | [Rate limits](access.md#rate-limits) | The requests of a client count together, whichever server receives them. |
 | [Brute-force protection](access.md#brute-force-protection) | Failed logins count together. A client that is blocked on one server is blocked on all. |
+| [Sticky sessions](applications.md#sticky-sessions) | A client stays on its application server, whichever server receives the request. |
 | [Cache purges](cache.md#cache-purge) | A purge applies to all servers: with `jetgate purge`, with the method `PURGE` and with `purge`. |
 | [Certificate orders](certificates.md) | The certificate authority can request the proof from any server, for example if a name leads to all of them. |
 
@@ -92,7 +93,7 @@ Purges that are not confirmed when a server ends are not repeated after its next
   `jetgate_cluster_messages_refused_total` counts them. Use a time service such as chrony or systemd-timesyncd.
 
 To replace the key, copy the new file to all servers and reload them. Until the last one is reloaded, servers with different keys do not
-exchange messages.
+exchange messages. Replacing the key also assigns the clients of [sticky sessions](applications.md#sticky-sessions) again.
 
 ## Directive reference
 

@@ -136,6 +136,10 @@ shop.example.com {
   After that, the client is assigned again. Without a time, the cookie ends with the browser session.
 - **Content of the cookie:** the cookie contains a keyed hash, which does not reveal the address of the server. The key is stored in
   `/var/lib/jetgate/sticky.key`, so assignments remain valid after a restart.
+- **Several jetgate servers:** in an [Act-as-One Cluster](cluster.md), the key is derived from the key file of the cluster, and
+  `sticky.key` is not used. A client stays on its application server, whichever jetgate server receives the request. List the application
+  servers with the same addresses on every jetgate server, in any order. Do not use `127.0.0.1` or a `unix:`
+  address, because they refer to a different machine on each of them. When the line `cluster` is added or removed, all clients are assigned again.
 - **Visibility:** the cookie is not forwarded to the application server, and scripts in the page cannot read it.
 - **Paused servers:** a paused server continues to serve the clients assigned to it. New clients are assigned to other servers.
   `jetgate pause --end` also assigns its existing clients to another server.

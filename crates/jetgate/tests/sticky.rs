@@ -5,7 +5,7 @@ use common::{PATIENCE, Server, ask};
 use std::{
     fs,
     io::{BufRead, BufReader, Write},
-    net::{TcpListener, TcpStream},
+    net::{TcpListener, TcpStream, UdpSocket},
     os::unix::fs::PermissionsExt,
     process::Command,
     sync::{
@@ -191,6 +191,47 @@ fn all_workers_know_all_visitors() {
             }
         }
     }
+}
+
+#[test]
+fn every_server_of_a_cluster_knows_the_visitors() {
+    let [one, two] = ["first", "second"].map(|name| App::start(name).1);
+    // Nobody else gets this port, because it is held at an address that no server has.
+    let held = UdpSocket::bind("127.0.0.3:0").unwrap();
+    let cluster = format!("cluster 127.0.0.1 127.0.0.2 {{\nkey cluster.key\nport {}\n}}\n", held.local_addr().unwrap().port());
+    // The second server names the applications in another order.
+    let alone = [(1, [&one, &two]), (2, [&two, &one])].map(|(number, [one, two])| {
+        site(&format!("{one}\n{two}\nsticky shop-server")).replace("listen 127.0.0.1:", &format!("listen 127.0.0.{number}:"))
+    });
+    let mut servers = alone.each_ref().map(|config| Server::with(config, &[]));
+    let own_key = |server: &Server| server.folder.join("state/sticky.key");
+    let old = cookie_of(&servers[0], "first");
+    assert!(visit(&servers[1], "/", &old).1.is_some(), "each of them has a key of its own");
+
+    for (server, config) in servers.iter().zip(&alone) {
+        let key = server.folder.join("cluster.key");
+        fs::write(&key, "key".repeat(20)).unwrap();
+        fs::set_permissions(&key, PermissionsExt::from_mode(0o600)).unwrap();
+        let (is_done, said) = server.change(&format!("{cluster}{config}"));
+        assert!(is_done, "{said}");
+    }
+    let [first, second] = ["first", "second"].map(|name| (name.to_owned(), cookie_of(&servers[0], name)));
+    for (name, cookie) in [&first, &second] {
+        for _ in 0..20 {
+            assert_eq!(visit(&servers[1], "/", cookie), (name.clone(), None));
+        }
+    }
+    assert!(visit(&servers[0], "/", &old).1.is_some(), "a cookie from before the reload says nothing any more");
+
+    // A server that starts with the line makes no key of its own.
+    fs::remove_file(own_key(&servers[1])).unwrap();
+    assert!(servers[1].restart().0);
+    assert_eq!(visit(&servers[1], "/", &first.1), (first.0.clone(), None));
+    assert!(!own_key(&servers[1]).exists());
+
+    // Without the line its own key counts again.
+    assert!(servers[0].change(&alone[0]).0);
+    assert_eq!(visit(&servers[0], "/", &old), (first.0, None));
 }
 
 #[test]
