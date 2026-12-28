@@ -1087,6 +1087,7 @@ impl<'s> Known<'s> {
             Value::AppSize if self.reply.status > 0 => return write(out, self.reply.size),
             Value::Version => env!("CARGO_PKG_VERSION").as_bytes(),
             Value::Process => return write(out, std::process::id()),
+            place if place.is_place() => return self.setup.atlas().write(self.client.ip(), place, out),
             Value::Http2 if self.protocol() == b"HTTP/2.0" => b"h2",
             Value::Http3 if self.protocol() == b"HTTP/3.0" => b"h3",
             // What does not apply to this request is empty.

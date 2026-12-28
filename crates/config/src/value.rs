@@ -58,6 +58,18 @@ values! {
     "client" Client "The address of the visitor.",
     "client.network" ClientNetwork "The same, but for IPv6 the network of its first 64 bits, which belongs to one visitor as a whole.",
     "client.port" ClientPort "The port of the visitor.",
+    "client.country" Country "The country of this address in two letters, such as ID. This and the next ones need the line \"countries\".",
+    "client.country-name" CountryName "Its name in English.",
+    "client.continent" Continent "Its continent in two letters, such as AS.",
+    "client.region" Region "The largest part of the country that the address belongs to, as its code, such as JK.",
+    "client.region-name" RegionName "The name of this part in English.",
+    "client.city" City "The city in English.",
+    "client.postcode" Postcode "The postcode.",
+    "client.time-zone" TimeZone "The time zone, such as Asia/Jakarta.",
+    "client.latitude" Latitude "The latitude in degrees.",
+    "client.longitude" Longitude "The longitude in degrees.",
+    "client.network-number" NetworkNumber "The number of the network that the address belongs to (AS number).",
+    "client.network-owner" NetworkOwner "The organization that runs this network.",
     "peer" Peer "The address that the connection comes from.",
     "forwarded-for" ForwardedFor "The header X-Forwarded-For with this visitor added.",
     "user" User "Who has logged in.",
@@ -110,6 +122,15 @@ values! {
     "http3" Http3 "h3, or nothing.",
     "version" Version "The version of jetgate.",
     "process" Process "The number of the process.",
+}
+
+impl Value {
+    /// Whether only the files of the line `countries` can say it.
+    pub fn is_place(&self) -> bool {
+        use Value::*;
+        matches!(self, Country | CountryName | Continent | Region | RegionName | City | Postcode | TimeZone)
+            || matches!(self, Latitude | Longitude | NetworkNumber | NetworkOwner)
+    }
 }
 
 /// Those that go on with a name or are a number, each with an example.

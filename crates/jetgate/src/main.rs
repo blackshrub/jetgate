@@ -5,6 +5,7 @@
 //! FILE is a configuration, and FOLDER one with configurations in it, or with files to show on http://localhost:8080.
 //! For everything else: jetgate help
 mod application;
+mod atlas;
 mod buffers;
 mod certificates;
 mod clock;

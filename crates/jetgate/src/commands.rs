@@ -694,7 +694,11 @@ impl Found {
                 let seen = seen.borrow();
                 let certificates = live.ports.notes.iter().map(|note| at_place(note, &seen, &|at| sources.place(at)));
                 let certificates = certificates.map(|(at, text)| (at, text.to_owned()));
-                let notes = login::notes(live, &self.base).into_iter().chain(live.rule_notes.clone()).chain(certificates);
+                let notes = login::notes(live, &self.base)
+                    .into_iter()
+                    .chain(live.rule_notes.clone())
+                    .chain(live.atlas.notes.clone())
+                    .chain(certificates);
                 self.checked.notes.extend(notes.map(|(at, text)| Problem::note(at, text)));
                 match Rights::find(&live.config) {
                     Ok(rights) => {

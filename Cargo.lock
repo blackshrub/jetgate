@@ -257,6 +257,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "countries"
+version = "0.0.1"
+
+[[package]]
 name = "cpufeatures"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -475,6 +479,7 @@ dependencies = [
  "cluster",
  "compress",
  "config",
+ "countries",
  "fastcgi",
  "firewall",
  "grpcweb",

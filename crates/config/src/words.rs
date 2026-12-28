@@ -382,6 +382,13 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("map", Top, "map {mobile} from {header.user-agent} { ~*phone 1 }", "Gives a value for a value."),
     ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like."),
     ("cache-store", Top, "cache-store pictures 1GB", "Makes a cache of its own."),
+    (
+        "countries",
+        Top,
+        "countries /var/lib/countries/country.mmdb\ncountries /var/lib/countries/city.mmdb /var/lib/countries/networks.mmdb",
+        "Files that say where an address is, in the format .mmdb. They fill {client.country}, {client.city}, {client.network-owner} and the \
+         other values of this kind. A new file counts within a minute.",
+    ),
 ];
 
 /// Lines that are right, the usual one first.

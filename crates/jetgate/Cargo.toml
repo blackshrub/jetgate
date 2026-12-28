@@ -12,6 +12,7 @@ certificates = { path = "../certificates" }
 cluster = { path = "../cluster" }
 compress = { path = "../compress" }
 config = { path = "../config" }
+countries = { path = "../countries" }
 fastcgi = { path = "../fastcgi" }
 firewall = { path = "../firewall" }
 grpcweb = { path = "../grpcweb" }

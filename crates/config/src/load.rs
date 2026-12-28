@@ -361,6 +361,7 @@ impl Loader {
         loader.protect_sessions();
         loader.stay_inside();
         loader.ask_nobody_in_vain();
+        loader.know_places();
         loader.config.listeners.sort_by_key(|listener| format!("{:?}", listener.address));
         if self.problems.is_empty() { Ok((self.config, self.notes)) } else { Err(self.problems) }
     }
@@ -655,6 +656,11 @@ impl Loader {
                 for value in text.values() {
                     match value {
                         Value::Login(name) if !self.config.login_claims.contains(name) => self.config.login_claims.push(name.clone()),
+                        value if value.is_place() && !self.config.places.iter().any(|(_, known)| known == value) => {
+                            let name = value.to_string();
+                            let column = word.at.column + word.text.find(&name).unwrap_or(0) as u32 + u32::from(word.quoted);
+                            self.config.places.push((At { column, length: name.len() as u32, ..word.at }, value.clone()));
+                        }
                         _ => {}
                     }
                 }
@@ -684,6 +690,15 @@ impl Loader {
                 Text::default()
             }
         }
+    }
+
+    /// Without a file, nothing would ever stand there.
+    fn know_places(&mut self) {
+        let Some((at, value)) = self.config.places.first().filter(|_| self.config.countries.is_empty()) else { return };
+        let (at, text) = (*at, format!("{value} needs the line \"countries FILE\" above the sites"));
+        let file = if matches!(value, Value::NetworkNumber | Value::NetworkOwner) { "networks" } else { "city" };
+        let file = if matches!(value, Value::Country | Value::CountryName | Value::Continent) { "country" } else { file };
+        self.wrong(at, text, Fix::Add("above the sites".to_owned(), format!("countries /var/lib/countries/{file}.mmdb")));
     }
 
     fn pattern(&mut self, word: &Word, any_case: bool) -> Option<Pattern> {
@@ -723,6 +738,14 @@ impl Loader {
             ("user", Some(word)) => self.config.user = Some((word.text.clone(), words.get(1).map(|word| word.text.clone()))),
             ("pid-file", Some(word)) => self.config.pid_file = Some(self.file(word)),
             ("temporary-files", Some(word)) => self.config.temporary = Some(self.file(word)),
+            ("countries", Some(_)) if !self.config.countries.is_empty() => {
+                let fix = Fix::Do("Write all files into one line, one after the other.".to_owned());
+                self.wrong(line.at(), "there is a line \"countries\" already", fix);
+            }
+            ("countries", Some(_)) => {
+                let files = words.iter().map(|word| self.file(word)).collect();
+                self.config.countries = files;
+            }
             ("finish-within", Some(word)) => match time(&word.text) {
                 Some(time) => self.config.finish = Some(time),
                 None => self.needs(line, Some(word), "a time").unwrap_or_default(),
@@ -770,7 +793,7 @@ impl Loader {
             ("cluster", _) => self.cluster(line),
             (
                 "workers" | "user" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "dns" | "group" | "map" | "log-format"
-                | "cache-store" | "certificates",
+                | "cache-store" | "certificates" | "countries",
                 None,
             ) => self.needs(line, None, "more words").unwrap_or_default(),
             (name, _) if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Site) => {
@@ -4067,9 +4090,21 @@ pub(crate) fn cannot_read(at: At, path: &Path, why: String) -> Problem {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_files_of_countries_and_what_is_asked_of_them() {
+        let mut sources = crate::tree::Sources::default();
+        let text = "countries a.mmdb b.mmdb\nexample.com {\nfiles /var/www\nheader X \"in {client.city}\"\nheader Y {client.city}{client.country}\n}";
+        let file = sources.add(Path::new("x"), text.to_owned());
+        let lines = crate::tree::parse(&sources, file).ok().unwrap();
+        let (config, _) = load(&lines, Path::new("")).ok().unwrap();
+        assert_eq!(config.countries, [Path::new("a.mmdb"), Path::new("b.mmdb")]);
+        let places: Vec<_> = config.places.iter().map(|(at, value)| (at.line, at.column, at.length, value.to_string())).collect();
+        assert_eq!(places, [(4, 13, 13, "{client.city}".to_owned()), (5, 22, 16, "{client.country}".to_owned())]);
+    }
+
+    #[test]
     fn nobody_ignores_a_word() {
         // These take a text with spaces, or as many words as people like.
-        let free = "index type header set hide app-header rules respond user login cache-key cache-private cache-skip cache-leave-out cache-ignore";
+        let free = "countries index type header set hide app-header rules respond user login cache-key cache-private cache-skip cache-leave-out cache-ignore";
         let mut accepted = Vec::new();
         for (text, place) in
             LINES.iter().filter(|(name, ..)| *name != "include").flat_map(|(_, place, text, _)| text.lines().map(move |l| (l, *place)))

@@ -16,7 +16,6 @@ Linux container or in a virtual machine.
 | Server-side includes | The application. [`replace`](applications.md#response-rewriting) changes texts in a response. |
 | Conversion of images, XSLT for XML documents | A service for this purpose behind jetgate, with the [cache](cache.md) in front of it |
 | Writing files over WebDAV | An application that accepts the uploads |
-| Countries of client addresses | Lists of [address ranges](access.md#ip-address-rules) |
 | Conversion between text encodings | UTF-8 in the application |
 
 ## Protocols

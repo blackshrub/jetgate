@@ -173,5 +173,4 @@ These functions do not exist in jetgate, and `jetgate check` reports every line 
 - server side includes, and changes to pictures and XML
 - memcached, SCGI and the uwsgi protocol. uWSGI is reached over HTTP with its option `--http-socket`
 - file changes over WebDAV
-- the country of an address
 - mail proxying

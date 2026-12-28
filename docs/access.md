@@ -23,6 +23,50 @@ example.com {
 If another server stands in front of jetgate, [name it with `trust`](behind.md). Otherwise all clients appear with the address of that
 server.
 
+## Countries
+
+`countries` names files that say where an address is. With them, a site can decide by the country of its clients and pass it on:
+
+```jetgate
+countries /var/lib/countries/country.mmdb
+
+example.com {
+  header X-Country {client.country}
+  files /var/www
+
+  /shop/* {
+    if {client.country} is not ID SG { deny all }
+  }
+}
+```
+
+The line stands above the sites. It takes several files, for example one for cities and one for networks, and the first file with an
+answer counts. If no file knows an address, the value is empty. The example refuses such clients as well.
+
+If a [cache](cache.md) keeps pages that differ by country, the value belongs in its key: `cache-key {host}{uri}{client.country}`.
+
+| Value | Content | Example |
+| --- | --- | --- |
+| `{client.country}`, `{client.country-name}` | Country | `ID`, `Indonesia` |
+| `{client.continent}` | Continent | `AS` |
+| `{client.region}`, `{client.region-name}` | Largest part of the country, such as a province | `JK`, `Jakarta` |
+| `{client.city}`, `{client.postcode}` | City and postcode | `Jakarta`, `10110` |
+| `{client.time-zone}` | Time zone | `Asia/Jakarta` |
+| `{client.latitude}`, `{client.longitude}` | Coordinates in degrees | `-6.2146`, `106.8451` |
+| `{client.network-number}`, `{client.network-owner}` | Number of the network (AS number) and its operator | `64500`, `Example` |
+
+Two providers offer files in the required format `.mmdb` free of charge:
+
+- [DB-IP Lite](https://db-ip.com/db/lite.php) needs no account. Its licence, CC BY 4.0, requires the visible text "IP Geolocation by
+  DB-IP" with a link to db-ip.com.
+- [GeoLite2](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data) by MaxMind needs a free account.
+
+A new file is in use within one minute, without a reload. If it is damaged, the previous one stays in use and the log states the
+reason. `jetgate check` names every value that none of the files contains.
+
+An address shows where a connection comes from, not who the person is. With a VPN or a mobile network, a client can appear in another
+country.
+
 ## External authentication
 
 `ask` protects an application with an external authentication service. The application itself needs no user management:
@@ -556,6 +600,9 @@ A listing has at most 10,000 entries. If the folder contains more, the page says
 jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `limit_req`, `limit_conn`, `secure_link` and
 `disable_symlinks` unchanged and responds with the same status codes as nginx. Links that were signed for nginx remain valid. One difference
 applies: a request that passes from one `location` to another is sent to the authentication service only once.
+
+jetgate does not translate `geoip2`. Name its file with [`countries`](#countries), and write the values listed there in place of its
+variables. Files in the older format `.dat`, which `geoip_country` reads, are no longer published.
 
 `limit_req_zone $binary_remote_addr` becomes `per {client}` and counts each IPv6 address separately, as in nginx. Use `per client` to count
 all addresses of an IPv6 network as one client.

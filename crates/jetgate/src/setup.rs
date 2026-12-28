@@ -1,6 +1,7 @@
 //! The configuration, made ready for the workers.
 use crate::{
     application::{self, Contact, Found, Group, Member, Names as Lookup, Secured},
+    atlas::Atlas,
     clock,
     doors::Door,
     exchange::{Made, Param, hints::Hints, params},
@@ -64,6 +65,8 @@ pub struct Live {
     pub sign_ins: SignIns,
     /// The files with the passwords of visitors.
     pub books: Books,
+    /// The files that say where an address is.
+    pub atlas: Atlas,
     firewalls: Vec<Arc<Judge>>,
     trial: Option<Trial>,
     /// The OWASP rules in use, if a site has them.
@@ -582,7 +585,9 @@ impl Live {
         });
         let (counters, stores) = (counters.collect(), stores.collect());
         let machine = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default().trim().to_owned();
-        let ports = Ports::new(&config, base, place)?;
+        let mut ports = Ports::new(&config, base, place)?;
+        let atlas = Atlas::new(&config, base, before.map(|before| &before.atlas))?;
+        ports.read.extend(atlas.read());
         let lookup = before.map(|before| before.lookup.clone()).unwrap_or_default();
         let found = lookup.add(&config);
         // The last step, because it cannot be taken back.
@@ -642,6 +647,7 @@ impl Live {
             issuers,
             sign_ins,
             books,
+            atlas,
             firewalls,
             trial,
             owasp,
@@ -679,7 +685,7 @@ impl Live {
 
     /// What somebody should know who starts the server with it.
     pub fn notes(&self) -> impl Iterator<Item = &String> {
-        self.ports.notes.iter().chain(self.rule_notes.iter().map(|(_, note)| note))
+        self.ports.notes.iter().chain(self.rule_notes.iter().chain(&self.atlas.notes).map(|(_, note)| note))
     }
 
     /// The folders for records of the firewalls that get a file each.
@@ -789,6 +795,10 @@ impl Setup {
 
     pub fn config(&self) -> &Config {
         &self.live.config
+    }
+
+    pub fn atlas(&self) -> &Atlas {
+        &self.live.atlas
     }
 
     /// The names that are known at a listener.

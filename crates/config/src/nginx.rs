@@ -679,7 +679,11 @@ const MODULES: &[(&str, &str)] = &[
     ("charset_", "texts are not changed from one encoding into another"),
     ("db_", "databases are not asked"),
     ("f4f", "old formats for videos are not made"),
-    ("geoip", "countries of addresses are not known yet"),
+    ("geoip2", "jetgate reads the file itself: write \"countries FILE\" above the sites, and use values such as {client.country}"),
+    (
+        "geoip",
+        "files .dat are no longer made: take one in the format .mmdb, write \"countries FILE\" above the sites, and use {client.country}",
+    ),
     ("hls", "old formats for videos are not made"),
     ("image_filter", "pictures are not changed"),
     ("js_", "programs of modules do not run here"),

@@ -28,6 +28,10 @@ pub struct Config {
     pub finish: Option<Duration>,
     /// Where files are made for what does not fit into memory.
     pub temporary: Option<PathBuf>,
+    /// They say where an address is. The first one that has an answer counts.
+    pub countries: Vec<PathBuf>,
+    /// The values that only these files can say, each with the first place where it stands.
+    pub places: Vec<(At, crate::value::Value)>,
     /// Each message of the server is one line of JSON.
     pub messages_json: bool,
     pub listeners: Vec<Listener>,
