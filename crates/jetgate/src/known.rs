@@ -456,14 +456,51 @@ impl<'s> Known<'s> {
         self.target().get(self.path_length + 1..)
     }
 
-    /// Goes on with another path. It may have a query, and otherwise the old one stays.
-    pub fn go_to(&mut self, target: &[u8]) {
-        let end = target.iter().position(|&c| c == b'?');
-        self.path = Some(target[..end.unwrap_or(target.len())].to_vec());
-        if let Some(end) = end {
-            self.query = Some(target[end + 1..].to_vec());
+    /// Goes on with another path. Without a query of its own, the old one stays.
+    pub fn go_to(&mut self, path: Vec<u8>, query: Option<Vec<u8>>) {
+        self.path = Some(path);
+        if query.is_some() {
+            self.query = query;
         }
         (self.is_rewritten, self.is_inside) = (true, true);
+    }
+
+    /// Fills in where a request goes on: its path, and its query if it has one. What comes out of the path of the visitor is decoded, so
+    /// a question mark in it belongs to a name and begins nothing. `own` is the pattern that has just found its parts in the path. In a link for the
+    /// visitor, and in a query, such signs are escaped.
+    pub fn way(&self, text: &Text, own: Option<&Pattern>, is_link: bool) -> (Vec<u8>, Option<Vec<u8>>) {
+        let is_own = |slot: usize| {
+            let name = self.setup.config().slots.get(slot);
+            own.is_some_and(|own| own.names().iter().any(|(_, own)| Some(own) == name))
+        };
+        let (mut out, mut query) = (Vec::new(), None);
+        for piece in &text.0 {
+            let from = out.len();
+            let (is_decoded, is_group) = match piece {
+                Piece::Fixed(text) => {
+                    out.extend_from_slice(text.as_bytes());
+                    (false, false)
+                }
+                Piece::Value(value) => {
+                    self.value(value, &mut out);
+                    let is_group = matches!(value, Value::Group(_));
+                    (is_group || *value == Value::Path || matches!(value, Value::Slot(slot) if is_own(*slot)), is_group)
+                }
+            };
+            if !is_decoded {
+                query = query.or_else(|| Some(from + out[from..].iter().position(|&c| c == b'?')?));
+            } else if is_link || query.is_some() && (own.is_some() && is_group || !self.area.settings.like_nginx) {
+                for c in out.split_off(from) {
+                    match c {
+                        b'&' if query.is_some() => out.extend_from_slice(b"%26"),
+                        b'+' if query.is_some() => out.extend_from_slice(b"%2B"),
+                        c => encode(&[c], &mut out),
+                    }
+                }
+            }
+        }
+        let query = query.map(|at| out.split_off(at).split_off(1));
+        (out, query)
     }
 
     /// The path of what was found for the one that was asked for.
@@ -471,10 +508,6 @@ impl<'s> Known<'s> {
         if path != self.path() {
             self.path = Some(path);
         }
-    }
-
-    pub fn change_query(&mut self, query: Vec<u8>) {
-        self.query = Some(query);
     }
 
     pub fn header<'a>(&'a self, name: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {

@@ -754,6 +754,57 @@ fn a_variable_in_the_address_makes_its_path_the_only_one() {
 }
 
 #[test]
+fn a_question_mark_in_a_name_begins_no_query() {
+    let origin = Origin::new(|head, _, stream| {
+        let line = head.lines().next().unwrap_or_default();
+        reply(stream, if line.contains("/lost") { 404 } else { 200 }, "", line.as_bytes());
+    });
+    let at = origin.address;
+    let config = format!(
+        r#"events {{}}
+        http {{
+            server {{
+                listen 127.0.0.1:0;
+                proxy_intercept_errors on;
+                location /old/ {{ rewrite ^/old/(.*)$ /new/$1 break; proxy_pass http://{at}; }}
+                location /item/ {{ rewrite ^/item/(?<id>.*)$ /index?a=b&id=$1 break; proxy_pass http://{at}; }}
+                location /moved/ {{ rewrite ^/moved/(.*)$ /new/$1 permanent; }}
+                location /far/ {{ rewrite ^/far/(?<rest>.*)$ https://other.test/$rest?id=$1 redirect; }}
+                location /files/ {{ root /nowhere; try_files $uri /tried$uri; }}
+                location /php/ {{ root /nowhere; try_files $uri /tried?q=$uri&$args; }}
+                location /tried {{ proxy_pass http://{at}; }}
+                location /lost/ {{ error_page 404 /page; proxy_pass http://{at}; }}
+                location /asking/ {{ error_page 404 /page?of=$arg_a; proxy_pass http://{at}/lost; }}
+                location /page {{ proxy_pass http://{at}; }}
+            }}
+        }}"#
+    );
+    let server = Server::with(&config, &[]);
+    let got = |path: &str| {
+        let answer = ask(&server, path, "");
+        let to = answer.lines().find_map(|line| line.strip_prefix("location: ").map(str::to_owned));
+        to.unwrap_or_else(|| answer.split("\r\n\r\n").nth(1).unwrap().trim().replace("GET ", "").replace(" HTTP/1.1", ""))
+    };
+    for (path, wanted) in [
+        ("/old/a%3Fb?c=1", "/new/a%3Fb?c=1"),
+        ("/old/a%3f", "/new/a%3F"),
+        ("/old/a%23b%25%20c", "/new/a%23b%25%20c"),
+        // In a query, a name cannot begin another field.
+        ("/item/a%26b=c+d?e=1", "/index?a=b&id=a%26b=c%2Bd&e=1"),
+        ("/moved/a%3Fb%23%20c?d=1", "/new/a%3Fb%23%20c?d=1"),
+        ("/moved/a%0D%0Ab", "/new/a%0D%0Ab"),
+        ("/far/a%20%26b", "https://other.test/a%20&b?id=a%20%26b"),
+        ("/files/a%3Fb?c=1", "/tried/files/a%3Fb"),
+        ("/php/a?c=1", "/tried?q=/php/a&c=1"),
+        // A page for an error gets what the configuration gives to it, and nothing else.
+        ("/lost/x?c=1", "/page"),
+        ("/asking/x?a=7", "/page?of=7"),
+    ] {
+        assert_eq!(got(path), wanted, "{path}");
+    }
+}
+
+#[test]
 fn what_nginx_never_sends_stays_here() {
     let origin = Origin::new(|head, _, stream| reply(stream, 200, "", format!("app {}", target(head)).as_bytes()));
     // Nobody listens for scripts, so 502 says that one would have been asked.

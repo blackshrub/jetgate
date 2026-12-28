@@ -156,34 +156,37 @@ fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
                 let value = known.filled(text);
                 known.set(*slot, value);
             }
-            Step::Rewrite { pattern, to, then } => {
+            Step::Rewrite { pattern, to: text, then } => {
                 let path = known.path().to_vec();
                 if !known.fits(pattern, &path) {
                     continue;
                 }
-                let mut to = known.filled(to);
+                let is_moved = matches!(then, Then::Redirect(_));
+                let (mut to, mut query) = known.way(text, Some(pattern), is_moved);
                 let is_address = to.starts_with(b"http://") || to.starts_with(b"https://");
-                let ends = to.last() == Some(&b'?');
-                if ends {
-                    to.pop();
+                if is_address && !is_moved {
+                    (to, query) = known.way(text, Some(pattern), true);
                 }
-                let has_query = to.contains(&b'?');
                 // What was asked for goes along, unless the new address ends with a question mark.
-                if let Some(query) = known.query().filter(|_| !ends) {
-                    to.push(if has_query { b'&' } else { b'?' });
-                    to.extend_from_slice(query);
-                }
-                match then {
-                    Then::Redirect(status) => return Turn::Done(Next::Move(*status, to)),
-                    _ if is_address => return Turn::Done(Next::Move(302, to)),
-                    _ => {
-                        // A path without a query leaves the old one there.
-                        if ends && !has_query {
-                            to.push(b'?');
+                let ends = query.as_ref().is_some_and(|query| query.last().is_none_or(|&last| last == b'?'));
+                match &mut query {
+                    Some(new) if ends => _ = new.pop(),
+                    Some(new) => {
+                        if let Some(old) = known.query() {
+                            new.extend_from_slice(if new.is_empty() { b"" } else { b"&" });
+                            new.extend_from_slice(old);
                         }
-                        known.go_to(&to);
                     }
+                    None => {}
                 }
+                if is_moved || is_address {
+                    if let Some(query) = query.as_deref().or(known.query()).filter(|query| !query.is_empty()) {
+                        to.push(b'?');
+                        to.extend_from_slice(query);
+                    }
+                    return Turn::Done(Next::Move(if let Then::Redirect(status) = then { *status } else { 302 }, to));
+                }
+                known.go_to(to, query);
                 match then {
                     Then::Again => return Turn::Again,
                     Then::Stop => {
@@ -393,11 +396,8 @@ pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
     match otherwise {
         Otherwise::Status(status) => Next::Refuse(*status),
         Otherwise::Path(text) => {
-            let target = known.filled(text);
-            known.go_to(&target);
-            if !target.contains(&b'?') {
-                known.change_query(Vec::new());
-            }
+            let (path, query) = known.way(text, None, false);
+            known.go_to(path, Some(query.unwrap_or_default()));
             go(known)
         }
         Otherwise::Named(name) => named(known, name),
@@ -502,7 +502,7 @@ fn folder<'s>(known: &mut Known<'s>, path: Vec<u8>) -> Option<Next<'s>> {
         known.find_at(new);
         return file.map(Next::File);
     }
-    known.go_to(&new);
+    known.go_to(new, None);
     Some(go(known))
 }
 
@@ -549,9 +549,7 @@ pub fn inside<'s>(known: &mut Known<'s>, to: &[u8]) -> Next<'s> {
     // It comes as it would in a link, so it may have signs in it that stand for others.
     let Some(path) = clean(&to[..end]).filter(|_| to.first() == Some(&b'/')) else { return Next::Refuse(404) };
     let path = path.unwrap_or_else(|| to[..end].to_vec());
-    known.go_to(&path);
-    known.find_at(path);
-    known.change_query(to.get(end + 1..).unwrap_or_default().to_vec());
+    known.go_to(path, Some(to.get(end + 1..).unwrap_or_default().to_vec()));
     go(known)
 }
 
@@ -593,7 +591,10 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
         Some(b'@') => Some(named(known, &String::from_utf8_lossy(&to))),
         Some(b'/') => {
             known.gets = true;
-            known.go_to(&to);
+            let (path, query) = known.way(&page.to, None, false);
+            // With nginx, a page only gets the query that its line names.
+            let no_query = known.area.settings.like_nginx.then(Vec::new);
+            known.go_to(path, query.or(no_query));
             Some(go(known))
         }
         _ => {

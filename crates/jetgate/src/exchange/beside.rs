@@ -103,12 +103,9 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
     asked.known.carry_on(known.carried());
     asked.next = match &question.who {
         Beside::Path(path) => {
-            let mut target = known.filled(path);
-            if !target.contains(&b'?') {
-                // What the visitor has asked for stands elsewhere.
-                target.push(b'?');
-            }
-            asked.known.go_to(&target);
+            // What the visitor has asked for stands elsewhere, so the old query is of no use here.
+            let (path, query) = known.way(path, None, false);
+            asked.known.go_to(path, Some(query.unwrap_or_default()));
             route::go(&mut asked.known)
         }
         Beside::App(area) => application(&mut asked.known, area),
@@ -188,7 +185,7 @@ impl Drop for Room {
 
 /// Where a copy goes.
 enum Whom {
-    Path(Vec<u8>),
+    Path(Vec<u8>, Option<Vec<u8>>),
     App(Arc<Area>),
 }
 
@@ -226,7 +223,10 @@ pub async fn copy<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, copies: &'s 
         if let (Some(room), None) = (room, why) {
             let head = like(known, known.method(), |name| has(&ABOUT_BODIES, name));
             let whom = match &copy.who {
-                Beside::Path(path) => Whom::Path(known.filled(path)),
+                Beside::Path(path) => {
+                    let (path, query) = known.way(path, None, false);
+                    Whom::Path(path, query)
+                }
                 Beside::App(area) => Whom::App(area.clone()),
             };
             here().spawn(send(known.setup.clone(), known.visitor.clone(), site, head, known.carried(), whom, body, room));
@@ -273,8 +273,8 @@ async fn send(
         (plan.body, plan.in_chunks, plan.held) = (Body::Length(length as u64), true, Part::shared(body, 0, length));
     }
     plan.next = match &whom {
-        Whom::Path(target) => {
-            plan.known.go_to(target);
+        Whom::Path(path, query) => {
+            plan.known.go_to(path.clone(), query.clone());
             route::go(&mut plan.known)
         }
         Whom::App(area) => application(&mut plan.known, area),
