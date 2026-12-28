@@ -281,9 +281,9 @@ fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             None => is_enough = settings.any,
             // Whoever is asked next may still let them in.
             Some(_) if settings.any && ask.is_some() => {}
-            Some((status, how)) => {
+            Some((status, name, how)) => {
                 if !known.is_page {
-                    write_field(b"www-authenticate", how.as_bytes(), &mut known.extra);
+                    write_field(name, how.as_bytes(), &mut known.extra);
                 }
                 return Some(Next::Refuse(status));
             }

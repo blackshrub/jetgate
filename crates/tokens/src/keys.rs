@@ -69,22 +69,44 @@ impl Keys {
     /// Reads a key set. Keys that are not for signatures or of an unknown kind are left out.
     /// The message says which key is wrong and why, and holds nothing of a secret.
     pub fn read(text: &[u8]) -> Result<Self, String> {
+        Self::all(text, false)
+    }
+
+    /// Reads the key set that an issuer publishes. Nobody here can correct a wrong key in it, so it is left out, and the others are good
+    /// without it (RFC 7517, 5). A shared secret is one of the wrong ones.
+    pub fn published(text: &[u8]) -> Result<Self, String> {
+        Self::all(text, true)
+    }
+
+    fn all(text: &[u8], is_published: bool) -> Result<Self, String> {
         let text = Value::read(text).ok_or_else(|| format!("it is not JSON, or a name stands twice in one place: {LOOKS}"))?;
         let Value::List(list) = text.get("keys") else {
             return Err(format!("the list \"keys\" is missing: {LOOKS}"));
         };
-        let mut keys = Vec::new();
+        let (mut keys, mut first) = (Vec::new(), None);
         for (at, key) in list.iter().enumerate() {
             let name = key.get("kid").text();
-            let ways = ways(key).map_err(|wrong| match name {
-                Some(name) => format!("the key {name:?}: {wrong}"),
-                None => format!("key number {}, which has no name in \"kid\": {wrong}", at + 1),
-            })?;
-            if !ways.is_empty() {
-                keys.push(Key { name: name.map(str::to_owned), ways });
+            let ways = match key.get("kty").text() {
+                Some("oct") if is_published => Err("it is a shared secret, and everybody can read what an issuer publishes".into()),
+                _ => ways(key),
+            };
+            let wrong = match ways {
+                Ok(ways) if ways.is_empty() => continue,
+                Ok(ways) => {
+                    keys.push(Key { name: name.map(str::to_owned), ways });
+                    continue;
+                }
+                Err(wrong) => match name {
+                    Some(name) => format!("the key {name:?}: {wrong}"),
+                    None => format!("key number {}, which has no name in \"kid\": {wrong}", at + 1),
+                },
+            };
+            if !is_published {
+                return Err(wrong);
             }
+            first.get_or_insert(wrong);
         }
-        if keys.is_empty() { Err(NONE.into()) } else { Ok(Self(keys)) }
+        if keys.is_empty() { Err(first.unwrap_or_else(|| NONE.into())) } else { Ok(Self(keys)) }
     }
 
     /// Whether one of the keys made this signature. The token only chooses among what a key may be used with:

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod base64url;
+pub mod issuer;
 pub mod json;
 mod keys;
 

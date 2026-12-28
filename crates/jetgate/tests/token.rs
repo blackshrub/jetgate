@@ -45,6 +45,19 @@ fn new_keys_count_from_the_next_request_on() {
 }
 
 #[test]
+fn nobody_comes_in_before_the_issuer_has_given_its_keys() {
+    let site = "example.org {\nlisten 127.0.0.1:0\nrules off\ntoken https://accounts.example.com\nrespond 200 in
+        /set/* token http://127.0.0.1:9 {\nkeys http://127.0.0.1:9/set\nneed role admin\n}\n/open/* token off\n}\n";
+    let server = Server::with(site, &[]);
+    for (target, fields) in [("/", String::new()), ("/", with(&SECRET, CLAIMS)), ("/set/a", with(&SECRET, CLAIMS))] {
+        let answer = ask(&server, target, &fields);
+        has(&answer, &["HTTP/1.1 503 ", "retry-after: 5\r\n"]);
+        assert!(!answer.contains("www-authenticate") && !answer.ends_with("\r\n\r\nin"), "{answer}");
+    }
+    has(&ask(&server, "/open/a", ""), &["HTTP/1.1 200 ", "\r\n\r\nin"]);
+}
+
+#[test]
 fn claims_are_values_like_others() {
     let site = "example.org {\nlisten 127.0.0.1:0\nrules off\ntoken keys.json { without-end }\nheader X-Who {token.sub}
         if {token.role} is chief {\nrespond 200 welcome\n}\nrespond 200 in
