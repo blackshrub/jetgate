@@ -6,6 +6,7 @@ use crate::{
     known::Known,
     numbers::Reason,
     part::{Part, Text as Bytes},
+    say::{self, Level},
     tags,
 };
 use config::{
@@ -331,8 +332,7 @@ impl Records {
 impl Drop for Records {
     fn drop(&mut self) {
         for line in self.log.split(|&c| c == b'\n').map(fastcgi::log_line).filter(|line| !line.is_empty()) {
-            // A log that cannot be written must not stop the server.
-            let _ = writeln!(io::stderr(), "php: {}: {line}", fastcgi::log_line(&self.who));
+            say::write(Level::Error, &format!("php: {}: {line}", fastcgi::log_line(&self.who)), &[("request", &self.who)]);
         }
     }
 }

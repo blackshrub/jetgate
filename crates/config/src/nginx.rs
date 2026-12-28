@@ -1315,7 +1315,9 @@ impl<'a> Translator<'a> {
                                 let fix = format!("Take \"drain\" out, and write while jetgate runs: jetgate pause {}", words[0].text);
                                 self.wrong(option.at, text, Fix::Do(fix));
                             }
-                            Some(("slow_start" | "service", _)) => {
+                            Some(("slow_start", time)) if load::time(time).is_none_or(|time| time.is_zero()) => {}
+                            Some(("slow_start", time)) => words.extend([word(option, "slow-start"), word(option, time)]),
+                            Some(("service", _)) => {
                                 self.note(option.at, format!("\"{}\" has no meaning here yet", option.text));
                             }
                             // Names are looked up again by themselves.
@@ -1328,7 +1330,13 @@ impl<'a> Translator<'a> {
                     }
                     lines.push(Line { words, ..Line::default() });
                 }
-                ("least_conn" | "least_time", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "least-busy")])),
+                ("least_conn", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "least-busy")])),
+                ("least_time", what) => {
+                    if what.is_some_and(|what| what.text == "last_byte") {
+                        self.note(line.at(), "what counts here is how long an application takes to begin its answer, not to end it");
+                    }
+                    lines.push(make(line, "pick", vec![word(&line.words[0], "fastest")]));
+                }
                 ("ip_hash", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "by"), word(&line.words[0], "{client}")])),
                 ("hash", Some(key)) => {
                     let key = self.fill(key);
@@ -3504,6 +3512,17 @@ mod tests {
         assert_eq!(heads("~* ~$\n~* \\.bak$\n~*\\.old$"), ["~* ~$ {", "~* \\.bak$ {", "~* \\.old$ {"]);
         assert_eq!(heads("~ ~$\n~ \\.a$\n~\\.b$"), ["~ ~$ {", "~ \\.a$ {", "~ \\.b$ {"]);
         assert_eq!(heads("= /a\n=/b\n/~c"), ["/a {", "/b {", "/~c* {"]);
+    }
+
+    #[test]
+    fn a_server_that_is_back_starts_slowly_and_the_fastest_gets_most() {
+        let (new, config) = good(
+            "upstream shop { zone s 64k; least_time last_byte inflight; server 10.0.0.5:80 slow_start=30s; server 10.0.0.6:80 slow_start=0; } server { location / { proxy_pass http://shop; } }",
+        );
+        assert!(new.contains("10.0.0.5:80 slow-start 30s\n") && new.contains("10.0.0.6:80\n") && new.contains("pick fastest"), "{new}");
+        let group = &config.groups[0];
+        assert_eq!(group.pick, crate::model::Pick::Fastest);
+        assert_eq!([0, 1].map(|n| group.members[n].slow_start.as_secs()), [30, 0]);
     }
 
     #[test]

@@ -137,6 +137,10 @@ pub struct Member {
     pause: Duration,
     /// So many requests at a time at most, in all workers together. Zero: any number.
     limit: u32,
+    /// For so many milliseconds after it has come back, it gets less than its share.
+    slow_start: u64,
+    /// Only where that decides who gets a request.
+    usual: Option<Cell<Usual>>,
     /// Who has to know when one of them ends.
     queue: Option<Arc<Queue>>,
     /// What all workers know about it.
@@ -154,6 +158,40 @@ pub struct Member {
     /// Known once a request had to wait for a process.
     waiting: OnceCell<Arc<AtomicU32>>,
     numbers: Rc<RefCell<OfMember>>,
+}
+
+/// How long an application takes to begin an answer, as this worker has seen it lately.
+#[derive(Clone, Copy, Default)]
+struct Usual {
+    seconds: f64,
+    answers: u32,
+    /// When the last one came.
+    at: u64,
+}
+
+/// After so many milliseconds, what was measured before counts for about a third.
+const FORGETS: f64 = 10_000.0;
+
+impl Usual {
+    fn left(self, now: u64) -> f64 {
+        (-(now.saturating_sub(self.at) as f64) / FORGETS).exp()
+    }
+
+    fn with(self, status: u16, time: Duration, now: u64) -> Self {
+        let mut new = time.as_secs_f64();
+        if status >= 500 {
+            // Whoever is in trouble often says so quickly. That is no reason to send all the others there as well.
+            new = new.max(self.seconds).max(1.0);
+        }
+        let answers = self.answers.saturating_add(1);
+        let counts = (1.0 - self.left(now)).max(1.0 / f64::from(answers));
+        Self { seconds: self.seconds + (new - self.seconds) * counts, answers, at: now }
+    }
+
+    /// What to expect now. One that nobody has asked for some time gets another chance.
+    fn now(self, now: u64) -> Option<f64> {
+        (self.answers > 0).then(|| self.seconds * self.left(now))
+    }
 }
 
 /// What the way to an application has to be: encrypted, and to somebody whose certificate was checked like this and for this name.
@@ -218,6 +256,8 @@ impl Member {
             failures: member.failures,
             pause: member.pause,
             limit: member.limit,
+            slow_start: member.slow_start.as_millis() as u64,
+            usual: matches!(group.pick, Pick::Fastest).then(Cell::default),
             queue: group.queue.map(|_| Queue::of(&group.name)),
             busy: health.count(),
             health,
@@ -259,6 +299,31 @@ impl Member {
     /// Counts an answer, and how long it took until its head was here.
     pub fn count_answer(&self, status: u16, time: Duration) {
         self.numbers.borrow_mut().answered(status, time);
+        self.took(status, time);
+    }
+
+    /// Remembers how long it has taken, if somebody wants to know.
+    pub fn took(&self, status: u16, time: Duration) {
+        if let Some(usual) = &self.usual {
+            usual.set(usual.get().with(status, time, clock::now()));
+        }
+    }
+
+    /// Whether the time that it takes decides who gets a request.
+    pub fn is_timed(&self) -> bool {
+        self.usual.is_some()
+    }
+
+    /// Its share of the requests, with a thousand for each unit of its weight. One that has just come back begins with nearly nothing.
+    fn share(&self, now: u64) -> i64 {
+        let whole = i64::from(self.weight.max(1)) * 1000;
+        if self.slow_start == 0 {
+            return whole;
+        }
+        match self.health.back_for(now) {
+            Some(time) if time < self.slow_start => (i128::from(whole) * i128::from(time) / i128::from(self.slow_start)).max(1) as i64,
+            _ => whole,
+        }
     }
 
     pub fn count_failure(&self, why: Reason) {
@@ -294,7 +359,7 @@ impl Member {
     fn is_like(&self, other: &Self) -> bool {
         let words =
             |member: &Self| (member.weight, member.is_backup, member.is_down, member.failures, member.pause, member.keep, member.keep_time);
-        let limits = |member: &Self| (member.limit, member.queue.is_some());
+        let limits = |member: &Self| (member.limit, member.queue.is_some(), member.slow_start, member.is_timed());
         self.name == other.name && words(self) == words(other) && limits(self) == limits(other)
     }
 
@@ -543,7 +608,8 @@ impl Group {
     }
 
     fn pick<'a>(&self, all: Vec<(usize, &'a Rc<Member>)>, key: &[u8]) -> Option<(usize, &'a Rc<Member>)> {
-        let share = |member: &Member| f64::from(member.busy.load(Relaxed) + 1) / f64::from(member.weight.max(1));
+        let now = clock::now();
+        let busy = |member: &Member| f64::from(member.busy.load(Relaxed) + 1) / member.share(now) as f64;
         let hash = |what: &dyn Fn(&mut DefaultHasher)| {
             let mut hasher = DefaultHasher::new();
             what(&mut hasher);
@@ -555,21 +621,31 @@ impl Group {
                 // Whoever leaves or comes changes nothing for the others.
                 let score = |member: &Member| {
                     let place = hash(&|hasher| (key, &member.name).hash(hasher));
-                    f64::from(member.weight.max(1)) / -((place as f64 + 1.0) / 2f64.powi(64)).ln()
+                    member.share(now) as f64 / -((place as f64 + 1.0) / 2f64.powi(64)).ln()
                 };
                 all.into_iter().max_by(|a, b| score(a.1).total_cmp(&score(b.1)))
             }
             Pick::Random => {
-                let chosen =
-                    |n: u64| all.get(hash(&|hasher| (self.turn.get(), n, clock::now()).hash(hasher)) as usize % all.len().max(1)).copied();
-                [chosen(0)?, chosen(1)?].into_iter().min_by(|a, b| share(a.1).total_cmp(&share(b.1)))
+                let chosen = |n: u64| all.get(hash(&|hasher| (self.turn.get(), n, now).hash(hasher)) as usize % all.len().max(1)).copied();
+                [chosen(0)?, chosen(1)?].into_iter().min_by(|a, b| busy(a.1).total_cmp(&busy(b.1)))
             }
             _ => {
-                let least = all.iter().map(|(_, member)| share(member)).fold(f64::INFINITY, f64::min);
-                let all: Vec<_> =
-                    all.into_iter().filter(|(_, member)| !matches!(self.pick, Pick::LeastBusy) || share(member) <= least).collect();
-                let whole: i64 = all.iter().map(|(_, member)| i64::from(member.weight.max(1))).sum();
-                all.iter().for_each(|(_, member)| member.credit.set(member.credit.get() + i64::from(member.weight.max(1))));
+                let usual = |member: &Member| member.usual.as_ref().and_then(|usual| usual.get().now(now));
+                let longest = all.iter().filter_map(|(_, member)| usual(member)).fold(0.0, f64::max);
+                let cost = |member: &Member| match self.pick {
+                    Pick::LeastBusy => busy(member),
+                    // One that has not answered yet gets a single request to find out. The others then expect the worst of it.
+                    Pick::Fastest => match usual(member) {
+                        None if member.busy.load(Relaxed) == 0 => 0.0,
+                        time => busy(member) * time.unwrap_or(longest).max(f64::MIN_POSITIVE),
+                    },
+                    _ => 0.0,
+                };
+                // Those that are equal take turns.
+                let least = all.iter().map(|(_, member)| cost(member)).fold(f64::INFINITY, f64::min);
+                let all: Vec<_> = all.into_iter().filter(|(_, member)| cost(member) <= least).collect();
+                let whole: i64 = all.iter().map(|(_, member)| member.share(now)).sum();
+                all.iter().for_each(|(_, member)| member.credit.set(member.credit.get() + member.share(now)));
                 let best = all.into_iter().rev().max_by_key(|(_, member)| member.credit.get())?;
                 best.1.credit.set(best.1.credit.get() - whole);
                 Some(best)
@@ -627,8 +703,102 @@ pub fn single(text: &str, names: &Names) -> Option<Group> {
         let (name, port) = address.rsplit_once(':').map_or(Some((address, 80)), |(name, port)| Some((name, port.parse().ok()?)))?;
         name.parse().map_or_else(|_| model::Address::Name(name.to_owned(), port), |ip| model::Address::Ip(ip, port))
     };
-    let member = model::Member { address, weight: 1, backup: false, down: false, failures: 0, pause: Duration::ZERO, limit: 0 };
+    let member = model::Member {
+        address,
+        weight: 1,
+        backup: false,
+        down: false,
+        failures: 0,
+        pause: Duration::ZERO,
+        limit: 0,
+        slow_start: Duration::ZERO,
+    };
     let name = text.to_owned();
     let group = model::Group { name, members: vec![member], keep: 64, keep_time: Duration::from_secs(60), ..Default::default() };
     Some(Group::new(&group, names, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A group with these members, and how to choose one of them.
+    fn group(name: &str, pick: Pick, members: &[(u32, u64)]) -> Group {
+        let member = |(n, &(weight, slow)): (usize, &(u32, u64))| model::Member {
+            address: model::Address::Ip([127, 0, 0, 1].into(), n as u16 + 1),
+            weight,
+            backup: false,
+            down: false,
+            failures: 1,
+            pause: Duration::from_secs(10),
+            limit: 0,
+            slow_start: Duration::from_millis(slow),
+        };
+        let members = members.iter().enumerate().map(member).collect();
+        Group::new(&model::Group { name: name.to_owned(), members, pick, ..model::Group::default() }, &Names::default(), None)
+    }
+
+    /// How many of so many requests each gets that end before the next one comes.
+    fn shares(group: &Group, count: usize) -> Vec<usize> {
+        let mut got = vec![0; group.members.len()];
+        (0..count).for_each(|_| got[group.choose(b"", 0, None).unwrap().0] += 1);
+        got
+    }
+
+    #[test]
+    fn one_that_is_back_gets_more_and_more() {
+        let group = group("slow", Pick::Turns, &[(1, 60_000), (1, 60_000), (2, 0)]);
+        assert_eq!(shares(&group, 400), [100, 100, 200], "nobody was away");
+        let first = &group.members[0];
+        first.health.leave_out("it is ill");
+        assert_eq!(shares(&group, 300), [0, 100, 200]);
+        first.health.take_back();
+        let back = clock::now();
+        assert_eq!(
+            [0, 30_000, 60_000].map(|later| first.share(back + later + 5)),
+            [1, 500, 1000].map(|share| share.max(first.share(back + 5).min(share)))
+        );
+        let got = shares(&group, 300);
+        assert!(got[0] <= 2 && got[1] >= 99, "{got:?}");
+        // Whoever was paused has often been started anew.
+        let (third, second) = (group.members[2].name.clone(), group.members[1].name.clone());
+        [&third, &second].into_iter().for_each(|name| health::pause(name, 0));
+        assert_eq!(shares(&group, 10), [10, 0, 0]);
+        [&third, &second].into_iter().for_each(|name| _ = health::resume(name));
+        let got = shares(&group, 100);
+        assert!(got[2] > 95, "one without the word has all of its share at once: {got:?}");
+    }
+
+    #[test]
+    fn the_fastest_gets_most() {
+        let group = group("fast", Pick::Fastest, &[(1, 0), (1, 0), (1, 0)]);
+        // Everybody gets one request to find out, and nobody a second one before that has been answered.
+        let first: Vec<_> = (0..3).map(|_| group.choose(b"", 0, None).unwrap()).collect();
+        assert_eq!(first.iter().map(|(n, _)| 1 << n).sum::<i32>(), 7);
+        let known = group.choose(b"", 0, None).unwrap();
+        drop((first, known));
+        [40, 5, 10].iter().zip(&group.members).for_each(|(&time, member)| member.count_answer(200, Duration::from_millis(time)));
+        assert_eq!(shares(&group, 50), [0, 50, 0]);
+        // What it is working on counts as well: twice as fast with twice as much to do is the same.
+        let busy: Vec<_> = (0..6).map(|_| group.choose(b"", 0, None).unwrap()).collect();
+        let got = [0, 1, 2].map(|n| busy.iter().filter(|(chosen, _)| *chosen == n).count());
+        assert_eq!(got, [0, 4, 2]);
+        drop(busy);
+        // One that only says that it is broken is quick, but not fast.
+        (0..200).for_each(|_| group.members[1].count_answer(503, Duration::from_micros(50)));
+        assert_eq!(shares(&group, 50), [0, 0, 50]);
+    }
+
+    #[test]
+    fn what_was_slow_gets_another_chance() {
+        let usual = Usual::default().with(200, Duration::from_secs(1), 1000).with(200, Duration::from_secs(3), 1000);
+        assert_eq!(usual.now(1000), Some(2.0), "at first, all answers count the same");
+        assert!(usual.now(1000 + 30_000).unwrap() < 0.1);
+        let later = usual.with(200, Duration::from_millis(10), 1000 + 60_000);
+        assert!(later.seconds < 0.02, "what was a minute ago does not count: {}", later.seconds);
+        let many = |usual, time, from| (from..from + 10_000).fold(usual, |usual: Usual, n| usual.with(200, Duration::from_millis(time), n));
+        let steady = many(many(usual, 1000, 1000), 10, 11_000);
+        assert!((0.3..0.45).contains(&steady.seconds), "after ten seconds, about a third is left: {}", steady.seconds);
+        assert_eq!(Usual::default().now(5), None);
+    }
 }

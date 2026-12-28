@@ -5,7 +5,7 @@ use crate::{
         health::{self, Health, State},
         written,
     },
-    certificates, clock, server,
+    certificates, clock, say, server,
 };
 use config::{
     model::{Config, Member},
@@ -104,7 +104,7 @@ pub(super) fn remember(path: &Path, config: &Config) {
         }
         let since = since.parse().unwrap_or_else(|_| seconds());
         health::pause(address, since);
-        eprintln!("{address} is still paused, for {} now. Send requests there again with: jetgate resume {address}", ago(since));
+        say::info!("{address} is still paused, for {} now. Send requests there again with: jetgate resume {address}", ago(since));
     }
 }
 
@@ -231,7 +231,7 @@ impl Keeper {
         });
         self.older.iter_mut().for_each(|older| _ = older.busy.remove(&address));
         self.tell_older(&format!("pause {address}"));
-        eprintln!("{address} gets no requests any more, because somebody has said \"jetgate pause\"");
+        say::info!("{address} gets no requests any more, because somebody has said \"jetgate pause\"");
         let mut said = format!("{address} gets no new requests.");
         let busy = health::busy(&address);
         if busy > 0 {
@@ -254,7 +254,7 @@ impl Keeper {
         health::end(&address);
         self.shared.wake();
         self.tell_older(&format!("end {address}"));
-        eprintln!("{address} does not go on with what it had ({left}), because somebody has said \"jetgate pause --end\"");
+        say::info!("{address} does not go on with what it had ({left}), because somebody has said \"jetgate pause --end\"");
         let mut said = format!("Ended there: {left}.\n");
         if let Err(why) = save(&self.place.path) {
             said += &why;
@@ -269,7 +269,7 @@ impl Keeper {
             return Ok(format!("{address} was not paused. See how it is with: jetgate apps\n"));
         }
         self.tell_older(&format!("resume {address}"));
-        eprintln!("{address} gets requests again, because somebody has said \"jetgate resume\"");
+        say::info!("{address} gets requests again, because somebody has said \"jetgate resume\"");
         let mut said = format!("{address} gets requests again.\n");
         let rows = rows(&self.live.config);
         if let Some((State::Out(None), _, why)) = rows.iter().find(|row| row.address == address).map(|row| row.health.state()) {

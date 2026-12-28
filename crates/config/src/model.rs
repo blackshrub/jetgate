@@ -24,6 +24,8 @@ pub struct Config {
     pub finish: Option<Duration>,
     /// Where files are made for what does not fit into memory.
     pub temporary: Option<PathBuf>,
+    /// Each message of the server is one line of JSON.
+    pub messages_json: bool,
     pub listeners: Vec<Listener>,
     pub sites: Vec<Site>,
     /// Sites with `tcp://` or `tls://` in their head.
@@ -445,6 +447,8 @@ pub struct Member {
     pub pause: Duration,
     /// So many requests at a time at most, in all workers together. Zero: any number.
     pub limit: u32,
+    /// Once it is back, its share of the requests grows from nothing to its weight within this time. Zero: it has all of it at once.
+    pub slow_start: Duration,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -452,6 +456,8 @@ pub enum Pick {
     #[default]
     Turns,
     LeastBusy,
+    /// The one that is likely to answer first, by how long it has taken lately and how much it has to do.
+    Fastest,
     Random,
     /// The same value always leads to the same member.
     By(Text),

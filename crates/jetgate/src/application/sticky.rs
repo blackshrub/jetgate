@@ -5,6 +5,7 @@ use crate::{
     certificates, clock,
     http::{Names, Response},
     known::Known,
+    say,
 };
 use aws_lc_rs::{hmac, rand};
 use config::model::App;
@@ -37,7 +38,7 @@ fn key() -> &'static hmac::Key {
     KEY.get_or_init(|| {
         let path = certificates::state().join(FILE);
         let secret = kept(&path).unwrap_or_else(|e| {
-            eprintln!(
+            say::warning!(
                 "After the next start, visitors of a group with \"sticky\" may get another application, because the key for their cookies \
                  cannot be kept in {}: {e}. Start jetgate as root, or with JETGATE_STATE=FOLDER for a folder of its own.",
                 path.display()

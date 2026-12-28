@@ -4,6 +4,7 @@ use crate::{
     buffers::{Buffers, Kind},
     datagram, net,
     runtime::{self, Ask},
+    say,
 };
 use io_uring::{Probe, opcode};
 use std::{
@@ -97,7 +98,7 @@ pub fn is_needed() -> bool {
     static NEEDED: OnceLock<bool> = OnceLock::new();
     *NEEDED.get_or_init(|| {
         let reason = why();
-        reason.iter().for_each(|reason| eprintln!("using epoll instead of io_uring: {reason}"));
+        reason.iter().for_each(|reason| say::warning!("using epoll instead of io_uring: {reason}"));
         reason.is_some()
     })
 }

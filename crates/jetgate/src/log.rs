@@ -126,7 +126,7 @@ fn is_odd(c: u8) -> bool {
 }
 
 /// Nobody can end a line or a value with what they have sent.
-fn escape(value: &[u8], is_json: bool, out: &mut Vec<u8>) {
+pub fn escape(value: &[u8], is_json: bool, out: &mut Vec<u8>) {
     if !is_json {
         for &c in value {
             if is_odd(c) {

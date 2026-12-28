@@ -112,6 +112,42 @@ A program that rotates the log files must inform the server. Example for logrota
 
 When `jetgate reopen` has finished, nothing is written to the old file any more, so `delaycompress` is not necessary.
 
+## Access log
+
+A `log` line writes one line for each request to a file. It is valid above the sites, in a site and in a path. Without a format, the lines
+have the combined format that Apache and nginx use as well, so existing evaluation programs continue to work.
+
+```jetgate
+log-format json '\{"time":"{time.iso}","client":"{client}","host":"{host}","request":"{method} {path}","status":{status},"bytes":{sent.body},"seconds":{seconds}}'
+
+shop.example.com {
+  log /var/log/jetgate/shop.json json
+  files /var/www/shop
+
+  /health {
+    log off
+    respond 204
+  }
+}
+```
+
+A format that begins with `\{` is JSON, and every value is escaped accordingly. `jetgate values` lists all values.
+
+## Messages as JSON
+
+With `messages json` above the sites, each message of the server is one JSON object on a line of its own. Programs such as Loki and
+Elasticsearch read it without a pattern:
+
+```json
+{"time":"2026-12-28T04:35:24.530Z","level":"error","client":"203.0.113.9","site":"example.com","request":"GET /cart","text":"10.0.0.5:8080: nobody listens there. Start the application, or correct its address (GET example.com/cart)"}
+```
+
+- `time`, `level` and `text` are always present. The level is `info`, `warning` or `error`.
+- `client`, `site` and `request` are present in a message about a request. The request has its method and its path, without the query.
+- `firewall` is present in a message of the firewall, with the value `refused` or `noticed`.
+
+The access log has [formats of its own](#access-log).
+
 ## User and permissions
 
 Ports below 1024 require root, or this command once for each version:
@@ -167,6 +203,7 @@ These lines are valid above the sites.
 | --- | --- | --- |
 | `workers 4` | Sets the number of cores to use. | all of them, or as many as the container or service may use (`--cpus`, `CPUQuota=`) |
 | `user www-data` | Sets the user of the server after its ports are open, if root has started it. | the first of `jetgate`, `www-data` and `nobody` that exists |
+| `messages json` | Writes each message as [a JSON object](#messages-as-json). | `messages text` |
 | `pid-file /run/jetgate.pid` | Sets the file in which scripts find the process ID. | none |
 | `finish-within 1h` | Limits the time for the last responses. | as long as they need |
 

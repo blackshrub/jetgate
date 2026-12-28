@@ -17,6 +17,7 @@ use crate::{
     log::{self, Log},
     memory, net, numbers,
     rights::Rights,
+    say,
     server::{self, MOST_WORKERS, Shared},
     setup::Live,
     spool, systemd,
@@ -170,17 +171,18 @@ struct Keeper {
 /// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
 pub fn run(start: Start, line: Option<Line>) -> ! {
     let Start { place, base, mut live, shown, program, messages, caller, .. } = start;
+    say::as_json(live.config.messages_json);
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
     let cores = net::cores();
     let workers = live.config.workers.unwrap_or_else(net::usual_workers).clamp(1, MOST_WORKERS);
-    live.ports.notes.iter().for_each(|note| eprintln!("{note}"));
+    live.ports.notes.iter().for_each(|note| say::warning!("{note}"));
     // A folder that somebody only wants to see is often one that nobody else may read.
     let rights = if shown.is_some() { None } else { Rights::find(&live.config).unwrap_or_else(|why| fail(why)) };
-    complain(rights.as_ref(), &live, &base).iter().for_each(|text| eprintln!("{text}"));
+    complain(rights.as_ref(), &live, &base).iter().for_each(|text| say::warning!("{text}"));
     net::expect_connections((workers * CONNECTIONS).clamp(4 * CONNECTIONS, 64 * CONNECTIONS));
     let mut gift = line.as_ref().map(|line| Gift::receive(line).unwrap_or_else(|why| fail(why)));
     let mut doors = gift.as_mut().map_or_else(Doors::default, |gift| mem::take(&mut gift.doors));
-    doors.open(&mut live, &base, workers, &mut |text| eprintln!("{text}")).unwrap_or_else(|why| fail(why));
+    doors.open(&mut live, &base, workers, &mut |text| say::warning!("{text}")).unwrap_or_else(|why| fail(why));
     let taken = doors.taken();
     live.lookup.keep_fresh();
     let mut secret = [0; 32];
@@ -232,7 +234,7 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     let messages = messages.filter(|path| caller.is_some() || handover::writes_errors_to(path));
     shared.listen(doors.ears(workers));
     let control = Control::open().map_err(|e| {
-        eprintln!("Commands like \"jetgate reload\" will not find this server: {e}. Signals do: kill -HUP {}", process::id());
+        say::warning!("Commands like \"jetgate reload\" will not find this server: {e}. Signals do: kill -HUP {}", process::id());
     });
     let now = Instant::now();
     let is_main = gift.is_none();
@@ -283,21 +285,21 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
             keeper.doors.close();
             fail(why);
         }
-        eprintln!("{why}");
+        say::warning!("{why}");
     }
     keeper.tell_older(&format!("now {}", process::id()));
     if let Some(folder) = &shown {
-        eprintln!("http://localhost:8080 shows the files in {folder}, to this machine only.");
-        eprintln!("For others, write this line into a file and start jetgate with that file: :8080 files \"{folder}\"");
+        say::info!("http://localhost:8080 shows the files in {folder}, to this machine only.");
+        say::info!("For others, write this line into a file and start jetgate with that file: :8080 files \"{folder}\"");
     }
     for door in keeper.live.doors.iter().flatten() {
-        eprintln!("listening on {}", name(&keeper.live, door));
+        say::info!("listening on {}", name(&keeper.live, door));
     }
     keeper.notify(&format!("READY=1\nSTATUS={}", keeper.about()));
     if let Some(caller) = caller {
         // A script that reads what the call writes would wait for the end of a server that keeps this place.
         if let Err(why) = keeper.write_messages() {
-            eprintln!("{why}. They go on here");
+            say::warning!("{why}. They go on here");
         }
         // Whoever has waited for less than this has nothing to miss.
         let _ = caller.say("ready");
@@ -498,8 +500,10 @@ impl Keeper {
         let result = self.change();
         self.is_refused = result.is_err();
         numbers::note_configuration(!self.is_refused);
-        let (Ok(text) | Err(text)) = &result;
-        eprint!("{text}");
+        match &result {
+            Ok(text) => text.lines().for_each(|line| say::info!("{line}")),
+            Err(text) => say::error!("{text}"),
+        }
         self.notify(&format!("READY=1\nSTATUS={}", self.about()));
         // The files were read, and most of what that took is free again.
         memory::trim();
@@ -519,6 +523,7 @@ impl Keeper {
             .open(&mut live, &found.base, workers, &mut |text| _ = writeln!(said, "{text}"))
             .map_err(|why| format!("{why}\nThe server goes on as before.\n"))?;
         // Nothing can go wrong any more.
+        say::as_json(live.config.messages_json);
         self.doors.sweep();
         let closed = complain(self.rights.as_ref(), &live, &found.base);
         live.ports.notes.iter().chain(&closed).for_each(|note| _ = writeln!(said, "{note}"));
@@ -596,7 +601,7 @@ impl Keeper {
             .chain(self.write_messages().err())
             .fold(String::new(), |all, one| format!("{all}{one}. Until then, it goes on in the old file.\n"));
         if !wrong.is_empty() {
-            eprint!("{wrong}");
+            say::error!("{wrong}");
             return Err(wrong);
         }
         let many = logs.len() + usize::from(self.messages.is_some());
@@ -720,7 +725,7 @@ impl Keeper {
         self.end_heir();
         self.ending = Some(Ending { due: before.into_iter().chain(due).min(), is_soon, is_leaving: false, calls: Vec::new() });
         self.notify("STOPPING=1");
-        eprintln!("ending, because {because}");
+        say::info!("ending, because {because}");
         if self.heir.is_some() {
             self.doors.leave()
         } else {
@@ -734,7 +739,7 @@ impl Keeper {
         let left = self.shared.clients();
         if left > 0 {
             let time = limit.map_or(String::new(), |limit| format!(", for {} at most", how_long(limit)));
-            eprintln!("{} may still get their answers{time}", count(left, "visitor"));
+            say::info!("{} may still get their answers{time}", count(left, "visitor"));
         }
     }
 
@@ -746,7 +751,7 @@ impl Keeper {
         }
         if self.heir.is_some() && !self.is_followed {
             let e = handover::become_stand_in();
-            eprintln!("This process cannot stand in for the server that has taken over: {e}. That one goes on.");
+            say::warning!("This process cannot stand in for the server that has taken over: {e}. That one goes on.");
         }
         #[cfg(learning)]
         {

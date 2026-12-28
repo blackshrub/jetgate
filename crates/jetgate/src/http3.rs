@@ -7,6 +7,7 @@ use crate::{
     http,
     known::Visitor,
     runtime::{Ask, Asked, Bell, Keep, here, received, sleep},
+    say,
     server::{self, Guest},
     streams::{self, Carrier, Incoming},
 };
@@ -80,7 +81,7 @@ pub fn start(
     secret: [u8; 32],
 ) -> Option<Rc<Shared>> {
     if let Err(e) = here().make_buffers(Kind::Wide) {
-        eprintln!("a worker goes without HTTP/3, because there is no memory for it: {e}");
+        say::warning!("a worker goes without HTTP/3, because there is no memory for it: {e}");
         return None;
     }
     // It only fails without the cipher that the first packets need, and ours always has that one.

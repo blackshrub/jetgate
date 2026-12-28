@@ -6,6 +6,7 @@ use crate::{
     http::{self, Head},
     part::{Part, Text},
     runtime::{here, sleep},
+    say::{self, Level},
     server,
     setup::Setup,
     socket::Socket,
@@ -57,7 +58,7 @@ async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, na
                     (passed, failed) = (0, 0);
                     if was_out {
                         let time = health.take_back();
-                        say(&member, || format!("{} in the group {name} is back after {time}s", member.name));
+                        say(&member, Level::Info, || format!("{} in the group {name} is back after {time}s", member.name));
                     }
                 }
                 Err(why) => {
@@ -67,7 +68,9 @@ async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, na
                         let is_alone =
                             group.members.iter().all(|member| member.is_down || member.health.is_paused() || member.health.is_out());
                         let more = if is_alone { ". Nobody else in the group is well, so it is still asked" } else { "" };
-                        say(&member, || format!("{} in the group {name} gets no requests until its checks pass: {why}{more}", member.name));
+                        say(&member, Level::Error, || {
+                            format!("{} in the group {name} gets no requests until its checks pass: {why}{more}", member.name)
+                        });
                     }
                 }
             }
@@ -77,9 +80,9 @@ async fn look_after(setup: Weak<Setup>, group: Rc<Group>, member: Rc<Member>, na
 }
 
 /// Writes into the log how one of them is, unless somebody is working on it.
-fn say(member: &Member, what: impl FnOnce() -> String) {
+fn say(member: &Member, level: Level, what: impl FnOnce() -> String) {
     if !member.health.is_paused() {
-        eprintln!("{}", what());
+        say::write(level, &what(), &[("application", member.name.as_bytes())]);
     }
 }
 

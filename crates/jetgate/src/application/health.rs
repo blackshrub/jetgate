@@ -35,6 +35,8 @@ pub struct Health {
     is_checked: AtomicBool,
     /// It has been checked before.
     is_known: AtomicBool,
+    /// When it came back, by the clock of the machine. Zero: it was never away.
+    back: AtomicU64,
     /// Since when it is as it is, in seconds since 1970, and why.
     about: Mutex<(u64, String)>,
     /// The requests under way, as each worker counts them for itself.
@@ -80,7 +82,9 @@ impl All {
         let (is_paused, is_ended) = self.how(address);
         let same = self.known.iter().filter(|((_, name), _)| name == address).filter_map(|(_, known)| known.upgrade());
         same.for_each(|health| {
-            health.is_paused.store(is_paused, Relaxed);
+            if health.is_paused.swap(is_paused, Relaxed) && !is_paused {
+                health.is_back();
+            }
             health.is_ended.store(is_ended, Relaxed);
         });
     }
@@ -234,7 +238,20 @@ impl Health {
     fn set(&self, until: u64, why: impl FnOnce() -> String) {
         let mut about = lock(&self.about);
         *about = (clock::since_1970() / 1000, why());
+        if until == 0 {
+            self.is_back();
+        }
         self.until.store(until, Relaxed);
+    }
+
+    fn is_back(&self) {
+        self.back.store(clock::now().max(1), Relaxed);
+    }
+
+    /// For how many milliseconds it has been back, if it was away.
+    pub fn back_for(&self, now: u64) -> Option<u64> {
+        let back = self.back.load(Relaxed);
+        (back > 0).then(|| now.saturating_sub(back))
     }
 
     /// How it is, since when, and why.

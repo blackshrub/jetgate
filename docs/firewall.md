@@ -73,6 +73,7 @@ firewall: client 203.0.113.9 refused at example.com GET /index.html: [file "buil
 - `refused` stands for a request that the firewall turned away. `noticed` stands for one that a rule reported and that continued, for example
   with `rules watch`. A program that blocks addresses, such as CrowdSec, must read only the lines with `refused`.
 - Then follow the host, the method and the path, without the query.
+- With [`messages json`](running.md#messages-as-json), the same facts are fields of their own: `client`, `site`, `request` and `firewall`.
 - Host and path end after 200 bytes. A space, a quotation mark, a backslash and every byte outside printable ASCII appear as `\xNN`, so no
   request can add a line of its own.
 

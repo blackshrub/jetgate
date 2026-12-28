@@ -304,6 +304,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     ("user", Top, "user www-data", "Who the server becomes once it has opened its ports."),
     ("pid-file", Top, "pid-file /run/jetgate.pid", "Where scripts find the number of the process."),
     ("finish-within", Top, "finish-within 1h", "How long the last answers may take when the server ends or starts again."),
+    (
+        "messages",
+        Top,
+        "messages json",
+        "Writes each message of the server as one line of JSON, with its time, its level and what it is about.",
+    ),
     ("temporary-files", Top, "temporary-files /var/tmp", "The folder for what is too large for memory. The files have no names there."),
     ("include", Top, "include sites/*.conf", "Reads other files here."),
     (
@@ -325,9 +331,10 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "group",
         Top,
         "group shop { 10.0.0.5:8080 }\ngroup shop { 10.0.0.5:8080 weight 2; 10.0.0.6:8080 backup; pick least-busy; keep 64 60s; check /health every 2s }\ngroup shop { 10.0.0.5:8080 limit 100; 10.0.0.6:8080 limit 100; queue 50 10s }\ngroup shop { 10.0.0.5:8080; 10.0.0.6:8080; sticky shop-server 1h }",
-        "Gives a name to the addresses of an application. In its block, pick says who gets a request, keep how many connections stay open, \
+        "Gives a name to the addresses of an application. In its block, pick says who gets a request (turns, least-busy, fastest, random, or by with a value), keep how many connections stay open, \
          and check how to find out who is well. limit is how many requests one of them gets at a time, and queue how many wait when all \
-         are at their limit, and how long. sticky names a cookie, with which a visitor stays with the one that answered first.",
+         are at their limit, and how long. sticky names a cookie, with which a visitor stays with the one that answered first. slow-start 30s behind an address gives it \
+         few requests at first when it is back.",
     ),
     ("map", Top, "map {mobile} from {header.user-agent} { ~*phone 1 }", "Gives a value for a value."),
     ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like."),
@@ -349,7 +356,7 @@ pub fn most(name: &str, first: &str) -> usize {
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
         "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" | "expires"
         | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
+        | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
         "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
         "app-certificate" | "certificate" | "speed" => 3,
         "cache-store" => 4,

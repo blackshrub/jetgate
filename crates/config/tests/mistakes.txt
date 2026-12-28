@@ -1670,7 +1670,7 @@ example.com {
 jetgate.conf:2:19: "limit" does not belong to an address
   2 |     10.0.0.5:8080 limit none
     |                   ^^^^^
-  After an address there may be: weight 2, limit 100, backup, down, failures 3, pause 30s.
+  After an address there may be: weight 2, limit 100, backup, down, failures 3, pause 30s, slow-start 30s.
   Several addresses have a comma between them.
 
 jetgate.conf:8:5: nobody ever waits in this queue, because no address in the group has a limit

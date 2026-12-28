@@ -53,9 +53,13 @@ shop.example.com {
 
 - Without `pick`, the servers take turns (round robin).
 - `pick least-busy` selects the server with the fewest requests in progress, in relation to its weight.
+- `pick fastest` selects the server that is likely to respond first. It measures the usual response time of each server in the last seconds
+  and also counts the requests in progress.
 - `pick random` selects a server at random.
 - `pick by {client}` always selects the same server for the same client address.
 - `failures 3 pause 30s` takes a server out of use for 30 seconds after three consecutive requests without a response.
+- `slow-start 30s`, behind an address, gives a server that returns after a failure or a pause only a few requests at first. After 30 seconds
+  it has its full share again. An application that has just started can fill its caches in this time.
 
 ## Self-Healing Load Balancing
 
@@ -331,10 +335,11 @@ For a group:
 | `10.0.0.5:8080 backup` | The server receives requests only when no other server is available. | |
 | `10.0.0.5:8080 down` | The server receives no requests. For a temporary change, use `jetgate pause`. | |
 | `10.0.0.5:8080 failures 3 pause 30s` | Number of consecutive failures after which the server is not used, and the duration. | `failures 1 pause 10s` |
+| `10.0.0.5:8080 slow-start 30s` | Time in which a server that has returned reaches its full share of the requests. | its full share at once |
 | `10.0.0.5:8080 limit 100` | Maximum number of [concurrent requests](#connection-limits-and-request-queue). | no limit |
 | `queue 50 10s` | Number of requests that wait when all servers have reached their limit, and the maximum waiting time. | no request waits |
 | `sticky shop-server 1h` | Name and lifetime of the cookie for [sticky sessions](#sticky-sessions). | no cookie; without a time, the cookie ends with the browser session |
-| `pick least-busy` | Load balancing method. Also `turns`, `random`, and `by` with a value. | `turns` |
+| `pick least-busy` | [Load balancing method](#load-balancing-methods). Also `fastest`, `turns`, `random`, and `by` with a value. | `turns` |
 | `keep 64 60s` | Number of idle connections that each worker keeps open, and for how long. Responses that arrive in small parts are acknowledged immediately, so that reusing a connection does not delay them. | `keep 64 60s` |
 | `check /health every 2s` | Path and interval of the [health checks](#self-healing-load-balancing). | only client requests detect failures |
 
@@ -355,6 +360,9 @@ application. jetgate uses its own cookie for both, which assigns the client with
 together, also without `zone`. A request that finds no capacity receives status 503, where nginx sends 502. A `queue` without a time waits
 for 60 seconds, as in nginx.
 
+`least_time` is translated to `pick fastest`, and `slow_start` to `slow-start`. The response time counts up to the header of the response,
+also with `last_byte`.
+
 `underscores_in_headers on;` is translated to `app-underscore on`.
 
 `proxy_ssl_verify`, `proxy_ssl_trusted_certificate` and `proxy_ssl_name` are translated to [`app-certificate`](#applications-behind-https).
@@ -371,6 +379,7 @@ Without `proxy_ssl_verify on`, an application with `https://` may present any ce
 | `option httpchk GET /health` | the path after `check` |
 | `http-check expect status 200` | `check /health status 200` |
 | `balance leastconn`, `balance source` | `pick least-busy`, `pick by {client}` |
+| `server a 10.0.0.5:8080 slowstart 30s` | `10.0.0.5:8080 slow-start 30s` |
 | `set server shop/a state maint` | `jetgate pause 10.0.0.5:8080` |
 | `set server shop/a state ready` | `jetgate resume 10.0.0.5:8080` |
 | `show stat` | `jetgate apps --json` and the [metrics](metrics.md) |

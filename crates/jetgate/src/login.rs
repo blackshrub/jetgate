@@ -5,7 +5,7 @@ use crate::{
     known::Known,
     later::Later,
     runtime::{self, here},
-    server,
+    say, server,
     setup::{self, Live},
 };
 use aws_lc_rs::{hmac, rand::SystemRandom};
@@ -246,7 +246,7 @@ impl Seen {
             }
         };
         if !text.is_empty() && text != self.said {
-            eprintln!("{text}");
+            say::error!("{text}");
         }
         self.said = text;
     }

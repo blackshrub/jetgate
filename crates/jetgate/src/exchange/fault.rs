@@ -1,5 +1,12 @@
 //! What goes wrong with an application: the status that the visitor gets, and the line in the log that says why.
-use crate::{application::Group, clock, known::Known, numbers::Reason, rights};
+use crate::{
+    application::Group,
+    clock,
+    known::Known,
+    numbers::Reason,
+    rights,
+    say::{self, Level},
+};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -148,7 +155,8 @@ pub fn say(line: String, known: &Known) {
         mem::take(more)
     };
     let more = if more > 0 { format!(", and {more} more since the last time") } else { String::new() };
-    eprintln!("{line} ({}{more})", fastcgi::log_line(&known.asked()));
+    let text = format!("{line} ({}{more})", fastcgi::log_line(&known.asked()));
+    say::write(Level::Error, &text, &known.about(&mut Vec::new()));
 }
 
 /// Whether an address is one where PHP-FPM usually listens.

@@ -523,3 +523,38 @@ fn a_new_start_knows_who_was_paused() {
     has(&list, &[&format!("{} ended\n", first.address())]);
     has(&log, &[&format!("{} is still paused, for ", first.address()), &format!("jetgate resume {}", first.address())]);
 }
+
+#[test]
+fn one_that_is_back_gets_few_requests_at_first() {
+    let all: Vec<_> = (0..2).map(|_| Backend::new()).collect();
+    let lines: Vec<_> = all.iter().map(|one| format!("{} slow-start 2s", one.origin.address)).collect();
+    let server = Server::with(&format!("workers 1\n{}", site(&lines.join("\n"))), &[]);
+    let first = all[0].origin.address.to_string();
+    let count = |count: usize| (0..count).filter(|_| server.get("/").1 == all[0].port().as_bytes()).count();
+    assert_eq!(count(20), 10, "nobody was away");
+    assert_eq!(run(&server, &["pause", &first]).0, 0);
+    assert_eq!(count(20), 0);
+    assert_eq!(run(&server, &["resume", &first]).0, 0);
+    let start = Instant::now();
+    let few = count(40);
+    assert!(few < 16 || start.elapsed() > Duration::from_millis(800), "{few} of 40 right after its return");
+    thread::sleep(Duration::from_secs(2).saturating_sub(start.elapsed()));
+    assert_eq!(count(20), 10, "it has all of its share again");
+}
+
+#[test]
+fn messages_may_be_json() {
+    let config = |more: &str| format!("messages json\nexample.org {{\nlisten 127.0.0.1:0\napp 127.0.0.1:1\n{more}\n}}\n");
+    let server = Server::with(&config(""), &[]);
+    assert_eq!(server.get("/hello?secret=1").0, 502);
+    assert_eq!(server.get("/?file=../../../../etc/passwd").0, 403);
+    assert!(server.change(&config("compress off")).0);
+    let refused = "\"client\":\"127.0.0.1\",\"site\":\"example.org\",\"request\":\"GET /\",\"firewall\":\"refused\",\"text\":\"firewall: client 127.0.0.1 refused at example.org GET /: [file ";
+    let away = "\"level\":\"error\",\"client\":\"127.0.0.1\",\"site\":\"example.org\",\"request\":\"GET /hello\",\"text\":\"127.0.0.1:1: ";
+    for text in [refused, away, "\"level\":\"info\",\"text\":\"listening on ", " is in use as it is now: "] {
+        assert!(server.logged(text), "{text}\n{}", server.log.lock().unwrap());
+    }
+    let log = server.log.lock().unwrap();
+    let is_json = |line: &str| line.starts_with("{\"time\":\"20") && line.ends_with("\"}");
+    assert!(log.lines().all(is_json) && !log.contains("secret"), "{log}");
+}

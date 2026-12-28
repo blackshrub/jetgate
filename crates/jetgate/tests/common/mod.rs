@@ -309,8 +309,9 @@ impl Server {
         let address = loop {
             let start = said.len();
             assert!(stderr.read_line(&mut said).unwrap() > 0, "the server ended before it listened:\n{said}");
-            if let Some(address) = said[start..].strip_prefix("listening on ") {
-                break address.split(',').next().unwrap().trim().parse().unwrap_or(SocketAddr::from(([0; 4], 0)));
+            // With `messages json`, the text stands in the middle of the line.
+            if let Some((_, address)) = said[start..].split_once("listening on ") {
+                break address.split([',', '"']).next().unwrap().trim().parse().unwrap_or(SocketAddr::from(([0; 4], 0)));
             }
         };
         let log = Arc::new(Mutex::new(said));

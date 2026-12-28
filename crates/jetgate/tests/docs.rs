@@ -147,7 +147,7 @@ fn every_example_works() {
                 let problems = folder.problems(kind, text);
                 assert!(problems.is_empty(), "{place}: {problems:?}");
             }
-            "sh" | "ini" | "logrotate" | "modsecurity" | "text" => return,
+            "sh" | "ini" | "json" | "logrotate" | "modsecurity" | "text" => return,
             other => panic!("{place}: nobody checks examples of \"{other}\""),
         }
         count.fetch_add(1, Ordering::Relaxed);

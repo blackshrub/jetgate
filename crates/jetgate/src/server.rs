@@ -11,6 +11,7 @@ use crate::{
     part::Part,
     rights::Rights,
     runtime::{self, Ask, Keep, Turn, here, sleep},
+    say,
     secure::{Port, Secure},
     setup::{Live, Setup},
     socket::Socket,
@@ -560,7 +561,7 @@ fn complain(visitor: &Visitor) {
     let (now, last) = (clock::now() / 60_000 + 1, LAST.load(Relaxed));
     if now != last && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
         let (server, peer) = (visitor.server, visitor.peer.ip());
-        eprintln!(
+        say::warning!(
             "{server}: {peer} did not begin with the PROXY protocol, so its connection was closed. Have the server in front send it, or \
              take the word \"proxy\" out of the line with \"listen\""
         );

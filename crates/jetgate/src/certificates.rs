@@ -5,7 +5,7 @@ mod list;
 pub use files::Files;
 pub use list::{list, numbers};
 
-use crate::{clock, setup::Live};
+use crate::{clock, say, setup::Live};
 use certificates::{Control, Event, Issuer, Settings, Wanted, covers, run};
 use config::model::{self, Certificate, Config};
 use std::{
@@ -112,7 +112,7 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
     run(&settings(stopped), &wanted, &answers, |place, event| keeper.take(place, event, true));
     for Order { wanted, sites, .. } in keeper.orders.iter().filter(|order| is_start && order.shown.is_none()) {
         let from = wanted.issuer.directory.split('/').nth(2).unwrap_or_default();
-        eprintln!(
+        say::info!(
             "{}: waiting for the certificate from {from}. Until it is here, {}.",
             wanted.names.join(", "),
             meanwhile(&keeper.live.config, sites)
@@ -123,7 +123,7 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
     let thread = thread::spawn(move || {
         before.into_iter().for_each(|before| _ = before.thread.join());
         wait_for(&settings.folder, &settings.control, |why| {
-            eprintln!("{why}");
+            say::warning!("{why}");
             keeper.orders.iter().for_each(|order| keeper.note(&order.wanted.names, why, 0));
         });
         run(&settings, &wanted, &answers, |place, event| keeper.take(place, event, false));
@@ -198,19 +198,19 @@ impl Keeper {
                 }
                 let certificate = match tls::Certificate::from_der(chain, &key) {
                     Ok(certificate) => certificate,
-                    Err(problem) => return eprintln!("{}: the new certificate cannot be used. {problem}", names.join(", ")),
+                    Err(problem) => return say::error!("{}: the new certificate cannot be used. {problem}", names.join(", ")),
                 };
                 let (names, lacks): (Vec<_>, Vec<_>) = order.wanted.names.iter().cloned().partition(|name| covers(&names, name));
                 order.sites.iter().for_each(|&site| self.live.ports.renew(site, slice::from_ref(&certificate), lacks.clone()));
                 (order.shown, order.said) = (first, String::new());
                 if !is_start {
-                    eprintln!("{}: the certificate is here and in use. It is good until {}.", names.join(", "), clock::date(until));
+                    say::info!("{}: the certificate is here and in use. It is good until {}.", names.join(", "), clock::date(until));
                 }
             }
             Event::Failed { names, why, again } if !is_start => {
                 let problem = format!("{}: {why}", names.join(", "));
                 if order.said != problem {
-                    eprintln!("{problem} Next try: {}.", clock::date(again));
+                    say::error!("{problem} Next try: {}.", clock::date(again));
                     order.said = problem;
                 }
             }
@@ -230,7 +230,7 @@ fn issuer_from(issuer: &model::Issuer) -> Issuer {
 pub fn roots() -> Vec<CertificateDer<'static>> {
     let Some(file) = env::var_os("SSL_CERT_FILE").filter(|file| !file.is_empty()) else { return Vec::new() };
     let mut roots = tls::authorities(Path::new(&file)).unwrap_or_else(|problem| {
-        eprintln!("SSL_CERT_FILE: {problem}");
+        say::warning!("SSL_CERT_FILE: {problem}");
         Vec::new()
     });
     roots.retain(|root| RootCertStore::empty().add(root.clone()).is_ok());

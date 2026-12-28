@@ -1,6 +1,6 @@
 //! Certificates that somebody else renews. The server sees by itself when there is a new one, so nobody has to say it.
 use super::list::names;
-use crate::{clock, setup::Live};
+use crate::{clock, say, setup::Live};
 use certificates::{Certificate, covers, day};
 use config::model;
 use std::{
@@ -72,7 +72,7 @@ impl Files {
                 let is_said = before.is_some_and(|(known, is_said)| is_said && known == why);
                 // The first time, somebody may still be writing.
                 if !is_new && !is_said {
-                    eprintln!("{why} Until then, visitors get the one from before.");
+                    say::error!("{why} Until then, visitors get the one from before.");
                 }
                 group.wrong = Some((why, is_said || !is_new));
             }
@@ -111,7 +111,7 @@ impl Group {
             ));
         }
         self.sites.iter().for_each(|&site| live.ports.renew(site, &new, Vec::new()));
-        eprintln!("There is a new certificate in {path}, and it is in use. It is good until {}.", clock::date(until));
+        say::info!("There is a new certificate in {path}, and it is in use. It is good until {}.", clock::date(until));
         Ok(())
     }
 }

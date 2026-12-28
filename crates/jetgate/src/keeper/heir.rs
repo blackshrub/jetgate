@@ -5,7 +5,7 @@ use crate::{
     certificates,
     control::{Call, Control},
     handover::{self, Gift, LANGUAGE, Line, Older, Said},
-    issuers, systemd,
+    issuers, say, systemd,
 };
 use config::report::count;
 use std::{
@@ -89,7 +89,7 @@ impl Keeper {
     /// Starts the program once more, and has it take over when it is ready. `call` hears how that went.
     pub(super) fn restart(&mut self, call: Option<Call>) {
         let answer = |call: Option<Call>, text: String| {
-            eprint!("{text}");
+            say::error!("{text}");
             call.into_iter().for_each(|call| call.answer(&Err(text.clone())));
         };
         if self.ending.is_some() {
@@ -221,7 +221,7 @@ impl Keeper {
         let _ = heir.line.say(&format!("paused\n{}", health::list()));
         let mut text = heir.said.take().map_or(String::new(), Said::read);
         text += &format!("jetgate {} has taken over as process {}.\n", heir.version, heir.number);
-        eprint!("{text}");
+        text.lines().for_each(|line| say::info!("{line}"));
         let left = self.shared.clients();
         if left > 0 {
             text += &format!("{} may still get their answers from the one before.\n", count(left, "visitor"));
@@ -248,7 +248,7 @@ impl Keeper {
             if systemd::is_there() {
                 // systemd looks at the new one, but does not hear that it is gone while its parent, this one, is there. Until then nobody
                 // answers. How it has ended is not asked for here: only then systemd sees a failure, and starts the service again.
-                eprintln!("ending at once, because the server after it has ended, so that systemd can start the service again");
+                say::error!("ending at once, because the server after it has ended, so that systemd can start the service again");
                 self.status = Some(UNKNOWN);
                 self.finish();
             }
@@ -263,7 +263,7 @@ impl Keeper {
                 text = format!("The new server has ended {how}, without a word.\n");
             }
             text = text + &why.unwrap_or_default() + "The new server has not started, and the one before goes on.\n";
-            eprint!("{text}");
+            say::error!("{text}");
             return heir.calls.drain(..).for_each(|call| call.answer(&Err(text.clone())));
         }
         let time = heir.since.elapsed().as_secs();
@@ -278,7 +278,7 @@ impl Keeper {
         let trouble = self.write_number().err().map_or(String::new(), |why| why + "\n");
         let why = why.unwrap_or_else(|| format!("It has ended {how}, after {}.\n", count(time as usize, "second")));
         let text = format!("The new server has fallen over, and the one before goes on. {why}");
-        eprint!("{text}{trouble}");
+        say::error!("{text}{trouble}");
         heir.calls.drain(..).for_each(|call| call.answer(&Err(text.clone())));
         self.fallen = Some(text);
     }

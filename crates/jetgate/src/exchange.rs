@@ -15,6 +15,7 @@ use crate::{
     reuse::Reused,
     route::{self, Next},
     runtime::{give_way, here, sleep},
+    say::{self, Level},
     setup::Setup,
     smaller::{Press, TextKind, Whole},
     socket::{self, Either, Patience, Socket, first_of, pump_both},
@@ -919,8 +920,10 @@ fn conclude(setup: &Setup, number: usize, t: &mut Inspection, known: &Known, is_
             log.extend_from_slice(&start);
             let _ = writeln!(log, " {reason}");
         }
-        // A log that cannot be written must not stop the server.
-        let _ = io::stderr().write_all(&log);
+        let text = String::from_utf8_lossy(&log);
+        let mut place = Vec::new();
+        let about = [&known.about(&mut place)[..], &[("firewall", word.as_bytes())]].concat();
+        text.lines().for_each(|line| say::write(Level::Warning, line, &about));
     }
     match (is_judged, has_found) {
         (true, _) => numbers::Verdict::Refused,
@@ -1483,7 +1486,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         };
         let member = &busy.0;
         plan.known.place = group.cookie(&plan.known, own, number, tried);
-        let since = plan.known.setup.counts().then(Instant::now);
+        let since = (plan.known.setup.counts() || member.is_timed()).then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
         let used = if is_again { None } else { member.used(secured.as_ref()) };
         let is_fresh = used.is_none();

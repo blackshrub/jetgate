@@ -675,6 +675,10 @@ impl Loader {
                 Some(time) => self.config.finish = Some(time),
                 None => self.needs(line, Some(word), "a time").unwrap_or_default(),
             },
+            ("messages", Some(word)) => match &*word.text {
+                "json" | "text" => self.config.messages_json = word.text == "json",
+                _ => self.needs(line, Some(word), "json or text").unwrap_or_default(),
+            },
             ("dns", Some(_)) => {
                 for word in words {
                     match address(&word.text, Some(53)) {
@@ -708,7 +712,7 @@ impl Loader {
             }
             ("certificates", Some(_)) => self.certificates(line),
             (
-                "workers" | "user" | "pid-file" | "temporary-files" | "finish-within" | "dns" | "group" | "map" | "log-format"
+                "workers" | "user" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "dns" | "group" | "map" | "log-format"
                 | "cache-store" | "certificates",
                 None,
             ) => self.needs(line, None, "more words").unwrap_or_default(),
@@ -784,7 +788,16 @@ impl Loader {
             self.wrong(first.at, format!("\"{}\" {what}", first.text), Fix::Here(right));
             return None;
         };
-        let mut member = Member { address, weight: 1, backup: false, down: false, failures: 1, pause: Duration::from_secs(10), limit: 0 };
+        let mut member = Member {
+            address,
+            weight: 1,
+            backup: false,
+            down: false,
+            failures: 1,
+            pause: Duration::from_secs(10),
+            limit: 0,
+            slow_start: Duration::ZERO,
+        };
         let mut rest = rest.iter();
         while let Some(word) = rest.next() {
             let mut next = |read: &dyn Fn(&str) -> bool| rest.next().is_some_and(|word| read(&word.text));
@@ -792,13 +805,14 @@ impl Loader {
                 "weight" | "limit" => next(&|text| text.parse::<u32>().is_ok_and(|n| n > 0)),
                 "failures" => next(&|text| text.parse::<u32>().is_ok()),
                 "pause" => next(&|text| time(text).is_some()),
+                "slow-start" => next(&|text| time(text).is_some_and(|time| !time.is_zero())),
                 "backup" | "down" => true,
                 _ => false,
             };
             if !is_fine {
-                let near =
-                    nearest(&word.text, ["weight", "limit", "backup", "down", "failures", "pause"]).filter(|near| *near != word.text);
-                let all = "After an address there may be: weight 2, limit 100, backup, down, failures 3, pause 30s.\n  Several addresses have a comma between them.";
+                let near = nearest(&word.text, ["weight", "limit", "backup", "down", "failures", "pause", "slow-start"])
+                    .filter(|near| *near != word.text);
+                let all = "After an address there may be: weight 2, limit 100, backup, down, failures 3, pause 30s, slow-start 30s.\n  Several addresses have a comma between them.";
                 if self::address(&word.text, None).is_some_and(|address| !matches!(address, Address::Name(..)) || word.text.contains(':')) {
                     let last = &words[words.iter().position(|other| other.at == word.at).unwrap_or(1) - 1];
                     self.wrong(last.at, "a comma is missing between these addresses", Fix::Here(format!("{},", last.text)));
@@ -816,6 +830,7 @@ impl Loader {
                 "weight" => member.weight = rest.next()?.text.parse().ok()?,
                 "limit" => member.limit = rest.next()?.text.parse().ok()?,
                 "failures" => member.failures = rest.next()?.text.parse().ok()?,
+                "slow-start" => member.slow_start = time(&rest.next()?.text)?,
                 _ => member.pause = time(&rest.next()?.text)?,
             }
         }
@@ -830,11 +845,13 @@ impl Loader {
                     group.pick = match (&*word.text, line.words.get(2)) {
                         ("turns", _) => Pick::Turns,
                         ("least-busy", _) => Pick::LeastBusy,
+                        ("fastest", _) => Pick::Fastest,
                         ("random", _) => Pick::Random,
                         ("by", Some(text)) => Pick::By(self.text(text)),
                         _ => {
-                            let near = nearest(&word.text, ["turns", "least-busy", "random"]).unwrap_or("by {client}");
-                            let text = "this is no way to pick an address. There are turns, least-busy, random, and by with a value";
+                            let near = nearest(&word.text, ["turns", "least-busy", "fastest", "random"]).unwrap_or("by {client}");
+                            let text =
+                                "this is no way to pick an address. There are turns, least-busy, fastest, random, and by with a value";
                             return self.wrong(word.at, text, Fix::Here(near.to_owned()));
                         }
                     }

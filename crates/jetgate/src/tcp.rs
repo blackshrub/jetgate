@@ -10,6 +10,7 @@ use crate::{
     part::{Part, Text},
     route::says,
     runtime::{here, sleep},
+    say,
     secure::Port,
     server::{Counted, encrypt, meet},
     setup::Setup,
@@ -31,7 +32,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A greeting may be so long, and take so long to come.
@@ -300,9 +301,11 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Sock
         }
         let (number, busy) = chosen.ok()?;
         let member = &busy.0;
+        let since = Instant::now();
         match member.connect(stream.connect, None).await {
             Ok(link) => {
                 member.health.has_answered();
+                member.took(200, since.elapsed());
                 return Some((link, busy));
             }
             Err(e) => {
@@ -322,7 +325,7 @@ fn complain(stream: &Stream, application: &str, why: &str) {
     static LAST: AtomicU64 = AtomicU64::new(0);
     let (now, last) = (clock::now() / 60_000 + 1, LAST.load(Relaxed));
     if now != last && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
-        eprintln!("{}: {application} has not taken a connection: {why}", stream.names.join(", "));
+        say::error!("{}: {application} has not taken a connection: {why}", stream.names.join(", "));
     }
 }
 

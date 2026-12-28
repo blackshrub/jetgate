@@ -53,6 +53,13 @@ pub fn date(seconds: u64) -> String {
     format!("{weekday}, {date:02} {} {year} {:02}:{:02}:{:02} GMT", MONTHS[month], second / 3600, second / 60 % 60, second % 60)
 }
 
+/// A moment in thousandths of a second since 1970, as programs read it: 2026-12-28T03:00:00.123Z
+pub fn iso(time: u64) -> String {
+    let (seconds, rest) = (time / 1000, time % 1000);
+    let ((year, month, date), second) = (civil((seconds / 86_400) as i64), seconds % 86_400);
+    format!("{year}-{:02}-{date:02}T{:02}:{:02}:{:02}.{rest:03}Z", month + 1, second / 3600, second / 60 % 60, second % 60)
+}
+
 /// Reads a date in the form that `date` writes.
 pub fn read_date(text: &[u8]) -> Option<u64> {
     let text = std::str::from_utf8(text).ok()?;

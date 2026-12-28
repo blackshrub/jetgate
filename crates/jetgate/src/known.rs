@@ -436,6 +436,15 @@ impl<'s> Known<'s> {
         asked
     }
 
+    /// What a message for programs says about the request, each a value of its own.
+    pub fn about<'a>(&self, place: &'a mut Vec<Vec<u8>>) -> [(&'static str, &'a [u8]); 3] {
+        let mut host = Vec::new();
+        self.value(&Value::Host, &mut host);
+        let request = [self.method(), b" ", self.asked_path()].concat();
+        *place = vec![self.client.ip().to_string().into_bytes(), host, request];
+        [("client", &place[0]), ("site", &place[1]), ("request", &place[2])]
+    }
+
     /// Writes where the request went: the host, the method and the path as the visitor has sent them, each a word of its own.
     /// The query may hold secrets, so it is left out.
     pub fn write_place(&self, out: &mut Vec<u8>) {

@@ -1,7 +1,7 @@
 //! Gets the keys for tokens from their issuers. One thread asks, and the workers look at what it has found.
 use crate::{
     certificates::{Running, roots, state},
-    clock,
+    clock, say,
     setup::Live,
 };
 use certificates::{Client, Control, entry, write};
@@ -77,7 +77,7 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
         source.restore();
     }
     let client = Client::new(&roots(), control.clone());
-    let client = client.map_err(|why| eprintln!("{why} No issuer can be asked for the keys of its tokens.")).ok()?;
+    let client = client.map_err(|why| say::error!("{why} No issuer can be asked for the keys of its tokens.")).ok()?;
     let own = control.clone();
     let thread = thread::spawn(move || {
         before.into_iter().for_each(|before| _ = before.thread.join());
@@ -191,11 +191,11 @@ impl Source {
         };
         match trouble {
             Some(trouble) if *said != trouble => {
-                eprintln!("{trouble}");
+                say::error!("{trouble}");
                 *said = trouble;
             }
             None if before.is_none() || !said.is_empty() => {
-                eprintln!("The keys from {address} are here and in use.");
+                say::info!("The keys from {address} are here and in use.");
                 said.clear();
             }
             _ => {}
