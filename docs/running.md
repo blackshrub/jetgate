@@ -109,11 +109,38 @@ systemctl enable --now jetgate
 
 ## Operation in a container
 
-jetgate can be the first process of a container. `docker stop` allows five seconds for the remaining responses, and
-`docker exec NAME jetgate reload` works as on any other system. If the container is not permitted to use `io_uring`, jetgate uses `epoll`.
-No setting is necessary.
+The image `ghcr.io/blackshrub/jetgate` comes with release 1.0.0, for `amd64` and `arm64`. One command starts it, and `http://localhost` then
+shows the start page:
 
-`docker logs` shows the messages of the server. To see the requests there as well, write the access log to the standard output:
+```sh
+docker run --detach --name jetgate --publish 80:80 --publish 443:443 --publish 443:443/udp \
+  --volume jetgate-state:/var/lib/jetgate ghcr.io/blackshrub/jetgate:1
+```
+
+To place jetgate in front of an application, create the file `compose.yaml`. The application of this example listens on port 3000 of its
+container:
+
+```yaml
+services:
+  jetgate:
+    image: ghcr.io/blackshrub/jetgate:1
+    restart: unless-stopped
+    depends_on: [shop]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - ./jetgate:/etc/jetgate:ro
+      - state:/var/lib/jetgate
+  shop:
+    image: registry.example.com/shop:1.4
+    restart: unless-stopped
+volumes:
+  state:
+```
+
+The configuration is the file `jetgate/jetgate.conf` in the same folder. It names the application after its service:
 
 ```jetgate
 log /dev/stdout
@@ -122,6 +149,23 @@ example.com {
   app shop:3000
 }
 ```
+
+`docker compose up --detach` starts both.
+
+- **State:** the volume contains the certificates with their private keys and the key for sticky sessions. They stay when the container is
+  replaced. Without a volume, every new container orders its certificates again, and certificate authorities limit the number of orders.
+- **Reload:** `docker compose exec jetgate jetgate reload` applies a changed configuration. If it contains an error, nothing changes
+  ([Fail-Safe Configuration](#fail-safe-configuration)). Mount the folder instead of the single file: many editors save a new file in its
+  place, and the container would keep the old one.
+- **Messages:** `docker compose logs jetgate` shows the messages of the server, and the line `log /dev/stdout` adds the requests.
+- **Monitoring:** `docker compose ps` shows `healthy` while the server runs.
+- **New versions:** `docker compose pull` and `docker compose up --detach` replace the container. The old one has five seconds for the
+  remaining responses before the new one starts. [Zero-Loss Upgrades](#zero-loss-upgrades) require an installation on the system itself.
+- **Permissions:** `--privileged` is not necessary. The threads that communicate with clients change to the user `jetgate`, which has the
+  number 10001. If you mount files of a site, this user must be able to read them. If the container is not permitted to use `io_uring`,
+  jetgate uses `epoll`.
+- **Your own image:** `COPY --from=ghcr.io/blackshrub/jetgate:1 /usr/bin/jetgate /usr/bin/` adds the program to it. jetgate can be the first
+  process there as well.
 
 ## Log rotation
 
@@ -200,8 +244,8 @@ Ports below 1024 require root, or this command once for each version:
 sudo setcap cap_net_bind_service=+ep /usr/bin/jetgate
 ```
 
-If root starts jetgate, one thread keeps the root permissions to open ports and log files, and it never communicates with clients. All other
-threads change to the user `jetgate` if it exists, otherwise to `www-data`, or to the user that you name:
+If root starts jetgate, the threads that open ports and log files and renew certificates keep the root permissions. None of them communicates
+with clients. All other threads change to the user `jetgate` if it exists, otherwise to `www-data`, or to the user that you name:
 
 ```jetgate
 user jetgate
