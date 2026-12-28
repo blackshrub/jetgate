@@ -10,7 +10,7 @@ use crate::{
 };
 use config::model::Messages as Wanted;
 use firewall::{
-    engine::{self, Inspection, Verdict},
+    engine::{self, Inspection, Purpose, Verdict},
     program::Mode,
 };
 use messages::{Frames, Kind, Message, Messages, Packed, Wrong};
@@ -257,7 +257,7 @@ impl<'a, 's, E: End> Guarded<'a, 's, E> {
             client: known.client,
             server: known.visitor.server,
             watch: self.only_watches,
-            knows_kind: false,
+            purpose: Purpose::Page,
             // It was counted when the connection began.
             is_counted: true,
         };

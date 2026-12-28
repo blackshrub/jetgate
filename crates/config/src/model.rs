@@ -612,6 +612,17 @@ pub enum Then {
     Redirect(u16),
 }
 
+impl Step {
+    /// Whether some visitors get an error here instead of an answer.
+    pub fn turns_away(&self) -> bool {
+        match self {
+            Self::Respond(said) => said.status >= 400,
+            Self::If(branches) => branches.iter().any(|branch| branch.steps.iter().any(Self::turns_away)),
+            _ => false,
+        }
+    }
+}
+
 /// What is done if a condition is met.
 #[derive(Debug, Clone)]
 pub struct Branch {
@@ -651,6 +662,16 @@ pub struct CookieFlags {
     pub same_site: Option<&'static str>,
 }
 
+/// What everything that fits a pattern begins with, if that can be seen at once.
+fn beginning(pattern: &str) -> &str {
+    let pattern = pattern.strip_prefix("(?i)").unwrap_or(pattern);
+    let Some(rest) = pattern.strip_prefix('^').filter(|rest| !rest.contains('|')) else { return "" };
+    let end = rest.find(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '/' | '-' | '_')).unwrap_or(rest.len());
+    // The last sign may be one that does not have to be there.
+    let is_free = rest[end..].starts_with(['?', '*', '{']);
+    &rest[..end.saturating_sub(is_free.into())]
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Test {
     /// Neither empty nor `0`.
@@ -684,6 +705,28 @@ impl Test {
             Self::Not(test) => Self::Not(Box::new(test.without_groups())),
             Self::All(tests) => Self::All(tests.into_iter().map(Self::without_groups).collect()),
             other => other,
+        }
+    }
+
+    /// Whether it looks at the path of a request, or at the file that belongs to it.
+    pub fn reads_path(&self) -> bool {
+        self.texts().iter().any(|text| text.reads_path())
+    }
+
+    /// Whether it judges the path of some requests that begin like this.
+    pub fn judges_below(&self, start: &[u8]) -> bool {
+        let is_near = |own: &str| {
+            let length = own.len().min(start.len());
+            own.as_bytes()[..length].eq_ignore_ascii_case(&start[..length])
+        };
+        match self {
+            Self::Is(text, others) => {
+                let is_below = |own: &str| own.len() + 1 >= start.len() && is_near(own);
+                text.reads_path() && others.iter().any(|other| other.as_fixed().is_none_or(is_below))
+            }
+            Self::Matches(text, pattern) | Self::Fits(text, pattern) => text.reads_path() && is_near(beginning(pattern.text())),
+            Self::All(tests) => self.reads_path() && tests.iter().filter(|test| test.reads_path()).all(|test| test.judges_below(start)),
+            _ => self.reads_path(),
         }
     }
 
@@ -862,6 +905,8 @@ pub struct Settings {
     pub speed_after: u64,
     pub replace: Vec<Replace>,
     pub includes: Option<Includes>,
+    /// The folder opens as a drive.
+    pub drive: Option<Drive>,
 
     // Files.
     pub root: Option<Folder>,
@@ -986,6 +1031,33 @@ pub struct Signed {
     pub is_md5: bool,
     /// Nobody is kept out: `{signed}` says how it is, and the steps of the configuration decide.
     pub lets_pass: bool,
+}
+
+/// What can be done with the files of a folder over WebDAV.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drive {
+    pub at: At,
+    /// One bit for each of `METHODS`.
+    pub methods: u16,
+    /// The rights of new files. Whoever may read a file may enter a folder.
+    pub mode: Option<u32>,
+    /// Folders on the way to a new file are made.
+    pub makes_parents: bool,
+    /// So many levels of the folder stay: nothing there is deleted or moved away.
+    pub keeps: u8,
+}
+
+impl Drive {
+    pub const METHODS: [&str; 9] = ["PROPFIND", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK", "PROPPATCH"];
+
+    /// The methods that count here.
+    pub fn names(self) -> impl Iterator<Item = &'static str> {
+        Self::METHODS.into_iter().enumerate().filter(move |(at, _)| self.methods >> at & 1 != 0).map(|(_, name)| name)
+    }
+
+    pub fn takes(self, method: &[u8]) -> bool {
+        self.names().any(|name| name.as_bytes() == method)
+    }
 }
 
 /// Pages have commands in comments that the server carries out (server-side includes).
@@ -1371,6 +1443,30 @@ impl Default for Cache {
 }
 
 impl Settings {
+    /// Whether a visitor has to show something before this block answers, or its author has written that nobody has to.
+    pub fn is_asked(&self) -> bool {
+        self.login.is_some()
+            || self.sign_in.is_some()
+            || self.token.is_some()
+            || self.signed.is_some()
+            || self.ask.is_some()
+            || self.internal
+            || !self.access.is_empty()
+    }
+
+    /// Whether both ask a visitor for just the same.
+    pub fn asks_like(&self, other: &Self) -> bool {
+        self.login == other.login
+            && self.sign_in == other.sign_in
+            && self.token == other.token
+            && self.signed == other.signed
+            && self.ask == other.ask
+            && self.any == other.any
+            && self.internal == other.internal
+            && self.access == other.access
+            && self.other_methods == other.other_methods
+    }
+
     /// The blocks of those who get a request beside the one who answers it.
     pub fn beside(&self) -> impl Iterator<Item = &Arc<Area>> {
         let asked = self.ask.iter().map(|ask| &ask.who);
@@ -1395,6 +1491,7 @@ impl Default for Settings {
             speed_after: 0,
             replace: Vec::new(),
             includes: None,
+            drive: None,
             root: None,
             index: Vec::new(),
             tries: None,
@@ -1512,6 +1609,13 @@ impl Area {
     /// The block as it is in one of its cases. In the first one no condition is met.
     pub fn in_case(&self, case: usize) -> &Self {
         case.checked_sub(1).and_then(|number| self.cases.get(number)).map_or(self, |area| area)
+    }
+
+    /// Whether everybody who gets in where these settings count also gets the files here, whatever the request looks like.
+    pub fn is_open_like(&self, settings: &Settings) -> bool {
+        let is_same =
+            |area: &Self| area.answer == Answer::Files && area.settings.asks_like(settings) && !area.steps.iter().any(Step::turns_away);
+        is_same(self) && self.cases.iter().all(|case| is_same(case))
     }
 
     /// The block below this one that answers a path, if there is one, and its pattern if it has one.

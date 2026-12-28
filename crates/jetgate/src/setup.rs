@@ -568,7 +568,9 @@ impl Live {
                     lines
                 }
             };
-            let shows_hidden = area.title.contains("/.") || area.title.contains("/\\.");
+            // Programs put files like .DS_Store on a drive, and want to find them again. Others do not get to see them.
+            let shows_hidden =
+                area.title.contains("/.") || area.title.contains("/\\.") || area.settings.drive.is_some() && area.settings.is_asked();
             ready[area.number] = Ready { lines, trust, shows_hidden, smaller, counted: None };
         }
         let mut names = Vec::new();
@@ -870,8 +872,8 @@ impl Setup {
     }
 
     /// What lies at a place in the file system. Nothing stands against links unless there is a rule.
-    pub fn look(&self, path: &[u8], rule: Option<Rule>) -> Rc<Entry> {
-        self.files.look(path, rule, &self.live.shelf)
+    pub fn look(&self, path: &[u8], rule: Option<Rule>, is_drive: bool) -> Rc<Entry> {
+        self.files.look(path, rule, is_drive, &self.live.shelf)
     }
 
     /// A store of pages, and those of them that this worker holds.

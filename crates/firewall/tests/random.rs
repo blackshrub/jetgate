@@ -2,7 +2,7 @@
 //!
 //! `SETS` is the number of rule sets, `SEED` the first of them. A failure prints the seed and the smallest rule set it found.
 use firewall::{
-    engine::{Firewall, Inspection, Request, Verdict, Worker},
+    engine::{Firewall, Inspection, Purpose, Request, Verdict, Worker},
     program::load_text,
 };
 use std::{
@@ -284,7 +284,7 @@ fn send(f: &Firewall, w: &mut Worker, t: &mut Inspection, s: &Sent) -> String {
         client: address,
         server: address,
         watch: false,
-        knows_kind: false,
+        purpose: Purpose::Page,
         is_counted: false,
     };
     let mut all = String::new();

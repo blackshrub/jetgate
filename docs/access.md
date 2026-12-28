@@ -646,6 +646,8 @@ The rules for the files of a folder also apply to its listing. If the files requ
 
 A listing has at most 10,000 entries. If the folder contains more, the page says so and the response has the header `x-incomplete: true`.
 
+[Shared Drive](drive.md) also lets people change the files, from the file manager of their computer.
+
 ## Migrating from nginx
 
 jetgate reads `auth_request`, `auth_request_set`, `satisfy`, `allow`, `deny`, `limit_except`, `limit_req`, `limit_conn`, `secure_link` and

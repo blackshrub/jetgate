@@ -3160,3 +3160,209 @@ jetgate.conf:3:35: there is no "or" in a condition
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a folder that anybody could change
+example.com {
+  files /var/www
+  /files/* {
+    files /var/www/share
+    webdav on
+  }
+}
+---
+jetgate.conf:5:5: anybody could change the files here, because nobody is asked who they are
+  5 |     webdav on
+    |     ^^^^^^
+  Add this to this block:
+    |     login /etc/jetgate/users
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a folder where whoever may write could run programs
+example.com {
+  files /var/www
+  php /run/php/php-fpm.sock
+  login /etc/hosts
+  webdav on
+}
+---
+jetgate.conf:5:3: whoever may change files here could run programs of their own, because PHP runs what lies there
+  5 |   webdav on
+    |   ^^^^^^
+  Give the drive a block and a folder of its own: /files/* { files /var/www/share  login ...  webdav on }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a drive that has no folder
+example.com {
+  app 127.0.0.1:3000
+  login /etc/hosts
+  webdav on
+}
+---
+jetgate.conf:4:3: there is no folder here that could open as a drive
+  4 |   webdav on
+    |   ^^^^^^
+  Add this to this block:
+    |   files /var/www/share
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a method that a drive does not have
+example.com {
+  files /var/www
+  login /etc/hosts
+  webdav PUT PATCH
+}
+---
+jetgate.conf:4:14: "webdav" needs on, off, or methods like PUT DELETE MKCOL, and then mode 660, parents or keep 1
+  4 |   webdav PUT PATCH
+    |              ^^^^^
+  Write this instead:
+    |   webdav PUT
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== rights of new files that would make them programs
+example.com {
+  files /var/www
+  login /etc/hosts
+  webdav on mode 755
+}
+---
+jetgate.conf:4:13: "webdav" needs rights of files behind it, such as mode 640 or mode 664
+  4 |   webdav on mode 755
+    |             ^^^^
+  Write this instead:
+    |   webdav on
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a drive with the login taken away below
+example.com {
+  files /var/www
+  login /etc/hosts
+  webdav on
+  /open/* {
+    login off
+  }
+}
+---
+jetgate.conf:5:3: anybody could change the files here, because nobody is asked who they are
+  5 |   /open/* {
+    |   ^^^^^^^
+  Add this to this block:
+    |   webdav off
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a drive that a condition on the path should protect
+example.com {
+  /files/* {
+    files /var/www
+    login /etc/hosts
+    webdav on
+    if {path} ~ ^/files/private/ {
+      allow 10.0.0.0/8
+    }
+  }
+}
+---
+jetgate.conf:6:5: a program gets around this condition: it can bring a file here from another path, or work with the folder above
+  6 |     if {path} ~ ^/files/private/ {
+    |     ^^
+  Give the path a block of its own, such as /files/private/* { login ... }.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a drive that a condition on the path should protect for the whole site
+example.com {
+  if {path} ~ ^/share/private/ { respond 403 }
+  /share/* {
+    files /var/www/share
+    login /etc/hosts
+    webdav on
+  }
+}
+---
+jetgate.conf:2:3: a program gets around this condition: it can bring a file here from another path, or work with the folder above
+  2 |   if {path} ~ ^/share/private/ { respond 403 }
+    |   ^^
+  Give the path a block of its own, such as /files/private/* { login ... }.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a drive whose folder depends on the path
+example.com {
+  ~ ^/share/([^/]+)/ {
+    files /var/www/{1}
+    login /etc/hosts
+    webdav on
+  }
+}
+---
+jetgate.conf:5:5: programs could move files into the wrong folder, because the folder here depends on the path of the request
+  5 |     webdav on
+    |     ^^^^^^
+  Give each folder a block of its own. {user} is fine: every login then has a folder of its own.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a drive that holds the file with its own logins
+example.com {
+  /share/* {
+    files /etc
+    login /etc/hosts
+    webdav on
+  }
+}
+---
+jetgate.conf:5:5: whoever may change files here could change who gets in, because /etc/hosts is one of them
+  5 |     webdav on
+    |     ^^^^^^
+  Move that file to another folder, such as /etc/jetgate/users.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a drive that keeps nothing in particular
+example.com {
+  files /var/www
+  login /etc/hosts
+  webdav on keep folders
+}
+---
+jetgate.conf:4:13: "webdav" needs a number of levels behind it, such as keep 1
+  4 |   webdav on keep folders
+    |             ^^^^
+  Write this instead:
+    |   webdav on
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a drive behind signed links
+example.com {
+  /files/* {
+    files /var/www
+    signed {query.sum} of {path}
+    webdav on
+  }
+}
+---
+jetgate.conf:5:5: a signature is good for one address, but a program with a drive also changes other files
+  5 |     webdav on
+    |     ^^^^^^
+  Write "login" instead of "signed" in this block.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+

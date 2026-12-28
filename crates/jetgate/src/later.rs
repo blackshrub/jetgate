@@ -1,8 +1,14 @@
 //! Work that can wait, and that nobody else should notice.
-use crate::{faults, net};
+use crate::{
+    faults, net,
+    runtime::{self, here},
+    server,
+};
 use std::{
+    io::{self, ErrorKind},
     sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     thread,
+    time::Duration,
 };
 
 pub type Job = Box<dyn FnOnce() + Send>;
@@ -38,6 +44,29 @@ impl Later {
     /// Says whether the job will be done. It is not if there is too much to do already.
     pub fn add(&self, job: Job) -> bool {
         self.jobs.get_or_init(|| self.begin()).try_send(job).is_ok()
+    }
+
+    /// Does something that waits, and gives back what has come of it. Without a time it may take as long as it needs. Whoever does not
+    /// wait for it any more does not stop it.
+    pub async fn run<T: Send + 'static>(&self, time: Option<Duration>, work: impl FnOnce() -> T + Send + 'static) -> io::Result<T> {
+        let (worker, shared) = server::place().ok_or(ErrorKind::NotFound)?;
+        let ((call, make), done) = (runtime::call(), Arc::new(Mutex::new(None)));
+        let theirs = done.clone();
+        let job = move || {
+            let result = work();
+            *theirs.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
+            // Only the worker itself can wake its tasks.
+            shared.tell(worker, make);
+        };
+        if !self.add(Box::new(job)) {
+            return Err(io::Error::other("there is too much to do already"));
+        }
+        match time {
+            Some(time) => here().limit(time),
+            None => here().unlimited(),
+        }
+        call.wait().await?;
+        done.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or_else(|| ErrorKind::TimedOut.into())
     }
 
     fn begin(&self) -> mpsc::SyncSender<Job> {

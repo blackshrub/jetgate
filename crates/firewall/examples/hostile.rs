@@ -3,7 +3,7 @@
 //! Every line is one kind of text, repeated until it fills a form field, a query, a header and cookies. The figures are
 //! milliseconds per request, for the size asked for and for a quarter of it, so a cost that grows faster than the size shows.
 use firewall::{
-    engine::{Firewall, Inspection, Request, Worker},
+    engine::{Firewall, Inspection, Purpose, Request, Worker},
     program::load,
 };
 use std::{path::Path, time::Instant};
@@ -111,7 +111,7 @@ fn request(f: &Firewall, w: &mut Worker, t: &mut Inspection, target: &[u8], head
         client: "203.0.113.9:40000".parse().unwrap(),
         server: "203.0.113.1:443".parse().unwrap(),
         watch: false,
-        knows_kind: false,
+        purpose: Purpose::Page,
         is_counted: false,
     };
     f.request_head(w, t, &head);

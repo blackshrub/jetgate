@@ -139,6 +139,14 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Fills in what pages ask for in comments, such as <!--#include virtual=\"/menu.html\" -->: in files, and with the word responses in \
          the answers of applications too. Without in and types: in pages, which are text/html.",
     ),
+    (
+        "webdav",
+        Anywhere,
+        "webdav on\nwebdav on mode 660\nwebdav on keep 1\nwebdav PUT DELETE MKCOL parents\nwebdav off",
+        "The folder opens as a drive: whoever is let in here can change its files over WebDAV, with all methods or only with these. mode: the \
+         rights of new files. parents: folders on the way to a new file are made. keep 1: what lies directly in the folder cannot be deleted \
+         or moved away, only what lies deeper.",
+    ),
     // Who may do what.
     ("allow", Anywhere, "allow 10.0.0.0/8\nallow private\nallow all", "Lets these addresses in, and nobody else."),
     ("deny", Anywhere, "deny 203.0.113.7\ndeny all", "Keeps these addresses out."),
@@ -498,6 +506,8 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("secure_link", "signed"),
     ("disable_symlinks", "links"),
     ("ssi", "includes"),
+    ("dav_methods", "webdav"),
+    ("dav", "webdav"),
     ("sub_filter", "replace"),
     ("forward_auth", "ask"),
     ("mirror", "copy"),

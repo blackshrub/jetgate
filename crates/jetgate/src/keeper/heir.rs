@@ -7,7 +7,7 @@ use crate::{
     application::health,
     certificates,
     control::{Call, Control},
-    depot,
+    depot, drive,
     handover::{self, Gift, LANGUAGE, Line, Message, Older, Said},
     issuers, mates, rules, say, systemd,
 };
@@ -187,7 +187,10 @@ impl Keeper {
             ("pages", Stage::Starting) if rest == pages::FORMAT => {
                 self.moving = message.sockets.into_iter().next().and_then(|way| Moving::begin(&self.live, way));
             }
-            ("ready", Stage::Starting) => self.hand_over(&rest.split(' ').filter_map(|number| number.parse().ok()).collect::<Vec<_>>()),
+            ("ready", Stage::Starting) => {
+                let taken: Vec<_> = rest.split(' ').filter_map(|number| number.parse().ok()).collect();
+                self.hand_over(&taken, rest.split(' ').any(|word| word == "locks"));
+            }
             ("well", Stage::Trying) => self.let_go(),
             // It hears commands from now on, or another one has taken over from it.
             ("now", _) => {
@@ -213,7 +216,7 @@ impl Keeper {
     }
 
     /// From now on, everybody goes to the new server. It looks after the datagrams of the doors in `taken` too.
-    fn hand_over(&mut self, taken: &[usize]) {
+    fn hand_over(&mut self, taken: &[usize], knows_locks: bool) {
         let Some(heir) = &mut self.heir else { return };
         (heir.stage, heir.since) = (Stage::Trying, Instant::now());
         self.shared.leave(self.doors.ways(taken, self.shared.loads.len()));
@@ -224,6 +227,10 @@ impl Keeper {
         self.mates.iter().for_each(mates::Running::stop);
         // Commands and scripts find the new one from now on.
         (self.control, self.pid_file) = (None, None);
+        // Whoever works on a file of a drive finds it locked there as well, with the first request.
+        if knows_locks {
+            drive::tell_locks(|text| heir.line.say(text).is_ok());
+        }
         // If it has gone in the meantime, this one hears that next, and goes on.
         let _ = heir.line.say("go");
         if heir.has_to_reopen {

@@ -14,7 +14,6 @@ Linux container or in a virtual machine.
 | --- | --- |
 | Programs in Lua, JavaScript or Perl, and modules that are loaded at the start | An application behind jetgate. With [`ask`](access.md#external-authentication) it can also decide about each request. |
 | Conversion of images, XSLT for XML documents | A service for this purpose behind jetgate, with the [cache](cache.md) in front of it |
-| Writing files over WebDAV | An application that accepts the uploads |
 
 ## Protocols
 

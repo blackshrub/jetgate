@@ -1,5 +1,6 @@
 //! Finds out who answers a request.
 use crate::{
+    drive, exchange,
     files::{Entry, What},
     http::write_field,
     known::{Known, clean, encode},
@@ -7,8 +8,8 @@ use crate::{
 };
 use config::{
     model::{
-        Access, Answer, App, Area, Ask, Beside, Kind, List, Login, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut, Test,
-        Then, To,
+        Access, Answer, App, Area, Ask, Beside, Drive, Kind, List, Login, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut,
+        Test, Then, To,
     },
     pattern::Pattern,
     types,
@@ -53,6 +54,8 @@ pub enum Next<'s> {
     Purge(&'s TakeOut),
     /// What is in a folder: its path, and where it lies.
     List(Vec<u8>, Vec<u8>),
+    /// A program works with a folder as with a drive.
+    Drive(&'s Drive, dav::Method),
     /// The numbers of the server, all of them or the few that nginx has.
     Numbers(bool),
     /// An error, for which there may be a page.
@@ -470,6 +473,9 @@ pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
     if is_passed_on {
         known.copies = &area.settings.copies;
     }
+    if let Some(next) = by_drive(known, area) {
+        return next;
+    }
     let Some((tries, otherwise)) = &area.settings.tries else { return by(known, &area.answer) };
     for text in tries {
         let mut path = known.filled(text);
@@ -511,6 +517,21 @@ pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
         Otherwise::Named(name) => named(known, name),
         Otherwise::Answer(answer) => by(known, answer),
     }
+}
+
+/// What a program does with a folder that is open as a drive.
+fn by_drive<'s>(known: &mut Known<'s>, area: &'s Area) -> Option<Next<'s>> {
+    let is_visitor = !known.is_beside && !known.is_copied && !known.is_page && known.within.is_none();
+    let drive = area.settings.drive.as_ref().filter(|_| is_visitor && area.answer == Answer::Files)?;
+    let method = dav::method(known.method())?;
+    if method != dav::Method::Options && !drive.takes(known.method()) {
+        exchange::drive::tell_methods(known);
+        return Some(Next::Refuse(405));
+    }
+    if is_kept_back(known.path()) {
+        return Some(Next::Refuse(403));
+    }
+    Some(Next::Drive(drive, method))
 }
 
 fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
@@ -577,7 +598,7 @@ pub fn says(access: &Access, client: IpAddr) -> Option<bool> {
 
 /// What lies at a path. Nothing if nobody may know.
 fn lies_at(known: &Known, path: &[u8]) -> Option<Rc<Entry>> {
-    if is_hidden(path, known.setup.ready(known.area).shows_hidden) {
+    if is_hidden(path, known.setup.ready(known.area).shows_hidden) || known.area.settings.drive.is_some() && is_kept_back(path) {
         return None;
     }
     let found = known.look(known.area, &known.file(path)?);
@@ -589,6 +610,11 @@ fn is_hidden(path: &[u8], shows_hidden: bool) -> bool {
     let mut names = path.split(|&c| c == b'/').filter(|name| name.first() == Some(&b'.'));
     let is_known = |name: &[u8]| name != b".." && (shows_hidden || name == b".well-known");
     !names.all(is_known)
+}
+
+/// Names that a drive keeps to itself: those of files that are still being written, and of those with passwords.
+pub fn is_kept_back(path: &[u8]) -> bool {
+    path.split(|&c| c == b'/').any(|name| name.starts_with(drive::OWN) || name.starts_with(b".ht"))
 }
 
 /// A folder is answered with its index, or with a list of what is in it. Without a slash at the end of its path, links in it would lead

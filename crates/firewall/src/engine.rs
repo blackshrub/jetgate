@@ -46,14 +46,26 @@ pub struct Request<'a> {
     pub server: SocketAddr,
     /// The rules only write down what they find.
     pub watch: bool,
-    /// The server knows this kind of content, although the list of allowed kinds lacks it.
-    pub knows_kind: bool,
+    pub purpose: Purpose,
     /// Another firewall has judged this request. Rules know what it has counted, but do not count it again.
     pub is_counted: bool,
 }
 
-/// The rule of the OWASP project that compares the kind of content with a list.
-const ABOUT_KINDS: u32 = 920420;
+/// What a request is for. The rules know pages, and would take the other two for an attack.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Purpose {
+    #[default]
+    Page,
+    /// The content has a kind that the server knows, although the list of allowed kinds lacks it.
+    Call,
+    /// Somebody works with the files of a folder that is open as a drive.
+    Files,
+}
+
+/// The rule of the OWASP project that compares the kind of content with a list,
+const ABOUT_KINDS: &[u32] = &[920420];
+/// and those that know no other methods, headers and names of files than those of pages.
+const ABOUT_FILES: &[u32] = &[911100, 920340, 920420, 920440, 920450, 920451, 920500, 920640, 930130];
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Span {
@@ -351,7 +363,8 @@ pub struct Firewall {
     /// Filters with all rules, for requests that leave what was foreseen.
     full: [Filter; 2],
     id: u64,
-    about_kinds: Option<usize>,
+    about_kinds: Vec<usize>,
+    about_files: Vec<usize>,
     /// What outlives a request, and the number under which these rules keep it there.
     memory: Option<(Arc<Memory>, u64)>,
 }
@@ -367,8 +380,12 @@ impl Firewall {
             [0..p.starts[2], p.starts[2]..p.starts[PHASES]].map(|rules| Filter::new(p, rules, fold, shortcuts, &mut known))
         };
         let full = filters(&program, &fold);
-        let about_kinds = program.rules.iter().position(|rule| rule.id == ABOUT_KINDS);
-        let mut f = Self { short: full.clone(), full, program, fold, id: COUNT.fetch_add(1, Relaxed), about_kinds, memory: None };
+        let [about_kinds, about_files] = [ABOUT_KINDS, ABOUT_FILES].map(|ids| {
+            let is_one = |(_, rule): &(usize, &crate::program::Rule)| ids.contains(&rule.id);
+            program.rules.iter().enumerate().filter(is_one).map(|(at, _)| at).collect()
+        });
+        let id = COUNT.fetch_add(1, Relaxed);
+        let mut f = Self { short: full.clone(), full, program, fold, id, about_kinds, about_files, memory: None };
         if shortcuts {
             f.fold = Fold::new(&f);
             f.short = filters(&f.program, &f.fold);
@@ -427,7 +444,7 @@ impl Firewall {
                     client: address,
                     server: address,
                     watch: false,
-                    knows_kind: false,
+                    purpose: Purpose::Page,
                     is_counted: false,
                 },
             );
@@ -457,9 +474,12 @@ impl Firewall {
         }
         t.is_counted = r.is_counted;
         t.read_head(&self.program, r);
-        if let Some(rule) = self.about_kinds.filter(|_| r.knows_kind) {
-            t.removed.set(rule);
-        }
+        let others: &[usize] = match r.purpose {
+            Purpose::Page => &[],
+            Purpose::Call => &self.about_kinds,
+            Purpose::Files => &self.about_files,
+        };
+        others.iter().for_each(|rule| t.removed.set(*rule));
         self.phase(w, t, 1)
     }
 
@@ -1947,7 +1967,7 @@ mod tests {
             client: NOWHERE,
             server: NOWHERE,
             watch: false,
-            knows_kind: false,
+            purpose: Purpose::Page,
             is_counted: false,
         };
         let verdicts = vec![

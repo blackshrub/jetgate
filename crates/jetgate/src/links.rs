@@ -41,6 +41,13 @@ pub fn folder(path: &[u8], rule: Option<Rule>) -> io::Result<File> {
     }
 }
 
+/// A folder on the way to something else. The right to go through it is enough.
+pub fn way(path: &[u8], rule: Option<Rule>) -> io::Result<File> {
+    let Some(rule) = rule else { return open_at(None, path, libc::O_PATH | libc::O_DIRECTORY) };
+    let (about, place, _) = reach(path, rule)?;
+    if about.is_dir() { Ok(place) } else { Err(ErrorKind::NotADirectory.into()) }
+}
+
 /// Goes to a place, and says whether it is a file, which is open for reading then.
 fn reach(path: &[u8], rule: Rule) -> io::Result<(Metadata, File, bool)> {
     let is_below = |rest: &[u8]| rest.is_empty() || rest[0] == b'/' || rule.from.ends_with(b"/");
@@ -87,7 +94,7 @@ fn found(file: File) -> io::Result<(File, Metadata)> {
 }
 
 /// Opens this in a folder, or where the process is.
-fn open_at(folder: Option<&File>, name: &[u8], how: i32) -> io::Result<File> {
+pub fn open_at(folder: Option<&File>, name: &[u8], how: i32) -> io::Result<File> {
     let name = CString::new(name).map_err(|_| ErrorKind::InvalidInput)?;
     let folder = folder.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
     // SAFETY: the name ends with a zero, and nobody else has the descriptor that comes back.

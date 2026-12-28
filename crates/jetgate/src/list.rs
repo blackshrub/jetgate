@@ -6,10 +6,9 @@ use crate::{
     later::Later,
     links::{self, Rule},
     route,
-    runtime::{self, here},
-    server,
+    setup::Live,
 };
-use config::model::{Links, List, Settings};
+use config::model::{Area, Links, List, Settings};
 use std::{
     fmt::Write as _,
     fs,
@@ -20,7 +19,7 @@ use std::{
         unix::{ffi::OsStringExt, fs::MetadataExt},
     },
     ptr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::Duration,
 };
 
@@ -49,6 +48,65 @@ struct Thing {
     changed: u64,
 }
 
+/// What a visitor of a block may see and change below it. Other blocks may answer for some of its files and folders.
+pub struct Reach {
+    live: Arc<Live>,
+    site: usize,
+    /// The block, and the case of the site.
+    number: usize,
+    case: usize,
+    /// What counts here, and what a visitor has shown to get in.
+    settings: Arc<Settings>,
+    given: [bool; 5],
+    client: IpAddr,
+}
+
+impl Reach {
+    pub fn of(known: &Known) -> Option<Self> {
+        let (settings, live) = (known.area.settings.clone(), known.setup.live.clone());
+        let site = live.config.sites.iter().position(|site| ptr::eq(site, known.site))?;
+        let (number, case, client) = (known.area.block, known.site_case, known.client.ip());
+        Some(Self { live, site, number, case, given: demands(&settings), settings, client })
+    }
+
+    fn block(&self, path: &[u8]) -> &Area {
+        self.live.config.sites[self.site].find(path)
+    }
+
+    /// Whether the same block answers this path.
+    pub fn is_own(&self, path: &[u8]) -> bool {
+        self.block(path).number == self.number
+    }
+
+    /// Whether other blocks may answer for some of what is below this folder, whose path ends with a slash.
+    pub fn is_shared_below(&self, path: &[u8]) -> bool {
+        let is_below = |area: &&Arc<Area>| {
+            let has = |own: &Vec<u8>| own.starts_with(path);
+            !area.patterns.is_empty() || area.exact.keys().any(has) || area.starts.iter().any(|(own, ..)| has(own))
+        };
+        !self.settings.like_nginx && self.live.config.sites[self.site].areas().iter().any(is_below)
+    }
+
+    /// Whether whoever may see the folder may see that this is in it. The path of a folder ends with a slash.
+    pub fn sees(&self, path: &[u8]) -> bool {
+        self.is_own(path) || self.settings.like_nginx || lets_in(&self.block(path).in_case(self.case).settings, self.client, self.given)
+    }
+
+    /// Whether whoever has got in here may have the content of this file. Another block has to ask for just the same.
+    pub fn reads(&self, path: &[u8]) -> bool {
+        self.is_own(path) || self.settings.like_nginx || self.block(path).is_open_like(&self.settings)
+    }
+
+    /// The same for doing something to it.
+    pub fn changes(&self, path: &[u8], method: &[u8]) -> bool {
+        let takes = |area: &Area| area.settings.drive.is_some_and(|drive| drive.takes(method));
+        let block = self.block(path);
+        self.is_own(path)
+            || self.settings.like_nginx
+            || block.is_open_like(&self.settings) && takes(block) && block.cases.iter().all(|case| takes(case))
+    }
+}
+
 /// The list of the folder with this path, which lies at this place, or the status of the error that stands for it.
 pub async fn of(known: &Known<'_>, path: Vec<u8>, place: Vec<u8>) -> Result<Made, u16> {
     if !matches!(known.method(), b"GET" | b"HEAD") {
@@ -60,35 +118,17 @@ pub async fn of(known: &Known<'_>, path: Vec<u8>, place: Vec<u8>) -> Result<Made
     };
     let is_json = settings.list == List::Json || wants_json();
     let (links, from) = (settings.links, known.links_from(known.area));
-    let (number, given, client, is_like_nginx) = (known.area.block, demands(settings), known.client.ip(), settings.like_nginx);
-    let case = known.site_case;
-    let held = known.setup.live.clone();
-    let site = held.config.sites.iter().position(|site| ptr::eq(site, known.site)).ok_or(500_u16)?;
+    let reach = Reach::of(known).ok_or(500_u16)?;
     let shown = String::from_utf8_lossy(&place).into_owned();
-    let (worker, shared) = server::place().ok_or(503_u16)?;
-    let (call, make) = runtime::call();
-    let made = Arc::<Mutex<Option<io::Result<Made>>>>::default();
-    let theirs = made.clone();
-    let job = move || {
+    let work = move || {
         let rule = (links != Links::Followed).then_some(Rule { links, from: &from });
-        let is_open = |name: &[u8], is_folder: bool| {
-            let end: &[u8] = if is_folder { b"/" } else { b"" };
-            let block = held.config.sites[site].find(&[&path[..], name, end].concat());
-            is_like_nginx || block.number == number || lets_in(&block.in_case(case).settings, client, given)
-        };
-        let answer = read(&place, rule, is_open).map(|(things, is_cut)| match is_json {
+        let is_open = |name: &[u8], is_folder: bool| reach.sees(&[&path[..], name, if is_folder { b"/" } else { b"" }].concat());
+        read(&place, rule, is_open).map(|(things, is_cut)| match is_json {
             true => Made { kind: b"application/json", text: json(&things), is_cut },
             false => Made { kind: b"text/html; charset=utf-8", text: page(&path, &things, is_cut), is_cut },
-        });
-        *theirs.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
-        shared.tell(worker, make);
+        })
     };
-    if !READER.add(Box::new(job)) {
-        return Err(503);
-    }
-    here().limit(PATIENCE);
-    call.wait().await.map_err(|_| 503_u16)?;
-    let answer = made.lock().unwrap_or_else(PoisonError::into_inner).take().ok_or(503_u16)?;
+    let answer = READER.run(Some(PATIENCE), work).await.map_err(|_| 503_u16)?;
     answer.map_err(|e| {
         if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
             // It has gone since somebody has looked.

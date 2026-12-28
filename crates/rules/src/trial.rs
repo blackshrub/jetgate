@@ -1,6 +1,6 @@
 //! New rules are tried out before a visitor meets them: harmless requests have to pass, attacks must not, and it may not take long.
 use firewall::{
-    engine::{Firewall, Inspection, Request, Verdict, Worker},
+    engine::{Firewall, Inspection, Purpose, Request, Verdict, Worker},
     program,
 };
 use std::{
@@ -89,7 +89,7 @@ impl Judge {
             client: ([192, 0, 2, 1], 40000).into(),
             server: ([192, 0, 2, 2], 443).into(),
             watch: false,
-            knows_kind: false,
+            purpose: Purpose::Page,
             is_counted: false,
         };
         let passes = firewall.request_head(worker, inspection, &head) == Verdict::Pass

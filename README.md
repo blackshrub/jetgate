@@ -15,7 +15,7 @@ servers in our benchmark, with the firewall off and with it on, and it is open s
 **Status:** version 0.0.1 of December 2026, in production on 87 websites. Version 1.0.0 is in preparation, and there is no independent
 audit yet ([details](#project-status)).
 
-## Thirteen technologies, ten of them active from the first start
+## Fourteen technologies, ten of them active from the first start
 
 | Technology | What it does | Active |
 | --- | --- | --- |
@@ -32,6 +32,7 @@ audit yet ([details](#project-status)).
 | [**Self-Refreshing Cache**](docs/cache.md) | Visitors get the stored page at once while the next one is fetched | `cache 10m` |
 | [**Self-Healing Load Balancing**](docs/applications.md) | A failed server leaves at once and returns when it has recovered | `check /health` |
 | [**Shadow Traffic**](docs/copy.md) | A new version of your application gets a copy of every request, and no visitor notices | `copy 10.0.0.9:3000` |
+| [**Shared Drive**](docs/drive.md) | A folder of the server opens as a network drive on Windows, macOS and Linux | `webdav on` |
 
 ## The fastest of 15 web servers, with the firewall off and on
 

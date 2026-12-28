@@ -19,7 +19,7 @@ use std::{
 };
 
 /// The settings that a section may hold like a site.
-const SETTINGS: &str = " header requestheader expiresactive expiresdefault expiresbytype limitrequestbody addtype adddefaultcharset \
+const SETTINGS: &str = " header requestheader expiresactive expiresdefault expiresbytype limitrequestbody dav addtype adddefaultcharset \
     directoryindex errordocument addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \
     unsetenv passenv ";
 

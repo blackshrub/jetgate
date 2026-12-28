@@ -11,7 +11,7 @@ use crate::{
     control::{self, Call, Control},
     depot,
     doors::{Door, Doors},
-    epoll,
+    drive, epoll,
     exchange::purge,
     fail, faults,
     handover::{self, Gift, Line, Older, Program},
@@ -249,7 +249,13 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
     }
     if let (Some(line), Some(gift)) = (&line, &gift) {
         let taken: String = taken.iter().map(|number| format!(" {number}")).collect();
-        let answer = line.say(&format!("ready{taken}")).and_then(|()| line.hear());
+        let mut answer = line.say(&format!("ready{taken} locks")).and_then(|()| line.hear());
+        while let Ok(Some(message)) = &answer
+            && let Some(list) = message.text.strip_prefix("locks\n")
+        {
+            drive::hear_locks(list);
+            answer = line.hear();
+        }
         if !matches!(answer, Ok(Some(message)) if message.text == "go") {
             fail("the server that was here before has not let this one take over");
         }

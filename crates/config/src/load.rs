@@ -1419,7 +1419,9 @@ impl Loader {
         let steps = std::mem::take(&mut area.steps);
         let patterns = hosts.iter().filter_map(|host| host.pattern.clone());
         let patterns = patterns.filter(|pattern| area.keeps_parts || !pattern.names().is_empty()).collect();
-        self.config.sites.push(Site { at: line.at(), names, tls: draft.tls, steps, area: Arc::new(area), named: draft.named, patterns });
+        let site = Site { at: line.at(), names, tls: draft.tls, steps, area: Arc::new(area), named: draft.named, patterns };
+        self.look_at_drives(&site);
+        self.config.sites.push(site);
     }
 
     fn listen(&mut self, line: &Line, draft: &mut Draft) {
@@ -2292,6 +2294,11 @@ impl Loader {
             number_of(&mut self.config.rules, RuleSet { responses, is_logged, ..self.sets[number].clone() })
         });
         settings.like_nginx = self.alone;
+        if settings.drive.is_some() {
+            // People put large files on a drive. And a.txt.gz may be another file than a.txt there.
+            settings.upload = if settings.is_upload_chosen { settings.upload } else { 0 };
+            settings.compress.ready_made = false;
+        }
         if self.alone && own.answer.fcgi().is_some() {
             // nginx has lines of their own for these.
             settings.app_headers.clear();
@@ -2417,6 +2424,44 @@ impl Loader {
         // The line itself says what is done there.
         Pattern::new("\\.php(?:/|$)", false).ok().map(|scripts| (Head::Pattern(scripts), line.clone(), vec![line.clone()]))
     }
+}
+
+/// All blocks that open as a drive, each with a path that leads there, and whether the line stands in this very block. Those that are
+/// read as nginx reads them are left out: there it is all right that nobody is asked.
+fn find_drives<'a>(area: &'a Area, path: &[u8], around: Option<Drive>, out: &mut Vec<(&'a Area, Vec<u8>, Drive, bool)>) {
+    for case in std::iter::once(area).chain(area.cases.iter().map(|case| &**case)) {
+        if let Some(drive) = case.settings.drive.filter(|_| !case.settings.like_nginx) {
+            out.push((case, path.to_vec(), drive, around != Some(drive)));
+        }
+    }
+    let around = area.settings.drive;
+    area.starts.iter().for_each(|(start, number, _)| find_drives(&area.below[*number], start, around, out));
+    area.patterns.iter().for_each(|(_, number)| find_drives(&area.below[*number], path, around, out));
+    area.exact.values().for_each(|number| find_drives(&area.below[*number], path, around, out));
+}
+
+/// Whether a file with passwords can be changed by those who may change the files of a block. Names like .htpasswd are always kept back.
+fn lies_in(file: &std::path::Path, area: &Area) -> bool {
+    let is_kept_back = file.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b".ht"));
+    let folder = area.settings.root.as_ref().and_then(|root| root.root.as_fixed());
+    !is_kept_back && folder.is_some_and(|folder| file.starts_with(folder))
+}
+
+/// Whether everybody may read, and only some may change something.
+fn is_guarded(settings: &Settings, drive: Drive) -> bool {
+    settings.other_methods.as_ref().is_some_and(|(methods, _)| !methods.iter().any(|method| drive.takes(method.as_bytes())))
+}
+
+/// Where a block judges paths that begin like this to decide who may do what. The path that a file is moved to does not meet this.
+fn judged_path(area: &Area, steps: &[Step], start: &[u8]) -> Option<At> {
+    let is_other = |case: usize| {
+        let (settings, usual) = (&area.in_case(case).settings, &area.settings);
+        !settings.asks_like(usual) || settings.drive != usual.drive
+    };
+    let decides = |branch: &&Branch| branch.case.is_some_and(is_other) || branch.steps.iter().any(Step::turns_away);
+    let branches = steps.iter().filter_map(|step| if let Step::If(branches) = step { Some(branches) } else { None });
+    let judged = |branch: &&Branch| branch.test.as_ref().is_some_and(|test| test.judges_below(start));
+    branches.flatten().filter(judged).find(decides).map(|branch| branch.at)
 }
 
 /// Nobody else gets in where some are let in.
@@ -2672,6 +2717,7 @@ impl Loader {
             "replace" if words.len() == 1 && is_none => settings.replace.clear(),
             "replace" => self.replace(line, settings),
             "includes" => settings.includes = self.includes(line),
+            "webdav" => settings.drive = self.webdav(line),
             "expires" => {
                 settings.expires = match first.map(|word| &*word.text) {
                     Some("off") => None,
@@ -3049,6 +3095,100 @@ impl Loader {
             }
         };
         Some(Includes { of_apps, types })
+    }
+
+    /// `webdav on|METHOD... [mode 660] [parents] [keep 1]`, or `webdav off`
+    fn webdav(&mut self, line: &Line) -> Option<Drive> {
+        let mut words = line.words[1..].iter().peekable();
+        let mut drive = Drive { at: line.at(), methods: 0, mode: None, makes_parents: false, keeps: 0 };
+        if let Some(word) = words.next_if(|word| matches!(&*word.text, "on" | "off")) {
+            if word.text == "off" && words.peek().is_none() {
+                return None;
+            }
+            drive.methods = (1 << Drive::METHODS.len()) - 1;
+        }
+        while let Some(word) = words.next() {
+            let method = Drive::METHODS.iter().position(|name| *name == word.text);
+            match (&*word.text, method) {
+                (_, Some(at)) => drive.methods |= 1 << at,
+                ("parents", _) => drive.makes_parents = true,
+                ("keep", _) => match words.next().and_then(|word| word.text.parse().ok()) {
+                    Some(levels) => drive.keeps = levels,
+                    None => return self.needs(line, Some(word), "a number of levels behind it, such as keep 1"),
+                },
+                ("mode", _) => {
+                    let rights = words.next().and_then(|word| u32::from_str_radix(&word.text, 8).ok()).filter(|mode| mode & !0o666 == 0);
+                    match rights {
+                        Some(mode) => drive.mode = Some(mode | 0o600),
+                        None => return self.needs(line, Some(word), "rights of files behind it, such as mode 640 or mode 664"),
+                    }
+                }
+                _ => {
+                    return self.needs(line, Some(word), "on, off, or methods like PUT DELETE MKCOL, and then mode 660, parents or keep 1");
+                }
+            }
+        }
+        if drive.methods == 0 {
+            return self.needs(line, None, "on, off, or methods like PUT DELETE MKCOL");
+        }
+        Some(drive)
+    }
+
+    /// A folder that opens as a drive asks who somebody is, and nothing that lies there runs as a program.
+    fn look_at_drives(&mut self, site: &Site) {
+        if self.trial {
+            return;
+        }
+        let mut all = Vec::new();
+        find_drives(&site.area, b"/", None, &mut all);
+        site.named.values().for_each(|area| find_drives(area, b"/", None, &mut all));
+        let is_folder = |area: &Area| area.answer == Answer::Files && area.settings.root.as_ref().is_some_and(|root| !root.is_file);
+        let block = || Fix::Do("Give the path a block of its own, such as /files/private/* { login ... }.".to_owned());
+        let around = "a program gets around this condition: it can bring a file here from another path, or work with the folder above";
+        let steps = [&site.steps, &site.area.steps];
+        let open: Vec<_> = all.iter().filter(|(area, ..)| is_folder(area)).map(|(_, path, ..)| path).collect();
+        if let Some(at) = open.iter().find_map(|path| steps.iter().find_map(|steps| judged_path(&site.area, steps, path))) {
+            return self.wrong(at, around, block());
+        }
+        for (area, path, drive, is_own) in &all {
+            let (area, is_own) = (*area, *is_own);
+            let scripts = site.find(&[&path[..], b"x.php"].concat());
+            let (text, fix) = if !is_folder(area) {
+                if !is_own || all.iter().any(|(other, _, found, _)| found.at == drive.at && is_folder(other)) {
+                    continue;
+                }
+                (
+                    "there is no folder here that could open as a drive",
+                    Fix::Add("to this block".to_owned(), "files /var/www/share".to_owned()),
+                )
+            } else if scripts.answer.fcgi().is_some() && scripts.settings.root == area.settings.root {
+                let cure = "Give the drive a block and a folder of its own: /files/* { files /var/www/share  login ...  webdav on }";
+                (
+                    "whoever may change files here could run programs of their own, because PHP runs what lies there",
+                    Fix::Do(cure.to_owned()),
+                )
+            } else if let Some(at) = judged_path(area, &area.steps, path) {
+                self.wrong(at, around, block());
+                continue;
+            } else if area.settings.root.as_ref().is_some_and(|root| root.root.reads_path()) {
+                let text = "programs could move files into the wrong folder, because the folder here depends on the path of the request";
+                (text, Fix::Do("Give each folder a block of its own. {user} is fine: every login then has a folder of its own.".to_owned()))
+            } else if let Some(file) = area.settings.login.as_ref().map(|login| &login.file).filter(|file| lies_in(file, area)) {
+                let text = format!("whoever may change files here could change who gets in, because {} is one of them", file.display());
+                self.wrong(drive.at, text, Fix::Do("Move that file to another folder, such as /etc/jetgate/users.".to_owned()));
+                continue;
+            } else if area.settings.signed.is_some() {
+                let text = "a signature is good for one address, but a program with a drive also changes other files";
+                (text, Fix::Do("Write \"login\" instead of \"signed\" in this block.".to_owned()))
+            } else if area.settings.is_asked() || is_guarded(&area.settings, *drive) {
+                continue;
+            } else {
+                let line = if is_own { "login /etc/jetgate/users" } else { "webdav off" };
+                let text = "anybody could change the files here, because nobody is asked who they are";
+                (text, Fix::Add("to this block".to_owned(), line.to_owned()))
+            };
+            self.wrong(if is_own { drive.at } else { area.at }, text, fix);
+        }
     }
 
     /// `signed SIGNATURE [until TIME] of TEXT [md5] [pass]`
@@ -4379,6 +4519,36 @@ mod tests {
     }
 
     #[test]
+    fn only_conditions_on_the_paths_of_a_drive_are_in_its_way() {
+        let is_good = |lines: &str| {
+            let mut sources = crate::tree::Sources::default();
+            let drive = "/share/* {\nfiles /var/www/share\nlogin /etc/jetgate/users\nwebdav on\n}";
+            let file = sources.add(Path::new("x"), format!("example.com {{\nfiles /var/www\n{lines}\n{drive}\n}}"));
+            load(&crate::tree::parse(&sources, file).ok().unwrap(), Path::new("")).is_ok()
+        };
+        for test in ["is /xmlrpc.php", "is /xmlrpc.php /", "~ ^/wp-", "~* ^/Admin/", "~ ^/old/.*[.]zip$"] {
+            assert!(is_good(&format!("if {{path}} {test} {{ respond 403 }}")), "{test}");
+        }
+        for test in [
+            "is /a /share/b",
+            "is /share",
+            "~ private",
+            "~ ^/share/private",
+            "~* ^/Share/",
+            "~ ^/sh?elf",
+            "~ ^/wp-|^/share/a",
+            "~ ^/s",
+            "~ ^/x?share",
+        ] {
+            assert!(!is_good(&format!("if {{path}} {test} {{ respond 403 }}")), "{test}");
+        }
+        // These judge something else, or turn nobody away.
+        assert!(is_good("if {path} ~ private { set {x} 1 }") && is_good("if {method} is POST { respond 405 }"));
+        assert!(is_good("if {method} is COPY and {path} ~ ^/old/ { respond 403 }"));
+        assert!(!is_good("if {method} is COPY and {path} ~ /old/ { respond 403 }"));
+    }
+
+    #[test]
     fn everybody_waits_for_as_much_as_is_said() {
         let settings = |lines: &str| {
             let mut sources = crate::tree::Sources::default();
@@ -4421,6 +4591,7 @@ mod tests {
                 _ if text.starts_with("else") => {
                     format!("example.com {{\nfiles /var/www\nif {{method}} is GET {{ header X-Get 1 }}\n{text}\n}}")
                 }
+                _ if text.starts_with("webdav") => format!("example.com {{\nfiles /var/www\nallow 10.0.0.0/8\n{text}\n}}"),
                 _ => format!("example.com {{\nfiles /var/www\n{text}\n}}"),
             };
             let file = sources.add(Path::new("x"), whole);

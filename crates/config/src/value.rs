@@ -261,6 +261,12 @@ impl Text {
         Ok(Self(pieces))
     }
 
+    /// Whether it depends on the path of a request, or on the file that belongs to it.
+    pub fn reads_path(&self) -> bool {
+        use Value::*;
+        self.values().any(|value| matches!(value, Path | Uri | Request | File | Script | ScriptRest | Group(_)))
+    }
+
     /// The text if nothing is to be filled in.
     pub fn as_fixed(&self) -> Option<&str> {
         match &self.0[..] {

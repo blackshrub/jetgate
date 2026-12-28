@@ -1,7 +1,7 @@
 //! Runs the regression tests of ModSecurity 3. Point `MODSECURITY_DIR` at a checkout of owasp-modsecurity/ModSecurity.
 use firewall::{
     audit::{self, About},
-    engine::{Firewall, Inspection, Request, Verdict},
+    engine::{Firewall, Inspection, Purpose, Request, Verdict},
     pattern::Pattern,
     program::load_text,
 };
@@ -74,7 +74,7 @@ fn run(f: &Firewall, t: &Value) -> (u16, Vec<u8>) {
         client: address(&t["client"]),
         server: address(&t["server"]),
         watch: false,
-        knows_kind: false,
+        purpose: Purpose::Page,
         is_counted: false,
     };
     let mut seen = vec![f.request_head(&mut w, &mut i, &head), f.request_body(&mut w, &mut i, &sent)];

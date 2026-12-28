@@ -739,8 +739,17 @@ impl<'s> Known<'s> {
         if out.last() == Some(&b'/') {
             out.pop();
         }
-        let is_plain = folder.root.as_fixed().is_some() || !out.split(|&c| c == b'/').any(|name| name == b"..");
-        is_plain.then_some(())
+        if folder.root.as_fixed().is_some() {
+            return Some(());
+        }
+        // Without a name, the folder would be the one that those of all people lie in. "anna/private" would be a part of Anna's.
+        let mut names = folder.root.values().filter(|value| matches!(value, Value::User | Value::Login(_) | Value::Token(_)));
+        let is_one_name = names.all(|value| {
+            let mut name = Vec::new();
+            self.value(value, &mut name);
+            !name.is_empty() && !name.contains(&b'/')
+        });
+        (is_one_name && !out.split(|&c| c == b'/').any(|name| name == b"..")).then_some(())
     }
 
     /// Writes the first name of the site as a host: without "https://" and a port. A pattern stays as it is.
@@ -756,12 +765,12 @@ impl<'s> Known<'s> {
 
     /// What lies at a place, as far as the links of this block may be followed.
     pub fn look(&self, area: &Area, path: &[u8]) -> Rc<Entry> {
-        let links = &area.settings.links;
+        let (links, is_drive) = (&area.settings.links, area.settings.drive.is_some());
         if *links == Links::Followed {
-            return self.setup.look(path, None);
+            return self.setup.look(path, None, is_drive);
         }
         let from = self.links_from(area);
-        let found = self.setup.look(path, Some(Rule { links: *links, from: &from }));
+        let found = self.setup.look(path, Some(Rule { links: *links, from: &from }), is_drive);
         if matches!(found.what, What::Link) {
             let path = String::from_utf8_lossy(path);
             let why = match links {
@@ -1050,7 +1059,7 @@ impl<'s> Known<'s> {
                 if let Some(folder) = &self.area.settings.root {
                     let _ = self.root(folder, &mut root);
                 }
-                let entry = (*value == Value::RealRoot).then(|| self.setup.look(&root, None));
+                let entry = (*value == Value::RealRoot).then(|| self.setup.look(&root, None, false));
                 return out.extend_from_slice(entry.as_ref().map_or(&root, |entry| entry.real(&root)));
             }
             Value::Script => return out.extend_from_slice(&self.script().0),

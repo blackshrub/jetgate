@@ -1,6 +1,6 @@
 //! Collections that stay from one request to the next.
 use firewall::{
-    engine::{Firewall, Inspection, Request, Verdict, Worker},
+    engine::{Firewall, Inspection, Purpose, Request, Verdict, Worker},
     memory::Memory,
     program::load_text,
 };
@@ -46,7 +46,7 @@ fn ask(f: &Firewall, w: &mut Worker, t: &mut Inspection, address: &str, target: 
         client: SocketAddr::new(address.parse().unwrap(), 40000),
         server: "192.0.2.100:443".parse().unwrap(),
         watch: false,
-        knows_kind: false,
+        purpose: Purpose::Page,
         is_counted,
     };
     match f.request_head(w, t, &request) {

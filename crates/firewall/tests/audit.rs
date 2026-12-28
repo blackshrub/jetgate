@@ -1,7 +1,7 @@
 //! The audit log: who gets a record, what is in it, and that no request can break its form.
 use firewall::{
     audit::{About, index, write},
-    engine::{Firewall, Inspection, Request, Verdict},
+    engine::{Firewall, Inspection, Purpose, Request, Verdict},
     program::load_text,
 };
 use serde_json::Value;
@@ -19,7 +19,7 @@ fn record(f: &Firewall, t: &mut Inspection, target: &[u8], headers: Headers, bod
     let mut w = f.worker();
     let (method, protocol) = (&b"POST"[..], &b"HTTP/1.1"[..]);
     let (client, server) = ("[::ffff:192.0.2.7]:50000".parse().unwrap(), "127.0.0.1:443".parse().unwrap());
-    let r = Request { method, target, protocol, headers, client, server, watch: false, knows_kind: false, is_counted: false };
+    let r = Request { method, target, protocol, headers, client, server, watch: false, purpose: Purpose::Page, is_counted: false };
     let verdicts = [f.request_head(&mut w, t, &r), f.request_body(&mut w, t, body)];
     let denied = verdicts.iter().find_map(|v| if let Verdict::Deny(s) = v { Some(*s) } else { None });
     let status = denied.unwrap_or(status);

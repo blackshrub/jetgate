@@ -428,6 +428,8 @@ const NOT_NEEDED: &[&str] = &[
     "client_path",
     "connection_pool_size",
     "daemon",
+    "dav_ext_lock",
+    "dav_ext_lock_zone",
     "debug_connection",
     "debug_points",
     "directio",
@@ -491,7 +493,6 @@ const NOT_NEEDED: &[&str] = &[
     "max_ranges",
     "merge_slashes",
     "mgmt",
-    "min_delete_depth",
     "modsecurity_transaction_id",
     "mp4",
     "mp4_buffer_size",
@@ -634,9 +635,6 @@ const MISSING: &[(&str, &str)] = &[
     ("ancient_browser", "write a \"map\" with {header.user-agent} instead"),
     ("ancient_browser_value", "write a \"map\" with {header.user-agent} instead"),
     ("auth_require", "write an \"if\" with \"deny all\" instead"),
-    ("create_full_put_path", "files cannot be written over WebDAV"),
-    ("dav_access", "files cannot be written over WebDAV"),
-    ("dav_methods", "files cannot be written over WebDAV"),
     ("degradation", "there is no such switch"),
     ("empty_gif", "write the small picture into a file"),
     ("internal_redirect", "write a \"rewrite\" instead"),
@@ -1825,6 +1823,11 @@ impl Translator<'_> {
             }
             "ssi" | "ssi_types" | "ssi_last_modified" if once("includes") => self.includes(level, line, out),
             "ssi" | "ssi_types" | "ssi_last_modified" => {}
+            "dav_methods" | "dav_ext_methods" | "dav_access" | "create_full_put_path" | "min_delete_depth" => {
+                if once("webdav") {
+                    self.drive(level, line, reach, out);
+                }
+            }
             "sub_filter" | "sub_filter_once" | "sub_filter_types" | "sub_filter_last_modified" if once("replace") => {
                 self.replacements(level, line, out);
             }
@@ -2136,7 +2139,6 @@ impl Translator<'_> {
         }
     }
 
-    /// Texts that others take the place of.
     /// Pages with includes. nginx looks for them in the answers of applications as well.
     fn includes(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
         let own = |text: &str| word(&first.words[0], text);
@@ -2188,6 +2190,48 @@ impl Translator<'_> {
         self.note(line.at(), "\"charset_map\" is left out: jetgate knows these encodings by itself");
     }
 
+    /// Files that can be changed over WebDAV.
+    fn drive(&mut self, level: &Level, first: &Line, reach: &Reach, out: &mut Vec<Line>) {
+        let own = |text: &str| word(&first.words[0], text);
+        let lines = ["dav_methods", "dav_ext_methods"].iter().filter_map(|name| level.one(name));
+        let methods = lines.flat_map(|line| &line.words[1..]).filter(|word| !matches!(&*word.text, "off" | "OPTIONS"));
+        let mut words: Vec<Word> = methods.cloned().collect();
+        if words.is_empty() {
+            out.push(make(first, "webdav", vec![own("off")]));
+            return;
+        }
+        let mut mode = 0o600;
+        for said in level.one("dav_access").iter().flat_map(|line| &line.words[1..]) {
+            let (who, may) = said.text.split_once(':').unwrap_or_default();
+            let bits = u32::from(may.contains('r')) * 4 + u32::from(may.contains('w')) * 2;
+            mode |= bits
+                << if who == "user" {
+                    6
+                } else if who == "group" {
+                    3
+                } else {
+                    0
+                };
+        }
+        words.extend(["mode", &format!("{mode:o}")].map(own));
+        if level.is_on("create_full_put_path") {
+            words.push(own("parents"));
+        }
+        // It counts the names of the whole address, and this one those that lie in the folder.
+        let around = if let Reach::Start(path) = reach { path.split('/').filter(|name| !name.is_empty()).count() } else { 0 };
+        let least = level.word("min_delete_depth").and_then(|word| word.text.parse::<usize>().ok()).unwrap_or_default();
+        let kept = least.saturating_sub(around + 1).min(u8::MAX.into());
+        if kept > 0 {
+            words.extend(["keep", &kept.to_string()].map(own));
+        }
+        out.push(make(first, "webdav", words));
+        let is_asked = ["allow", "deny", "auth_basic", "auth_jwt", "auth_request", "secure_link", "internal"].iter();
+        if is_asked.filter_map(|name| level.one(name)).next().is_none() {
+            self.note(first.at(), "nobody is asked who they are, so whoever reaches this address can change the files");
+        }
+    }
+
+    /// Texts that others take the place of.
     fn replacements(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
         if level.has_above(&["sub_filter"]) {
             out.push(make(first, "replace", vec![word(&first.words[0], "none")]));
@@ -2837,6 +2881,11 @@ fn is_done_with(name: &str) -> bool {
         "ssi",
         "ssi_types",
         "ssi_last_modified",
+        "dav_methods",
+        "dav_ext_methods",
+        "dav_access",
+        "create_full_put_path",
+        "min_delete_depth",
         "sub_filter",
         "sub_filter_once",
         "sub_filter_types",
@@ -4293,6 +4342,28 @@ mod tests {
             [copies("/"), copies("/own"), copies("/short"), copies("/none")],
             ["/one true, /two true", "/three false", "/one false, /two false", ""]
         );
+    }
+
+    #[test]
+    fn folders_that_can_be_written_open_as_drives() {
+        let drive = |lines: &str| {
+            let file = format!("server {{ server_name x.test; location /files/ {{ root /var/www; {lines} }} }}");
+            let (new, config) = good(&file);
+            let line = new.lines().find(|line| line.contains("webdav")).unwrap_or_default().trim().to_owned();
+            (line, config.sites[0].find(b"/files/a").settings.drive)
+        };
+        let (line, found) = drive("dav_methods PUT DELETE MKCOL COPY MOVE; dav_access group:rw all:r; create_full_put_path on;");
+        assert_eq!(line, "webdav PUT DELETE MKCOL COPY MOVE mode 664 parents");
+        let found = found.unwrap();
+        assert_eq!((found.mode, found.makes_parents), (Some(0o664), true));
+        assert!(found.takes(b"MOVE") && !found.takes(b"PROPFIND") && !found.takes(b"GET"));
+        let (line, found) = drive("dav_methods PUT; dav_ext_methods PROPFIND OPTIONS LOCK UNLOCK;");
+        assert_eq!((&*line, found.unwrap().mode), ("webdav PUT PROPFIND LOCK UNLOCK mode 600", Some(0o600)));
+        let deep = |least: u8| drive(&format!("dav_methods DELETE; min_delete_depth {least};")).0;
+        assert_eq!([deep(1), deep(2), deep(4)], ["", "", " keep 2"].map(|end| format!("webdav DELETE mode 600{end}")));
+        assert_eq!(drive("dav_methods off; min_delete_depth 4;"), ("webdav off".to_owned(), None));
+        assert_eq!(drive("dav_methods off;"), ("webdav off".to_owned(), None));
+        assert_eq!(drive("dav_access user:rw;"), ("webdav off".to_owned(), None));
     }
 
     #[test]

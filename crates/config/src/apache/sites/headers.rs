@@ -164,6 +164,14 @@ impl<'a> Sites<'a> {
             let largest = if count == 0 { "unlimited".to_owned() } else { bytes(count) };
             out.push(make(line, "upload", vec![word(&line.words[0], largest)]));
         }
+        if let Some(line) = all(lines, "dav").next_back() {
+            let said = line.words.get(1).map(|word| word.text.to_ascii_lowercase()).unwrap_or_default();
+            match &*said {
+                "on" | "filesystem" => out.push(make(line, "webdav", vec![word(&line.words[0], "on")])),
+                "off" => out.push(make(line, "webdav", vec![word(&line.words[0], "off")])),
+                _ => self.wrong(line.at(), "only the files of a folder can open as a drive", "Write \"Dav On\", or leave the line out"),
+            }
+        }
         // Apache waits this long for every piece that it reads or writes, on both sides.
         if let Some((line, count)) = self.number(lines, "timeout", "seconds, such as 60") {
             for what in ["body", "send", "app-send", "answer"] {

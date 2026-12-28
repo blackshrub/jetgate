@@ -91,6 +91,7 @@ Each page of this documentation names the directives that jetgate reads unchange
 | Error pages | `error_page`, `proxy_intercept_errors` | [Error pages](errors.md#migrating-from-nginx) |
 | Client addresses | `set_real_ip_from`, `real_ip_header`, `listen ... proxy_protocol` | [Client addresses](behind.md#migrating-from-nginx) |
 | Copies of requests | `mirror`, `mirror_request_body` | [Shadow Traffic](copy.md#migrating-from-nginx) |
+| Files that can be changed | `dav_methods`, `dav_ext_methods`, `dav_access`, `create_full_put_path`, `min_delete_depth` | [Shared Drive](drive.md#migrating-from-nginx) |
 | Metrics | `stub_status`, Angie's `prometheus` and `api` | [Metrics](metrics.md#coming-from-nginx) |
 | TCP and TLS by server name | `stream`, `ssl_preread` | [TCP](tcp.md#coming-from-nginx) |
 | Signals and command line | `-t`, `-T`, `-c`, `-g`, `-s reload` | [Operation](running.md#migrating-from-nginx) |
@@ -118,6 +119,7 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
 - **Applications with HTTPS:** Apache does not verify their certificates by default. jetgate keeps this and recommends `checked` instead.
 - **Pages with includes:** `AddOutputFilter INCLUDES .shtml` applies in the folders that allow it with `Options +Includes`, as before. A page
   cannot start programs with `exec`, and `XBitHack` is not supported.
+- **Files that can be changed:** `Dav On` opens the folder as a [Shared Drive](drive.md#migrating-from-apache).
 
 Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. `RewriteRule` and the handlers for PHP are not translated
 yet, except for a redirect to HTTPS. `jetgate check` reports each of them with file and line. In the language of jetgate, a site with an
@@ -186,5 +188,4 @@ These functions do not exist in jetgate, and `jetgate check` reports every line 
 
 - programs inside the server: Lua, JavaScript and Perl
 - changes to pictures and XML
-- file changes over WebDAV
 - mail proxying

@@ -1,6 +1,6 @@
 //! Reads the regression tests of the OWASP Core Rule Set and turns each into the request its runner would send.
 #![allow(dead_code)]
-use firewall::engine::{Firewall, Inspection, Request, Worker};
+use firewall::engine::{Firewall, Inspection, Purpose, Request, Worker};
 use regex::{Captures, Regex};
 use std::{
     fs,
@@ -298,7 +298,7 @@ pub fn send(f: &Firewall, (w, t): &mut Thread, r: &Parsed, use_filter: bool) -> 
         client: "127.0.0.1:40000".parse().unwrap(),
         server: "127.0.0.1:80".parse().unwrap(),
         watch: false,
-        knows_kind: false,
+        purpose: Purpose::Page,
         is_counted: false,
     };
     t.use_filter = use_filter;

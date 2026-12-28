@@ -14,12 +14,13 @@
 //! | `C`  | a collection of the firewall                                      |
 //! | `P`  | the number of a store, and a page out of it                       |
 //! | `G`  | what was taken out: a store, whether it is a beginning, and a key |
+//! | `L`  | a lock on a file of a drive, only in the file and behind the pages |
 //! | `A`  | nothing, because this was all for now                             |
 use super::apps;
 use crate::{
     clock,
     depot::{self, Before},
-    faults,
+    drive, faults,
     handover::Line,
     later,
     list::short,
@@ -83,6 +84,7 @@ struct All {
     stores: Vec<(String, Store)>,
     /// None if no rule remembers anything.
     remembered: Option<&'static Memory>,
+    has_drives: bool,
 }
 
 impl All {
@@ -90,11 +92,13 @@ impl All {
     fn of(live: &Live) -> Option<Self> {
         let names = live.config.caches.iter().map(|cache| cache.name.clone());
         let (stores, remembered): (Vec<_>, _) = (names.zip(live.stores.iter().cloned()).collect(), remembered());
-        (!stores.is_empty() || remembered.is_some()).then_some(Self { stores, remembered })
+        let has_drives = live.config.sites.iter().flat_map(|site| site.areas()).any(|area| area.settings.drive.is_some());
+        (!stores.is_empty() || remembered.is_some() || has_drives).then_some(Self { stores, remembered, has_drives })
     }
 
     fn is_empty(&self) -> bool {
-        self.stores.iter().all(|(_, store)| store.numbers().pages == 0) && self.remembered.is_none_or(Memory::is_empty)
+        let has_no_pages = self.stores.iter().all(|(_, store)| store.numbers().pages == 0);
+        has_no_pages && self.remembered.is_none_or(Memory::is_empty) && !(self.has_drives && drive::has_locks())
     }
 
     /// All pages, the one that was asked for last at the end.
@@ -421,6 +425,7 @@ impl Taking {
                         _ = if is_beginning { store.purge_beginning(key) } else { store.purge(key) };
                     }
                 }
+                b'L' => drive::take_lock(&fields).ok_or_else(wrong)?,
                 b'A' => {
                     self.say();
                     drop(says.take());
@@ -550,6 +555,8 @@ impl Kept {
             out.page(one.0, &page)?;
             pages += 1;
         }
+        // The next version hears about them by another way, when its first visitors come.
+        drive::locks_for_others().iter().try_for_each(|lock| out.say(b'L', lock))?;
         out.all()?;
         Ok(pages)
     }

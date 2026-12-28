@@ -129,7 +129,9 @@ impl Folder {
         };
         let top = self.problems("jetgate", &format!("{line}\n{site}"));
         if !top.is_empty() {
-            let inside = self.problems("jetgate", &site.replace("respond 204", &format!("files www\n{line}")));
+            // Nobody opens a drive to everybody.
+            let guard = if line.starts_with("webdav") { "allow private\n" } else { "" };
+            let inside = self.problems("jetgate", &site.replace("respond 204", &format!("files www\n{guard}{line}")));
             assert!(inside.is_empty(), "{place}: {line}\nat the top: {top:?}\nin a site: {inside:?}");
         }
     }

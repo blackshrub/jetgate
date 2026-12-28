@@ -26,7 +26,7 @@ use crate::{
 use cache::{Fill, Stale, Stored};
 use compress::{Codings, Packing, Then};
 use config::model::{App, Dialect, Fits, Hosts, IN_MEMORY, NewPath, Settings, Target, To};
-use firewall::engine::{self, Inspection, Verdict};
+use firewall::engine::{self, Inspection, Purpose, Verdict};
 use messages::Frames;
 use std::{
     borrow::Cow,
@@ -50,6 +50,7 @@ mod beside;
 mod cached;
 mod charset;
 mod cookies;
+pub mod drive;
 pub mod fault;
 mod grpc;
 pub mod hints;
@@ -395,7 +396,7 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
         client: known.client,
         server: known.visitor.server,
         watch: settings.watch,
-        knows_kind: is_known_call(known, r),
+        purpose: purpose(known, r),
         is_counted: false,
     };
     let is_whole = r.body == Body::NONE;
@@ -406,6 +407,14 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
     (plan.inspection, plan.records) = (Some((number, t)), setup.records(number, settings));
     let verdict = plan.second_opinion(verdict, is_whole, |_, _, _, _| Verdict::Pass);
     plan.follow(&verdict)
+}
+
+fn purpose(known: &Known, r: &http::Request) -> Purpose {
+    match () {
+        () if drive::is_here(known) => Purpose::Files,
+        () if is_known_call(known, r) => Purpose::Call,
+        () => Purpose::Page,
+    }
 }
 
 /// Whether this is a call of gRPC for an application that speaks it. The rules know the kind of its messages then.
@@ -435,7 +444,7 @@ impl<'s> Plan<'s> {
             client: known.client,
             server: known.visitor.server,
             watch: false,
-            knows_kind: is_known_call(known, &r),
+            purpose: purpose(known, &r),
             is_counted: true,
         };
         let (firewall, watch) = setup.firewall(before);
@@ -807,6 +816,10 @@ async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<
                 Ok(made) => return send_list(client, &mut plan.known, made).await,
                 Err(status) => Next::Refuse(status),
             },
+            Next::Drive(drive, method) => match Reused::new(drive::answer(client, plan, drive, method)).await? {
+                Some(next) => next,
+                None => return Ok(()),
+            },
             Next::Numbers(is_short) => match numbers::page(is_short).await {
                 Some(text) => return send_numbers(client, &mut plan.known, is_short, text).await,
                 None => Next::Refuse(503),
@@ -1065,9 +1078,10 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
     let settings = plan.settings();
     let Some((number, t)) = &mut plan.inspection else { return Ok(()) };
     let (firewall, watch) = setup.firewall(*number);
-    // The messages of gRPC are binary and may never end.
+    // The messages of gRPC are binary and may never end. And the files that somebody puts on a drive are their own affair.
     let is_grpc = matches!(plan.next, Next::Forward(app) if app.is_grpc());
-    if t.wants_request_body() && !is_grpc {
+    let is_file = plan.known.method() == b"PUT" && drive::is_here(&plan.known);
+    if t.wants_request_body() && !is_grpc && !is_file {
         let limit = firewall.program.settings.request_limit;
         let mut whole = Vec::new();
         while limit == 0 || whole.len() <= limit {

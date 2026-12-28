@@ -3,7 +3,7 @@
 //! Every request goes through all five phases on one core. The figures are medians of many short runs, in microseconds:
 //! for the same request again, for a known client that asks for something new, and for a client nobody has seen before.
 use firewall::{
-    engine::{Firewall, Inspection, Request, Verdict, Worker},
+    engine::{Firewall, Inspection, Purpose, Request, Verdict, Worker},
     program::load,
 };
 use std::{path::Path, time::Instant};
@@ -111,7 +111,7 @@ fn run(f: &Firewall, w: &mut Worker, t: &mut Inspection, c: &Case) -> Verdict {
         client: "203.0.113.9:40000".parse().unwrap(),
         server: "203.0.113.1:443".parse().unwrap(),
         watch: false,
-        knows_kind: false,
+        purpose: Purpose::Page,
         is_counted: is_message,
     };
     if is_message {

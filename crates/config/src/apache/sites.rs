@@ -76,14 +76,15 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
     typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote \
     deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
-    brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ssietag ssilastmodified ssiaccessenable ";
+    brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ssietag ssilastmodified ssiaccessenable \
+    davlockdb davgenericlockdb davmintimeout davdepthinfinity davlockdiscovery davbasepath ";
 
 /// What `translate` looks at in its own places.
 pub(super) const DONE: &str = " secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
      virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
     sslcertificatekeyfile sslcertificatechainfile sslverifyclient sslcacertificatefile sslcacertificatepath \
     sslcarevocationcheck sslcarevocationfile sslcarevocationpath define undefine header requestheader \
-    expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset \
+    expiresactive expiresdefault expiresbytype limitrequestbody dav timeout keepalivetimeout addtype adddefaultcharset \
     directory directorymatch files filesmatch location locationmatch require requireall requireany requirenone \
     order allow deny allowoverride allowoverridelist options \
     addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \

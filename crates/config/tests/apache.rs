@@ -841,6 +841,20 @@ fn pages_with_parts_stay_what_they_are() {
     assert_eq!(notes, [""; 0]);
 }
 
+/// The lines for WebDAV. Whoever has no line that keeps people out hears about it.
+#[test]
+fn folders_that_can_be_written_open_as_drives() {
+    let file = |lines: &str| {
+        format!(
+            "Listen 80\nDavLockDB /var/lock/DavLock\n<VirtualHost *:80>\nServerName example.com\nDocumentRoot /var/www\n\
+             <Directory /var/www/files>\nDav On\nDavMinTimeout 600\n{lines}\n</Directory>\n</VirtualHost>\n"
+        )
+    };
+    let (written, notes) = said("drive", &file("Require ip 10.0.0.0/8"));
+    assert!(written.contains("    /files/* {\n        allow 10.0.0.0/8\n        webdav on\n"), "{written}");
+    assert_eq!(notes, ["jetgate does this by itself or has no use for it: DavLockDB, DavMinTimeout"]);
+}
+
 /// Texts get smaller without a line for it, so only what differs from that becomes one.
 #[test]
 fn compression_becomes_a_line_only_where_it_differs() {

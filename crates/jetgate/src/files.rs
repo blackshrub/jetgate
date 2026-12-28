@@ -1,7 +1,7 @@
 //! Files as answers. Small ones stay in memory, once for all workers, and the system sends the others by itself.
 use crate::{
     clock,
-    exchange::{self, Changes},
+    exchange::{self, Changes, drive},
     http::{reason, values, write_field},
     known::Known,
     links::{self, Rule},
@@ -13,6 +13,7 @@ use crate::{
 };
 use cache::{Budget, Forms, KINDS, Room, Which};
 use compress::{Coding, Codings};
+use config::model::Links;
 use std::{
     cell::{Cell, OnceCell, RefCell},
     collections::HashMap,
@@ -166,12 +167,17 @@ impl Shelf {
     }
 }
 
+/// The name of the content of a file that many people change: they may do it twice within a second.
+pub fn etag(about: &Metadata) -> String {
+    format!("\"{:x}-{:x}-{:x}\"", about.mtime(), about.mtime_nsec(), about.size())
+}
+
 impl File {
     fn open(path: &Path) -> io::Result<fs::File> {
         fs::File::options().read(true).custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY).open(path)
     }
 
-    fn new(file: fs::File, shelf: &Shelf) -> io::Result<Self> {
+    fn new(file: fs::File, shelf: &Shelf, is_drive: bool) -> io::Result<Self> {
         let about = file.metadata()?;
         if !about.is_file() {
             return Err(ErrorKind::Unsupported.into());
@@ -186,7 +192,7 @@ impl File {
             length: id.size,
             modified,
             date: clock::date(modified),
-            etag: format!("\"{modified:x}-{:x}\"", id.size),
+            etag: if is_drive { etag(&about) } else { format!("\"{modified:x}-{:x}\"", id.size) },
             content: if is_held { Content::Held(Rc::new(Held(shared.clone()))) } else { Content::Open(file) },
             shared,
             forms: Default::default(),
@@ -250,26 +256,39 @@ impl File {
     }
 }
 
-/// What a worker knows about places in the file system. Where links are not followed, the key says it behind the path.
+/// What a worker knows about places in the file system. Where links are not followed or the folder is a drive, the key says it behind
+/// the path.
 #[derive(Default)]
 pub struct Files(RefCell<HashMap<Vec<u8>, Rc<Entry>>>);
 
 impl Files {
-    pub fn look(&self, path: &[u8], rule: Option<Rule>, shelf: &Shelf) -> Rc<Entry> {
-        let Some(rule) = rule else { return self.look_as(path, path, None, shelf) };
-        self.look_as(&[path, &[0, rule.links as u8], rule.from].concat(), path, Some(rule), shelf)
+    pub fn look(&self, path: &[u8], rule: Option<Rule>, is_drive: bool, shelf: &Shelf) -> Rc<Entry> {
+        if rule.is_none() && !is_drive {
+            return self.look_as(path, path, None, false, shelf);
+        }
+        let (links, from) = rule.map_or((Links::Followed, &b""[..]), |rule| (rule.links, rule.from));
+        self.look_as(&[path, &[0, links as u8, u8::from(is_drive)], from].concat(), path, rule, is_drive, shelf)
     }
 
-    fn look_as(&self, key: &[u8], path: &[u8], rule: Option<Rule>, shelf: &Shelf) -> Rc<Entry> {
+    fn look_as(&self, key: &[u8], path: &[u8], rule: Option<Rule>, is_drive: bool, shelf: &Shelf) -> Rc<Entry> {
         let now = here().now();
         let old = self.0.borrow().get(key).cloned();
         match old {
-            Some(entry) if now < entry.looked.get() + FRESH => entry,
-            old => self.look_again(key, path, rule, old, now, shelf),
+            // Whoever has just written a file to a drive wants to read it.
+            Some(entry) if now < entry.looked.get() + FRESH && !is_drive => entry,
+            old => self.look_again((key, path), rule, old, now, is_drive, shelf),
         }
     }
 
-    fn look_again(&self, key: &[u8], path: &[u8], rule: Option<Rule>, old: Option<Rc<Entry>>, now: u64, shelf: &Shelf) -> Rc<Entry> {
+    fn look_again(
+        &self,
+        (key, path): (&[u8], &[u8]),
+        rule: Option<Rule>,
+        old: Option<Rc<Entry>>,
+        now: u64,
+        is_drive: bool,
+        shelf: &Shelf,
+    ) -> Rc<Entry> {
         let find = |path: &[u8]| match rule {
             None => fs::metadata(OsStr::from_bytes(path)).map(|about| (about, None)),
             Some(rule) => links::open(path, rule),
@@ -280,7 +299,7 @@ impl Files {
                 return Ok(same.clone());
             }
             let file = opened.map_or_else(|| File::open(Path::new(OsStr::from_bytes(path))), Ok)?;
-            File::new(file, shelf).map(Rc::new)
+            File::new(file, shelf, is_drive).map(Rc::new)
         };
         let old = old.as_deref();
         let what = match find(path) {
@@ -427,7 +446,7 @@ pub enum Sent {
 pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Choice, u16> {
     let plain = entry.file().ok_or(404u16)?;
     if !known.is_page && !matches!(known.method(), b"GET" | b"HEAD") {
-        write_field(b"allow", b"GET, HEAD", &mut known.extra);
+        drive::tell_methods(known);
         return Err(405);
     }
     let (settings, ready) = (&known.area.settings, known.setup.ready(known.area));

@@ -3,19 +3,19 @@ use crate::{
     later::Later,
     part::Part,
     rights,
-    runtime::{self, Ask, Keep, here},
-    server, socket,
+    runtime::{Ask, Keep, here},
+    socket,
 };
 use std::{
     cell::Cell,
     fs::{self, File, OpenOptions},
     future::poll_fn,
     io::{self, ErrorKind},
-    mem::{self, MaybeUninit},
+    mem::MaybeUninit,
     ops::Range,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     task::Poll,
 };
 
@@ -66,22 +66,13 @@ pub struct Spool(Option<Arc<File>>);
 impl Spool {
     /// Makes one in this folder.
     pub async fn new(folder: &Arc<Path>) -> io::Result<Self> {
-        let (worker, shared) = server::place().ok_or(ErrorKind::NotFound)?;
-        let place = Arc::new(Mutex::new(Err(ErrorKind::TimedOut.into())));
-        let (call, make) = runtime::call();
-        let (slot, folder) = (place.clone(), folder.clone());
-        let job = move || {
-            *slot.lock().unwrap_or_else(PoisonError::into_inner) = open(&folder);
-            // Only the worker itself can wake its tasks.
-            shared.tell(worker, make);
-        };
-        if !HELPER.add(Box::new(job)) {
-            return Err(io::Error::other("too many others need one"));
-        }
-        here().unlimited();
-        call.wait().await?;
-        let mut place = place.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(Self(Some(Arc::new(mem::replace(&mut *place, Err(ErrorKind::NotFound.into()))?))))
+        let folder = folder.clone();
+        HELPER.run(None, move || open(&folder)).await?.map(|file| Self::of(Arc::new(file)))
+    }
+
+    /// Writes into a file that somebody else has made.
+    pub fn of(file: Arc<File>) -> Self {
+        Self(Some(file))
     }
 
     /// Fails if the disk has no room for more.
@@ -130,13 +121,8 @@ fn open(folder: &Path) -> io::Result<File> {
     how.read(true).write(true).mode(0o600);
     match how.clone().custom_flags(libc::O_TMPFILE).open(folder) {
         // Some file systems only know files that have a name.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL)) => {
-            let mut name = [0; 16];
-            // SAFETY: the kernel writes this many bytes at most.
-            if unsafe { libc::getrandom(name.as_mut_ptr().cast(), name.len(), 0) } != name.len() as isize {
-                return Err(io::Error::last_os_error());
-            }
-            let path = folder.join(format!("jetgate-{:032x}", u128::from_ne_bytes(name)));
+        Err(e) if needs_name(&e) => {
+            let path = folder.join(format!("jetgate-{:032x}", u128::from_ne_bytes(random()?)));
             let file = how.create_new(true).open(&path)?;
             fs::remove_file(&path)?;
             Ok(file)
@@ -145,8 +131,26 @@ fn open(folder: &Path) -> io::Result<File> {
     }
 }
 
+/// Whether a file system has refused to make a file without a name, because it knows no such files.
+pub fn needs_name(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EOPNOTSUPP | libc::EISDIR | libc::EINVAL))
+}
+
+/// Bytes that nobody can guess.
+pub fn random() -> io::Result<[u8; 16]> {
+    let mut bytes = [0; 16];
+    // SAFETY: the kernel writes this many bytes at most.
+    let count = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    if count == bytes.len() as isize { Ok(bytes) } else { Err(io::Error::last_os_error()) }
+}
+
 /// So many bytes the disk of a file has room for. Its last tenth belongs to others.
 pub fn free(file: &File) -> io::Result<u64> {
+    free_but(file, u64::MAX)
+}
+
+/// The same if others need no more than so many bytes of that tenth.
+pub fn free_but(file: &File, others: u64) -> io::Result<u64> {
     let mut about = MaybeUninit::<libc::statvfs>::uninit();
     // SAFETY: the kernel fills it in if it says so.
     let about = unsafe {
@@ -155,7 +159,8 @@ pub fn free(file: &File) -> io::Result<u64> {
         }
         about.assume_init()
     };
-    Ok(about.f_bavail.saturating_sub(about.f_blocks / 10) as u64 * about.f_frsize as u64)
+    let (free, all, unit) = (about.f_bavail as u64, about.f_blocks as u64, about.f_frsize as u64);
+    Ok((free * unit).saturating_sub((all / 10 * unit).min(others)))
 }
 
 /// Fails if the disk of a file has no room for more.
