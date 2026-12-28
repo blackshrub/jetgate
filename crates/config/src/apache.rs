@@ -135,6 +135,18 @@ const MODULES: &str = " access_compat alias allowmethods auth_basic authn_core a
     proxy_http2 proxy_wstunnel remoteip reqtimeout rewrite security2 setenvif slotmem_shm so socache_shmcb ssl status unique_id unixd \
     version vhost_alias ";
 
+/// The name of a line that stands for a file with rules of ModSecurity. The firewall reads such a file itself.
+pub const RULES: &str = "rule file";
+
+/// What the last line `SecRuleEngine` of a file with rules says. Nothing if this is not such a file.
+fn rules_in(path: &Path) -> Option<String> {
+    let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).to_lowercase();
+    let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).peekable();
+    lines.peek()?.strip_prefix("sec")?.starts_with(|c: char| c.is_ascii_lowercase()).then_some(())?;
+    let engine = lines.filter_map(|line| line.strip_prefix("secruleengine")).next_back();
+    Some(engine.map(|value| value.trim().trim_matches(['"', '\'']).to_owned()).unwrap_or_default())
+}
+
 struct Reader<'a> {
     sources: &'a mut Sources,
     /// What `Define` and the file `envvars` say.
@@ -269,7 +281,15 @@ impl Reader<'_> {
                         let base = self.bases[0].clone();
                         return Err(crate::load::no_file(&base, &first));
                     }
-                    found.iter().try_for_each(|path| self.file(path, first.at, depth + 1, out))?;
+                    for path in &found {
+                        let Some(engine) = rules_in(path) else {
+                            self.file(path, first.at, depth + 1, out)?;
+                            continue;
+                        };
+                        let word = |text: String| Word { text, ..first.clone() };
+                        let words = vec![word(RULES.to_owned()), word(path.to_string_lossy().into_owned()), word(engine)];
+                        out.push(Line { words, block: None, remarks: Vec::new() });
+                    }
                 }
                 "ifmodule" | "ifdefine" | "ifversion" if line.block.is_some() => {
                     if self.holds(&line) {

@@ -1,5 +1,5 @@
 //! Says in our language what the sites of Apache say.
-use super::{Line, Problem, Sources, Translated, Word, htaccess};
+use super::{Line, Problem, RULES, Sources, Translated, Word, htaccess};
 use crate::{
     load::is_public,
     nginx::{is_fetched, make, word},
@@ -86,7 +86,9 @@ const LATER: &[(&str, &[&str])] = &[
 ];
 
 /// What jetgate does by itself.
-const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparethreads maxsparethreads threadsperchild threadlimit \
+const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secauditlogparts secauditlogtype secauditlogformat \
+    secauditlogrelevantstatus secauditlogstoragedir secdebuglog secdebugloglevel secuploaddir secuploadkeepfiles secstatusengine \
+    secpcrematchlimit secpcrematchlimitrecursion startservers minspareservers maxspareservers minsparethreads maxsparethreads threadsperchild threadlimit \
     serverlimit maxrequestworkers maxclients maxconnectionsperchild maxrequestsperchild maxmemfree asyncrequestworkerfactor \
     keepalive maxkeepaliverequests user group mutex pidfile scoreboardfile defaultruntimedir coredumpdirectory \
     listenbacklog acceptfilter enablesendfile enablemmap loadmodule loadfile serveradmin serversignature servertokens \
@@ -97,7 +99,7 @@ const BY_ITSELF: &str = " startservers minspareservers maxspareservers minsparet
     brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ";
 
 /// What `translate` looks at in its own places.
-pub(super) const DONE: &str = " accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
+pub(super) const DONE: &str = " secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
      virtualhost listen serverroot servername serveralias documentroot sslengine sslcertificatefile \
     sslcertificatekeyfile sslcertificatechainfile define undefine header requestheader \
     expiresactive expiresdefault expiresbytype limitrequestbody timeout keepalivetimeout addtype adddefaultcharset \
@@ -392,6 +394,14 @@ impl<'a> Sites<'a> {
             self.messages.push(line.at());
         } else if name.starts_with("ssl") && !LATER.iter().any(|(_, names)| names.iter().any(|one| one.eq_ignore_ascii_case(name))) {
             self.for_tls.push(line.at());
+        } else if name.starts_with("sec") {
+            if self.is_new("rules outside of a file") {
+                self.wrong(
+                    line.at(),
+                    "jetgate reads the rules of ModSecurity only from files of their own",
+                    "Write the lines that begin with Sec into a file, and name it in this place: Include /etc/apache2/rules.conf",
+                );
+            }
         } else if name == "ifmodule" {
             if self.is_new(&format!("ifmodule {}", values(line))) {
                 self.note(line.at(), format!("the module {} is not loaded, so what stands in here does nothing", values(line)));
@@ -420,11 +430,59 @@ impl<'a> Sites<'a> {
         }
     }
 
+    /// What the lines of ModSecurity say about the whole server or about one site.
+    fn firewall(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
+        let is_main = std::ptr::eq(lines, self.main);
+        let is_about = |line: &&'a Line| matches!(line.name(), "secruleengine" | RULES);
+        let Some(first) = lines.iter().find(is_about) else {
+            if is_main {
+                // Requests were not checked before. The first step shows what would be refused, and refuses nothing.
+                let at = Word { at: lines.first().map(Line::at).unwrap_or_default(), ..Word::default() };
+                let remarks = vec![
+                    "Apache did not check requests here. Now everything is checked, and what looks like an attack is".to_owned(),
+                    "written to the log but still let through. When the log is clean, take this line out.".to_owned(),
+                ];
+                out.push(Line { words: vec![word(&at, "rules"), word(&at, "watch")], block: None, remarks });
+            }
+            return;
+        };
+        // The last word about it counts, and a site begins with what holds for all of them.
+        let above = if is_main { &[][..] } else { self.main };
+        let (mut files, mut says, mut in_files) = (Vec::new(), None, "");
+        for line in above.iter().chain(lines).filter(is_about) {
+            if line.name() == RULES {
+                files.extend(line.words.get(1).cloned());
+                if let Some(engine) = line.words.get(2).filter(|engine| !engine.text.is_empty()) {
+                    (says, in_files) = (Some(engine), &engine.text);
+                }
+            } else {
+                says = line.words.get(1);
+            }
+        }
+        let says = says.map_or(String::new(), |word| word.text.to_lowercase());
+        if says == "on" && !files.is_empty() && in_files != "on" {
+            let text = "the firewall goes by the files with the rules, and they do not say \"SecRuleEngine On\"";
+            return self.wrong(first.at(), text, "Write SecRuleEngine On into the first of these files, and take it out here");
+        }
+        let start = match &*says {
+            "off" => vec!["off"],
+            "detectiononly" => vec!["watch"],
+            _ if files.is_empty() => vec!["on"],
+            _ => Vec::new(),
+        };
+        if says == "off" {
+            files.clear();
+        }
+        let words = start.into_iter().map(|text| word(&first.words[0], text)).chain(files.iter().map(|file| word(file, &*file.text)));
+        out.push(make(first, "rules", words.collect()));
+    }
+
     pub fn translate(&mut self) {
         let mut hosts = self.hosts();
         self.leave_out_ways_to_https(&mut hosts);
         let mut top = Vec::new();
         self.settings(self.main, &mut top);
+        self.firewall(self.main, &mut top);
         let mut shared = Vec::new();
         self.sections(self.main, (self.main, &[]), None, &mut shared);
         let every_site_asks = std::mem::take(&mut self.asks);
@@ -441,6 +499,9 @@ impl<'a> Sites<'a> {
             }
             let start = lines.len();
             self.settings(host.lines, &mut lines);
+            if !std::ptr::eq(host.lines, self.main) {
+                self.firewall(host.lines, &mut lines);
+            }
             // Nobody gets to the files of a site that sends everybody away.
             if let Some(blocks) = self.ways(host.lines, &mut lines) {
                 let root = last(host.lines, "documentroot").or_else(|| last(self.main, "documentroot")).map(|root| self.path(root));

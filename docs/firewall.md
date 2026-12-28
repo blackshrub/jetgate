@@ -15,6 +15,24 @@ rules own.conf             # only the rules of the file
 rules off
 ```
 
+## What is checked
+
+The address, the header fields and the body of every request. In a body, the rules look into the values of a form, the fields of an upload,
+and the values of a JSON or XML document.
+
+- **Unreadable bodies:** a body that is not what its `Content-Type` says, such as a broken JSON document, receives status 400.
+- **Long bodies:** up to 1 MB and 10,000 values are checked, without uploaded files. A longer form, JSON or XML document receives status 413,
+  because its rest would reach the application without a check.
+
+A rule file raises both limits. This example is for an application that receives JSON documents of up to 10 MB:
+
+```modsecurity
+SecRequestBodyNoFilesLimit 10485760
+SecArgumentsLimit 50000
+```
+
+Add it with `rules on /etc/jetgate/large.conf`, best only for the path that needs it. A document of 1 MB takes about 65 ms of one processor core.
+
 ## Rule set and paranoia level
 
 - **Version:** the Core Rule Set 4.32.0 is a part of the program.

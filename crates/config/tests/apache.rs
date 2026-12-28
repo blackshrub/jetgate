@@ -102,6 +102,10 @@ fn said(name: &str, text: &str) -> (String, Vec<String>) {
     said_with(name, &[("httpd.conf", text)])
 }
 
+/// Every configuration of Apache begins with these lines: the firewall refuses nothing until somebody says so.
+const WATCH: &str = "# Apache did not check requests here. Now everything is checked, and what looks like an attack is\n\
+                     # written to the log but still let through. When the log is clean, take this line out.\nrules watch\n\n";
+
 /// The folder of these files is called /etc/apache2 in the answer.
 fn said_with(name: &str, files: &[(&str, &str)]) -> (String, Vec<String>) {
     let (folder, checked) = folder(name, files);
@@ -116,7 +120,9 @@ fn said_with(name: &str, files: &[(&str, &str)]) -> (String, Vec<String>) {
     let lines = apache::read(&mut sources, &folder.join("httpd.conf")).ok().unwrap();
     let said = apache::translate(&sources, &lines);
     fs::remove_dir_all(&folder).unwrap();
-    (write(&said.lines).replace(folder.to_str().unwrap(), "/etc/apache2"), said.notes.into_iter().map(|note| note.text).collect())
+    let text = write(&said.lines);
+    assert!(text.matches(WATCH).count() == 1 || files.iter().any(|(_, text)| text.contains("SecRuleEngine")), "{text}");
+    (text.replace(WATCH, "").replace(folder.to_str().unwrap(), "/etc/apache2"), said.notes.into_iter().map(|note| note.text).collect())
 }
 
 #[test]
@@ -1972,4 +1978,58 @@ fn a_file_htaccess_asks_for_a_password() {
     );
     let (_, staff) = text.split_once("/staff/* {").unwrap();
     assert!(staff.contains("login /etc/apache2/users Staff"), "{text}");
+}
+
+#[test]
+fn the_firewall_does_what_the_lines_of_modsecurity_say() {
+    let site = |more: &str| format!("Listen 80\n<VirtualHost *:80>\nServerName example.com\nDocumentRoot /srv\n{more}</VirtualHost>\n");
+    let after = |top: &str| format!("{top}http://example.com, http://* {{\n    files /srv\n}}\n");
+    let (text, notes) = said("rules-on", &format!("SecRuleEngine On\nSecDataDir /var/cache/modsecurity\n{}", site("")));
+    assert_eq!(text, after("rules on\n\n"));
+    assert!(notes.iter().any(|note| note.contains("by itself")), "{notes:?}");
+    assert_eq!(said("rules-watch", &format!("SecRuleEngine DetectionOnly\n{}", site(""))).0, after("rules watch\n\n"));
+    let (text, _) = said("rules-off", &format!("SecRuleEngine On\n{}", site("SecRuleEngine Off\n")));
+    assert_eq!(text, "rules on\n\nhttp://example.com, http://* {\n    rules off\n    files /srv\n}\n");
+
+    // Debian keeps the settings in one folder, and the OWASP rules in another one with a file that names them.
+    let debian = |engine: &str, more: &str| {
+        let main = "<IfModule security2_module>\nSecDataDir /var/cache/modsecurity\nIncludeOptional modsecurity/*.conf\nIncludeOptional crs/*.load\n</IfModule>\n";
+        vec![
+            ("httpd.conf", format!("{main}{}", site(more))),
+            (
+                "modsecurity/modsecurity.conf",
+                format!("# -- Rule engine\nSecRuleEngine {engine}\nSecRule ARGS \"@rx a b\" \\\n  \"id:1,deny\"\n"),
+            ),
+            ("crs/owasp.load", "# The rules\nInclude crs/setup.conf\nInclude crs/rules/*.conf\n".to_owned()),
+            ("crs/setup.conf", "SecDefaultAction \"phase:1,log,pass\"\n".to_owned()),
+            ("crs/rules/901.conf", "SecComponentSignature \"OWASP_CRS\"\n".to_owned()),
+            ("crs/rules/949.conf", "SecMarker \"END\"\n".to_owned()),
+        ]
+    };
+    let with = |name: &str, engine: &str, more: &str| {
+        let files = debian(engine, more);
+        said_with(name, &files.iter().map(|(path, text)| (*path, &**text)).collect::<Vec<_>>()).0
+    };
+    let files = "/etc/apache2/modsecurity/modsecurity.conf /etc/apache2/crs/setup.conf /etc/apache2/crs/rules/901.conf /etc/apache2/crs/rules/949.conf";
+    assert_eq!(with("rules-files", "On", ""), after(&format!("rules {files}\n\n")));
+    assert_eq!(with("rules-seen", "DetectionOnly", ""), after(&format!("rules watch {files}\n\n")));
+    let text = with("rules-one", "On", "SecRuleEngine DetectionOnly\n");
+    assert!(text.ends_with(&format!("{{\n    rules watch {files}\n    files /srv\n}}\n")), "{text}");
+
+    // What would check less than before stays a mistake.
+    for (name, text, part) in [
+        (
+            "rules-line",
+            format!("SecRule ARGS \"@rx a\" \"id:1,deny\"\nSecAction \"id:2,pass\"\n{}", site("")),
+            "only from files of their own",
+        ),
+        ("rules-place", format!("SecRuleEngine On\n{}", site("<Location /a>\nSecRuleEngine Off\n</Location>\n")), "SecRuleEngine Off"),
+    ] {
+        let (folder, checked) = folder(name, &[("httpd.conf", &text)]);
+        let said = checked.report(&folder, true);
+        assert!(!checked.is_fine() && said.contains(part) && said.matches("httpd.conf:").count() == 1, "{said}");
+    }
+    let files = debian("DetectionOnly", "SecRuleEngine On\n");
+    let (folder, checked) = folder("rules-differ", &files.iter().map(|(path, text)| (*path, &**text)).collect::<Vec<_>>());
+    assert!(checked.report(&folder, true).contains("they do not say \"SecRuleEngine On\""), "{}", checked.report(&folder, true));
 }

@@ -1036,3 +1036,19 @@ fn a_file_htaccess_closes_its_folder_and_is_never_sent() {
         has(&ask(&server, "/staff/a.txt", &format!("Authorization: Basic {login}\r\n")), &[status]);
     }
 }
+
+#[test]
+fn a_configuration_of_apache_refuses_attacks_when_it_says_so() {
+    let start = |lines: &str, files: &[(&str, &str)]| {
+        let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/common");
+        Server::with(&format!("Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}\n{lines}"), files)
+    };
+    let attack = "/mod.rs?file=../../../../etc/passwd";
+    let server = start("", &[]);
+    assert_eq!(server.get(attack).0, 200);
+    assert!(server.logged("noticed at example.org"));
+    assert_eq!(start("SecRuleEngine On\n", &[]).get(attack).0, 403);
+    let own = [("own.conf", "SecRuleEngine On\nSecRule ARGS:word \"@streq secret\" \"id:1,phase:1,deny,status:406\"\n")];
+    let server = start("Include own.conf\n", &own);
+    assert_eq!([attack, "/mod.rs?word=secret"].map(|target| server.get(target).0), [200, 406]);
+}

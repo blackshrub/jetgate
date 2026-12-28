@@ -60,7 +60,20 @@ http {
 If a rule matches a request that belongs to an application, exclude it with [a rule file](firewall.md#custom-rules-and-exceptions).
 `modsecurity_rules_file` is read as well, and rules written in SecRule need no change.
 
-With a configuration of Apache, the firewall rejects from the first request. Try the forms, uploads and logins of a site after the change.
+A configuration of Apache starts in detection mode too. There, this line switches the firewall on, for the whole server or for one
+`<VirtualHost>`:
+
+```apache
+SecRuleEngine On
+
+<VirtualHost *:80>
+    ServerName shop.example.com
+    DocumentRoot /var/www/shop
+</VirtualHost>
+```
+
+If ModSecurity is already part of the Apache configuration, jetgate uses the same rule files and the same `SecRuleEngine`. Rules have to be
+in files of their own, which `Include` names, as on Debian and Red Hat.
 
 ## Directives of nginx
 

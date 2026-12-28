@@ -143,8 +143,8 @@ fn every_example_works() {
                 assert!(problems.is_empty(), "{place}: {problems:?}");
             }
             "jetgate" => text.lines().for_each(|line| folder.check_line(place, line)),
-            "nginx" => {
-                let problems = folder.problems("nginx", text);
+            "nginx" | "apache" => {
+                let problems = folder.problems(kind, text);
                 assert!(problems.is_empty(), "{place}: {problems:?}");
             }
             "sh" | "ini" | "logrotate" | "modsecurity" | "text" => return,
