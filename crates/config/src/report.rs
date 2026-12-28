@@ -381,7 +381,9 @@ impl Checked {
         if !others.is_empty() {
             out.push_str("\nNotes:\n");
             for note in others.iter().take(shown) {
-                let _ = writeln!(out, "  {}: {}", self.sources.place(note.at), note.text);
+                // One that is about no line in particular says itself what it means.
+                let place = if note.at.line == 0 { String::new() } else { self.sources.place(note.at) + ": " };
+                let _ = writeln!(out, "  {place}{}", note.text);
             }
         }
         if !names.is_empty() {

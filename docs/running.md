@@ -212,6 +212,7 @@ This user should have no other purpose on the machine. jetgate reports at the st
 On Debian and Ubuntu, the first installation of the package adds the user to the group `www-data`, because only this group may open the
 socket of PHP-FPM. jetgate can then also read files that are open to this group only, for example a configuration with the password of a
 database. If your sites do not need this, type `gpasswd --delete jetgate www-data` and `jetgate restart`. No later update repeats it.
+On Red Hat Enterprise Linux and Fedora, [one line for PHP-FPM](php.md#access-to-the-socket-of-php-fpm) gives this access.
 
 This separation keeps clients away from files that are not intended for them. The threads share their memory, however. If no part of the
 server may have root permissions, add these lines to the systemd unit, and make this user the owner of the certificates and log files:

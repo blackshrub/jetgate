@@ -27,7 +27,7 @@ fn checked(result: libc::c_long) -> io::Result<()> {
 }
 
 /// The number of a user and that of its main group.
-fn user(name: &str) -> Option<(u32, u32)> {
+pub fn user(name: &str) -> Option<(u32, u32)> {
     let text = CString::new(name).ok()?;
     // SAFETY: the name ends with a zero. The answer stays there until the next question, and no other thread asks one.
     let found = unsafe { libc::getpwnam(text.as_ptr()).as_ref() };
@@ -37,7 +37,11 @@ fn user(name: &str) -> Option<(u32, u32)> {
 /// The name of the user that this process is.
 pub fn own_name() -> String {
     // SAFETY: this call only reads.
-    let number = unsafe { libc::geteuid() };
+    user_name(unsafe { libc::geteuid() })
+}
+
+/// The name of a user, or the number if this machine has no name for it.
+pub fn user_name(number: u32) -> String {
     let (mut entry, mut text, mut found) = (mem::MaybeUninit::<libc::passwd>::uninit(), [0; 4096], ptr::null_mut());
     // SAFETY: everything that is written to is ours and as long as it says.
     let result = unsafe { libc::getpwuid_r(number, entry.as_mut_ptr(), text.as_mut_ptr(), text.len(), &raw mut found) };
@@ -53,6 +57,13 @@ fn group(name: &str) -> Option<u32> {
     // SAFETY: as above.
     let found = unsafe { libc::getgrnam(text.as_ptr()).as_ref() };
     found.map(|found| found.gr_gid).or_else(|| name.parse().ok())
+}
+
+/// The name of a group, or the number if this machine has no name for it.
+pub fn group_name(number: u32) -> String {
+    // SAFETY: as above, and the name ends with a zero.
+    let found = unsafe { libc::getgrgid(number).as_ref().map(|found| CStr::from_ptr(found.gr_name)) };
+    found.map_or_else(|| number.to_string(), |name| name.to_string_lossy().into_owned())
 }
 
 /// The main group of a user, and those that the system knows it to be in too.
@@ -106,12 +117,8 @@ impl Rights {
 
     /// Finds the folders that keep the workers from these, and says what they are called and how to change that.
     pub fn complain(&self, folders: &BTreeSet<PathBuf>) -> Vec<String> {
-        let closed = |folder: &&PathBuf| {
-            let mut way: Vec<&Path> = folder.ancestors().filter(|part| !part.as_os_str().is_empty()).collect();
-            way.reverse();
-            way.into_iter().find(|part| !can_enter(part)).map(|part| ((*folder).clone(), part.to_path_buf()))
-        };
-        let found: Vec<_> = self.with(|| folders.iter().filter_map(|folder| closed(&folder)).collect()).unwrap_or_default();
+        let all = || folders.iter().filter_map(|folder| Some((folder.clone(), closed(folder)?))).collect();
+        let found: Vec<_> = self.with(all).unwrap_or_default();
         let say = |(folder, part): &(PathBuf, PathBuf)| {
             let (folder, part) = (folder.display(), part.display());
             format!(
@@ -139,6 +146,13 @@ impl Rights {
             checked(libc::syscall(libc::SYS_setresuid, user, user, user))
         }
     }
+}
+
+/// The first folder on the way to this one, or itself, that whoever asks may not enter.
+pub fn closed(folder: &Path) -> Option<PathBuf> {
+    let mut way: Vec<&Path> = folder.ancestors().filter(|part| !part.as_os_str().is_empty()).collect();
+    way.reverse();
+    way.into_iter().find(|part| !can_enter(part)).map(Path::to_path_buf)
 }
 
 /// Whether whoever asks may enter this folder. One that is not there keeps nobody out.

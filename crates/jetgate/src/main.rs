@@ -27,6 +27,7 @@ mod http2;
 mod http3;
 mod issuers;
 mod keeper;
+mod knock;
 mod known;
 mod later;
 mod learned;

@@ -33,6 +33,19 @@ responses are [compressed](compression.md) and can be [cached](cache.md), and cl
 
 - **`httpoxy`:** the `Proxy` header of a client is never passed to a script as `HTTP_PROXY`.
 
+## Access to the socket of PHP-FPM
+
+The server runs as the user `jetgate`, and PHP-FPM decides which users may open its socket. On Debian and Ubuntu, the package of jetgate
+[arranges this](running.md#user-and-permissions). On Red Hat Enterprise Linux and Fedora, `/etc/php-fpm.d/www.conf` lists the
+users. Add `jetgate` to this line:
+
+```ini
+listen.acl_users = apache,nginx,jetgate
+```
+
+Then type `systemctl restart php-fpm`. If root runs `jetgate check`, it opens the socket of each application as the user `jetgate`. It
+reports a socket that is missing, that no application answers, or that this user may not open, and how to correct it.
+
 ## PHP in a container
 
 In a container, the scripts have a different path than on the host. `root` states the path inside the container:
