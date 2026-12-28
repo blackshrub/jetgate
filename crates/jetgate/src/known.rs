@@ -557,6 +557,17 @@ impl<'s> Known<'s> {
         is_plain.then_some(())
     }
 
+    /// Writes the first name of the site as a host: without "https://" and a port. A pattern stays as it is.
+    fn write_site(&self, out: &mut Vec<u8>) {
+        let name = self.site.names.first().map_or("", |name| name);
+        if name.starts_with('~') {
+            return out.extend_from_slice(name.as_bytes());
+        }
+        let start = out.len();
+        out.extend_from_slice(bare(name.split_once("://").map_or(name, |(_, name)| name).as_bytes()));
+        out[start..].make_ascii_lowercase();
+    }
+
     /// What lies at a place, as far as the links of this block may be followed.
     pub fn look(&self, area: &Area, path: &[u8]) -> Rc<Entry> {
         let Settings { links, links_from, root, .. } = &area.settings;
@@ -760,8 +771,10 @@ impl<'s> Known<'s> {
             Value::Header(name) => return join(self.header(name.as_bytes()), between(name), out),
             Value::Host => {
                 let name = self.header(b"host").next().map(host).filter(|name| !name.is_empty());
-                return out
-                    .extend_from_slice(&name.unwrap_or_else(|| self.site.names.first().map_or(Vec::new(), |name| host(name.as_bytes()))));
+                return match name {
+                    Some(name) => out.extend_from_slice(&name),
+                    None => self.write_site(out),
+                };
             }
             Value::Path => self.path(),
             Value::Uri => self.target(),
@@ -810,7 +823,7 @@ impl<'s> Known<'s> {
             Value::FrontAddress => return write_ip(self.visitor.reached().ip(), out),
             Value::FrontPort => return write(out, self.visitor.reached().port()),
             Value::ServerName => self.setup.live.machine.as_bytes(),
-            Value::Site => self.site.names.first().map_or(&b""[..], |name| name.as_bytes()),
+            Value::Site => return self.write_site(out),
             Value::File => return out.extend_from_slice(&self.file(self.path()).unwrap_or_default()),
             Value::Root | Value::RealRoot => {
                 let mut root = Vec::new();
