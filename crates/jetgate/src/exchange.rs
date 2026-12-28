@@ -1187,8 +1187,8 @@ enum Read<'s> {
     Partial,
     /// An answer before the answer.
     Interim(usize),
-    /// Another application may have a better one.
-    Elsewhere(u16),
+    /// Another application may have a better one. Says whether this one is complete.
+    Elsewhere(u16, bool),
     /// The application is asked once more: for the whole page, or what it has for this visitor.
     Again(bool),
     /// Something else is answered. Says whether this answer is complete, so that its connection can be used again.
@@ -1216,8 +1216,9 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
     }
     let (setup, settings) = (plan.known.setup, plan.settings());
     plan.known.reply.status = r.status;
+    let is_whole = r.reusable && r.body == Body::Length((bytes.len() - r.head_len) as u64);
     if has_others && settings.retry.statuses.contains(&r.status) {
-        return Read::Elsewhere(r.status);
+        return Read::Elsewhere(r.status, is_whole);
     }
     let ready = setup.ready(plan.known.area);
     if plan.counting.is_some() {
@@ -1228,7 +1229,6 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
         plan.known.reply.lines.clear();
         r.headers.iter().for_each(|(name, value)| write_field(name, value, &mut plan.known.reply.lines));
     }
-    let is_whole = r.reusable && r.body == Body::Length((bytes.len() - r.head_len) as u64);
     if let Some(read) = cached::read(plan, app, &r, bytes, is_whole) {
         return read;
     }
@@ -1712,6 +1712,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                         return Ok(Some(next));
                     }
                     Asked::Nothing(fault) => {
+                        let is_free = fault.is_whole && plan.is_sent && !link.is_sending();
                         request = link.take_back().await;
                         // What went out was encrypted for this connection only.
                         if link.is_secure()
@@ -1720,10 +1721,11 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                             request = anew;
                         }
                         // It may have closed the connection before it saw the request.
-                        if !is_fresh && is_repeatable && fault.status == 502 && !busy.is_over() {
+                        if !is_fresh && is_repeatable && fault.status == 502 && !fault.is_answer() && !busy.is_over() {
                             again = Some((number, busy));
                             continue;
                         }
+                        give_back(member, link, is_free, None);
                         fault
                     }
                 }
@@ -1731,11 +1733,17 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         };
         status = fault.status;
         fault.log(&plan.known);
-        if !busy.is_over() {
+        if !fault.is_failure() {
+            member.health.has_answered();
+        } else if !busy.is_over() {
             member.has_failed(|| if fault.why().is_empty() { format!("it answered with {status}") } else { fault.why().to_owned() });
         }
         (tried, tries) = (now_tried, tries + 1);
-        let is_wanted = if status == 504 { retry.on_timeout } else { retry.on_failure || retry.statuses.contains(&status) };
+        let is_wanted = match status {
+            _ if fault.is_answer() => true,
+            504 => retry.on_timeout,
+            _ => retry.on_failure || retry.statuses.contains(&status),
+        };
         let has_time = retry.time.is_zero() || here().now() - started < retry.time.as_millis() as u64;
         if !is_wanted || !has_time || tries >= most || has_left && !is_repeatable {
             return Ok(Some(plan.failed(app, status)));
@@ -1847,7 +1855,10 @@ async fn ask<'s>(
             Read::Stop(next, is_whole) => {
                 return Ok(Asked::Stop(next, is_whole && records.is_none_or(|records| records.is_free())));
             }
-            Read::Elsewhere(status) => return Ok(Asked::Nothing(Fault::new(status, "", Reason::Status))),
+            Read::Elsewhere(status, is_whole) => {
+                let is_whole = is_whole && records.is_none_or(|records| records.is_free());
+                return Ok(Asked::Nothing(Fault::answered(status, is_whole)));
+            }
             Read::Again(asks_page) => return Ok(Asked::Again(asks_page)),
             Read::Interim(used) => {
                 hints::hand_on(client, &plan.known, &part[..used]);

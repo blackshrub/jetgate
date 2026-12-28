@@ -32,16 +32,18 @@ pub struct Fault {
     why: Cow<'static, str>,
     /// What it is counted as. Nothing if the application cannot help it.
     reason: Option<Reason>,
+    /// Nothing more comes over its connection, so the next request can take it.
+    pub is_whole: bool,
 }
 
 impl Fault {
     pub fn new(status: u16, why: impl Into<Cow<'static, str>>, reason: Reason) -> Self {
-        Self { status, why: why.into(), reason: Some(reason) }
+        Self { status, why: why.into(), reason: Some(reason), is_whole: false }
     }
 
     /// The visitor has not sent what belongs to the request.
     pub fn of_client(status: u16) -> Self {
-        Self { status, why: "".into(), reason: None }
+        Self { status, why: "".into(), reason: None, is_whole: false }
     }
 
     /// Nobody could be reached.
@@ -78,7 +80,21 @@ impl Fault {
 
     /// Somebody has ended what was under way there. The log says that once, and the application cannot help it.
     pub fn ended() -> Self {
-        Self { status: 502, why: "".into(), reason: None }
+        Self { status: 502, why: "".into(), reason: None, is_whole: false }
+    }
+
+    /// It has answered, but another application may have something better.
+    pub fn answered(status: u16, is_whole: bool) -> Self {
+        Self { is_whole, ..Self::new(status, "", Reason::Status) }
+    }
+
+    pub fn is_answer(&self) -> bool {
+        matches!(self.reason, Some(Reason::Status))
+    }
+
+    /// Whether the application is to blame. One that only does not have a page is well.
+    pub fn is_failure(&self) -> bool {
+        !self.is_answer() || self.status >= 500 || self.status == 429
     }
 
     pub fn why(&self) -> &str {

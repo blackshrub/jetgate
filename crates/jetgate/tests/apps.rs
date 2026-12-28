@@ -7,13 +7,14 @@ use common::{
     request,
 };
 use std::{
+    collections::HashSet,
     env, fs,
     io::{BufReader, ErrorKind, Read, Write},
     net::TcpStream,
     path::PathBuf,
     process::{self, Command},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU32, Ordering::SeqCst},
     },
     thread,
@@ -144,6 +145,29 @@ fn what_one_worker_finds_out_all_of_them_know() {
     let (code, said) = run(&server, &["apps"]);
     has(&said, &[closed, "shop", "left out", "more: nobody listens there", &good.address(), "well"]);
     assert_eq!(code, 0, "the other one can answer: {said}");
+}
+
+/// One that does not have a page is well: it is asked again for the next one, over the same connection.
+#[test]
+fn a_page_that_is_missing_is_no_failure() {
+    let (connections, good) = (Arc::new(Mutex::new(HashSet::new())), Backend::new());
+    let seen = connections.clone();
+    let poor = Origin::new(move |head, _, stream| {
+        seen.lock().unwrap().insert(stream.peer_addr().unwrap());
+        reply(stream, if target(head) == "/late" { 504 } else { 404 }, "", b"nothing here");
+    });
+    let lines = format!("{} failures 1 pause 60s\n{} backup", poor.address, good.address());
+    let server = Server::with(&site(&lines).replace("app shop", "app shop\nretry 404 504"), &[]);
+    let mut client = BufReader::new(server.connect());
+    let mut ask = |path: &str| {
+        client.get_mut().write_all(request(path, "").as_bytes()).unwrap();
+        assert_eq!(next_answer(&mut client), (200, good.port().into_bytes()), "{path}");
+    };
+    (0..10).for_each(|_| ask("/page"));
+    assert_eq!((poor.count("/page"), connections.lock().unwrap().len()), (10, 1));
+    // This one is a failure.
+    ["/late", "/page"].into_iter().for_each(&mut ask);
+    assert_eq!((poor.count("/late"), poor.count("/page")), (1, 10));
 }
 
 #[test]

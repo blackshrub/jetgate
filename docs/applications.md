@@ -534,7 +534,7 @@ For a site or a path:
 | `timeout answer 5m` | Maximum time without data from the application server before the client receives [an error](errors.md). | `60s` |
 | `timeout websocket 1h` | Maximum time without data in both directions on a WebSocket connection. | the longer of `timeout answer` and `5m` |
 | `timeout half-closed 5s` | Maximum time without data once the client or the application server has closed its side of a WebSocket connection. The connection then ends. | `10s` |
-| `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. | `failure timeout` |
+| `retry failure timeout 502 503` | Conditions for a retry with the next server of the group. `off` disables retries. A server without a page (`404`) stays in use. With `429` and from `500` on, its answer counts as a failure. | `failure timeout` |
 | `retry failure tries 2 within 10s` | `tries` limits the number of attempts, and `within` the time in which a further attempt can begin. | every server once |
 | `retry failure timeout unsafe` | Also repeats requests that change data, such as `POST`. The application can then receive the same request twice. | not repeated |
 | `buffer requests 100MB` | Requests up to this size are received completely before they are forwarded. Also `unlimited` and `off`. | `1MB` if the length is known, no limit for PHP |
