@@ -1,9 +1,14 @@
 //! A rustls client talks to the crate in memory. The certificates are made with openssl for each run.
+use rcgen::{
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, CertifiedIssuer, DnType, IsCa, KeyIdMethod, KeyPair,
+    RevokedCertParams, SerialNumber, date_time_ymd,
+};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{KeyShareSelection, KeyShareSelector};
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group::*};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup, verify_tls12_signature, verify_tls13_signature};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, HandshakeKind, SignatureScheme};
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -434,6 +439,82 @@ fn certificates_of_visitors_are_checked() {
     assert_eq!(run(&known, &required), Ok((Some(der(&own.0)), HandshakeKind::Full)));
     assert_eq!(run(&known, &required), Ok((Some(der(&own.0)), HandshakeKind::Resumed)));
     assert!(run(&Arc::new(client(&[], Some(&other), &[])), &optional).is_err());
+}
+
+type Issuer = CertifiedIssuer<'static, KeyPair>;
+
+fn issuer(name: &str) -> Issuer {
+    let mut params = CertificateParams::default();
+    params.distinguished_name.push(DnType::CommonName, name);
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap()
+}
+
+/// The list of revoked certificates with these numbers. It ends with the beginning of the year.
+fn list_by(issuer: &Issuer, numbers: &[u64], year: i32) -> CertificateRevocationListDer<'static> {
+    let revoked = |&number: &u64| RevokedCertParams {
+        serial_number: SerialNumber::from(number),
+        revocation_time: date_time_ymd(2020, 1, 1),
+        reason_code: None,
+        invalidity_date: None,
+    };
+    let list = CertificateRevocationListParams {
+        this_update: date_time_ymd(2020, 1, 1),
+        next_update: date_time_ymd(year, 1, 1),
+        crl_number: SerialNumber::from(1),
+        issuing_distribution_point: None,
+        revoked_certs: numbers.iter().map(revoked).collect(),
+        key_identifier_method: KeyIdMethod::Sha256,
+    };
+    list.signed_by(issuer).unwrap().der().clone()
+}
+
+#[test]
+fn a_revoked_certificate_is_refused() {
+    let (issuer, certificate) = (issuer("Own"), certificate("P-256"));
+    let visitor = |number: u64| {
+        let (key, mut params) = (KeyPair::generate().unwrap(), CertificateParams::default());
+        params.serial_number = Some(SerialNumber::from(number));
+        let shown = params.signed_by(&key, &issuer).unwrap().der().clone();
+        let key = default_provider().key_provider.load_private_key(PrivateKeyDer::Pkcs8(key.serialize_der().into())).unwrap();
+        let mut config = client(&[], None, &[]);
+        config.client_auth_cert_resolver = Arc::new(SingleCertAndKey::from(CertifiedKey::new(vec![shown], key)));
+        Arc::new(config)
+    };
+    let with = |numbers: &[u64], year| {
+        let (clients, revoked) = (Clients::Required(vec![issuer.der().clone()]), vec![list_by(&issuer, numbers, year)]);
+        server(vec![site(&[], certificate.clone(), Rules { clients, revoked, ..Rules::default() })])
+    };
+    let run = |config: &Arc<ClientConfig>, tls: &Tls| {
+        let mut link = Link::new(config, "example.com", tls);
+        link.run().map(|()| link.server.handshake().unwrap())
+    };
+    let (kept, lost, before, after) = (visitor(1), visitor(2), with(&[], 2100), with(&[2], 2100));
+    assert_eq!(run(&lost, &before), Ok(HandshakeKind::Full));
+    assert_eq!(run(&lost, &before), Ok(HandshakeKind::Resumed));
+    // A ticket from before the new list does not help.
+    assert!(run(&lost, &after).is_err());
+    assert_eq!(run(&kept, &after), Ok(HandshakeKind::Full));
+    assert_eq!(run(&kept, &after), Ok(HandshakeKind::Resumed));
+    // Nobody knows what has been taken back since this list ended.
+    assert!(run(&kept, &with(&[2], 2021)).is_err());
+}
+
+#[test]
+fn a_file_without_a_list_that_fits_is_a_mistake() {
+    let (own, other, file) = (issuer("Own"), issuer("Other"), folder().join("revoked"));
+    let read = |bytes: &[u8]| {
+        fs::write(&file, bytes).unwrap();
+        tls::revoked(&file, &[own.der().clone()], SystemTime::now())
+    };
+    let (good, ended, foreign) = (list_by(&own, &[2], 2100), list_by(&own, &[2], 2021), list_by(&other, &[2], 2100));
+    assert_eq!(read(&good[..]), Ok((vec![good.clone()], None)));
+    assert!(read(&ended[..]).unwrap().1.unwrap().contains(" ended "));
+    let wrong = [(&own.der()[..], "There is no list"), (&b"text"[..], "There is no list"), (&foreign[..], "is from another authority")];
+    for (bytes, cause) in wrong {
+        let problem = read(bytes).unwrap_err();
+        assert!(problem.cause.contains(cause), "{problem:?}");
+    }
 }
 
 #[test]

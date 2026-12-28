@@ -1514,6 +1514,26 @@ jetgate.conf:4:9: the connections go on as they are, so only an address and a po
 3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== the list of revoked client certificates
+example.com {
+    files /var/www
+    client-certificates /etc/ssl/ca.pem optional revoke /etc/ssl/revoked.pem
+}
+www.example.com {
+    files /var/www
+    client-certificates /etc/ssl/ca.pem revoked
+}
+---
+jetgate.conf:3:50: "client-certificates" needs a file, then perhaps the word optional, then perhaps the word revoked and a file
+  3 |     client-certificates /etc/ssl/ca.pem optional revoke /etc/ssl/revoked.pem
+    |                                                  ^^^^^^
+  Write this instead:
+    |     client-certificates /etc/ssl/ca.pem optional revoked /etc/ssl/revoked.pem
+  1 more like this: jetgate.conf:7
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a name both as a website and with tcp://
 tcp://example.com { app 127.0.0.1:5349 }
 example.com { files /var/www }

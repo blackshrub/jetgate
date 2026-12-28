@@ -648,7 +648,6 @@ const MISSING: &[(&str, &str)] = &[
     ("scgi_pass", "SCGI is not spoken"),
     ("slice", "large answers are not fetched in slices"),
     ("source_charset", "texts are not changed from one encoding into another"),
-    ("ssl_crl", "lists of revoked certificates are not read yet"),
     ("state", "the addresses of a group stand in the configuration"),
     ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
     ("stream", "it has to stand beside \"http\", not in it"),
@@ -1764,6 +1763,7 @@ impl Translator<'_> {
             | "ssl_password_file"
             | "ssl_protocols"
             | "ssl_client_certificate"
+            | "ssl_crl"
             | "ssl_verify_client"
             | "ssl_reject_handshake" => {}
             "internal" => out.push(make(line, "internal", Vec::new())),
@@ -3214,6 +3214,9 @@ impl Translator<'_> {
                 Some(file) if matches!(asked, "on" | "optional") => {
                     let mut words = vec![file.clone()];
                     words.extend((asked == "optional").then(|| word(file, "optional")));
+                    if let Some(lists) = level.word("ssl_crl") {
+                        words.extend([word(lists, "revoked"), lists.clone()]);
+                    }
                     out.push(make(server, "client-certificates", words));
                 }
                 _ => {

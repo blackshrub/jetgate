@@ -268,11 +268,21 @@ impl<'a> Reader<'a> {
                 certificates.extend(self.certificate(pair, &|| place(tls.at)));
             }
         }
+        let mut revoked = Vec::new();
         let clients = match &tls.clients {
             None => Clients::NotAsked,
             Some((path, is_needed)) => match tls::authorities(&self.base.join(path)) {
-                Ok(roots) if *is_needed => Clients::Required(roots),
-                Ok(roots) => Clients::Optional(roots),
+                Ok(roots) => {
+                    let lists = tls.revoked.as_ref().map(|path| tls::revoked(&self.base.join(path), &roots, SystemTime::now()));
+                    match lists.unwrap_or(Ok((Vec::new(), None))) {
+                        Ok((lists, warning)) => {
+                            revoked = lists;
+                            self.notes.extend(warning.map(|warning| format!("{}: {warning}", place(tls.at))));
+                        }
+                        Err(problem) => self.say(place(tls.at), &problem),
+                    }
+                    if *is_needed { Clients::Required(roots) } else { Clients::Optional(roots) }
+                }
                 Err(problem) => {
                     self.say(place(tls.at), &problem);
                     Clients::NotAsked
@@ -282,7 +292,7 @@ impl<'a> Reader<'a> {
         let version = |version| if version == model::Version::V12 { Version::Tls12 } else { Version::Tls13 };
         let (oldest, newest, ciphers) = (version(tls.oldest), version(tls.newest), tls.ciphers.clone());
         let protocols = ["h3", "h2", "http/1.1"].into_iter().filter(|&protocol| tls.http3 || protocol != "h3").map(str::to_owned).collect();
-        Site { certificates, rules: Rules { oldest, newest, ciphers, quantum_safe: tls.quantum_safe, clients, protocols } }
+        Site { certificates, rules: Rules { oldest, newest, ciphers, quantum_safe: tls.quantum_safe, clients, revoked, protocols } }
     }
 }
 

@@ -1300,11 +1300,22 @@ impl Loader {
                     Some(word) => self.needs(line, Some(word), "names like TLS_AES_128_GCM_SHA256").unwrap_or_default(),
                     None => draft.tls.ciphers = line.words[1..].iter().map(|word| word.text.clone()).collect(),
                 },
-                "client-certificates" => match &line.words[1..] {
-                    [file] => draft.tls.clients = Some((self.file(file), true)),
-                    [file, word] if word.text == "optional" => draft.tls.clients = Some((self.file(file), false)),
-                    words => self.needs(line, words.get(1), "a file, and perhaps the word optional").unwrap_or_default(),
-                },
+                "client-certificates" => {
+                    let (words, revoked) = match &line.words[1..] {
+                        [words @ .., word, file] if word.text == "revoked" => (words, Some(self.file(file))),
+                        words => (words, None),
+                    };
+                    draft.tls.revoked = revoked;
+                    match words {
+                        [file] => draft.tls.clients = Some((self.file(file), true)),
+                        [file, word] if word.text == "optional" => draft.tls.clients = Some((self.file(file), false)),
+                        words => {
+                            let wrong = words.iter().skip(1).find(|word| word.text != "optional");
+                            let what = "a file, then perhaps the word optional, then perhaps the word revoked and a file";
+                            self.needs(line, wrong, what).unwrap_or_default()
+                        }
+                    }
+                }
                 name if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Top) => {
                     let text = format!("\"{name}\" holds for the whole server, so it does not belong to one site");
                     self.wrong(line.at(), text, Fix::Do("Move this line out of the block, to the beginning of the file.".to_owned()));

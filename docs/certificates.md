@@ -117,6 +117,24 @@ jetgate creates itself have no password. They are in a folder that only its own 
 the new files first. If the key does not belong to the certificate, the certificate has expired, or it lacks a name that the current one
 contains, the current certificate stays in use. The log and `jetgate certificates` state the reason.
 
+## Client certificates
+
+A company can issue certificates to its staff and admit nobody else. When a device is lost, the authority revokes its certificate and writes a
+list of all revoked certificates (CRL). jetgate refuses every certificate on this list:
+
+```jetgate
+intranet.example.com {
+    app 127.0.0.1:3000
+    client-certificates /etc/ssl/ca.pem revoked /etc/ssl/revoked.pem
+}
+```
+
+The first file contains the certificates of the authorities that jetgate accepts, the second one their lists in PEM or DER format. A PEM file can
+contain several lists, because every authority between a visitor and the root needs its own. A new list takes effect after a reload. With
+`optional` after the first file, visitors without a certificate are admitted as well.
+
+When a list has expired, jetgate refuses every certificate of its authority until the next list is loaded, because later revocations are unknown.
+
 ## Certificates for other services
 
 Other programs, such as a mail server, find the certificate of each name under a fixed path:

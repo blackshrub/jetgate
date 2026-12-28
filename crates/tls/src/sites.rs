@@ -4,8 +4,8 @@ use crate::tickets::ticketer;
 use rustls::compress::CompressionCache;
 use rustls::crypto::aws_lc_rs::{ALL_CIPHER_SUITES, default_provider, kx_group};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert, ServerConfig, WebPkiClientVerifier};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
+use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert, ServerConfig, VerifierBuilderError, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
 use rustls::version::{TLS12, TLS13};
 use rustls::{CipherSuite, NamedGroup, ProtocolVersion, RootCertStore, SupportedCipherSuite};
@@ -69,6 +69,8 @@ pub struct Rules {
     /// Refuses visitors whose key exchange a quantum computer could undo. TLS 1.2 has no other, so it is refused as well.
     pub quantum_safe: bool,
     pub clients: Clients,
+    /// The certificates of visitors that their authorities have taken back. With a list, each authority up to the root needs one.
+    pub revoked: Vec<CertificateRevocationListDer<'static>>,
     /// The protocols for ALPN, the most wanted first. `h3` is for the visitors who come over UDP.
     pub protocols: Vec<String>,
 }
@@ -77,7 +79,7 @@ impl Default for Rules {
     fn default() -> Self {
         let protocols = vec!["h3".into(), "h2".into(), "http/1.1".into()];
         let (oldest, newest, clients) = (Version::Tls12, Version::Tls13, Clients::NotAsked);
-        Self { oldest, newest, ciphers: Vec::new(), quantum_safe: false, clients, protocols }
+        Self { oldest, newest, ciphers: Vec::new(), quantum_safe: false, clients, revoked: Vec::new(), protocols }
     }
 }
 
@@ -205,12 +207,20 @@ fn build(rules: &Rules, resolver: Arc<dyn ResolvesServerCert>, compressed: &Arc<
             let mut store = RootCertStore::empty();
             store.add_parsable_certificates(roots.iter().cloned());
             let mut builder = WebPkiClientVerifier::builder_with_provider(Arc::new(store), provider.clone());
+            // Nobody knows what has been taken back since a list ended, so it lets nobody in.
+            builder = builder.with_crls(rules.revoked.iter().cloned()).enforce_revocation_expiration();
             if matches!(rules.clients, Clients::Optional(_)) {
                 builder = builder.allow_unauthenticated();
             }
-            builder.build().map_err(|_| {
-                let cure = "Give the file with the certificates of the authorities that issue them";
-                Problem::new("No authority for the certificates of visitors can be read", cure)
+            builder.build().map_err(|error| match error {
+                VerifierBuilderError::InvalidCrl(why) => {
+                    let cure = "Let the authority write a complete list of version 2, as \"openssl ca -gencrl\" does with \"crlnumber\"";
+                    Problem::new(format!("A list of revoked certificates has a form that cannot be used ({why:?})"), cure)
+                }
+                _ => {
+                    let cure = "Give the file with the certificates of the authorities that issue them";
+                    Problem::new("No authority for the certificates of visitors can be read", cure)
+                }
             })?
         }
     };
@@ -218,7 +228,7 @@ fn build(rules: &Rules, resolver: Arc<dyn ResolvesServerCert>, compressed: &Arc<
     let mut config = builder.with_client_cert_verifier(verifier).with_cert_resolver(resolver);
     config.alpn_protocols = rules.protocols.iter().map(|protocol| protocol.clone().into_bytes()).collect();
     config.session_storage = Arc::new(NoServerSessionStorage {});
-    let tickets = ticketer(&rules.clients).ok_or(rustls::Error::FailedToGetRandomBytes).map_err(internal)?;
+    let tickets = ticketer(rules).ok_or(rustls::Error::FailedToGetRandomBytes).map_err(internal)?;
     config.ticketer = Arc::new(tickets);
     config.send_tls13_tickets = 1;
     config.cert_compression_cache = compressed.clone();

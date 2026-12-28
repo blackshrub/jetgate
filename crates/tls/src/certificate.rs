@@ -1,9 +1,9 @@
 use crate::locked::{Refusal, unlock};
 use rustls::crypto::aws_lc_rs::sign::any_supported_type;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer};
 use rustls::sign::CertifiedKey;
-use rustls::{Error, InconsistentKeys};
+use rustls::{Error, InconsistentKeys, RootCertStore};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -96,6 +96,40 @@ pub fn authorities(path: &Path) -> Result<Vec<CertificateDer<'static>>, Problem>
     certificates(&read(path)?, &format!("the file {}", path.display()))
 }
 
+/// The lists of revoked certificates in a file, as PEM or DER, for a site that accepts these authorities. If one has ended, a sentence for
+/// the log comes with them.
+pub fn revoked(
+    path: &Path,
+    authorities: &[CertificateDer<'static>],
+    now: SystemTime,
+) -> Result<(Vec<CertificateRevocationListDer<'static>>, Option<String>), Problem> {
+    let (bytes, from) = (read(path)?, format!("the file {}", path.display()));
+    let found = CertificateRevocationListDer::pem_slice_iter(&bytes).collect::<Result<Vec<_>, _>>();
+    let mut lists =
+        found.map_err(|_| Problem::new(format!("The list of revoked certificates in {from} is damaged"), "Copy the whole file again"))?;
+    if lists.is_empty() {
+        lists.push(bytes.into());
+    }
+    let Some(parts) = lists.iter().map(|list| issuer_and_end(list)).collect::<Option<Vec<_>>>() else {
+        let cure = "It must have a part that begins with -----BEGIN X509 CRL-----";
+        return Err(Problem::new(format!("There is no list of revoked certificates in {from}"), cure));
+    };
+    let mut store = RootCertStore::empty();
+    store.add_parsable_certificates(authorities.iter().cloned());
+    // An authority between these and the visitor has a list as well, so not every list has to be from one of these.
+    if !parts.iter().any(|(issuer, _)| store.roots.iter().any(|root| *root.subject == **issuer)) {
+        let cure = "Give the list of the authority whose certificate stands in the file of \"client-certificates\"";
+        return Err(Problem::new(format!("The list of revoked certificates in {from} is from another authority"), cure));
+    }
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let ended = parts.iter().filter_map(|(_, end)| now.checked_sub((*end)?)).max();
+    let warning = ended.map(|seconds| {
+        let days = seconds / 86_400;
+        format!("A list of revoked certificates in {from} ended {days} days ago, so its authority lets nobody in. Put its new list there and reload.")
+    });
+    Ok((lists, warning))
+}
+
 /// The private key in a file. If it is locked, the file `password` has the password, or several with a line for each.
 pub fn private_key(path: &Path, password: Option<&Path>) -> Result<PrivateKeyDer<'static>, Problem> {
     open(&read(path)?, password, &format!("the file {}", path.display()))
@@ -161,7 +195,26 @@ fn expiry(certificate: &[u8]) -> Option<u64> {
     }
     let (_, validity, _) = element(fields)?;
     let (_, _, end) = element(validity)?;
-    let (tag, end, _) = element(end)?;
+    time(end)
+}
+
+/// The authority that wrote a list of revoked certificates, and the end of the list. None if this is no such list.
+pub(crate) fn issuer_and_end(list: &[u8]) -> Option<(&[u8], Option<u64>)> {
+    let (_, list, _) = element(list)?;
+    let (_, mut fields, _) = element(list)?;
+    // An optional version, then the algorithm, the authority and the beginning come before the end.
+    if fields.first() == Some(&0x02) {
+        fields = element(fields)?.2;
+    }
+    let (0x30, _, fields) = element(fields)? else { return None };
+    let (0x30, issuer, fields) = element(fields)? else { return None };
+    let (0x17 | 0x18, _, end) = element(fields)? else { return None };
+    Some((issuer, time(end)))
+}
+
+/// A time in DER, in seconds since 1970.
+fn time(bytes: &[u8]) -> Option<u64> {
+    let (tag @ (0x17 | 0x18), end, _) = element(bytes)? else { return None };
     let end = std::str::from_utf8(end).ok()?;
     // The short form of a time has two digits for the year, and 50 stands for 1950.
     let digits = if tag == 0x17 { 2 } else { 4 };

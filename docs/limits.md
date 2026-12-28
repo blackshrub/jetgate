@@ -37,7 +37,8 @@ Linux container or in a virtual machine.
 
 ## TLS
 
-- Revocation lists and OCSP are not evaluated for client certificates. Issue client certificates with a short lifetime.
+- [Revocation lists](certificates.md#client-certificates) are evaluated for the certificates of visitors, and not yet for those of applications. OCSP
+  is not evaluated for client certificates.
 
 ## Cache
 

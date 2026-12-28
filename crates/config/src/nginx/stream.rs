@@ -17,6 +17,7 @@ const READ: &[&str] = &[
     "ssl_certificate",
     "ssl_certificate_key",
     "ssl_client_certificate",
+    "ssl_crl",
     "ssl_ecdh_curve",
     "ssl_preread",
     "ssl_protocols",

@@ -143,6 +143,29 @@ fn each_site_has_its_own_certificate_and_rules() {
 }
 
 #[test]
+fn a_new_list_of_revoked_certificates_counts_after_a_reload() {
+    let list = list_of_revoked(false);
+    let files = [("middle.pem", &*authority().middle.0), ("revoked.pem", &*list)];
+    let server = start("respond 200 a", "client-certificates middle.pem revoked revoked.pem\n respond 200 b", &files);
+    let own = client(false, true);
+    let ask = || {
+        let mut stream = visit(&server, "other.test", &own);
+        let sent = stream.get_mut().write_all(b"GET / HTTP/1.1\r\nHost: other.test\r\n\r\n");
+        sent.and_then(|()| stream.read_line(&mut String::new()))
+    };
+    let reload = |list: &str| {
+        fs::write(server.folder.join("revoked.pem"), list).unwrap();
+        server.say("reload")
+    };
+    assert!(ask().is_ok_and(|length| length > 0));
+    assert!(reload(&list_of_revoked(true)).0);
+    // The visitor has a ticket from before, which does not help.
+    assert!(ask().is_err());
+    let (is_done, said) = reload("nothing");
+    assert!(!is_done && said.contains("There is no list of revoked certificates in the file "), "{said}");
+}
+
+#[test]
 fn a_new_certificate_is_used_after_a_change() {
     let config =
         |word: &str| format!("site.test {{\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200 {word}\n}}\n");

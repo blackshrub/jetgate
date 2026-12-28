@@ -322,3 +322,16 @@ fn names_that_only_ipv4_sends_on_are_noted() {
         }
     }
 }
+
+#[test]
+fn a_website_refuses_revoked_certificates_where_it_asks_for_one() {
+    let site = |name: &str, asks: &str| {
+        let files = "ssl_certificate a.pem; ssl_certificate_key a.key; ssl_client_certificate /etc/ssl/ca.pem;";
+        let server = format!("server {{ listen 443 ssl; server_name example.com; root /var/www; {files} {asks} }}");
+        let config = read(name, &format!("events {{}}\nhttp {{ ssl_crl /etc/ssl/revoked.pem; {server} }}")).config.unwrap();
+        (config.sites[0].tls.clients.clone(), config.sites[0].tls.revoked.clone())
+    };
+    let authority = Some(("/etc/ssl/ca.pem".into(), false));
+    assert_eq!(site("asks", "ssl_verify_client optional;"), (authority, Some("/etc/ssl/revoked.pem".into())));
+    assert_eq!(site("does-not-ask", ""), (None, None));
+}

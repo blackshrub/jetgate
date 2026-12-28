@@ -260,6 +260,8 @@ pub struct Tls {
     pub http3: bool,
     /// Who has to have signed the certificates of clients, and whether every client needs one.
     pub clients: Option<(PathBuf, bool)>,
+    /// The lists of those certificates that their authorities have taken back.
+    pub revoked: Option<PathBuf>,
 }
 
 impl Default for Tls {
@@ -273,6 +275,7 @@ impl Default for Tls {
             quantum_safe: false,
             http3: true,
             clients: None,
+            revoked: None,
         }
     }
 }

@@ -3,7 +3,8 @@
 //! All workers and all sites have the same ones, so a visitor can resume anywhere. Every six hours a new key is made from the one
 //! before, and there is no way back: with all that a server holds now, nobody opens what it has sealed yesterday. A server that takes
 //! over from another one gets its seed, and both make the same keys from then on.
-use crate::sites::Clients;
+use crate::certificate::issuer_and_end;
+use crate::sites::{Clients, Rules};
 use aws_lc_rs::{
     aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey},
     digest, hmac, rand,
@@ -11,7 +12,7 @@ use aws_lc_rs::{
 use rustls::server::ProducesTickets;
 use std::{
     sync::{PoisonError, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// How many seconds a key seals. For as long again, it opens what it has sealed.
@@ -134,7 +135,10 @@ pub fn use_ticket_seed(seed: Seed) {
 #[derive(Debug)]
 struct Tickets {
     /// A ticket from before the question was asked must not answer it, so each list of authorities has its own.
+    /// For the same reason each list of revoked certificates has them.
     whose: [u8; 32],
+    /// When the first of these lists ends. From then on everybody is checked anew.
+    until: Option<SystemTime>,
 }
 
 impl ProducesTickets for Tickets {
@@ -151,25 +155,31 @@ impl ProducesTickets for Tickets {
     }
 
     fn decrypt(&self, ticket: &[u8]) -> Option<Vec<u8>> {
+        if self.until.is_some_and(|until| SystemTime::now() >= until) {
+            return None;
+        }
         with_keys(|keys| keys.open(&self.whose, ticket)).flatten()
     }
 }
 
 /// None if the system has no random numbers.
-pub(crate) fn ticketer(clients: &Clients) -> Option<impl ProducesTickets + use<>> {
+pub(crate) fn ticketer(rules: &Rules) -> Option<impl ProducesTickets + use<>> {
     ticket_seed()?;
-    let (kind, roots) = match clients {
+    let (kind, roots) = match &rules.clients {
         Clients::NotAsked => (0, &[][..]),
         Clients::Optional(roots) => (1, &roots[..]),
         Clients::Required(roots) => (2, &roots[..]),
     };
     let mut all = digest::Context::new(&digest::SHA256);
     all.update(&[kind]);
-    for root in roots {
-        all.update(&(root.len() as u64).to_le_bytes());
-        all.update(root);
+    let lists = rules.revoked.iter();
+    for part in roots.iter().map(|root| &root[..]).chain(lists.clone().map(|list| &list[..])) {
+        all.update(&(part.len() as u64).to_le_bytes());
+        all.update(part);
     }
-    Some(Tickets { whose: all.finish().as_ref().try_into().ok()? })
+    let end = lists.filter_map(|list| issuer_and_end(list)?.1).min();
+    let until = end.map(|end| UNIX_EPOCH + Duration::from_secs(end));
+    Some(Tickets { whose: all.finish().as_ref().try_into().ok()?, until })
 }
 
 #[cfg(test)]
@@ -177,6 +187,14 @@ mod tests {
     use super::*;
 
     const FIRST: Seed = Seed { time: 300, secret: [7; 32] };
+
+    #[test]
+    fn a_ticket_ends_with_the_list_of_revoked_certificates() {
+        let tickets = |until| Tickets { whose: [1; 32], until: Some(until) };
+        let ticket = tickets(UNIX_EPOCH).encrypt(b"who").unwrap();
+        assert_eq!(tickets(SystemTime::now() + Duration::from_secs(99)).decrypt(&ticket).as_deref(), Some(&b"who"[..]));
+        assert_eq!(tickets(SystemTime::now()).decrypt(&ticket), None);
+    }
 
     #[test]
     fn a_ticket_is_good_for_two_times() {

@@ -23,7 +23,7 @@ const NAMES: [&str; 3] = ["site.test", "other.test", "visitor"];
 pub struct Authority {
     pub root: String,
     /// Those that sign for it, with their key.
-    middle: (String, String),
+    pub middle: (String, String),
     /// A chain and a key for each name.
     pub signed: Vec<(String, String)>,
 }
@@ -119,6 +119,24 @@ pub fn signed_for(names: &[&str], from: i64, until: i64) -> (String, String) {
     let times = format!("-startdate {} -enddate {}", time(from), time(until));
     desk.openssl(&format!("ca -config conf -batch -notext -in {name}.csr -extfile names {times} -out {name}"));
     (desk.read(name) + chain, desk.read(&format!("{name}.key")))
+}
+
+/// The list of revoked certificates of the authority in the middle. The one of `client` can be on it.
+pub fn list_of_revoked(has_client: bool) -> String {
+    let desk = Desk::new();
+    let ((chain, key), (visitor, _)) = (&authority().middle, &authority().signed[2]);
+    let settings =
+        "[ca]\ndefault_ca=own\n[own]\ndatabase=index\ncertificate=middle\nprivate_key=middle.key\ncrlnumber=number\ndefault_md=sha256\n";
+    for (file, text) in
+        [("middle", &**chain), ("middle.key", key), ("visitor", visitor), ("conf", settings), ("index", ""), ("number", "01\n")]
+    {
+        fs::write(desk.0.join(file), text).unwrap();
+    }
+    if has_client {
+        desk.openssl("ca -config conf -revoke visitor");
+    }
+    desk.openssl("ca -config conf -gencrl -crldays 30 -out list");
+    desk.read("list")
 }
 
 /// A client that trusts our authority. It can have a certificate of its own.

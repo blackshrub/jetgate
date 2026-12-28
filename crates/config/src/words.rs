@@ -335,7 +335,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "client-certificates",
         Site,
-        "client-certificates /etc/ssl/ca.pem\nclient-certificates /etc/ssl/ca.pem optional",
+        "client-certificates /etc/ssl/ca.pem\nclient-certificates /etc/ssl/ca.pem optional\n\
+         client-certificates /etc/ssl/ca.pem revoked /etc/ssl/revoked.pem",
         "Lets in only those with a certificate from this authority.",
     ),
     ("match", Site, "match like nginx", "Chooses among the blocks as nginx does."),
