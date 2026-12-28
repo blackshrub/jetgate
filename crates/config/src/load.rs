@@ -1913,6 +1913,7 @@ impl Loader {
         let mut answer = None;
         let (mut blocks, mut php) = (Vec::new(), None);
         let (mut said_access, mut said_try, mut has_files, mut asked) = (false, false, None, None);
+        let mut conditions = Vec::new();
         for line in lines {
             if let Some((heads, inner)) = self.heads(line) {
                 blocks.extend(heads.into_iter().map(|head| (head, line.clone(), inner.clone())));
@@ -1937,6 +1938,12 @@ impl Loader {
                 continue;
             }
             if self.second(line, &mut own, head) || self.setting(line, &mut own.settings) || self.problems.len() > problems {
+                continue;
+            }
+            if line.name() == "if" {
+                // What stands behind it holds in its block as well, so it is read last. Its place is kept.
+                conditions.push((own.steps.len(), line));
+                own.steps.push(Step::Break);
                 continue;
             }
             if let Some(step) = self.step(line, &own, title, draft) {
@@ -1984,6 +1991,17 @@ impl Loader {
                 own.settings.tries = None;
             }
             own.answer = answer;
+        }
+        // Without one that has a mistake, which is a problem already.
+        let mut lost = 0;
+        for (at, line) in conditions {
+            match self.step(line, &own, title, draft) {
+                Some(step) => own.steps[at - lost] = step,
+                None => {
+                    own.steps.remove(at - lost);
+                    lost += 1;
+                }
+            }
         }
         let title = title.words.iter().take_while(|word| word.text != "{").map(|word| &*word.text).collect::<Vec<_>>().join(" ");
         let mut settings = own.settings.clone();

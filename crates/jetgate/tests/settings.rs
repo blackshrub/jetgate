@@ -986,6 +986,42 @@ fn an_application_that_is_made_of_itself_does_no_harm() {
     assert!(answer.starts_with("HTTP/1.1 50"), "{answer}");
 }
 
+/// A block with a condition has everything that stands around it, also behind it, and who answers there.
+#[test]
+fn a_condition_takes_nothing_away() {
+    let application = Application::start();
+    let to = application.address;
+    let files = [("www/index.html", "home")];
+    let nginx = format!(
+        "events {{}}\nhttp {{ server {{\nlisten 127.0.0.1:0;\nroot www;\n\
+         location / {{ if ($arg_a) {{ add_header X-If 1; }} }}\n\
+         location /before {{ if ($arg_a) {{ add_header X-If 1; }} proxy_pass http://{to}/first; proxy_set_header X-App 1; }}\n\
+         location /behind {{ proxy_pass http://{to}/second; if ($arg_a) {{ add_header X-If 1; }} add_header X-Out 1; }}\n\
+         location /time {{ if ($arg_a) {{ set $x 1; expires 1h; }} proxy_pass http://{to}; }}\n}} }}"
+    );
+    let server = Server::with(&nginx, &files);
+    let head = |target: &str| ask(&server, target, "").to_ascii_lowercase();
+    has(&head("/index.html?a=1"), &["http/1.1 200 ", "\r\nx-if: 1\r\n", "\r\n\r\nhome"]);
+    has(&head("/before?a=1"), &["http/1.1 200 ", "\r\nx-if: 1\r\n"]);
+    assert!(application.seen.lock().unwrap().iter().any(|head| head.starts_with("GET /first?a=1 ") && head.contains("\r\nX-App: 1\r\n")));
+    // As in nginx, one line for a header takes the place of all those around it.
+    let behind = head("/behind?a=1");
+    has(&behind, &["http/1.1 200 ", "\r\nx-if: 1\r\n"]);
+    assert!(application.saw("GET /second?a=1 ") && !behind.contains("x-out"));
+    assert!(head("/behind").contains("\r\nx-out: 1\r\n"));
+    has(&head("/time?a=1"), &["http/1.1 200 ", "\r\ncache-control: max-age=3600\r\n"]);
+
+    let lines = format!(
+        "if {{query.a}} {{ header X-If 1 }}\napp {to}\nheader X-Late 1\n\
+         /to/* {{\nif {{query.a}} {{ header X-In 1 }}\napp {to}/third\nheader X-Block 1\n}}"
+    );
+    let server = Server::answering(&lines, None);
+    let head = |target: &str| ask(&server, target, "").to_ascii_lowercase();
+    has(&head("/any?a=1"), &["http/1.1 200 ", "\r\nx-if: 1\r\n", "\r\nx-late: 1\r\n"]);
+    has(&head("/to/x?a=1"), &["http/1.1 200 ", "\r\nx-in: 1\r\n", "\r\nx-block: 1\r\n", "\r\nx-late: 1\r\n"]);
+    assert!(application.saw("GET /third"));
+}
+
 #[test]
 fn what_a_pattern_has_found_can_be_filled_in() {
     let server = Server::with(
