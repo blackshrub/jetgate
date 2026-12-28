@@ -331,10 +331,34 @@ fn is_same(one: &[Arc<[u8]>], other: &[Arc<[u8]>]) -> bool {
 }
 
 /// Puts small pieces together, so that nobody has to send many of them.
-fn tidy(pieces: Vec<Arc<[u8]>>, length: u64) -> Box<[Arc<[u8]>]> {
-    if pieces.len() < 2 || length / pieces.len() as u64 >= SMALL {
+fn tidy(mut pieces: Vec<Arc<[u8]>>, length: u64) -> Box<[Arc<[u8]>]> {
+    if pieces.len() < 2 {
         return pieces.into();
     }
-    let whole = pieces.concat();
-    whole.chunks(LARGE).map(Into::into).collect()
+    if length / pieces.len() as u64 >= SMALL {
+        // The first one is small when it was wanted at once. What is small does not wait for its turn among the files of a page.
+        if (pieces[0].len() as u64) < SMALL {
+            let both = [&*pieces[0], &*pieces[1]].concat();
+            pieces.splice(..2, [both.into()]);
+        }
+        return pieces.into();
+    }
+    // Each small one goes as soon as it is copied, unless somebody still sends it.
+    let (mut large, mut held) = (Vec::new(), Vec::with_capacity(LARGE.min(length as usize)));
+    for piece in pieces {
+        let mut left = &piece[..];
+        while !left.is_empty() {
+            let (head, rest) = left.split_at(left.len().min(LARGE - held.len()));
+            held.extend_from_slice(head);
+            left = rest;
+            if held.len() == LARGE {
+                large.push(held[..].into());
+                held.clear();
+            }
+        }
+    }
+    if !held.is_empty() {
+        large.push(held[..].into());
+    }
+    large.into()
 }

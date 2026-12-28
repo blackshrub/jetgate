@@ -5,7 +5,7 @@ use super::{Rest, Source, cached, is_events};
 use crate::{
     buffers::Kind,
     http,
-    part::{Part, Pieces},
+    part::{Part, Pieces, Text},
     runtime::{Bell, give_way, here},
     spool::{self, LOOK, Spool, Weight},
 };
@@ -20,6 +20,10 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+
+/// The store gets pieces of this size, and a page that is longer comes in the largest buffers there are. A piece and a buffer cost
+/// about the same, however much is in them.
+const LARGE: usize = 256 * 1024;
 
 /// How much waits for one visitor, and where.
 pub struct Room {
@@ -244,7 +248,6 @@ impl Drop for Taker {
 
 /// Has another task take the rest of an answer as fast as it comes, for the store and for the visitor.
 pub fn begin(source: Source, fill: Option<Fill>, room: Room, finishes: bool) -> Taker {
-    source.link.kind.set(Kind::Long);
     let queue = Queue::new(room);
     here().spawn(read(source, fill, queue.clone(), finishes));
     Taker(queue)
@@ -276,9 +279,25 @@ pub fn wanted(settings: &Settings, r: &http::Response) -> u64 {
     }
 }
 
+/// Gives the store what has gathered, as one piece, and the visitor the same.
+async fn pass_on(gathered: &mut Vec<u8>, fill: &mut Option<Fill>, queue: &Queue) {
+    if gathered.is_empty() {
+        return;
+    }
+    // If the page is not kept any more, only this visitor still wants it.
+    let part = cached::piece(fill, gathered).unwrap_or_else(|| Text::from(mem::take(gathered)).into());
+    gathered.clear();
+    queue.put(part).await;
+}
+
 async fn read(mut source: Source, mut fill: Option<Fill>, queue: Rc<Queue>, finishes: bool) {
-    let mut left = None;
+    source.link.kind.set(Kind::Long);
+    let (mut left, mut came, mut gathered) = (None, 0, Vec::new());
     let result = loop {
+        let is_long = came > LARGE || matches!(source.rest, Rest::Left(left) if left > LARGE as u64);
+        if is_long && fill.is_some() && source.link.kind.get() != Kind::Wide && here().make_buffers(Kind::Wide).is_ok() {
+            source.link.kind.set(Kind::Wide);
+        }
         if fill.is_none() && !queue.takes_more(&source.rest) {
             // It is not kept, so the visitor says how fast it goes.
             here().unlimited();
@@ -292,22 +311,44 @@ async fn read(mut source: Source, mut fill: Option<Fill>, queue: Rc<Queue>, fini
                 return;
             }
         }
-        match source.next().await {
-            Ok((part, is_last)) => {
-                let part = cached::add(&mut fill, part);
+        // The first part goes on at once, so that the visitor sees the beginning as early as before.
+        let ready = if gathered.is_empty() || gathered.len() == came { None } else { source.soon(true).await };
+        let next = match ready {
+            Some(next) => next,
+            None => {
+                // Others may send the page while it comes in, so nothing waits here once the application pauses.
+                pass_on(&mut gathered, &mut fill, &queue).await;
+                source.next().await
+            }
+        };
+        match next {
+            Ok((mut part, is_last)) => {
+                came += part.len();
+                while fill.is_some() && !part.is_empty() {
+                    let count = part.len().min(LARGE - gathered.len());
+                    gathered.extend_from_slice(&part[..count]);
+                    part.skip(count);
+                    if gathered.len() == LARGE {
+                        pass_on(&mut gathered, &mut fill, &queue).await;
+                    }
+                }
                 if !is_last {
                     queue.put(part).await;
                     continue;
                 }
                 // The application is free before the visitor has all of it.
                 source.give_back();
+                pass_on(&mut gathered, &mut fill, &queue).await;
                 queue.put(part).await;
                 if let Some(fill) = fill.take() {
                     fill.commit(here().time());
                 }
                 break Ok(());
             }
-            Err(e) => break Err(e),
+            Err(e) => {
+                pass_on(&mut gathered, &mut fill, &queue).await;
+                break Err(e);
+            }
         }
     };
     // Whoever waits for the page tries again before this visitor learns that it has broken off.

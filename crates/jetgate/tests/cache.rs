@@ -159,6 +159,53 @@ fn those_who_wait_get_a_page_while_it_comes() {
 }
 
 #[test]
+fn nothing_is_held_back_while_the_application_pauses() {
+    // The store takes larger pieces than the application sends, and this is not a whole number of them.
+    const BEFORE: usize = 1_500_000;
+    for has_ring in [true, false] {
+        let (more, next) = mpsc::channel::<()>();
+        let next = Mutex::new(next);
+        let all = body(3_000_000);
+        let origin = Origin::new({
+            let all = all.clone();
+            move |_, _, stream| {
+                let _ = stream.write_all(format!("HTTP/1.1 200 Fine\r\n{LONG}Content-Length: {}\r\n\r\n", all.len()).as_bytes());
+                all[..BEFORE].chunks(7000).for_each(|piece| _ = stream.write_all(piece));
+                next.lock().unwrap().recv().unwrap();
+                all[BEFORE..].chunks(7000).for_each(|piece| _ = stream.write_all(piece));
+            }
+        });
+        let server = server(&origin, "", has_ring);
+        let begin = || {
+            let mut visitor = server.connect();
+            visitor.write_all(request("/large", "Connection: close\r\n").as_bytes()).unwrap();
+            let (mut answer, mut byte) = (Vec::new(), [0]);
+            while !answer.ends_with(b"\r\n\r\n") {
+                visitor.read_exact(&mut byte).unwrap();
+                answer.push(byte[0]);
+            }
+            let head = answer.len();
+            answer.resize(head + BEFORE, 0);
+            visitor.read_exact(&mut answer[head..]).unwrap();
+            (visitor, answer)
+        };
+        // Both have all that came before the pause, and the application goes on only then.
+        let visitors = [begin(), begin()];
+        more.send(()).unwrap();
+        let mut answers = visitors.map(|(mut visitor, mut answer)| {
+            visitor.read_to_end(&mut answer).unwrap();
+            answer
+        });
+        let third = server.send(&request("/large", "Connection: close\r\n"));
+        for (answer, wanted) in answers.iter_mut().chain([&mut { third }]).zip(["MISS", "HIT", "HIT"]) {
+            assert_eq!(parts(answer), (200, all.clone()));
+            assert_eq!(how(&String::from_utf8_lossy(&answer[..500])), wanted);
+        }
+        assert_eq!(origin.count("/large"), 1);
+    }
+}
+
+#[test]
 fn an_answer_that_breaks_off_is_not_kept() {
     let origin = Origin::new(|head, count, stream| {
         if count > 0 {

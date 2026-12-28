@@ -494,13 +494,18 @@ pub fn keep(mut fill: Fill, body: &[u8]) {
 
 /// Adds a part to the page that is kept. Returns it in a form that does not hold on to a buffer of the kernel.
 pub fn add(fill: &mut Option<Fill>, part: Part) -> Part {
-    let Some(page) = fill.as_mut().filter(|_| !part.is_empty()) else { return part };
-    let (bytes, length) = (Arc::<[u8]>::from(&*part), part.len());
-    if !page.piece(bytes.clone(), here().time()) {
+    if part.is_empty() { part } else { piece(fill, &part).unwrap_or(part) }
+}
+
+/// Adds a piece to the page that is kept, and returns the same piece for the visitor. None: the page is not kept any more.
+pub fn piece(fill: &mut Option<Fill>, bytes: &[u8]) -> Option<Part> {
+    let page = fill.as_mut()?;
+    let piece = Arc::<[u8]>::from(bytes);
+    if !page.piece(piece.clone(), here().time()) {
         *fill = None;
-        return part;
+        return None;
     }
-    Part::shared(Rc::new(bytes), 0, length)
+    Some(Part::shared(Rc::new(piece), 0, bytes.len()))
 }
 
 /// Fetches a page again while visitors still get the old one, or one part of it.
