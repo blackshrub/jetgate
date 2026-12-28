@@ -11,6 +11,8 @@ use std::{
 const SHARDS: usize = 64;
 /// More than this many keys in a shard are looked through for old ones.
 const MANY: usize = 2048;
+/// No more than this many stay after that, which makes half a million for a counter.
+const MOST: usize = 8192;
 /// Whoever had many bad ends at once pays for all of them, but not longer than this many seconds.
 const LONGEST: u64 = 3600;
 /// This bit of [`Seen::fresh`] says that the key is on the list of its shard.
@@ -98,10 +100,24 @@ impl Counter {
     /// Forgets old keys if there are many. One on the list stays until the other servers have heard of it. One with less than that is not
     /// worth a message once it is forgiven, and would stay for ever.
     fn tidy(&self, shard: &mut Shard, now: u64) {
-        if shard.seen.len() > shard.many {
-            shard.seen.retain(|_, seen| seen.open > 0 || seen.fresh >= LISTED || seen.count > self.forgiven(seen, now));
-            shard.many = (shard.seen.len() * 2).max(MANY);
+        if shard.seen.len() <= shard.many {
+            return;
         }
+        let mut least = 0;
+        loop {
+            let mut held = 0;
+            shard.seen.retain(|_, seen| {
+                let is_held = seen.open > 0 || seen.fresh >= LISTED;
+                held += usize::from(is_held);
+                is_held || seen.count.saturating_sub(self.forgiven(seen, now)) > least
+            });
+            if shard.seen.len() <= MOST.max(held * 2) {
+                break;
+            }
+            // Somebody may be inventing keys. Those that have done the least go first, so nobody is rid of a long record that way.
+            least = least.saturating_mul(2).max(1000);
+        }
+        shard.many = (shard.seen.len() * 2).max(MANY);
     }
 
     /// So many more count that came at this time.
@@ -286,6 +302,20 @@ mod tests {
         counter.drain(&mut told);
         assert_eq!(told.len(), 200_000);
         assert_eq!(size_of::<Seen>(), 24, "there may be millions of them");
+    }
+
+    #[test]
+    fn invented_keys_take_only_so_much_memory() {
+        // One in a minute, so that nothing is forgiven while they come.
+        let counter = Counter::new(17);
+        let known = || counter.request(b"known", 4, 0, 0);
+        assert_eq!([(); 6].map(|()| known()).last(), Some(&Verdict::Refuse));
+        for n in 0..2_000_000u32 {
+            assert_eq!(counter.request(&n.to_le_bytes(), 4, 0, 0), Verdict::Pass);
+        }
+        let kept: usize = counter.shards.iter().map(|shard| shard.lock().unwrap().seen.len()).sum();
+        assert!(kept <= SHARDS * MOST * 2, "{kept}");
+        assert_eq!(known(), Verdict::Refuse, "they do not push out what somebody has done");
     }
 
     fn secret(key: &str, own: u32) -> Secret {

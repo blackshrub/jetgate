@@ -422,6 +422,9 @@ example.com {
 - **Status code:** `limit-status 503` replaces the status 429.
 - **IPv6:** a connection receives a whole network of addresses, and a client could send each request from another one. All addresses of a
   network with 64 bits therefore count as one client. `per {client}` counts each address separately.
+- **Invented values:** a client can send another API key with each request, or none. Next to `per {header.x-api-key}`, therefore add a
+  second line `per client`. The memory of a limit is restricted to about one million values. When more are in use, those with the fewest
+  requests are removed first, so a client cannot clear its own count in this way.
 - **Scope:** all workers share the counters, and a reload keeps them. In an [Act-as-One Cluster](cluster.md), all servers share them.
 
 ## Brute-force protection
