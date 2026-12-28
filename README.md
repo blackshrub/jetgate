@@ -1,7 +1,7 @@
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
-  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 88,197 requests per second on two processor cores, the highest rate of 15 web servers. 12 times the throughput of the second fastest with the firewall on. No request lost during upgrades. Free, with the functions that others sell.">
+  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 88,197 requests per second on two processor cores with the firewall off, the highest rate of 15 web servers. 12 times the throughput of the second fastest with the firewall on. No request lost during upgrades. Free, with the functions that others sell.">
 </picture>
 </p>
 
@@ -19,7 +19,7 @@ audit yet ([details](#project-status)).
 
 | Technology | What it does | Active |
 | --- | --- | --- |
-| [**Full-Speed Firewall**](docs/firewall.md) | The OWASP Core Rule Set at 12 times the throughput of the second fastest server | From the start |
+| [**Always-On Firewall**](docs/firewall.md) | The OWASP Core Rule Set from the first request on, at 12 times the throughput of the second fastest server | From the start |
 | [**Zero-Loss Upgrades**](docs/running.md) | New versions and configurations take over while requests run, and none is lost | From the start |
 | [**One-Pass Engine**](docs/applications.md) | Five functions work on one request that is read only once | From the start |
 | [**Predictive Loading**](docs/order.md) | The browser fetches the files of a page before the page has arrived | From the start |
@@ -66,7 +66,7 @@ five work on one request that is read only once. A single parser also leaves no 
 about where a request ends, and attackers use this to bring a second one past the firewall
 ([request smuggling](https://portswigger.net/web-security/request-smuggling)).
 
-## The Full-Speed Firewall rejects attacks before they reach the application
+## The Always-On Firewall rejects attacks before they reach the application
 
 <p>
 <picture>
