@@ -4,7 +4,7 @@ use crate::{
     clock,
     doors::{Door, Ear, Ways},
     faults, http1, http2, http3,
-    known::Visitor,
+    known::{Reserved, Visitor},
     mail::Mailbox,
     net,
     numbers::Handshakes,
@@ -429,7 +429,17 @@ impl Worker {
     fn visitor(&self, door: usize, peer: SocketAddr, server: SocketAddr, secure: Option<Box<Secure>>) -> Visitor {
         self.visitors.set(self.visitors.get() + 1);
         let number = self.visitors.get() * self.shared.loads.len() as u64 + self.number as u64;
-        Visitor { peer, server, told: None, door, number, requests: Cell::new(0), secure, told_quic: Cell::new(usize::MAX) }
+        Visitor {
+            peer,
+            server,
+            told: None,
+            door: door as u32,
+            number,
+            requests: Cell::new(0),
+            secure,
+            told_quic: Cell::new(u32::MAX),
+            seat: Reserved::default(),
+        }
     }
 
     /// Has the datagrams of a door looked after.

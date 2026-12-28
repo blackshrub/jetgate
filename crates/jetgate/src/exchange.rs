@@ -47,6 +47,7 @@ use std::{
 
 mod ahead;
 mod beside;
+mod bound;
 mod cached;
 mod charset;
 mod cookies;
@@ -1013,10 +1014,9 @@ fn add_lines(known: &mut Known, status: u16, is_own: bool, head: &mut Vec<u8>) {
 /// first time. Until then Chrome does not know that it may ask for everything at once, and holds back all scripts and pictures but six.
 fn offer_quic(known: &Known, head: &mut Vec<u8>) {
     let (visitor, site) = (known.visitor, known.site.area.number);
-    if visitor.told_quic.get() == site {
+    if visitor.told_quic.replace(site as u32) == site as u32 {
         return;
     }
-    visitor.told_quic.set(site);
     let live = &known.setup.live;
     let door = live.door(visitor).filter(|door| door.has_quic);
     let is_served = door.and_then(|door| live.ports.at(door.listener)).is_some_and(|port| port.serves_with_quic(site));
@@ -1125,6 +1125,8 @@ fn fault_of_client(error: io::Error) -> io::Result<u16> {
 
 /// An answer of an application, once its head is read and judged.
 struct Answer {
+    /// Whether it offers to sign in the connection, and nothing else.
+    offer: Option<bool>,
     /// So many bytes in a second, if the application has said so. Zero: no limit.
     speed: Option<u64>,
     sender: Sender,
@@ -1312,6 +1314,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
             let speed = r.header(b"x-accel-limit-rate").and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
             let (used, body, reusable, learner) = (r.head_len, r.body, r.reusable, Learner::new(&plan.known, &r));
             Read::Answer(Answer {
+                offer: bound::offer(&r).filter(|_| app.fcgi().is_none()),
                 sender,
                 speed,
                 used,
@@ -1654,7 +1657,18 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     };
     let is_repeatable = whole && (plan.known.is_safe() || retry.unsafe_too);
     let key = group.key().map_or(Vec::new(), |text| plan.known.filled(text));
-    let most = if retry.tries == 0 { group.members().len() } else { retry.tries as usize };
+    // An application that signs in connections has to find the visitor on the one that it knows.
+    let seat = plan.known.seat().filter(|_| matches!(client, Client::One(_)));
+    let bound = seat.as_ref().and_then(|seat| seat.place_in(&group));
+    let signs_in = app.fcgi().is_none() && bound::signs_in(&plan.known);
+    let most = if signs_in && bound.is_some() {
+        // Nobody else knows the first half of it.
+        1
+    } else if retry.tries == 0 {
+        group.members().len()
+    } else {
+        retry.tries as usize
+    };
     let started = here().now();
     let own = group.own(&plan.known);
     let (mut tried, mut tries, mut status) = (0, 0, 502);
@@ -1662,9 +1676,9 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     loop {
         let is_again = again.is_some();
         // From here on it counts as busy, so that nobody ends it.
-        let mut chosen = again.take().map_or_else(|| group.choose(&key, tried, own), Ok);
+        let mut chosen = again.take().map_or_else(|| group.choose(&key, tried, bound.or(own)), Ok);
         if matches!(chosen, Err(Refused::Full)) && group.has_queue() {
-            chosen = Reused::new(group.wait(&key, tried, own)).await;
+            chosen = Reused::new(group.wait(&key, tried, bound.or(own))).await;
         }
         let (number, busy) = match chosen {
             Ok(chosen) => chosen,
@@ -1683,7 +1697,8 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         plan.known.place = group.cookie(&plan.known, own, number, tried);
         let since = (plan.known.setup.counts() || member.is_timed()).then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
-        let used = if is_again { None } else { member.used(&contact) };
+        let used =
+            if is_again { None } else { seat.as_ref().and_then(|seat| seat.take(member, &contact)).or_else(|| member.used(&contact)) };
         let is_fresh = used.is_none();
         let link = match used {
             Some(link) => Ok(link),
@@ -1698,6 +1713,9 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                 plan.known.reply.connected = here().now() - started;
                 here().limit(times.app_send);
                 plan.is_sent = whole;
+                if signs_in {
+                    bound::reserve(client, &plan.known, &link);
+                }
                 link.start_to_send(request, false);
                 let has_others = is_repeatable && tries + 1 < most && group.has_more(now_tried);
                 let wait = app.fcgi().filter(|fcgi| fcgi.keeps && is_fresh && !is_memcached).map(|_| member.wait());
@@ -1715,6 +1733,13 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     Asked::Answer(answer, part) => {
                         member.health.has_answered();
                         plan.known.reply.head = here().now() - started;
+                        if let Some(is_all) = answer.offer {
+                            bound::reserve(client, &plan.known, &link);
+                            // Where many requests share a connection, nobody can sign in like that.
+                            if is_all && matches!(client, Client::Many(many) if many.send_back()) {
+                                return Ok(None);
+                            }
+                        }
                         let result = deliver(client, plan, app, busy, link, answer, part).await;
                         let ended = plan.known.reply.ended.take().unwrap_or_else(|| here().now());
                         plan.known.reply.whole = ended - started;

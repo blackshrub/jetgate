@@ -461,6 +461,15 @@ address of jetgate.
 If a load balancer in front sends the PROXY protocol to jetgate, see [Client addresses behind a load balancer or
 CDN](behind.md#proxy-protocol).
 
+## Windows authentication
+
+NTLM, and often Negotiate, sign in a connection and not a single request. jetgate recognizes applications that work this way, such as IIS,
+without a line in the configuration, and reserves one connection to the application for each client connection that signs in. No other
+client receives it, it ends together with the connection of the client, and the cache stores no response that comes over it.
+
+The sign-in requires HTTP/1.1. A browser that asks over HTTP/2 is told to repeat the request over HTTP/1.1. Over HTTP/3 the sign-in is not
+possible, so such a site needs the line `http3 off`.
+
 ## gRPC
 
 An application with `grpc://` receives gRPC calls over HTTP/2, one with `grpcs://` over HTTP/2 and TLS. Calls and web pages can share a host
@@ -643,6 +652,8 @@ Without `proxy_ssl_verify on`, an application with `https://` may present any ce
 
 `grpc_pass` is translated to an `app` line with [`grpc://`](#grpc), and the related directives such as `grpc_set_header` and
 `grpc_read_timeout` are supported. As in nginx, `client_max_body_size` limits a call to 1 MB unless the configuration sets another value.
+
+`ntlm` is accepted and not needed: [Windows authentication](#windows-authentication) works without it.
 
 `health_check` and `match` of NGINX Plus are supported, also with `type=grpc`. A health check evaluates the status code and not the body of
 the response. `jetgate check` reports the lines that require more.

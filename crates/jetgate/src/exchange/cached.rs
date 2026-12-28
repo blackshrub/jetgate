@@ -1,7 +1,7 @@
 //! Answers that are kept for the next ones who ask for the same.
 use super::{
-    Changes, Client, Plan, Read, Sender, Shape, codings_for, conclude, forward, hints, is_replaced, prepare_as, send_smaller, tell_forms,
-    write_path,
+    Changes, Client, Plan, Read, Sender, Shape, bound, codings_for, conclude, forward, hints, is_replaced, prepare_as, send_smaller,
+    tell_forms, write_path,
 };
 use crate::{
     http::{self, Body, Head, write_field},
@@ -84,7 +84,7 @@ pub enum Way {
 pub fn store_for<'s>(plan: &Plan<'s>) -> Option<&'s (usize, Arc<Settings>)> {
     let known = &plan.known;
     let is_meant = (known.gets || plan.body == Body::NONE) && plan.upgrade.is_none() && matches!(known.method(), b"GET" | b"HEAD");
-    known.setup.ready(known.area).cache.as_ref().filter(|_| is_meant && !lacks_claim(known))
+    known.setup.ready(known.area).cache.as_ref().filter(|_| is_meant && !lacks_claim(known) && !bound::is_personal(known))
 }
 
 /// Whether the key names a claim that this visitor does not have. Everybody without it would get the page of the first of them.
@@ -457,7 +457,7 @@ pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[
         return fill.refresh(lines, now).map(|page| Read::Stop(Next::Stored(page, app), is_whole));
     }
     let known = &plan.known;
-    if known.area.settings.cache.leave_out.iter().any(|text| known.holds(text)) {
+    if bound::offer(r).is_some() || known.area.settings.cache.leave_out.iter().any(|text| known.holds(text)) {
         fill.refuse();
     } else if fill.head(r.status, lines, now) {
         plan.fill = Some(fill);

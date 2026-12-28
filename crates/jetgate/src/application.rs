@@ -29,7 +29,7 @@ use std::{
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     ops::Deref,
     pin::{Pin, pin},
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc, LazyLock, Mutex, PoisonError, RwLock,
         atomic::{AtomicU32, Ordering::Relaxed},
@@ -233,7 +233,43 @@ pub struct Connected {
     socket: Socket,
     from: Option<IpAddr>,
     /// The application knows it as the connection of one visitor.
-    is_for_one: bool,
+    is_for_one: Cell<bool>,
+    /// Where that visitor finds it again.
+    seat: RefCell<Weak<Seat>>,
+}
+
+impl Connected {
+    /// From now on nobody else gets it. Without a seat it ends after the answer.
+    pub fn reserve(&self, seat: Option<&Rc<Seat>>) {
+        self.is_for_one.set(true);
+        self.seat.replace(seat.map_or_else(Weak::new, Rc::downgrade));
+    }
+}
+
+/// Keeps the connection that an application has signed in as a whole, for as long as the visitor's own one is open.
+pub struct Seat {
+    /// A server in front may send the requests of many visitors over one connection.
+    pub visitor: IpAddr,
+    link: RefCell<Option<(Rc<Member>, Connected)>>,
+}
+
+impl Seat {
+    pub fn new(visitor: IpAddr) -> Self {
+        Self { visitor, link: RefCell::new(None) }
+    }
+
+    /// Which server of the group the connection leads to.
+    pub fn place_in(&self, group: &Group) -> Option<usize> {
+        let link = self.link.borrow();
+        let (own, _) = link.as_ref()?;
+        group.members.iter().position(|member| Rc::ptr_eq(member, own))
+    }
+
+    /// The connection, if it leads to this server and is still open.
+    pub fn take(&self, member: &Rc<Member>, contact: &Contact) -> Option<Connected> {
+        let (_, link) = self.link.borrow_mut().take_if(|(own, link)| Rc::ptr_eq(own, member) && member.fits(link, contact))?;
+        (!link.is_disturbed()).then_some(link)
+    }
 }
 
 impl Deref for Connected {
@@ -421,21 +457,23 @@ impl Member {
         if contact.told.is_some() {
             return None;
         }
-        let fits = |link: &Connected| {
-            link.from == contact.from
-                && match &contact.secured {
-                    Some(secured) => link.with_tls(|tls| tls.is_by(&secured.by, secured.name(self))) == Some(true),
-                    None => !link.is_secure(),
-                }
-        };
         let mut idle = self.idle.borrow_mut();
-        while let Some(place) = idle.iter().rposition(|(link, _)| fits(link)) {
+        while let Some(place) = idle.iter().rposition(|(link, _)| self.fits(link, contact)) {
             let (link, _) = idle.remove(place);
             if !link.is_disturbed() {
                 return Some(link);
             }
         }
         None
+    }
+
+    /// Whether the connection was made in the way that is needed now.
+    fn fits(&self, link: &Connected, contact: &Contact) -> bool {
+        link.from == contact.from
+            && match &contact.secured {
+                Some(secured) => link.with_tls(|tls| tls.is_by(&secured.by, secured.name(self))) == Some(true),
+                None => !link.is_secure(),
+            }
     }
 
     /// A new connection, with the handshake of TLS if it is to be encrypted, all within this time.
@@ -468,7 +506,7 @@ impl Member {
                 return Err(no_http2());
             }
         }
-        Ok((Connected { socket, from: contact.from, is_for_one: contact.told.is_some() }, came))
+        Ok((Connected { socket, from: contact.from, is_for_one: Cell::new(contact.told.is_some()), seat: RefCell::default() }, came))
     }
 
     async fn reach(&self, from: Option<IpAddr>) -> io::Result<Socket> {
@@ -495,9 +533,17 @@ impl Member {
 
     /// Keeps a connection for the next request.
     pub fn keep(self: &Rc<Self>, link: Connected) {
+        if link.is_for_one.get() {
+            let seat = link.seat.borrow().upgrade();
+            if let Some(seat) = seat.filter(|_| !link.is_cut() && !self.health.is_paused()) {
+                link.receive_later();
+                seat.link.replace(Some((self.clone(), link)));
+            }
+            return;
+        }
         let is_wanted = self.waiting.get().is_some_and(|waiting| waiting.load(Relaxed) > 0);
         // One that is paused may be about to end, and would wait for them.
-        if is_wanted || link.is_for_one || link.is_cut() || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
+        if is_wanted || link.is_cut() || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
             return;
         }
         // Shows at once if the application closes it.

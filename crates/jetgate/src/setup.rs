@@ -746,7 +746,7 @@ impl Live {
             let find = |fits: &dyn Fn(SocketAddr) -> bool| self.doors.iter().flatten().find(|door| door.address.is_some_and(fits));
             find(&is_same).or_else(|| find(&is_wider))
         };
-        self.door_at(visitor.door).or_else(instead)
+        self.door_at(visitor.door as usize).or_else(instead)
     }
 }
 

@@ -77,6 +77,10 @@ pub trait Carrier {
     fn trailers(&self, number: u128, lines: &[u8]) -> usize;
     /// It will not come back with the rest.
     fn leave(&self, _number: u128) {}
+    /// Ends a stream whose request has to come again over HTTP/1.1. Returns whether the protocol can say that.
+    fn send_back(&self, _number: u128) -> bool {
+        false
+    }
     /// Brings what has come of the request's body, if that has not happened by itself.
     fn fetch(&self, number: u128, stream: &Stream);
     /// Both sides may be silent for hours, so somebody has to find out whether the client is still there. Returns after which time this has to
@@ -336,6 +340,13 @@ impl End for Client {
 }
 
 /// A part of an answer that has not left whole. If it is dropped, nobody waits for the rest.
+impl Client {
+    /// Has the visitor ask again over HTTP/1.1, where a connection carries one request at a time. Returns whether that can be said here.
+    pub fn send_back(&self) -> bool {
+        self.carrier.send_back(self.number)
+    }
+}
+
 struct Unfinished<'a>(&'a Client);
 
 impl Drop for Unfinished<'_> {

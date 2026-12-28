@@ -293,6 +293,12 @@ impl Carrier for Shared {
         http.output().len() - before
     }
 
+    fn send_back(&self, number: u128) -> bool {
+        self.http.borrow_mut().reset(number as u32, Code::Http11Required);
+        self.bell.ring();
+        true
+    }
+
     fn leave(&self, number: u128) {
         let number = number as u32;
         self.crowd.borrow_mut().retain(|(own, _)| *own != number);

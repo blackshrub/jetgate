@@ -1,6 +1,6 @@
 //! What is known about a request, and the texts that are filled in with it.
 use crate::{
-    application::{self, Member},
+    application::{self, Member, Seat},
     clock,
     exchange::fault,
     files::{Entry, What},
@@ -39,13 +39,36 @@ pub struct Visitor {
     pub server: SocketAddr,
     /// What the server in front has said about it, if the door is only for such servers.
     pub told: Option<Box<Told>>,
-    pub door: usize,
+    pub door: u32,
     pub number: u64,
     pub requests: Cell<u64>,
     /// What is known about its encryption.
     pub secure: Option<Box<Secure>>,
     /// The main block of the site whose answers have said last that HTTP/3 is there too.
-    pub told_quic: Cell<usize>,
+    pub told_quic: Cell<u32>,
+    pub seat: Reserved,
+}
+
+/// The connection to an application that has signed in the one of the visitor as a whole. Work that goes on without the visitor has none.
+#[derive(Default)]
+pub struct Reserved(Cell<Option<Rc<Seat>>>);
+
+impl Clone for Reserved {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl Reserved {
+    fn get(&self) -> Option<Rc<Seat>> {
+        let seat = self.0.take();
+        self.0.set(seat.clone());
+        seat
+    }
+
+    pub fn set(&self, seat: Rc<Seat>) {
+        self.0.set(Some(seat));
+    }
 }
 
 impl Visitor {
@@ -678,6 +701,11 @@ impl<'s> Known<'s> {
     pub fn ip(&self, text: &Text) -> Option<IpAddr> {
         let filled = self.filled(text);
         Some(str::from_utf8(&filled).ok()?.parse::<IpAddr>().ok()?.to_canonical())
+    }
+
+    /// Where the visitor finds the connection that an application has signed in.
+    pub fn seat(&self) -> Option<Rc<Seat>> {
+        self.visitor.seat.get().filter(|seat| seat.visitor == self.client.ip())
     }
 
     /// Between whom the connection of the visitor is, for an application that learns it with the PROXY protocol.

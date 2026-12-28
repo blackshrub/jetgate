@@ -106,6 +106,7 @@ pub enum Code {
     Compression = 9,
     Connect = 10,
     EnhanceYourCalm = 11,
+    Http11Required = 13,
 }
 
 impl Code {
