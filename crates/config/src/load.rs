@@ -361,7 +361,7 @@ impl Loader {
         // Settings hold for all sites, wherever they are written.
         let (sites, others): (Vec<_>, Vec<_>) = lines.iter().partition(|line| loader.is_site(line));
         for line in &others {
-            loader.top(line, &mut base);
+            loader.top(line, lines, &mut base);
         }
         close(&mut base.settings.access);
         let around = Around { cases: vec![base], steps: Vec::new(), keeps_parts: loader.parts > 0 };
@@ -431,9 +431,11 @@ impl Loader {
         if line.name() == "login" && (is_sign_in(line) || line.words.iter().skip(2).take(2).any(|word| word.text == "for")) {
             return false;
         }
-        // For a key that is locked, "password" and a file may follow.
+        // For a key that is locked, "password" and a file may follow, and for client certificates "revoked" and a file.
+        let has = |text: &str| line.words.iter().any(|word| word.text == text);
         let may_be_locked = matches!(line.name(), "certificate" | "app-client-certificate");
-        let more = if may_be_locked && line.words.iter().any(|word| word.text == "password") { 2 } else { 0 };
+        let is_longer = may_be_locked && has("password") || line.name() == "client-certificates" && has("revoked");
+        let more = if is_longer { 2 } else { 0 };
         let most = most(line.name(), line.words.get(1).map_or("", |word| &word.text)) + more;
         let Some(word) = most.checked_add(1).and_then(|first| line.words.get(first)) else { return false };
         if line.name() == "login" {
@@ -745,11 +747,48 @@ impl Loader {
     // The server.
 
     fn is_site(&self, line: &Line) -> bool {
-        line.block.is_some()
-            && !matches!(line.name(), "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "uwsgi" | "scgi" | "if" | "else")
+        let is_line = match line.name() {
+            "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "uwsgi" | "scgi" | "if" | "else" => true,
+            "login" => is_sign_in(line),
+            // With nothing between the name and the block it is a site.
+            "php" | "token" | "ask" => line.words.len() > 1,
+            _ => false,
+        };
+        line.block.is_some() && !is_line
     }
 
-    fn top(&mut self, line: &Line, base: &mut Base) {
+    /// Says that a line above the sites belongs into one of them, and shows it there.
+    fn needs_site(&mut self, line: &Line, lines: &[Line], is_answer: bool) {
+        let text = "nobody knows which site this is for";
+        let place = lines.iter().position(|one| std::ptr::eq(one, line)).unwrap_or_default();
+        if line.name() == "else" {
+            // The message about the "if" shows this line too.
+            if place == 0 || !matches!(lines[place - 1].name(), "if" | "else") {
+                let fix =
+                    "Write it into the block of a site, right behind the block of an \"if\": if {method} is POST { ... } else { ... }";
+                self.wrong(line.at(), text, Fix::Do(fix.to_owned()));
+            }
+            return;
+        }
+        let others = lines[place + 1..].iter().take_while(|other| line.name() == "if" && other.name() == "else");
+        let mut inner: Vec<Line> = std::iter::once(line).chain(others).cloned().collect();
+        inner.iter_mut().for_each(|line| line.remarks.clear());
+        if !is_answer {
+            inner.push(Line::new(line.at(), ["files", "/var/www"]));
+        }
+        let fix = if is_answer || self.reads(&line.words, line) {
+            let site = Line { block: Some(inner), ..Line::new(line.at(), ["example.com"]) };
+            let text = crate::tree::write(&[site]);
+            Fix::Line(text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n"))
+        } else if let Some(own) = crate::nginx::in_our_words(line).filter(|own| !own.starts_with('(')) {
+            Fix::Line(format!("example.com {{\n    {}\n    files /var/www\n}}", own.replace('\n', "\n    ")))
+        } else {
+            Fix::Do("Write it into the block of a site: example.com { ... }".to_owned())
+        };
+        self.wrong(line.at(), text, fix);
+    }
+
+    fn top(&mut self, line: &Line, lines: &[Line], base: &mut Base) {
         if self.has_too_many(line) || self.has_lost_block(line, &Line::default()) {
             return;
         }
@@ -822,12 +861,12 @@ impl Loader {
                 self.wrong(line.at(), format!("\"{}\" says something about one site, so it belongs into its block", line.name()), fix);
             }
             _ if self.second(line, base, None) || self.setting(line, &mut base.settings) => {}
-            _ => {
-                if let Some(answer) = self.answer(line, &mut base.settings, None) {
-                    let fix = Fix::Line(format!("example.com {{\n    {}\n}}", as_written(&line.words, false)));
-                    self.wrong(line.at(), "nobody knows which site this is for", fix);
-                    drop(answer);
-                } else if self.problems.last().is_none_or(|problem| problem.at.line != line.at().line) {
+            (name, _) => {
+                let is_answer = self.answer(line, &mut base.settings, None).is_some();
+                let is_told = !is_answer && self.problems.last().is_some_and(|problem| problem.at.line == line.at().line);
+                if is_answer || !is_told && LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Inside) {
+                    self.needs_site(line, lines, is_answer);
+                } else if !is_told {
                     self.unknown(line, LINES.iter().map(|(name, ..)| *name));
                 }
             }
@@ -4652,6 +4691,13 @@ mod tests {
             config.rules[rules].files.iter().map(|file| file.display().to_string()).collect::<Vec<_>>()
         };
         assert_eq!([files("/"), files("/a/x"), files("/a/b/x")], [["/own.conf"], ["/a.conf"], ["/a.conf"]]);
+    }
+
+    #[test]
+    fn a_question_above_the_sites_holds_for_all_of_them() {
+        let config = good("ask 127.0.0.1:9/verify { pass X-Role }\na.example {\n files /var/www\n}\nb.example {\n files /var/www\n}");
+        assert_eq!(config.sites.len(), 2);
+        assert!(config.sites.iter().all(|site| site.area.settings.ask.as_ref().is_some_and(|ask| ask.sets.len() == 1)));
     }
 
     #[test]

@@ -214,7 +214,7 @@ and log formats, also inside of quotation marks. `jetgate values` lists all of t
 | --- | --- |
 | Only outside of sites | `include`, `group`, `map`, `log-format`, `cache-store`, `countries`, `dns`, `workers`, `user`, `cluster`, `messages`, `pid-file`, `temporary-files`, `finish-within` |
 | Only in a site | `listen`, `certificate`, `tls`, `tls-ciphers`, `http3`, `client-certificates`, and `idle` for `tcp://` and `tls://` |
-| In a site or in a block | `files`, `file`, `app`, `php`, `fastcgi`, `redirect`, `respond`, `metrics`, `purge`, `set`, `rewrite`, `if`, `else`, `break` |
+| In a site or in a block | `files`, `file`, `app`, `php`, `fastcgi`, `uwsgi`, `scgi`, `memcached`, `redirect`, `respond`, `metrics`, `purge`, `set`, `rewrite`, `if`, `else`, `break` |
 | Everywhere | All others, for example `header`, `compress` and `log`. Outside of sites they apply to all sites |
 
 jetgate also reads configurations of nginx and Apache: [Switching](switching.md) describes this and the line `match`.

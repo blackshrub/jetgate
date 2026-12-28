@@ -9,65 +9,67 @@ pub enum Place {
     Site,
     /// In a site or in a block for a path. Above the sites it holds for all of them.
     Anywhere,
+    /// In a site or in a block for a path. Above the sites nobody would know which one it is for.
+    Inside,
     /// Only in a site with `tcp://` or `tls://`.
     Stream,
 }
 
-use Place::{Anywhere, Site, Stream, Top};
+use Place::{Anywhere, Inside, Site, Stream, Top};
 
 /// The name of a line, where it may stand, an example, and what it does.
 pub const LINES: &[(&str, Place, &str, &str)] = &[
     // Who answers.
-    ("files", Anywhere, "files /var/www", "Answers with the files of a folder."),
-    ("file", Anywhere, "file /var/www/{1}.png", "Answers with one file."),
+    ("files", Inside, "files /var/www", "Answers with the files of a folder."),
+    ("file", Inside, "file /var/www/{1}.png", "Answers with one file."),
     (
         "app",
-        Anywhere,
+        Inside,
         "app 127.0.0.1:3000\napp 10.0.0.5:8080, 10.0.0.6:8080\napp unix:/run/app.sock\napp https://api.example.com\napp grpc://127.0.0.1:50051",
         "Passes requests on to an application. Several addresses share the work.",
     ),
     (
         "php",
-        Anywhere,
+        Inside,
         "php /run/php/php-fpm.sock\nphp 127.0.0.1:9000, 127.0.0.1:9001\nphp 127.0.0.1:9000 { root /var/www/html; param APP_ENV production }",
         "Runs the PHP scripts of the folder. In a block stands what is not as usual: root, index, split, param, keep.",
     ),
     (
         "fastcgi",
-        Anywhere,
+        Inside,
         "fastcgi 127.0.0.1:9000\nfastcgi 127.0.0.1:9000 { param SCRIPT_FILENAME /app/run.py; keep }",
         "Passes requests on over FastCGI.",
     ),
     (
         "uwsgi",
-        Anywhere,
+        Inside,
         "uwsgi 127.0.0.1:3031\nuwsgi unix:/run/app.sock { param UWSGI_SCHEME https }",
         "Passes requests on over uwsgi, the protocol of uWSGI.",
     ),
-    ("scgi", Anywhere, "scgi 127.0.0.1:4000\nscgi unix:/run/app.sock { param APP_ENV production }", "Passes requests on over SCGI."),
+    ("scgi", Inside, "scgi 127.0.0.1:4000\nscgi unix:/run/app.sock { param APP_ENV production }", "Passes requests on over SCGI."),
     (
         "memcached",
-        Anywhere,
+        Inside,
         "memcached 127.0.0.1:11211 page:{uri}\nmemcached 127.0.0.1:11211 page:{uri} gzip 2",
         "Sends finished pages directly from memcached.",
     ),
     (
         "redirect",
-        Anywhere,
+        Inside,
         "redirect https://example.com{uri}\nredirect 302 /new",
         "Sends visitors to another address, with 301 or the number before it.",
     ),
-    ("respond", Anywhere, "respond 404 \"Nothing here\"\nrespond 204", "Answers with a number, and a text if there is one."),
+    ("respond", Inside, "respond 404 \"Nothing here\"\nrespond 204", "Answers with a number, and a text if there is one."),
     (
         "metrics",
-        Anywhere,
+        Inside,
         "metrics\nmetrics short",
         "Answers with the numbers of the server for Prometheus, or with the few that nginx has. Only this machine may read them, unless \
          \"allow\" or a login says who else.",
     ),
     (
         "purge",
-        Anywhere,
+        Inside,
         "purge default {header.x-key}\npurge default {scheme}://{host}/{1} or 404",
         "Takes the page with this key out of a cache-store, or with * at its end all whose keys begin so.",
     ),
@@ -314,21 +316,21 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Writes a line for every request, or with \"if\" for those that meet a condition.",
     ),
     // Steps.
-    ("set", Anywhere, "set {name} {header.x-name}", "Gives a name to a value."),
-    ("rewrite", Anywhere, "rewrite ^/old/(.*)$ /new/{1}", "Changes the path."),
+    ("set", Inside, "set {name} {header.x-name}", "Gives a name to a value."),
+    ("rewrite", Inside, "rewrite ^/old/(.*)$ /new/{1}", "Changes the path."),
     (
         "if",
-        Anywhere,
+        Inside,
         "if {method} is POST { respond 405 }\nif {host} is a.example.com and {scheme} is http { header X-Old 1 }",
         "Does this only for some requests.",
     ),
     (
         "else",
-        Anywhere,
+        Inside,
         "else { respond 405 }\nelse if {cookie.beta} is 1 { app 127.0.0.1:3001 }",
         "Does this if the condition of the \"if\" before it was not met.",
     ),
-    ("break", Anywhere, "break", "Leaves out the steps that follow."),
+    ("break", Inside, "break", "Leaves out the steps that follow."),
     // A site.
     (
         "listen",
@@ -525,5 +527,53 @@ mod tests {
             assert!(LINES[..at].iter().all(|(other, ..)| other != name), "{name}");
             assert!(example.lines().all(|line| line.split(' ').next() == Some(name)) && about.ends_with('.'), "{name}");
         }
+    }
+
+    /// What is told about this text as a configuration.
+    fn told(text: &str) -> String {
+        let folder = std::env::temp_dir().join(format!("jetgate-places-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("jetgate.conf");
+        std::fs::write(&file, text).unwrap();
+        let told = crate::report::check(&file).report(&file, false);
+        std::fs::remove_dir_all(&folder).unwrap();
+        told
+    }
+
+    #[test]
+    fn every_line_may_stand_where_its_place_says() {
+        let mut wrong = Vec::new();
+        for (name, place, examples, _) in LINES {
+            for example in examples.lines() {
+                let told = told(&format!("{example}\nexample.com {{\n    files /var/www\n}}\n"));
+                let is_refused = told.contains("nobody knows which site") || told.contains("says something about one site");
+                let is_unknown = told.contains("there is no line") || told.contains("is a line of nginx");
+                if is_unknown || is_refused != matches!(place, Inside | Site | Stream) {
+                    wrong.push(format!("{name} has the place {place:?}\n{told}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn the_manual_names_the_same_places() {
+        let manual = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/configuration.md")).unwrap();
+        let named = |place: &str| {
+            let row = manual.lines().find_map(|line| line.strip_prefix(&format!("| {place} | "))).unwrap();
+            let mut names: Vec<&str> = row.split('`').skip(1).step_by(2).filter(|name| !name.contains("://")).collect();
+            names.sort_unstable();
+            names
+        };
+        let placed = |places: &[Place]| {
+            // "match" is for configurations that come from nginx, so another page has it.
+            let lines = LINES.iter().filter(|(name, place, ..)| places.contains(place) && *name != "match");
+            let mut names: Vec<&str> = lines.map(|(name, ..)| *name).collect();
+            names.sort_unstable();
+            names
+        };
+        assert_eq!(named("Only outside of sites"), placed(&[Top]));
+        assert_eq!(named("Only in a site"), placed(&[Site, Stream]));
+        assert_eq!(named("In a site or in a block"), placed(&[Inside]));
     }
 }

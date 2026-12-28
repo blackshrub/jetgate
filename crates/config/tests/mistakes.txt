@@ -357,6 +357,125 @@ jetgate.conf:1:1: nobody knows which site this is for
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a condition above the sites
+# No forms here.
+if {method} is POST { respond 405 }
+else if {method} is PUT { respond 403 }
+else { header X-Read yes }
+example.com { files /var/www }
+---
+jetgate.conf:2:1: nobody knows which site this is for
+  2 | if {method} is POST { respond 405 }
+    | ^^
+  Write this instead:
+    | example.com {
+    |     if {method} is POST {
+    |         respond 405
+    |     } else if {method} is PUT {
+    |         respond 403
+    |     } else {
+    |         header X-Read yes
+    |     }
+    |     files /var/www
+    | }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== an else above the sites
+else { respond 405 }
+example.com { files /var/www }
+---
+jetgate.conf:1:1: nobody knows which site this is for
+  1 | else { respond 405 }
+    | ^^^^
+  Write it into the block of a site, right behind the block of an "if": if {method} is POST { ... } else { ... }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== steps above the sites
+set {shop} blue
+rewrite ^/a /b
+break
+gzip on
+example.com { files /var/www }
+---
+jetgate.conf:1:1: nobody knows which site this is for
+  1 | set {shop} blue
+    | ^^^
+  Write this instead:
+    | example.com {
+    |     set {shop} blue
+    |     files /var/www
+    | }
+  2 more like this: jetgate.conf:2, jetgate.conf:3
+
+jetgate.conf:4:1: "gzip" is a line of nginx. jetgate has other words for it
+  4 | gzip on
+    | ^^^^
+  Write this instead:
+    | (nothing: the server does this by itself)
+
+4 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a condition above the sites in the words of nginx
+if ($request_method = POST) { return 405; }
+example.com { files /var/www }
+---
+jetgate.conf:1:1: nobody knows which site this is for
+  1 | if ($request_method = POST) { return 405; }
+    | ^^
+  Write this instead:
+    | example.com {
+    |     if {method} is POST {
+    |         respond 405
+    |     }
+    |     files /var/www
+    | }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a line with a block above the sites
+php 127.0.0.1:9000 { root /var/www/html }
+example.com { files /var/www }
+---
+jetgate.conf:1:1: nobody knows which site this is for
+  1 | php 127.0.0.1:9000 { root /var/www/html }
+    | ^^^
+  Write this instead:
+    | example.com {
+    |     php 127.0.0.1:9000 {
+    |         root /var/www/html
+    |     }
+    | }
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a question above the sites holds for all of them
+ask 127.0.0.1:9000/verify { pass Remote-User }
+example.com { files /var/www }
+---
+jetgate.conf is valid: 1 site in 1 file.
+
+  example.com  https  files /var/www
+
+Start it with: jetgate jetgate.conf
+
+=== a site with the name of a line
+ask { files /var/www }
+login, login.example.com { app :3000 }
+---
+jetgate.conf is valid: 2 sites in 1 file.
+
+  ask                       http        files /var/www
+  login, login.example.com  https http  app :3000
+
+Start it with: jetgate jetgate.conf
+
 === nginx with a location for everything
 server {
     listen 8080;
