@@ -1,5 +1,5 @@
 //! An application that answers as a test says.
-use super::{body, content};
+use super::{Answer, Server, body, content};
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream},
@@ -88,6 +88,16 @@ impl Notes {
             thread::sleep(Duration::from_millis(5));
         }
     }
+
+    /// Waits until an application has begun to send this, and gets rid of no more of it.
+    pub fn wait_until_stuck(&self, path: &str) {
+        let count = || self.0.lock().unwrap().iter().filter(|line| line.strip_prefix("a part of ") == Some(path)).count();
+        let mut known = 0;
+        while known == 0 || count() != known {
+            known = count();
+            thread::sleep(Duration::from_millis(700));
+        }
+    }
 }
 
 /// An application that works on its answer for a while, and says how somebody has left it alone meanwhile. The second time it answers at
@@ -129,25 +139,87 @@ pub fn hold_little(stream: &TcpStream, option: i32) {
     assert_eq!(result, 0);
 }
 
-/// An application that sends large answers, and says when it is done.
+/// An application that sends large answers, and notes each part that it got rid of, and when it is done.
 pub fn large_answers() -> (Origin, Notes) {
     let notes = Notes::default();
     let all = notes.clone();
     let origin = Origin::new(move |head, _, stream| {
         hold_little(stream, libc::SO_SNDBUF);
         let path = target(head).to_owned();
-        // The kernel may hold most of one, but not of ten.
-        let (body, times) = (body(LARGE), if path.starts_with("/ten") { 10 } else { 1 });
+        // The kernel may hold one, on the way to jetgate and from there, but not two.
+        let times = [("/two", 2), ("/ten", 10)].into_iter().find(|(start, _)| path.starts_with(start)).map_or(1, |(_, times)| times);
+        let body = body(LARGE);
         let more = head.lines().find_map(|line| line.strip_prefix("X-Lines: ")).map(|line| format!("{line}\r\n")).unwrap_or_default();
         let is_chunked = path.contains("chunks");
         let length = if is_chunked { "Transfer-Encoding: chunked".to_owned() } else { format!("Content-Length: {}", times * body.len()) };
         let _ = write!(stream, "HTTP/1.1 200 OK\r\n{more}{length}\r\n\r\n");
         let is_whole = (0..times).flat_map(|_| body.chunks(100_000)).all(|piece| {
             let piece = if is_chunked { [format!("{:x}\r\n", piece.len()).as_bytes(), piece, b"\r\n"].concat() } else { piece.to_vec() };
+            all.add(&format!("a part of {path}"));
             stream.write_all(&piece).is_ok()
         });
         let is_whole = is_whole && (!is_chunked || stream.write_all(b"0\r\n\r\n").is_ok());
         all.add(&format!("{path} {}", if is_whole { "is done" } else { "was cut off" }));
     });
     (origin, notes)
+}
+
+/// Two applications that say their name, and a site whose visitors stay with one of them. `site` is how the block of the site begins.
+pub fn shop(site: &str, files: &[(&str, &str)]) -> ([Origin; 2], Server) {
+    let origins = ["first", "second"].map(|name| Origin::new(move |_, _, stream| reply(stream, 200, "", name.as_bytes())));
+    let [one, two] = origins.each_ref().map(|origin| origin.address);
+    let config = format!("{site}\n rules off\n app shop\n}}\ngroup shop {{\n {one}\n {two}\n sticky shop-server\n}}\n");
+    (origins, Server::with(&config, files))
+}
+
+/// Names and values.
+pub type Fields<'a> = [(&'a str, &'a str)];
+
+/// Checks that a visitor stays with the application that answered first, and gets the cookie once. `ask` sends a request for `/stay` with
+/// these fields on a connection of its own, and `end` is how the line with the cookie ends.
+pub fn check_stays(origins: &[Origin; 2], end: &str, ask: &dyn Fn(&Fields<'_>) -> Answer) {
+    let first = ask(&[]);
+    let (cookie, rest) = first.field("set-cookie").split_once(';').expect("a new visitor gets a cookie");
+    assert_eq!(rest, format!(" Path=/; HttpOnly; SameSite=Lax{end}"));
+    for _ in 0..20 {
+        // Over HTTP/2 and HTTP/3, browsers send each cookie in a field of its own.
+        let answer = ask(&[("cookie", "a=1"), ("cookie", cookie), ("cookie", "b=2")]);
+        assert_eq!((answer.status(), &answer.body, answer.field("set-cookie")), ("200", &first.body, ""));
+    }
+    let mut counts = origins.each_ref().map(|origin| origin.count("/stay"));
+    counts.sort_unstable();
+    assert_eq!(counts, [0, 21]);
+    let seen = origins.each_ref().map(|origin| origin.asked("/stay").concat().to_lowercase()).concat();
+    assert_eq!(seen.matches("cookie: a=1; b=2\r\n").count(), 20, "{seen}");
+    assert!(!seen.contains("shop-server"), "{seen}");
+}
+
+/// An application that speaks something else than HTTP. After `/ends` it is done and only listens, after `/stays` it is silent also when
+/// its visitor is done, and after `/counts` it still has ten things to say then. It notes when it hears that a visitor is done.
+pub fn switcher() -> (Origin, Notes) {
+    let notes = Notes::default();
+    let own = notes.clone();
+    let origin = Origin::new(move |head, _, stream| {
+        let path = target(head);
+        let _ = stream.write_all(b"HTTP/1.1 101 Go\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nHI");
+        if path == "/ends" {
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+        }
+        while matches!(stream.read(&mut [0; 100]), Ok(1..)) {}
+        own.add(path);
+        match path {
+            "/stays" => thread::sleep(Duration::from_secs(6)),
+            "/counts" => (0..10).for_each(|number| {
+                thread::sleep(Duration::from_millis(100));
+                let _ = stream.write_all(number.to_string().as_bytes());
+            }),
+            _ => {}
+        }
+    });
+    (origin, notes)
+}
+
+/// The lines of a site for `switcher`, where a tunnel with only one side left soon ends. After `/ends` it would take an hour.
+pub fn half_closed(origin: &Origin) -> String {
+    format!("app http://{0}\ntimeout half-closed 600ms\n/ends {{ app http://{0}; timeout half-closed 1h }}", origin.address)
 }

@@ -5,9 +5,14 @@ mod common;
 use common::{authority::*, *};
 use rustls::{ClientConnection, StreamOwned, pki_types::ServerName};
 use std::{
+    fs,
     io::{self, ErrorKind, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
-    os::fd::AsRawFd,
+    net::{Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream},
+    os::{
+        fd::AsRawFd,
+        unix::{fs::PermissionsExt, net::UnixListener},
+    },
+    path::Path,
     process,
     sync::{
         Arc,
@@ -41,6 +46,16 @@ fn nobody() -> SocketAddr {
         let port = 61_000 + (process::id() as u16 % 40 * 100 + NEXT.fetch_add(1, Relaxed)) % 4_000;
         if TcpListener::bind(("0.0.0.0", port)).is_ok() {
             return SocketAddr::from(([127, 0, 0, 1], port));
+        }
+    }
+}
+
+/// The same in IPv6, where somebody else may have the port.
+fn nobody_in_ipv6() -> SocketAddr {
+    loop {
+        let address = SocketAddr::from((Ipv6Addr::LOCALHOST, nobody().port()));
+        if TcpListener::bind(address).is_ok() {
+            return address;
         }
     }
 }
@@ -272,7 +287,9 @@ impl Drop for Leaves {
 #[test]
 fn a_check_finds_out_who_is_away_before_a_visitor_does() {
     both(|has_ring| {
-        let (first, second, free) = (Leaves::begin(nobody(), "first "), Leaves::begin(nobody(), "second "), nobody());
+        // At an address of its own, or another test gets the port while it is away.
+        let alone = SocketAddr::from(([127, 0, 0, 4], nobody().port()));
+        let (first, second, free) = (Leaves::begin(alone, "first "), Leaves::begin(nobody(), "second "), nobody());
         let away = first.address;
         let group = format!("group rooms {{\n {away}\n {}\n check every 1s\n}}\n", second.address);
         let front = Server::begin(&format!("{group}tcp://:{} {{\n app rooms\n}}\n", free.port()), &[], has_ring);
@@ -318,6 +335,47 @@ fn the_application_hears_who_the_visitor_is() {
 }
 
 #[test]
+fn visitors_may_come_over_ipv6() {
+    both(|has_ring| {
+        let (say, hear) = mpsc::channel();
+        let back = behind(move |stream| say.send(io::copy(&mut &stream, &mut &stream).map_err(|e| e.kind())).unwrap());
+        let address = nobody_in_ipv6();
+        let lines = format!("listen {address}\n app {back}\n app-proxy v1\n log streams.log");
+        let front = Server::begin(&format!("tcp://:{} {{\n {lines}\n}}\n", address.port()), &[], has_ring);
+        let stream = visit(address);
+        let all = format!("PROXY TCP6 ::1 ::1 {} {}\r\nhello", stream.local_addr().unwrap().port(), address.port());
+        assert_eq!(String::from_utf8(exchange(stream, b"hello").unwrap()).unwrap(), all);
+        // Others who test on this machine may have come to the same port.
+        let mut results = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(10)).ok());
+        assert!(results.any(|result| result == Ok(all.len() as u64)));
+        has(&front.written("streams.log", "end="), &["::1 - - [", &format!("] \"-\" {back} in=5 out={} ", all.len()), " end=visitor\n"]);
+    });
+}
+
+#[test]
+fn an_application_may_have_a_local_socket() {
+    both(|has_ring| {
+        let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("tcp-{}-{has_ring}.sock", process::id()));
+        let _ = fs::remove_file(&path);
+        let (listener, (say, hear)) = (UnixListener::bind(&path).unwrap(), mpsc::channel());
+        // The server may run as another user than the test.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666)).unwrap();
+        thread::spawn(move || {
+            for stream in listener.incoming().map(Result::unwrap) {
+                say.send(io::copy(&mut &stream, &mut &stream).map_err(|e| e.kind())).unwrap();
+            }
+        });
+        let back = format!("unix:{}", path.display());
+        let (front, address) = for_all(&format!("app {back}\n log streams.log"), has_ring);
+        assert_eq!(exchange(visit(address), b"hello").unwrap(), b"hello");
+        let mut results = std::iter::from_fn(|| hear.recv_timeout(Duration::from_secs(10)).ok());
+        assert!(results.any(|result| result == Ok(5)));
+        has(&front.written("streams.log", "end="), &["127.0.0.1 - - [", &format!("] \"-\" {back} in=5 out=5 "), " end=visitor\n"]);
+        fs::remove_file(&path).unwrap();
+    });
+}
+
+#[test]
 fn only_who_is_allowed_gets_in_and_a_line_says_how_it_went() {
     both(|has_ring| {
         let back = echo();
@@ -326,9 +384,11 @@ fn only_who_is_allowed_gets_in_and_a_line_says_how_it_went() {
         let front = Server::begin(&config, &[], has_ring);
         let bytes = greeting("site.test");
         assert!(exchange(front.connect(), &bytes).unwrap() == bytes);
-        assert!(exchange(front.connect(), &greeting("other.test")).unwrap_or_default().is_empty());
         let went = format!("] \"site.test\" {back} in={0} out={0} time=0.", bytes.len());
-        has(&front.written("streams.log", "end=denied"), &["127.0.0.1 - - [", &went, " end=visitor\n", "] \"other.test\" - in=0 out=0"]);
+        // Each connection writes its own line when it ends, so the second one waits for the first.
+        has(&front.written("streams.log", "end="), &["127.0.0.1 - - [", &went, " end=visitor\n"]);
+        assert!(exchange(front.connect(), &greeting("other.test")).unwrap_or_default().is_empty());
+        has(&front.written("streams.log", "end=denied"), &["] \"other.test\" - in=0 out=0"]);
     });
 }
 
@@ -765,5 +825,47 @@ fn open_connections_outlive_a_reload_and_a_restart() {
         let log = server.written("streams.log", "");
         assert_eq!((log.lines().count(), log.matches(" end=visitor\n").count()), (9, 9), "{log}");
         all("two ");
+    });
+}
+
+/// A server that reads a greeting of TLS and says who it is.
+fn greeted_by(name: &'static str) -> SocketAddr {
+    behind(move |mut stream| {
+        let mut head = [0; 5];
+        stream.read_exact(&mut head).unwrap();
+        let mut rest = vec![0; usize::from(u16::from_be_bytes([head[3], head[4]]))];
+        stream.read_exact(&mut rest).unwrap();
+        stream.write_all(name.as_bytes()).unwrap();
+    })
+}
+
+#[test]
+fn a_file_of_nginx_chooses_by_the_name() {
+    both(|has_ring| {
+        let (one, two, three) = (greeted_by("one"), greeted_by("two"), greeted_by("three"));
+        let front = nobody();
+        let text = format!(
+            "events {{ worker_connections 1024; }}
+            stream {{
+                map $ssl_preread_server_name $to {{
+                    hostnames;
+                    a.example.com one;
+                    *.example.com two;
+                    default {three};
+                }}
+                upstream one {{ server {one}; }}
+                upstream two {{ server {two}; }}
+                server {{
+                    listen {front};
+                    ssl_preread on;
+                    proxy_pass $to;
+                }}
+            }}"
+        );
+        let _server = Server::begin(&text, &[], has_ring);
+        for (name, wanted) in [("a.example.com", "one"), ("b.example.com", "two"), ("c.b.example.com", "two"), ("example.net", "three")] {
+            let said = exchange(visit(front), &greeting(name)).unwrap();
+            assert_eq!(String::from_utf8_lossy(&said), wanted, "{name}");
+        }
     });
 }

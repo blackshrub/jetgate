@@ -66,6 +66,11 @@ impl Fault {
         Self::new(502, CLOSED, Reason::Closed)
     }
 
+    /// Somebody has ended what was under way there. The log says that once, and the application cannot help it.
+    pub fn ended() -> Self {
+        Self { status: 502, why: "".into(), reason: None }
+    }
+
     pub fn why(&self) -> &str {
         &self.why
     }
@@ -94,7 +99,8 @@ impl Fault {
 
 /// Counts an answer that has broken off, and writes down why. The visitor sees at most that something is missing.
 pub fn cut(known: &Known, e: &io::Error) {
-    let Some(member) = &known.reply.member else { return };
+    // If somebody has ended what was under way there, the log says that once.
+    let Some(member) = known.reply.member.as_ref().filter(|member| !member.health.is_ended()) else { return };
     member.count_failure(Reason::Cut);
     let why: Cow<'static, str> = match e.kind() {
         ErrorKind::TimedOut => "it stopped in the middle of its answer, and nothing more came for a long time".into(),
@@ -113,6 +119,14 @@ pub fn paused(group: &Group, known: &Known) {
     let all = if names.len() == 1 { "it is" } else { "all of them are" };
     let first = names.first().unwrap_or(&"");
     say(format!("{}: {all} paused, so nobody answers. To send requests again: jetgate resume {first}", names.join(", ")), known);
+}
+
+/// Writes down that all applications have as many requests as they may.
+pub fn full(group: &Group, known: &Known) {
+    let names: Vec<_> = group.members().iter().map(|member| &*member.name).collect();
+    let all = if names.len() == 1 { "it has as many requests as its" } else { "all of them have as many requests as their" };
+    let more = if group.has_queue() { ", and nobody else could wait, or wait any longer" } else { "" };
+    say(format!("{}: {all} limit allows{more}", names.join(", ")), known);
 }
 
 /// Writes a line into the log, with the request that it is about. The same one comes once a minute at most.

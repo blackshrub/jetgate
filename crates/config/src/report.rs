@@ -30,6 +30,10 @@ pub struct Checked {
     pub problems: Vec<Problem>,
     pub notes: Vec<Problem>,
     pub config: Option<Config>,
+    /// The files are for nginx and tell it to stay in the foreground.
+    pub is_in_front: bool,
+    /// Where they have nginx write its messages from the background.
+    pub messages: Option<PathBuf>,
 }
 
 /// Where lines come from that stand on the command line.
@@ -113,7 +117,12 @@ pub fn check_with(path: &Path, given: &str) -> Checked {
         let is_apache = new.kind == Kind::Apache;
         match if is_apache { apache::read(&mut new.sources, &start) } else { nginx::read(&mut new.sources, &start) } {
             Ok(lines) => {
-                let said = if is_apache { apache::translate(&new.sources, &lines) } else { nginx::translate(&lines) };
+                let said = if is_apache {
+                    apache::translate(&new.sources, &lines)
+                } else {
+                    (new.is_in_front, new.messages) = (nginx::stays_in_front(&lines), nginx::messages_to(&lines));
+                    nginx::translate(&lines)
+                };
                 (new.lines, new.problems, new.notes) = (said.lines, said.problems, said.notes);
             }
             Err(problem) => new.problems.push(problem),
@@ -187,7 +196,16 @@ pub fn quoted(text: &str) -> String {
 
 impl Checked {
     fn new() -> Self {
-        Self { sources: Sources::default(), kind: Kind::Own, lines: Vec::new(), problems: Vec::new(), notes: Vec::new(), config: None }
+        Self {
+            sources: Sources::default(),
+            kind: Kind::Own,
+            lines: Vec::new(),
+            problems: Vec::new(),
+            notes: Vec::new(),
+            config: None,
+            is_in_front: false,
+            messages: None,
+        }
     }
 
     fn begin_with(&mut self, given: &str, base: &Path) {
@@ -202,6 +220,8 @@ impl Checked {
             Kind::Nginx => nginx::parse(&self.sources, number).and_then(|lines| {
                 let mut all = Vec::new();
                 nginx::include(&mut self.sources, lines, base, 0, &mut all)?;
+                self.is_in_front |= nginx::stays_in_front(&all);
+                self.messages = nginx::messages_to(&all).or(self.messages.take());
                 let said = nginx::translate_main(&all);
                 self.problems.extend(said.problems);
                 self.notes.splice(0..0, said.notes);
@@ -226,13 +246,14 @@ impl Checked {
     }
 
     fn load(&mut self) {
+        let base = self.files().first().and_then(|(path, _)| path.parent()).unwrap_or(Path::new("")).to_owned();
         // What was not read is not missed here: one mistake should not look like many.
         if !self.problems.is_empty() && (self.kind == Kind::Own || self.lines.is_empty()) {
             return;
         }
         // In our own language a note with a cure is a mistake. One without a cure is only good to know.
         let is_mistake = |note: &Problem| !matches!(note.fix, crate::tree::Fix::Nothing);
-        match load::load(&self.lines) {
+        match load::load(&self.lines, &base) {
             // nginx starts with a site that never answers, and only warns.
             Ok((config, notes)) if self.kind != Kind::Own || !notes.iter().any(is_mistake) => {
                 self.config = Some(config);

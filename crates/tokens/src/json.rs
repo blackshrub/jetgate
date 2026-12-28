@@ -1,4 +1,4 @@
-//! Reads the answers of an issuer and writes texts for it: as much of JSON as that needs.
+//! Reads key sets, tokens and the answers of an issuer of certificates, and writes texts: as much of JSON as that needs.
 
 /// Lists and objects inside of each other.
 const DEEPEST: usize = 16;
@@ -9,14 +9,15 @@ const MOST: usize = 20_000;
 pub enum Value {
     Null,
     Bool(bool),
-    Number(f64),
+    /// As it is written: as an `f64`, a long identifier would turn into that of somebody else.
+    Number(String),
     Text(String),
     List(Vec<Value>),
     Object(Vec<(String, Value)>),
 }
 
 impl Value {
-    /// `None` if it is not JSON, or more of it than an issuer ever sends.
+    /// `None` if it is not JSON, if a name stands twice in an object, or if it is more than an issuer ever sends.
     pub fn read(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader { text: std::str::from_utf8(bytes).ok()?, left: MOST };
         let value = reader.value(DEEPEST)?;
@@ -26,8 +27,12 @@ impl Value {
 
     /// The value with this name, `Null` if there is none.
     pub fn get(&self, name: &str) -> &Self {
-        let Self::Object(fields) = self else { return &Self::Null };
-        fields.iter().find(|(field, _)| field == name).map_or(&Self::Null, |(_, value)| value)
+        self.find(name).unwrap_or(&Self::Null)
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Self> {
+        let Self::Object(fields) = self else { return None };
+        fields.iter().find(|(field, _)| field == name).map(|(_, value)| value)
     }
 
     pub fn text(&self) -> Option<&str> {
@@ -36,7 +41,7 @@ impl Value {
 
     /// A whole number that is not negative. Others are brought to the nearest one.
     pub fn number(&self) -> Option<u64> {
-        if let Self::Number(number) = self { Some(*number as u64) } else { None }
+        if let Self::Number(number) = self { number.parse::<f64>().ok().map(|number| number as u64) } else { None }
     }
 
     pub fn list(&self) -> &[Self] {
@@ -86,14 +91,14 @@ impl Reader<'_> {
                     fields.push((name, reader.value(deeper - 1)?));
                     Some(())
                 })?;
-                Some(Value::Object(fields))
+                unique(&fields).then_some(Value::Object(fields))
             }
             b'-' | b'0'..=b'9' => {
                 let end =
                     self.text.find(|letter: char| !matches!(letter, '0'..='9' | '-' | '+' | '.' | 'e' | 'E')).unwrap_or(self.text.len());
                 let (number, rest) = self.text.split_at(end);
                 self.text = rest;
-                number.parse().ok().map(Value::Number)
+                number.parse::<f64>().is_ok().then(|| Value::Number(number.to_owned()))
             }
             _ => [("null", Value::Null), ("true", Value::Bool(true)), ("false", Value::Bool(false))]
                 .into_iter()
@@ -164,6 +169,14 @@ impl Reader<'_> {
     }
 }
 
+/// Of two values with the same name, one reader takes the first and another the last.
+/// RFC 7515, 7517 and 7519 let us refuse both.
+fn unique(fields: &[(String, Value)]) -> bool {
+    let mut names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    names.windows(2).all(|two| two[0] != two[1])
+}
+
 /// The text in quotes, with whatever must be escaped.
 pub fn quote(text: &str) -> String {
     let mut out = String::from("\"");
@@ -189,9 +202,9 @@ mod tests {
         let order = Value::read(order).unwrap();
         assert_eq!(order.get("status").text(), Some("pending"));
         assert_eq!(order.get("authorizations").list()[1].text(), Some("https://a/2"));
-        assert_eq!(order.get("error").get("status"), &Value::Number(403.0));
+        assert_eq!(order.get("error").get("status").number(), Some(403));
         assert_eq!(order.get("text").text(), Some("a\"\\/\n\u{e9}\u{1f600}"));
-        assert_eq!(order.get("number"), &Value::Number(-1500.0));
+        assert_eq!(order.get("number"), &Value::Number("-1.5e3".into()));
         assert_eq!(order.get("nothing").get("at all"), &Value::Null);
         assert!(order.get("empty").list().is_empty() && order.get("status").list().is_empty());
     }
@@ -204,6 +217,7 @@ mod tests {
             "[1,]",
             "{\"a\"}",
             "{\"a\":1,}",
+            "{\"a\":1,\"b\":2,\"a\":1}",
             "\"",
             "\"\\x\"",
             "\"\\ud800\"",

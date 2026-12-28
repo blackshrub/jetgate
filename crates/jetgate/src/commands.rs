@@ -3,10 +3,11 @@ use crate::{
     USUAL,
     control::Server,
     epoll, fail,
-    handover::Program,
+    handover::{Line, Program},
     keeper, log, net,
     rights::Rights,
     setup::{self, Live},
+    systemd,
 };
 use config::{
     model::Address,
@@ -147,11 +148,13 @@ The answer is 0 if each group has one that can answer, and 1 if not, for whoever
     ),
     (
         "pause",
-        "ADDRESS [PATH] [--wait [TIME]] [--force]",
+        "ADDRESS [PATH] [--wait [TIME]] [--end] [--force]",
         "Sends no new requests to an application, for example before it gets a new version.
 For example: jetgate pause 10.0.0.5:8080 --wait 5m
 The others in its group answer instead, and what it works on already goes on. --wait comes back once nothing is under way there any
 more, or after this time with the answer 1. It stays paused, also when the server starts again, until: jetgate resume ADDRESS
+--end closes what is still under way there, WebSockets too, so that everybody comes back to another one. With --wait 30s --end it does so
+after this time.
 The last one that can answer is only paused with --force. The port is enough for an ADDRESS if no other application has it.",
         Now(pause),
     ),
@@ -194,12 +197,13 @@ struct Asked {
     all: bool,
     json: bool,
     force: bool,
+    end: bool,
     /// Whether to wait until something is over, and for how long at most.
     wait: Option<Option<Duration>>,
 }
 
 /// The options with a name. The command that takes one says so.
-const NAMED: [&str; 6] = ["--all", "--json", "--wait", "--force", "--help", "--version"];
+const NAMED: [&str; 7] = ["--all", "--json", "--wait", "--force", "--end", "--help", "--version"];
 
 /// Where a configuration is, and what the command line says about it.
 pub struct Place {
@@ -228,12 +232,19 @@ pub struct Start {
     /// The folder that is shown because it has no configuration.
     pub shown: Option<String>,
     pub program: Program,
+    /// It was called as nginx is, and goes to the background as nginx does.
+    pub is_daemon: bool,
+    /// Where it writes its messages in the background.
+    pub messages: Option<PathBuf>,
+    /// Who waits in the foreground until the server is ready.
+    pub caller: Option<Line>,
 }
 
 /// Does what the command line asks for. Only a start comes back from here.
 pub fn run() -> Start {
     let mut asked = Asked::read(std::env::args_os());
-    let given = [(asked.all, "--all"), (asked.json, "--json"), (asked.wait.is_some(), "--wait"), (asked.force, "--force")];
+    let given =
+        [(asked.all, "--all"), (asked.json, "--json"), (asked.wait.is_some(), "--wait"), (asked.force, "--force"), (asked.end, "--end")];
     let mut given = given.iter().filter(|(is_there, _)| *is_there).map(|(_, option)| *option);
     let who = |option: &str| {
         let all = COMMANDS.iter().filter(|(_, takes, ..)| takes.contains(option)).map(|(name, ..)| format!("\"jetgate {name}\""));
@@ -258,10 +269,14 @@ pub fn run() -> Start {
     let place = asked.place();
     let mut found = place.read();
     if let Some(live) = found.prepare(false, None) {
+        // systemd wants to hear from the process that it has started, and a container ends with its first one.
+        let is_watched = systemd::is_there() || process::id() == 1;
+        let is_daemon = ["nginx", "angie", "openresty"].contains(&&*asked.name) && !found.checked.is_in_front && !is_watched;
         // Whoever has written "daemon on" waits for a prompt that does not come.
-        let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS);
+        let stays = found.checked.notes.iter().find(|note| note.text == config::nginx::STAYS && !is_daemon && !is_watched);
         stays.into_iter().for_each(|note| eprintln!("{}: {}", found.checked.sources.place(note.at), note.text));
-        return Start { place, base: found.base, live, shown: found.shown, program };
+        let messages = found.checked.messages.filter(|_| is_daemon).map(|path| found.base.join(path));
+        return Start { place, base: found.base, live, shown: found.shown, program, is_daemon, messages, caller: None };
     }
     fail(found.checked.report(&found.path, false).trim_end())
 }
@@ -289,6 +304,7 @@ impl Asked {
                 "--all" => asked.all = true,
                 "--json" => asked.json = true,
                 "--force" => asked.force = true,
+                "--end" => asked.end = true,
                 "--wait" => {
                     let next = args.peek().and_then(|next| next.to_str()).unwrap_or_default();
                     if next.parse::<u32>().is_ok() {
@@ -521,22 +537,39 @@ fn application(asked: &mut Asked, command: &str) -> String {
     asked.free.remove(0).to_string_lossy().into_owned()
 }
 
+/// What has to end does so at once. A server before this one says once a second what it still does.
+const SOON: Duration = Duration::from_secs(5);
+
 fn pause(asked: &mut Asked) -> bool {
     let address = application(asked, "pause");
+    if asked.end && asked.wait == Some(None) {
+        refuse(format_args!("Say how long to wait before the rest is ended. For example: jetgate pause {address} --wait 30s --end"));
+    }
     let server = asked.server("pause");
     if !give(&server, &format!("{} {address}", if asked.force { "pause-anyway" } else { "pause" })) {
         return false;
     }
-    let Some(most) = asked.wait else {
+    if asked.wait.is_none() && !asked.end {
         return tell(&format!("Wait until nothing is under way there with: jetgate pause {address} --wait\n"));
-    };
+    }
     // Of a server before this one, nobody knows yet what it still does there.
     let left = |said: &str| match said.split_once(' ')? {
         ("0", "0") => None,
         ("0", _) => Some("A server before this one has not said yet whether it still works with it".to_owned()),
         (busy, _) => Some(format!("Still under way there: {}", report::count(busy.parse().unwrap_or(1), "request"))),
     };
-    wait(&server, &format!("busy {address}"), most, left) && tell("Nothing is under way there any more.\n")
+    let word = format!("busy {address}");
+    let mut most = asked.wait.flatten();
+    if asked.end {
+        asked.wait.iter().for_each(|most| _ = look(&server, &word, *most, left));
+        most = Some(SOON);
+        // How many it ends is only known once each server before this one has said what it still does there.
+        look(&server, &word, most, |said| said.split_once(' ').filter(|(_, silent)| *silent != "0").map(|_| String::new()));
+        if !give(&server, &format!("end {address}")) {
+            return false;
+        }
+    }
+    wait(&server, &word, most, left) && tell("Nothing is under way there any more.\n")
 }
 
 fn resume(asked: &mut Asked) -> bool {
@@ -549,8 +582,16 @@ fn resume(asked: &mut Asked) -> bool {
     asked.wait.is_none_or(|most| wait(&server, &format!("well {address}"), most, left) && tell("It is well.\n"))
 }
 
-/// Asks again and again until nothing is left to wait for. `left` finds that in the answer.
+/// Waits until nothing is left to wait for. If the time is over before that, it says so.
 fn wait(server: &Server, word: &str, most: Option<Duration>, left: impl Fn(&str) -> Option<String>) -> bool {
+    let Some(left) = look(server, word, most, left) else { return true };
+    eprintln!("The {} seconds are over. {left}.", most.unwrap_or_default().as_secs_f64());
+    false
+}
+
+/// Asks again and again until nothing is left to wait for, or the time is over. Returns what is left then. `left` finds that in the
+/// answer.
+fn look(server: &Server, word: &str, most: Option<Duration>, left: impl Fn(&str) -> Option<String>) -> Option<String> {
     let since = Instant::now();
     loop {
         let left = match server.ask(word) {
@@ -558,10 +599,9 @@ fn wait(server: &Server, word: &str, most: Option<Duration>, left: impl Fn(&str)
             Ok(Err(text)) => fail(text.trim_end()),
             Err(e) => fail(format_args!("The server with the process {} has not answered: {e}", server.number())),
         };
-        let Some(left) = left else { return true };
-        if let Some(most) = most.filter(|most| since.elapsed() >= *most) {
-            eprintln!("The {} seconds are over. {left}.", most.as_secs_f64());
-            return false;
+        let left = left?;
+        if most.is_some_and(|most| since.elapsed() >= most) {
+            return Some(left);
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -749,7 +789,12 @@ fn help(asked: &mut Asked) -> bool {
     let mut later = Vec::new();
     for (name, takes, about, run) in COMMANDS {
         match run {
-            Now(_) => _ = writeln!(out, "  {:<32}{}", format!("{name} {takes}"), about.lines().next().unwrap_or_default()),
+            Now(_) => {
+                let (command, about) = (format!("{name} {takes}"), about.lines().next().unwrap_or_default());
+                // What is too long for its column has the explanation on the next line.
+                let space = if command.len() < 31 { " ".repeat(32 - command.len()) } else { format!("\n{:34}", "") };
+                _ = writeln!(out, "  {command}{space}{about}");
+            }
             Later(_) => later.push(*name),
         }
     }

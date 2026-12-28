@@ -461,6 +461,44 @@ fn websockets_open_over_http3() {
     }
 }
 
+#[test]
+fn a_tunnel_over_http3_ends_soon_when_only_one_side_is_done() {
+    for has_ring in [true, false] {
+        let (origin, notes) = common::origin::switcher();
+        let lines = common::origin::half_closed(&origin);
+        let server = two_sites(&lines, "respond 200", &[], has_ring);
+        let mut client = Client::new(&server);
+        let open = |client: &mut Client, path| {
+            let fields = [
+                (":method", "CONNECT"),
+                (":protocol", "websocket"),
+                (":scheme", "https"),
+                (":authority", "site.test"),
+                (":path", path),
+                ("sec-websocket-version", "13"),
+            ];
+            client.start(&fields, false)
+        };
+        // Once the application is done, nothing more can come in this stream, and nobody has to wait.
+        let stream = open(&mut client, "/ends");
+        assert_eq!(client.answer(stream).body, b"HI");
+        notes.wait("/ends");
+        // The visitor is done, and the application does not react.
+        let start = std::time::Instant::now();
+        let stream = open(&mut client, "/stays");
+        client.until(|client| client.answers[&stream].body == b"HI");
+        client.data(stream, b"", true);
+        assert!(client.answer(stream).reset.is_some());
+        let time = start.elapsed().as_millis();
+        assert!((500..5000).contains(&time), "{time} ms");
+        // As long as the other side speaks, it may finish.
+        let stream = open(&mut client, "/counts");
+        client.data(stream, b"", true);
+        let answer = client.answer(stream);
+        assert_eq!((&answer.body[..], answer.reset), (&b"HI0123456789"[..], None));
+    }
+}
+
 /// What a site says about HTTP/3 to a visitor who comes over TCP, once for each request on one connection.
 fn told(server: &Server, name: &str, hosts: &[&str]) -> Vec<Option<String>> {
     let tls = ClientConnection::new(client(false, false), ServerName::try_from(name.to_owned()).unwrap()).unwrap();
@@ -480,9 +518,12 @@ fn browsers_hear_that_there_is_http3() {
     let offer = |port: &str| Some(format!("h3=\":{port}\"; ma=86400"));
     assert_eq!(told(&server, "site.test", &["site.test:8443", "site.test:8443"]), [offer("8443"), None]);
     assert_eq!(told(&server, "site.test", &["site.test", "other.test", "other.test"]), [offer("443"), offer("443"), None]);
+    // Also those who are there with HTTP/3, or they forget it after a day.
     let mut client = Client::new(&server);
-    let stream = client.get("/");
-    assert_eq!(client.answer(stream).field("alt-svc"), "");
+    for said in ["h3=\":443\"; ma=86400", ""] {
+        let stream = client.get("/");
+        assert_eq!(client.answer(stream).field("alt-svc"), said);
+    }
     // A site that wants none is not there for those who come with HTTP/3, also not over the connection of another site.
     for lines in ["http3 off\n respond 200 b", "tls 1.2\n respond 200 b", "client-certificates root.pem optional\n respond 200 b"] {
         let server = two_sites("respond 200 a", lines, &[], true);
@@ -791,6 +832,25 @@ fn answers_get_smaller_over_http3_too() {
 }
 
 #[test]
+fn names_that_programs_mix_up_stay_here_over_http3_too() {
+    let application = Application::start();
+    for (lines, passes, has_ring) in
+        [("", false, true), ("", false, false), ("app-underscore on", true, true), ("app-underscore on", true, false)]
+    {
+        let server = two_sites(&format!("app http://{}\n{lines}", application.address), "respond 200", &[], has_ring);
+        let mut client = Client::new(&server);
+        // The second time the names come out of the table.
+        for _ in 0..2 {
+            let forged = [("x_forwarded_for", "10.9.9.9"), ("x.forwarded.for", "10.9.9.9"), ("api_key", "k1")];
+            let stream = client.ask("GET", "/head", &forged, true);
+            let seen = String::from_utf8(client.answer(stream).body.clone()).unwrap().to_lowercase();
+            assert!(seen.contains("x-forwarded-for: 127.0.0.1\r\n") && !seen.contains("10.9.9.9"), "{seen}");
+            assert_eq!(seen.contains("api_key: k1\r\n"), passes, "{seen}");
+        }
+    }
+}
+
+#[test]
 fn only_what_is_new_gets_compressed_over_http3_too() {
     let origin = visitors::application();
     let server = two_sites(&format!("app {}", origin.address), "respond 200", &[], true);
@@ -813,4 +873,33 @@ fn requests_are_counted_over_http3_too() {
         });
         has(&page, &["\njetgate_connections 1\n", "\njetgate_tls_handshakes_total{version=\"TLSv1.3\",resumed=\"no\"} 1\n"]);
     }
+}
+
+#[test]
+fn a_visitor_stays_with_one_application_over_http3_too() {
+    let (origins, server) = shop("site.test {\n listen 127.0.0.1:0 tls\n certificate a.pem a.key", &certificates());
+    check_stays(&origins, "; Secure", &|fields| {
+        let mut client = Client::new(&server);
+        let stream = client.ask("GET", "/stay", fields, true);
+        client.answer(stream).clone()
+    });
+}
+
+#[test]
+fn tokens_are_checked_over_http3_too() {
+    use common::bearer::{SECRET, check_tokens, house, keys, lines};
+    let (house, keys) = (house(), keys(&SECRET));
+    let mut files: Vec<(&str, &str)> = certificates().to_vec();
+    files.push(("keys.json", &keys));
+    let server = Server::with(
+        &format!("site.test {{\nlisten 127.0.0.1:0 tls\ncertificate a.pem a.key\n{}}}\n", lines(&house.address.to_string())),
+        &files,
+    );
+    check_tokens(&house, &mut |target, fields| {
+        let mut client = Client::new(&server);
+        let stream = client.ask("GET", target, fields, true);
+        let answer = client.answer(stream);
+        let how = answer.head.iter().find(|(name, _)| name == "www-authenticate").map_or_else(String::new, |(_, how)| how.clone());
+        (answer.status().parse().unwrap(), how)
+    });
 }

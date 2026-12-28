@@ -208,6 +208,19 @@ fn a_script_is_told_what_it_needs() {
 }
 
 #[test]
+fn names_with_an_underscore_reach_a_script_only_if_they_may() {
+    let scripts = Scripts::start(|_| page("hello"));
+    let more = "X_Id: 1\r\nX-Id: 2\r\nApi_Key: k1\r\nX_Real_IP: 10.9.9.9\r\nX.Dot: 3\r\nContent_Length: 4\r\n";
+    for (line, id, key) in [("", "2", "-"), ("app-underscore on", "2, 1", "k1")] {
+        let server = site(&scripts, "", &format!("app-header X-Real-IP {{client}}\n{line}"));
+        assert!(ask(&server, "/app.php", more).ends_with("hello"));
+        let told = scripts.last();
+        let names = ["HTTP_X_ID", "HTTP_API_KEY", "HTTP_X_REAL_IP", "HTTP_X_DOT", "HTTP_CONTENT_LENGTH"];
+        assert_eq!(names.map(|name| told.get(name)), [id, key, "127.0.0.1", "-", "-"], "{line}");
+    }
+}
+
+#[test]
 fn a_new_version_behind_a_link_holds() {
     let scripts = Scripts::start(|told| page(told.get("SCRIPT_FILENAME")));
     let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles current\nphp {}\n}}", scripts.address);
@@ -532,5 +545,22 @@ fn the_log_says_why_there_is_no_answer() {
         // Nobody has to read the same line a thousand times.
         assert_eq!(server.get(target).0, status, "{target}");
         assert_eq!(server.log.lock().unwrap().matches(&why).count(), 1, "{why}");
+    }
+}
+
+#[test]
+fn a_visitor_stays_with_one_php_and_no_script_sees_the_cookie() {
+    let all = ["first", "second"].map(|name| Scripts::start(move |told| page(&format!("{name} {}", told.get("HTTP_COOKIE")))));
+    let [one, two] = all.each_ref().map(|scripts| scripts.address);
+    let block = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\nphp shop\n}\n";
+    let server = Server::with(&format!("{block}group shop {{\n{one}\n{two}\nsticky shop-server\n}}\n"), &[("www/index.php", "")]);
+    let answer = ask(&server, "/index.php", "");
+    let cookie = answer.split("set-cookie: ").nth(1).and_then(|line| line.split(';').next()).expect("a new visitor gets a cookie");
+    let who = answer.rsplit("\r\n\r\n").next().unwrap().trim_end_matches(" -");
+    for (sent, told) in [(format!("a=1; {cookie}\r\nCookie: b=2"), "a=1; b=2"), (cookie.to_owned(), "-")] {
+        for _ in 0..6 {
+            let again = ask(&server, "/index.php", &format!("Cookie: {sent}\r\n"));
+            assert!(again.ends_with(&format!("\r\n\r\n{who} {told}")) && !again.contains("set-cookie: "), "{again}");
+        }
     }
 }

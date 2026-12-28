@@ -124,7 +124,7 @@ async fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) {
             None => Body::Chunked,
         };
         let (key, mut room) = (websocket_key(), http::Fields::new());
-        match http::request_of(request.fields.iter(), request.version, body, &key, &mut room) {
+        match http::request_of(request.fields.iter(), request.fields.has_odd, request.version, body, &key, &mut room) {
             Ok(r) => {
                 client.expects.set(r.expects);
                 exchange::prepare(&setup, &visitor, &r)
@@ -268,8 +268,13 @@ impl End for Client {
         self.send(part, false).await
     }
 
-    async fn close(&self) -> io::Result<()> {
-        self.send(Part::EMPTY, true).await
+    async fn close(&self) -> io::Result<bool> {
+        // An answer that is complete ends its stream in both directions.
+        self.send(Part::EMPTY, true).await.map(|()| false)
+    }
+
+    fn hurry(&self, time: Duration) {
+        self.patience.set(time);
     }
 }
 

@@ -411,6 +411,10 @@ pub struct Group {
     pub keep: usize,
     pub keep_time: Duration,
     pub check: Option<Check>,
+    /// While all members are at their limit, so many requests wait for one of them, for so long at most.
+    pub queue: Option<(usize, Duration)>,
+    /// A visitor stays with the member that answered first. This is the name of the cookie that says which, and how long it is kept.
+    pub sticky: Option<(String, Option<Duration>)>,
 }
 
 /// How the server finds out by itself whether the members of a group are well.
@@ -439,6 +443,8 @@ pub struct Member {
     /// So many failures within this time take it out for this time. Zero: never.
     pub failures: u32,
     pub pause: Duration,
+    /// So many requests at a time at most, in all workers together. Zero: any number.
+    pub limit: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -488,7 +494,8 @@ pub struct If {
 pub enum Test {
     /// Neither empty nor `0`.
     Holds(Text),
-    Is(Text, Text),
+    /// Is one of these.
+    Is(Text, Vec<Text>),
     Matches(Text, Pattern),
     Exists(Text, Kind),
     Not(Box<Test>),
@@ -623,6 +630,8 @@ pub struct Settings {
     pub errors: Vec<ErrorPage>,
     /// Errors of the application are answered with the pages above.
     pub errors_of_app: bool,
+    /// Applications also get the headers of a request whose names have an underscore.
+    pub underscores: bool,
     pub compress: Compress,
     pub expires: Option<Expires>,
     pub charset: Option<String>,
@@ -648,8 +657,9 @@ pub struct Settings {
     pub signed: Option<Signed>,
     pub access: Access,
     pub login: Option<Login>,
+    pub token: Option<Arc<Token>>,
     pub ask: Option<Ask>,
-    /// One of the three above is enough.
+    /// One of the four above is enough.
     pub any: bool,
     /// Rules for all methods but these.
     pub other_methods: Option<(Vec<String>, Access)>,
@@ -812,6 +822,26 @@ pub enum Beside {
     App(Arc<Area>),
 }
 
+/// The tokens (JSON Web Tokens, RFC 7519) that let a visitor in.
+#[derive(Debug)]
+pub struct Token {
+    pub at: At,
+    pub keys: tokens::Keys,
+    pub wanted: tokens::Wanted,
+    /// Claims, each with the values of which it has to have one.
+    pub needs: Vec<(String, Vec<String>)>,
+    pub from: Carrier,
+}
+
+/// Where a token stands in a request.
+#[derive(Debug)]
+pub enum Carrier {
+    /// `Authorization: Bearer ...`
+    Bearer,
+    Cookie(String),
+    Header(String),
+}
+
 /// Who is asked whether a request may pass.
 #[derive(Debug, Clone)]
 pub struct Ask {
@@ -885,6 +915,8 @@ pub struct Limit {
     pub burst: u32,
     /// So many of those wait until it is their turn.
     pub waiting: u32,
+    /// Only requests that end with one of these numbers count, from one to another. Empty: all of them.
+    pub statuses: Vec<(u16, u16)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -952,6 +984,8 @@ pub struct Times {
     pub connect: Duration,
     pub app_send: Duration,
     pub answer: Duration,
+    /// A connection that speaks something else than HTTP, once one of its two sides is done.
+    pub half_closed: Duration,
 }
 
 impl Default for Times {
@@ -965,6 +999,7 @@ impl Default for Times {
             connect: seconds(5),
             app_send: seconds(60),
             answer: seconds(60),
+            half_closed: seconds(10),
         }
     }
 }
@@ -1016,6 +1051,7 @@ impl Default for Settings {
             headers: Vec::new(),
             errors: Vec::new(),
             errors_of_app: false,
+            underscores: false,
             compress: Compress::default(),
             expires: None,
             charset: None,
@@ -1033,6 +1069,7 @@ impl Default for Settings {
             signed: None,
             access: Vec::new(),
             login: None,
+            token: None,
             ask: None,
             copies: Vec::new(),
             app_finishes: false,

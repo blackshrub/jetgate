@@ -9,6 +9,11 @@ use std::{
     time::Duration,
 };
 
+/// Whether systemd has started the server, or somebody else who listens like it.
+pub fn is_there() -> bool {
+    env::var_os("NOTIFY_SOCKET").is_some()
+}
+
 /// Says something to whoever has started the server, if that is somebody who listens.
 pub fn say(state: &str) {
     let Some(place) = env::var_os("NOTIFY_SOCKET").and_then(|place| place.into_string().ok()) else { return };

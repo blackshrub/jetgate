@@ -119,6 +119,43 @@ fn requests_may_come_together_or_in_pieces() {
 }
 
 #[test]
+fn names_that_programs_mix_up_stay_here() {
+    let forged = "X_Forwarded_For: 10.9.9.9\r\nX.Forwarded.For: 10.9.9.9\r\nApi_Key: k1\r\nConnection: close\r\n";
+    let application = Application::start();
+    let address = application.address;
+    let own = format!(
+        "example.org {{\nlisten 127.0.0.1:0\nrules off\napp http://{address}\n\
+        /pass/* {{ app http://{address}/; app-underscore on; app-header X-Key {{header.api-key}} }}\n}}\n"
+    );
+    let nginx = |line: &str| {
+        let locations = format!(
+            "location / {{ proxy_pass http://{address}; proxy_set_header X-Forwarded-For $remote_addr; proxy_set_header X-Key $http_api_key; }}"
+        );
+        format!("http {{ {line} server {{ listen 127.0.0.1:0; server_name example.org; {locations} }} }}")
+    };
+    let all = [
+        (own.clone(), "/head", false),
+        (own, "/pass/head", true),
+        (nginx(""), "/head", false),
+        (nginx("underscores_in_headers on;"), "/head", true),
+    ];
+    for (config, path, passes) in &all {
+        for has_ring in [true, false] {
+            let server = Server::begin(config, &[], has_ring);
+            let (status, seen) = parts(&server.send(&request(path, forged)));
+            let seen = String::from_utf8(seen).unwrap();
+            assert!(status == 200 && seen.contains("X-Forwarded-For: 127.0.0.1\r\n") && !seen.contains("10.9.9.9"), "{config}{seen}");
+            let is_there = |line: &str| seen.contains(line) == *passes;
+            assert!(is_there("Api_Key: k1\r\n") && is_there("X-Key: k1\r\n"), "{config}{seen}");
+        }
+    }
+    // The firewall sees what was sent.
+    let rule = "SecRuleEngine On\nSecRule REQUEST_HEADERS:X_Forwarded_For \"@streq 10.9.9.9\" \"id:1,phase:1,deny,status:403\"\n";
+    let server = Server::start(&application, Some(rule));
+    assert_eq!(parts(&server.send(&request("/head", forged))).0, 403);
+}
+
+#[test]
 fn heads_follow_the_rules() {
     let application = Application::start();
     let server = Server::start(&application, None);
@@ -204,6 +241,36 @@ fn the_firewall_stops_attacks_and_says_why() {
 }
 
 #[test]
+fn the_firewall_says_what_it_refused_and_what_it_only_noticed() {
+    let application = Application::start();
+    let watching = RULES.replace("SecRuleEngine On", "SecRuleEngine DetectionOnly");
+    for (rules, statuses, word) in [(RULES, [403, 503], "refused"), (&watching[..], [200, 500], "noticed")] {
+        let server = Server::start(&application, Some(rules));
+        assert_eq!(server.get("/bytes/10?q=an%20attack").0, statuses[0]);
+        assert_eq!(server.get("/status/500").0, statuses[1]);
+        for path in ["/bytes/10", "/status/500"] {
+            let line = format!("firewall: client 127.0.0.1 {word} at example.org GET {path}: [file ");
+            assert!(server.logged(&line), "{line}\n{}", server.log.lock().unwrap());
+        }
+    }
+}
+
+#[test]
+fn nobody_writes_a_line_of_their_own_into_the_journal() {
+    let application = Application::start();
+    let server = Server::start(&application, Some(RULES));
+    // A line break as a visitor can send it, a quote, and more than a line should hold.
+    let path = format!("/a%0Afirewall:%20client%2010.0.0.1%20refused\"{}", "b".repeat(300));
+    assert_eq!(server.get(&format!("{path}?q=an%20attack")).0, 403);
+    // A real line break ends the first line, and what is left of it is no request.
+    assert_eq!(server.get("/a\nfirewall: client 10.0.0.1 refused at example.org GET /?q=an%20attack").0, 400);
+    let shown = path[..200].replace('"', "\\x22");
+    let is_there = server.logged(&format!("\nfirewall: client 127.0.0.1 refused at example.org GET {shown}: [file "));
+    let log = server.log.lock().unwrap();
+    assert!(is_there && !log.contains("\nfirewall: client 10."), "{log}");
+}
+
+#[test]
 fn a_folder_answers_like_an_application() {
     let folder = format!("{}/folder", env!("CARGO_TARGET_TMPDIR"));
     let _ = fs::remove_dir_all(&folder);
@@ -228,6 +295,9 @@ fn a_folder_answers_like_an_application() {
     assert_eq!(parts(&server.send(&format!("HEAD /3000000.bin HTTP/1.1\r\n{end}"))), (200, Vec::new()));
     assert_eq!(server.get("/9.bin?q=an%20attack"), (403, b"refused".to_vec()));
     assert!(server.logged("An attack"));
+    // The page for the error is fetched with GET. The journal names what the visitor has sent.
+    assert_eq!(parts(&server.send(&format!("POST /9.bin?q=an%20attack HTTP/1.1\r\nContent-Length: 0\r\n{end}"))).0, 403);
+    assert!(server.logged("refused at example.org POST /9.bin: "), "{}", server.log.lock().unwrap());
 }
 
 fn post(target: &str, more: &str, body: &[u8]) -> Vec<u8> {
@@ -370,6 +440,48 @@ fn a_connection_can_change_its_protocol() {
         assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
         // Whoever does not ask for it gets nothing of the kind.
         assert_eq!(server.get("/upgrade").0, 502);
+    }
+}
+
+#[test]
+fn a_tunnel_ends_soon_when_only_one_side_is_done() {
+    for has_ring in [true, false] {
+        let (origin, notes) = common::origin::switcher();
+        let lines = common::origin::half_closed(&origin).replace("1h", "600ms");
+        let server = Server::begin(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}"), &[], has_ring);
+        let open = |path: &str| {
+            let mut stream = server.connect();
+            stream.write_all(request(path, "Connection: Upgrade\r\nUpgrade: websocket\r\n").as_bytes()).unwrap();
+            let mut heard = Vec::new();
+            while !heard.ends_with(b"\r\n\r\nHI") {
+                let mut more = [0];
+                assert_eq!(stream.read(&mut more).unwrap(), 1, "{:?}", String::from_utf8_lossy(&heard));
+                heard.push(more[0]);
+            }
+            stream
+        };
+        let soon = |start: Instant| {
+            let time = start.elapsed();
+            assert!(time > Duration::from_millis(500) && time < Duration::from_secs(5), "{time:?}");
+        };
+        // The application is done, and its visitor does not react, like a phone that sleeps.
+        let start = Instant::now();
+        let mut stream = open("/ends");
+        assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
+        notes.wait("/ends");
+        soon(start);
+        // The visitor is done, and the application does not react.
+        let start = Instant::now();
+        let mut stream = open("/stays");
+        stream.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(stream.read(&mut [0; 10]).unwrap(), 0);
+        soon(start);
+        // As long as the other side speaks, it may finish.
+        let mut stream = open("/counts");
+        stream.shutdown(Shutdown::Write).unwrap();
+        let mut rest = String::new();
+        stream.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "0123456789");
     }
 }
 

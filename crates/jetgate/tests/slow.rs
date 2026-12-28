@@ -175,11 +175,11 @@ fn without_a_folder_it_goes_on_as_the_visitor_wants() {
         format!("temporary-files {folder}\nexample.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}")
     };
     let server = Server::with(&config("nowhere"), &[]);
-    for path in ["/length", "/chunks"] {
+    for path in ["/two/length", "/two/chunks"] {
         let stream = visitor(&server, path, "");
-        wait();
+        notes.wait_until_stuck(path);
         assert!(!notes.has(&format!("{path} is done")), "{path}");
-        assert!(rest(stream) == body(LARGE), "{path}");
+        assert!(rest(stream) == body(LARGE).repeat(2), "{path}");
     }
     // At its start and with each visitor.
     for part in ["", " (GET example.org/"] {

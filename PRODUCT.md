@@ -1,6 +1,7 @@
 # jetgate
 
-A web server with full security built in, made to be the fastest one there is.
+A web server, reverse proxy and load balancer with an integrated web application firewall, cache and certificate management, in one free
+program, made to be the fastest one there is.
 
 ## Who it is for
 
@@ -31,6 +32,8 @@ disk or the cache.
   - access by address, password or client certificate, for a whole site or a part of it
   - an audit log that leaves out personal data unless you ask for it
   - a process that gives up its rights after the start and runs in a sandbox
+- What others keep for a paid edition, for everybody: health checks, purging, numbers for everything, visitors who stay with one member,
+  logins with JSON Web Tokens and OpenID Connect, and limits, blocks and purges that several machines share
 - Packages, so that `apt install` or its equal on any common Linux distribution is all it takes
 
 ## Out of scope
@@ -101,8 +104,14 @@ disk or the cache.
 - 2026-12-26: what is good for everyone is on without a line in the configuration: HTTP/2, HTTP/3, certificates, compression, the
   check for attacks and sensible limits. The configuration says only what is special about a site.
 - 2026-12-26: the words on GitHub and on the website are as strong as the numbers allow. The claim comes first and the proof
-  right below it. The slogan is "Everyone else hits the wall."
+  right below it.
 - 2026-12-26: post-quantum encryption is on for everyone and costs nothing. The key exchange always has two locks, a curve and
   ML-KEM, and no line of an old configuration takes the second one away without a word. Whoever wants can refuse visitors without it.
 - 2026-12-26: the first release waits until one jetgate has replaced nginx, Angie, H2O, HAProxy and Envoy on a server in production,
   and is faster there than each of them and than the best combination of them. Until then the code is public and the packages wait.
+- 2026-12-27: there is one edition, and everything is in it. What others keep for a paid edition is built here for everybody, each piece
+  so that it is better in its foundation than the one that is sold. The README and the website open with what the others cannot change:
+  what they live from, how they are built, and what all their users rely on. The speed is the proof.
+- 2026-12-27: website, README and documentation use formal words, in the terms that the industry uses, for somebody who has to decide.
+  They convince by showing: every section has a picture of a real measurement or a real recording, and little text around it. Charts
+  carry their unit, conditions and source, and what is missing is named. There is no slogan.

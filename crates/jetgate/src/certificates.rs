@@ -75,8 +75,6 @@ impl Troubles {
 struct Keeper {
     live: Arc<Live>,
     orders: Vec<Order>,
-    /// The order that each name belongs to.
-    places: HashMap<String, usize>,
 }
 
 /// The thread that gets certificates and renews them.
@@ -111,7 +109,7 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
     // A run that is stopped before it begins only tells what is stored.
     let stopped = Arc::new(Control::default());
     stopped.stop();
-    run(&settings(stopped), &wanted, &answers, |event| keeper.take(event, true));
+    run(&settings(stopped), &wanted, &answers, |place, event| keeper.take(place, event, true));
     for Order { wanted, sites, .. } in keeper.orders.iter().filter(|order| is_start && order.shown.is_none()) {
         let from = wanted.issuer.directory.split('/').nth(2).unwrap_or_default();
         eprintln!(
@@ -128,7 +126,7 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
             eprintln!("{why}");
             keeper.orders.iter().for_each(|order| keeper.note(&order.wanted.names, why, 0));
         });
-        run(&settings, &wanted, &answers, |event| keeper.take(event, false));
+        run(&settings, &wanted, &answers, |place, event| keeper.take(place, event, false));
     });
     Some(Running { control, thread })
 }
@@ -146,6 +144,7 @@ fn meanwhile(config: &Config, sites: &[usize]) -> &'static str {
 impl Keeper {
     /// Each site gets a certificate. Those on several ports that share a name share the certificate too.
     fn new(live: Arc<Live>, base: &Path) -> Self {
+        // The second one has the order that each name belongs to.
         let (mut orders, mut places): (Vec<Order>, HashMap<String, usize>) = Default::default();
         for (number, tls) in live.config.all_tls() {
             let Certificate::Automatic { issuer, names, files } = &tls.certificate else { continue };
@@ -170,7 +169,7 @@ impl Keeper {
                 });
             }
         }
-        Self { live, orders, places }
+        Self { live, orders }
     }
 
     /// Keeps what has gone wrong for whoever asks.
@@ -179,14 +178,14 @@ impl Keeper {
         orders.extend(names.iter().map(|name| (name.clone(), (why.to_owned(), again))));
     }
 
-    /// Has the workers use what is new. At the start nothing is said, because the thread tells all of it once more.
-    fn take(&mut self, event: Event, is_start: bool) {
-        let (Event::Ready { names, .. } | Event::Failed { names, .. }) = &event;
-        let Some(&place) = names.iter().find_map(|name| self.places.get(name)) else { return };
+    /// Has the workers use what is new for this order. At the start nothing is said, because the thread tells all of it once more.
+    fn take(&mut self, place: usize, event: Event, is_start: bool) {
         match &event {
             Event::Ready { names, .. } => {
-                let orders = &self.live.ports.troubles.orders;
-                orders.lock().unwrap_or_else(PoisonError::into_inner).retain(|name, _| !covers(names, name));
+                // The certificate may have the names of other orders too, and those have their own troubles.
+                let (orders, own) = (&self.live.ports.troubles.orders, &self.orders[place].wanted.names);
+                let mut orders = orders.lock().unwrap_or_else(PoisonError::into_inner);
+                orders.retain(|name, _| !(own.contains(name) && covers(names, name)));
             }
             Event::Failed { names, why, again } => self.note(names, why, *again),
         }
@@ -201,7 +200,7 @@ impl Keeper {
                     Ok(certificate) => certificate,
                     Err(problem) => return eprintln!("{}: the new certificate cannot be used. {problem}", names.join(", ")),
                 };
-                let lacks: Vec<_> = order.wanted.names.iter().filter(|name| !covers(&names, name)).cloned().collect();
+                let (names, lacks): (Vec<_>, Vec<_>) = order.wanted.names.iter().cloned().partition(|name| covers(&names, name));
                 order.sites.iter().for_each(|&site| self.live.ports.renew(site, slice::from_ref(&certificate), lacks.clone()));
                 (order.shown, order.said) = (first, String::new());
                 if !is_start {

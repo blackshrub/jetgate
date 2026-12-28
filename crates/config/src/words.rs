@@ -117,12 +117,18 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Asks for a name and a password.",
     ),
     (
+        "token",
+        Anywhere,
+        "token keys.json\ntoken keys.json { issuer https://accounts.example.com; audience shop-api; need role admin editor }\ntoken off",
+        "Lets in only those with a good JSON Web Token. In a block stands what it has to say: issuer, audience, need. Also there: from, leeway, without-end.",
+    ),
+    (
         "ask",
         Anywhere,
         "ask 127.0.0.1:9091/verify { pass Remote-User Remote-Groups }\nask /check { set {who} {app.header.x-user} }\nask off",
         "Asks an application, or a path of the site, whether a request may pass, and passes on headers of its answer.",
     ),
-    ("need", Anywhere, "need any\nneed all", "One of allow, login and ask is enough. Otherwise all of them have to agree."),
+    ("need", Anywhere, "need any\nneed all", "One of allow, login, token and ask is enough. Otherwise all of them have to agree."),
     (
         "signed",
         Anywhere,
@@ -134,8 +140,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "limit",
         Anywhere,
-        "limit 20/s per client\nlimit 20/s per client burst 40 wait 10\nlimit 10 connections per client\nlimit none",
-        "How many requests or connections one visitor may have.",
+        "limit 20/s per client\nlimit 20/s per client burst 40 wait 10\nlimit 5/m per client for 401 403\nlimit 10 connections per client\nlimit none",
+        "How many requests or connections one visitor may have. With \"for\", only requests that end with these numbers count.",
     ),
     ("limit-status", Anywhere, "limit-status 429", "The number for those over a limit."),
     ("upload", Anywhere, "upload 50MB\nupload unlimited", "How large the body of a request may be."),
@@ -173,6 +179,12 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
          left. What is larger is passed on as it comes.",
     ),
     (
+        "app-underscore",
+        Anywhere,
+        "app-underscore on",
+        "Applications also get the headers of a request whose names have an underscore, which are left out otherwise.",
+    ),
+    (
         "app-header",
         Anywhere,
         "app-header X-Real-IP {client}\napp-header -Accept-Encoding",
@@ -206,8 +218,8 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "timeout",
         Anywhere,
-        "timeout answer 60s\ntimeout connect 5s\ntimeout idle 75s",
-        "How long something may take: head, body, idle, send, connect, app-send or answer.",
+        "timeout answer 60s\ntimeout connect 5s\ntimeout idle 75s\ntimeout half-closed 5s",
+        "How long something may take: head, body, idle, send, connect, app-send, answer or half-closed.",
     ),
     // The cache.
     ("cache", Anywhere, "cache 10m\ncache 200 301 10m any 1m\ncache off", "Keeps answers this long if they do not say it themselves."),
@@ -307,9 +319,10 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "group",
         Top,
-        "group shop { 10.0.0.5:8080 }\ngroup shop { 10.0.0.5:8080 weight 2; 10.0.0.6:8080 backup; pick least-busy; keep 64 60s; check /health every 2s }",
+        "group shop { 10.0.0.5:8080 }\ngroup shop { 10.0.0.5:8080 weight 2; 10.0.0.6:8080 backup; pick least-busy; keep 64 60s; check /health every 2s }\ngroup shop { 10.0.0.5:8080 limit 100; 10.0.0.6:8080 limit 100; queue 50 10s }\ngroup shop { 10.0.0.5:8080; 10.0.0.6:8080; sticky shop-server 1h }",
         "Gives a name to the addresses of an application. In its block, pick says who gets a request, keep how many connections stay open, \
-         and check how to find out who is well.",
+         and check how to find out who is well. limit is how many requests one of them gets at a time, and queue how many wait when all \
+         are at their limit, and how long. sticky names a cookie, with which a visitor stays with the one that answered first.",
     ),
     ("map", Top, "map {mobile} from {header.user-agent} { ~*phone 1 }", "Gives a value for a value."),
     ("log-format", Top, "log-format short \"{client} {request} {status}\"", "What a line of a log looks like."),
@@ -329,9 +342,9 @@ pub fn most(name: &str, first: &str) -> usize {
         "header" | "app-header" | "set" | "redirect" | "respond" | "hide" | "compress" | "rules" => usize::MAX,
         "links" => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
-        "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "expires" | "ready-made"
-        | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers" | "http3"
-        | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
+        "files" | "file" | "metrics" | "list" | "default-type" | "charset" | "errors-from-app" | "app-underscore" | "expires"
+        | "ready-made" | "compress-learn" | "speed" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "workers"
+        | "http3" | "pid-file" | "temporary-files" | "finish-within" | "app-finishes" | "early-hints" | "app-proxy" | "idle" => 1,
         "login" | "app-redirect" | "timeout" | "client-certificates" | "user" | "log-format" | "match" | "tls" | "buffer" => 2,
         "app-certificate" | "certificate" => 3,
         "cache-store" => 4,
@@ -367,6 +380,8 @@ pub const ELSEWHERE: &[(&str, &str)] = &[
     ("basic_auth", "login"),
     ("basicauth", "login"),
     ("auth_request", "ask"),
+    ("auth_jwt", "token"),
+    ("jwt", "token"),
     ("secure_link", "signed"),
     ("disable_symlinks", "links"),
     ("sub_filter", "replace"),

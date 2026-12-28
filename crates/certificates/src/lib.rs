@@ -3,7 +3,6 @@
 mod acme;
 mod client;
 mod der;
-mod json;
 mod store;
 mod text;
 
@@ -26,6 +25,7 @@ use std::{
 };
 use store::Tries;
 pub use text::{day, from_base64};
+use tokens::json;
 
 /// Who gives the certificates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,28 +217,30 @@ const ASK_AGAIN: u64 = 21600;
 /// Seconds between two tries for the same names, also if the owner asks for one.
 const AT_LEAST: u64 = 60;
 
-/// Keeps the wanted certificates in the folder and up to date until it is stopped. It needs a thread of its own.
-pub fn run(settings: &Settings, wanted: &[Wanted], answers: &Answers, mut tell: impl FnMut(Event)) {
-    let mut tasks: Vec<_> = wanted.iter().filter(|wanted| !wanted.names.is_empty()).map(Task::new).collect();
-    for task in &mut tasks {
-        task.resume(settings, &mut tell);
+/// Keeps the wanted certificates in the folder and up to date until it is stopped. It needs a thread of its own. What it tells comes with
+/// the place of what was wanted, because a certificate may have names that somebody else here wants too.
+pub fn run(settings: &Settings, wanted: &[Wanted], answers: &Answers, mut tell: impl FnMut(usize, Event)) {
+    let wanted = wanted.iter().enumerate().filter(|(_, wanted)| !wanted.names.is_empty());
+    let mut tasks: Vec<_> = wanted.map(|(place, wanted)| (place, Task::new(wanted))).collect();
+    for (place, task) in &mut tasks {
+        task.resume(settings, &mut |event| tell(*place, event));
     }
     let mut accounts = Accounts { settings, open: HashMap::new() };
     loop {
-        for task in &mut tasks {
+        for (place, task) in &mut tasks {
             if settings.control.stopped() {
                 return;
             }
             if task.tries.next <= (settings.clock)() {
-                task.work(&mut accounts, answers, &mut tell);
+                task.work(&mut accounts, answers, &mut |event| tell(*place, event));
             }
         }
         if mem::take(&mut settings.control.state().hurried) {
             let now = (settings.clock)();
-            tasks.iter_mut().for_each(|task| task.hurry(now));
+            tasks.iter_mut().for_each(|(_, task)| task.hurry(now));
         }
         // At least once an hour, because the clock may have been changed.
-        let next = tasks.iter().map(|task| task.tries.next).min().unwrap_or(u64::MAX);
+        let next = tasks.iter().map(|(_, task)| task.tries.next).min().unwrap_or(u64::MAX);
         if settings.control.wait(Duration::from_secs(next.saturating_sub((settings.clock)()).min(3600))) {
             return;
         }
@@ -514,7 +516,7 @@ mod tests {
             let clock = Box::new(move || time.load(Ordering::SeqCst));
             let settings = Settings { folder: folder.into(), roots: Vec::new(), control: control.clone(), clock };
             let (send, events) = mpsc::channel();
-            let thread = thread::spawn(move || run(&settings, &wanted, &Answers::default(), |event| send.send(event).unwrap()));
+            let thread = thread::spawn(move || run(&settings, &wanted, &Answers::default(), |_, event| send.send(event).unwrap()));
             Self { control, events, thread }
         }
 
@@ -559,7 +561,7 @@ mod tests {
         let clock = Box::new(move || clock.load(Ordering::SeqCst));
         let settings = Settings { folder: folder.0.clone(), roots: Vec::new(), control: control.clone(), clock };
         let (send, events) = mpsc::channel();
-        let thread = thread::spawn(move || run(&settings, &wanted, &Answers::default(), |event| send.send(event).unwrap()));
+        let thread = thread::spawn(move || run(&settings, &wanted, &Answers::default(), |_, event| send.send(event).unwrap()));
         let next = || events.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(matches!(next(), Event::Ready { names, until, .. } if names == ["kept.example"] && until == 1_800_000_000 + 6 * 86400));
         for pause in [60, 300, 1800] {

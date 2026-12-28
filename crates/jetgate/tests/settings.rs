@@ -148,8 +148,9 @@ fn steps_change_where_a_request_goes() {
     let application = Application::start();
     let lines = format!(
         "rewrite ^/old/(.*)$ /head/{{1}} stop\nrewrite ^/moved/(?<rest>.*)$ /to/{{rest}} 301
-        if {{method}} is POST {{ respond 405 }}\nif {{query.go}} ~ ^b(.)d$ {{ set {{found}} {{1}} }}\nif {{kind}} is phone {{ redirect 302 /small{{uri}} }}
+        if {{method}} is POST PATCH {{ respond 405 }}\nif {{query.go}} ~ ^b(.)d$ {{ set {{found}} {{1}} }}\nif {{kind}} is phone {{ redirect 302 /small{{uri}} }}
         if not {{header.x-key}} is \"\" {{ respond 200 \"key {{header.x-key}}\" }}
+        /read {{ if {{method}} is not GET HEAD {{ respond 403 }}\nrespond 204 }}
         /head/* {{ app http://{} }}\n/found {{ respond 200 \"found {{found}}\" }}\n/ {{ respond 200 \"home of {{host}}\" }}",
         application.address
     );
@@ -166,8 +167,18 @@ fn steps_change_where_a_request_goes() {
     has(&ask(&server, "/", ""), &["\r\n\r\nhome of example.org"]);
     // An old client that names no host gets the first site.
     has(&String::from_utf8_lossy(&server.send("GET / HTTP/1.0\r\n\r\n")), &["200 ", "\r\n\r\nhome of example.org"]);
-    let post = server.send("POST / HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    assert_eq!(parts(&post).0, 405);
+    for (method, path, status) in [
+        ("POST", "/", 405),
+        ("PATCH", "/", 405),
+        ("PUT", "/", 200),
+        ("GET", "/read", 204),
+        ("HEAD", "/read", 204),
+        ("PUT", "/read", 403),
+        ("DELETE", "/read", 403),
+    ] {
+        let request = format!("{method} {path} HTTP/1.1\r\nHost: example.org\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        assert_eq!(parts(&server.send(&request)).0, status, "{method} {path}");
+    }
 }
 
 /// `{path}` is the file that was found by the time the answer goes out. What Apache's lines say about addresses relies on this.
@@ -206,6 +217,49 @@ fn limits_hold() {
     long.read_to_string(&mut answer).unwrap();
     has(&answer, &["200 ", "slow"]);
     has(&ask(&server, "/one/bytes/1", ""), &["200 "]);
+}
+
+/// The numbers of the answers to so many forms that are sent at once.
+fn forms(server: &Server, target: &str, count: usize) -> Vec<String> {
+    let text = request(target, "Content-Length: 0\r\nConnection: close\r\n").replacen("GET", "POST", 1);
+    let send = || {
+        let (mut client, mut answer) = (server.connect(), String::new());
+        client.write_all(text.as_bytes()).unwrap();
+        client.read_to_string(&mut answer).unwrap();
+        answer[9..12].to_string()
+    };
+    let mut all: Vec<String> = thread::scope(|scope| {
+        let threads: Vec<_> = (0..count).map(|_| scope.spawn(send)).collect();
+        threads.into_iter().map(|thread| thread.join().unwrap()).collect()
+    });
+    all.sort();
+    all
+}
+
+#[test]
+fn only_bad_ends_count() {
+    let lines = "/bad { limit 5/m per client for 401 403 as login; respond 401 }\n/good { limit 5/m per client for 401 403 as login; respond 200 ok }
+        /gone { limit 2/m per client for 400-499; respond 404 }\n/guess/* { limit 2/m per client for 200; app http://ADDRESS/ }
+        /fine/* { limit 2/m per client for 500; app http://ADDRESS/ }\n/left/* { limit 1/m per client for 200; app http://ADDRESS/ }";
+    let application = Application::start();
+    let server = site(&lines.replace("ADDRESS", &application.address.to_string()));
+    let one = |target: &str| forms(&server, target, 1).remove(0);
+    // Good ones cost nothing. After five bad ones, nobody is asked any more.
+    (0..20).for_each(|_| assert_eq!(one("/good"), "200"));
+    (0..5).for_each(|_| assert_eq!(one("/bad"), "401"));
+    assert_eq!((one("/bad"), one("/good")), ("429".into(), "429".into()));
+    let gone: Vec<bool> = (0..4).map(|_| ask(&server, "/gone", "").starts_with("HTTP/1.1 404")).collect();
+    assert_eq!(gone, [true, true, false, false]);
+    // Many guesses at once get no further than one after the other, and good ones wait for each other instead of being refused.
+    assert_eq!(forms(&server, "/guess/slow/300", 8), ["200", "200", "429", "429", "429", "429", "429", "429"]);
+    assert_eq!(forms(&server, "/fine/slow/100", 8), ["200"; 8]);
+    // Hanging up before the answer does not save the only try.
+    let mut client = server.connect();
+    client.write_all(request("/left/slow/400", "Content-Length: 0\r\n").replacen("GET", "POST", 1).as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    drop(client);
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(one("/left/bytes/1"), "429");
 }
 
 #[test]

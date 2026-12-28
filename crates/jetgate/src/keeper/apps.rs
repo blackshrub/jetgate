@@ -98,6 +98,10 @@ pub(super) fn remember(path: &Path, config: &Config) {
     let text = fs::read_to_string(file(path)).unwrap_or_default();
     let paused = text.lines().filter_map(|line| line.rsplit_once(' '));
     for (address, since) in paused.filter(|(address, _)| known.contains(*address)) {
+        if since == health::ENDED {
+            health::end(address);
+            continue;
+        }
         let since = since.parse().unwrap_or_else(|_| seconds());
         health::pause(address, since);
         eprintln!("{address} is still paused, for {} now. Send requests there again with: jetgate resume {address}", ago(since));
@@ -120,6 +124,16 @@ fn save(path: &Path) -> Result<(), String> {
 }
 
 impl Keeper {
+    /// How many requests the servers before this one have said to be under way there: for an address, or for one in a group.
+    fn held(&self, name: &str) -> u32 {
+        self.older.iter().filter_map(|older| older.busy.get(name)).sum()
+    }
+
+    /// How many requests are under way for an application, also in the servers before this one.
+    fn under_way(&self, row: &Row) -> u32 {
+        row.health.busy() + self.held(&health::in_group(row.group, &row.address))
+    }
+
     pub(super) fn apps(&self) -> Result<String, String> {
         let (rows, paused) = (rows(&self.live.config), health::paused());
         if rows.is_empty() {
@@ -134,7 +148,7 @@ impl Keeper {
         let mut out = format!("  {first:<long$}  {second:<wide$}  State     Requests\n");
         for row in &rows {
             let (state, more) = row.state(paused.get(&row.address).copied());
-            let line = format!("  {:<long$}  {:<wide$}  {state:<8}  {:>8}  {more}", row.address, group(row), row.health.busy());
+            let line = format!("  {:<long$}  {:<wide$}  {state:<8}  {:>8}  {more}", row.address, group(row), self.under_way(row));
             let _ = writeln!(out, "{}", line.trim_end());
         }
         if !paused.is_empty() {
@@ -171,7 +185,7 @@ impl Keeper {
                 quoted(&why),
                 number(paused.get(&row.address).copied()),
                 row.about.backup,
-                row.health.busy()
+                self.under_way(row)
             )
         };
         let all: Vec<String> = rows(&self.live.config).iter().map(one).collect();
@@ -230,6 +244,24 @@ impl Keeper {
         Ok(said)
     }
 
+    /// Ends what is still under way for one that is paused, also in the servers before this one. Nobody stays with it any more.
+    pub(super) fn end_there(&mut self, text: &str) -> Result<String, String> {
+        let address = self.meant(text)?;
+        if !health::paused().contains_key(&address) {
+            return Err(format!("{address} is not paused any more, so nothing has ended there. See how it is with: jetgate apps\n"));
+        }
+        let left = count((health::busy(&address) + self.held(&address)) as usize, "request");
+        health::end(&address);
+        self.shared.wake();
+        self.tell_older(&format!("end {address}"));
+        eprintln!("{address} does not go on with what it had ({left}), because somebody has said \"jetgate pause --end\"");
+        let mut said = format!("Ended there: {left}.\n");
+        if let Err(why) = save(&self.place.path) {
+            said += &why;
+        }
+        Ok(said)
+    }
+
     pub(super) fn resume(&mut self, text: &str) -> Result<String, String> {
         // It may be gone from the configuration since then.
         let address = if health::paused().contains_key(text) { text.to_owned() } else { self.meant(text)? };
@@ -262,9 +294,8 @@ impl Keeper {
     /// How many requests are under way for one that is paused, and how many servers before this one have not said it yet.
     pub(super) fn busy(&self, text: &str) -> Result<String, String> {
         let address = self.meant(text)?;
-        let told: u32 = self.older.iter().filter_map(|older| older.busy.get(&address)).sum();
         let silent = self.older.iter().filter(|older| !older.busy.contains_key(&address)).count();
-        Ok(format!("{} {silent}\n", health::busy(&address) + told))
+        Ok(format!("{} {silent}\n", health::busy(&address) + self.held(&address)))
     }
 
     /// Nobody can say "resume" for what is not there any more.
@@ -283,13 +314,20 @@ impl Keeper {
         }
     }
 
-    /// Tells the server after this one how many requests are still under way for those that are paused.
+    /// Tells the server after this one how many requests are still under way here.
     pub(super) fn tell_busy(&mut self) {
         let Some(heir) = self.heir.as_mut().filter(|heir| heir.stage != Stage::Starting) else { return };
-        for address in health::paused().into_keys() {
-            let busy = health::busy(&address);
-            if heir.told_busy.get(&address) != Some(&busy) && heir.line.say_now(&format!("busy {address} {busy}")).is_ok() {
-                heir.told_busy.insert(address, busy);
+        // Somebody may wait for one that is paused, and has to hear that there are none too.
+        let paused = health::paused().into_keys().map(|address| (health::busy(&address), address));
+        let mut all: Vec<(u32, String)> = paused.collect();
+        let groups = health::busy_in_groups();
+        // Of the others, it only has to hear that when it knows of some.
+        let is_over = |name: &str, told: u32| told > 0 && name.contains('\n') && !groups.contains_key(name);
+        all.extend(heir.told_busy.iter().filter(|(name, told)| is_over(name, **told)).map(|(name, _)| (0, name.clone())));
+        all.extend(groups.into_iter().map(|(name, busy)| (busy, name)));
+        for (busy, name) in all {
+            if heir.told_busy.get(&name) != Some(&busy) && heir.line.say_now(&format!("busy {name} {busy}")).is_ok() {
+                heir.told_busy.insert(name, busy);
             }
         }
     }

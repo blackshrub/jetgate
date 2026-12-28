@@ -532,7 +532,7 @@ fn a_folder_beside_an_answer_is_never_sent() {
 fn rules(text: &str, path: &str) -> String {
     let mut sources = Sources::default();
     let file = sources.add("jetgate.conf".as_ref(), text.to_owned());
-    let (config, _) = load(&config::tree::parse(&sources, file).ok().unwrap()).ok().unwrap();
+    let (config, _) = load(&config::tree::parse(&sources, file).ok().unwrap(), std::path::Path::new("")).ok().unwrap();
     format!("{:?}", config.sites[0].find(path.as_bytes()).settings.access)
 }
 

@@ -1,7 +1,7 @@
 //! Connections that go on to an application, whatever is spoken in them. The name in their TLS greeting says to which one. With `tcp://`
 //! they go on as they came, with `tls://` jetgate takes the encryption off.
 use crate::{
-    application::Busy,
+    application::{Busy, Refused},
     clock,
     exchange::fault::Fault,
     known::Visitor,
@@ -250,8 +250,13 @@ async fn send_on(
             }
         }
         let Some((link, member)) = connect(&setup, stream, client).await else { break 'end Ended::Unreachable };
-        busy = Some(member);
-        join(&socket, &link, stream, &told, came, &count).await
+        let member = busy.insert(member);
+        let joined = pin!(async { Ok(join(&socket, &link, stream, &told, came, &count).await) });
+        member.unless_over(joined).await.unwrap_or_else(|_| {
+            // What breaks off must not look complete.
+            net::reset(socket.as_raw_fd());
+            Ended::ApplicationLost
+        })
     };
     counting.iter().for_each(|counting| counting.end(ended));
     let logs = &setup.live.stream_logs[number];
@@ -286,8 +291,15 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Sock
     }
     let mut tried = 0;
     for _ in 0..group.members().len() {
-        let (number, member) = group.choose(&key, tried)?;
-        let busy = Busy::new(member.clone());
+        let mut chosen = group.choose(&key, tried, None);
+        if matches!(chosen, Err(Refused::Full)) {
+            chosen = group.wait(&key, tried, None).await;
+            if chosen.is_err() {
+                complain(stream, &group.members()[0].name, "it has as many connections as its limit allows, as has everybody in its group");
+            }
+        }
+        let (number, busy) = chosen.ok()?;
+        let member = &busy.0;
         match member.connect(stream.connect).await {
             Ok(link) => {
                 member.health.has_answered();

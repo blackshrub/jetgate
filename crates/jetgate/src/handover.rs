@@ -43,10 +43,13 @@ const TEXT: usize = 64 * 1024;
 const TASK: &str = "JETGATE_TASK";
 const TAKE_OVER: &str = "take over";
 const STAND_IN: &str = "stand in";
+const GO_BEHIND: &str = "go to the background";
 
 pub enum Task {
     /// To take the place of the one at the other end.
     TakeOver(Line),
+    /// To be the server in the background. The one at the other end has been called and waits until it is ready.
+    GoBehind(Line),
     /// To stand where the first server stood, until the last one has ended.
     StandIn,
 }
@@ -56,6 +59,7 @@ pub fn task() -> Option<Task> {
     match env::var(TASK).ok()?.as_str() {
         STAND_IN => Some(Task::StandIn),
         TAKE_OVER => Line::from_input().map(Task::TakeOver),
+        GO_BEHIND => Line::from_input().map(Task::GoBehind),
         _ => None,
     }
 }
@@ -226,7 +230,7 @@ pub struct Older {
     pub line: Line,
     /// How many visitors it has said to have.
     pub left: usize,
-    /// How many requests are still under way there for the applications that are paused.
+    /// How many requests are still under way there: for each address that is paused, and for each address in a group.
     pub busy: BTreeMap<String, u32>,
 }
 
@@ -338,18 +342,43 @@ impl Program {
         which(&self.path).is_some_and(|now| self.file != Some(now))
     }
 
-    /// Starts it once more, to take the place of this one.
-    pub fn start(&self) -> io::Result<(Line, u32, Said)> {
-        let (own, line) = Line::pair()?;
-        let said = Said::new()?;
+    /// The same call once more, for a task and with a line to this process.
+    fn again(&self, task: &str, line: Line) -> Command {
         let mut command = Command::new(&self.path);
         if let [name, args @ ..] = &self.args[..] {
             command.arg0(name).args(args);
         }
+        command.env(TASK, task).current_dir(&self.folder).stdin(Stdio::from(line.0));
+        command
+    }
+
+    /// Starts it once more, to take the place of this one.
+    pub fn start(&self) -> io::Result<(Line, u32, Said)> {
+        let (own, line) = Line::pair()?;
+        let said = Said::new()?;
         // systemd has named this process as the one that it wants to hear from.
-        command.env(TASK, TAKE_OVER).env_remove("WATCHDOG_PID");
-        let child = command.current_dir(&self.folder).stdin(Stdio::from(line.0)).stderr(Stdio::from(said.0.try_clone()?)).spawn()?;
+        let child = self.again(TAKE_OVER, line).env_remove("WATCHDOG_PID").stderr(Stdio::from(said.0.try_clone()?)).spawn()?;
         Ok((own, child.id(), said))
+    }
+
+    /// Starts it once more in the background, where no terminal can end it, and waits. Whether it is ready: if not, it has said why.
+    pub fn go_behind(&self) -> io::Result<bool> {
+        let (own, line) = Line::pair()?;
+        let mut command = self.again(GO_BEHIND, line);
+        // SAFETY: the call takes no memory and no lock, so it may stand between the two processes.
+        unsafe { command.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }) };
+        let mut server = command.stdout(Stdio::null()).spawn()?;
+        // It holds the other end of the line, which has to close with the server.
+        drop(command);
+        loop {
+            match own.hear() {
+                Ok(Some(_)) => return Ok(true),
+                Ok(None) => return server.wait().map(|_| false),
+                // A start may take longer than an answer does.
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -373,9 +402,15 @@ impl Said {
 }
 
 /// From now on, this process writes its messages where the server before it did.
-pub fn write_errors_to(place: &OwnedFd) {
+pub fn write_errors_to(place: &impl AsRawFd) {
     // SAFETY: the call takes no pointer.
     unsafe { libc::dup2(place.as_raw_fd(), libc::STDERR_FILENO) };
+}
+
+/// Whether the messages of this process go into this file.
+pub fn writes_errors_to(path: &Path) -> bool {
+    let place = |path: &Path| path.metadata().ok().map(|about| (about.dev(), about.ino()));
+    place(Path::new("/proc/self/fd/2")).is_some_and(|now| place(path) == Some(now))
 }
 
 /// Becomes a process that needs hardly any memory, and stays until the servers after it have ended. Whoever has started this one, be it a

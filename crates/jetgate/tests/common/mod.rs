@@ -1,6 +1,7 @@
 //! Runs the server in front of a small application.
 #![allow(dead_code, reason = "no test needs all of it")]
 pub mod authority;
+pub mod bearer;
 pub mod forms;
 pub mod origin;
 pub mod visitors;
@@ -275,7 +276,7 @@ impl Server {
         let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         // A site that gets its certificate by itself must not do so for a test.
         let issuer = if config.contains("certificates ") { "" } else { "; certificates https://127.0.0.1:1/directory" };
-        let workers = if config.contains("http {") {
+        let workers = if ["http {", "stream {"].iter().any(|block| config.contains(block)) {
             "worker_processes 2;"
         } else if config.starts_with("Listen ") {
             "# Lines of Apache"

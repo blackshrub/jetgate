@@ -50,7 +50,7 @@ impl Log {
     }
 }
 
-fn open(path: &Path) -> io::Result<File> {
+pub fn open(path: &Path) -> io::Result<File> {
     File::options().append(true).create(true).open(path)
 }
 
@@ -149,9 +149,36 @@ fn escape(value: &[u8], is_json: bool, out: &mut Vec<u8>) {
     }
 }
 
+/// Writes one word of a line for people. What a visitor has sent can neither end the word or the line, nor fill the journal.
+pub fn word(value: &[u8], out: &mut Vec<u8>) {
+    const LONGEST: usize = 200;
+    if value.is_empty() {
+        out.push(b'-');
+    }
+    for &c in value.iter().take(LONGEST) {
+        if is_odd(c) || c == b' ' {
+            let _ = write!(out, "\\x{c:02X}");
+        } else {
+            out.push(c);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_word_ends_neither_itself_nor_its_line() {
+        let written = |value: &[u8]| {
+            let mut out = Vec::new();
+            word(value, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(written(b"/a\nfirewall: \"b\"\\\xe9"), r"/a\x0Afirewall:\x20\x22b\x22\x5C\xE9");
+        assert_eq!(written(&[b'a'; 201]), "a".repeat(200));
+        assert_eq!(written(b""), "-");
+    }
 
     #[test]
     fn escapes_what_was_sent() {

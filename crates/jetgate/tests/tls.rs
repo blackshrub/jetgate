@@ -1,7 +1,11 @@
 //! Checks what visitors see who come over TLS. A small authority of our own signs the certificates, so clients check them for real.
 mod common;
 
-use common::{authority::*, *};
+use common::{
+    authority::*,
+    origin::{check_stays, shop},
+    *,
+};
 use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::aws_lc_rs::kx_group, pki_types::ServerName};
 use std::{
     fs,
@@ -71,6 +75,26 @@ fn everything_works_over_tls_too() {
         assert_eq!(ask(&mut stream, "/", "Connection: close\r\n").2, b"home");
         assert_eq!(stream.read(&mut [0; 9]).unwrap(), 0);
     }
+}
+
+/// Many programs send a small piece only once the one before has arrived. After the handshake they need a sign of that, or their
+/// request waits 40 ms for the kernel to give one.
+#[test]
+fn a_visitor_hears_something_right_after_the_handshake() {
+    let server = start("respond 200 hello", "", &[]);
+    let name = ServerName::try_from("site.test").unwrap();
+    let mut visitor = ClientConnection::new(client(false, false), name).unwrap();
+    let mut socket = server.connect();
+    while visitor.is_handshaking() {
+        visitor.complete_io(&mut socket).unwrap();
+    }
+    visitor.write_tls(&mut socket).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let count = visitor.read_tls(&mut socket).expect("the server says nothing before the first request");
+    assert!(count > 0, "the server has closed the connection");
+
+    let mut stream = BufReader::new(StreamOwned::new(visitor, socket));
+    assert_eq!(ask(&mut stream, "/", "").0, 200);
 }
 
 #[test]
@@ -211,10 +235,12 @@ fn a_site_can_demand_the_safe_key_exchange() {
 
 #[test]
 fn whoever_speaks_http_at_a_port_for_https_is_told_where_to_go() {
-    let server = start("respond 200", "respond 200", &[]);
+    let server = start("header Strict-Transport-Security max-age=63072000\n respond 200", "respond 200", &[]);
     let head = String::from_utf8(server.send("GET /a?b HTTP/1.1\r\nHost: site.test\r\nConnection: close\r\n\r\n")).unwrap();
     let place = format!("https://site.test:{}/a?b", server.address.port());
     assert!(head.starts_with("HTTP/1.1 301 ") && head.contains(&format!("\r\nlocation: {place}\r\n")), "{head}");
+    // What the site says about its answers is for those over TLS.
+    assert!(!head.contains("trict-"), "{head}");
 }
 
 #[test]
@@ -285,4 +311,17 @@ fn mistakes_name_the_line_and_the_file() {
         assert!(!result.status.success() && said.contains("jetgate.conf:3") && said.contains(wanted), "{said}");
     }
     fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn a_visitor_stays_with_one_application_over_tls_too() {
+    let (origins, server) = shop("site.test {\n listen 127.0.0.1:0 tls\n certificate a.pem a.key", &certificates());
+    let client = client(false, false);
+    check_stays(&origins, "; Secure", &|fields| {
+        let lines: String = fields.iter().map(|(name, value)| format!("{name}: {value}\r\n")).collect();
+        let (status, head, body) = ask(&mut visit(&server, "site.test", &client), "/stay", &lines);
+        let status = (":status".to_owned(), status.to_string());
+        let fields = head.lines().filter_map(|line| line.split_once(": ")).map(|(name, value)| (name.to_lowercase(), value.to_owned()));
+        Answer { head: [status].into_iter().chain(fields).collect(), body, ..Answer::default() }
+    });
 }

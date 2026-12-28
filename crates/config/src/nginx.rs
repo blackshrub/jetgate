@@ -9,8 +9,10 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
+
+mod stream;
 
 /// What came out.
 #[derive(Default)]
@@ -239,16 +241,23 @@ pub(crate) fn include(sources: &mut Sources, lines: Vec<Line>, base: &Path, dept
             let fix = Fix::Do("Delete one of these \"include\" lines.".to_owned());
             return Err(Problem::new(word.at, "these files include each other without end", fix));
         }
-        // A copy of the folder may lie somewhere else than its paths say.
+        let pattern = word.text.find(['*', '?', '[']);
+        let folder = pattern.and_then(|start| word.text[..start].rsplit_once('/')).map(|(folder, _)| folder);
         let mut found = glob::find(base, &word.text);
         let mut rest = word.text.trim_start_matches('/');
-        while found.is_empty() && word.text.starts_with('/') {
+        // A copy of the folder may lie somewhere else than its paths say. If the folder is there, it has no such files, and that is all.
+        let is_elsewhere = word.text.starts_with('/') && !folder.is_some_and(|folder| Path::new(folder).is_dir());
+        while found.is_empty() && is_elsewhere {
             let Some((_, shorter)) = rest.split_once('/') else { break };
+            // Without any folder, a pattern would find the file that it stands in.
+            if pattern.is_some() && !shorter.contains('/') {
+                break;
+            }
             rest = shorter;
             found = glob::find(base, rest);
         }
         let name = word.text.rsplit('/').next().unwrap_or("");
-        if found.is_empty() && !word.text.contains(['*', '?', '[']) && !STANDARD.contains(&name) {
+        if found.is_empty() && pattern.is_none() && !STANDARD.contains(&name) {
             return Err(crate::load::no_file(base, &word));
         }
         for path in found {
@@ -559,7 +568,6 @@ const NOT_NEEDED: &[&str] = &[
     "timer_resolution",
     "types_hash_bucket_size",
     "types_hash_max_size",
-    "underscores_in_headers",
     "uninitialized_variable_warn",
     "use",
     "variables_hash_bucket_size",
@@ -647,7 +655,7 @@ const MISSING: &[(&str, &str)] = &[
     ("state", "the addresses of a group stand in the configuration"),
     ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
     ("sticky", "visitors cannot be kept on one address of the application yet, except with \"pick by\""),
-    ("stream", "only HTTP is passed on, not plain TCP and UDP"),
+    ("stream", "it has to stand beside \"http\", not in it"),
     ("upstream_conf", "the addresses of a group stand in the configuration"),
     ("uwsgi_pass", "uWSGI is reached over HTTP: start it with --http-socket and use \"app\""),
     ("status", "the numbers of the server are where a line \"metrics\" stands"),
@@ -771,6 +779,8 @@ struct Listen {
     tls: bool,
     proxy: bool,
     default: bool,
+    /// It takes what nobody wants, only because its server comes first.
+    by_chance: bool,
 }
 
 impl Listen {
@@ -789,7 +799,7 @@ impl Listen {
         };
         let address = Some(address.to_owned()).filter(|address| !matches!(&**address, "*" | "0.0.0.0" | "[::]"));
         let default = has("default_server") || has("default");
-        Some(Self { address, port, tls: has("ssl") || all_tls, proxy: has("proxy_protocol"), default })
+        Some(Self { address, port, tls: has("ssl") || all_tls, proxy: has("proxy_protocol"), default, by_chance: false })
     }
 
     fn is_same_port(&self, other: &Self) -> bool {
@@ -807,6 +817,8 @@ struct Server<'a> {
     listens: Vec<Listen>,
     /// Without those that mean nothing.
     names: Vec<Word>,
+    /// jetgate gets the next certificates of all who come here, so nobody else has to prove anything.
+    renewed: bool,
     /// Why it has no place here.
     needless: Option<&'static str>,
 }
@@ -819,6 +831,20 @@ impl Server<'_> {
 
     fn has(&self, port: u16) -> bool {
         self.listens.iter().any(|listen| listen.is(port, port == 443))
+    }
+}
+
+/// What one server says about a port holds for all that have it.
+fn share_ports(servers: &mut [Server]) {
+    let all: Vec<Listen> = servers.iter().flat_map(|server| server.listens.clone()).collect();
+    let mut seen: Vec<Listen> = Vec::new();
+    for listen in servers.iter_mut().flat_map(|server| &mut server.listens) {
+        let same = || all.iter().filter(|other| other.is_same_port(listen));
+        let (tls, proxy) = (same().any(|other| other.tls), same().any(|other| other.proxy));
+        // The first one takes what nobody wants, unless another one says that it does.
+        let is_first = !seen.iter().any(|other| other.is_same_port(listen)) && !same().any(|other| other.default);
+        (listen.tls, listen.proxy, listen.default, listen.by_chance) = (tls, proxy, listen.default || is_first, is_first);
+        seen.push(listen.clone());
     }
 }
 
@@ -852,15 +878,31 @@ struct Translator<'a> {
     /// These lines stand in a file of ours, where an application gets the usual headers without a line.
     is_piece: bool,
     first_by_chance: Vec<At>,
-    /// The names of the server that is read now.
+    /// The names of the server that is read now, and whether jetgate gets their next certificates.
     names: Vec<String>,
+    renewed: bool,
+    /// The ports of `http`, each with the server that has it.
+    websites: Vec<(Listen, At)>,
 }
 
 /// Lines about what an application is told.
 const SET_HEADERS: [&str; 2] = ["proxy_set_header", "grpc_set_header"];
 
 /// What `daemon on` asks for, and what happens instead.
-pub const STAYS: &str = "\"daemon on\" does nothing: jetgate stays in the foreground. In a service of systemd, write Type=notify";
+pub const STAYS: &str = "\"daemon on\" counts only if jetgate is called by the name nginx, angie or openresty. Otherwise it stays in the foreground: \
+in a service of systemd, write Type=notify";
+
+/// Whether these lines tell nginx to stay in the foreground.
+pub fn stays_in_front(lines: &[Line]) -> bool {
+    lines.iter().any(|line| line.name() == "daemon" && line.words.get(1).is_some_and(|word| word.text == "off"))
+}
+
+/// The first file that these lines name for the messages of the server.
+pub fn messages_to(lines: &[Line]) -> Option<PathBuf> {
+    let named = lines.iter().filter(|line| line.name() == "error_log").filter_map(|line| line.words.get(1));
+    let is_file = |text: &&str| *text != "stderr" && !["syslog:", "memory:"].iter().any(|other| text.starts_with(other));
+    named.map(|word| &*word.text).find(is_file).map(PathBuf::from)
+}
 
 /// What "api" gives in Angie, and what is there in its place.
 const API: &str = "\"api\" gives JSON in Angie. Here it gives the numbers of jetgate, written for Prometheus and under names of their own";
@@ -875,20 +917,37 @@ pub fn translate_main(lines: &[Line]) -> Translated {
 /// Says in our language what these lines of nginx say.
 pub fn translate(lines: &[Line]) -> Translated {
     let mut translator = Translator::default();
-    let inside: Vec<Line> =
-        lines.iter().filter(|line| line.name() == "http").flat_map(|line| line.block.clone().unwrap_or_default()).collect();
-    let has_http = lines.iter().any(|line| line.name() == "http");
+    let inside = |name: &str| -> Vec<Line> {
+        lines.iter().filter(|line| line.name() == name).flat_map(|line| line.block.clone().unwrap_or_default()).collect()
+    };
+    let has = |name: &str| lines.iter().any(|line| line.name() == name);
+    let (websites, streams) = (inside("http"), inside("stream"));
     // A single file of `conf.d` or `sites-enabled` is the inside of `http`.
-    let http: &[Line] = if has_http { &inside } else { lines };
+    let is_piece = !has("http") && !has("stream");
+    let http: &[Line] = if is_piece { lines } else { &websites };
     let mut out = Vec::new();
-    if has_http {
-        for line in lines.iter().filter(|line| line.name() != "http") {
+    if !is_piece {
+        for line in lines.iter().filter(|line| !matches!(line.name(), "http" | "stream")) {
             translator.main(line, &mut out);
         }
     }
     let mut translator = Translator { problems: translator.problems, notes: translator.notes, ..Translator::default() };
     translator.learn(http);
-    translator.http(http, &mut out);
+    // What a single file does not say may stand in the one around it.
+    if has("http") && http.iter().all(|line| line.name() != "client_max_body_size") {
+        let at = Word { at: http.first().map(Line::at).unwrap_or_default(), ..Word::default() };
+        out.push(Line {
+            words: vec![word(&at, "upload"), word(&at, "1MB")],
+            block: None,
+            remarks: vec!["nginx refuses larger uploads when no line names a limit.".to_owned()],
+        });
+    }
+    if is_piece || has("http") {
+        translator.http(http, &mut out);
+    }
+    if has("stream") {
+        translator.streams(&streams, &mut out);
+    }
     Translated { lines: out, problems: translator.problems, notes: translator.notes, first_by_chance: translator.first_by_chance }
 }
 
@@ -924,6 +983,17 @@ pub(crate) fn is_fetched(path: &str) -> bool {
     ["/etc/letsencrypt/", ".acme.sh/", "/etc/acme.sh/", "/dehydrated/", "/lego/", "/var/lib/angie/acme/", "$acme_cert", "${acme_cert"]
         .iter()
         .any(|part| path.contains(part))
+}
+
+/// jetgate can prove by itself only that it answers for a name, not for all names below another one.
+fn can_get(names: &[Word]) -> bool {
+    !names.is_empty() && names.iter().all(|name| !name.text.contains(['*', '~']) && is_public(&name.text))
+}
+
+/// Whether jetgate gets the next certificates of a server. It does if it knows the program that has fetched them until now.
+fn is_renewed(names: &[Word], level: &Level) -> bool {
+    let is_known = |chain: &&Line| chain.words.get(1).is_some_and(|path| is_fetched(&path.text));
+    can_get(names) && level.list(&["ssl_certificate"]).iter().all(is_known)
 }
 
 impl<'a> Translator<'a> {
@@ -1208,8 +1278,11 @@ impl<'a> Translator<'a> {
 
     fn upstream(&mut self, line: &Line, out: &mut Vec<Line>) {
         let Some(name) = line.words.get(1) else { return };
+        let all = || line.block.iter().flatten();
+        let has_zone = all().any(|line| line.name() == "zone");
+        let has_limit = all().any(|line| line.name() == "server" && option(line, "max_conns").is_some_and(|most| most != "0"));
         let mut lines = Vec::new();
-        for line in line.block.iter().flatten() {
+        for line in all() {
             let before = lines.len();
             let first = line.words.get(1);
             match (line.name(), first) {
@@ -1223,7 +1296,15 @@ impl<'a> Translator<'a> {
                             Some(("max_fails", number)) => words.extend([word(option, "failures"), word(option, number)]),
                             Some(("fail_timeout", time)) => words.extend([word(option, "pause"), word(option, time)]),
                             None if matches!(&*option.text, "backup" | "down") => words.push(option.clone()),
-                            Some(("max_conns" | "slow_start" | "service" | "sid", _)) => {
+                            Some(("max_conns", "0")) => {}
+                            Some(("max_conns", most)) => {
+                                words.extend([word(option, "limit"), word(option, most)]);
+                                if !has_zone {
+                                    let text = "this limit holds for all workers together. Without \"zone\", each worker of nginx counts for itself";
+                                    self.note(option.at, text);
+                                }
+                            }
+                            Some(("slow_start" | "service" | "sid", _)) => {
                                 self.note(option.at, format!("\"{}\" has no meaning here yet", option.text));
                             }
                             // Names are looked up again by themselves.
@@ -1244,7 +1325,15 @@ impl<'a> Translator<'a> {
                 }
                 ("random", _) => lines.push(make(line, "pick", vec![word(&line.words[0], "random")])),
                 ("keepalive", Some(number)) => lines.push(make(line, "keep", vec![number.clone()])),
-                ("sticky" | "sticky_cookie" | "queue" | "feedback" | "backup_switch", _) => {
+                ("queue", _) if has_limit => {
+                    // nginx waits for a minute if nobody says how long.
+                    let time = word(&line.words[0], option(line, "timeout").unwrap_or("60s"));
+                    lines.push(make(line, "queue", line.words.iter().skip(1).take(1).cloned().chain([time]).collect()));
+                }
+                ("queue", _) => {
+                    self.note(line.at(), "\"queue\" is not needed: no server here has \"max_conns\", so no request has to wait for one");
+                }
+                ("sticky" | "sticky_cookie" | "feedback" | "backup_switch", _) => {
                     self.wrong(line.at(), format!("jetgate cannot do \"{}\" yet", line.name()), Fix::Skip);
                 }
                 (
@@ -1440,7 +1529,7 @@ fn uses_rules(lines: &[Line]) -> bool {
 }
 
 /// Lines outside of `http` that say something here too.
-const MAIN: &[&str] = &["http", "user", "worker_processes", "pid", "worker_shutdown_timeout"];
+const MAIN: &[&str] = &["http", "stream", "user", "worker_processes", "pid", "worker_shutdown_timeout"];
 
 /// Lines that have a translation, for suggestions.
 const TRANSLATED: &[&str] = &[
@@ -1503,6 +1592,7 @@ const TRANSLATED: &[&str] = &[
     "ssl_protocols",
     "try_files",
     "types",
+    "underscores_in_headers",
     "upstream",
 ];
 
@@ -1548,6 +1638,19 @@ impl Translator<'_> {
             // Read elsewhere.
             "server" | "location" | "listen" | "server_name" | "root" | "alias" | "try_files" | "stub_status" | "api" | "prometheus" => {}
             "set" | "if" | "rewrite" | "break" | "return" => {}
+            // Both say which names of headers pass.
+            "underscores_in_headers" | "ignore_invalid_headers" if once("underscores") => {
+                let all_pass = |level: &Level| level.word("ignore_invalid_headers").is_some_and(|word| word.text == "off");
+                let pass = |level: &Level| all_pass(level) || level.is_on("underscores_in_headers");
+                if pass(level) || level.up.is_some_and(pass) {
+                    out.push(make(line, "app-underscore", vec![own(if pass(level) { "on" } else { "off" })]));
+                }
+                if all_pass(level) {
+                    let text = "headers with an underscore in their name pass, those with other signs such as a dot are still left out";
+                    self.note(line.at(), text);
+                }
+            }
+            "underscores_in_headers" | "ignore_invalid_headers" => {}
             "upstream" | "map" | "geo" | "split_clients" | "log_format" | "limit_req_zone" | "limit_conn_zone" | "resolver" | "match"
             | "health_check" | "acme_client" => {}
             // Certificates come by themselves.
@@ -2436,9 +2539,30 @@ fn is_only_a_way_to_https(lines: &[Line], names: &[Word]) -> bool {
     is_all && found
 }
 
-/// The path that an issuer of certificates asks. The server answers there by itself.
+/// The path that an issuer of certificates asks. For what jetgate has ordered, it answers there before any line of a site.
 fn is_challenge(line: &Line) -> bool {
     line.words.iter().any(|word| word.text.trim_start_matches('^').starts_with("/.well-known/acme-challenge"))
+}
+
+/// Whether another program needs such a path. A folder for its files is only left over once jetgate gets the certificates. Whatever
+/// else stands there may hand the question on, and then somebody waits for it.
+fn is_needed(line: &Line, is_renewed: bool) -> bool {
+    let of_a_folder = ["root", "alias", "index", "autoindex", "default_type", "types", "charset", "add_header", "expires"];
+    let of_everybody = ["allow", "satisfy", "auth_basic", "auth_request", "modsecurity", "access_log", "log_not_found"];
+    let is_only_a_folder = line.block.iter().flatten().all(|line| match line.name() {
+        "try_files" => line.words.last().is_some_and(|last| last.text.starts_with('=')),
+        // Nobody is to see the folder itself.
+        "return" => matches!(&line.words[1..], [status] if status.text.starts_with('4')),
+        name => of_a_folder.contains(&name) || of_everybody.contains(&name) || NOT_NEEDED.contains(&name),
+    });
+    !is_renewed || !is_only_a_folder
+}
+
+/// Whether another program needs one of the paths in these lines.
+fn has_needed(lines: &[Line], is_renewed: bool) -> bool {
+    lines.iter().filter(|line| line.name() == "location").any(|line| {
+        if is_challenge(line) { is_needed(line, is_renewed) } else { has_needed(line.block.as_deref().unwrap_or_default(), is_renewed) }
+    })
 }
 
 impl Translator<'_> {
@@ -2465,7 +2589,7 @@ impl Translator<'_> {
                 }
             }
             if !said {
-                listens.push(Listen { address: None, port: 80, tls: all_tls, proxy: false, default: false });
+                listens.push(Listen { address: None, port: 80, tls: all_tls, proxy: false, default: false, by_chance: false });
             }
             let mut names = Vec::new();
             for word in lines.iter().filter(|line| line.name() == "server_name").flat_map(|line| &line.words[1..]) {
@@ -2491,22 +2615,12 @@ impl Translator<'_> {
             } else {
                 None
             };
-            servers.push(Server { line, lines, listens, names, needless });
+            servers.push(Server { line, lines, listens, names, renewed: false, needless });
         }
-        // What one server says about a port holds for all of them.
-        let all: Vec<Listen> = servers.iter().flat_map(|server| server.listens.clone()).collect();
-        let mut seen: Vec<Listen> = Vec::new();
-        for server in &mut servers {
-            let was_said = server.listens.iter().any(|listen| listen.default);
-            for listen in &mut server.listens {
-                let same = || all.iter().filter(|other| other.is_same_port(listen));
-                let (tls, proxy) = (same().any(|other| other.tls), same().any(|other| other.proxy));
-                // The first one takes what nobody wants, unless another one says that it does.
-                let is_first = !seen.iter().any(|other| other.is_same_port(listen)) && !same().any(|other| other.default);
-                (listen.tls, listen.proxy, listen.default) = (tls, proxy, listen.default || is_first);
-                seen.push(listen.clone());
-            }
-            if !was_said && server.listens.iter().any(|listen| listen.default) {
+        share_ports(&mut servers);
+        for server in &servers {
+            let was_said = server.listens.iter().any(|listen| listen.default && !listen.by_chance);
+            if !was_said && server.listens.iter().any(|listen| listen.by_chance) {
                 self.first_by_chance.push(server.line.at());
             }
         }
@@ -2516,9 +2630,35 @@ impl Translator<'_> {
             .filter(|server| server.is_usual() && server.has(443))
             .flat_map(|server| server.names.iter().map(|name| name.text.clone()))
             .collect();
+        let renewed: HashSet<String> = servers
+            .iter()
+            .filter(|server| server.listens.iter().any(|listen| listen.tls) && is_renewed(&server.names, &http.below(server.lines)))
+            .flat_map(|server| server.names.iter().map(|name| name.text.clone()))
+            .collect();
+        // Issuers ask at port 80. For names that only have HTTPS, the default server answers there.
+        let at_80 = servers.iter().filter(|server| server.has(80)).flat_map(|server| &server.names);
+        let mut known: HashSet<String> = at_80.map(|name| name.text.clone()).collect();
+        let others = servers.iter().filter(|server| server.is_usual()).flat_map(|server| &server.names);
+        let others: Vec<Word> = others.filter(|name| !name.text.starts_with('~') && known.insert(name.text.clone())).cloned().collect();
+        for server in &mut servers {
+            let mut names = server.names.clone();
+            if server.listens.iter().any(|listen| listen.default && listen.is(80, false)) {
+                names.extend(others.iter().cloned());
+            }
+            server.renewed = !names.is_empty() && names.iter().all(|name| renewed.contains(&name.text));
+            // The way to HTTPS that such a name gets by itself would lead past the other program.
+            if server.is_usual()
+                && !server.has(443)
+                && has_needed(server.lines, server.renewed)
+                && is_only_a_way_to_https(server.lines, &server.names)
+            {
+                server.names = names;
+            }
+        }
         for server in servers.iter_mut().filter(|server| server.is_usual()) {
             let has_other = !server.names.is_empty() && server.names.iter().all(|name| secure.contains(&name.text));
-            if !server.has(443) && has_other && is_only_a_way_to_https(server.lines, &server.names) {
+            let is_way = has_other && is_only_a_way_to_https(server.lines, &server.names);
+            if !server.has(443) && is_way && !has_needed(server.lines, server.renewed) {
                 server.needless = Some("visitors of port 80 are sent to HTTPS anyway");
             } else if server.has(443)
                 && server
@@ -2534,6 +2674,7 @@ impl Translator<'_> {
                 self.note(server.line.at(), format!("\"server\" is not needed: {why}"));
                 continue;
             }
+            self.websites.extend(server.listens.iter().map(|listen| (listen.clone(), server.line.at())));
             let usual = self.own.clone();
             for name in names_that_are_set(server.lines) {
                 if self.of_maps.contains(name) {
@@ -2549,6 +2690,7 @@ impl Translator<'_> {
         let line = server.line;
         let here = &line.words[0];
         self.names = server.names.iter().map(|name| name.text.clone()).collect();
+        self.renewed = server.renewed;
         let level = http.below(server.lines);
         let mut lines = vec![make(line, "match", vec![word(here, "like"), word(here, "nginx")])];
         let mut names = Vec::new();
@@ -2596,7 +2738,7 @@ impl Translator<'_> {
         let last = names.len() - 1;
         names.iter_mut().take(last).for_each(|name| name.comma = true);
         if server.listens.iter().any(|listen| listen.tls) {
-            self.tls(server, &level, &mut lines);
+            self.tls(line, &server.names, &level, &mut lines);
         }
         self.settings(&level, &Reach::Site, &mut lines);
         self.steps(&level, &mut lines);
@@ -2610,11 +2752,10 @@ impl Translator<'_> {
         out.push(Line { words: names, block: Some(lines), remarks: line.remarks.clone() });
     }
 
-    fn tls(&mut self, server: &Server, level: &Level, out: &mut Vec<Line>) {
+    fn tls(&mut self, server: &Line, names: &[Word], level: &Level, out: &mut Vec<Line>) {
         let chains = level.list(&["ssl_certificate"]);
         let keys = level.list(&["ssl_certificate_key"]);
-        // jetgate can prove by itself only that it answers for a name, not for all names below another one.
-        let can_get = !server.names.is_empty() && server.names.iter().all(|name| !name.text.contains(['*', '~']) && is_public(&name.text));
+        let can_get = can_get(names);
         for (chain, key) in chains.iter().zip(&keys) {
             let (Some(chain), Some(key)) = (chain.words.get(1), key.words.get(1)) else { continue };
             let is_fetched = is_fetched(&chain.text);
@@ -2629,19 +2770,20 @@ impl Translator<'_> {
                 // It is used from the first moment on, and nothing is ordered before it is due. nginx knows some of them only by a variable.
                 if !chain_.text.contains('$') && !key.text.contains('$') {
                     let renew = word(&chain_, "renew");
-                    out.push(make(server.line, "certificate", vec![chain_, key, renew]));
+                    out.push(make(server, "certificate", vec![chain_, key, renew]));
                 }
                 continue;
             }
             if is_fetched {
-                self.note(chain.at, "this certificate is still renewed by the program that fetched it, because its name has a star");
+                let why = if names.is_empty() { "the server has no name" } else { "its name has a star" };
+                self.note(chain.at, format!("this certificate is still renewed by the program that fetched it, because {why}"));
             }
             if chain_.text.contains('$') || chain.text.starts_with("data:") {
                 let fix = Fix::Do("Write the path of the file, or leave out both lines: jetgate gets a certificate by itself.".to_owned());
                 self.wrong(chain.at, "jetgate has to know the file of the certificate when it starts", fix);
                 continue;
             }
-            out.push(make(server.line, "certificate", vec![chain_, key]));
+            out.push(make(server, "certificate", vec![chain_, key]));
         }
         // Such a list replaces the one of OpenSSL, and most lists are older than the key exchange for quantum computers.
         let mut quantum_safe = false;
@@ -2677,13 +2819,13 @@ impl Translator<'_> {
                 Some(file) if matches!(asked, "on" | "optional") => {
                     let mut words = vec![file.clone()];
                     words.extend((asked == "optional").then(|| word(file, "optional")));
-                    out.push(make(server.line, "client-certificates", words));
+                    out.push(make(server, "client-certificates", words));
                 }
                 _ => {
                     let fix = Fix::Do(
                         "Write \"ssl_verify_client optional;\" or \"on\", with \"ssl_client_certificate\" and the file.".to_owned(),
                     );
-                    self.wrong(server.line.at(), format!("jetgate cannot do \"ssl_verify_client {asked}\" like this yet"), fix);
+                    self.wrong(server.at(), format!("jetgate cannot do \"ssl_verify_client {asked}\" like this yet"), fix);
                 }
             }
         }
@@ -2691,7 +2833,7 @@ impl Translator<'_> {
 
     fn locations(&mut self, level: &Level, around: &Reach, out: &mut Vec<Line>) {
         for line in level.here(&["location"]) {
-            if is_challenge(line) {
+            if is_challenge(line) && !is_needed(line, self.renewed) {
                 self.note(line.at(), "certificates come by themselves, so this path is not needed");
                 continue;
             }
@@ -2921,7 +3063,7 @@ mod tests {
     };
 
     /// What the file says in our language, and the problems and notes about it.
-    fn say(text: &str) -> (String, Vec<String>, Vec<String>) {
+    pub(super) fn say(text: &str) -> (String, Vec<String>, Vec<String>) {
         let mut sources = Sources::default();
         let file = sources.add(Path::new("nginx.conf"), text.to_owned());
         let lines = parse(&sources, file).unwrap_or_else(|problem| panic!("{}", sources.show(&problem)));
@@ -2931,13 +3073,13 @@ mod tests {
     }
 
     /// The same without anything to complain about, read again by our own loader.
-    fn good(text: &str) -> (String, Config) {
+    pub(super) fn good(text: &str) -> (String, Config) {
         let (new, problems, _) = say(text);
         assert_eq!(problems, Vec::<String>::new(), "{new}");
         let mut sources = Sources::default();
         let file = sources.add(Path::new("new.conf"), new.clone());
         let lines = crate::tree::parse(&sources, file).unwrap_or_else(|problem| panic!("{}\n{new}", sources.show(&problem)));
-        let config = load(&lines).unwrap_or_else(|problems| panic!("{}\n{new}", sources.show(&problems[0])));
+        let config = load(&lines, std::path::Path::new("")).unwrap_or_else(|problems| panic!("{}\n{new}", sources.show(&problems[0])));
         (new, config.0)
     }
 
@@ -2945,6 +3087,16 @@ mod tests {
         let start = text.find(head).unwrap_or_else(|| panic!("no {head} in\n{text}"));
         let end = text[start..].find("\n    }").map_or(text.len(), |end| start + end);
         &text[start..end]
+    }
+
+    #[test]
+    fn uploads_have_the_limit_of_nginx() {
+        let site = "server { listen 80; server_name a.example; root /var/www; }";
+        let (new, config) = good(&format!("http {{ {site} }}"));
+        assert!(new.contains("upload 1MB") && config.sites[0].area.settings.upload == 1 << 20, "{new}");
+        for text in [format!("http {{ client_max_body_size 8m; {site} }}"), site.to_owned()] {
+            assert!(!good(&text).0.contains("upload 1MB"), "{text}");
+        }
     }
 
     #[test]
@@ -3157,6 +3309,34 @@ mod tests {
     }
 
     #[test]
+    fn a_limit_and_its_queue_come_along() {
+        let shop = |lines: &str| {
+            let site = "server { listen 8080; server_name shop.test; location / { proxy_pass http://shop; } }";
+            format!("upstream shop {{ {lines} }} {site}")
+        };
+        let file =
+            "zone shop 64k; queue 50 timeout=10s; server 10.0.0.5:8080 max_conns=100 weight=2; server 10.0.0.6:8080 max_conns=0 backup;";
+        let (new, config) = good(&shop(file));
+        for line in ["10.0.0.5:8080 limit 100 weight 2", "10.0.0.6:8080 backup", "queue 50 10s"] {
+            assert!(new.contains(line), "{line}\n{new}");
+        }
+        let group = &config.groups[0];
+        assert_eq!(group.members.iter().map(|member| member.limit).collect::<Vec<_>>(), [100, 0]);
+        assert_eq!(group.queue, Some((50, std::time::Duration::from_secs(10))));
+        let of_workers = "this limit holds for all workers together. Without \"zone\", each worker of nginx counts for itself";
+        assert!(!say(&shop(file)).2.iter().any(|text| text == of_workers));
+
+        let file = shop("server 10.0.0.5:8080 max_conns=100; queue 50;");
+        assert!(good(&file).0.contains("queue 50 60s"));
+        assert!(say(&file).2.iter().any(|text| text == of_workers));
+
+        let file = shop("server 10.0.0.5:8080 max_conns=0; queue 50;");
+        assert!(!good(&file).0.contains("queue"));
+        let why = "\"queue\" is not needed: no server here has \"max_conns\", so no request has to wait for one";
+        assert!(say(&file).2.iter().any(|text| text == why));
+    }
+
+    #[test]
     fn checks_move_to_the_group() {
         let checks = |lines: &str, location: &str| {
             let (new, config) = good(&format!(
@@ -3238,8 +3418,7 @@ mod tests {
     #[test]
     fn every_line_of_nginx_has_an_answer() {
         let list = include_str!("../tests/nginx-directives.txt");
-        let mut unknown = Vec::new();
-        for name in list.lines().filter(|line| !line.starts_with('#')).flat_map(|line| line.split_once(": ").unwrap().1.split(' ')) {
+        let has_answer = |name: &str| {
             // Some may only stand in one place.
             let places = [
                 format!("{name} a b;"),
@@ -3247,12 +3426,14 @@ mod tests {
                 format!("server {{ location / {{ {name} a b; }} }}"),
                 format!("upstream u {{ {name} a b; }}"),
                 format!("events {{}} {name} a b; http {{}}"),
+                format!("stream {{ {name} a b; }}"),
             ];
-            let is_known = |text: &String| !say(text).1.iter().any(|problem| problem.contains("nobody knows the line"));
-            if !places.iter().any(is_known) {
-                unknown.push(name);
-            }
-        }
+            places.iter().any(|text| !say(text).1.iter().any(|problem| problem.contains("neither nginx nor Angie has a line")))
+        };
+        // If the message gets other words, this test must not go on without them.
+        assert!(!has_answer("line_that_nobody_has"));
+        let names = list.lines().filter(|line| !line.starts_with('#')).flat_map(|line| line.split_once(": ").unwrap().1.split(' '));
+        let unknown: Vec<&str> = names.filter(|name| !has_answer(name)).collect();
         assert_eq!(unknown, Vec::<&str>::new());
     }
 
@@ -3262,6 +3443,24 @@ mod tests {
         let (new, _) = good(file);
         assert!(new.contains("~ ^/in/") && new.contains("~ c$") && !new.contains("/in/a") && !new.contains("/in/b"), "{new}");
         assert_eq!(say(file).2.iter().filter(|text| text.contains("nginx never looks into this block")).count(), 2);
+    }
+
+    #[test]
+    fn names_of_headers_pass_as_the_file_says() {
+        let site =
+            |line: &str| format!("server {{ {line} listen 8080; server_name a.test; location / {{ proxy_pass http://127.0.0.1:1; }} }}");
+        for lines in
+            ["underscores_in_headers on;", "ignore_invalid_headers off;", "ignore_invalid_headers off; underscores_in_headers off;"]
+        {
+            let new = good(&format!("{lines} {}", site(""))).0;
+            assert_eq!(new.matches("app-underscore on").count(), 1, "{new}");
+            let new = good(&site(lines)).0;
+            assert_eq!(new.matches("app-underscore on").count(), 1, "{new}");
+        }
+        let new = good(&format!("underscores_in_headers on; {}", site("underscores_in_headers off;"))).0;
+        assert!(new.contains("app-underscore on") && new.contains("app-underscore off"), "{new}");
+        let new = good(&format!("underscores_in_headers off; ignore_invalid_headers on; {}", site(""))).0;
+        assert!(!new.contains("app-underscore"), "{new}");
     }
 
     #[test]
@@ -3427,5 +3626,51 @@ mod tests {
         assert!(new.contains("certificate /etc/letsencrypt/live/example.com/fullchain.pem"), "{new}");
         assert!(new.contains("example.com, *.example.com"), "{new}");
         assert!(notes.iter().any(|text| text.contains("still renewed")), "{notes:?}");
+    }
+
+    #[test]
+    fn proofs_go_to_whoever_gets_the_certificate() {
+        let folder = "default_type text/plain; root /var/www/html; allow all; access_log off; log_not_found off; try_files $uri =404;";
+        let path = |lines: &str| format!("location ^~ /.well-known/acme-challenge/ {{ {lines} }}");
+        let way = |start: &str, lines: &str| {
+            let hidden = "location = /.well-known/acme-challenge/ { return 404; }";
+            format!("server {{ {start} {hidden} {} location / {{ return 301 https://$host$request_uri; }} }}\n", path(lines))
+        };
+        let secure = |file: &str| {
+            let certificate = format!("ssl_certificate {file}; ssl_certificate_key /etc/ssl/example.com.key;");
+            let lines = format!("{certificate} {} location / {{ return 200; }}", path(folder));
+            format!("server {{ listen 443 ssl; server_name example.com; {lines} }}\n")
+        };
+        let known = secure("/etc/letsencrypt/live/example.com/fullchain.pem");
+        let (own, everybody) = ("listen 80; server_name example.com;", "listen 80 default_server; server_name _;");
+
+        // Certbot leaves its files in a folder, and from now on jetgate gets the certificate.
+        for start in [own, everybody] {
+            let file = way(start, folder) + &known;
+            let (new, _) = good(&file);
+            assert!(!new.contains("acme-challenge"), "{new}");
+            let notes = say(&file).2;
+            assert!(notes.iter().any(|text| text == "certificates come by themselves, so this path is not needed"), "{notes:?}");
+        }
+        assert_eq!(good(&(way(own, folder) + &known)).1.sites.len(), 1);
+
+        // Nobody can say who brings this certificate, or for whom one is fetched where no server has HTTPS.
+        let (new, config) = good(&(way(own, folder) + &secure("/etc/ssl/example.com.pem")));
+        assert!(new.contains("http://example.com") && new.matches("/var/www/html").count() == 2, "{new}");
+        assert_eq!(config.sites.len(), 2);
+        assert!(good(&way(own, folder)).0.contains("/var/www/html"));
+
+        // Something else answers there, whoever gets the certificate of the site.
+        for (lines, wanted) in [
+            ("proxy_pass http://127.0.0.1:8888;", "app 127.0.0.1:8888"),
+            ("return 301 http://proofs.example.net$request_uri;", "http://proofs.example.net"),
+        ] {
+            let (new, config) = good(&(way(own, lines) + &known));
+            assert!(new.contains("http://example.com") && new.contains(wanted), "{new}");
+            assert_eq!(config.sites.len(), 2);
+            // The default server is asked for a name that only has HTTPS.
+            let (new, _) = good(&(way(everybody, lines) + &known));
+            assert!(new.contains("http://example.com, http://* {") && new.contains(wanted), "{new}");
+        }
     }
 }

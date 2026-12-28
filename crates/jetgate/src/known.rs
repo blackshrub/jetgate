@@ -11,10 +11,11 @@ use crate::{
     secure::Secure,
     setup::Setup,
     signature,
+    token::Checked,
     told::Told,
 };
 use config::{
-    model::{Answer, Area, Ask, CopyTo, Folder, Links, Map, Purge, Settings, Signed, Site, To},
+    model::{Answer, Area, Ask, CopyTo, Folder, Links, Map, Purge, Settings, Signed, Site, To, Token},
     pattern::Pattern,
     value::{Piece, Text, Value},
 };
@@ -147,6 +148,8 @@ pub struct Known<'s> {
     pub agreed: Option<&'s Ask>,
     /// Cookies that it has for the visitor, whatever the answer is.
     pub cookies: Vec<u8>,
+    /// The line with the cookie that says which application the visitor stays with, if they need a new one.
+    pub place: Vec<u8>,
     /// It wants a page out of the cache, and may do so.
     pub purge: Option<&'s Purge>,
     /// The method of a visitor who wants that page, and whether they come over TLS.
@@ -161,6 +164,8 @@ pub struct Known<'s> {
     pub is_endless: bool,
     /// What came of the last look at the signature of its link, and what was asked for.
     signed: Cell<Option<(&'s Signed, &'static [u8])>>,
+    /// What the check of the token has found.
+    token: RefCell<Option<Rc<Checked<'s>>>>,
     depth: Cell<u8>,
 }
 
@@ -354,6 +359,7 @@ impl<'s> Known<'s> {
             question: None,
             agreed: None,
             cookies: Vec::new(),
+            place: Vec::new(),
             purge: None,
             stands_for: None,
             copies: &[],
@@ -362,6 +368,7 @@ impl<'s> Known<'s> {
             store: 0,
             is_endless: false,
             signed: Cell::new(None),
+            token: RefCell::default(),
             depth: Cell::new(0),
         }
     }
@@ -424,6 +431,17 @@ impl<'s> Known<'s> {
         self.value(&Value::Host, &mut asked);
         asked.extend(self.target().iter().take_while(|&&c| c != b'?'));
         asked
+    }
+
+    /// Writes where the request went: the host, the method and the path as the visitor has sent them, each a word of its own.
+    /// The query may hold secrets, so it is left out.
+    pub fn write_place(&self, out: &mut Vec<u8>) {
+        let mut host = Vec::new();
+        self.value(&Value::Host, &mut host);
+        for word in [&host[..], &self.head[..self.method], self.asked_path()] {
+            out.push(b' ');
+            crate::log::word(word, out);
+        }
     }
 
     pub fn path(&self) -> &[u8] {
@@ -611,11 +629,14 @@ impl<'s> Known<'s> {
         Some(out)
     }
 
-    fn cookie(&self, name: &str) -> Option<&[u8]> {
-        self.header(b"cookie").flat_map(|line| line.split(|&c| c == b';')).find_map(|pair| {
-            let rest = pair.trim_ascii().strip_prefix(name.as_bytes())?;
-            rest.strip_prefix(b"=")
-        })
+    pub fn cookie(&self, name: &str) -> Option<&[u8]> {
+        self.cookies(name).next()
+    }
+
+    /// All cookies with this name. A browser sends several if they were set for different paths.
+    pub fn cookies<'a>(&'a self, name: &str) -> impl Iterator<Item = &'a [u8]> {
+        let pairs = self.header(b"cookie").flat_map(|line| line.split(|&c| c == b';'));
+        pairs.filter_map(move |pair| pair.trim_ascii().strip_prefix(name.as_bytes())?.strip_prefix(b"="))
     }
 
     fn field(&self, name: &str) -> Option<&[u8]> {
@@ -634,6 +655,18 @@ impl<'s> Known<'s> {
         self.depth.set(self.depth.get() - 1);
         let until = text.iter().position(|&c| c == b',').map(|at| text.split_off(at)[1..].to_vec());
         (text, until)
+    }
+
+    /// What the check of the token has found that this block asks for. It is checked once, as soon as somebody wants to know.
+    /// In a block that asks for none, this is what was found on the way there.
+    pub fn token(&self) -> Option<Rc<Checked<'s>>> {
+        let area: &'s Area = self.area;
+        let mut found = self.token.borrow_mut();
+        let is_checked = |rule: &Token| found.as_ref().is_some_and(|found| std::ptr::eq(found.rule, rule));
+        if let Some(rule) = area.settings.token.as_deref().filter(|rule| !is_checked(rule)) {
+            *found = Some(Rc::new(Checked::new(self, rule)));
+        }
+        found.clone()
     }
 
     /// `1` if the link is signed as this block wants it, `0` if its time is over, and nothing if it is not. A request that has passed
@@ -716,6 +749,14 @@ impl<'s> Known<'s> {
 
     pub fn value(&self, value: &Value, out: &mut Vec<u8>) {
         let part = match value {
+            // As with `$http_api_key` in nginx, which takes only these two by their exact names.
+            Value::Header(name)
+                if self.area.settings.underscores
+                    && !["user-agent", "x-forwarded-for"].iter().any(|exact| exact.eq_ignore_ascii_case(name)) =>
+            {
+                let all = self.places.lines(&self.head).filter_map(|line| http::value_of_either(line, name.as_bytes()));
+                return join(all, between(name), out);
+            }
             Value::Header(name) => return join(self.header(name.as_bytes()), between(name), out),
             Value::Host => {
                 let name = self.header(b"host").next().map(host).filter(|name| !name.is_empty());
@@ -800,6 +841,12 @@ impl<'s> Known<'s> {
             }
             Value::Answer(name) => return join(values(&self.answer_lines, name.as_bytes()), between(name), out),
             Value::AppHeader(name) => return join(values(&self.reply.lines, name.as_bytes()), between(name), out),
+            Value::Token(name) => {
+                if let Some(token) = self.token() {
+                    token.write(name, out);
+                }
+                return;
+            }
             Value::User => &self.user,
             Value::RequestSize => return write(out, self.size()),
             Value::Id => {

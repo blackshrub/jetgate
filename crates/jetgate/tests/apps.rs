@@ -2,13 +2,14 @@
 mod common;
 
 use common::{
-    Server, has,
+    Server, has, next_answer,
     origin::{Origin, reply, target},
     request,
 };
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{BufReader, ErrorKind, Read, Write},
+    net::TcpStream,
     path::PathBuf,
     process::{self, Command},
     sync::{
@@ -37,6 +38,11 @@ impl Backend {
                 "/health" => reply(stream, now.load(SeqCst) as u16, "", b"I am as I am"),
                 "/upgrade" => {
                     let _ = stream.write_all(b"HTTP/1.1 101 Go\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nHI");
+                    while matches!(stream.read(&mut [0; 100]), Ok(1..)) {}
+                }
+                "/events" => {
+                    let head = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                    let _ = stream.write_all(head).and_then(|()| stream.write_all(b"a\r\ndata: HI\n\n\r\n"));
                     while matches!(stream.read(&mut [0; 100]), Ok(1..)) {}
                 }
                 path => {
@@ -93,6 +99,12 @@ fn run(server: &Server, words: &[&str]) -> (i32, String) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_jetgate"));
     let run = command.args(words).arg(server.number.to_string()).args(options).output().unwrap();
     (run.status.code().unwrap(), String::from_utf8_lossy(&[run.stdout, run.stderr].concat()).into_owned())
+}
+
+/// How many requests are under way for each application, as scripts read it.
+fn counted(server: &Server) -> Vec<u32> {
+    let all = run(server, &["apps", "--json"]).1;
+    all.split("\"requests\":").skip(1).map(|rest| rest.split('}').next().unwrap().parse().unwrap()).collect()
 }
 
 /// The ports of the applications that have answered so many requests, each on a connection of its own.
@@ -165,13 +177,42 @@ fn checks_say_who_gets_requests() {
 
 #[test]
 fn a_check_without_a_path_only_opens_a_connection() {
-    let (listener, good) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), Backend::new());
+    // At an address of its own, or another test gets the port as soon as it is free, and answers.
+    let (listener, good) = (std::net::TcpListener::bind("127.0.0.3:0").unwrap(), Backend::new());
     let address = listener.local_addr().unwrap();
     let server = Server::with(&site(&format!("{address} backup\n{}\ncheck every 50ms fails 1 passes 1", good.address())), &[]);
     until("it does not count as well", || run(&server, &["apps"]).1.matches("  well").count() == 2);
     drop(listener);
     assert!(server.logged(&format!("{address} in the group shop gets no requests until its checks pass: nobody listens there")));
     assert_eq!(who(&server, 4), [good.port()]);
+}
+
+#[test]
+fn an_answer_in_two_small_pieces_comes_at_once() {
+    // Many programs write like this. Their kernel holds back the second piece until the first has been confirmed.
+    let origin = Origin::new(|head, _, stream| {
+        stream.set_nodelay(false).unwrap();
+        let pieces = match target(head) {
+            "/body" => ["HTTP/1.1 200 Fine\r\nContent-Length: 2\r\n\r\n", "HI"],
+            _ => ["HTTP/1.1 200 Fine\r\n", "Content-Length: 2\r\n\r\nHI"],
+        };
+        let _ = pieces.iter().try_for_each(|piece| stream.write_all(piece.as_bytes()));
+    });
+    let server = Server::with(&site(&origin.address.to_string()), &[]);
+    let mut visitor = BufReader::new(server.connect());
+    let mut slowest_of_20 = |path| {
+        let times = (0..20).map(|_| {
+            let start = Instant::now();
+            visitor.get_mut().write_all(request(path, "").as_bytes()).unwrap();
+            assert_eq!(next_answer(&mut visitor), (200, b"HI".to_vec()));
+            start.elapsed()
+        });
+        times.max().unwrap()
+    };
+    for path in ["/body", "/head"] {
+        // By itself the kernel confirms after 40 ms. A busy machine may hold up a request as well, but not in each of five rounds.
+        assert!((0..5).any(|_| slowest_of_20(path) < Duration::from_millis(30)), "{path} waits");
+    }
 }
 
 #[test]
@@ -209,6 +250,158 @@ fn one_that_is_paused_finishes_what_it_has_begun() {
         let (code, said) = run(&server, &["resume", &first.address(), "--wait"]);
         has(&said, &[&format!("{} gets requests again.", first.address()), "It is well."]);
         assert_eq!((code, who(&server, 6)), (0, vec![first.port()]));
+    }
+}
+
+#[test]
+fn what_the_server_before_still_works_on_is_counted() {
+    for has_ring in [true, false] {
+        let (first, second) = (Backend::new(), Backend::new());
+        let state = State::new();
+        let mut server = state.launch(&site(&format!("{}\n{} backup", first.address(), second.address())), has_ring);
+        let mut slow = server.connect();
+        slow.write_all(request("/slow", "Connection: close\r\n").as_bytes()).unwrap();
+        let mut socket = server.connect();
+        socket.write_all(request("/upgrade", "Connection: Upgrade\r\nUpgrade: websocket\r\n").as_bytes()).unwrap();
+        until("it has not got both", || first.origin.count("/slow") + first.origin.count("/upgrade") == 2);
+        until("they are not counted", || counted(&server) == [2, 0]);
+
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        // Whoever has said "restart" does not have to wait for the right number.
+        assert_eq!(counted(&server), [2, 0]);
+        let mut own = server.connect();
+        own.write_all(request("/slow", "Connection: close\r\n").as_bytes()).unwrap();
+        until("the one of the new server is not counted", || counted(&server) == [3, 0]);
+        let list = run(&server, &["apps"]).1;
+        let row = list.lines().find(|line| line.contains(&first.address())).unwrap();
+        assert_eq!(row.split_whitespace().collect::<Vec<_>>(), [&first.address(), "shop", "well", "3"], "{list}");
+        // It stays right while the server before has not said yet that it has heard of this.
+        assert_eq!(run(&server, &["pause", &first.port()]).0, 0);
+        assert_eq!(counted(&server), [3, 0]);
+
+        first.is_free.store(1, SeqCst);
+        for stream in [&mut slow, &mut own] {
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            has(&answer, &["HTTP/1.1 200", &first.port()]);
+        }
+        until("only the connection that stays is left", || counted(&server) == [1, 0]);
+        drop(socket);
+        until("nothing is left", || counted(&server) == [0, 0]);
+        let (code, said) = run(&server, &["pause", &first.port(), "--wait", "10s"]);
+        assert_eq!(code, 0, "{said}");
+    }
+}
+
+/// Asks for something that stays open, and waits until the start of it is here.
+fn opened(server: &Server, path: &str, more: &str) -> TcpStream {
+    let mut stream = server.connect();
+    stream.write_all(request(path, more).as_bytes()).unwrap();
+    let (mut came, mut some) = (Vec::new(), [0; 1000]);
+    while !came.windows(2).any(|two| two == b"HI") {
+        let length = stream.read(&mut some).unwrap();
+        assert!(length > 0, "{}", String::from_utf8_lossy(&came));
+        came.extend_from_slice(&some[..length]);
+    }
+    stream
+}
+
+/// Whether nothing follows and the connection stays, for this long.
+fn stays(stream: &mut TcpStream, time: Duration) -> bool {
+    stream.set_read_timeout(Some(time)).unwrap();
+    matches!(stream.read(&mut [0; 100]), Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut))
+}
+
+const SOCKET: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\n";
+
+#[test]
+fn what_is_left_on_a_paused_server_ends() {
+    for (has_ring, is_restarted) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (first, second) = (Backend::new(), Backend::new());
+        let state = State::new();
+        let mut server = state.launch(&site(&format!("{}\n{}", first.address(), second.address())), has_ring);
+        assert_eq!(run(&server, &["pause", &second.port()]).0, 0);
+        let mut held = [opened(&server, "/upgrade", SOCKET), opened(&server, "/events", "")];
+        let mut slow = server.connect();
+        slow.write_all(request("/slow", "Connection: close\r\n").as_bytes()).unwrap();
+        until("the slow one is not there", || first.origin.count("/slow") == 1);
+        assert_eq!(run(&server, &["resume", &second.port()]).0, 0);
+        assert_eq!(run(&server, &["pause", &first.port()]).0, 0);
+        let mut other = [opened(&server, "/upgrade", SOCKET), opened(&server, "/events", "")];
+        if is_restarted {
+            let (is_done, said) = server.restart();
+            assert!(is_done, "{said}");
+        }
+        // Without the word, nothing ends.
+        let (code, said) = run(&server, &["pause", &first.port(), "--wait", "200ms"]);
+        assert_eq!(code, 1, "{said}");
+        has(&said, &["Still under way there: 3 requests"]);
+        assert!(held.iter_mut().all(|stream| stays(stream, Duration::from_millis(50))));
+
+        second.is_free.store(1, SeqCst);
+        let more: &[&str] = if has_ring { &["--end"] } else { &["--wait", "200ms", "--end"] };
+        let since = Instant::now();
+        let (code, said) = run(&server, &[&["pause", &first.port()], more].concat());
+        assert_eq!(code, 0, "{said}");
+        has(&said, &["Ended there: 3 requests.", "Nothing is under way there any more."]);
+        for stream in &mut held {
+            assert!(!stays(stream, Duration::from_secs(1)), "it is still open");
+        }
+        assert!(since.elapsed() < Duration::from_secs(4), "{:?}", since.elapsed());
+        // One without an answer gets it from the other server.
+        let mut answer = String::new();
+        slow.read_to_string(&mut answer).unwrap();
+        has(&answer, &["HTTP/1.1 200", &second.port()]);
+        assert!(other.iter_mut().all(|stream| stays(stream, Duration::from_millis(100))), "those on the other server stay");
+        until("the count is wrong", || counted(&server) == [0, 2]);
+
+        let (code, said) = run(&server, &["pause", &first.port(), "--end"]);
+        assert_eq!(code, 0, "{said}");
+        has(&said, &["Ended there: 0 requests."]);
+        // Once it gets requests again, nothing ends there.
+        assert_eq!(run(&server, &["resume", &first.port()]).0, 0);
+        assert_eq!(run(&server, &["pause", &second.port()]).0, 0);
+        let mut again = opened(&server, "/upgrade", SOCKET);
+        assert!(stays(&mut again, Duration::from_millis(100)));
+        assert_eq!(counted(&server), [1, 2]);
+    }
+    let server = Server::with(&site("127.0.0.1:9"), &[]);
+    let (code, said) = run(&server, &["pause", "9", "--wait", "--end"]);
+    assert_ne!(code, 0);
+    has(&said, &["Say how long to wait before the rest is ended", "jetgate pause 9 --wait 30s --end"]);
+}
+
+#[test]
+fn nobody_stays_with_a_server_that_has_ended() {
+    for has_ring in [true, false] {
+        let backends = [Backend::new(), Backend::new()];
+        let state = State::new();
+        let config = site(&format!("{}\n{}\nsticky shop-server 1h", backends[0].address(), backends[1].address()));
+        let mut server = state.launch(&config, has_ring);
+        let ask = |server: &Server, cookie: &str| {
+            let mut stream = server.connect();
+            stream.write_all(request("/", &format!("Connection: close\r\n{cookie}")).as_bytes()).unwrap();
+            let mut answer = String::new();
+            stream.read_to_string(&mut answer).unwrap();
+            let new = answer.lines().find_map(|line| line.strip_prefix("set-cookie: ")).and_then(|line| line.split(';').next());
+            (answer.lines().last().unwrap().to_owned(), new.map(|new| format!("Cookie: {new}\r\n")))
+        };
+        let (own, cookie) = ask(&server, "");
+        let cookie = cookie.unwrap();
+        let other = backends.iter().map(Backend::port).find(|port| *port != own).unwrap();
+        assert_eq!(run(&server, &["pause", &own]).0, 0);
+        assert_eq!(ask(&server, &cookie), (own.clone(), None), "one that is only paused goes on with its visitors");
+        assert_eq!(run(&server, &["pause", &own, "--end"]).0, 0);
+        let (port, new) = ask(&server, &cookie);
+        assert_eq!(port, other);
+        assert_eq!(ask(&server, &new.unwrap()), (other.clone(), None), "they stay with the other one");
+
+        let (is_done, said) = server.restart();
+        assert!(is_done, "{said}");
+        assert_eq!(ask(&server, &cookie).0, other, "after a restart");
+        assert_eq!(run(&server, &["resume", &own]).0, 0);
+        assert_eq!(ask(&server, &cookie), (own, None));
     }
 }
 
@@ -312,7 +505,7 @@ fn a_new_start_knows_who_was_paused() {
     };
     let mut server = begin();
     until("it does not answer", || say(&["status"]).0 == 0);
-    let (code, said) = say(&["pause", &first.address()]);
+    let (code, said) = say(&["pause", &first.address(), "--end"]);
     assert_eq!(code, 0, "{said}");
     assert_eq!(say(&["stop"]).0, 0);
     server.wait().unwrap();
@@ -320,8 +513,13 @@ fn a_new_start_knows_who_was_paused() {
     until("it does not answer", || say(&["status"]).0 == 0);
     let (_, said) = say(&["apps"]);
     let log = fs::read_to_string(folder.0.join("log")).unwrap();
+    // This writes the list of the new server, with what it has read.
+    assert_eq!(say(&["pause", &first.address()]).0, 0);
+    let list =
+        fs::read_dir(state.0.join("paused")).unwrap().map(|file| fs::read_to_string(file.unwrap().path()).unwrap()).collect::<String>();
     assert_eq!(say(&["stop"]).0, 0);
     server.wait().unwrap();
     has(&said, &["paused", "well"]);
+    has(&list, &[&format!("{} ended\n", first.address())]);
     has(&log, &[&format!("{} is still paused, for ", first.address()), &format!("jetgate resume {}", first.address())]);
 }

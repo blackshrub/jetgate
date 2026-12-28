@@ -131,7 +131,7 @@ impl Lab {
             clock: Box::new(move || clock.load(Ordering::SeqCst)),
         };
         let (send, events) = channel();
-        let thread = thread::spawn(move || run(&settings, &[wanted], &answers, |event| send.send(event).unwrap()));
+        let thread = thread::spawn(move || run(&settings, &[wanted], &answers, |_, event| send.send(event).unwrap()));
         Server { events, control, time, thread: Some(thread) }
     }
 

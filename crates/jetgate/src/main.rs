@@ -49,8 +49,10 @@ mod streams;
 mod systemd;
 mod tags;
 mod tcp;
+mod token;
 mod told;
 
+use commands::Start;
 use handover::Task;
 use std::{fmt::Display, process};
 
@@ -69,6 +71,15 @@ fn main() {
     match handover::task() {
         Some(Task::StandIn) => keeper::stand_in(),
         Some(Task::TakeOver(line)) => keeper::run(commands::run(), Some(line)),
-        None => keeper::run(commands::run(), None),
+        Some(Task::GoBehind(caller)) => keeper::run(Start { caller: Some(caller), ..commands::run() }, None),
+        None => {
+            let start = commands::run();
+            if start.is_daemon {
+                let why =
+                    |e| fail(format_args!("the server cannot go to the background: {e}\nIt stays in the foreground with: daemon off;"));
+                process::exit(i32::from(!start.program.go_behind().unwrap_or_else(why)));
+            }
+            keeper::run(start, None)
+        }
     }
 }

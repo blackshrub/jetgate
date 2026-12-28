@@ -476,6 +476,45 @@ fn websockets_open_over_http2() {
 }
 
 #[test]
+fn a_tunnel_over_http2_ends_soon_when_only_one_side_is_done() {
+    for has_ring in [true, false] {
+        let (origin, notes) = common::origin::switcher();
+        let lines = common::origin::half_closed(&origin);
+        let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules off\n{lines}\n}}");
+        let server = Server::begin(&config, &[], has_ring);
+        let mut client = Client::new(&server);
+        let open = |client: &mut Client, path| {
+            let fields = [
+                (":method", "CONNECT"),
+                (":protocol", "websocket"),
+                (":scheme", "http"),
+                (":authority", "example.org"),
+                (":path", path),
+                ("sec-websocket-version", "13"),
+            ];
+            client.start(&fields, false)
+        };
+        // Once the application is done, nothing more can come in this stream, and nobody has to wait.
+        let stream = open(&mut client, "/ends");
+        assert_eq!(client.answer(stream).body, b"HI");
+        notes.wait("/ends");
+        // The visitor is done, and the application does not react.
+        let start = std::time::Instant::now();
+        let stream = open(&mut client, "/stays");
+        client.until(|client| client.answers[&stream].body == b"HI");
+        client.data(stream, b"", true);
+        assert!(client.answer(stream).reset.is_some());
+        let time = start.elapsed().as_millis();
+        assert!((500..5000).contains(&time), "{time} ms");
+        // As long as the other side speaks, it may finish.
+        let stream = open(&mut client, "/counts");
+        client.data(stream, b"", true);
+        let answer = client.answer(stream);
+        assert_eq!((&answer.body[..], answer.reset), (&b"HI0123456789"[..], None));
+    }
+}
+
+#[test]
 fn files_come_over_http2() {
     let text = "0123456789".repeat(50_000);
     let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n";
@@ -554,16 +593,9 @@ fn a_connection_outlives_a_change_and_ends_with_its_answers() {
         while client.read() {}
 
         // The same at the end of the server, which waits for the answers.
-        assert!(server.change(&site(door, "four")).0);
-        let log = server.log.lock().unwrap().clone();
-        server.address = log
-            .lines()
-            .rev()
-            .find_map(|line| line.strip_prefix("listening on 127"))
-            .map(|rest| format!("127{rest}"))
-            .unwrap()
-            .parse()
-            .unwrap();
+        let (is_done, said) = server.change(&site(door, "four"));
+        assert!(is_done, "{said}");
+        server.address = said.lines().find_map(|line| line.strip_prefix("listening on ")).unwrap().parse().unwrap();
         let (mut client, mut idle) = (Client::new(&server), Client::new(&server));
         let (slow, first) = (client.get("/slow/500"), idle.get("/"));
         assert_eq!(idle.answer(first).body, b"four");
@@ -687,6 +719,29 @@ fn answers_get_smaller_over_http2_too() {
         let stream = client.ask(method, path, &[("accept-encoding", coding)], true);
         client.answer(stream).clone()
     });
+}
+
+#[test]
+fn names_that_programs_mix_up_stay_here_over_http2_too() {
+    let application = Application::start();
+    for (lines, passes, has_ring) in
+        [("", false, true), ("", false, false), ("app-underscore on", true, true), ("app-underscore on", true, false)]
+    {
+        let server = Server::begin(
+            &format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp http://{}\n{lines}\n}}\n", application.address),
+            &[],
+            has_ring,
+        );
+        let mut client = Client::new(&server);
+        // The second time the names come out of the table.
+        for _ in 0..2 {
+            let forged = [("x_forwarded_for", "10.9.9.9"), ("x.forwarded.for", "10.9.9.9"), ("api_key", "k1")];
+            let stream = client.ask("GET", "/head", &forged, true);
+            let seen = String::from_utf8(client.answer(stream).body.clone()).unwrap().to_lowercase();
+            assert!(seen.contains("x-forwarded-for: 127.0.0.1\r\n") && !seen.contains("10.9.9.9"), "{seen}");
+            assert_eq!(seen.contains("api_key: k1\r\n"), passes, "{seen}");
+        }
+    }
 }
 
 #[test]
@@ -862,4 +917,29 @@ fn a_page_that_is_here_says_what_it_needs() {
     for wanted in ["", "", &told("zipped-now")] {
         assert_eq!(&*ask("/zipped-now", &OPENS).interim.concat(), wanted);
     }
+}
+
+#[test]
+fn a_visitor_stays_with_one_application_over_http2_too() {
+    let (origins, server) = shop("example.org {\n listen 127.0.0.1:0", &[]);
+    check_stays(&origins, "", &|fields| {
+        let mut client = Client::new(&server);
+        let stream = client.ask("GET", "/stay", fields, true);
+        client.answer(stream).clone()
+    });
+}
+
+#[test]
+fn tokens_are_checked_over_http2_too() {
+    use common::bearer::{SECRET, check_tokens, house, keys, lines};
+    let (house, keys) = (house(), keys(&SECRET));
+    let files = [("keys.json", &*keys)];
+    let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\n{}}}\n", lines(&house.address.to_string())), &files);
+    check_tokens(&house, &mut |target, fields| {
+        let mut client = Client::new(&server);
+        let stream = client.ask("GET", target, fields, true);
+        let answer = client.answer(stream);
+        let how = answer.head.iter().find(|(name, _)| name == "www-authenticate").map_or_else(String::new, |(_, how)| how.clone());
+        (answer.status().parse().unwrap(), how)
+    });
 }

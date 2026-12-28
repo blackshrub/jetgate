@@ -481,7 +481,7 @@ fn renew(known: &Known, key: Text, old: Arc<Stored>, fill: Fill) {
         }
         if let Some((number, mut inspection)) = plan.inspection.take() {
             if plan.is_judged {
-                conclude(&setup, number, &mut inspection, plan.known.client, true);
+                conclude(&setup, number, &mut inspection, &plan.known, true);
             }
             setup.inspections.borrow_mut().push(inspection);
         }

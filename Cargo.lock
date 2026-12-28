@@ -191,6 +191,7 @@ version = "0.0.1"
 dependencies = [
  "aws-lc-rs",
  "rustls",
+ "tokens",
  "webpki-roots",
 ]
 
@@ -238,6 +239,7 @@ version = "0.0.1"
 dependencies = [
  "fancy-regex",
  "firewall",
+ "tokens",
 ]
 
 [[package]]
@@ -469,6 +471,7 @@ dependencies = [
  "quinn-proto",
  "rustls",
  "tls",
+ "tokens",
  "zstd-safe",
 ]
 
@@ -986,6 +989,13 @@ version = "0.0.1"
 dependencies = [
  "aws-lc-rs",
  "rustls",
+]
+
+[[package]]
+name = "tokens"
+version = "0.0.1"
+dependencies = [
+ "aws-lc-rs",
 ]
 
 [[package]]

@@ -47,8 +47,9 @@ the last visitor who is still there has everything.
 **A new version that does not work does no harm.** If it does not start, the command says why, and the old server never stopped
 answering. If it falls over in the first ten seconds, the old server takes its place back by itself. `jetgate status` tells you about it.
 
-A supervisor sees one process all the time. systemd hears which process it should look at from now on. For everything else, the first
-process stays as a small stand-in, passes signals on, and ends when the last server has ended.
+A supervisor sees one process all the time. systemd hears which process it should look at from now on. If that one is killed
+while the old server still finishes its connections, the old server ends at once, and systemd starts the service again. For everything
+else, the first process stays as a small stand-in, passes signals on, and ends when the last server has ended.
 
 ## With systemd
 
@@ -87,6 +88,12 @@ old server first.
 jetgate can be the first process of a container. `docker stop` gives visitors five seconds for the rest of their answers, and
 `docker exec NAME jetgate reload` works as everywhere else. Where the container may not use `io_uring`, jetgate uses `epoll`. There is
 nothing to set.
+
+In an image that starts nginx, put jetgate at `/usr/sbin/nginx`. Called nginx, angie or openresty, it goes to the background as soon as it
+is ready, as the start scripts in such an image expect. It stays in the foreground with `daemon off;` in the configuration or after `-g`,
+as the first process of a container, and in a service of systemd with `Type=notify`. In the background, it writes its messages to the
+first file that `error_log` names, as nginx does, and `jetgate reopen` opens this file again too. Without this line, they go to the standard
+error of the command that has started the server.
 
 ## Logs
 
