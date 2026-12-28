@@ -187,10 +187,7 @@ fn every_line_in_a_table_works() {
 fn every_command_exists() {
     let help = Command::new(env!("CARGO_BIN_EXE_jetgate")).arg("help").output().unwrap();
     let help = String::from_utf8(help.stdout).unwrap();
-    // The last line has those that come later, which the README may promise.
-    let (now, later) = help.split_once("These come with a later version").unwrap();
-    let later: Vec<&str> = later.split([' ', ',', '\n']).collect();
-    let knows = |word: &str| now.lines().any(|line| line.split_whitespace().next() == Some(word)) || later.contains(&word);
+    let knows = |word: &str| help.lines().any(|line| line.split_whitespace().next() == Some(word));
     for (page, text) in pages() {
         let examples = examples(&page, &text);
         let scripts = examples.iter().filter(|example| matches!(&*example.kind, "sh" | "ini" | "logrotate"));

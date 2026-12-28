@@ -1,4 +1,7 @@
 //! Configurations of HAProxy, and what they become.
+mod common;
+
+use common::there_and_back;
 use config::{
     haproxy::{self, is_haproxy},
     report::{Kind, check},
@@ -23,6 +26,7 @@ fn folder(name: &str, files: &[(&str, &str)]) -> Said {
         fs::write(file, text.replace("FOLDER", path)).unwrap();
     }
     let checked = check(&folder);
+    there_and_back(&checked, &folder);
     fs::remove_dir_all(&folder).unwrap();
     assert_eq!(checked.kind, Kind::Haproxy);
     let texts =

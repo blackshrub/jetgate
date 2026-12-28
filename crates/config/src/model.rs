@@ -16,6 +16,8 @@ use std::{
 #[derive(Clone, Default)]
 pub struct Config {
     pub workers: Option<usize>,
+    /// The words that name a file from the folder of the configuration.
+    pub relative: Vec<(At, String)>,
     /// The claims that a text of this configuration names as `{login.NAME}`. A session has to keep them.
     pub login_claims: Vec<String>,
     /// Who the server becomes once it has opened its ports.

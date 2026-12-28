@@ -607,6 +607,14 @@ impl Loader {
         Text::parse(text, &|name| self.known.get(name).cloned()).unwrap_or_default()
     }
 
+    /// A path of this configuration. Without a slash at its start it counts from the folder of the configuration.
+    fn file(&mut self, word: &Word) -> PathBuf {
+        if !word.text.starts_with(['/', '{']) {
+            self.config.relative.push((word.at, word.text.clone()));
+        }
+        PathBuf::from(&word.text)
+    }
+
     fn text(&mut self, word: &Word) -> Text {
         match Text::parse(&word.text, &|name| self.known.get(name).cloned()) {
             Ok(text) => {
@@ -680,8 +688,8 @@ impl Loader {
                 _ => self.needs(line, Some(word), "a number").unwrap_or_default(),
             },
             ("user", Some(word)) => self.config.user = Some((word.text.clone(), words.get(1).map(|word| word.text.clone()))),
-            ("pid-file", Some(word)) => self.config.pid_file = Some(PathBuf::from(&word.text)),
-            ("temporary-files", Some(word)) => self.config.temporary = Some(PathBuf::from(&word.text)),
+            ("pid-file", Some(word)) => self.config.pid_file = Some(self.file(word)),
+            ("temporary-files", Some(word)) => self.config.temporary = Some(self.file(word)),
             ("finish-within", Some(word)) => match time(&word.text) {
                 Some(time) => self.config.finish = Some(time),
                 None => self.needs(line, Some(word), "a time").unwrap_or_default(),
@@ -880,7 +888,7 @@ impl Loader {
         let (mut key, mut port) = (None, 7443);
         for line in line.block.iter().flatten() {
             match (line.name(), &line.words[1..]) {
-                ("key", [file]) => key = Some(PathBuf::from(&file.text)),
+                ("key", [file]) => key = Some(self.file(file)),
                 ("key", _) => {
                     let text = "\"key\" names the file with the key, which is the same on every server";
                     return self.wrong(line.at(), text, Fix::Line("key /etc/jetgate/cluster.key".to_owned()));
@@ -1260,8 +1268,8 @@ impl Loader {
                     None => draft.tls.ciphers = line.words[1..].iter().map(|word| word.text.clone()).collect(),
                 },
                 "client-certificates" => match &line.words[1..] {
-                    [file] => draft.tls.clients = Some((PathBuf::from(&file.text), true)),
-                    [file, word] if word.text == "optional" => draft.tls.clients = Some((PathBuf::from(&file.text), false)),
+                    [file] => draft.tls.clients = Some((self.file(file), true)),
+                    [file, word] if word.text == "optional" => draft.tls.clients = Some((self.file(file), false)),
                     words => self.needs(line, words.get(1), "a file, and perhaps the word optional").unwrap_or_default(),
                 },
                 name if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Top) => {
@@ -1331,19 +1339,26 @@ impl Loader {
     fn certificate(&mut self, line: &Line, draft: &mut Draft) {
         draft.has_certificate = true;
         draft.tls.at = line.at();
-        let mut files: Vec<_> = line.words[1..].iter().map(|word| PathBuf::from(&word.text)).collect();
-        if files.len() > 1 && line.words.last().is_some_and(|word| word.text == "renew" && !word.quoted) {
-            files.pop();
-            draft.renews = line.words.last().map(|word| word.at);
+        let mut files = &line.words[1..];
+        if let [rest @ .., renew] = files
+            && !rest.is_empty()
+            && renew.text == "renew"
+            && !renew.quoted
+        {
+            files = rest;
+            draft.renews = Some(renew.at);
         }
-        match &files[..] {
-            [off] if off.as_os_str() == "off" => draft.tls.certificate = Certificate::None,
-            [chain, key] => match &mut draft.tls.certificate {
-                Certificate::Files(files) => files.push((chain.clone(), key.clone())),
-                other => *other = Certificate::Files(vec![(chain.clone(), key.clone())]),
-            },
+        match files {
+            [off] if off.text == "off" => draft.tls.certificate = Certificate::None,
+            [chain, key] => {
+                let pair = (self.file(chain), self.file(key));
+                match &mut draft.tls.certificate {
+                    Certificate::Files(files) => files.push(pair),
+                    other => *other = Certificate::Files(vec![pair]),
+                }
+            }
             // Many tools write both into one file.
-            [both] => draft.tls.certificate = Certificate::Files(vec![(both.clone(), both.clone())]),
+            [both] => draft.tls.certificate = Certificate::Files(vec![(self.file(both), PathBuf::from(&both.text))]),
             _ => self.needs(line, None, "the file of the certificate and that of its key").unwrap_or_default(),
         }
     }
@@ -1564,7 +1579,7 @@ impl Loader {
                     has_log = true;
                     match words {
                         [word] if matches!(&*word.text, "off" | "none") && !word.quoted => stream.logs.clear(),
-                        [file] => stream.logs.push(PathBuf::from(&file.text)),
+                        [file] => stream.logs.push(self.file(file)),
                         [file, more, ..] => {
                             let text = "a log of connections has lines of its own form, because there are no requests in it";
                             self.wrong(more.at, text, Fix::Line(format!("log {}", file.text)));
@@ -2287,7 +2302,7 @@ impl Loader {
                     }
                     let title = words.get(1).filter(|_| at != Some(1));
                     let realm = title.map_or_else(|| Text::fixed("Login"), |word| self.text(word));
-                    settings.login = Some(Login { realm, file: PathBuf::from(&file.text), names });
+                    settings.login = Some(Login { realm, file: self.file(file), names });
                     settings.sign_in = None;
                 }
                 None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
@@ -2334,7 +2349,7 @@ impl Loader {
             "rules" => {
                 settings.watch = words.iter().any(|word| word.text == "watch" && !word.quoted);
                 let is_file = |word: &&Word| word.quoted || !matches!(&*word.text, "on" | "watch");
-                let files: Vec<_> = words.iter().filter(is_file).map(|word| PathBuf::from(&word.text)).collect();
+                let files: Vec<_> = words.iter().filter(is_file).map(|word| self.file(word)).collect();
                 let built_in = files.is_empty() || words.iter().any(|word| word.text == "on");
                 let set = RuleSet { built_in, files, at: line.at() };
                 settings.rules = Some(number_of(&mut self.sets, set));
@@ -2392,10 +2407,10 @@ impl Loader {
                 _ => self.needs(line, None, "what is there, and what comes instead").unwrap_or_default(),
             },
             "app-certificate" => {
-                settings.app_certificate = match first.map(|word| &*word.text) {
-                    Some("any") => Some(Checked::No),
-                    Some("checked") => Some(Checked::ByKnown),
-                    Some(file) => Some(Checked::ByFile(PathBuf::from(file))),
+                settings.app_certificate = match first.map(|word| (word, &*word.text)) {
+                    Some((_, "any")) => Some(Checked::No),
+                    Some((_, "checked")) => Some(Checked::ByKnown),
+                    Some((file, _)) => Some(Checked::ByFile(self.file(file))),
                     None => return self.needs(line, None, "checked, any, or a file with the authority").unwrap_or(true),
                 };
                 settings.app_name = match words.get(1..).unwrap_or_default() {
@@ -2407,8 +2422,8 @@ impl Loader {
             "app-client-certificate" if is_off => settings.app_identity = None,
             "app-client-certificate" => match words {
                 // One file may hold both.
-                [file] => settings.app_identity = Some((PathBuf::from(&file.text), PathBuf::from(&file.text))),
-                [file, key] => settings.app_identity = Some((PathBuf::from(&file.text), PathBuf::from(&key.text))),
+                [file] => settings.app_identity = Some((self.file(file), PathBuf::from(&file.text))),
+                [file, key] => settings.app_identity = Some((self.file(file), self.file(key))),
                 _ => self.needs(line, words.get(2), "a file with the certificate, and one with its key").unwrap_or_default(),
             },
             "retry" => self.retry(line, settings),
@@ -2477,7 +2492,7 @@ impl Loader {
                         self.wrong(words[1].at, format!("there is no log-format \"{name}\""), fix);
                         return true;
                     };
-                    let log = LogFile { path: PathBuf::from(&file.text), format };
+                    let log = LogFile { path: self.file(file), format };
                     let next = self.config.logs.len();
                     let number = self.config.logs.iter().position(|known| *known == log).unwrap_or(next);
                     if number == next {
@@ -3075,7 +3090,8 @@ impl Loader {
         if self.trial {
             return None;
         }
-        let path = self.base.join(&source.text);
+        let file = self.file(source);
+        let path = self.base.join(file);
         let keys = match std::fs::read(&path) {
             Ok(text) => tokens::Keys::read(&text).map_err(|why| {
                 let fix = "Save the key set (JWKS) that the issuer of the tokens publishes into this file.";
@@ -3115,8 +3131,8 @@ impl Loader {
         for own in line.block.iter().flatten() {
             match (own.name(), &own.words[1..]) {
                 ("client", [word]) if client.is_none() => client = Some(word.text.clone()),
-                ("secret", [kind, path]) if kind.text == "file" => secret = Some(PathBuf::from(&path.text)),
-                ("key", [kind, path]) if kind.text == "file" => key = Some(PathBuf::from(&path.text)),
+                ("secret", [kind, path]) if kind.text == "file" => secret = Some(self.file(path)),
+                ("key", [kind, path]) if kind.text == "file" => key = Some(self.file(path)),
                 // The message shows the line above: messages go to the journal, and the secret would go with them.
                 (name, [kind, ..]) if (name.contains("secret") || name == "key") && kind.text != "file" => {
                     let (what, right) =
@@ -3340,6 +3356,7 @@ impl Loader {
                     Some(Head::Exact(path)) => path.rfind('/').unwrap_or(0),
                     _ => 0,
                 };
+                self.file(root);
                 let mut root = self.text(root);
                 if !is_file && let Some(crate::value::Piece::Fixed(end)) = root.0.last_mut() {
                     let short = end.trim_end_matches('/').len();

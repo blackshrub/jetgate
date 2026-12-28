@@ -168,6 +168,28 @@ fn files_of_nginx_are_read_as_nginx_does() {
 }
 
 #[test]
+fn files_of_another_server_become_one_file_that_says_the_same() {
+    let folder = Folder::with(&[("etc/nginx.conf", NGINX), ("etc/more/site.conf", MORE), ("etc/logs/other.log", ""), ("a.conf", GOOD)]);
+    let (end, new, errors) = folder.run(&["convert", "etc/nginx.conf"]);
+    assert_eq!((end, &*errors), (0, ""));
+    // It says where it comes from and what is different, and its paths no longer depend on its folder.
+    let place = folder.0.join("etc");
+    has(&new, &[&format!("# Converted from {0}/nginx.conf and the files that it includes.\n", place.display())]);
+    has(&new, &[&format!("log {}/logs/", place.display())]);
+    fs::write(folder.0.join("new.conf"), &new).unwrap();
+    let [(old_end, old, _), (end, out, _)] = ["etc/nginx.conf", "new.conf"].map(|file| folder.run(&["check", file]));
+    let sites = |out: &str| out.lines().skip(2).take_while(|line| !line.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!((old_end, end, sites(&out)), (0, 0, sites(&old)), "{new}");
+    // What is ours already stays, and a mistake is shown as always.
+    fs::write(folder.0.join("etc/more/site.conf"), "server { lissten 80; }").unwrap();
+    for (file, wanted) in [("a.conf", "a.conf is written in the words of jetgate already."), ("etc/nginx.conf", "1 mistake in 1 file")] {
+        let (end, out, errors) = folder.run(&["convert", file]);
+        assert_eq!((end, &*out), (1, ""));
+        has(&errors, &[wanted]);
+    }
+}
+
+#[test]
 fn lines_from_the_command_line_count_first() {
     let folder = Folder::with(&[
         ("nginx.conf", NGINX),
@@ -318,7 +340,7 @@ fn a_wrong_command_gets_one_line_that_helps() {
         (&["-c"], "-c needs a file"),
         (&["-s", "relod"], "Did you mean: jetgate -s reload"),
         (&["reload", "good.conf", "other.conf"], "good.conf and other.conf"),
-        (&["convert", "good.conf"], "jetgate check PATH"),
+        (&["convert"], "Which configuration? For example: jetgate convert /etc/nginx/nginx.conf"),
         (
             &["words", "--json"],
             "\"jetgate words\" does not take --json. This belongs to \"jetgate check\", \"jetgate apps\" and \"jetgate rules\".",

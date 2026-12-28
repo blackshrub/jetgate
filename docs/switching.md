@@ -127,6 +127,44 @@ shop.example.com {
 }
 ```
 
+## Convert the files
+
+The previous files work as they are. To go on in jetgate's own language, let it write them anew:
+
+```text
+$ jetgate convert /etc/nginx/nginx.conf > jetgate.conf
+$ jetgate check jetgate.conf
+```
+
+A shop behind nginx, for example, becomes this:
+
+```jetgate
+shop.example.com, https://* {
+    match like nginx
+    certificate /etc/letsencrypt/live/shop.example.com/fullchain.pem /etc/letsencrypt/live/shop.example.com/privkey.pem renew
+    respond 404
+
+    /* {
+        app-header X-Real-IP {client}
+        app 127.0.0.1:3000
+    }
+
+    /static/* {
+        expires 30d
+        files /var/www/shop/static
+    }
+}
+```
+
+- **One file:** it holds everything that the first file includes, with its comments. Its paths begin with `/`, so it may lie in any folder.
+- **Differences:** the file begins with a list of them, each with the file and line where it comes from.
+- **Checked twice:** jetgate reads the result again and compares it with the original. If anything differs, or if the original has a
+  mistake, it writes nothing and says why.
+- **Originals:** they stay unchanged.
+
+[Configuration](configuration.md) describes the language. A path that begins with a value, such as `$folder/index.html`, stays as it is.
+Without `/` at the beginning of that value it counts from the folder of the new file.
+
 ## Without a counterpart
 
 These functions do not exist in jetgate, and `jetgate check` reports every line that asks for one of them:

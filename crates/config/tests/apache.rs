@@ -1,4 +1,7 @@
 //! Configurations of Apache, and what they become.
+mod common;
+
+use common::there_and_back;
 use config::{
     apache,
     load::load,
@@ -20,6 +23,7 @@ fn folder(name: &str, files: &[(&str, &str)]) -> (PathBuf, Checked) {
         fs::write(path, text).unwrap();
     }
     let checked = check(&folder);
+    there_and_back(&checked, &folder);
     fs::remove_dir_all(&folder).unwrap();
     (folder, checked)
 }

@@ -448,12 +448,18 @@ fn write_lines(lines: &[Line], depth: usize, out: &mut String) {
     }
 }
 
+/// Whether this is a value that would be a word of the language, or a pattern, without its quotes.
+pub(crate) fn is_told_apart(word: &Word) -> bool {
+    let words = ["default", "else", "none", "off", "ok", "on", "renew", "update", "watch", "with"];
+    word.quoted && (words.contains(&&*word.text) || word.text.starts_with(['~', '=']))
+}
+
 fn write_word(word: &Word, is_first: bool, out: &mut String) {
     let text = &word.text;
-    // At the start of a line in a table, quotes tell a value from a word of the language. A pattern has them behind its sign.
-    if is_first && word.quoted && (matches!(&**text, "else" | "default") || text.starts_with(['~', '='])) {
+    if is_told_apart(word) {
         return write_quoted(text, out);
     }
+    // A pattern at the start of a line in a table has its quotes behind its sign.
     if is_first && !word.quoted && text.starts_with('~') && text.contains([' ', '\t', '"']) {
         let sign = if text.starts_with("~*") { "~*" } else { "~" };
         out.push_str(sign);

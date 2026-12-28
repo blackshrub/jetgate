@@ -368,7 +368,7 @@ impl Checked {
     }
 
     /// Lines that do nothing here, each name once.
-    fn not_needed(&self, shown: usize, out: &mut String) {
+    pub(crate) fn not_needed(&self, shown: usize, out: &mut String) {
         let mut names: BTreeMap<&str, usize> = BTreeMap::new();
         let mut others: Vec<&Problem> = Vec::new();
         for note in &self.notes {

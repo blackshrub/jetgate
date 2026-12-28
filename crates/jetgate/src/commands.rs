@@ -27,14 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use Run::{Later, Now};
-
-enum Run {
-    /// It says whether all is well.
-    Now(fn(&mut Asked) -> bool),
-    /// It is not there yet, and this works today.
-    Later(&'static str),
-}
+/// Does what a command asks for, and says whether all is well.
+type Run = fn(&mut Asked) -> bool;
 
 /// The words behind `jetgate`: what may follow, what `help` says, and what happens.
 /// The first line is for the list of all commands.
@@ -46,38 +40,38 @@ const COMMANDS: &[(&str, &str, &str, Run)] = &[
 It does all that a start does, except opening ports, and changes nothing. The answer 0 means that jetgate starts with it.
 PATH is a file or a folder, in the language of jetgate, nginx, Angie, OpenResty or Apache.
 --all shortens nothing, and --json is for editors and scripts.",
-        Now(check),
+        check,
     ),
     (
         "explain",
         "URL [PATH]",
         "Says which site answers an address, and with what.
 For example: jetgate explain https://example.org/shop/",
-        Now(explain),
+        explain,
     ),
     (
         "words",
         "[NAME]",
         "Shows the words of a configuration, each with an example.
 With a name, only those that have to do with it: jetgate words certificate",
-        Now(|asked| tell(&report::words(asked.word().as_deref()))),
+        |asked| tell(&report::words(asked.word().as_deref())),
     ),
     (
         "values",
         "[NAME]",
         "Shows what can stand in braces in a configuration, like {host}.
 With a name, only those that have to do with it: jetgate values client",
-        Now(|asked| tell(&report::values(asked.word().as_deref()))),
+        |asked| tell(&report::values(asked.word().as_deref())),
     ),
-    ("help", "[COMMAND]", "Shows this list, or more about one command.", Now(help)),
-    ("version", "", "Says which version this is. More about it and this machine: jetgate -V", Now(|_| tell(&format!("{VERSION}\n")))),
+    ("help", "[COMMAND]", "Shows this list, or more about one command.", help),
+    ("version", "", "Says which version this is. More about it and this machine: jetgate -V", |_| tell(&format!("{VERSION}\n"))),
     (
         "reload",
         "[PATH]",
         "Takes over a changed configuration while visitors stay connected.
 If something is wrong with it, this says what, and the server goes on as before.
 PATH is only needed if several servers run: it is the configuration of the one that is meant.",
-        Now(|asked| order(asked, "reload")),
+        |asked| order(asked, "reload"),
     ),
     (
         "restart",
@@ -86,28 +80,28 @@ PATH is only needed if several servers run: it is the configuration of the one t
 Nobody notices: whoever comes gets the new server, and those who are here get all that they have asked for from the one before.
 If the new one does not start, this says why, and the server goes on as before. It also does so if the new one falls over within
 10 seconds. Nothing is needed for a changed configuration but \"jetgate reload\".",
-        Now(|asked| order(asked, "restart")),
+        |asked| order(asked, "restart"),
     ),
     (
         "stop",
         "[PATH]",
         "Ends the running server.
 Nobody gets in any more, and whoever is there has 5 seconds for the rest of an answer. It comes back when the server is gone.",
-        Now(|asked| order(asked, "stop")),
+        |asked| order(asked, "stop"),
     ),
     (
         "quit",
         "[PATH]",
         "Ends the running server once its visitors have their answers.
 It takes as long as \"finish-within\" in the configuration allows. Say \"jetgate stop\" to be done sooner.",
-        Now(|asked| order(asked, "quit")),
+        |asked| order(asked, "quit"),
     ),
     (
         "reopen",
         "[PATH]",
         "Opens the logs again after they were moved.
 In a file of logrotate it stands behind postrotate, and \"delaycompress\" is not needed: once this is done, nobody writes to the old file.",
-        Now(|asked| order(asked, "reopen")),
+        |asked| order(asked, "reopen"),
     ),
     (
         "purge",
@@ -116,20 +110,23 @@ In a file of logrotate it stands behind postrotate, and \"delaycompress\" is not
 For example: jetgate purge https://example.org/news/today
 A star at the end stands for all that begin so: jetgate purge 'https://example.org/news/*'
 With \"cache-key\" in the configuration, write the key of the page instead of its address. For the whole cache: jetgate purge '*'",
-        Now(purge),
+        purge,
     ),
     (
         "status",
         "[PATH]",
         "Says how the running server is.
 The answer is 0 if it runs, and 3 if it does not.",
-        Now(|asked| order(asked, "status")),
+        |asked| order(asked, "status"),
     ),
     (
         "convert",
-        "[PATH]",
-        "Writes a configuration of nginx or Angie in the words of jetgate.",
-        Later("Today, jetgate reads such files as they are. See how it understands them with: jetgate check PATH"),
+        "PATH",
+        "Writes a configuration of another server in the words of jetgate.
+For example: jetgate convert /etc/nginx/nginx.conf > jetgate.conf
+PATH is a file or a folder of nginx, Angie, OpenResty or Apache. Nothing in it changes, and jetgate also starts with it as it is.
+The result is one file with everything that PATH includes. Paths begin with / in it, so it may lie in any folder.",
+        convert,
     ),
     (
         "certificates",
@@ -137,14 +134,14 @@ The answer is 0 if it runs, and 3 if it does not.",
         "Shows how long the certificate of each name is good, and who renews it.
 It asks the running server, so this is what visitors get. The answer is 0 if all is well, and 1 if one is missing, has ended or
 ends soon, for whoever watches over the server.",
-        Now(|asked| show(asked, "certificates", "certificates")),
+        |asked| show(asked, "certificates", "certificates"),
     ),
     (
         "apps",
         "[PATH] [--json]",
         "Shows the applications behind the server: which of them are well, and what they work on.
 The answer is 0 if each group has one that can answer, and 1 if not, for whoever watches over the server. --json is for scripts.",
-        Now(|asked| show(asked, "apps", if asked.json { "apps json" } else { "apps" })),
+        |asked| show(asked, "apps", if asked.json { "apps json" } else { "apps" }),
     ),
     (
         "pause",
@@ -156,13 +153,13 @@ more, or after this time with the answer 1. It stays paused, also when the serve
 --end closes what is still under way there, WebSockets too, so that everybody comes back to another one. With --wait 30s --end it does so
 after this time.
 The last one that can answer is only paused with --force. The port is enough for an ADDRESS if no other application has it.",
-        Now(pause),
+        pause,
     ),
     (
         "resume",
         "ADDRESS [PATH] [--wait [TIME]]",
         "Sends requests to an application again that was paused. --wait comes back once it can answer.",
-        Now(resume),
+        resume,
     ),
     (
         "cluster-key",
@@ -170,7 +167,7 @@ The last one that can answer is only paused with --force. The port is enough for
         "Prints a new key for a cluster: several servers that share their limits and purges.
 For example: jetgate cluster-key > /etc/jetgate/cluster.key
 Each server needs the same file, and nobody else should be able to read it. The line \"cluster\" in the configuration names it.",
-        Now(|_| tell(&cluster_key())),
+        |_| tell(&cluster_key()),
     ),
     (
         "rules",
@@ -178,7 +175,7 @@ Each server needs the same file, and nobody else should be able to read it. The 
         "Shows which version of the OWASP rules is in use, which one is on trial, and whether newer ones are asked for.
 now asks for newer ones at once. back uses the version before again, and the present one is not taken a second time.
 off ends the daily asking, and on begins it again. --json is for scripts.",
-        Now(rules),
+        rules,
     ),
 ];
 
@@ -265,13 +262,10 @@ pub fn run() -> Start {
         if let Some(option) = given.find(|option| !takes.contains(option)) {
             refuse(format_args!("\"jetgate {name}\" does not take {option}. This belongs to {}.", who(option)));
         }
-        if let (true, Now(_), Some(more)) = (takes.is_empty(), run, asked.free.first()) {
+        if let (true, Some(more)) = (takes.is_empty(), asked.free.first()) {
             refuse(format_args!("Nothing can follow \"jetgate {name}\", so leave out \"{}\".", more.to_string_lossy()));
         }
-        match run {
-            Now(run) => process::exit(i32::from(!run(&mut asked))),
-            Later(today) => refuse(format_args!("\"jetgate {name}\" comes with a later version. {today}")),
-        }
+        process::exit(i32::from(!run(&mut asked)));
     }
     if let Some(option) = given.next() {
         refuse(format_args!("A start does not take {option}. This belongs to {}.", who(option)));
@@ -800,6 +794,26 @@ fn check(asked: &mut Asked) -> bool {
     is_fine
 }
 
+fn convert(asked: &mut Asked) -> bool {
+    if asked.file.is_none() && asked.folder.is_none() && asked.free.is_empty() {
+        refuse("Which configuration? For example: jetgate convert /etc/nginx/nginx.conf");
+    }
+    let mut found = asked.find();
+    if found.shown.is_some() {
+        fail(format_args!("There is no configuration in {}.", found.path.display()));
+    }
+    if found.checked.is_fine() && found.checked.kind == report::Kind::Own {
+        fail(format_args!("{} is written in the words of jetgate already.", found.path.display()));
+    }
+    if found.checked.is_fine() {
+        match found.checked.converted(&found.base) {
+            Ok(text) => return tell(&text),
+            Err(problems) => found.checked.problems = problems,
+        }
+    }
+    fail(found.checked.report(&found.path, asked.all).trim_end())
+}
+
 fn explain(asked: &mut Asked) -> bool {
     if asked.free.is_empty() {
         refuse("Which address? For example: jetgate explain https://example.org/");
@@ -817,29 +831,21 @@ fn explain(asked: &mut Asked) -> bool {
 
 fn help(asked: &mut Asked) -> bool {
     if let Some(word) = asked.word() {
-        let Some((name, takes, about, run)) = COMMANDS.iter().find(|(name, ..)| *name == word) else {
+        let Some((name, takes, about, _)) = COMMANDS.iter().find(|(name, ..)| *name == word) else {
             let near = nearest(&word, COMMANDS.iter().map(|(name, ..)| *name));
             let near = near.map_or(ALL.to_owned(), |near| format!("Did you mean: jetgate help {near}"));
             refuse(format_args!("jetgate has no command \"{word}\". {near}"));
         };
-        let later = if let Later(today) = run { format!("\nThis comes with a later version. {today}\n") } else { String::new() };
-        return tell(&format!("jetgate {name} {takes}\n\n{about}\n{later}"));
+        return tell(&format!("jetgate {name} {takes}\n\n{about}\n"));
     }
     let mut out = format!("{VERSION}, a web server\n\n{START}\n");
-    let mut later = Vec::new();
-    for (name, takes, about, run) in COMMANDS {
-        match run {
-            Now(_) => {
-                let (command, about) = (format!("{name} {takes}"), about.lines().next().unwrap_or_default());
-                // What is too long for its column has the explanation on the next line.
-                let space = if command.len() < 31 { " ".repeat(32 - command.len()) } else { format!("\n{:34}", "") };
-                _ = writeln!(out, "  {command}{space}{about}");
-            }
-            Later(_) => later.push(*name),
-        }
+    for (name, takes, about, _) in COMMANDS {
+        let (command, about) = (format!("{name} {takes}"), about.lines().next().unwrap_or_default());
+        // What is too long for its column has the explanation on the next line.
+        let space = if command.len() < 31 { " ".repeat(32 - command.len()) } else { format!("\n{:34}", "") };
+        _ = writeln!(out, "  {command}{space}{about}");
     }
-    let _ = writeln!(out, "\n{OPTIONS}\nThese come with a later version, and say what works today: {}", later.join(", "));
-    tell(&out)
+    tell(&format!("{out}\n{OPTIONS}"))
 }
 
 const START: &str = "jetgate [FILE|FOLDER]
