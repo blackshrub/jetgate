@@ -1,6 +1,6 @@
 //! The servers of a backend, as a group.
 use super::{
-    binds::{Address, address},
+    binds::{Address, Certificate, address},
     is_in, lists,
     sites::{Part, Sites, time},
 };
@@ -35,12 +35,17 @@ pub(super) struct Group {
     pub part: String,
     pub name: String,
     pub line: Line,
-    /// With TLS to the servers, the words behind "app-certificate".
-    pub trust: Option<Vec<Word>>,
+    /// What stands in front of its name, and the lines about TLS.
+    pub scheme: &'static str,
+    pub tls: Vec<Line>,
 }
 
 /// One server, with what "default-server" says about it.
 struct Server<'a> {
+    slow: Option<Word>,
+    is_h2: bool,
+    /// The certificate that jetgate shows to it.
+    identity: Option<&'a Word>,
     line: &'a Line,
     address: Word,
     weight: Option<&'a Word>,
@@ -58,8 +63,8 @@ struct Server<'a> {
     host: Option<&'a Word>,
 }
 
-fn texts(words: &[Word]) -> Vec<&str> {
-    words.iter().map(|word| &*word.text).collect()
+fn said(lines: &[Line]) -> Vec<&str> {
+    lines.iter().flat_map(|line| &line.words).map(|word| &*word.text).collect()
 }
 
 impl<'a> Sites<'a> {
@@ -84,19 +89,23 @@ impl<'a> Sites<'a> {
             let time = part.timeout("queue").or_else(|| part.timeout("connect"));
             block.push(Line { words: [word(limit, "queue"), word(limit, WAITING)].into_iter().chain(time).collect(), ..Line::default() });
         }
-        let mut trust = None;
+        if let Some(line) = part.option("httpchk").filter(|_| servers.iter().any(|server| server.is_h2 && server.is_checked)) {
+            let what = "Write \"no option httpchk\" into this backend, and the check only connects.";
+            self.wrong(line.at(), "a server for gRPC calls has no page that a check can ask for", what);
+        }
+        let (mut scheme, mut tls) = ("", Vec::new());
         for (number, server) in servers.iter().enumerate() {
-            let own = server.is_tls.then(|| self.trust(server));
+            let own = self.way_to(server);
             if number == 0 {
-                trust = own;
-            } else if own.as_deref().map(texts) != trust.as_deref().map(texts) {
-                let text = "the servers of a group are all reached in the same way, and this one has other words about TLS";
+                (scheme, tls) = own;
+            } else if own.0 != scheme || said(&own.1) != said(&tls) {
+                let text = "the servers of a group are all reached in the same way, and this one has other words about TLS or HTTP/2";
                 self.wrong(server.line.at(), text, "Write the same words behind each server, or give this one a backend of its own.");
             }
         }
         let name = own_name(part.name(), others);
         let line = make(head, "group", vec![word(head.words.get(1).unwrap_or(&head.words[0]), &name)]).with_block(block);
-        Group { part: part.name().to_owned(), name, line, trust }
+        Group { part: part.name().to_owned(), name, line, scheme, tls }
     }
 
     fn server(&mut self, line: &'a Line, usual: &[&'a Word]) -> Option<Server<'a>> {
@@ -131,7 +140,11 @@ impl<'a> Sites<'a> {
             authorities: None,
             sni: None,
             host: None,
+            slow: None,
+            is_h2: false,
+            identity: None,
         };
+        let (mut proto, mut alpn) = (None, None);
         let mut words = usual.iter().copied().chain(own);
         while let Some(option) = words.next() {
             let value = if is_in(ALONE, &option.text) { None } else { words.next() };
@@ -156,10 +169,10 @@ impl<'a> Sites<'a> {
                 ("verifyhost", _) => new.host = value,
                 // Our cookie knows the servers without names for them.
                 ("cookie" | "check-ssl" | "check-sni" | "check-alpn", _) => {}
-                ("slowstart", _) => {
-                    let text = "a server that has returned gets its full share of the requests at once";
-                    self.wrong(option.at, text, "Can the application take that from the start? Then take \"slowstart\" out.");
-                }
+                ("slowstart", Some(value)) => new.slow = time(value),
+                ("crt", _) => new.identity = value,
+                ("proto", Some(value)) if matches!(&*value.text, "h1" | "h2") => proto = (value.text == "h2").then_some(option),
+                ("alpn", Some(value)) if value.text == "h2" => alpn = Some(option),
                 ("send-proxy" | "send-proxy-v2" | "send-proxy-v2-ssl" | "send-proxy-v2-ssl-cn", _) => {
                     let text = "a web application learns the address of the visitor from X-Forwarded-For, and not from the PROXY protocol";
                     let what = format!(
@@ -170,8 +183,8 @@ impl<'a> Sites<'a> {
                 }
                 ("alpn", Some(value)) if value.text.contains("http/1.1") => self.note(option.at, lists::CONNECTIONS, "alpn"),
                 ("alpn" | "proto" | "check-proto", _) => {
-                    let what = "Let the application speak HTTP/1.1 too, and take this out.";
-                    self.wrong(option.at, "jetgate asks applications over HTTP/1.1, and not over HTTP/2", what);
+                    let what = format!("Let the application speak one of them, and take \"{}\" out.", option.text);
+                    self.wrong(option.at, "jetgate asks applications over HTTP/1.1, or over HTTP/2 with \"proto h2\"", what);
                 }
                 ("port" | "addr", _) => {
                     let text = "a server is checked at the address where it answers requests";
@@ -183,6 +196,11 @@ impl<'a> Sites<'a> {
                 (name, _) if is_in(FOR_FAILURES, name) => self.note(option.at, lists::FAILURES, name),
                 (name, _) => self.not_read(option.at, name, None),
             }
+        }
+        // Without TLS nobody is asked about the protocol.
+        if let Some(option) = proto.or(alpn.filter(|_| new.is_tls)) {
+            new.is_h2 = true;
+            self.note(option.at, lists::CALLS, &format!("{} h2", option.text));
         }
         Some(new)
     }
@@ -310,6 +328,20 @@ impl<'a> Sites<'a> {
         Some(make(line, "sticky", [name.clone()].into_iter().chain(life).collect()))
     }
 
+    /// What stands in front of the name of a server, and the lines about its TLS.
+    fn way_to(&mut self, server: &Server<'a>) -> (&'static str, Vec<Line>) {
+        if !server.is_tls {
+            return (if server.is_h2 { "grpc://" } else { "" }, Vec::new());
+        }
+        let mut lines = vec![make(server.line, "app-certificate", self.trust(server))];
+        if let Some(file) = server.identity {
+            let mut line = Certificate::new(file, &self.based("crt-base", &file.text)).line();
+            line.words[0] = word(file, "app-client-certificate");
+            lines.push(line);
+        }
+        (if server.is_h2 { "grpcs://" } else { "https://" }, lines)
+    }
+
     /// How the certificate of a server is checked.
     fn trust(&mut self, server: &Server<'a>) -> Vec<Word> {
         let from = &server.line.words[0];
@@ -343,6 +375,7 @@ impl Server<'_> {
         for (name, value) in [("weight", self.weight), ("limit", self.limit)] {
             words.extend(value.into_iter().flat_map(|value| [word(value, name), value.clone()]));
         }
+        words.extend(self.slow.iter().flat_map(|time| [word(time, "slow-start"), time.clone()]));
         words.extend(self.backup.map(|at| word(at, "backup")));
         words.extend(self.off.map(|at| word(at, "down")));
         Line { words, ..Line::default() }

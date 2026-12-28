@@ -201,9 +201,9 @@ fn what_would_change_something_is_a_problem_with_its_line() {
                 frontend old\nbind :81\ndefault_backend gone\nlisten stats\nbind :8404\nstats enable\nbackend api\nserver a 10.0.0.7:80\ntimeout tunnel 1h\n";
     let said = file("problems", text);
     let numbers: Vec<&str> = said.problems.iter().map(|problem| problem.split_once(':').unwrap().0).collect();
-    assert_eq!(numbers, ["13", "26", "7", "11", "11", "12", "15", "20"], "{:?}", said.problems);
+    assert_eq!(numbers, ["13", "7", "11", "12", "15", "20"], "{:?}", said.problems);
     assert_eq!(
-        said.problems[2],
+        said.problems[1],
         "7: jetgate does not read \"http-request normalize-uri\" of HAProxy yet, and visitors may get something else without it"
     );
     assert_eq!(said.notes, ["23: \"jetgate apps\" and the metrics say how the servers are, in place of these lines: stats"]);
@@ -888,4 +888,123 @@ fn a_path_that_cannot_change_the_same_way_is_a_problem() {
         let (text, number) = (format!("defaults\nmode http\nfrontend web\nbind :80\n{lines}\n{end}"), number.min(9));
         assert_eq!(file("path-problem", &text).problems, [format!("{number}: {problem}")], "{lines}");
     }
+}
+
+#[test]
+fn headers_of_an_answer_come_from_the_backend_and_then_from_the_frontend() {
+    let own = "backend own\nserver a 10.0.0.8:80\nhttp-response set-header X-A 0\nhttp-response set-header X-Own 1\n\
+               http-response set-header X-Own 2 if { src 10.0.0.0/8 }\n";
+    let lines = "http-response set-header X-A 'b; c'\nhttp-response add-header X-B %[src]\nhttp-response del-header Server\n\
+                 http-response set-header alt-svc h3\nhttp-response set-header Connection close\n";
+    let (said, site) = front("replies", &format!("{lines}default_backend own\n{own}"));
+    let headers = ["header X-A \"b; c\"", "header X-Own {to-x-own}", "header +X-B {peer}", "header -Server"];
+    let value = ["set {to-x-own} 1", "if {from-network} {", "set {to-x-own} 2", "}"];
+    assert_eq!(site, [&["app own"][..], &headers, &value].concat());
+    for note in ["8: jetgate tells browsers about HTTP/3 by itself", "9: jetgate looks after its connections"] {
+        assert!(said.notes.iter().any(|said| said.starts_with(note)), "{note}: {:?}", said.notes);
+    }
+    // With a choice, the lines of a backend count only where it was chosen.
+    let lines = "http-response add-header X-C 1 if { path_beg /c }\nhttp-response add-header X-D %[src] if { path_beg /c }\n\
+                 http-response add-header X-E 1 unless { method POST }\nredirect location /new if { path /old }\n";
+    let (said, site) = front("replies-choice", &format!("{lines}use_backend own if {{ path_beg /own }}\ndefault_backend shop\n{own}"));
+    assert_eq!(
+        site,
+        [
+            "app shop",
+            "header +X-C {to-x-c}",
+            "header +X-D {to-x-d}",
+            "header +X-E {to-x-e}",
+            "if {path} ~ ^/c {",
+            "set {to-x-c} 1",
+            "}",
+            "if {path} ~ ^/c {",
+            "set {to-x-d} {peer}",
+            "}",
+            "if {method} is not POST {",
+            "set {to-x-e} 1",
+            "}",
+            "set {to-x-own} 1",
+            "if {from-network} {",
+            "set {to-x-own} 2",
+            "}",
+            "if {path} ~ ^/old$ {",
+            "redirect 302 /new",
+            "}",
+            "if {path} ~ ^/own {",
+            "app own",
+            "header none",
+            "header X-A 0",
+            "header X-Own {to-x-own}",
+            "header +X-C {to-x-c}",
+            "header +X-D {to-x-d}",
+            "header +X-E {to-x-e}",
+            "}"
+        ],
+        "{:?}",
+        said.notes
+    );
+}
+
+#[test]
+fn a_header_of_an_answer_that_cannot_be_the_same_is_a_problem() {
+    let in_answer = |name: &str| format!("\"{name}\" asks for something in the answer, and a condition can only ask for the request here");
+    let value = |name: &str| format!("\"{name}\" stands for something in the answer, and a value can only come from the request here");
+    let lost = |name: &str| format!("a line before this one adds to the header \"{name}\", and here it would be lost in any case");
+    let only = "the header \"X-A\" of the application can only change here for all requests, or for none".to_owned();
+    let cases = [
+        (5, "http-response set-header X-A b if { status 404 }", in_answer("status")),
+        (6, "acl is_page res.hdr(Content-Type) text/html\nhttp-response del-header X-A unless is_page", in_answer("res.hdr(Content-Type)")),
+        (5, "http-response set-header X-A %[res.hdr(X-B)]", value("%[res.hdr(X-B)]")),
+        (5, "http-response set-header X-A %[hdr(X-B)]", value("%[hdr(X-B)]")),
+        (5, "http-response set-header X-A", "this line has no value for the header".to_owned()),
+        (5, "http-response del-header X- -m beg", unread("http-response del-header -m")),
+        (6, "http-response add-header X-A 2\nhttp-response set-header X-A 1 if { src 10.0.0.1 }", lost("X-A")),
+        (5, "http-response del-header X-A if { src 10.0.0.1 }", only.clone()),
+        (5, "http-response set-header X-A 1 if { src 10.0.0.1 }", only),
+        (5, "http-response deny if { status 500 }", unread("http-response deny")),
+        (5, "http-response replace-header Location http: https:", unread("http-response replace-header")),
+        (5, "http-response set-status 503", unread("http-response set-status")),
+        (5, "http-after-response set-header X-A b", unread("http-after-response")),
+        (5, "rspadd X-A:\\ b", "HAProxy itself has not read \"rspadd\" since its version 2.1".to_owned()),
+        (5, "reqidel ^X-A:", "HAProxy itself has not read \"reqidel\" since its version 2.1".to_owned()),
+    ];
+    for (number, lines, problem) in cases {
+        let text =
+            format!("defaults\nmode http\nfrontend web\nbind :80\n{lines}\ndefault_backend shop\nbackend shop\nserver a 10.0.0.5:80\n");
+        assert_eq!(file("reply-problem", &text).problems, [format!("{number}: {problem}")], "{lines}");
+    }
+    let text = "defaults\nmode http\nhttp-response set-header X-A b\nfrontend web\nbind :80\ndefault_backend shop\nbackend shop\nserver a 10.0.0.5:80\n";
+    assert_eq!(file("reply-defaults", text).problems, [format!("3: {}", unread("http-response set-header"))]);
+}
+
+#[test]
+fn servers_are_reached_as_before() {
+    let text = "global\ncrt-base /etc/ssl\ndefaults\nmode http\ntimeout connect 5s\nfrontend web\nbind :80\nuse_backend calls if { path_beg /calls }\n\
+                use_backend api if { path_beg /api }\ndefault_backend shop\n\
+                backend shop\nserver a 10.0.0.5:443 ssl verify none crt shop.pem check slowstart 30000 maxconn 50\ntimeout tunnel 1h\n\
+                backend api\nserver a 10.0.0.6:443 ssl verify none alpn h2\n\
+                backend calls\nserver a 10.0.0.7:50051 proto h2 check\n";
+    let said = file("reached", text);
+    assert_eq!(said.problems, [""; 0], "{}", said.lines);
+    for line in [
+        "10.0.0.5:443 limit 50 slow-start 30s\n",
+        "queue 10000 5s\n",
+        "app https://shop\n    app-certificate any\n    app-client-certificate /etc/ssl/shop.pem\n",
+        "timeout websocket 1h\n",
+        "app grpcs://api\n",
+        "app-client-certificate off\n",
+        "app grpc://calls\n",
+        "timeout websocket 5m\n",
+    ] {
+        assert!(said.lines.contains(line), "{line}{}", said.lines);
+    }
+    assert!(said.notes.iter().any(|note| note.contains("for gRPC calls only") && note.ends_with("proto h2, alpn h2")), "{:?}", said.notes);
+    let checked = text.replace("backend calls\n", "backend calls\noption httpchk GET /health\n");
+    let problem = "17: a server for gRPC calls has no page that a check can ask for";
+    assert_eq!(file("reached-check", &checked).problems, [problem]);
+    let off = text.replace("mode http\n", "mode http\noption httpchk GET /health\n");
+    let off = off.replace("backend calls\n", "backend calls\nno option httpchk\n");
+    assert_eq!(file("reached-off", &off).problems, [""; 0]);
+    let mixed = text.replace("proto h2 check\n", "proto h2 check\nserver b 10.0.0.8:50051\n");
+    assert!(file("reached-mixed", &mixed).problems[0].ends_with("this one has other words about TLS or HTTP/2"));
 }

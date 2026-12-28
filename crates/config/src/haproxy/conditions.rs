@@ -651,7 +651,7 @@ impl<'a> Sites<'a> {
         let mut lines = lines.into_iter();
         let mut site = if alone.is_none() { lines.next() } else { lines.as_slice().first().cloned() }.unwrap_or_default();
         if let Some(line) = alone {
-            site.retain(|line| !line.name().starts_with("app"));
+            site.retain(|line| !line.name().starts_with("app") && line.name() != "header");
             site.insert(0, line);
         }
         let mut ifs = Vec::new();
@@ -664,11 +664,20 @@ impl<'a> Sites<'a> {
             let is_said = |line: &Line| site.iter().any(|other| text(other) == text(line));
             // A header that only the site changes would be another one here as well.
             let is_anew = site.iter().filter_map(header_of).any(|name| !lines.iter().filter_map(header_of).any(|own| own == name));
+            // The headers of answers that the site changes would change here as well.
+            let of_answers = |lines: &[Line]| lines.iter().filter(|line| line.name() == "header").map(text).collect::<Vec<_>>();
+            let (ours, others) = (of_answers(&lines), of_answers(&site));
             let is_own = |line: &&Line| match line.name() {
+                "header" => ours != others,
                 "app-header" => is_anew || !is_said(line),
                 name => name.starts_with("app") || !is_said(line),
             };
             let mut own: Vec<Line> = lines.iter().filter(is_own).cloned().collect();
+            if ours != others && !others.is_empty() {
+                let at = own.iter().position(|line| line.name() == "header").unwrap_or(own.len());
+                let words = ["header", "none"].map(|text| word(&choice.line.words[0], text)).to_vec();
+                own.insert(at, Line { words, ..Line::default() });
+            }
             if is_asked {
                 own.insert(0, chosen_is(&choice.line.words[0], choice.to.name()));
             }
@@ -678,7 +687,14 @@ impl<'a> Sites<'a> {
                 own.insert(at, Line { words, ..Line::default() });
             }
             // What only the site says would hold here as well.
-            for (name, usual) in [("timeout connect", "5s"), ("timeout answer", "60s"), ("retry", "failure timeout")] {
+            let usual = [
+                ("timeout connect", "5s"),
+                ("timeout answer", "60s"),
+                ("timeout websocket", "5m"),
+                ("retry", "failure timeout"),
+                ("app-client-certificate", "off"),
+            ];
+            for (name, usual) in usual {
                 let says = |lines: &[Line]| lines.iter().any(|line| text(line).starts_with(name));
                 if says(&site) && !says(&lines) {
                     let words = name.split(' ').chain(usual.split(' ')).map(|text| word(&choice.line.words[0], text)).collect();

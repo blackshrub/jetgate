@@ -20,7 +20,7 @@ const HOST: &str = "Write the name that the application knows: http-request set-
 const BALANCE: &str = "Let \"balance\" ask for what the new value comes from, such as source.";
 const ADDED: &str = "These lines add a header, and here the new value takes the place of an older one";
 /// jetgate writes these itself.
-const CONNECTION: &str = " connection content-length keep-alive proxy-connection transfer-encoding upgrade ";
+pub(super) const CONNECTION: &str = " connection content-length keep-alive proxy-connection transfer-encoding upgrade ";
 /// No application gets these from a visitor.
 const NEVER: &str = " early-data proxy ";
 
@@ -30,13 +30,13 @@ pub(super) type Values = Vec<(Vec<Test>, String)>;
 /// What a line makes of a header, and what must hold for it. An empty value takes the header out.
 #[derive(Clone)]
 pub(super) struct Change<'a> {
-    line: &'a Line,
-    value: String,
-    tests: Vec<Test>,
+    pub line: &'a Line,
+    pub value: String,
+    pub tests: Vec<Test>,
 }
 
 impl<'a> Change<'a> {
-    fn name(&self) -> &'a str {
+    pub fn name(&self) -> &'a str {
         &self.line.words[2].text
     }
 }
@@ -129,22 +129,23 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     /// What a header becomes, and the condition behind it.
-    fn new_value(&mut self, line: &'a Line) -> Option<(String, &'a [Word])> {
+    pub fn new_value(&mut self, line: &'a Line) -> Option<(String, &'a [Word])> {
+        let own = |what: &str| what.replace("http-request", line.name());
         let Some(name) = line.words.get(2).filter(|name| is_name(&name.text)) else {
-            return self.wrong(line.at(), "this line needs the name of a header", LINE);
+            return self.wrong(line.at(), "this line needs the name of a header", &own(LINE));
         };
         let new = if line.words[1].text != "del-header" {
             let Some(value) = line.words.get(3) else {
-                return self.wrong(line.at(), "this line has no value for the header", LINE);
+                return self.wrong(line.at(), "this line has no value for the header", &own(LINE));
             };
             (self.filled(value, true)?, &line.words[4..])
         } else if let Some(option) = line.words.get(3).filter(|word| word.text == "-m") {
-            self.sites.not_read(option.at, "http-request del-header -m", Some(NAMES));
+            self.sites.not_read(option.at, &own("http-request del-header -m"), Some(&own(NAMES)));
             return None;
         } else {
             (String::new(), &line.words[3..])
         };
-        if new.0.is_empty() && name.text.eq_ignore_ascii_case("host") {
+        if line.name() == "http-request" && new.0.is_empty() && name.text.eq_ignore_ascii_case("host") {
             return self.wrong(line.at(), "no application can do without the header \"Host\"", HOST);
         }
         Some(new)
@@ -221,7 +222,7 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     /// The value that gets these texts one after the other.
-    fn value_from(&mut self, from: &Word, name: &str, values: Values) -> String {
+    pub fn value_from(&mut self, from: &Word, name: &str, values: Values) -> String {
         if let Some((_, value)) = self.values.iter().find(|(known, _)| *known == values) {
             return value.clone();
         }

@@ -62,7 +62,7 @@ pub(super) struct Certificate {
 
 impl Certificate {
     /// The key is mostly in the same file, otherwise in one beside it.
-    fn new(from: &Word, path: &Path) -> Self {
+    pub fn new(from: &Word, path: &Path) -> Self {
         let text = fs::read_to_string(path).unwrap_or_default();
         let beside = [PathBuf::from(format!("{}.key", path.display())), path.with_extension("key")];
         let key = beside.iter().find(|key| !text.contains("PRIVATE KEY-----") && key.is_file()).map(|key| key.display().to_string());

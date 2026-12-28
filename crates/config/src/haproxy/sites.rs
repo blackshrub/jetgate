@@ -5,6 +5,7 @@ use super::{
     headers::{self, is_change},
     is_in, lists,
     paths::{Moves, is_move},
+    replies::is_reply,
     servers::Group,
 };
 use crate::{
@@ -129,10 +130,11 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         }
         let ways: Vec<(&Line, &Part)> = last.into_iter().chain(choices.iter().map(|choice| (choice.line, choice.to))).collect();
         let headers: Vec<Vec<Line>> = ways.iter().map(|(_, to)| reader.headers(to)).collect();
+        let replies: Vec<Vec<Line>> = ways.iter().map(|(_, to)| reader.replies(to)).collect();
         let moves = Moves { usual: last.map(|(_, to)| to.name().to_owned()), steps: reader.moves(&ways) };
         let sets = reader.sets;
         let mut lines = Vec::new();
-        for ((from, to), headers) in ways.into_iter().zip(headers) {
+        for (((from, to), headers), replies) in ways.into_iter().zip(headers).zip(replies) {
             // What a backend answers by itself counts as soon as something leads there.
             if !std::ptr::eq(to, part) && !behind.iter().any(|other| std::ptr::eq(*other, to)) {
                 behind.push(to);
@@ -147,7 +149,7 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
                 }
                 None => continue 'fronts,
             };
-            lines.push(headers::with(new.common(part, from, Some((to, &groups[at]))), headers));
+            lines.push([headers::with(new.common(part, from, Some((to, &groups[at]))), headers), replies].concat());
         }
         if lines.is_empty() {
             lines.push(new.common(part, part.head, None));
@@ -236,11 +238,12 @@ impl<'a> Sites<'a> {
             "global" => part.own.iter().for_each(|line| self.look_at_global(line)),
             "defaults" | "frontend" | "backend" | "listen" => {
                 for line in part.own {
-                    if !is_answer(line) {
-                        self.look_at(line);
-                    } else if name == "defaults" && line.name() != "monitor-uri" {
+                    let is_own = is_answer(line) && line.name() != "monitor-uri";
+                    if name == "defaults" && (is_own || is_reply(line)) {
                         // A frontend reads its own ones, and those of a backend count when something leads there.
                         self.no_answer(line);
+                    } else if !is_answer(line) {
+                        self.look_at(line);
                     }
                 }
                 self.look_for_unasked(part);
@@ -269,7 +272,7 @@ impl<'a> Sites<'a> {
         let is_no = matches!(line.name(), "no" | "default");
         let mut words = line.words.iter().skip(usize::from(is_no)).map(|word| &*word.text);
         let (first, second) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-        let has_kind = matches!(first, "option" | "timeout" | "http-check");
+        let has_kind = matches!(first, "option" | "timeout" | "http-check" | "http-response");
         let (kind, name) = if has_kind { (first, second) } else { ("", first) };
         let is_it = |of: &str, names: &str| of == kind && is_in(names, name);
         // What is switched off is off here as well.
@@ -283,6 +286,9 @@ impl<'a> Sites<'a> {
         // Debian names the pages that HAProxy brings along.
         if name == "errorfile" && line.words.last().is_some_and(|word| word.text.starts_with("/etc/haproxy/errors/")) {
             return self.note(line.at(), lists::ERRORS, name);
+        }
+        if is_it("", lists::GONE) {
+            return self.wrong(line.at(), format!("HAProxy itself has not read \"{name}\" since its version 2.1"), lists::NEWER);
         }
         let what = lists::LATER.iter().find(|(of, names, _)| is_it(of, names));
         self.not_read(line.at(), &whole, what.map(|(.., what)| *what));
@@ -332,14 +338,15 @@ impl<'a> Sites<'a> {
     fn common(&mut self, part: &Part<'a>, from: &Line, to: Option<(&Part<'a>, &Group)>) -> Vec<Line> {
         let mut out = Vec::new();
         if let Some((_, group)) = to {
-            let app = if group.trust.is_some() { format!("https://{}", group.name) } else { group.name.clone() };
+            let app = format!("{}{}", group.scheme, group.name);
             out.push(make(from, "app", vec![word(&from.words[0], app)]));
-            out.extend(group.trust.iter().map(|words| make(from, "app-certificate", words.clone())));
+            out.extend(group.tls.iter().cloned());
         }
         let to = to.map(|(to, _)| to);
         let times = [
             (to, "connect", "connect"),
             (to, "server", "answer"),
+            (to, "tunnel", "websocket"),
             (Some(part), "http-request", "head"),
             (Some(part), "client", "body"),
             (Some(part), "client", "send"),

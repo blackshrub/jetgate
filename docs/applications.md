@@ -430,6 +430,9 @@ the response. `jetgate check` reports the lines that require more.
 
 ## Migrating from HAProxy
 
+`jetgate check /etc/haproxy/haproxy.cfg` reads the file of HAProxy itself and names every line that needs attention, and
+`jetgate convert /etc/haproxy/haproxy.cfg` translates it.
+
 | HAProxy | jetgate |
 | --- | --- |
 | `server a 10.0.0.5:8080 check inter 2s fall 3 rise 2` | `10.0.0.5:8080`, and for the group `check every 2s fails 3 passes 2` |
@@ -437,6 +440,14 @@ the response. `jetgate check` reports the lines that require more.
 | `http-check expect status 200` | `check /health status 200` |
 | `balance leastconn`, `balance source` | `pick least-busy`, `pick by {client}` |
 | `server a 10.0.0.5:8080 slowstart 30s` | `10.0.0.5:8080 slow-start 30s` |
+| `server a 10.0.0.5:8080 maxconn 100` with `timeout queue 30s` | `10.0.0.5:8080 limit 100`, and for the group `queue 10000 30s` |
+| `server a 10.0.0.5:50051 proto h2`, also with `ssl` | `app grpc://10.0.0.5:50051`, `app grpcs://10.0.0.5:50051`, for [gRPC calls](#grpc) only |
+| `server a 10.0.0.5:8443 ssl crt /etc/ssl/jetgate.pem` | `app https://10.0.0.5:8443` and `app-client-certificate /etc/ssl/jetgate.pem` |
+| `cookie SHOP insert indirect nocache` | `sticky SHOP` |
+| `timeout connect 5s`, `timeout server 60s`, `timeout tunnel 1h` | `timeout connect 5s`, `timeout answer 60s`, `timeout websocket 1h` |
+| `http-request set-header X-Shop 1` | `app-header X-Shop 1` |
+| `http-response set-header X-Shop 1` | `header X-Shop 1` |
+| `http-response add-header X-Shop 1`, `http-response del-header X-Shop` | `header +X-Shop 1`, `header -X-Shop` |
 | `set server shop/a state maint` | `jetgate pause 10.0.0.5:8080` |
 | `set server shop/a state ready` | `jetgate resume 10.0.0.5:8080` |
 | `show stat` | `jetgate apps --json` and the [metrics](metrics.md) |

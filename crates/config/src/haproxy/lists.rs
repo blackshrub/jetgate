@@ -4,6 +4,8 @@ pub const PROGRAM: &str = "These lines are about the program of HAProxy itself";
 pub const CONNECTIONS: &str = "jetgate looks after its connections without these lines";
 pub const TLS: &str = "TLS is safe here without these lines";
 pub const PROTOCOLS: &str = "HTTP/1.1, HTTP/2 and HTTP/3 are on without these lines";
+pub const CALLS: &str = "app grpc:// is for gRPC calls only. For another application take these words out, and jetgate speaks \
+                         HTTP/1.1 to it";
 pub const LOG: &str = "The lines of the log have a form of their own here, without these lines";
 pub const FAILURES: &str = "When a server fails, the next one gets the request at once, without these lines";
 pub const NUMBERS: &str = "\"jetgate apps\" and the metrics say how the servers are, in place of these lines";
@@ -17,7 +19,8 @@ type List = &'static [(&'static str, &'static str, &'static str)];
 pub const DONE: &[(&str, &str)] = &[
     ("", " mode bind acl use_backend default_backend server default-server balance cookie retry-on log "),
     ("option", " httpchk forwardfor "),
-    ("timeout", " client server connect http-request http-keep-alive queue check "),
+    ("timeout", " client server connect http-request http-keep-alive queue check tunnel "),
+    ("http-response", " add-header del-header set-header "),
     ("http-check", " send expect "),
 ];
 
@@ -54,16 +57,23 @@ pub const PARTS: List = &[
 ];
 
 pub const LINES: &str = "jetgate has lines of its own for this in its language: redirect, respond, deny, rewrite, header and app-header.";
-const TUNNEL: &str = "Let the application send something on its WebSocket connections more often than \"timeout server\" says. Then \
-                      write \"# jetgate: skip\" above the line.";
 const CHECK: &str = "Name a page of the application that says how it is: option httpchk GET /health";
+
+/// Lines that HAProxy has given up.
+pub const GONE: &str = " reqadd reqallow reqdel reqdeny reqiallow reqidel reqideny reqipass reqirep reqisetbe reqitarpit reqpass \
+                        reqrep reqsetbe reqtarpit rspadd rspdel rspdeny rspidel rspideny rspirep rsprep ";
+pub const NEWER: &str =
+    "Write the line that took its place, such as http-request set-header, http-request deny or http-response set-header.";
 
 /// Lines and parts that are a problem, and what can be done about them.
 pub const LATER: List = &[
     ("", " use-server ", "Write a backend with only this server, and a line \"use_backend\" that leads to it."),
-    ("", " http-after-response http-response tcp-request tcp-response ", LINES),
+    ("http-response", " deny ", "Let the application keep this answer back, or refuse the request itself: http-request deny"),
+    ("http-response", " replace-header replace-value ", "Write the whole value: http-response set-header X-Frame-Options DENY"),
+    ("http-response", " set-status ", "Let the application send this status."),
+    ("", " http-after-response ", "Write http-response in its place. Here such a header also stands in the answers of jetgate itself."),
+    ("", " tcp-request tcp-response ", LINES),
     ("", " stick stick-table ", "To keep a visitor with the same server, write \"balance source\" in its place."),
-    ("timeout", " tunnel ", TUNNEL),
     ("option", " external-check ldap-check mysql-check pgsql-check redis-check smtpchk ssl-hello-chk tcp-check ", CHECK),
     ("http-check", " connect disable-on-404 set-var unset-var ", CHECK),
     ("", " external-check tcp-check ", CHECK),

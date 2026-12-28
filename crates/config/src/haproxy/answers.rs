@@ -49,7 +49,7 @@ pub(super) fn is_answer(line: &Line) -> bool {
 
 /// The name of a line, with the action of "http-request".
 fn name(line: &Line) -> String {
-    let count = if line.name() == "http-request" { 2 } else { 1 };
+    let count = if matches!(line.name(), "http-request" | "http-response") { 2 } else { 1 };
     line.words.iter().take(count).map(|word| &*word.text).collect::<Vec<_>>().join(" ")
 }
 

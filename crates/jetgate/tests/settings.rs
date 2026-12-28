@@ -1174,8 +1174,11 @@ fn a_file_of_haproxy_decides_in_its_order() {
          http-request redirect location /new if {{ path_beg /old }}\nhttp-request deny if {{ path_beg /old/a }}\n\
          http-request set-header X-First %[path]\nhttp-request replace-path ^/v1/(.*)$ /\\1 if {{ path_beg /v1/ }}\n\
          http-request deny if {{ path /secret }}\n\
+         http-response set-header X-Front 1\nhttp-response add-header X-Asked 1 if {{ path_beg /api/shop }}\n\
          use_backend api if {{ path_beg /api }}\nuse_backend shop if {{ path_beg /api/shop }}\ndefault_backend shop\n\
-         backend api\nhttp-request replace-path /api(/)?(.*) /\\2\nserver a {}\nbackend shop\nserver a {}\n",
+         backend api\nhttp-request replace-path /api(/)?(.*) /\\2\nserver a {}\n\
+         http-response set-header X-Front 0\nhttp-response set-header X-Api \"a b\"\n\
+         backend shop\nserver a {}\nhttp-response set-header X-Shop 1\n",
         api.address, shop.address
     );
     let server = Server::with(&lines, &[]);
@@ -1183,6 +1186,13 @@ fn a_file_of_haproxy_decides_in_its_order() {
     has(&ask(&server, "/old/a", ""), &["HTTP/1.1 302 ", "\r\nlocation: /new\r\n"]);
     has(&ask(&server, "/v1/secret", ""), &["HTTP/1.1 403 "]);
     has(&ask(&server, "/v1/head?a=1", ""), &["HTTP/1.1 200 ", "GET /head?a=1 HTTP/1.1\r\n", "\r\nX-First: /v1/head\r\n"]);
-    has(&ask(&server, "/api/shop/1", ""), &["HTTP/1.1 200 "]);
+    let head = |path: &str| ask(&server, path, "").to_ascii_lowercase();
+    let of_api = head("/api/shop/1");
+    has(&of_api, &["http/1.1 200 ", "\r\nx-api: a b\r\n", "\r\nx-front: 1\r\n", "\r\nx-asked: 1\r\n"]);
     assert!(api.saw("GET /shop/1 ") && !shop.saw("shop"));
+    // The lines of a backend count only for its own answers, and those of the frontend for all.
+    let of_shop = head("/other");
+    has(&of_shop, &["http/1.1 200 ", "\r\nx-shop: 1\r\n", "\r\nx-front: 1\r\n"]);
+    has(&head("/old/a"), &["http/1.1 302 ", "\r\nx-front: 1\r\n"]);
+    assert!(!of_api.contains("x-shop") && !of_api.contains("x-front: 0") && !of_shop.contains("x-api") && !of_shop.contains("x-asked"));
 }
