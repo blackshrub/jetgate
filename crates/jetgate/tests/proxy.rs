@@ -574,3 +574,22 @@ fn an_application_is_told_when_a_visitor_leaves_unless_it_has_to_finish() {
         notes.wait("/finish/short?hasty has finished");
     }
 }
+
+#[test]
+fn the_steps_behind_a_changed_path_still_count() {
+    let (shop, api) = (Application::start(), Application::start());
+    let lines = format!(
+        "app http://{}\nif {{path}} ~ ^/old/ {{\nrewrite ^/old/(.*)$ /new/{{1}} go-on\n}}\nif {{path}} ~ ^/new/secret {{\nrespond 403\n}}\n\
+         if {{path}} ~ ^/api {{\nset {{backend}} api\napp http://{}\n}}\nif {{backend}} is api {{\nrewrite /api(/)?(.*) /{{2}} go-on\n}}",
+        shop.address, api.address
+    );
+    let server = Server::answering(&lines, None);
+    assert_eq!(server.get("/old/secret").0, 403);
+    server.get("/old/a?b=c");
+    assert!(shop.saw("/new/a?b=c") && !shop.saw("/old/") && !shop.saw("secret"));
+    server.get("/api/v1?b=c");
+    assert!(api.saw("/v1?b=c") && !api.saw("/api/v1"));
+    // Once is enough.
+    server.get("/api/api/v2");
+    assert!(api.saw("/api/v2") && !api.saw("/api/api"));
+}

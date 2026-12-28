@@ -11,6 +11,7 @@ mod binds;
 mod conditions;
 mod headers;
 mod lists;
+mod paths;
 mod servers;
 mod sites;
 

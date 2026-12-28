@@ -53,7 +53,7 @@ pub const PARTS: List = &[
     ("", " acme ", "jetgate gets certificates by itself, without these parts"),
 ];
 
-pub const LINES: &str = "jetgate has lines of its own for this in its language: redirect, respond, deny, header and app-header.";
+pub const LINES: &str = "jetgate has lines of its own for this in its language: redirect, respond, deny, rewrite, header and app-header.";
 const TUNNEL: &str = "Let the application send something on its WebSocket connections more often than \"timeout server\" says. Then \
                       write \"# jetgate: skip\" above the line.";
 const CHECK: &str = "Name a page of the application that says how it is: option httpchk GET /health";

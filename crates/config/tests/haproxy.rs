@@ -194,7 +194,7 @@ fn each_certificate_is_for_its_own_names() {
 
 #[test]
 fn what_would_change_something_is_a_problem_with_its_line() {
-    let text = "defaults\nmode http\nfrontend web\nbind :80\nacl api path_beg /api\nuse_backend api if api\nhttp-request set-path /b\n\
+    let text = "defaults\nmode http\nfrontend web\nbind :80\nacl api path_beg /api\nuse_backend api if api\nhttp-request normalize-uri /b\n\
                 redirect scheme https if !{ ssl_fc }\ndefault_backend shop\n\
                 backend shop\nserver a 10.0.0.5:80 check slowstart 30s send-proxy\nserver b 10.0.0.6 weight 2\nstick on src\n\
                 frontend mail\nmode tcp\nbind :25\ndefault_backend shop\n\
@@ -204,7 +204,7 @@ fn what_would_change_something_is_a_problem_with_its_line() {
     assert_eq!(numbers, ["13", "26", "7", "11", "11", "12", "15", "20"], "{:?}", said.problems);
     assert_eq!(
         said.problems[2],
-        "7: jetgate does not read \"http-request set-path\" of HAProxy yet, and visitors may get something else without it"
+        "7: jetgate does not read \"http-request normalize-uri\" of HAProxy yet, and visitors may get something else without it"
     );
     assert_eq!(said.notes, ["23: \"jetgate apps\" and the metrics say how the servers are, in place of these lines: stats"]);
     // Whoever knows better leaves a line or a whole part to HAProxy.
@@ -433,15 +433,15 @@ fn everybody_goes_to_https_before_a_backend_is_chosen() {
                 http-request redirect scheme https unless { ssl_fc }\n";
     let site = [
         "app shop",
+        "if {scheme} is not https {",
+        "redirect 302 https://{host}{uri}",
+        "}",
         ORDER,
         "if {path} ~ ^/static {",
         "app static",
         "}",
         "if {path} ~ ^/api {",
         "app api",
-        "}",
-        "if {scheme} is not https {",
-        "redirect 302 https://{host}{uri}",
         "}",
     ];
     assert_eq!(front("to-https", text).1, site);
@@ -470,30 +470,33 @@ fn a_redirect_has_its_address_in_our_language() {
 }
 
 #[test]
-fn the_first_answer_that_fits_comes_last() {
+fn the_first_answer_that_fits_decides() {
     let text = "redirect location /b if { path_beg /a }\nredirect location /c if { path_beg /a/b }\nmonitor-uri /health\n\
                 http-request deny if { path_end .env }\nhttp-request deny deny_status 429 if { hdr(host) -i busy.example.com }\n\
-                use_backend api if { path_beg /api }\ndefault_backend shop\n";
+                use_backend api if { path_beg /api }\nuse_backend static if { path_beg /api/old }\ndefault_backend shop\n";
     let site = [
         "app shop",
-        ORDER,
-        "if {path} ~ ^/api {",
-        "app api",
-        "}",
-        "if {path} ~ ^/a/b {",
-        "redirect 302 /c",
-        "}",
-        "if {path} ~ ^/a {",
-        "redirect 302 /b",
-        "}",
-        "if {host} is busy.example.com {",
-        "respond 429",
+        "if {path} is /health {",
+        "respond 200",
         "}",
         r"if {path} ~ \.env$ {",
         "respond 403",
         "}",
-        "if {path} is /health {",
-        "respond 200",
+        "if {host} is busy.example.com {",
+        "respond 429",
+        "}",
+        "if {path} ~ ^/a {",
+        "redirect 302 /b",
+        "}",
+        "if {path} ~ ^/a/b {",
+        "redirect 302 /c",
+        "}",
+        ORDER,
+        "if {path} ~ ^/api/old {",
+        "app static",
+        "}",
+        "if {path} ~ ^/api {",
+        "app api",
         "}",
     ];
     assert_eq!(front("answers", text).1, site);
@@ -547,7 +550,7 @@ fn answers_and_choices_share_their_values() {
 #[test]
 fn an_answer_that_cannot_be_the_same_is_a_problem() {
     let cases = [
-        ("http-request set-path /b", unread("http-request set-path")),
+        ("http-request normalize-uri /b", unread("http-request normalize-uri")),
         ("http-request redirect location /%[path,lower]", unread("%[path,lower]")),
         ("http-request redirect location /%HP?a", unread("%HP")),
         ("http-request return content-type text/plain file /a", unread("http-request return file")),
@@ -783,4 +786,106 @@ fn headers_of_a_part_that_is_both_count_once() {
     assert_eq!(said.problems, [""; 0]);
     assert_eq!(said.lines.matches("    app-header X-A a\n").count(), 2, "{}", said.lines);
     assert_eq!(said.lines.matches("X-A").count(), 2, "{}", said.lines);
+}
+
+#[test]
+fn the_path_can_change_before_an_application_gets_it() {
+    let cases = [
+        ("set-path /new", "rewrite ^ /new go-on"),
+        ("set-path /%[hdr(host)]%[path]", "rewrite ^ /{host}{path} go-on"),
+        (r"replace-path /api(/)?(.*) /\2", "rewrite /api(/)?(.*) /{2} go-on"),
+        (r"replace-path (.*) \1/%[method]", "rewrite (.*) {1}/{method} go-on"),
+        (r"replace-path ^/a{2}/(.*)$ /b/\1", "rewrite ^/a{2}/(.*)$ /b/{1} go-on"),
+        ("set-query %[query]&a=1", "rewrite ^ {path}?{query}&a=1? go-on"),
+        ("set-pathq /new", "rewrite ^ /new? go-on"),
+        ("set-uri /new", "rewrite ^ /new? go-on"),
+        (r"replace-pathq ^/v1\.0/(.*)$ /\1", r"rewrite ^/v1\.0/(.*)$ /{1} go-on"),
+        (r"replace-uri /api(/)?(.*) /\2", "rewrite /api(/)?(.*) /{2} go-on"),
+    ];
+    for (theirs, ours) in cases {
+        let text = format!("http-request {theirs}\ndefault_backend shop\n");
+        assert_eq!(front("path", &text).1, ["app shop", ours], "{theirs}");
+    }
+    let said = front("path-uri", "http-request replace-uri ^/api/(.*) /\\1\ndefault_backend shop\n").0;
+    assert!(["HTTP/2", "%2F"].iter().all(|text| said.notes.iter().any(|note| note.contains(text))), "{:?}", said.notes);
+}
+
+#[test]
+fn a_frontend_changes_the_path_for_all_that_follows() {
+    let text = "http-request deny if { path_beg /private }\nhttp-request set-header X-Old %[path]\n\
+                http-request set-header X-A a if { path_beg /a }\n\
+                http-request replace-path ^/old/(.*)$ /new/\\1 if { path_beg /old/ }\n\
+                http-request deny deny_status 404 if { path /new/x }\nredirect location /b if { path /new/y }\n\
+                use_backend api if { path_beg /api }\ndefault_backend shop\n";
+    let site = "app shop|app-header X-Old {to-x-old}|app-header X-A {to-x-a}|set {to-x-old} {path}|\
+                if {path} ~ ^/a {|set {is-x-a} 1|}|if {path} ~ ^/private {|respond 403|}|\
+                if {path} ~ ^/old/ {|rewrite ^/old/(.*)$ /new/{1} go-on|}|if {path} ~ ^/new/x$ {|respond 404|}|\
+                if {path} ~ ^/new/y$ {|redirect 302 /b|}|set {to-x-a} {header.x-a}|if {is-x-a} {|set {to-x-a} a|}|\
+                if {path} ~ ^/api {|app api|}";
+    assert_eq!(front("path-front", text).1.join("|"), site);
+    // A value that was made before the change says nothing about the new path.
+    let text = "acl is_api path_beg /api\nacl is_api hdr(host) -i api.example.com\nhttp-request deny if is_api { method POST }\n\
+                http-request set-path /v2 if is_api\nuse_backend api if is_api\ndefault_backend shop\n";
+    let site = front("path-values", text).1;
+    let count = |start: &str| site.iter().filter(|line| line.starts_with(start)).count();
+    assert_eq!((count("set {is-api} "), count("set {is-api-2} "), count("if {is-api-2} {")), (2, 2, 1), "{site:?}");
+    let text = "defaults\nmode http\nfrontend web\nbind :80\nhttp-request deny if { path /a }\nhttp-request set-path /b\n";
+    let said = file("path-nobody", text);
+    assert!(said.lines.contains("respond 503") && said.lines.contains("respond 403"), "{} {:?}", said.lines, said.problems);
+}
+
+#[test]
+fn a_backend_changes_the_path_only_of_its_own_requests() {
+    let strip = "backend strip\nserver a 10.0.0.8:80\nhttp-request replace-path /api(/)?(.*) /\\2\n";
+    assert_eq!(front("path-alone", &format!("default_backend strip\n{strip}")).1, ["app strip", "rewrite /api(/)?(.*) /{2} go-on"]);
+    let text = format!(
+        "http-request deny if {{ path /api/x }}\nuse_backend strip if {{ path_beg /api }}\nuse_backend static if {{ path_beg /static }}\n\
+         default_backend shop\n{strip}"
+    );
+    let site = format!(
+        "app shop|if {{path}} ~ ^/api/x$ {{|respond 403|}}|set {{backend}} shop|{ORDER}|\
+         if {{path}} ~ ^/static {{|set {{backend}} static|app static|}}|if {{path}} ~ ^/api {{|set {{backend}} strip|app strip|}}|\
+         if {{backend}} is strip {{|rewrite /api(/)?(.*) /{{2}} go-on|}}"
+    );
+    assert_eq!(front("path-back", &text).1.join("|"), site);
+    // A header above the change has the path from before.
+    let text = "default_backend own\nbackend own\nserver a 10.0.0.8:80\nhttp-request set-header X-Path %[path]\nhttp-request set-path /x\n";
+    let site = ["app own", "app-header X-Path {to-x-path}", "set {to-x-path} {path}", "rewrite ^ /x go-on"];
+    assert_eq!(front("path-header", text).1, site);
+    // Each line sees what the one above it has made.
+    let text = "default_backend own\nbackend own\nserver a 10.0.0.8:80\nhttp-request replace-path ^/a/(.*)$ /b/\\1 if { path_beg /a/ }\n\
+                http-request set-path /c if { path /b/x }\n";
+    let site = "app own|if {path} ~ ^/a/ {|rewrite ^/a/(.*)$ /b/{1} go-on|}|if {path} ~ ^/b/x$ {|rewrite ^ /c go-on|}";
+    assert_eq!(front("path-steps", text).1.join("|"), site);
+}
+
+#[test]
+fn a_path_that_cannot_change_the_same_way_is_a_problem() {
+    let late = "a line before this one changes the path, and jetgate asks here for what the visitor sent";
+    let cases = [
+        (5, "http-request set-path", "this line does not say what comes in place of the path"),
+        (5, "http-request replace-path /a", "this line does not say what comes in place of the path"),
+        (5, "http-request set-path new", "\"new\" is no path"),
+        (5, "http-request set-path /a%%20b", "signs such as %20 are read before a path is changed"),
+        (5, "http-request replace-path /a%20b /c", "signs such as %20 are read before a path is changed"),
+        (5, "http-request set-path /a?b=1", "this text has a question mark in it, which begins a query"),
+        (5, "http-request set-uri https://a.example.com/b", "jetgate does not change the host together with the path"),
+        (5, "http-request set-pathq /a%[pathq]", "this text puts the query into the path"),
+        (5, r"http-request replace-path /a /\x41", "this text has a sign behind a backslash that is no number"),
+        (5, r"http-request replace-pathq ([^?]*)(\?(.*))? \1/a\2", "this pattern may find something in the query as well"),
+        (5, "http-request replace-uri ^/a$ /b", "this pattern may find something in the query as well"),
+        (6, "http-request set-path /b\nhttp-request redirect scheme https if !{ ssl_fc }", late),
+        (6, "http-request set-path /b\nhttp-request set-header X-A %[url]", late),
+        (
+            10,
+            "default_backend own\nbackend own\nserver a 10.0.0.5:80\nhttp-request set-path /b\nhttp-request set-header X-A a if { path /a }",
+            late,
+        ),
+        (10, "default_backend own\nbackend own\nserver a 10.0.0.5:80\nhttp-request set-path /b\nhttp-request set-header X-A %[path]", late),
+    ];
+    for (number, lines, problem) in cases {
+        let end = if number == 10 { "" } else { "default_backend shop\nbackend shop\nserver a 10.0.0.5:80\n" };
+        let (text, number) = (format!("defaults\nmode http\nfrontend web\nbind :80\n{lines}\n{end}"), number.min(9));
+        assert_eq!(file("path-problem", &text).problems, [format!("{number}: {problem}")], "{lines}");
+    }
 }

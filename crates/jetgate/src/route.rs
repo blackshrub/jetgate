@@ -171,8 +171,17 @@ fn enter<'s>(known: &mut Known<'s>) -> Turn<'s> {
     turn
 }
 
+/// Does the steps in their order. A change of the path counts behind all of them.
 fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
     let mut changed = false;
+    match in_order(known, all, &mut changed) {
+        Turn::GoOn if changed => Turn::Again,
+        turn => turn,
+    }
+}
+
+/// The same, also for those inside a condition, behind which the others go on.
+fn in_order<'s>(known: &mut Known<'s>, all: &'s [Step], changed: &mut bool) -> Turn<'s> {
     for step in all {
         match step {
             Step::Set(slot, text) => known.set_to(*slot, text),
@@ -213,7 +222,7 @@ fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
                         known.is_final = true;
                         return Turn::Break;
                     }
-                    _ => changed = true,
+                    _ => *changed = true,
                 }
             }
             Step::If(condition) => {
@@ -223,7 +232,7 @@ fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
                 if let Some(area) = &condition.area {
                     known.instead = Some(area);
                 }
-                match steps(known, &condition.steps) {
+                match in_order(known, &condition.steps, changed) {
                     Turn::GoOn => {}
                     turn => return turn,
                 }
@@ -232,7 +241,7 @@ fn steps<'s>(known: &mut Known<'s>, all: &'s [Step]) -> Turn<'s> {
             Step::Break => return Turn::Break,
         }
     }
-    if changed { Turn::Again } else { Turn::GoOn }
+    Turn::GoOn
 }
 
 fn holds(known: &mut Known, test: &Test) -> bool {

@@ -4,6 +4,7 @@ use super::{
     binds::{Bind, Certificate},
     headers::{self, is_change},
     is_in, lists,
+    paths::{Moves, is_move},
     servers::Group,
 };
 use crate::{
@@ -123,18 +124,19 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
             None if always.is_some() => None,
             None => reader.sites.leads_to(part, &parts).map(|to| (part.last("default_backend").unwrap_or(part.head), to)),
         };
-        if last.is_none() && choices.is_empty() && always.is_none() && answers.is_empty() {
+        if last.is_none() && choices.is_empty() && always.is_none() && answers.is_empty() && reader.sets.is_empty() {
             continue;
         }
         let ways: Vec<(&Line, &Part)> = last.into_iter().chain(choices.iter().map(|choice| (choice.line, choice.to))).collect();
         let headers: Vec<Vec<Line>> = ways.iter().map(|(_, to)| reader.headers(to)).collect();
+        let moves = Moves { usual: last.map(|(_, to)| to.name().to_owned()), steps: reader.moves(&ways) };
         let sets = reader.sets;
         let mut lines = Vec::new();
         for ((from, to), headers) in ways.into_iter().zip(headers) {
             // What a backend answers by itself counts as soon as something leads there.
             if !std::ptr::eq(to, part) && !behind.iter().any(|other| std::ptr::eq(*other, to)) {
                 behind.push(to);
-                to.own.iter().filter(|line| is_answer(line) && !is_change(line)).for_each(|line| new.no_answer(line));
+                to.own.iter().filter(|line| is_answer(line) && !is_change(line) && !is_move(line)).for_each(|line| new.no_answer(line));
             }
             let at = match groups.iter().position(|group| group.part == to.name()) {
                 Some(at) => at,
@@ -153,7 +155,7 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         // HAProxy answers with this status when no condition holds.
         let nobody = || make(part.head, "respond", vec![word(&part.head.words[0], "503")]);
         let alone = last.is_none().then(|| always.map_or_else(nobody, |answer| answer.line));
-        let mut common = new.chosen(alone, lines, sets, &choices, answers);
+        let mut common = new.chosen(alone, lines, sets, &choices, answers, moves);
         if has_log && !part.has_log() {
             common.push(make(part.head, "log", vec![word(&part.head.words[0], "off")]));
         }

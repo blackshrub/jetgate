@@ -3,6 +3,7 @@ use super::{
     answers::Answer,
     headers::{Change, Values, header_of},
     is_in,
+    paths::{BACKEND, FIRST, Moves, asks_for_path, chosen_is, has_path},
     sites::{Part, Sites},
 };
 use crate::{
@@ -74,6 +75,11 @@ impl Asks {
 impl Test {
     fn new(value: impl Into<String>, asks: Asks) -> Self {
         Self { is_not: false, value: value.into(), asks }
+    }
+
+    /// Does this ask for something that a line such as "set-path" changes?
+    pub fn is_on_path(&self) -> bool {
+        has_path(&self.value)
     }
 
     fn opposite(self) -> Self {
@@ -243,8 +249,12 @@ pub(super) struct Reader<'s, 'a> {
     pub changes: Vec<Change<'a>>,
     /// The values that stand for a header after several changes.
     pub values: Vec<(Values, String)>,
-    /// The lines that make them. They stand above all lines that ask for them.
+    /// The lines that make them, and those that change the path, in their order. They stand above all lines that ask for them.
     pub sets: Vec<Line>,
+    /// Does a line so far change the path?
+    pub is_moved: bool,
+    /// Does the backend whose headers are read change the path above this line? They are made before that.
+    pub is_late: bool,
 }
 
 impl Reader<'_, '_> {
@@ -265,6 +275,9 @@ impl Reader<'_, '_> {
         if !is_unless && first.text != "if" || words.is_empty() {
             let what = "Write it behind the name: use_backend shop if { path_beg /shop }";
             return self.wrong(first.at, "this line has no condition that can be read", what);
+        }
+        if self.is_late && self.find_asked(words, |fetch| asks_for_path(fetch).then_some(())).is_some() {
+            return self.moved(first.at, FIRST);
         }
         if let Some(name) = self.changed_in(words) {
             return self.too_late(first.at, name, "Ask here for what that line depends on, in place of the header.");
@@ -389,7 +402,7 @@ impl Reader<'_, '_> {
     }
 
     /// One question in place of several groups: a value that each of them sets.
-    fn one(&mut self, from: &Word, groups: &[Vec<Test>], kind: &str, name: &str) -> Test {
+    pub fn one(&mut self, from: &Word, groups: &[Vec<Test>], kind: &str, name: &str) -> Test {
         if let Some((_, value)) = self.made.iter().find(|(known, _)| known[..] == *groups) {
             return Test::new(&**value, Asks::Anything);
         }
@@ -404,6 +417,13 @@ impl Reader<'_, '_> {
     pub fn free(&self, kind: &str, name: &str) -> String {
         let known = || self.made.iter().map(|(_, value)| value).chain(self.values.iter().map(|(_, value)| value));
         free(kind, name, |name| known().any(|known| known == name))
+    }
+
+    /// From here on the path is another one, so that all has to be asked again. The names stay taken.
+    pub fn forget(&mut self) {
+        self.known.retain(|(_, asked)| asked.is_none());
+        self.made.iter_mut().for_each(|(groups, _)| groups.clear());
+        self.values.iter_mut().for_each(|(values, _)| values.clear());
     }
 
     /// What a criterion asks, with its flags and values behind it.
@@ -600,7 +620,7 @@ impl<'a> Sites<'a> {
         let address = if is_proxied { (!is_trusting).then_some("{client}") } else { Some("{peer}") };
         let port = (!is_trusting).then_some("{client.port}");
         let (known, made, changes, values, sets) = Default::default();
-        Reader { sites: self, part, address, port, known, made, changes, values, sets }
+        Reader { sites: self, part, address, port, known, made, changes, values, sets, is_moved: false, is_late: false }
     }
 
     pub fn look_for_unasked(&mut self, part: &Part<'a>) {
@@ -625,7 +645,9 @@ impl<'a> Sites<'a> {
         sets: Vec<Line>,
         choices: &[Choice],
         answers: Vec<Answer>,
+        moves: Moves,
     ) -> Vec<Line> {
+        let is_asked = !moves.steps.is_empty() && !choices.is_empty();
         let mut lines = lines.into_iter();
         let mut site = if alone.is_none() { lines.next() } else { lines.as_slice().first().cloned() }.unwrap_or_default();
         if let Some(line) = alone {
@@ -647,6 +669,9 @@ impl<'a> Sites<'a> {
                 name => name.starts_with("app") || !is_said(line),
             };
             let mut own: Vec<Line> = lines.iter().filter(is_own).cloned().collect();
+            if is_asked {
+                own.insert(0, chosen_is(&choice.line.words[0], choice.to.name()));
+            }
             if is_anew {
                 let at = own.iter().position(|line| line.name() == "app-header").unwrap_or(own.len());
                 let words = ["app-header", "default"].map(|text| word(&choice.line.words[0], text)).to_vec();
@@ -662,15 +687,24 @@ impl<'a> Sites<'a> {
             }
             ifs.extend(nested(&choice.line.words[0], &choice.tests, own));
         }
-        // They decide before a backend is chosen, or somebody who is refused would get in.
-        for Answer { tests, line } in answers.into_iter().rev() {
-            ifs.extend(nested(&line.words[0].clone(), &tests, vec![line]));
-        }
         if let [first, _, ..] = &mut ifs[..] {
             first.remarks.push(ORDER.to_owned());
         }
         site.extend(sets);
+        // The first answer that holds ends the steps, here as in HAProxy, before a backend is chosen.
+        for Answer { tests, line } in answers {
+            site.extend(nested(&line.words[0].clone(), &tests, vec![line]));
+        }
+        if let (true, Some(name), [first, ..]) = (is_asked, moves.usual, choices) {
+            site.push(chosen_is(&first.line.words[0], &name));
+        }
         site.extend(ifs);
+        // Another choice may still win, so the path changes behind all of them.
+        for (name, steps) in moves.steps {
+            let from = steps[0].words[0].clone();
+            let tests = if is_asked { vec![Test::new(BACKEND, Asks::Is(vec![name]))] } else { Vec::new() };
+            site.extend(nested(&from, &tests, steps));
+        }
         site
     }
 }

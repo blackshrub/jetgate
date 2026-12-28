@@ -316,8 +316,8 @@ impl Server {
         let issuer = if config.contains("certificates ") { "" } else { "; certificates https://127.0.0.1:1/directory" };
         let workers = if ["http {", "stream {"].iter().any(|block| config.contains(block)) {
             "worker_processes 2;"
-        } else if config.starts_with("Listen ") {
-            "# Lines of Apache"
+        } else if ["Listen ", "defaults\n"].iter().any(|start| config.starts_with(start)) {
+            "# Lines of Apache or HAProxy"
         } else {
             &format!("workers 2{issuer}")
         };

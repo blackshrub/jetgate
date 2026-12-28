@@ -5,6 +5,7 @@ use super::{
     conditions::{Reader, Test, UNREACHED, is_name, nested},
     is_in,
     lists::CONNECTIONS,
+    paths::{has_path, is_move},
     sites::Part,
 };
 use crate::{
@@ -77,12 +78,17 @@ impl<'s, 'a> Reader<'s, 'a> {
         self.changes.iter().map(Change::name).find(|changed| changed.eq_ignore_ascii_case(name))
     }
 
-    /// The same for all that a condition asks for, also through an acl.
+    /// The same for all that a condition asks for.
     pub fn changed_in(&self, words: &[Word]) -> Option<&'a str> {
+        self.find_asked(words, |fetch| self.changed(fetch))
+    }
+
+    /// The first thing that FIND says about what a condition asks for, also through an acl.
+    pub fn find_asked<T>(&self, words: &[Word], find: impl Fn(&str) -> Option<T>) -> Option<T> {
         let is_said = |name: &Word| words.iter().any(|word| word.text.trim_start_matches('!') == name.text);
         let acls = self.part.own.iter().filter(|line| line.name() == "acl" && line.words.get(1).is_some_and(is_said));
         let inside = words.windows(2).filter(|pair| pair[0].text.trim_start_matches('!') == "{").map(|pair| &pair[1]);
-        acls.filter_map(|line| line.words.get(2)).chain(inside).find_map(|word| self.changed(&word.text))
+        acls.filter_map(|line| line.words.get(2)).chain(inside).find_map(|word| find(&word.text))
     }
 
     pub fn too_late<T>(&mut self, at: At, name: &str, what: &str) -> Option<T> {
@@ -105,6 +111,20 @@ impl<'s, 'a> Reader<'s, 'a> {
             }
             Some(None) => self.sites.note(line.at(), UNREACHED, &text(line)),
             None => {}
+        }
+    }
+
+    /// Keeps what the lines so far say about the path, before another line changes it.
+    pub fn keep(&mut self) {
+        for at in 0..self.changes.len() {
+            let Change { line, value, tests } = self.changes[at].clone();
+            let (from, name) = (&line.words[0], &*line.words[2].text);
+            if has_path(&value) {
+                self.changes[at].value = self.value_from(from, name, vec![(Vec::new(), value)]);
+            }
+            if tests.iter().any(Test::is_on_path) {
+                self.changes[at].tests = vec![self.one(from, &[tests], "is", name)];
+            }
         }
     }
 
@@ -137,8 +157,14 @@ impl<'s, 'a> Reader<'s, 'a> {
             // An acl counts only in the part where it stands.
             let known = mem::take(&mut self.known);
             self.part = to;
-            to.own.iter().filter(|line| is_change(line)).for_each(|line| self.change(line));
-            (self.part, self.known) = (part, known);
+            for line in to.own {
+                if is_change(line) {
+                    self.change(line);
+                } else if is_move(line) && !mem::replace(&mut self.is_late, true) {
+                    self.keep();
+                }
+            }
+            (self.part, self.known, self.is_late) = (part, known, false);
         }
         let balance = to.last("balance").and_then(|line| line.words.get(1));
         if let Some((by, name)) = balance.and_then(|by| Some((by, self.changed(&by.text)?))) {

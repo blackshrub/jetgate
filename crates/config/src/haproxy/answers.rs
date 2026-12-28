@@ -1,15 +1,17 @@
 //! What a frontend of HAProxy answers by itself. HAProxy asks for it before it chooses a backend, in this order:
 //! "monitor-uri", all lines "http-request", all lines "redirect".
 use super::{
-    conditions::{Reader, Test, UNREACHED, ours, parted},
+    conditions::{Reader, Test, UNREACHED, nested, ours, parted},
     is_in,
     lists::LINES,
+    paths::{FIRST, asks_for_path, is_move},
     sites::Sites,
 };
 use crate::{
     nginx::{make, word},
     tree::{Line, Word},
 };
+use std::mem;
 
 const REDIRECTS: &str = "A redirect can have \"drop-query\" and \"code\" with 301, 302, 303, 307 or 308. Take the other words out \
                          if visitors can do without them.";
@@ -96,6 +98,12 @@ impl Reader<'_, '_> {
                     self.change(line);
                     continue;
                 }
+                _ if is_move(line) => {
+                    self.keep();
+                    self.settle(&mut out);
+                    self.move_on(line);
+                    continue;
+                }
                 _ => {
                     self.sites.no_answer(line);
                     None
@@ -108,7 +116,20 @@ impl Reader<'_, '_> {
                 None => {}
             }
         }
+        if self.is_moved {
+            self.settle(&mut out);
+        }
         out
+    }
+
+    /// Puts these answers among the steps that change the path, each where the path is the one that it asks for. The first one
+    /// that holds ends the steps.
+    fn settle(&mut self, answers: &mut Vec<Answer>) {
+        let (asked, always): (Vec<_>, _) = mem::take(answers).into_iter().partition(|answer| !answer.tests.is_empty());
+        *answers = always;
+        for Answer { tests, line } in asked {
+            self.sets.extend(nested(&line.words[0].clone(), &tests, vec![line]));
+        }
     }
 
     fn monitor(&mut self, line: &Line) -> Option<Answer> {
@@ -154,6 +175,10 @@ impl Reader<'_, '_> {
             let what = "Write one of these behind it: scheme https, prefix https://www.example.com or location /new";
             return self.wrong(line.at(), "this redirect leads nowhere", what);
         };
+        if self.is_moved && kind != "location" && uri == "{uri}" {
+            let again = "Write \"http-request redirect\" before the line that changes the path.";
+            return self.moved(line.at(), if line.name() == "redirect" { again } else { FIRST });
+        }
         let text = self.address_of(line, from)?;
         let address = match kind {
             "scheme" => format!("{text}://{{host}}{uri}"),
@@ -204,6 +229,9 @@ impl Reader<'_, '_> {
     fn value_of(&mut self, from: &Word, what: &str, is_header: bool) -> Option<String> {
         if let Some(name) = self.changed(what) {
             return self.too_late(from.at, name, "Write here what that line sets, in place of the header.");
+        }
+        if self.is_late && asks_for_path(what) || self.is_moved && matches!(what, "pathq" | "url") {
+            return self.moved(from.at, FIRST);
         }
         let (whole, (fetch, name)) = (format!("%[{what}]"), parted(what));
         let value = match (fetch, name) {

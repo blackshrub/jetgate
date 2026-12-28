@@ -5,7 +5,7 @@ use common::{origin::*, *};
 use std::{
     fs,
     io::{Read, Write},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     os::unix::net::UnixStream,
     thread,
     time::{Duration, Instant},
@@ -1124,4 +1124,29 @@ fn a_configuration_of_apache_refuses_attacks_when_it_says_so() {
     let own = [("own.conf", "SecRuleEngine On\nSecRule ARGS:word \"@streq secret\" \"id:1,phase:1,deny,status:406\"\n")];
     let server = start("Include own.conf\n", &own);
     assert_eq!([attack, "/mod.rs?word=secret"].map(|target| server.get(target).0), [200, 406]);
+}
+
+#[test]
+fn a_file_of_haproxy_decides_in_its_order() {
+    let (shop, api) = (Application::start(), Application::start());
+    // Such a file cannot leave its port open, so one is held at an address that no server has.
+    let held = TcpListener::bind("127.0.0.7:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let lines = format!(
+        "defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\n\
+         http-request deny deny_status 404 if {{ path_beg /private }}\nhttp-request deny if {{ path_beg /private/x }}\n\
+         http-request redirect location /new if {{ path_beg /old }}\nhttp-request deny if {{ path_beg /old/a }}\n\
+         http-request set-header X-First %[path]\nhttp-request replace-path ^/v1/(.*)$ /\\1 if {{ path_beg /v1/ }}\n\
+         http-request deny if {{ path /secret }}\n\
+         use_backend api if {{ path_beg /api }}\nuse_backend shop if {{ path_beg /api/shop }}\ndefault_backend shop\n\
+         backend api\nhttp-request replace-path /api(/)?(.*) /\\2\nserver a {}\nbackend shop\nserver a {}\n",
+        api.address, shop.address
+    );
+    let server = Server::with(&lines, &[]);
+    has(&ask(&server, "/private/x", ""), &["HTTP/1.1 404 "]);
+    has(&ask(&server, "/old/a", ""), &["HTTP/1.1 302 ", "\r\nlocation: /new\r\n"]);
+    has(&ask(&server, "/v1/secret", ""), &["HTTP/1.1 403 "]);
+    has(&ask(&server, "/v1/head?a=1", ""), &["HTTP/1.1 200 ", "GET /head?a=1 HTTP/1.1\r\n", "\r\nX-First: /v1/head\r\n"]);
+    has(&ask(&server, "/api/shop/1", ""), &["HTTP/1.1 200 "]);
+    assert!(api.saw("GET /shop/1 ") && !shop.saw("shop"));
 }
