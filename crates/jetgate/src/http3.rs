@@ -4,7 +4,7 @@ use crate::{
     buffers::Kind,
     datagram::{self, Message},
     doors::Ways,
-    http,
+    faults, http,
     known::Visitor,
     runtime::{Ask, Asked, Bell, Keep, here, received, sleep},
     say,
@@ -97,8 +97,10 @@ pub fn start(
         is_moving: Cell::default(),
         ways: RefCell::new(ways),
     });
-    shared.receiver.set(here().spawn(receive(shared.clone(), socket.clone(), News::new(door))));
-    here().spawn(send(shared.clone(), socket, News::new(door)));
+    let (own, from) = (shared.clone(), socket.clone());
+    shared.receiver.set(here().spawn(faults::ever(move || receive(own.clone(), from.clone(), News::new(door)))));
+    let own = shared.clone();
+    here().spawn(faults::ever(move || send(own.clone(), socket.clone(), News::new(door))));
     Some(shared)
 }
 
@@ -160,7 +162,8 @@ async fn receive(shared: Rc<Shared>, socket: Arc<OwnedFd>, mut news: News) {
             .await;
             let buffer = received(result, flags);
             if let Some(batch) = datagram::read(if way.is_some() { datagram::inner(&buffer) } else { &buffer }) {
-                shared.take(&batch, &mut news);
+                // Otherwise one client could stop the door for all others.
+                faults::only(|| shared.take(&batch, &mut news));
             }
             if asked.is_over() {
                 break -result.min(0);

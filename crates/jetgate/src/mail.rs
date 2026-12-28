@@ -1,5 +1,8 @@
 //! Has a worker do something. Any thread can write to it, also one that has no ring.
-use crate::runtime::{Ask, Keep, here};
+use crate::{
+    faults,
+    runtime::{Ask, Keep, here},
+};
 use std::{
     fs::File,
     io::{self, Read, Write},
@@ -38,7 +41,7 @@ impl Mailbox {
             // Silence first, so that whatever comes from now on rings again.
             let _ = (&self.bell).read(&mut [0; 8]);
             let letters = mem::take(&mut *self.letters.lock().unwrap_or_else(PoisonError::into_inner));
-            letters.into_iter().for_each(|letter| letter());
+            letters.into_iter().for_each(|letter| _ = faults::only(letter));
             let _ = here().ask(Ask::Ready { descriptor: self.bell.as_raw_fd(), events: libc::POLLIN }, Keep::Nothing).once().await;
         }
     }

@@ -75,6 +75,8 @@ groups:
       - alert: RulesNotUpdated
         expr: jetgate_rules_trouble == 1
         for: 3d
+      - alert: FaultOfJetgate
+        expr: increase(jetgate_faults_total[1h]) > 0
 ```
 
 ## Reference
@@ -85,6 +87,7 @@ groups:
 | `jetgate_workers` | gauge | | Worker threads that serve requests. |
 | `jetgate_configuration_accepted` | gauge | | 1 if the configuration that was read last is in use, 0 if it contained a mistake and the previous one remains in use. |
 | `jetgate_configuration_timestamp_seconds` | gauge | | Time at which the current configuration took effect, in seconds since 1970. |
+| `jetgate_faults_total` | counter | | Faults of jetgate itself since this server process started. Each one ended only the request, connection or job that met it, is described in the log, and is worth a report. |
 | `jetgate_connections` | gauge | | Open client connections. |
 | `jetgate_connections_total` | counter | | Client connections accepted. |
 | `jetgate_tls_handshakes_total` | counter | `version`, `resumed` | Completed TLS handshakes, by version. A resumed handshake is that of a returning client. |

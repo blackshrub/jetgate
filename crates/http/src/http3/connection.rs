@@ -324,6 +324,8 @@ impl<V> Connection<V> {
                         writable.push(id);
                     }
                 }
+                // The only stream of this kind that we have opened is our control stream, which nobody may stop.
+                Event::Stream(StreamEvent::Stopped { id, .. }) if id.dir() == Dir::Uni => return Err(Code::ClosedCriticalStream),
                 Event::Stream(StreamEvent::Stopped { id, .. }) => self.cancel(id, limits, handler)?,
                 _ => {}
             }

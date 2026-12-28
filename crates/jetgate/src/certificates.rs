@@ -5,7 +5,7 @@ mod list;
 pub use files::Files;
 pub use list::{list, numbers};
 
-use crate::{clock, say, setup::Live};
+use crate::{clock, faults, say, setup::Live};
 use certificates::{Control, Event, Issuer, Settings, Wanted, covers, run};
 use config::model::{self, Certificate, Config};
 use std::{
@@ -126,7 +126,8 @@ pub fn start(live: Arc<Live>, base: &Path, before: Option<Running>) -> Option<Ru
             say::warning!("{why}");
             keeper.orders.iter().for_each(|order| keeper.note(&order.wanted.names, why, 0));
         });
-        run(&settings, &wanted, &answers, |place, event| keeper.take(place, event, false));
+        let mut look = || run(&settings, &wanted, &answers, |place, event| keeper.take(place, event, false));
+        faults::again(&mut look, |pause| _ = settings.control.wait(pause));
     });
     Some(Running { control, thread })
 }

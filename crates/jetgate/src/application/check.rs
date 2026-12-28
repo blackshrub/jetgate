@@ -3,6 +3,7 @@ use super::{Group, Member};
 use crate::{
     clock,
     exchange::fault::{Fault, said},
+    faults,
     http::{self, Head},
     part::{Part, Text},
     runtime::{here, sleep},
@@ -35,7 +36,10 @@ pub fn start(setup: &Rc<Setup>, worker: usize, workers: usize) {
     });
     for (about, check, group, member) in members.skip(worker).step_by(workers) {
         let secured = setup.checked_with(about, group);
-        here().spawn(look_after(Rc::downgrade(setup), group.clone(), member.clone(), about.name.clone(), check.clone(), secured));
+        let (setup, group, member) = (Rc::downgrade(setup), group.clone(), member.clone());
+        let (name, check) = (about.name.clone(), check.clone());
+        let begin = move || look_after(setup.clone(), group.clone(), member.clone(), name.clone(), check.clone(), secured.clone());
+        here().spawn(faults::ever(begin));
     }
 }
 

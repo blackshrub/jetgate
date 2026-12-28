@@ -1,7 +1,7 @@
 //! Gets the keys for tokens from their issuers. One thread asks, and the workers look at what it has found.
 use crate::{
     certificates::{Running, roots, state},
-    clock, say,
+    clock, faults, say,
     setup::Live,
     signin,
 };
@@ -103,7 +103,7 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
     let own = control.clone();
     let thread = thread::spawn(move || {
         before.into_iter().for_each(|before| _ = before.thread.join());
-        run(&sources, &client, &own);
+        faults::again(|| run(&sources, &client, &own), |pause| _ = own.wait(pause));
     });
     Some(Running { control, thread })
 }

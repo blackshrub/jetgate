@@ -15,6 +15,7 @@ mod doors;
 mod epoll;
 mod errors;
 mod exchange;
+mod faults;
 mod files;
 mod grpc;
 mod handover;

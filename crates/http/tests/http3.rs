@@ -11,7 +11,7 @@ use quinn_proto::{
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
 
@@ -20,6 +20,8 @@ const GET: &[u8] = b"\x01\x10\0\0\xd1\xd7\x50\x09localhost\xc1";
 /// With `content-length: 9`.
 const POST: &[u8] = b"\x01\x13\0\0\xd4\xd7\x50\x09localhost\xc1\x54\x019";
 const NONE: std::iter::Empty<(&[u8], &[u8])> = std::iter::empty();
+/// The length of a body with which `App` fails.
+const FAULT: u64 = 7;
 
 #[derive(Debug, PartialEq)]
 enum Heard {
@@ -38,6 +40,8 @@ impl Handler for App {
         arrival
     }
     fn request(&mut self, _: &Arrival, stream: Stream, fields: Fields, length: Option<u64>, end: bool) {
+        // No request is known that brings a fault to light, so this one stands for all of them.
+        assert_ne!(length, Some(FAULT), "a fault for this test");
         self.0.push(Heard::Request(stream, fields, length, end));
     }
     fn readable(&mut self, stream: Stream) {
@@ -634,6 +638,231 @@ fn resets() {
         }
     }
     assert_eq!(pair.code(), Some(0x107));
+}
+
+#[test]
+fn nobody_may_stop_the_control_stream() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    pair.run();
+    let control = *pair.got.keys().next().unwrap();
+    pair.quic.recv_stream(control).stop(VarInt::from_u32(0x100)).unwrap();
+    pair.run();
+    assert_eq!((pair.code(), pair.heard()), (Some(0x104), vec![]));
+}
+
+#[test]
+fn a_fault_ends_one_connection_only() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    let first = pair.ask(GET, true);
+    let stream = pair.request().0;
+    let mut other = Pair::connect(Limits::default(), 0);
+    other.visit(&mut pair);
+    let own = other.ask(GET, true);
+    other.visit(&mut pair);
+    assert!(matches!(other.heard()[..], [Heard::Request(..)]));
+    // Both of its requests are given up with the connection, and the client hears that it is gone.
+    let mut bad = POST.to_vec();
+    *bad.last_mut().unwrap() = b'0' + FAULT as u8;
+    other.ask(&bad, false);
+    other.visit(&mut pair);
+    assert!(matches!(other.heard()[..], [Heard::Reset(_), Heard::Reset(_)]));
+    other.quic.ping();
+    other.visit(&mut pair);
+    assert!(matches!(other.lost, Some(ConnectionError::Reset)), "{:?}", other.lost);
+    assert!(!other.got[&own].1);
+    // The one beside it gets its answer, somebody new gets in, and nothing of the lost one is left.
+    pair.server.respond(stream, 204, NONE, true);
+    pair.run();
+    assert!(pair.got[&first].1);
+    let mut new = Pair::connect(Limits::default(), 0);
+    new.visit(&mut pair);
+    new.ask(GET, true);
+    new.visit(&mut pair);
+    let [Heard::Request(stream, ..)] = new.heard()[..] else { panic!("it does not get in") };
+    pair.server.respond(stream, 204, NONE, true);
+    pair.quic.close(pair.now, VarInt::from_u32(0x100), Bytes::new());
+    pair.run();
+    pair.server.shutdown(pair.now);
+    new.visit(&mut pair);
+    assert!(pair.server.is_idle());
+}
+
+/// Whatever a client does and whatever comes of it, it must not bring a fault of ours to light. The server answers as it likes too.
+#[test]
+fn clients_that_do_anything() {
+    let faults = Arc::new(Mutex::new(Vec::new()));
+    let (hook, seen, own) = (std::panic::take_hook(), faults.clone(), std::thread::current().id());
+    std::panic::set_hook(Box::new(move |fault| {
+        if std::thread::current().id() == own {
+            seen.lock().unwrap().push(fault.to_string());
+        }
+        hook(fault);
+    }));
+    for seed in 1..=3000 {
+        Anybody::new(seed).live();
+        // Taken out first: the hook wants the list too when this fails.
+        let seen = std::mem::take(&mut *faults.lock().unwrap());
+        assert!(seen.is_empty(), "client {seed}: {seen:?}");
+    }
+}
+
+struct Anybody {
+    pair: Pair,
+    random: u64,
+    streams: Vec<StreamId>,
+    asked: Vec<Stream>,
+}
+
+impl Anybody {
+    fn new(seed: u64) -> Self {
+        let mut random = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let small = Limits { streams: 5, stream_window: 3000, connection_window: 9000, send_window: 5000, ..Limits::default() };
+        let faults = if one_of(&mut random, 4) == 0 { random | 1 } else { 0 };
+        let mut pair = Pair::connect(if one_of(&mut random, 2) == 0 { small } else { Limits::default() }, faults);
+        // Some begin to talk while they do not know yet that somebody is there.
+        if one_of(&mut random, 8) > 0 {
+            pair.run();
+        }
+        Self { pair, random, streams: Vec::new(), asked: Vec::new() }
+    }
+
+    fn below(&mut self, most: usize) -> usize {
+        one_of(&mut self.random, most as u64) as usize
+    }
+
+    fn live(&mut self) {
+        for _ in 0..self.below(60) {
+            let kind = self.below(18);
+            self.step(kind);
+            match self.below(4) {
+                0 => {}
+                1 => _ = self.pair.round(1),
+                _ => self.pair.run(),
+            }
+            let heard = self.pair.heard();
+            self.asked
+                .extend(heard.into_iter().filter_map(|heard| if let Heard::Request(stream, ..) = heard { Some(stream) } else { None }));
+            if self.pair.lost.is_some() {
+                break;
+            }
+        }
+        // The server lives on, whatever is left of this one.
+        for pause in [1, 100, 5000, 60_000] {
+            self.pair.now += Duration::from_millis(pause);
+            self.pair.server.tick(self.pair.now, &mut self.pair.app);
+            while self.pair.server.transmit(self.pair.now, 10, &mut Vec::new()).is_some() {}
+        }
+    }
+
+    fn step(&mut self, kind: usize) {
+        let known: Vec<_> = self.streams.iter().chain(self.pair.got.keys()).copied().collect();
+        let any = (!known.is_empty()).then(|| known[self.below(known.len())]);
+        let is_ours = |id: &StreamId| id.initiator() == quinn_proto::Side::Client;
+        let sends = any.filter(is_ours);
+        let receives = any.filter(|id| id.dir() == Dir::Bi || !is_ours(id));
+        let code = VarInt::from_u32([0, 0x100, 0x104, 0x10c, u32::MAX >> 2][self.below(5)]);
+        let bytes = self.bytes();
+        match kind {
+            0..=2 => {
+                let dir = if self.below(3) == 0 { Dir::Uni } else { Dir::Bi };
+                let Some(id) = self.pair.quic.streams().open(dir) else { return };
+                self.streams.push(id);
+                if dir == Dir::Bi {
+                    self.pair.got.insert(id, Default::default());
+                }
+                let _ = self.pair.quic.send_stream(id).write(&bytes);
+                if self.below(2) == 0 {
+                    let _ = self.pair.quic.send_stream(id).finish();
+                }
+            }
+            3 | 4 => _ = sends.map(|id| self.pair.quic.send_stream(id).write(&bytes).map(drop)),
+            5 => _ = sends.map(|id| self.pair.quic.send_stream(id).finish().map(drop)),
+            6 => _ = sends.map(|id| self.pair.quic.send_stream(id).reset(code).map(drop)),
+            7 | 8 => _ = receives.map(|id| self.pair.quic.recv_stream(id).stop(code).map(drop)),
+            9 => {
+                let pause = [1, 50, 3000, 40_000][self.below(4)];
+                self.pair.now += Duration::from_millis(pause);
+            }
+            10 => {
+                self.pair.quic.ping();
+            }
+            11 => {
+                if self.below(20) == 0 {
+                    self.pair.quic.close(self.pair.now, code, Bytes::new());
+                }
+            }
+            _ => self.answer(kind, &bytes),
+        }
+    }
+
+    /// The server does something with one of the requests, also with those that are long gone.
+    fn answer(&mut self, kind: usize, bytes: &[u8]) {
+        if self.asked.is_empty() {
+            return;
+        }
+        let place = self.below(self.asked.len());
+        let stream = self.asked[place];
+        let is_last = self.below(2) == 0;
+        let server = &mut self.pair.server;
+        match kind {
+            12 => _ = server.body(stream),
+            13 => server.informational(stream, 103, NONE),
+            14 => _ = server.respond(stream, 200, [(&b"content-length"[..], &b"20"[..])].into_iter(), is_last),
+            15 => _ = server.send(stream, bytes, is_last),
+            16 => _ = server.trailers(stream, NONE),
+            _ if is_last => server.reset(stream),
+            _ => _ = server.ping(stream),
+        }
+    }
+
+    /// Something that HTTP/3 knows, whole or cut off or with a mistake, or nothing that anybody knows.
+    fn bytes(&mut self) -> Vec<u8> {
+        let known: [&[u8]; 16] = [
+            GET,
+            POST,
+            b"\0\x05abcde",
+            b"\0\x09abcdefghi",
+            b"\x01\x07\0\0\x23abc\0",
+            b"\x01\x03\0\0\x80",
+            &[0, 4, 0],
+            &[0, 4, 2, 6, 9],
+            &[0, 4, 0, 7, 1, 4, 3, 1, 0, 13, 1, 9],
+            &[0, 4, 0, 0x80, 0x0f, 7, 0, 4, 0, b'u', b'=', b'1'],
+            &[0, 4, 0, 0x80, 0x0f, 7, 0, 4, 2, b'u', b'=', b'1'],
+            &[2, 0x20, 0x20],
+            &[3, 0x44, 0x7f],
+            &[1, 0],
+            &[0x21, 1, 2],
+            &[0x80, 0xff, 0xff, 0xff],
+        ];
+        let mut bytes = Vec::new();
+        for _ in 0..=self.below(3) {
+            match self.below(10) {
+                0 => {
+                    let size = self.below(6000);
+                    bytes.extend((0..size).map(|_| one_of(&mut self.random, 256) as u8));
+                }
+                1 => bytes.extend_from_slice(&long_get([10, 4000, 70_000][self.below(3)])),
+                _ => bytes.extend_from_slice(known[self.below(known.len())]),
+            }
+        }
+        match self.below(6) {
+            0 => bytes.truncate(self.below(bytes.len() + 1)),
+            1 if !bytes.is_empty() => {
+                let place = self.below(bytes.len());
+                bytes[place] ^= 1 << self.below(8);
+            }
+            _ => {}
+        }
+        bytes
+    }
+}
+
+fn one_of(random: &mut u64, most: u64) -> u64 {
+    *random ^= *random << 13;
+    *random ^= *random >> 7;
+    *random ^= *random << 17;
+    *random % most
 }
 
 #[test]

@@ -11,7 +11,7 @@ use crate::{
     doors::{Door, Doors},
     epoll,
     exchange::purge,
-    fail,
+    fail, faults,
     handover::{self, Gift, Line, Older, Program},
     issuers,
     log::{self, Log},
@@ -173,6 +173,7 @@ struct Keeper {
 
 /// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
 pub fn run(start: Start, line: Option<Line>) -> ! {
+    faults::watch();
     let Start { place, base, mut live, shown, program, messages, caller, .. } = start;
     say::as_json(live.config.messages_json);
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
@@ -214,8 +215,10 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         let (live, rights, is_ready) = (live.clone(), rights.clone(), is_ready.clone());
         let work = move || {
             core.into_iter().for_each(net::stay_on);
-            if let Err(e) = server::run(number, live, shared, rights.as_ref(), || drop(is_ready)) {
-                fail(format_args!("a worker cannot go on: {e}"));
+            match faults::only(|| server::run(number, live, shared, rights.as_ref(), || drop(is_ready))) {
+                Some(Ok(())) => {}
+                Some(Err(e)) => fail(format_args!("a worker cannot go on: {e}")),
+                None => fail("a worker cannot go on after this fault"),
             }
         };
         if let Err(e) = thread::Builder::new().name(format!("worker {number}")).spawn(work) {

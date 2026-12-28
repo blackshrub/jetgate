@@ -3,7 +3,7 @@ use crate::{
     application::check,
     clock,
     doors::{Door, Ear, Ways},
-    http1, http2, http3,
+    faults, http1, http2, http3,
     known::Visitor,
     mail::Mailbox,
     net,
@@ -103,9 +103,9 @@ pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Opti
         rights.map(Rights::take).transpose()?;
         let load = &shared.loads[number];
         load.ring.store(here().ring(), Relaxed);
-        here().spawn(load.mail.read());
+        here().spawn(faults::ever(|| load.mail.read()));
         if number == 0 {
-            here().spawn(tidy_stores());
+            here().spawn(faults::ever(tidy_stores));
         }
         look_after_applications();
         ready();
@@ -118,7 +118,7 @@ fn listen(ears: Vec<Ear>) {
     for Ear { door, place, connections, datagrams, ways } in ears {
         if let Some(socket) = connections {
             here().spawn(look_again(Arc::downgrade(&socket), door));
-            here().spawn(accept(socket, door));
+            here().spawn(faults::ever(move || accept(socket.clone(), door)));
         }
         if let Some(socket) = datagrams {
             with_worker_mut(|worker| worker.take_datagrams(socket, ways, door, place));

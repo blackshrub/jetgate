@@ -1,5 +1,5 @@
 //! Work that can wait, and that nobody else should notice.
-use crate::net;
+use crate::{faults, net};
 use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError, mpsc},
     thread,
@@ -46,7 +46,7 @@ impl Later {
                 // Whoever has a job lets the next one wait for another.
                 let job = jobs.lock().unwrap_or_else(PoisonError::into_inner).recv();
                 let Ok(job) = job else { return };
-                job();
+                faults::only(job);
             }
         };
         let threads = if self.is_wide { (net::cores().len() / 2).max(1) } else { 1 };

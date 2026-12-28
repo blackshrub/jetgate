@@ -5,7 +5,7 @@ pub mod queue;
 pub mod sticky;
 
 use crate::{
-    clock,
+    clock, faults,
     grpc::Link,
     known::Known,
     net::Address,
@@ -74,7 +74,7 @@ impl Names {
     /// Looks all names up again until nobody needs them any more.
     pub fn keep_fresh(&self) {
         let names = Arc::downgrade(&self.0);
-        std::thread::spawn(move || {
+        let mut look = move || {
             loop {
                 std::thread::sleep(LOOKED_UP_AGAIN);
                 let Some(names) = names.upgrade() else { return };
@@ -86,7 +86,8 @@ impl Names {
                 };
                 all.iter().for_each(|((name, port), found)| look_up(name, *port, found));
             }
-        });
+        };
+        std::thread::spawn(move || faults::again(&mut look, std::thread::sleep));
     }
 }
 
@@ -202,6 +203,7 @@ fn no_http2() -> io::Error {
 }
 
 /// What the way to an application has to be: encrypted, and to somebody whose certificate was checked like this and for this name.
+#[derive(Clone)]
 pub struct Secured {
     pub by: tls::Client,
     /// Without one, each application is asked for by its own host.

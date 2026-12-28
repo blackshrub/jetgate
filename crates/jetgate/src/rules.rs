@@ -4,6 +4,7 @@ use crate::{
     clock,
     control::Call,
     exchange::DISAGREED,
+    faults,
     keeper::how_long,
     say,
     setup::Live,
@@ -71,24 +72,27 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
         // A server that runs only for a moment does nothing here.
         let mut pause = if before.is_none() { PAUSE } else { Duration::ZERO };
         before.into_iter().for_each(|before| _ = before.thread.join());
-        while !own.wait(pause) {
-            let now = Now { since_1970: clock::since_1970() / 1000, since_start: started.elapsed().as_secs() };
-            // The list is free while the thread works, so that the server never waits for it.
-            let wishes = mem::take(&mut *all(&WISHES));
-            for (wish, sender) in wishes {
-                let answer = updates.obey(wish, now, &mut |text| say::info!("{text}"));
-                all(&DONE).push((sender, answer.map(|text| text + "\n").map_err(|text| text + "\n")));
+        let work = || {
+            while !own.wait(pause) {
+                let now = Now { since_1970: clock::since_1970() / 1000, since_start: started.elapsed().as_secs() };
+                // The list is free while the thread works, so that the server never waits for it.
+                let wishes = mem::take(&mut *all(&WISHES));
+                for (wish, sender) in wishes {
+                    let answer = updates.obey(wish, now, &mut |text| say::info!("{text}"));
+                    all(&DONE).push((sender, answer.map(|text| text + "\n").map_err(|text| text + "\n")));
+                }
+                let is_new = updates.look(now, DISAGREED.swap(0, Ordering::Relaxed), &mut |text| say::info!("{text}"));
+                if is_new {
+                    // SAFETY: the server waits for this signal, and whoever does not know it ignores it.
+                    unsafe { libc::kill(libc::getpid(), NEWS) };
+                } else {
+                    answer();
+                }
+                // It is still this thread after an hour only if something was in the way.
+                pause = if is_new { 6 * PAUSE } else { PAUSE };
             }
-            let is_new = updates.look(now, DISAGREED.swap(0, Ordering::Relaxed), &mut |text| say::info!("{text}"));
-            if is_new {
-                // SAFETY: the server waits for this signal, and whoever does not know it ignores it.
-                unsafe { libc::kill(libc::getpid(), NEWS) };
-            } else {
-                answer();
-            }
-            // It is still this thread after an hour only if something was in the way.
-            pause = if is_new { 6 * PAUSE } else { PAUSE };
-        }
+        };
+        faults::again(work, |pause| _ = own.wait(pause));
     });
     Some(Running { control, thread })
 }

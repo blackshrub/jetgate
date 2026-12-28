@@ -8,12 +8,13 @@ use super::{
 use aws_lc_rs::{hkdf, hmac, rand};
 use bytes::{Bytes, BytesMut};
 use quinn_proto::{
-    ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, EcnCodepoint, EndpointConfig, Incoming, InvalidCid, ServerConfig,
-    TransportConfig, VarInt, crypto::rustls::NoInitialCipherSuite,
+    ConnectionHandle, ConnectionId, ConnectionIdGenerator, DatagramEvent, EcnCodepoint, EndpointConfig, EndpointEvent, Incoming,
+    InvalidCid, ServerConfig, TransportConfig, VarInt, crypto::rustls::NoInitialCipherSuite,
 };
 use std::{
     collections::{BTreeSet, VecDeque},
     net::{IpAddr, SocketAddr},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -111,6 +112,8 @@ pub struct Endpoint<V> {
     due: BTreeSet<(Instant, usize)>,
     /// Closed while the server read a body, when nobody could be told about the other requests.
     broken: Vec<(Stream, Code)>,
+    /// Those that a fault of ours has left in pieces.
+    faulty: Vec<usize>,
     replies: VecDeque<(Transmit, Vec<u8>)>,
     /// The last time that the server gave.
     now: Instant,
@@ -137,6 +140,7 @@ impl<V> Endpoint<V> {
             queued: VecDeque::new(),
             due: BTreeSet::new(),
             broken: Vec::new(),
+            faulty: Vec::new(),
             replies: VecDeque::new(),
             now: Instant::now(),
             leaving: false,
@@ -164,10 +168,12 @@ impl<V> Endpoint<V> {
         let mut reply = Vec::new();
         match self.quic.handle(now, from, to, ecn.and_then(EcnCodepoint::from_bits), datagram, &mut reply) {
             Some(DatagramEvent::ConnectionEvent(handle, event)) => {
-                if let Some(Some(connection)) = self.connections.get_mut(handle.0) {
-                    connection.quic.handle_event(event);
-                    self.settle(handle.0, handler);
-                }
+                self.guard(handle.0, |endpoint| {
+                    if let Some(Some(connection)) = endpoint.connections.get_mut(handle.0) {
+                        connection.quic.handle_event(event);
+                        endpoint.settle(handle.0, handler);
+                    }
+                });
             }
             Some(DatagramEvent::NewConnection(incoming)) => self.admit(incoming, handler),
             Some(DatagramEvent::Response(transmit)) => self.reply(transmit, reply),
@@ -197,7 +203,7 @@ impl<V> Endpoint<V> {
                     self.connections.resize_with(number + 1, || None);
                 }
                 self.connections[number] = Some(Box::new(Connection::new(quic, number as u32, self.serial, &self.limits)));
-                self.settle(number, handler);
+                self.guard(number, |endpoint| endpoint.settle(number, handler));
             }
             Err(error) => {
                 if let Some(transmit) = error.response {
@@ -212,6 +218,28 @@ impl<V> Endpoint<V> {
             datagram.truncate(transmit.size);
             self.replies.push_back((transmit.into(), datagram));
         }
+    }
+
+    /// Works on a connection. A fault that nobody thought of ends this one alone, with the next `tick`, and the others never hear of it.
+    fn guard<T>(&mut self, number: usize, work: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        let result = catch_unwind(AssertUnwindSafe(|| work(self)));
+        if result.is_err() {
+            self.faulty.push(number);
+        }
+        result.ok()
+    }
+
+    /// Forgets a connection after a fault. Its client hears that it is gone as soon as it says something, and comes again.
+    fn lose(&mut self, number: usize, handler: &mut impl Handler<Visitor = V>) {
+        let Some(mut connection) = self.connections.get_mut(number).and_then(Option::take) else { return };
+        connection.close(handler);
+        self.due.retain(|&(_, other)| other != number);
+        self.queued.retain(|&other| other != number);
+        // What happened just before the fault may not have been counted.
+        let left = || self.connections.iter().flatten();
+        let (open, handshakes) = (left().filter(|one| !one.closed).count(), left().filter(|one| one.handshaking).count());
+        (self.open, self.handshakes) = (open, handshakes);
+        self.quic.handle_event(ConnectionHandle(number), EndpointEvent::drained());
     }
 
     /// Tells the server what happened on a connection, and puts it where it is found again.
@@ -271,37 +299,47 @@ impl<V> Endpoint<V> {
 
     /// When to call `tick`, if nothing comes before.
     pub fn deadline(&mut self) -> Option<Instant> {
-        if self.broken.is_empty() { self.due.first().map(|due| due.0) } else { Some(self.now) }
+        let is_quiet = self.broken.is_empty() && self.faulty.is_empty();
+        if is_quiet { self.due.first().map(|due| due.0) } else { Some(self.now) }
     }
 
     pub fn tick(&mut self, now: Instant, handler: &mut impl Handler<Visitor = V>) {
         self.now = now;
+        std::mem::take(&mut self.faulty).into_iter().for_each(|number| self.lose(number, handler));
         for (stream, code) in std::mem::take(&mut self.broken) {
-            if let Some(connection) = self.connection(stream)
-                && !connection.closed
-            {
-                connection.quic.close(now, code.into(), Bytes::new());
-                connection.close(handler);
-                self.open -= 1;
-                self.settle(stream.connection as usize, handler);
-            }
+            self.guard(stream.connection as usize, |endpoint| {
+                if let Some(connection) = endpoint.connection(stream)
+                    && !connection.closed
+                {
+                    connection.quic.close(now, code.into(), Bytes::new());
+                    connection.close(handler);
+                    endpoint.open -= 1;
+                    endpoint.settle(stream.connection as usize, handler);
+                }
+            });
         }
         // Each one once: what is due again has to send something first.
         let later = self.due.split_off(&(now, usize::MAX));
         for (_, number) in std::mem::replace(&mut self.due, later) {
-            let Some(Some(connection)) = self.connections.get_mut(number) else { continue };
-            connection.due = None;
-            if connection.quic.poll_timeout().is_some_and(|at| at <= now) {
-                connection.quic.handle_timeout(now);
-            }
-            if connection.heads.is_some_and(|at| at <= now) {
-                connection.end_slow_heads(now, &self.limits);
-            }
-            if connection.leaves_at().is_some_and(|at| at <= now) {
-                connection.end_requests();
-            }
-            self.settle(number, handler);
+            self.guard(number, |endpoint| endpoint.call(number, handler));
         }
+    }
+
+    /// The time that a connection has waited for has come.
+    fn call(&mut self, number: usize, handler: &mut impl Handler<Visitor = V>) {
+        let Some(Some(connection)) = self.connections.get_mut(number) else { return };
+        let now = self.now;
+        connection.due = None;
+        if connection.quic.poll_timeout().is_some_and(|at| at <= now) {
+            connection.quic.handle_timeout(now);
+        }
+        if connection.heads.is_some_and(|at| at <= now) {
+            connection.end_slow_heads(now, &self.limits);
+        }
+        if connection.leaves_at().is_some_and(|at| at <= now) {
+            connection.end_requests();
+        }
+        self.settle(number, handler);
     }
 
     /// Fills the buffer with up to `most` datagrams for one client.
@@ -313,17 +351,26 @@ impl<V> Endpoint<V> {
             return Some(transmit);
         }
         while let Some(number) = self.queued.pop_front() {
-            let Some(Some(connection)) = self.connections.get_mut(number) else { continue };
-            connection.flush();
-            if let Some(transmit) = connection.quic.poll_transmit(now, datagrams(&connection.quic, most), buffer) {
-                // The others come first now, so that a large answer does not hold them up.
-                self.queued.push_back(number);
-                return Some(transmit.into());
+            if let Some(Some(transmit)) = self.guard(number, |endpoint| endpoint.transmit_for(number, most, buffer)) {
+                return Some(transmit);
             }
-            connection.queued = false;
-            connection.spare = Vec::new();
-            self.look_later(number);
+            // After a fault there may be half a datagram.
+            buffer.clear();
         }
+        None
+    }
+
+    fn transmit_for(&mut self, number: usize, most: usize, buffer: &mut Vec<u8>) -> Option<Transmit> {
+        let Some(Some(connection)) = self.connections.get_mut(number) else { return None };
+        connection.flush();
+        if let Some(transmit) = connection.quic.poll_transmit(self.now, datagrams(&connection.quic, most), buffer) {
+            // The others come first now, so that a large answer does not hold them up.
+            self.queued.push_back(number);
+            return Some(transmit.into());
+        }
+        connection.queued = false;
+        connection.spare = Vec::new();
+        self.look_later(number);
         None
     }
 
@@ -406,11 +453,13 @@ impl<V> Endpoint<V> {
     pub fn shutdown(&mut self, now: Instant) {
         (self.leaving, self.now) = (true, now);
         for number in 0..self.connections.len() {
-            if let Some(connection) = &mut self.connections[number] {
-                connection.go_away(now);
-                self.queue(number);
-                self.look_later(number);
-            }
+            self.guard(number, |endpoint| {
+                if let Some(connection) = &mut endpoint.connections[number] {
+                    connection.go_away(now);
+                    endpoint.queue(number);
+                    endpoint.look_later(number);
+                }
+            });
         }
     }
 
@@ -423,6 +472,7 @@ impl<V> Endpoint<V> {
     pub fn clear(&mut self) {
         self.connections.clear();
         self.due.clear();
+        self.faulty.clear();
         (self.open, self.handshakes) = (0, 0);
     }
 }

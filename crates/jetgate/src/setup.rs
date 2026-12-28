@@ -4,6 +4,7 @@ use crate::{
     clock,
     doors::Door,
     exchange::{Made, Param, hints::Hints, params},
+    faults,
     files::{Entry, Files, Shelf},
     http::{Dropped, Names, has_word, write_field},
     issuers::{self, Issuers},
@@ -836,27 +837,32 @@ impl Setup {
         here().spawn(async move {
             loop {
                 sleep(Duration::from_secs(1)).await;
-                setup.write_logs();
-                if setup.is_old.get() {
-                    if Rc::strong_count(&setup) > 1 {
-                        continue;
-                    }
-                    return memory::rest();
-                }
-                let mut is_done = setup.files.tidy(here().now()) & setup.encoders.tidy();
-                for near in setup.near.iter().filter_map(OnceCell::get) {
-                    is_done &= near.tidy(here().time());
-                }
-                let others: Vec<_> = setup.others.borrow().values().cloned().collect();
-                for member in setup.groups.iter().chain(&others).flat_map(|group| group.members()) {
-                    is_done &= !member.look_after();
-                }
-                if is_done {
-                    setup.is_tidied.set(false);
+                // Without it no log would be written any more, whatever else has gone wrong.
+                if faults::only(|| setup.is_tidy()) == Some(true) {
                     return memory::rest();
                 }
             }
         });
+    }
+
+    /// Whether there is nothing left to write and to close.
+    fn is_tidy(self: &Rc<Self>) -> bool {
+        self.write_logs();
+        if self.is_old.get() {
+            return Rc::strong_count(self) == 1;
+        }
+        let mut is_done = self.files.tidy(here().now()) & self.encoders.tidy();
+        for near in self.near.iter().filter_map(OnceCell::get) {
+            is_done &= near.tidy(here().time());
+        }
+        let others: Vec<_> = self.others.borrow().values().cloned().collect();
+        for member in self.groups.iter().chain(&others).flat_map(|group| group.members()) {
+            is_done &= !member.look_after();
+        }
+        if is_done {
+            self.is_tidied.set(false);
+        }
+        is_done
     }
 
     pub fn write_logs(&self) {
