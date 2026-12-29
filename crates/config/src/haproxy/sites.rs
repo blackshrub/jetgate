@@ -5,8 +5,9 @@ use super::{
     headers::{self, is_change},
     is_in, lists,
     paths::{Moves, is_move},
-    replies::is_reply,
+    replies::{cookie_flags, is_reply},
     servers::Group,
+    tables::is_table,
 };
 use crate::{
     nginx::{Translated, make, word},
@@ -127,6 +128,7 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         }
         let mut reader = new.reader(part, &parts);
         let mut answers = reader.answers();
+        let gates = reader.gates();
         let always = answers.pop_if(|answer| answer.tests.is_empty());
         let mut choices = reader.choices(&parts, always.is_some());
         let last = match choices.pop_if(|choice| choice.tests.is_empty()) {
@@ -139,7 +141,9 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         }
         let ways: Vec<(&Line, &Part)> = last.into_iter().chain(choices.iter().map(|choice| (choice.line, choice.to))).collect();
         let headers: Vec<Vec<Line>> = ways.iter().map(|(_, to)| reader.headers(to)).collect();
-        let replies: Vec<Vec<Line>> = ways.iter().map(|(_, to)| reader.replies(to)).collect();
+        let replies: Vec<Vec<Line>> = ways.iter().map(|(_, to)| reader.replies(Some(to))).collect();
+        // What jetgate answers by itself stands outside of all blocks with an application.
+        let own = if last.is_none() { reader.replies(None) } else { Vec::new() };
         let moves = Moves { usual: last.map(|(_, to)| to.name().to_owned()), steps: reader.moves(&ways) };
         let sets = reader.sets;
         let mut lines = Vec::new();
@@ -167,6 +171,9 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         let nobody = || make(part.head, "respond", vec![word(&part.head.words[0], "503")]);
         let alone = last.is_none().then(|| always.map_or_else(nobody, |answer| answer.line));
         let mut common = new.chosen(alone, lines, sets, &choices, answers, moves);
+        let is_header = |line: &Line| line.name() == "header";
+        let own = if common.iter().any(is_header) { Vec::new() } else { own };
+        common.splice(0..0, gates.into_iter().chain(own.into_iter().filter(is_header)));
         if has_log && !part.has_log() {
             common.push(make(part.head, "log", vec![word(&part.head.words[0], "off")]));
         }
@@ -176,7 +183,8 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         let leads = |line: &Line| {
             line.name() == "use_backend" && line.words.get(1).is_some_and(|word| word.text == part.name() || word.text.contains('%'))
         };
-        if !parts.iter().flat_map(|part| part.own).any(leads) {
+        let is_only_table = !part.own.is_empty() && part.own.iter().all(is_table);
+        if !is_only_table && !parts.iter().flat_map(|part| part.own).any(leads) {
             new.note(part.head.at(), "Nothing leads to these parts", &format!("backend {}", part.name()));
         }
     }
@@ -250,6 +258,12 @@ impl<'a> Sites<'a> {
                     if part.is_tcp() && self.look_at_tcp(line, name == "defaults") {
                         continue;
                     }
+                    let is_front = matches!(name, "frontend" | "listen");
+                    let is_flag = name != "defaults" && cookie_flags(line).is_some();
+                    // These are read with the site.
+                    if is_front && line.name() == "tcp-request" || is_table(line) || is_flag {
+                        continue;
+                    }
                     let is_own = is_answer(line) && line.name() != "monitor-uri";
                     if name == "defaults" && (is_own || is_reply(line)) {
                         // A frontend reads its own ones, and those of a backend count when something leads there.
@@ -284,7 +298,7 @@ impl<'a> Sites<'a> {
         let is_no = matches!(line.name(), "no" | "default");
         let mut words = line.words.iter().skip(usize::from(is_no)).map(|word| &*word.text);
         let (first, second) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-        let has_kind = matches!(first, "option" | "timeout" | "http-check" | "http-response");
+        let has_kind = matches!(first, "option" | "timeout" | "http-check" | "http-response" | "http-after-response");
         let (kind, name) = if has_kind { (first, second) } else { ("", first) };
         let is_it = |of: &str, names: &str| of == kind && is_in(names, name);
         // What is switched off is off here as well.

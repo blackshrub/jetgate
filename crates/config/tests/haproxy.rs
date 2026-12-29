@@ -931,7 +931,7 @@ fn a_header_of_an_answer_that_cannot_be_the_same_is_a_problem() {
         (5, "http-response deny if { status 500 }", unread("http-response deny")),
         (5, "http-response replace-header Location http: https:", unread("http-response replace-header")),
         (5, "http-response set-status 503", unread("http-response set-status")),
-        (5, "http-after-response set-header X-A b", unread("http-after-response")),
+        (5, "http-after-response set-status 503", unread("http-after-response set-status")),
         (5, "rspadd X-A:\\ b", "HAProxy itself has not read \"rspadd\" since its version 2.1".to_owned()),
         (5, "reqidel ^X-A:", "HAProxy itself has not read \"reqidel\" since its version 2.1".to_owned()),
     ];
@@ -1150,4 +1150,87 @@ fn a_website_behind_a_part_for_connections_stays_and_a_note_says_there_is_a_shor
     assert!(said.lines.contains("tcp://:443 {\n    app web\n    app-proxy v2\n}"), "{}", said.lines);
     assert!(said.lines.contains("    listen 127.0.0.1:8443 tls proxy\n"), "{}", said.lines);
     assert!(said.notes.iter().any(|note| note.starts_with("11: Websites and other names can share a port here.")), "{:?}", said.notes);
+}
+
+#[test]
+fn a_table_that_counts_visitors_becomes_a_limit() {
+    let unused = |note: &String| note.ends_with("Nothing leads to these parts: backend api, backend static");
+    let cases = [
+        ("10s", "sc_http_req_rate(0) gt 100", "limit 10/s per client burst 99 as web"),
+        ("10000", "sc0_http_req_rate ge 6", "limit 30/m per client burst 4 as web"),
+        ("1h", "sc_http_req_rate(0,web) gt 20", "limit 20/h per client burst 19 as web"),
+        ("7s", "sc0_http_req_rate(web) gt 1", "limit 12343/d per client burst 0 as web"),
+    ];
+    for (number, (time, test, limit)) in cases.into_iter().enumerate() {
+        let lines = format!(
+            "stick-table type ip size 100k expire 30s store http_req_rate({time})\nhttp-request track-sc0 src\n\
+             http-request deny deny_status 429 if {{ {test} }}\ndefault_backend shop\n"
+        );
+        let (said, site) = front(&format!("counted-{number}"), &lines);
+        assert_eq!(site, [limit, "app shop"]);
+        assert!(said.notes.iter().all(unused), "{:?}", said.notes);
+    }
+    let lines = "http-request track-sc1 src table Abuse\nacl is_fast sc_http_req_rate(1,Abuse) gt 20\n\
+                 http-request deny deny_status 503 if is_fast\nhttp-request deny deny_status 503 if { sc1_conn_cur gt 10 }\n\
+                 default_backend shop\nbackend Abuse\nstick-table type ipv6 size 1m expire 1m store http_req_rate(10s),conn_cur\n";
+    let (said, site) = front("counted-elsewhere", lines);
+    let limits = ["limit 2/s per client burst 19 as Abuse", "limit-status 503", "limit 10 connections per client as Abuse-conn_cur"];
+    assert_eq!(site[..3], limits);
+    assert!(said.notes.iter().all(unused), "{:?}", said.notes);
+}
+
+#[test]
+fn a_table_that_counts_something_else_is_a_problem() {
+    let table = "stick-table type ip size 100k expire 30s store http_req_rate(10s)\n";
+    let track = "http-request track-sc0 src\n";
+    let deny = "http-request deny if { sc_http_req_rate(0) gt 100 }\n";
+    let number = "who has more requests than a number";
+    let cases = [
+        ("stick-table type ip size 100k expire 30s store gpc0\n".to_owned(), "stick-table"),
+        ("stick-table type string len 32 size 100k store http_req_rate(10s)\n".to_owned(), "stick-table"),
+        (format!("{table}http-request track-sc0 hdr(X-Key)\n{deny}"), "the requests of each address"),
+        (format!("{track}{deny}"), "the part \"web\" has no line \"stick-table\""),
+        (format!("{table}{deny}{track}"), "no line above this one counts with \"track-sc0\""),
+        (format!("{table}{track}http-request deny if {{ sc_http_req_rate(0) gt 100 }} {{ path /a }}\n"), number),
+        (format!("{table}{track}http-request deny if {{ sc_http_err_rate(0) gt 100 }}\n"), number),
+        (format!("{table}{track}http-request deny if {{ sc_conn_cur(0) gt 100 }}\n"), "does not store \"conn_cur\""),
+        (format!("{table}{track}http-request deny deny_status 200 if {{ sc_http_req_rate(0) gt 100 }}\n"), "a status from 400 to 599"),
+    ];
+    for (number, (lines, text)) in cases.iter().enumerate() {
+        let text_of =
+            format!("defaults\nmode http\nfrontend web\nbind :80\n{lines}default_backend shop\nbackend shop\nserver a 10.0.0.5:80\n");
+        let said = file(&format!("not-counted-{number}"), &text_of);
+        assert!(matches!(&said.problems[..], [one] if one.contains(text)), "{lines}{:?}", said.problems);
+    }
+}
+
+#[test]
+fn a_frontend_for_requests_says_who_gets_in() {
+    let unused = |note: &String| note.ends_with("Nothing leads to these parts: backend api, backend static");
+    let lines = "tcp-request inspect-delay 5s\ntcp-request connection reject if { src 10.0.0.9 }\n\
+                 tcp-request content reject if !{ src 10.0.0.0/8 }\ndefault_backend shop\n";
+    let (said, site) = front("gates", lines);
+    assert_eq!(site.join("; "), "allow 10.0.0.0/8; deny 10.0.0.9; app shop");
+    assert!(said.notes.iter().all(unused), "{:?}", said.notes);
+    let lines =
+        "tcp-request connection reject if { src 10.0.0.9 }\nhttp-request redirect location /new if { path /old }\ndefault_backend shop\n";
+    let (said, _) = front("gates-own", lines);
+    assert!(said.notes.iter().any(|note| note.contains("still the answers of jetgate itself")), "{:?}", said.notes);
+    // There the address is that of the server in front, and here that of the visitor.
+    let text = "defaults\nmode http\nfrontend web\nbind :80\noption forwardfor except 10.0.0.0/8\n\
+                tcp-request connection reject if !{ src 10.0.0.0/8 }\ndefault_backend shop\nbackend shop\nserver a 10.0.0.5:80\n";
+    assert_eq!(file("gates-behind", text).problems.len(), 1);
+}
+
+#[test]
+fn headers_after_the_response_stand_in_every_answer() {
+    let lines = "http-after-response set-header X-A 2\nhttp-response set-header X-A 1\n\
+                 http-response replace-header Set-Cookie ^(.*)$ \"\\1; Secure; SameSite=Lax\"\n\
+                 http-request redirect location /new if { path /old }\n";
+    let (_, site) = front("after", &format!("{lines}default_backend shop\n"));
+    for line in ["header X-A 2", "app-cookie flags * secure same-site lax"] {
+        assert!(site.contains(&line.to_owned()), "{site:?}");
+    }
+    let (said, site) = front("after-alone", "http-after-response set-header X-A 2\nhttp-request redirect scheme https\n");
+    assert!(site.contains(&"header X-A 2".to_owned()) && said.notes.iter().all(|note| !note.contains("X-A")), "{site:?}");
 }

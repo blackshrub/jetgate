@@ -49,7 +49,7 @@ pub(super) fn is_answer(line: &Line) -> bool {
 
 /// The name of a line, with the action of "http-request".
 fn name(line: &Line) -> String {
-    let count = if matches!(line.name(), "http-request" | "http-response") { 2 } else { 1 };
+    let count = if matches!(line.name(), "http-request" | "http-response" | "http-after-response") { 2 } else { 1 };
     line.words.iter().take(count).map(|word| &*word.text).collect::<Vec<_>>().join(" ")
 }
 
@@ -85,6 +85,9 @@ impl Reader<'_, '_> {
         for line in own("http-request").chain(own("redirect")) {
             if out.last().is_some_and(|answer| answer.tests.is_empty()) {
                 self.sites.note(line.at(), UNREACHED, &text(line));
+                continue;
+            }
+            if self.is_counted(line) {
                 continue;
             }
             let start = if line.name() == "redirect" { 0 } else { 1 };

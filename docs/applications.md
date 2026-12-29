@@ -707,6 +707,10 @@ the response. `jetgate check` reports the lines that require more.
 | `http-request set-header X-Shop 1` | `app-header X-Shop 1` |
 | `http-response set-header X-Shop 1` | `header X-Shop 1` |
 | `http-response add-header X-Shop 1`, `http-response del-header X-Shop` | `header +X-Shop 1`, `header -X-Shop` |
+| `http-after-response set-header X-Shop 1` | `header X-Shop 1` |
+| `http-response replace-header Set-Cookie (.*) "\1; Secure"` | `app-cookie flags * secure` |
+| `tcp-request connection reject if { src 10.0.0.9 }` | `deny 10.0.0.9` |
+| `stick-table type ip size 100k expire 30s store http_req_rate(10s)`, `http-request track-sc0 src`, `http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }` | `limit 10/s per client burst 99` |
 | `set server shop/a state maint` | `jetgate pause 10.0.0.5:8080` |
 | `set server shop/a state ready` | `jetgate resume 10.0.0.5:8080` |
 | `show stat` | `jetgate apps --json` and the [metrics](metrics.md) |

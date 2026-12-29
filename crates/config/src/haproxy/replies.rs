@@ -26,7 +26,25 @@ const FORGOTTEN: &str = "HAProxy no longer knows the path and the headers of a r
 
 /// Is this a line about what the servers answer?
 pub(super) fn is_reply(line: &Line) -> bool {
-    line.name() == "http-response"
+    matches!(line.name(), "http-response" | "http-after-response")
+}
+
+/// The flags that a line adds to every cookie, such as http-response replace-header Set-Cookie (.*) "\1; Secure".
+pub(super) fn cookie_flags(line: &Line) -> Option<Vec<&'static str>> {
+    let words: Vec<&str> = line.words.iter().map(|word| &*word.text).collect();
+    let ["http-response", "replace-header", name, "(.*)" | "^(.*)" | "(.*)$" | "^(.*)$", value] = words[..] else { return None };
+    let added = value.strip_prefix("\\1")?.strip_prefix(';').filter(|_| name.eq_ignore_ascii_case("set-cookie"))?;
+    let flag = |text: &str| {
+        Some(match &*text.trim().to_ascii_lowercase() {
+            "secure" => "secure",
+            "httponly" => "http-only",
+            "samesite=lax" => "same-site lax",
+            "samesite=none" => "same-site none",
+            "samesite=strict" => "same-site strict",
+            _ => return None,
+        })
+    };
+    added.split(';').map(flag).collect()
 }
 
 /// Does a fetch of HAProxy ask for something in the answer?
@@ -58,16 +76,24 @@ impl Change<'_> {
 }
 
 impl<'s, 'a> Reader<'s, 'a> {
-    /// The lines for the headers of answers in a block that leads to this backend.
-    pub fn replies(&mut self, to: &'s Part<'a>) -> Vec<Line> {
+    /// The lines for the headers of answers in a block that leads to this backend. Without one only jetgate itself answers, and
+    /// HAProxy has "http-after-response" for that.
+    pub fn replies(&mut self, to: Option<&'s Part<'a>>) -> Vec<Line> {
         let part = self.part;
-        let mut all = if ptr::eq(to, part) { Vec::new() } else { self.replies_of(to) };
-        let own = self.replies_of(part);
-        if part.own.iter().any(|line| is_answer(line) && !is_change(line) && !is_move(line)) {
-            let always = own.iter().filter(|change| change.tests.is_empty());
-            always.for_each(|change| self.sites.note(change.line.at(), EVERY, &text(change.line)));
+        let kinds = if to.is_some() { &["http-response", "http-after-response"][..] } else { &["http-after-response"] };
+        let to = to.filter(|to| !ptr::eq(*to, part)).into_iter().chain([part]);
+        let mut all = Vec::new();
+        for &kind in kinds {
+            for from in to.clone() {
+                let new = self.replies_of(from, kind);
+                let has_answers = || part.own.iter().any(|line| is_answer(line) && !is_change(line) && !is_move(line));
+                if ptr::eq(from, part) && kind == "http-response" && has_answers() {
+                    let always = new.iter().filter(|change| change.tests.is_empty());
+                    always.for_each(|change| self.sites.note(change.line.at(), EVERY, &text(change.line)));
+                }
+                all.extend(new);
+            }
         }
-        all.extend(own);
         let (mut names, mut out) = (Vec::<String>::new(), Vec::new());
         for name in all.iter().map(|change| change.name().to_ascii_lowercase()) {
             if !names.contains(&name) {
@@ -77,6 +103,22 @@ impl<'s, 'a> Reader<'s, 'a> {
                 out.extend(self.replies_for(&name, &own[first..]).unwrap_or_default());
                 names.push(name);
             }
+        }
+        let flags: Vec<(&Line, &str)> = to
+            .flat_map(|part| part.own)
+            .filter_map(|line| Some((line, cookie_flags(line)?)))
+            .flat_map(|(line, flags)| flags.into_iter().map(move |flag| (line, flag)))
+            .collect();
+        if let Some((line, _)) = flags.first() {
+            let mut words = vec!["flags", "*"];
+            for (_, flag) in &flags {
+                // Of two values for SameSite the first one stays.
+                if !words.iter().any(|word| word.split(' ').next() == flag.split(' ').next()) {
+                    words.push(flag);
+                }
+            }
+            let words = words.iter().flat_map(|word| word.split(' ')).map(|text| word(&line.words[0], text)).collect();
+            out.push(make(line, "app-cookie", words));
         }
         out
     }
@@ -115,11 +157,11 @@ impl<'s, 'a> Reader<'s, 'a> {
     }
 
     /// What the lines of a part change in the headers of answers.
-    fn replies_of(&mut self, to: &'s Part<'a>) -> Vec<Change<'a>> {
+    fn replies_of(&mut self, to: &'s Part<'a>, kind: &str) -> Vec<Change<'a>> {
         let part = mem::replace(&mut self.part, to);
         // An acl counts only in the part where it stands.
         let known = (!ptr::eq(to, part)).then(|| mem::take(&mut self.known));
-        let out = to.own.iter().filter(|line| is_reply(line)).filter_map(|line| self.read_reply(line)).collect();
+        let out = to.own.iter().filter(|line| line.name() == kind).filter_map(|line| self.read_reply(line)).collect();
         self.part = part;
         if let Some(known) = known {
             self.known = known;

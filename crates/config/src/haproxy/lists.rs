@@ -19,6 +19,7 @@ pub const DONE: &[(&str, &str)] = &[
     ("option", " httpchk forwardfor "),
     ("timeout", " client server connect http-request http-keep-alive queue check tunnel "),
     ("http-response", " add-header del-header set-header "),
+    ("http-after-response", " add-header del-header set-header "),
     ("http-check", " send expect "),
 ];
 
@@ -72,9 +73,16 @@ pub const LATER: List = &[
     ("http-response", " deny ", "Let the application keep this answer back, or refuse the request itself: http-request deny"),
     ("http-response", " replace-header replace-value ", "Write the whole value: http-response set-header X-Frame-Options DENY"),
     ("http-response", " set-status ", "Let the application send this status."),
-    ("", " http-after-response ", "Write http-response in its place. Here such a header also stands in the answers of jetgate itself."),
-    ("", " tcp-request tcp-response ", LINES),
-    ("", " stick stick-table ", "To keep a visitor with the same server, write \"balance source\" in its place."),
+    ("http-after-response", " replace-header replace-value ", "Write the whole value: http-after-response set-header X-Frame-Options DENY"),
+    ("http-after-response", " set-status ", "Let the application send this status."),
+    ("", " tcp-request ", "Write it into the frontend: tcp-request connection reject if { src 10.0.0.9 }"),
+    ("", " tcp-response ", LINES),
+    (
+        "",
+        " stick-table ",
+        "To limit how often a visitor asks, write: stick-table type ip size 100k expire 30s store http_req_rate(10s). To keep a visitor with the same server, write \"balance source\".",
+    ),
+    ("", " stick ", "To keep a visitor with the same server, write \"balance source\" in its place."),
     ("option", " external-check ", CHECK),
     ("option", PORT_CHECKS, CHECK),
     ("http-check", " connect disable-on-404 set-var unset-var ", CHECK),

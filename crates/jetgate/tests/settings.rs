@@ -1304,6 +1304,48 @@ fn a_configuration_of_apache_refuses_attacks_when_it_says_so() {
 }
 
 #[test]
+fn a_file_of_haproxy_limits_its_visitors() {
+    let (shop, api) = (Application::start(), Application::start());
+    let held = TcpListener::bind("127.0.0.7:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let start = |lines: &str| {
+        let backends = format!("backend shop\nserver a {}\nbackend api\nserver a {}\n", shop.address, api.address);
+        Server::with(&format!("defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\n{lines}{backends}"), &[])
+    };
+    let server = start(
+        "stick-table type ip size 100k expire 2h store http_req_rate(1h)\nhttp-request track-sc0 src\n\
+         http-request deny deny_status 429 if { sc_http_req_rate(0) gt 3 }\nhttp-after-response set-header X-After 1\n\
+         http-request redirect location /new if { path /old }\nuse_backend api if { path_beg /api }\ndefault_backend shop\n",
+    );
+    has(&ask(&server, "/", "").to_ascii_lowercase(), &["http/1.1 200 ", "\r\nx-after: 1\r\n"]);
+    has(&ask(&server, "/old", "").to_ascii_lowercase(), &["http/1.1 302 ", "\r\nx-after: 1\r\n"]);
+    has(&ask(&server, "/api/1", ""), &["HTTP/1.1 200 "]);
+    has(&ask(&server, "/", ""), &["HTTP/1.1 200 "]);
+    // Both applications share the count, and a redirect is not part of it.
+    for path in ["/", "/api/1"] {
+        has(&ask(&server, path, ""), &["HTTP/1.1 429 "]);
+    }
+    drop(server);
+    let server = start(
+        "http-after-response add-header X-After 1\nhttp-request redirect location /new if { path /old }\n\
+         use_backend api if { path_beg /api }\n",
+    );
+    for (path, status) in [("/", "503"), ("/old", "302"), ("/api/1", "200")] {
+        let answer = ask(&server, path, "").to_ascii_lowercase();
+        has(&answer, &[&format!("http/1.1 {status} ")]);
+        assert_eq!(answer.matches("\r\nx-after: 1\r\n").count(), 1, "{answer}");
+    }
+    drop(server);
+    let server = start(
+        "tcp-request connection reject if { src 127.0.0.0/8 }\nhttp-request redirect location /new if { path /old }\n\
+         use_backend api if { path_beg /api }\ndefault_backend shop\n",
+    );
+    for path in ["/", "/api/1"] {
+        has(&ask(&server, path, ""), &["HTTP/1.1 403 "]);
+    }
+}
+
+#[test]
 fn a_file_of_haproxy_decides_in_its_order() {
     let (shop, api) = (Application::start(), Application::start());
     // Such a file cannot leave its port open, so one is held at an address that no server has.

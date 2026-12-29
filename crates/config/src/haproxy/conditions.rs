@@ -5,6 +5,7 @@ use super::{
     is_in,
     paths::{FIRST, Moves, asks_for_path, has_path},
     sites::{Part, Sites},
+    tables::Tracked,
 };
 use crate::{
     load,
@@ -259,6 +260,13 @@ pub(super) struct Reader<'s, 'a> {
     pub values: Vec<(Values, String)>,
     /// The lines that make them, and those that change the path, in their order. They stand above all lines that ask for them.
     pub sets: Vec<Line>,
+    /// The parts with a table that counts visitors.
+    pub tables: Vec<(&'a str, &'a Line)>,
+    /// The lines read so far that count in them.
+    pub tracked: Vec<Tracked<'a>>,
+    /// The limits that they became, and the status of those over one.
+    pub limits: Vec<Line>,
+    pub refused_with: Option<&'a str>,
     /// Does a line so far change the path?
     pub is_moved: bool,
     /// Does the backend whose headers are read change the path above this line? They are made before that.
@@ -627,8 +635,26 @@ impl<'a> Sites<'a> {
         let is_trusting = parts.iter().any(|part| part.option("forwardfor").is_some_and(|line| has(line, "except")));
         let address = if is_proxied { (!is_trusting).then_some("{client}") } else { Some("{peer}") };
         let port = (!is_trusting).then_some("{client.port}");
-        let (known, made, changes, values, sets) = Default::default();
-        Reader { sites: self, part, address, port, known, made, changes, values, sets, is_moved: false, is_late: false }
+        let table = |part: &Part<'a>| part.own.iter().find(|line| line.name() == "stick-table").map(|line| (part.name(), line));
+        let tables = parts.iter().filter_map(table).collect();
+        let (known, made, changes, values, sets, tracked, limits) = Default::default();
+        Reader {
+            sites: self,
+            part,
+            address,
+            port,
+            known,
+            made,
+            changes,
+            values,
+            sets,
+            tables,
+            tracked,
+            limits,
+            refused_with: None,
+            is_moved: false,
+            is_late: false,
+        }
     }
 
     pub fn look_for_unasked(&mut self, part: &Part<'a>) {

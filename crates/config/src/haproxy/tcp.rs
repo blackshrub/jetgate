@@ -281,7 +281,7 @@ impl<'a> Sites<'a> {
     }
 
     /// Who gets in, from the lines "tcp-request" of the frontend and of the part with the servers.
-    fn doors(&mut self, part: &Part<'a>, to: &Part<'a>, has_rest: bool) -> Vec<Line> {
+    pub fn doors(&mut self, part: &Part<'a>, to: &Part<'a>, has_rest: bool) -> Vec<Line> {
         let (mut allowed, mut denied) = (None::<Line>, Vec::<Line>::new());
         let own = if std::ptr::eq(part.head, to.head) { &[][..] } else { to.own };
         for (here, lines, layer) in [(part, part.own), (to, own)]
