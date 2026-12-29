@@ -85,6 +85,34 @@ fn errors_have_pages() {
 }
 
 #[test]
+fn an_error_page_speaks_the_language_the_browser_asks_for() {
+    let server = Server::with("example.org {\nlisten 127.0.0.1:0\nrules off\n/as/404 { respond 404 }\n}", &[("www/a.txt", "a")]);
+    let page = |language: &str| ask(&server, "/as/404", &format!("Accept: text/html\r\nAccept-Language: {language}\r\n"));
+    let german = page("de-DE,de;q=0.9,en;q=0.8");
+    has(
+        &german,
+        &[
+            "404 Not Found",
+            "content-type: text/html; charset=utf-8",
+            "<html lang=\"de\" dir=\"ltr\">",
+            "<title>An dieser Adresse gibt es keine Seite</title>",
+            "<a href=\"/\">Zur Startseite</a>",
+            ">Error 404<",
+        ],
+    );
+    has(&page("fr;q=1, de;q=0.8"), &["<html lang=\"de\" dir=\"ltr\">", "An dieser Adresse gibt es keine Seite"]);
+    has(&page("de;q=0.2, en;q=0.9"), &["<html lang=\"en\" dir=\"ltr\">", "There is no page at this address", "Go to the home page"]);
+    has(&page("fr, es;q=0.9"), &["<html lang=\"en\" dir=\"ltr\">", "There is no page at this address"]);
+    has(&page("de;q=0, en;q=0.5"), &["<html lang=\"en\"", "There is no page at this address"]);
+    // Programs get the same answer in every language.
+    has(
+        &ask(&server, "/as/404", "Accept: application/json\r\nAccept-Language: de\r\n"),
+        &["content-type: application/problem+json", "{\"title\":\"Not Found\",\"status\":404}\n"],
+    );
+    has(&ask(&server, "/as/404", "Accept: */*\r\nAccept-Language: de\r\n"), &["content-type: text/plain", "404 Not Found\n"]);
+}
+
+#[test]
 fn an_error_without_a_page_says_what_to_do() {
     let lines = "files www\nerrors 410 /gone.html\n/gone { respond 410 }\n/down { app http://127.0.0.1:1 }\n/old { respond 404 \"\" }
         /as/404 { respond 404 }\n/as/401 { respond 401 }\n/as/403 { respond 403 }\n/as/405 { respond 405 }\n/as/429 { respond 429 }\n/as/418 { respond 418 }\n/as/451 { respond 451 }";
