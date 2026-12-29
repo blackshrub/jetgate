@@ -112,6 +112,25 @@ fn an_address_can_be_in_a_network() {
 }
 
 #[test]
+fn a_conditional_answer_obeys_the_access_rules_and_the_limit() {
+    let lines = "respond 200 ordinary\n\
+                 /members/* {\ndeny all\nerrors 403 /closed\n\
+                 if {query.go} { redirect 302 /next }\n\
+                 rewrite ^/members/old$ /next 301\n\
+                 if {method} is GET { respond 200 private }\n}\n\
+                 /closed respond 200 closed\n\
+                 /custom {\ndeny all\nerrors 403 as page /closed\nif {method} is GET { respond 200 private }\n}\n\
+                 /limited {\nlimit 1/h per client burst 0\nif {method} is GET { respond 201 first }\n}";
+    let server = Server::answering(lines, None);
+    for target in ["/members/new", "/members/new?go=1", "/members/old"] {
+        assert_eq!(server.get(target), (403, b"closed".to_vec()), "{target}");
+    }
+    assert_eq!(server.get("/custom"), (200, b"closed".to_vec()));
+    assert_eq!(server.get("/limited"), (201, b"first".to_vec()));
+    assert_eq!(server.get("/limited").0, 429);
+}
+
+#[test]
 fn a_limit_in_several_cases_is_one_limit() {
     let lines = "respond 200 ok\nlimit 3/h per client burst 2\nif {query.a} { header X-A 1 }\nif {query.b} {\nheader X-B 1\n}\n\
                  /b/* {\nlimit none\nif {query.few} {\nlimit 3/h per client burst 1\nif {query.a} { header X-In 1 }\n}\n}";
@@ -167,6 +186,7 @@ fn files_of_nginx_keep_the_rules_of_nginx() {
          location / {{ add_header X-Out 1; if ($arg_a) {{ add_header X-A 1; }} if ($arg_b) {{ set $x 1; }} proxy_pass http://{to}/head/out/; }}\n\
          location /in/ {{ if ($arg_a) {{ add_header X-A 1; }} if ($arg_b) {{ add_header X-B 1; }} proxy_pass http://{to}/head/in/; }}\n\
          location /two/ {{ add_header X-Out 1; if ($arg_a) {{ add_header X-A 1; }} location /two/in/ {{ return 200 \"$s\"; }} return 200 two; }}\n\
+         location /moved {{ deny all; if ($arg_go) {{ return 302 /next; }} }}\n\
          location ~ ^/part/(.*)$ {{ if ($uri ~ part) {{ add_header X-A 1; }} return 200 \"<$1>\"; }}\n}} }}"
     );
     let server = Server::with(&config, &[]);
@@ -182,6 +202,7 @@ fn files_of_nginx_keep_the_rules_of_nginx() {
     assert_eq!(seen("/two/in/x?a=1&s=1"), ("X-Out  ".to_owned(), "of the server".to_owned()));
     // The pattern of the condition was the last one, and it has found no parts.
     assert_eq!(seen("/part/x").1, "<>");
+    has(&ask(&server, "/moved?go=1", ""), &["HTTP/1.1 302 "]);
 }
 
 #[test]

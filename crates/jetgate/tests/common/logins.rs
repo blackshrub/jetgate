@@ -19,7 +19,8 @@ pub fn basic(who: &str) -> String {
 pub fn lines(app: &str) -> String {
     format!(
         "rules off\nlogin users \"Staff only\"\napp {app}\napp-header X-User {{user}}
-        /some/* login users \"Some\" for bob\n/open/* login off\n"
+        /some/* login users \"Some\" for bob\n/open/* login off\n\
+        /members {{ if {{method}} is GET {{ respond 204 }} }}\n"
     )
 }
 
@@ -28,6 +29,8 @@ pub fn check_logins(house: &Origin, ask: &mut Ask) {
     let want = |title: &str| (401, format!("Basic realm=\"{title}\", charset=\"UTF-8\""));
     let (fine, alice, bob) = ((200, String::new()), basic("alice:secret"), basic("bob:bobs"));
     assert_eq!(ask("/a", &[]), want("Staff only"));
+    assert_eq!(ask("/members", &[]), want("Staff only"));
+    assert_eq!(ask("/members", &[("authorization", &bob)]), (204, String::new()));
     assert_eq!(ask("/a", &[("authorization", &alice), ("x-user", "mallory")]), fine);
     let seen = house.asked("/a").remove(0).to_ascii_lowercase();
     assert!(seen.contains("x-user: alice\r\n") && !seen.contains("mallory"), "{seen}");

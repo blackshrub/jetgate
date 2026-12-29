@@ -46,6 +46,29 @@ fn only_a_right_password_lets_in() {
 }
 
 #[test]
+fn a_conditional_response_waits_for_the_name_and_counts_the_first_request() {
+    for key in ["client", "{user}"] {
+        let config = format!(
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nlogin users\nlimit 1/h per {key} burst 0\n\
+             if {{method}} is GET {{ respond 200 {{user}} }}\n}}"
+        );
+        let server = Server::with(&config, &[("users", USERS)]);
+        assert_eq!(get(&server, "/", "").0, 401);
+        assert_eq!(get(&server, "/", "bob:bobs"), (200, "bob".to_owned()));
+        assert_eq!(get(&server, "/", "bob:bobs").0, 429, "{key}");
+    }
+}
+
+#[test]
+fn a_conditional_response_waits_for_the_firewall_on_the_first_login() {
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules rules.conf\nlogin users\n\
+                  if {method} is GET { respond 200 {user} }\n}";
+    let server = Server::with(config, &[("users", USERS), ("rules.conf", RULES)]);
+    assert_eq!(get(&server, "/?q=attack", "bob:bobs").0, 403);
+    assert_eq!(get(&server, "/", "bob:bobs"), (200, "bob".to_owned()));
+}
+
+#[test]
 fn a_page_with_many_files_has_its_password_checked_once() {
     let server = site(USERS);
     let time = |count| {

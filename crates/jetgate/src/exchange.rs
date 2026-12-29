@@ -708,8 +708,23 @@ async fn first_words(client: &mut Client<'_>, link: &Socket, time: Duration) -> 
     Ok(from_app(client, link).await?.map_err(|e| Fault::silent(&e, time)))
 }
 
+/// Resume the first pass after a password check. Limits can use the authenticated name.
+fn after_login<'s>(plan: &mut Plan<'s>) -> Next<'s> {
+    let denied = route::allowed(&mut plan.known);
+    let head = plan.known.head.clone();
+    let mut fields = http::Fields::new();
+    let Some(mut r) = http::request_again(&head, &mut fields) else { return Next::Refuse(400) };
+    // A stream can have a body without a Content-Length header.
+    r.body = plan.body;
+    hold_back(plan, &r, false).or(denied).unwrap_or_else(|| route::answer(&mut plan.known))
+}
+
 /// Answers a request. After an error the connection, or what belongs to this request in it, has to end.
 pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Reused<Plan<'s>>) -> io::Result<()> {
+    if let Next::Check(login) = plan.next {
+        Box::pin(login::check(&mut plan.known, login)).await;
+        plan.next = after_login(&mut plan);
+    }
     if !plan.wait.is_zero() {
         sleep(plan.wait).await;
     }

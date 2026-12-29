@@ -566,14 +566,17 @@ An `if` accepts the same lines as a block for a path. It cannot contain such a b
 - Everything around an `if` continues to apply inside it, whether it stands before or after the `if`.
 - A condition of a website also applies in its path blocks. A line of the path block has precedence over the same line of the condition.
 - All conditions that are met apply together. If two of them contain the same line, the later one has precedence.
-- `respond`, `redirect`, `rewrite` and `set` are carried out in the order of the file, before the block answers.
+- jetgate processes `respond`, `redirect`, `rewrite` and `set` in file order. A response or redirect ends this sequence.
+  The access rules, limits and firewall of the current block still apply. For example, if a block requires a login, a visitor
+  must sign in even when an `if` in that block selects the response. A site condition that answers before path selection uses the site rules.
 - A path block with `allow` or `deny` lines of its own replaces the access rules of the website, also those in its conditions. A refusal
   for the entire website is therefore written as `respond 403`, which comes before every block.
 - One block can have up to 256 combinations of conditions, which is enough for eight independent ones. The parts of an `else if` chain
   exclude each other and need fewer.
 
 `jetgate explain https://shop.example.com/` names every condition that can change the response to an address. Configuration files of nginx
-keep the rules of nginx: of the conditions in a `location` that are met, only the last one applies.
+keep the rules of nginx. Only the last matching condition in a `location` applies. In `match like nginx` mode, a `return` or redirect
+in the rewrite phase takes effect before the access checks.
 
 ## Signed links
 

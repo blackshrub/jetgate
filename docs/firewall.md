@@ -246,8 +246,8 @@ identical.
   intentionally, as explained in [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs). The other 365 require
   functions that this firewall does not support.
 - **SQL and script injection:** the detectors use the method and the tables of [libinjection](https://github.com/libinjection/libinjection),
-  which ModSecurity also uses, in an implementation of our own. They pass its tests. For its 173,000 sample texts, the number of errors does
-  not exceed the number that those tests permit.
+  which ModSecurity also uses, in an implementation of our own. The results for 167,656 sample texts from version 4.0.3 fall within
+  the [error limits for each category](../crates/firewall/tests/injection.rs).
 - **Processing time** grows linearly with the size of a request, also for input that is designed to be slow. The slowest of 182 kinds of
   such input takes less than 40 ms for 128 KB. To list them all, run `cargo run --release -p firewall --example hostile RULES`.
 
@@ -273,6 +273,8 @@ two. One difference affects custom rules: `^` and `$` match the start and the en
 every line.
 
 ## Running the tests
+
+See [Security and reliability tests](security-testing.md) for results with two versions of the rules and tests on a running server.
 
 `cargo test` runs all tests that have no external requirements. The official test suites run as well if their folders are specified:
 

@@ -132,6 +132,8 @@ pub struct Known<'s> {
     pub case: usize,
     /// The same for the site, whose conditions count in all its blocks.
     pub site_case: usize,
+    /// A response selected by a step, waiting for the access checks.
+    pub pending: Option<crate::route::Pending<'s>>,
     /// Whom `client` was believed from, as a number of `Ready`.
     pub trust: usize,
     /// The head as it came, with the empty line at its end, and where its lines are.
@@ -415,6 +417,7 @@ impl<'s> Known<'s> {
             area: &site.area,
             case: 0,
             site_case: 0,
+            pending: None,
             trust: setup.ready(&site.area).trust,
             head,
             places: Places::nothing(4),

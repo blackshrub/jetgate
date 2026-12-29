@@ -46,6 +46,7 @@ fn nobody_comes_in_without_a_yes() {
         let site = format!(
             "example.org {{\nlisten 127.0.0.1:0\nrules off\nask {}/verify {{ pass Remote-User X-Role }}\napp {}\n/open/* {{\nask off\n}}
             /away/* ask 127.0.0.1:1/verify\n/said respond 200 said\n/own/* errors 401 https://login.test/?rd={{uri}}
+            /chosen {{ if {{method}} is GET {{ respond 200 chosen }} }}
             /shown/* errors 401 /open/login\n}}\n",
             gate.address, house.address
         );
@@ -103,6 +104,8 @@ fn nobody_comes_in_without_a_yes() {
         // What the server says itself is for those who may pass, too.
         has(&ask(&server, "/said", ""), &["HTTP/1.1 401 "]);
         has(&ask(&server, "/said", "X-Key: yes\r\n"), &["HTTP/1.1 200 ", "\r\n\r\nsaid"]);
+        has(&ask(&server, "/chosen", ""), &["HTTP/1.1 401 "]);
+        has(&ask(&server, "/chosen", "X-Key: yes\r\n"), &["HTTP/1.1 200 ", "\r\n\r\nchosen"]);
 
         let count = gate.count("/verify");
         has(&ask(&server, "/open/x", "Remote-User: mallory\r\n"), &["HTTP/1.1 200 "]);

@@ -1320,9 +1320,8 @@ fn a_file_of_haproxy_limits_its_visitors() {
     has(&ask(&server, "/", "").to_ascii_lowercase(), &["http/1.1 200 ", "\r\nx-after: 1\r\n"]);
     has(&ask(&server, "/old", "").to_ascii_lowercase(), &["http/1.1 302 ", "\r\nx-after: 1\r\n"]);
     has(&ask(&server, "/api/1", ""), &["HTTP/1.1 200 "]);
-    has(&ask(&server, "/", ""), &["HTTP/1.1 200 "]);
-    // Both applications share the count, and a redirect is not part of it.
-    for path in ["/", "/api/1"] {
+    // The frontend counts both applications and the redirect.
+    for path in ["/", "/api/1", "/old"] {
         has(&ask(&server, path, ""), &["HTTP/1.1 429 "]);
     }
     drop(server);
@@ -1340,7 +1339,7 @@ fn a_file_of_haproxy_limits_its_visitors() {
         "tcp-request connection reject if { src 127.0.0.0/8 }\nhttp-request redirect location /new if { path /old }\n\
          use_backend api if { path_beg /api }\ndefault_backend shop\n",
     );
-    for path in ["/", "/api/1"] {
+    for path in ["/", "/api/1", "/old"] {
         has(&ask(&server, path, ""), &["HTTP/1.1 403 "]);
     }
 }

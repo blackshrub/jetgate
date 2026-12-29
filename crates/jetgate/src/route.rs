@@ -71,7 +71,30 @@ enum Turn<'s> {
     Break,
     /// The path has changed, so another block may have to answer.
     Again,
-    Done(Next<'s>),
+    Done(Pending<'s>),
+}
+
+pub enum Pending<'s> {
+    Respond(&'s Respond),
+    Redirect(u16, Vec<u8>),
+}
+
+impl<'s> Pending<'s> {
+    fn answer(self, known: &Known<'s>) -> Next<'s> {
+        match self {
+            Self::Respond(response) => say(known, response),
+            Self::Redirect(status, to) => Next::Move(status, to),
+        }
+    }
+
+    fn after_access(self, known: &mut Known<'s>) -> Option<Next<'s>> {
+        // In nginx mode a return or redirect ends the rewrite phase immediately.
+        if known.area.settings.like_nginx {
+            return Some(self.answer(known));
+        }
+        known.pending = Some(self);
+        allowed(known)
+    }
 }
 
 /// Looks at a request for the first time. Returns nothing if the block that was found has to answer.
@@ -111,7 +134,7 @@ pub fn begin<'s>(known: &mut Known<'s>, https: Option<u16>) -> Option<Next<'s>> 
     }
     let turn = steps(known, &site.area, &site.steps);
     known.site_case = known.case;
-    let found = if let Turn::Done(next) = turn { Some(next) } else { find(known) };
+    let found = if let Turn::Done(reply) = turn { reply.after_access(known) } else { find(known) };
     // Whoever may take pages out needs no TLS for it.
     if known.purge.is_some() { found } else { moved.or(found) }
 }
@@ -168,7 +191,7 @@ fn find<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
         }
         match enter(known) {
             Turn::Again => {}
-            Turn::Done(next) => return Some(next),
+            Turn::Done(reply) => return reply.after_access(known),
             _ => return allowed(known),
         }
     }
@@ -234,7 +257,7 @@ fn in_order<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step], changed
                         to.push(b'?');
                         to.extend_from_slice(query);
                     }
-                    return Turn::Done(Next::Move(if let Then::Redirect(status) = then { *status } else { 302 }, to));
+                    return Turn::Done(Pending::Redirect(if let Then::Redirect(status) = then { *status } else { 302 }, to));
                 }
                 known.go_to(to, query);
                 match then {
@@ -258,7 +281,7 @@ fn in_order<'s>(known: &mut Known<'s>, block: &'s Area, all: &'s [Step], changed
                     turn => return turn,
                 }
             }
-            Step::Respond(respond) => return Turn::Done(say(known, respond)),
+            Step::Respond(respond) => return Turn::Done(Pending::Respond(respond)),
             Step::Break => return Turn::Break,
         }
     }
@@ -295,7 +318,7 @@ pub fn holds(known: &mut Known, test: &Test) -> bool {
 }
 
 /// Whether the visitor may come in here. Notes who has to be asked about it.
-fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
+pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
     let settings: &'s Settings = &known.area.settings;
     if settings.internal && !known.is_inside {
         return Some(Next::Refuse(404));
@@ -453,7 +476,7 @@ fn named<'s>(known: &mut Known<'s>, name: &str) -> Next<'s> {
     (known.area, known.is_inside) = (area, true);
     match enter(known) {
         Turn::Again => go(known),
-        Turn::Done(next) => next,
+        Turn::Done(reply) => reply.after_access(known).unwrap_or_else(|| answer(known)),
         _ => come_in(known),
     }
 }
@@ -468,6 +491,9 @@ pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
     known.copies = &[];
     if let Some(ask) = known.question.take() {
         return Next::Ask(ask);
+    }
+    if let Some(reply) = known.pending.take() {
+        return reply.answer(known);
     }
     let area: &'s Area = known.area;
     let is_passed_on =
@@ -683,9 +709,12 @@ fn say<'s>(known: &Known<'s>, respond: &'s Respond) -> Next<'s> {
     match (respond.status, &respond.text) {
         (444, _) => Next::Drop,
         (status @ (301 | 302 | 303 | 307 | 308), to) => Next::Move(status, to.as_ref().map(|to| known.address(to)).unwrap_or_default()),
-        (status, Some(text)) => Next::Say(status, kind, known.filled(text)),
         (status @ 300.., None) => Next::Refuse(status),
-        (status, None) => Next::Say(status, kind, Vec::new()),
+        (status, text) => {
+            let keep_status = status == 200 && known.is_page && !known.area.settings.like_nginx;
+            let status = if keep_status { known.page_status.unwrap_or(status) } else { status };
+            Next::Say(status, kind, text.as_ref().map(|text| known.filled(text)).unwrap_or_default())
+        }
     }
 }
 
@@ -712,6 +741,7 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
     if known.is_page {
         return None;
     }
+    known.pending = None;
     (known.is_page, known.status) = (true, status);
     if known.is_beside {
         // Only the number counts.

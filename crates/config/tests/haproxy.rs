@@ -1215,7 +1215,7 @@ fn a_frontend_for_requests_says_who_gets_in() {
     let lines =
         "tcp-request connection reject if { src 10.0.0.9 }\nhttp-request redirect location /new if { path /old }\ndefault_backend shop\n";
     let (said, _) = front("gates-own", lines);
-    assert!(said.notes.iter().any(|note| note.contains("still the answers of jetgate itself")), "{:?}", said.notes);
+    assert!(said.notes.iter().all(unused), "{:?}", said.notes);
     // There the address is that of the server in front, and here that of the visitor.
     let text = "defaults\nmode http\nfrontend web\nbind :80\noption forwardfor except 10.0.0.0/8\n\
                 tcp-request connection reject if !{ src 10.0.0.0/8 }\ndefault_backend shop\nbackend shop\nserver a 10.0.0.5:80\n";

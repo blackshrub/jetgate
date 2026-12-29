@@ -10,7 +10,6 @@ const COUNTERS: &str = " conn_cur conn_rate http_req_rate ";
 const PATTERN: &str = "Write these lines: http-request track-sc0 src, and below it \
                        http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }";
 const STORE: &str = "Write it into this part: stick-table type ip size 100k expire 30s store http_req_rate(10s)";
-const REFUSED: &str = "Who is refused here gets nothing of an application, but still the answers of jetgate itself, such as a redirect";
 const STATUS: &str = "Write the same number behind each deny_status.";
 
 /// What a line "http-request track-sc0" counts, and in which table.
@@ -177,22 +176,13 @@ impl<'a> Reader<'_, 'a> {
     pub fn gates(&mut self) -> Vec<Line> {
         let part = self.part;
         let mut out = self.sites.doors(part, part, true);
-        if let Some(at) = out.first().map(Line::at) {
-            // Only then "allow" and "deny" ask for another address than HAProxy.
-            if self.port.is_none() {
-                let text = "with \"option forwardfor except\" this line asks for the address of the server in front, and jetgate \
-                            for the visitor's";
-                let _: Option<()> = self.wrong(at, text, "Write a line for requests in its place: http-request deny if { src 10.0.0.9 }");
-                return Vec::new();
-            }
-            let action = |line: &Line| line.words.get(1).is_some_and(|word| matches!(&*word.text, "redirect" | "return"));
-            let is_own = |line: &Line| match line.name() {
-                "http-request" => action(line),
-                name => matches!(name, "monitor-uri" | "redirect"),
-            };
-            if part.own.iter().any(is_own) {
-                self.sites.note(at, REFUSED, "tcp-request");
-            }
+        if let Some(at) = out.first().map(Line::at)
+            && self.port.is_none()
+        {
+            let text = "with \"option forwardfor except\" this line asks for the address of the server in front, and jetgate \
+                        for the visitor's";
+            let _: Option<()> = self.wrong(at, text, "Write a line for requests in its place: http-request deny if { src 10.0.0.9 }");
+            return Vec::new();
         }
         out.append(&mut self.limits);
         out

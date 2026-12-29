@@ -147,6 +147,26 @@ fn what_one_worker_finds_out_all_of_them_know() {
     assert_eq!(code, 0, "the other one can answer: {said}");
 }
 
+#[test]
+fn a_backup_gets_the_next_request_but_never_repeats_an_order() {
+    for has_ring in [true, false] {
+        let first = Origin::new(|_, _, stream| {
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let backup = Backend::new();
+        let lines = format!("{} failures 1 pause 60s\n{} backup", first.address, backup.address());
+        let server = Server::begin(&site(&lines), &[], has_ring);
+        let order = "POST /order HTTP/1.1\r\nHost: example.org\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbuy";
+        assert_eq!(common::parts(&server.send(order)).0, 502);
+        assert_eq!(server.get("/status"), (200, backup.port().into_bytes()));
+        let received = first.asked("/order");
+        assert_eq!(received.len(), 1);
+        assert!(received[0].starts_with("POST /order ") && received[0].ends_with("\r\n\r\nbuy"));
+        assert_eq!(backup.origin.count("/order"), 0);
+        assert_eq!(first.count("/status"), 0);
+    }
+}
+
 /// One that does not have a page is well: it is asked again for the next one, over the same connection.
 #[test]
 fn a_page_that_is_missing_is_no_failure() {
