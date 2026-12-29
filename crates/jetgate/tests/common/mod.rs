@@ -486,6 +486,16 @@ impl Server {
         parts(&self.send(&request(target, "Connection: close\r\n")))
     }
 
+    /// What its processes hold in memory of their own, in KB.
+    pub fn memory(&self) -> u64 {
+        let folder = self.folder.to_str().unwrap();
+        let all = fs::read_dir("/proc").unwrap().filter_map(|entry| Some(entry.ok()?.path()));
+        let own = all.filter(|path| fs::read(path.join("cmdline")).is_ok_and(|line| String::from_utf8_lossy(&line).contains(folder)));
+        let of =
+            |status: String| status.lines().find_map(|line| line.strip_prefix("RssAnon:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
+        own.filter_map(|path| of(fs::read_to_string(path.join("status")).ok()?)).sum()
+    }
+
     pub fn logged(&self, text: &str) -> bool {
         let start = Instant::now();
         while start.elapsed() < PATIENCE {

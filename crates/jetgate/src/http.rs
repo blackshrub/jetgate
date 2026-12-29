@@ -542,7 +542,10 @@ impl<'a> Lines<'a> {
                     return None;
                 }
                 (self.lengths, self.length) = (self.lengths + 1, Some(length));
-                return Some(());
+                // An application may say it twice, and the visitor gets it once.
+                if self.lengths == 1 {
+                    return Some(());
+                }
             }
             6 if is(name, b"expect") => self.expects |= value.eq_ignore_ascii_case(b"100-continue"),
             7 if is(name, b"upgrade") => self.upgrade = Some(value),
@@ -598,8 +601,8 @@ impl<'a> Lines<'a> {
             return out.extend_from_slice(&self.raw[from..]);
         }
         for (n, (name, value)) in headers.iter().enumerate() {
-            let is_over = |name| hop_by_hop(name) || self.nominated > 0 && is_nominated(name, headers);
-            if odd >> n & 1 == 0 && !is_over(name) && !is_out(name, value) {
+            let is_over = |name| self.nominated > 0 && is_nominated(name, headers);
+            if (self.ends | odd) >> n & 1 == 0 && !is_over(name) && !is_out(name, value) {
                 write_field(name, value, out);
             }
         }
@@ -788,7 +791,9 @@ pub fn response<'a>(b: &'a [u8], to_head: bool, fields: &'a mut Fields<'a>) -> H
         Head::Bad => return Head::Bad,
     };
     let [b'H', b'T', b'T', b'P', b'/', b'1', b'.', minor, b' ', digits @ ..] = lines.first else { return Head::Bad };
-    let Some(status) = digits.first_chunk::<3>().and_then(|digits| number(digits)) else { return Head::Bad };
+    // IIS may say 403.1.
+    let Some((digits, [] | [b' ' | b'.', ..])) = digits.split_first_chunk::<3>() else { return Head::Bad };
+    let Some(status) = number(digits) else { return Head::Bad };
     let body = match lines.length {
         _ if to_head || status < 200 || status == 204 || status == 304 => Body::NONE,
         _ if lines.chunked && *minor == b'1' => Body::Chunked,
@@ -1111,7 +1116,26 @@ mod tests {
         let mut fields = Fields::new();
         let r = response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", false, &mut fields);
         assert!(matches!(r, Head::Ok(Response { status: 200, head_len: 38, body: Body::Length(5), reusable: true, .. })));
+        for (line, status) in
+            [("200", Some(200)), ("200 ", Some(200)), ("403.1 No", Some(403)), ("2000 OK", None), ("20 OK", None), ("200OK", None)]
+        {
+            let (text, mut fields) = (format!("HTTP/1.1 {line}\r\n\r\n"), Fields::new());
+            let r = if let Head::Ok(r) = response(text.as_bytes(), false, &mut fields) { Some(r.status) } else { None };
+            assert_eq!(r, status, "{line}");
+        }
     }
+
+    #[test]
+    fn hands_on_a_length_once() {
+        for (more, kept) in [("", ""), ("B:  2\r\n", "B: 2\r\n")] {
+            let text = format!("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nA: 1\r\ncontent-length: 5\r\n{more}C: 3\r\n\r\n");
+            let (mut fields, mut out) = (Fields::new(), Vec::new());
+            let Head::Ok(r) = response(text.as_bytes(), false, &mut fields) else { panic!("{text}") };
+            r.write(&Dropped::default(), true, &mut out);
+            assert_eq!(String::from_utf8(out).unwrap(), format!("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nA: 1\r\n{kept}C: 3\r\n"));
+        }
+    }
+
     #[test]
     fn reads_what_belongs_to_a_body() {
         let framing = |more: &str| {

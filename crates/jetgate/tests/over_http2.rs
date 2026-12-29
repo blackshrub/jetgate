@@ -11,7 +11,6 @@ use protocols::{
 };
 use std::{
     collections::HashMap,
-    fs,
     io::{self, BufReader, Read, Write},
     mem,
     net::{Shutdown, SocketAddr, TcpListener, TcpStream},
@@ -399,27 +398,17 @@ fn many_requests_share_few_connections() {
     assert!(app.count("a connection") <= 10, "{} connections", app.count("a connection"));
 }
 
-/// What the processes of a server hold in memory, in KB.
-fn memory(server: &Server) -> u64 {
-    let folder = server.folder.to_str().unwrap();
-    let all = fs::read_dir("/proc").unwrap().filter_map(|entry| Some(entry.ok()?.path()));
-    let own = all.filter(|path| fs::read(path.join("cmdline")).is_ok_and(|line| String::from_utf8_lossy(&line).contains(folder)));
-    let of =
-        |status: String| status.lines().find_map(|line| line.strip_prefix("RssAnon:")?.trim().strip_suffix(" kB")?.parse::<u64>().ok());
-    own.filter_map(|path| of(fs::read_to_string(path.join("status")).ok()?)).sum()
-}
-
 #[test]
 fn an_answer_waits_for_a_slow_visitor() {
     let app = App::start(100);
     let server = app.server("");
     assert_eq!(server.get("/hello").0, 200);
-    let before = memory(&server);
+    let before = server.memory();
     assert!(before > 0);
     let mut stream = server.connect();
     stream.write_all(request("/big", "Connection: close\r\n").as_bytes()).unwrap();
     thread::sleep(Duration::from_millis(1500));
-    let (after, sent) = (memory(&server), app.sent.load(Relaxed));
+    let (after, sent) = (server.memory(), app.sent.load(Relaxed));
     assert!(after < before + (8 << 10), "{before} KB before, {after} KB after {sent} bytes");
     assert!(sent < BIG, "the application could send all of it");
     let mut answer = Vec::new();
