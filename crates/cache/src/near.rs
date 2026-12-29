@@ -12,6 +12,8 @@ const SLOTS: usize = 1024;
 const GROUP: usize = 4;
 /// So long nobody looks into the store for a page that is here. It has to know now and then that the page is still in use.
 const TRUST: u64 = 1000;
+/// A page that finds no room gets that of another one when it was asked for so often and the other not once meanwhile.
+const OFTEN: u32 = 8;
 
 /// A page, and what the server has made of it for the next time.
 pub struct Held<T> {
@@ -35,8 +37,19 @@ enum Slot<T> {
     Held(u64, Rc<Held<T>>),
 }
 
+/// The page that found no room in a group last, how often in a row that was, and since when.
+#[derive(Clone, Default)]
+struct Rival {
+    number: u64,
+    asked: u32,
+    since: u64,
+}
+
 /// For one thread and one store.
-pub struct Near<T>(RefCell<Box<[Slot<T>]>>);
+pub struct Near<T> {
+    slots: RefCell<Box<[Slot<T>]>>,
+    rivals: RefCell<Box<[Rival]>>,
+}
 
 /// Where the group for a key begins. Whoever finds keys that share one only has them looked for in the store.
 fn group(key: &[u8]) -> usize {
@@ -57,7 +70,8 @@ pub enum Look<T> {
 
 impl<T> Default for Near<T> {
     fn default() -> Self {
-        Self(RefCell::new((0..SLOTS).map(|_| Slot::Empty).collect()))
+        let slots = (0..SLOTS).map(|_| Slot::Empty).collect();
+        Self { slots: RefCell::new(slots), rivals: RefCell::new(vec![Rival::default(); SLOTS / GROUP].into()) }
     }
 }
 
@@ -69,12 +83,12 @@ impl<T: Default> Near<T> {
         }
         let group = group(ask.key);
         let is_it = |slot: &Slot<T>| if let Slot::Held(number, held) = slot { held.is_for(ask).then_some(*number) } else { None };
-        let held = self.0.borrow()[group..][..GROUP].iter().enumerate().find_map(|(at, slot)| Some((at, is_it(slot)?)));
+        let held = self.slots.borrow()[group..][..GROUP].iter().enumerate().find_map(|(at, slot)| Some((at, is_it(slot)?)));
         // To make the number costs more than all the rest of this, and it lies here already.
         let (at, number) = held.map_or_else(|| (None, store.number(ask.key)), |(at, number)| (Some(at), number));
         let changes = store.changes(number);
         if let Some(at) = at
-            && let Slot::Held(_, held) = &self.0.borrow()[group + at]
+            && let Slot::Held(_, held) = &self.slots.borrow()[group + at]
             && held.is_good(ask, changes, now)
         {
             held.used.set(now);
@@ -85,7 +99,7 @@ impl<T: Default> Near<T> {
             Found::Fresh(page) => page,
             other => return Look::Far(other),
         };
-        let slots = &mut self.0.borrow_mut()[group..][..GROUP];
+        let slots = &mut self.slots.borrow_mut()[group..][..GROUP];
         if let Some(Slot::Held(_, held)) = at.map(|at| &slots[at])
             && Arc::ptr_eq(&held.page, &page)
         {
@@ -98,7 +112,13 @@ impl<T: Default> Near<T> {
         // Its own place, or else that of the one that was not asked for the longest.
         let place = |slot: &Slot<T>| (!matches!(slot, Slot::Seen(whose, _) if *whose == number), slot.time());
         let free = || (0..GROUP).filter(|at| slots[*at].is_free(now)).min_by_key(|at| place(&slots[*at]));
-        let Some(slot) = at.or_else(free).map(|at| &mut slots[at]) else { return Look::Far(Found::Fresh(page)) };
+        let left = || {
+            let since = self.rivals.borrow_mut()[group / GROUP].count(number, now)?;
+            (0..GROUP).filter(|at| slots[*at].time() < since).min_by_key(|at| slots[*at].time())
+        };
+        let room = at.or_else(free);
+        let is_wanted = is_wanted || room.is_none();
+        let Some(slot) = room.or_else(left).map(|at| &mut slots[at]) else { return Look::Far(Found::Fresh(page)) };
         if !is_wanted {
             *slot = Slot::Seen(number, now);
             return Look::Far(Found::Fresh(page));
@@ -116,7 +136,7 @@ impl<T: Default> Near<T> {
     /// Lets go of what was not asked for lately. To be called every second or so. True: nothing is left.
     pub fn tidy(&self, now: u64) -> bool {
         let mut is_empty = true;
-        for slot in self.0.borrow_mut().iter_mut() {
+        for slot in self.slots.borrow_mut().iter_mut() {
             match slot {
                 Slot::Held(_, held) if now.saturating_sub(held.used.get()) < 2 * TRUST => is_empty = false,
                 Slot::Empty => {}
@@ -124,6 +144,17 @@ impl<T: Default> Near<T> {
             }
         }
         is_empty
+    }
+}
+
+impl Rival {
+    /// Notes that a page found no room. Returns since when that was so, once it was often enough.
+    fn count(&mut self, number: u64, now: u64) -> Option<u64> {
+        if self.number != number || self.asked == OFTEN || now.saturating_sub(self.since) >= TRUST {
+            *self = Self { number, asked: 0, since: now };
+        }
+        self.asked += 1;
+        (self.asked == OFTEN).then_some(self.since)
     }
 }
 

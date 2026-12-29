@@ -196,6 +196,30 @@ fn a_thread_keeps_what_it_is_asked_for_again() {
 }
 
 #[test]
+fn the_page_that_all_want_does_not_wait_for_room() {
+    let site = Site::new(16 << 20, |_| ());
+    let near = Near::<u8>::default();
+    let is_near = |key: &str, now: u64| {
+        let ask = Ask { method: "GET", key: key.as_bytes(), head: b"", settings: &site.settings };
+        matches!(near.find(&site.store, &ask, now), Look::Near(_))
+    };
+    let pages: Vec<_> = (0..2000).map(|number| format!("/{number}")).collect();
+    pages.iter().for_each(|page| assert!(site.put(page, "", MINUTE, b"one", NOW).is_some()));
+    // All of them, each time in another order.
+    let round = |now: u64| (0..2000).filter(|at| is_near(&pages[at * (10 * (now - NOW) as usize + 1) % 2000], now)).count();
+    // There are more pages than places. Nearly all that have one keep it, because all are asked for as often.
+    let held: Vec<_> = (0..100).map(|time| round(NOW + time)).collect();
+    assert!(held[50..].iter().all(|held| (950..=1024).contains(held)), "{held:?}");
+    // Then many ask for one page.
+    let homes: Vec<_> = (0..50).map(|number| format!("/home/{number}")).collect();
+    for home in &homes {
+        assert!(site.put(home, "", MINUTE, b"home", NOW).is_some());
+        let far = (0..100).take_while(|time| !is_near(home, NOW + 100 + time / 10)).count();
+        assert!(far <= 24, "{home}: {far}");
+    }
+}
+
+#[test]
 fn a_thread_keeps_values_with_their_own_vary_field() {
     let site = Site::new(1 << 20, |_| ());
     let near = Near::<()>::default();
