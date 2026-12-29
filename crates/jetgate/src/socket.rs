@@ -372,14 +372,17 @@ impl Socket {
     }
 
     /// Sends the head of an answer and the start of its body, in as few packets as possible.
-    pub async fn send_both(&self, head: Text, mut part: Part, more: bool) -> io::Result<()> {
+    pub async fn send_both(&self, mut head: Text, mut part: Part, more: bool) -> io::Result<()> {
         self.flush().await?;
         if let Some(secure) = &self.secure {
             let sealed = secure.borrow_mut().seal(&[&head, &part])?;
             self.start(sealed, more);
-        } else if part.len() <= SMALL || part.has_room(head.len()) {
+        } else if part.has_room(head.len()) {
             part.prepend(&head);
             self.start(part, more);
+        } else if part.len() <= SMALL {
+            head.extend_from_slice(&part);
+            self.start(head.into(), more);
         } else {
             self.start(head.into(), true);
             self.flush().await?;

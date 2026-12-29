@@ -253,7 +253,7 @@ fn site_for(hosts: &Hosts, name: &[u8]) -> Option<Target> {
     let small = small.get_mut(..name.len())?;
     small.copy_from_slice(name);
     small.make_ascii_lowercase();
-    hosts.find(std::str::from_utf8(small).ok()?)
+    hosts.find(small)
 }
 
 /// Reads and judges a request head.

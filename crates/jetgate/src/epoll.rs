@@ -227,7 +227,7 @@ impl Work {
                         return net::more_has_come(from).then_some((-libc::ENOBUFS, 0));
                     };
                     // SAFETY: the buffer is free and has this much room.
-                    let result = match outcome(unsafe { libc::recv(from, start.cast(), room, 0) }) {
+                    let result = match outcome(unsafe { net::take(from, start, room, 0) }) {
                         LATER => return None,
                         came @ 1.. => came,
                         last => return Some((last, 0)),
@@ -270,7 +270,7 @@ impl Work {
             Ask::Send { to, bytes, length, more } => {
                 let flags = libc::MSG_NOSIGNAL | if more { libc::MSG_MORE } else { 0 };
                 // SAFETY: the bytes are kept until the operation is finished, and so many of them are left.
-                match outcome(unsafe { libc::send(to, bytes.add(self.progress).cast(), length - self.progress, flags) }) {
+                match outcome(unsafe { net::give(to, bytes.add(self.progress), length - self.progress, flags) }) {
                     LATER => None,
                     sent @ 0.. => {
                         self.progress += sent as usize;
@@ -376,8 +376,7 @@ impl Epoll {
             Some((due, _)) => due.saturating_sub(now()).div_ceil(MILLISECOND).min(i32::MAX as u64) as i32,
             None => -1,
         };
-        // SAFETY: there is room for so many events.
-        let named = unsafe { libc::epoll_wait(self.epoll.as_raw_fd(), self.events.as_mut_ptr(), NAMED as i32, time) };
+        let named = net::events(self.epoll.as_raw_fd(), &mut self.events, time);
         if named < 0 {
             let error = io::Error::last_os_error();
             return if error.kind() == ErrorKind::Interrupted { Ok(()) } else { Err(error) };

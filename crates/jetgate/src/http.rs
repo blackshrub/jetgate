@@ -1,5 +1,5 @@
 //! HTTP/1.1 head parsing and rewriting. Strict by default: anything ambiguous is refused.
-use std::{io::Write, mem::MaybeUninit, slice};
+use std::{mem::MaybeUninit, slice};
 
 const MAX_HEADERS: usize = 100;
 
@@ -875,10 +875,35 @@ pub fn has_word(list: &[u8], word: &str) -> bool {
 
 /// Writes the start of an answer whose body has this length.
 pub fn write_start(status: u16, length: usize, out: &mut Vec<u8>) {
-    let _ = write!(out, "HTTP/1.1 {status} {}\r\n", reason(status));
+    out.extend_from_slice(b"HTTP/1.1 ");
+    write_number(status.into(), out);
+    out.push(b' ');
+    out.extend_from_slice(reason(status).as_bytes());
+    out.extend_from_slice(b"\r\n");
     // Whoever gets one of these knows that there is no body.
     if !matches!(status, 204 | 304) {
-        let _ = write!(out, "content-length: {length}\r\n");
+        write_count(b"content-length", length as u64, out);
+    }
+}
+
+/// Writes a header line whose value is a number.
+pub fn write_count(name: &[u8], number: u64, out: &mut Vec<u8>) {
+    out.extend_from_slice(name);
+    out.extend_from_slice(b": ");
+    write_number(number, out);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Writes a number in digits.
+fn write_number(number: u64, out: &mut Vec<u8>) {
+    let (mut digits, mut start, mut left) = ([0; 20], 20, number);
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 {
+            return out.extend_from_slice(&digits[start..]);
+        }
     }
 }
 
@@ -975,6 +1000,21 @@ mod tests {
         r.write(&Names::default(), false, &mut out);
         let line = [r.method, r.target].map(|part| String::from_utf8_lossy(part).into_owned()).join(" ");
         Some(format!("{line} HTTP/1.1\r\n{}\r\n", String::from_utf8(out).unwrap()))
+    }
+
+    #[test]
+    fn numbers_come_out_whole() {
+        for number in [0, 7, 10, 1024, 65_536, u64::MAX] {
+            let mut out = Vec::new();
+            write_count(b"age", number, &mut out);
+            assert_eq!(out, format!("age: {number}\r\n").into_bytes());
+        }
+        let mut out = Vec::new();
+        write_start(404, 12, &mut out);
+        assert_eq!(out, b"HTTP/1.1 404 Not Found\r\ncontent-length: 12\r\n");
+        out.clear();
+        write_start(304, 12, &mut out);
+        assert_eq!(out, b"HTTP/1.1 304 Not Modified\r\n");
     }
 
     #[test]

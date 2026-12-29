@@ -828,7 +828,9 @@ tcp://b.example.com:443 {
         assert!(new.ends_with("tcp://turn.example.com:443 {\n    app 127.0.0.1:5349\n}\n"), "{new}");
         let ports: Vec<_> = config.listeners.iter().filter(|listener| listener.streams.exact.contains_key("turn.example.com")).collect();
         assert_eq!(ports.len(), 2);
-        assert!(ports.iter().all(|port| port.tls && port.streams.other.is_none() && port.hosts.exact.contains_key("www.example.com")));
+        assert!(
+            ports.iter().all(|port| port.tls && port.streams.other.is_none() && port.hosts.exact.contains_key(&b"www.example.com"[..]))
+        );
     }
 
     #[test]

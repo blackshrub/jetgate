@@ -98,6 +98,15 @@ impl Part {
         Self { from: from.min(to), to, place: Place::Shared(bytes) }
     }
 
+    // The same as those of the bytes, but nobody has to look for these.
+    pub fn len(&self) -> usize {
+        self.to - self.from
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.from == self.to
+    }
+
     /// Leaves out the first bytes.
     pub fn skip(&mut self, count: usize) {
         self.from = (self.from + count).min(self.to);

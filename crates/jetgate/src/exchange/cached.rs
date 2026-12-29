@@ -120,12 +120,9 @@ pub fn address(known: &Known) -> Text {
     let (scheme, port) = if known.is_secure() { ("https://", &b":443"[..]) } else { ("http://", &b":80"[..]) };
     key.extend_from_slice(scheme.as_bytes());
     let host = known.header(b"host").next().filter(|host| !host.is_empty());
-    key.extend_from_slice(host.unwrap_or_else(|| known.site.names.first().map_or(b"", |name| bare(name.as_bytes()))));
-    key.make_ascii_lowercase();
-    if key.ends_with(port) {
-        let length = key.len() - port.len();
-        key.truncate(length);
-    }
+    let host = host.unwrap_or_else(|| known.site.names.first().map_or(b"", |name| bare(name.as_bytes())));
+    key.extend_from_slice(host.strip_suffix(port).unwrap_or(host));
+    key[scheme.len()..].make_ascii_lowercase();
     key.extend_from_slice(known.target());
     key
 }
@@ -201,10 +198,24 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
     }
     let (known, age) = (&mut plan.known, page.age(here().time()));
     let is_usual = page.status() == 200 && known.page_status.is_none() && known.is_plain() && !Changes::are_wanted(known, true);
-    let shaped = if is_usual { Ok(usual(known, page, made, age)) } else { reshaped(known, app, page.status(), page.head(), age) };
-    let mut sender = match shaped {
-        Ok(sender) => sender,
-        Err(status) => return Way::Refuse(status),
+    let mut sender = if is_usual {
+        let (head, length, codings) = usual(known, page, made, age);
+        // Nearly every answer is one piece that goes as it is.
+        if codings.is_empty()
+            && length > 0
+            && let Some([piece]) = made.map(|made| &**made.pieces.get_or_init(|| pieces_of(page)))
+        {
+            let part = Part::shared(piece.clone(), 0, length as usize);
+            plan.hint = hints::of_page(known, page);
+            return Way::Here(head, Body::Length(length), part);
+        }
+        let (head, body) = (Some(head), Body::Length(length));
+        Sender { head, body, range: 0..length, at: 0, codings, kind: None, press: None, changes: None }
+    } else {
+        match reshaped(known, app, page.status(), page.head(), age) {
+            Ok(sender) => sender,
+            Err(status) => return Way::Refuse(status),
+        }
     };
     let range = sender.range.clone();
     if range.is_empty() {
@@ -247,8 +258,8 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
     Way::Long(pieces, sender)
 }
 
-/// A page for somebody who wants all of it, as nearly everybody does.
-fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sender {
+/// The head of a page for somebody who wants all of it, as nearly everybody does, with its length and the forms that would be smaller.
+fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> (Text, u64, Codings) {
     let (ready, block) = (known.setup.ready(known.area), known.area.number);
     let fits = |smaller: &Smaller| smaller.fits(200, page.head());
     let smaller = ready.smaller.as_ref().filter(|smaller| match made.map(|made| made.fits.get_or_init(|| (block, fits(smaller)))) {
@@ -278,7 +289,7 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sen
         _ => head.extend_from_slice(&start()),
     }
     if !ready.dropped.has(b"age") {
-        let _ = write!(head, "age: {age}\r\n");
+        http::write_count(b"age", age, &mut head);
     }
     if ready.wants_reply {
         known.reply.lines = page.head().to_vec();
@@ -287,8 +298,7 @@ fn usual(known: &mut Known, page: &Stored, made: Option<&Made>, age: u64) -> Sen
     if let Some(coding) = codings.quickest().filter(|_| known.is_head()) {
         write_field(b"content-encoding", coding.name().as_bytes(), &mut head);
     }
-    let length = if known.is_head() { 0 } else { page.length() };
-    Sender { head: Some(head), body: Body::Length(length), range: 0..length, at: 0, codings, kind: None, press: None, changes: None }
+    (head, if known.is_head() { 0 } else { page.length() }, codings)
 }
 
 /// A page for everybody else, as if the application had just sent it.

@@ -38,6 +38,15 @@ enum Slot<T> {
 /// For one thread and one store.
 pub struct Near<T>(RefCell<Box<[Slot<T>]>>);
 
+/// Where the group for a key begins. Whoever finds keys that share one only has them looked for in the store.
+fn group(key: &[u8]) -> usize {
+    let (words, rest) = key.as_chunks();
+    let mix = |sum: u64, word: u64| (sum ^ word).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_right(29);
+    let sum = words.iter().fold(key.len() as u64, |sum, word| mix(sum, u64::from_le_bytes(*word)));
+    let sum = mix(sum, rest.iter().fold(0, |sum, byte| sum << 8 | u64::from(*byte)));
+    (sum >> 7) as usize % (SLOTS / GROUP) * GROUP
+}
+
 /// Where a page was found.
 pub enum Look<T> {
     /// Fresh, and here.
@@ -58,11 +67,12 @@ impl<T: Default> Near<T> {
         if !matches!(ask.method, "GET" | "HEAD") {
             return Look::Far(Found::Fetch(Fill::nothing()));
         }
-        let number = store.number(ask.key);
-        let group = (number >> 20) as usize % (SLOTS / GROUP) * GROUP;
+        let group = group(ask.key);
+        let is_it = |slot: &Slot<T>| if let Slot::Held(number, held) = slot { held.is_for(ask).then_some(*number) } else { None };
+        let held = self.0.borrow()[group..][..GROUP].iter().enumerate().find_map(|(at, slot)| Some((at, is_it(slot)?)));
+        // To make the number costs more than all the rest of this, and it lies here already.
+        let (at, number) = held.map_or_else(|| (None, store.number(ask.key)), |(at, number)| (Some(at), number));
         let changes = store.changes(number);
-        let is_it = |slot: &Slot<T>| matches!(slot, Slot::Held(whose, held) if *whose == number && held.is_for(ask));
-        let at = self.0.borrow()[group..][..GROUP].iter().position(is_it);
         if let Some(at) = at
             && let Slot::Held(_, held) = &self.0.borrow()[group + at]
             && held.is_good(ask, changes, now)

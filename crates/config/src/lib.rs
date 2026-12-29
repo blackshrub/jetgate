@@ -12,6 +12,7 @@ pub mod load;
 pub mod model;
 pub mod nginx;
 pub mod pattern;
+pub mod quick;
 pub mod report;
 pub mod tree;
 pub mod types;

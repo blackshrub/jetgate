@@ -1,6 +1,7 @@
 //! What the server asks the kernel for without a ring.
 use crate::datagram;
 use std::{
+    ffi::c_long,
     fs::{File, Permissions},
     io::{self, PipeReader, PipeWriter, Read},
     net::{IpAddr, SocketAddr, TcpStream},
@@ -459,11 +460,42 @@ pub fn forget_code() {
     }
 }
 
+// libc lets a thread be cancelled in the middle of the next three, and pays for that with two locked instructions at each call as soon as
+// there is more than one thread. Nobody is cancelled here, so they go to the kernel without that.
+
+/// As `recv`.
+///
+/// # Safety
+/// There must be room for this much.
+pub unsafe fn take(from: RawFd, start: *mut u8, room: usize, flags: i32) -> isize {
+    let nobody = ptr::null_mut::<u8>();
+    // SAFETY: as the caller says, and the kernel is asked for no address.
+    unsafe { libc::syscall(libc::SYS_recvfrom, c_long::from(from), start, room, c_long::from(flags), nobody, nobody) as isize }
+}
+
+/// As `send`.
+///
+/// # Safety
+/// So many bytes must lie there.
+pub unsafe fn give(to: RawFd, start: *const u8, length: usize, flags: i32) -> isize {
+    // SAFETY: as the caller says, and there is no address.
+    unsafe { libc::syscall(libc::SYS_sendto, c_long::from(to), start, length, c_long::from(flags), ptr::null::<u8>(), 0usize) as isize }
+}
+
+/// As `epoll_wait`.
+pub fn events(epoll: RawFd, events: &mut [libc::epoll_event], time: i32) -> isize {
+    let (room, no_mask) = (events.len() as c_long, ptr::null::<u8>());
+    // SAFETY: there is room for so many events, and no signals to hold back.
+    unsafe {
+        libc::syscall(libc::SYS_epoll_pwait, c_long::from(epoll), events.as_mut_ptr(), room, c_long::from(time), no_mask, 0usize) as isize
+    }
+}
+
 /// Sends what the socket takes at once, and tells the kernel that more follows.
 pub fn send_start(to: RawFd, bytes: &[u8]) -> io::Result<usize> {
     let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL | libc::MSG_MORE;
     // SAFETY: the bytes are borrowed for the time of the call.
-    moved(unsafe { libc::send(to, bytes.as_ptr().cast(), bytes.len(), flags) })
+    moved(unsafe { give(to, bytes.as_ptr(), bytes.len(), flags) })
 }
 
 /// Sends a part of a file without taking it out of the kernel. Returns how much has left.
@@ -490,7 +522,7 @@ pub fn receive(from: RawFd, text: &mut Vec<u8>, most: usize) -> io::Result<usize
     text.clear();
     text.reserve(most);
     // SAFETY: there is room for this much.
-    let count = moved(unsafe { libc::recv(from, text.as_mut_ptr().cast(), most, libc::MSG_DONTWAIT) })?;
+    let count = moved(unsafe { take(from, text.as_mut_ptr(), most, libc::MSG_DONTWAIT) })?;
     // SAFETY: the kernel has written these bytes.
     unsafe { text.set_len(count) };
     Ok(count)
@@ -508,7 +540,7 @@ pub fn is_broken(socket: RawFd) -> bool {
 pub fn more_has_come(from: RawFd) -> bool {
     let mut byte = 0u8;
     // SAFETY: there is room for the one byte that is asked for.
-    let looked = moved(unsafe { libc::recv(from, (&raw mut byte).cast(), 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) });
+    let looked = moved(unsafe { take(from, &raw mut byte, 1, libc::MSG_PEEK | libc::MSG_DONTWAIT) });
     !matches!(looked, Err(e) if e.kind() == io::ErrorKind::WouldBlock)
 }
 

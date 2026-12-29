@@ -28,7 +28,8 @@ pub fn names(live: &Live) -> BTreeMap<usize, BTreeSet<String>> {
         let (hosts, streams) = (&listener.hosts, &listener.streams);
         hosts.all().for_each(|target| _ = all.entry(target.site).or_default());
         let ends = hosts.ends.iter().map(|(end, target)| (format!("*{end}"), target));
-        for (name, target) in hosts.exact.iter().map(|(name, target)| (name.clone(), target)).chain(ends) {
+        let whole = hosts.exact.iter().map(|(name, target)| (String::from_utf8_lossy(name).into_owned(), target));
+        for (name, target) in whole.chain(ends) {
             all.entry(target.site).or_default().insert(name);
         }
         let ends = streams.ends.iter().map(|(end, number)| (format!("*{end}"), number));

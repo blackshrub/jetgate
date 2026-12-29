@@ -546,7 +546,7 @@ pub fn explain(checked: &Checked, url: &str) -> Result<String, String> {
     if listener.hosts.any().is_none() {
         return Err(format!("No site on port {port} has the name {name}. The connection is closed."));
     }
-    let Some(found) = listener.hosts.find(&name.to_lowercase()) else {
+    let Some(found) = listener.hosts.find(name.to_lowercase()) else {
         return Err(format!("No site has the name {name}. Visitors get 421."));
     };
     let site = &config.sites[found.site];

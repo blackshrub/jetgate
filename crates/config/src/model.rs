@@ -1,6 +1,7 @@
 //! What a configuration means. The server follows this and nothing else, whatever language it was written in.
 use crate::{
     pattern::Pattern,
+    quick::Quick,
     tree::At,
     value::{Piece, Text, Value},
 };
@@ -105,7 +106,7 @@ pub struct Listener {
 /// Which connections are sent on, by the name in their TLS greeting. The numbers are places in `Config::streams`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Streams {
-    pub exact: HashMap<String, usize>,
+    pub exact: Quick<String, usize>,
     /// `*.example.com` without the star, the longest first.
     pub ends: Vec<(String, usize)>,
     /// Who gets everybody else. Such a port has no websites.
@@ -136,7 +137,7 @@ impl Listener {
         let found = ends.iter().find(|(end, _)| is_end(end));
         // A website that has the whole name, or more of it, comes first.
         let has_more = |end: &str| found.is_none_or(|(own, _)| end.len() > own.len());
-        if self.hosts.exact.contains_key(name) || self.hosts.ends.iter().any(|(end, _)| is_end(end) && has_more(end)) {
+        if self.hosts.exact.contains_key(name.as_bytes()) || self.hosts.ends.iter().any(|(end, _)| is_end(end) && has_more(end)) {
             return None;
         }
         found.map(|&(_, number)| number).or(*other)
@@ -146,7 +147,7 @@ impl Listener {
 /// Which site belongs to a name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hosts {
-    pub exact: HashMap<String, Target>,
+    pub exact: Quick<Vec<u8>, Target>,
     /// `*.example.com` without the star, the longest first.
     pub ends: Vec<(String, Target)>,
     /// `www.example.*` without the star, the longest first.
@@ -186,10 +187,12 @@ impl Hosts {
     }
 
     /// The site for a name in small letters.
-    pub fn find(&self, host: &str) -> Option<Target> {
+    pub fn find(&self, host: impl AsRef<[u8]>) -> Option<Target> {
+        let host = host.as_ref();
         if let Some(&target) = self.exact.get(host) {
             return Some(target);
         }
+        let host = std::str::from_utf8(host).ok()?;
         let end = self.ends.iter().find(|(end, _)| host.len() > end.len() && host.ends_with(&**end));
         let start = || self.starts.iter().find(|(start, _)| host.len() > start.len() && host.starts_with(&**start));
         if let Some(&(_, target)) = end.or_else(start) {
@@ -363,7 +366,7 @@ pub struct Area {
     pub answer: Answer,
     pub below: Vec<Arc<Area>>,
     /// Which of those below answers which path.
-    pub exact: HashMap<Vec<u8>, usize>,
+    pub exact: Quick<Vec<u8>, usize>,
     /// The longest first. The last word says whether it is taken before any pattern.
     pub starts: Vec<(Vec<u8>, usize, bool)>,
     pub patterns: Vec<(Pattern, usize)>,
@@ -788,7 +791,7 @@ pub struct Map {
     pub name: String,
     pub from: Text,
     /// In small letters.
-    pub exact: HashMap<Vec<u8>, usize>,
+    pub exact: Quick<Vec<u8>, usize>,
     pub ends: Vec<(Vec<u8>, usize)>,
     pub starts: Vec<(Vec<u8>, usize)>,
     pub patterns: Vec<(Pattern, usize)>,

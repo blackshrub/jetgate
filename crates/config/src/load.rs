@@ -3,6 +3,7 @@ use crate::{
     encodings,
     model::*,
     pattern::Pattern,
+    quick::Quick,
     tree::{At, Fix, Line, Problem, Word, is_alone, nearest, sorted},
     value::{Text, Value},
     words::{ELSEWHERE, LINES, Place, examples, most},
@@ -621,7 +622,7 @@ impl Loader {
                     self.config.maps.push(Map {
                         name: name.clone(),
                         from: Text::default(),
-                        exact: HashMap::new(),
+                        exact: Quick::default(),
                         ends: Vec::new(),
                         starts: Vec::new(),
                         patterns: Vec::new(),
@@ -1646,7 +1647,7 @@ impl Loader {
                 hosts.starts.push((start.to_owned(), target));
                 hosts.starts.sort_by_key(|(start, _)| std::cmp::Reverse(start.len()));
             } else if !is_catch_all {
-                match hosts.exact.get(&host.name) {
+                match hosts.exact.get(host.name.as_bytes()) {
                     Some(other) if !other.to_https && !to_https && other.site != site => {
                         let other = self.config.sites[other.site].at;
                         let text = format!("\"{}\" has a site on this port already. That one answers, and this one never does", host.name);
@@ -1656,7 +1657,7 @@ impl Loader {
                         }
                     }
                     Some(other) if !other.to_https => {}
-                    _ => drop(hosts.exact.insert(host.name.clone(), target)),
+                    _ => drop(hosts.exact.insert(host.name.clone().into(), target)),
                 }
             }
         }
@@ -2115,7 +2116,7 @@ impl Loader {
         }
         let same = match end {
             Some(end) => hosts.ends.iter().find(|(other, _)| other == end).map(|(_, target)| *target),
-            None => hosts.exact.get(&host.name).copied(),
+            None => hosts.exact.get(host.name.as_bytes()).copied(),
         };
         if let Some(target) = same.filter(|target| !target.to_https) {
             let text = format!("\"{}\" is a website on this port as well, and only one of them can have the name", host.name);
@@ -2155,7 +2156,8 @@ impl Loader {
         for Listener { address, hosts, streams, .. } in &mut self.config.listeners {
             let Address::Ip(ip, port) = *address else { continue };
             let inside = Address::Ip(if ip.is_ipv4() { [127, 0, 0, 1].into() } else { std::net::Ipv6Addr::LOCALHOST.into() }, port);
-            let are_ours = hosts.exact.keys().all(is_ours) && hosts.ends.iter().all(|(end, _)| is_ours(end));
+            let is_name_ours = |name: &Vec<u8>| std::str::from_utf8(name).is_ok_and(is_this_machine);
+            let are_ours = hosts.exact.keys().all(is_name_ours) && hosts.ends.iter().all(|(end, _)| is_ours(end));
             let are_ours = are_ours && streams.exact.keys().all(is_ours) && streams.ends.iter().all(|(end, _)| is_ours(end));
             let are_all = streams.other.is_none() && hosts.other.is_none() && hosts.starts.is_empty() && hosts.patterns.is_empty();
             if ip.is_unspecified() && are_ours && are_all && !self.chosen.contains(address) && !taken.contains(&inside) {
