@@ -2849,6 +2849,8 @@ impl Loader {
             "index" => settings.index = self.texts(words),
             "try" if is_off => settings.tries = None,
             "try" => {
+                settings.exact_tries = first.is_some_and(|word| word.text == "exact");
+                let words = &words[usize::from(settings.exact_tries)..];
                 let Some((last, before)) = words.split_last().filter(|(_, before)| !before.is_empty()) else {
                     self.needs::<()>(line, None, "what to look for, and at the end what to do otherwise");
                     return true;

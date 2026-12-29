@@ -261,6 +261,8 @@ impl Sites<'_> {
                 }
             }
         }
+        // In Caddy a folder counts only with a slash at the end.
+        own.insert(0, word(&line.words[0], "exact"));
         Some(make(line, "try", own))
     }
 

@@ -944,6 +944,8 @@ pub struct Settings {
     pub index: Vec<Text>,
     /// What is looked for, and what is done if nothing is there.
     pub tries: Option<(Vec<Text>, Otherwise)>,
+    /// A path that is looked for is a folder if a slash ends it, and only a file without one.
+    pub exact_tries: bool,
     /// What is looked for is a folder only if it ends with a slash, and nobody may see a folder without an index.
     pub like_nginx: bool,
     pub list: List,
@@ -1547,6 +1549,7 @@ impl Default for Settings {
             index: Vec::new(),
             tries: None,
             like_nginx: false,
+            exact_tries: false,
             list: List::No,
             links: Links::Followed,
             links_from: None,

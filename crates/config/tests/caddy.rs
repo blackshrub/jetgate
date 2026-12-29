@@ -667,7 +667,7 @@ fn files_that_are_looked_for() {
     assert_eq!(
         sites("single-page", text),
         r"example.com {
-    try {path} /index.html
+    try exact {path} /index.html
     files /var/www/app
     index index.html index.txt
 }"
@@ -680,7 +680,7 @@ fn files_in_blocks() {
     assert_eq!(
         sites("try-in-blocks", text),
         r"example.com {
-    try {path} {path}.html {path}/ 404
+    try exact {path} {path}.html {path}/ 404
     files /var/www
     index index.html index.txt
 
@@ -691,7 +691,7 @@ fn files_in_blocks() {
     }
 
     /app/* {
-        try {path} /app/index.html
+        try exact {path} /app/index.html
         files /var/www
         index index.html index.txt
     }
@@ -1294,13 +1294,13 @@ fn a_part_of_a_path_is_changed() {
         (format!("route /a/* {{\nuri strip_prefix /a\n{app}\n}}"), "/a/* { app app:3000/ "),
         (format!("uri strip_prefix /a\n{app}"), "/a { app app:3000/ "),
         (format!("uri /a/* strip_prefix /a\nredir /a/x /y\n{app}"), "/a/x { redirect 302 /y } /a/* { app app:3000/ "),
-        (format!("uri strip_prefix /a\ntry_files {{path}} /index.html\n{files}"), "/a/* { try {path} /a/index.html "),
+        (format!("uri strip_prefix /a\ntry_files {{path}} /index.html\n{files}"), "/a/* { try exact {path} /a/index.html "),
         (format!("uri strip_suffix .html\n{app}"), r"rewrite ^(/.*)(?i:\.html)$ {1}"),
         (format!("uri path_regexp ^/v([0-9]{{1,2}})(?:-[a|b])?/ /${{1}}/\n{app}"), "rewrite ^/v([0-9]{1,2})(?:-[a|b])?/(.*)$ /{1}/{2}"),
-        (format!("@a file {{path}} /index.html\nrewrite @a {{file_match.relative}}\n{files}"), "try {path} /index.html "),
+        (format!("@a file {{path}} /index.html\nrewrite @a {{file_match.relative}}\n{files}"), "try exact {path} /index.html "),
         (
             format!("@a {{\nfile {{\ntry_files {{path}} /a.html\n}}\n}}\nrewrite @a {{http.matchers.file.relative}}\n{files}"),
-            "try {path} /a.html ",
+            "try exact {path} /a.html ",
         ),
     ]
     .iter()

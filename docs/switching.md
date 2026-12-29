@@ -171,6 +171,7 @@ the longest path decides. The translation gives each path the answer that it has
 | Caddyfile | jetgate |
 | --- | --- |
 | `root * /var/www` with `file_server` | `files /var/www` |
+| `try_files {path} /index.html` | `try exact {path} /index.html` |
 | `reverse_proxy /api/* 127.0.0.1:3000` | `/api/* app 127.0.0.1:3000` |
 | `reverse_proxy a:80 b:80 { lb_policy least_conn; health_uri /health }` | a [server group](applications.md#server-groups) with `pick least-busy` and `check /health` |
 | `php_fastcgi unix//run/php/php-fpm.sock` | `php /run/php/php-fpm.sock` |

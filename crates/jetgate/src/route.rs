@@ -516,6 +516,14 @@ pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
             if is_folder {
                 path.pop();
             }
+        } else if area.settings.exact_tries {
+            if is_folder != path.ends_with(b"/") {
+                continue;
+            }
+            // The path may have ended with one already.
+            if is_folder && text.ends_with_slash() {
+                path.pop();
+            }
         } else if is_folder {
             // It counts if there is something to show for it.
             if let Some(next) = folder(known, path) {

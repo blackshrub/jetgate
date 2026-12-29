@@ -1634,8 +1634,11 @@ fn logins_and_pages_for_errors_of_caddy() {
 #[test]
 fn changed_paths_of_caddy() {
     let folder = format!("{}/caddy-paths", env!("CARGO_TARGET_TMPDIR"));
-    fs::create_dir_all(format!("{folder}/pages/sub")).unwrap();
-    for (name, text) in [("index.html", "the start"), ("about.html", "about us"), ("sub/index.html", "below")] {
+    for name in ["sub", "bare"] {
+        fs::create_dir_all(format!("{folder}/pages/{name}")).unwrap();
+    }
+    let pages = [("index.html", "the start"), ("about.html", "about us"), ("sub/index.html", "below"), ("sub.html", "beside")];
+    for (name, text) in pages {
         fs::write(format!("{folder}/pages/{name}"), text).unwrap();
     }
     let application = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1689,6 +1692,23 @@ fn changed_paths_of_caddy() {
         (
             "root * FOLDER/pages\nuri strip_suffix .html\ntry_files {path} {path}.html /index.html\nfile_server",
             &[("/about.html", "about us"), ("/about", "about us"), ("/none", "the start"), ("/", "the start")],
+        ),
+        // Without a slash at the end only a file counts, and with one only a folder, also without a page to show.
+        (
+            "root * FOLDER/pages\ntry_files {path} {path}.html\nfile_server",
+            &[("/sub", "beside"), ("/sub/", "below"), ("/bare", " 404 "), ("/bare/", " 404 "), ("/none", " 404 ")],
+        ),
+        (
+            "root * FOLDER/pages\ntry_files {path} {path}/ /index.html\nfile_server",
+            &[("/sub", "/sub/\r\n"), ("/sub/", "below"), ("/bare/", " 404 "), ("/none/", "the start"), ("/", "the start")],
+        ),
+        (
+            "root * FOLDER/pages\ntry_files {path} /index.html\nfile_server",
+            &[("/sub", "the start"), ("/bare", "the start"), ("/sub/", "below"), ("/sub.html", "beside")],
+        ),
+        (
+            "root * FOLDER/pages\nuri strip_suffix .html\ntry_files {path} {path}.html\nfile_server",
+            &[("/sub.html", "beside"), ("/sub", "beside")],
         ),
         (
             "root * FOLDER/pages\nuri strip_prefix /a\nfile_server",

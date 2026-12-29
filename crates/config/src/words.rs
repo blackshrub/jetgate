@@ -78,8 +78,9 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
     (
         "try",
         Anywhere,
-        "try {path} {path}/ /index.html\ntry {path} 404",
-        "Looks for the first of these. The last one is what is done otherwise: a path, a number or an @block.",
+        "try {path} {path}/ /index.html\ntry {path} 404\ntry exact {path} {path}.html 404",
+        "Looks for the first of these. The last one is what is done otherwise: a path, a number or an @block. A folder counts if there is \
+         something to show for it. With exact it counts if a slash ends the path, and a path without one is only a file.",
     ),
     ("list", Anywhere, "list on", "Shows what is in a folder without an index."),
     (
