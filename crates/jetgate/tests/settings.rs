@@ -844,11 +844,13 @@ fn an_application_is_told_what_nginx_tells_it() {
             upstream shop {{ server {at}; }}
             server {{
                 listen 127.0.0.1:0;
-                location /plain/ {{ proxy_pass http://{at}; location /plain/in/ {{ proxy_set_header Host $host;
+                location /plain/ {{ proxy_set_header X-Parent only; proxy_pass http://{at}; location /plain/in/ {{ proxy_set_header Host $host;
                     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_set_header X-Forwarded-Proto $scheme;
                     proxy_pass http://{at}; }} }}
                 location /group/ {{ proxy_set_header X-A "$proxy_host $proxy_port"; proxy_pass http://shop; }}
                 location /own/ {{ proxy_set_header Host $proxy_host; proxy_set_header X-A https://$proxy_host; proxy_pass http://shop/a/; }}
+                location /bare/ {{ proxy_set_header Host $host; proxy_pass http://{at}; }}
+                location /both/ {{ proxy_set_header Host $http_host; proxy_set_header X-Forwarded-Host $host; proxy_pass http://{at}; }}
                 location /name/ {{ proxy_set_header Host $http_host; proxy_pass http://{at}; }}
                 location /for/ {{ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for; proxy_pass http://{at}; }}
                 location /later/ {{ set $to {at}; proxy_set_header X-A "$proxy_host"; proxy_pass http://$to; }}
@@ -857,18 +859,26 @@ fn an_application_is_told_what_nginx_tells_it() {
     );
     let server = Server::with(&config, &[]);
     let told = |path: &str| {
-        let answer = ask(&server, path, "X-Forwarded-Proto: https\r\n");
-        let lines = answer.split("\r\n\r\n").nth(1).unwrap().lines().skip(1).map(str::to_ascii_lowercase);
-        let mut lines: Vec<String> = lines.filter(|line| !line.starts_with("accept") && !line.is_empty()).collect();
+        let request = format!("GET {path} HTTP/1.1\r\nHost: Example.ORG:8443\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n");
+        let answer = server.send(&request);
+        let answer = String::from_utf8_lossy(&answer);
+        let headers = answer.split_once("\r\n\r\n").unwrap().1.lines().skip(1);
+        let mut lines = Vec::new();
+        for line in headers.filter(|line| !line.is_empty()) {
+            let (name, value) = line.split_once(": ").unwrap();
+            lines.push(format!("{}: {value}", name.to_ascii_lowercase()));
+        }
         lines.sort();
         lines.join("\n")
     };
     let port = at.port();
-    assert_eq!(told("/plain/"), format!("host: {at}\nx-forwarded-proto: https"));
-    assert_eq!(told("/plain/in/"), "host: example.org\nx-forwarded-for: 127.0.0.1\nx-forwarded-host: example.org\nx-forwarded-proto: http");
+    assert_eq!(told("/plain/"), format!("host: {at}\nx-forwarded-proto: https\nx-parent: only"));
+    assert_eq!(told("/plain/in/"), "host: example.org\nx-forwarded-for: 127.0.0.1\nx-forwarded-proto: http");
     assert_eq!(told("/group/"), "host: shop\nx-a: shop 80\nx-forwarded-proto: https");
     assert_eq!(told("/own/"), "host: shop\nx-a: https://shop\nx-forwarded-proto: https");
-    assert_eq!(told("/name/"), "host: example.org\nx-forwarded-proto: https");
+    assert_eq!(told("/bare/"), "host: example.org\nx-forwarded-proto: https");
+    assert_eq!(told("/both/"), "host: Example.ORG:8443\nx-forwarded-host: example.org\nx-forwarded-proto: https");
+    assert_eq!(told("/name/"), "host: Example.ORG:8443\nx-forwarded-proto: https");
     assert_eq!(told("/for/"), format!("host: {at}\nx-forwarded-for: 127.0.0.1\nx-forwarded-proto: https"));
     assert_eq!(told("/later/"), format!("host: {at}\nx-a: 127.0.0.1:{port}\nx-forwarded-proto: https"));
 }

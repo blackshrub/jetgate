@@ -1900,8 +1900,8 @@ impl Translator<'_> {
             | "ssl_verify_client"
             | "ssl_reject_handshake" => {}
             "internal" => out.push(make(line, "internal", Vec::new())),
-            "index" => {
-                let words = self.fills(&line.words[1..]);
+            "index" if once("index") => {
+                let words = level.here(&["index"]).into_iter().flat_map(|line| &line.words[1..]).map(|word| self.fill(word)).collect();
                 out.push(make(line, "index", words));
             }
             "charset" | "source_charset" | "override_charset" if once("charset") => self.charset(level, line, out),
@@ -2426,7 +2426,8 @@ impl Translator<'_> {
         if level.has_above(&["error_page"]) {
             out.push(make(first, "errors", vec![word(&first.words[0], "none")]));
         }
-        for line in level.here(&["error_page"]) {
+        // nginx uses the first matching page. Native errors lines replace earlier mappings for the same status.
+        for line in level.here(&["error_page"]).into_iter().rev() {
             let Some((to, numbers)) = line.words[1..].split_last() else { continue };
             let mut words = Vec::new();
             for number in numbers {
@@ -2632,7 +2633,7 @@ impl Translator<'_> {
         let lines = level.here(&SET_HEADERS);
         let has = |name: &str| lines.iter().any(|line| line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case(name)));
         let here = &first.words[0];
-        // Whoever writes these three wants what every application gets here. Others get only what is written.
+        // Start with the native defaults only when the file also defines these headers.
         let is_ours = self.is_piece || ["Host", "X-Forwarded-For", "X-Forwarded-Proto"].iter().all(|name| has(name));
         let has_other =
             level.up.is_some_and(|up| up.all().any(|up| !up.here(&[SET_HEADERS[0], SET_HEADERS[1], "proxy_pass", "grpc_pass"]).is_empty()));
@@ -2640,6 +2641,9 @@ impl Translator<'_> {
             out.push(make(first, "app-header", vec![word(here, "none")]));
         } else if has_other && !self.is_piece {
             out.push(make(first, "app-header", vec![word(here, "default")]));
+        }
+        if is_ours && !self.is_piece && !has("X-Forwarded-Host") {
+            out.push(make(first, "app-header", vec![word(here, "-X-Forwarded-Host")]));
         }
         if !has("Host") && !self.is_piece {
             out.push(make(first, "app-header", vec![word(here, "Host"), word(here, "{app}")]));
@@ -2651,12 +2655,8 @@ impl Translator<'_> {
                 ("connection" | "upgrade" | "proxy" | "early-data", _) => true,
                 // `cache-parts` asks for the part.
                 ("range", "$slice_range") => true,
-                ("host", "$host" | "$http_host") if !is_ours => {
-                    // It is passed on as it came, which needs no work.
-                    out.push(make(line, "app-header", vec![name.clone(), word(value, "{header.host}")]));
-                    true
-                }
-                ("host" | "x-forwarded-host", "$host" | "$http_host") => is_ours,
+                // The defaults keep the original field. $host needs the normalized name without the port.
+                ("host" | "x-forwarded-host", "$http_host") => is_ours,
                 ("x-forwarded-for", "$proxy_add_x_forwarded_for") | ("x-forwarded-proto", "$scheme") => is_ours,
                 _ => false,
             };
@@ -2978,6 +2978,7 @@ fn access(level: &Level) -> Vec<Line> {
 fn is_done_with(name: &str) -> bool {
     [
         "cache_purge_legacy_status",
+        "index",
         "add_header",
         "error_page",
         "gzip",
@@ -3961,6 +3962,27 @@ mod tests {
     }
 
     #[test]
+    fn repeated_index_and_error_pages_keep_the_first_match_at_the_nearest_level() {
+        let (_, config) = good(
+            "http { index outer.html; error_page 500 /outer; server { root /srv; index home.html; error_page 404 /home;
+                location /docs/ { index first.html; index second.html last.html;
+                    error_page 404 410 /first; error_page 404 403 =405 /second;
+                    location /docs/sub/ { } } } }",
+        );
+        let site = &config.sites[0];
+        assert_eq!(site.find(b"/").settings.index, [Text::fixed("home.html")]);
+        for path in ["/docs/", "/docs/sub/"] {
+            let settings = &site.find(path.as_bytes()).settings;
+            assert_eq!(settings.index, ["first.html", "second.html", "last.html"].map(Text::fixed));
+            let page = |status| settings.errors.iter().find(|page| page.statuses.contains(&status));
+            assert_eq!(page(404).unwrap().to, Text::fixed("/first"));
+            assert_eq!(page(410).unwrap().to, Text::fixed("/first"));
+            assert_eq!(page(403).unwrap().to, Text::fixed("/second"));
+            assert!(page(500).is_none());
+        }
+    }
+
+    #[test]
     fn uploads_have_the_limit_of_nginx() {
         let site = "server { listen 80; server_name a.example; root /var/www; }";
         let (new, config) = good(&format!("http {{ {site} }}"));
@@ -4013,7 +4035,8 @@ mod tests {
         assert!(new.contains("example.com, www.example.com, https://* {"), "{new}");
         assert!(new.contains("try {path} {path}/ /index.php{?query}"), "{new}");
         assert!(new.contains("php unix:/run/php/php-fpm.sock"), "{new}");
-        assert_eq!(block(&new, "/api/*").lines().count(), 2, "{new}");
+        let api = block(&new, "/api/*");
+        assert!(api.contains("app-header Host {host}") && api.contains("app-header -X-Forwarded-Host"), "{new}");
         assert!(new.contains("app 127.0.0.1:3000/"), "{new}");
         assert!(new.contains("upload 50MB") && new.contains("rules watch"), "{new}");
         assert_eq!(config.sites.len(), 1);

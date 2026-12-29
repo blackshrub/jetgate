@@ -135,6 +135,7 @@ jetgate.conf:2:5: "location" is a line of nginx. jetgate has other words for it
     |     ^^^^^^^^
   Write this instead:
     |     /api/* {
+    |         app-header Host {host}
     |         timeout answer 120s
     |         app 127.0.0.1:3000/
     |     }
