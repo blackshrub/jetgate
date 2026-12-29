@@ -9,9 +9,10 @@ program has to come from far away.
 
 Before that, visitors only have small answers forwarded for a few seconds, first without the firewall and then with it, over io_uring
 and then over epoll. The functions that this needs lie at the very front, the busiest first, and those that the other visitors need
-come after them. The system reads a
-program in pieces of 64 KB, so a server that only forwards then keeps less of it in memory. The linker has to know how to do this. LLD
-does, and Rust uses it on x86_64. With another one everything works as before, just without this order.
+come after them. At the end gather.py looks which functions and constants each kind of visitor really uses, also those of the libraries
+in C, and links the program again with these side by side. The system reads a program in pieces of 64 KB, so a server then keeps less of
+it in memory. The linker has to know how to do this. LLD does, and Rust uses it on x86_64. With another one everything works as before,
+just without this order.
 
 It takes as long as two builds, and leaves the program in FOLDER, which is target/learned if you name none.
 
@@ -35,6 +36,8 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+import gather
 
 ROOT = Path(__file__).resolve().parent.parent
 SECURE, PLAIN, FILES, APPLICATION, FORWARD = 8443, 8080, 8081, 8082, 8083
@@ -279,9 +282,34 @@ def visit(server, visitor, counts):
         running.wait(60)
 
 
+def side_by_side(folder, alone, visitor, tool, names):
+    """Links the program that was just built again, with what each kind of visitor uses side by side."""
+    before = folder / "before.txt"
+    before.write_text("\n".join(names))
+    do(*alone, sys.executable, __file__, "--gather", folder, visitor, tool.with_name("llvm-nm"))
+    given = (folder / "kept/given").read_text().split("\n")
+    more = [f"-Wl,--symbol-ordering-file={folder}/order.txt", "-Wl,--no-warn-symbol-ordering", f"-Wl,-T,{folder}/constants.ld"]
+    done = gather.link(given, folder / "gathered", *more)
+    if done.returncode:
+        sys.exit(f"The program cannot be linked in the new order:\n{done.stderr[-2000:]}")
+    return folder / "gathered"
+
+
 def main():
     if sys.argv[1:2] == ["--visit"]:
         return visit(*sys.argv[2:5])
+    if sys.argv[1:2] == ["--link"]:
+        return gather.keep(Path(sys.argv[2]), sys.argv[3:])
+    if sys.argv[1:2] == ["--gather"]:
+        subprocess.run(["ip", "link", "set", "lo", "up"], stderr=subprocess.DEVNULL)
+        folder, visitor, tool = Path(sys.argv[2]), *sys.argv[3:5]
+        with tempfile.TemporaryDirectory(prefix="gather-") as name:
+            place = Path(name)
+            place.chmod(0o755)
+            prepare(place)
+            gather.visit(place, folder / "kept", visitor, tool, (folder / "before.txt").read_text().split("\n"))
+            [shutil.copy2(place / one, folder / one) for one in ("order.txt", "constants.ld")]
+        return None
     folder = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "target/learned").resolve()
     home = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
     tool = next(Path(home).glob("lib/rustlib/*/bin/llvm-profdata"), None)
@@ -298,7 +326,8 @@ def main():
     # In a network of its own no packet filter of this machine has to look at all these connections. Some systems keep that for root.
     ways = (["unshare", "--net"], ["unshare", "--user", "--map-current-user", "--keep-caps", "--net"], [])
     alone = next(way for way in ways if subprocess.run([*way, "true"], capture_output=True).returncode == 0)
-    do(*alone, sys.executable, __file__, "--visit", server, folder / "compare" / KIND / "release/compare", counts)
+    visitor = folder / "compare" / KIND / "release/compare"
+    do(*alone, sys.executable, __file__, "--visit", server, visitor, counts)
     files = [file for file in counts.iterdir() if file.stat().st_size]
     if not files:
         sys.exit("The run has left no counts, so there is nothing to learn from.")
@@ -310,13 +339,21 @@ def main():
             sys.exit("Forwarding has left no counts, so nobody knows which functions it needs.")
         do(tool, "merge", "-o", folder / f"{way}.profdata", *own)
         names += used(tool, folder / f"{way}.profdata")
-    order = sorting(folder, dict.fromkeys(names + used(tool, folder / "counts.profdata")))
+    names = list(dict.fromkeys(names + used(tool, folder / "counts.profdata")))
+    order = sorting(folder, names)
+    if order and platform.machine() == "x86_64":
+        linker = folder / "linker"
+        linker.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(__file__)} --link {shlex.quote(str(folder))}/kept "$@"\n')
+        linker.chmod(0o755)
+        order += f" -Clinker={linker}"
     # What no visitor has needed lies elsewhere. Without the second option that would also hold for what each connection needs only once.
     apart = " -Cllvm-args=-enable-split-machine-functions -Cllvm-args=-mfs-psi-cutoff=0" if platform.machine() == "x86_64" else ""
     # A task that goes on enters its loops in the middle. There the compiler loses count, and takes what every request needs for something
     # that nobody does. The first of these has it count again. With the second one it does not trade speed for size by its own guess.
     sure = " -Cllvm-args=-use-iterative-bfi-inference=true -Cllvm-args=-pgso=false"
     program = build(folder / "build", f"-Cprofile-use={folder}/counts.profdata{apart}{sure} {order}")
+    if "-Clinker=" in order:
+        program = side_by_side(folder, alone, visitor, tool, names)
     shutil.copy2(program, folder / "jetgate")
     print(f"Ready: {folder / 'jetgate'}")
 
