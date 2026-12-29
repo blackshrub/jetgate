@@ -25,7 +25,7 @@ use std::{
     cell::{Cell, OnceCell},
     fs::File,
     future::{Future, ready},
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind},
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -307,7 +307,7 @@ pub fn reshaped(known: &mut Known, app: &App, status: u16, lines: &[u8], age: u6
         known.reply.lines = lines.to_vec();
     }
     let mut text = Text::new();
-    let _ = write!(text, "HTTP/1.1 {status} {}\r\n", http::reason(status));
+    http::write_status(status, &mut text);
     text.extend_from_slice(lines);
     text.extend_from_slice(b"\r\n");
     let mut fields = http::Fields::new();
@@ -325,10 +325,10 @@ pub async fn go<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
         Way::Past => return forward(client, plan, app).await,
         Way::Here(head, body, part) => client.answer(head, body, part, true).await?,
         // Most requests need none of this, so they should not carry the memory for it.
-        Way::Long(pieces, sender) => Reused::room().fill(send_all(client, &mut plan.known, pieces, sender)).await?,
-        Way::Made(whole, sender) => Reused::room().fill(send_smaller(client, &mut plan.known, whole, sender)).await?,
-        Way::Parts(page) => return Reused::room().fill(parts::send(client, plan, app, page)).await,
-        Way::Ask(found, key) => return Reused::room().fill(ask(client, plan, app, found, key)).await,
+        Way::Long(pieces, sender) => Reused::beside(|| send_all(client, &mut plan.known, pieces, sender)).await?,
+        Way::Made(whole, sender) => Reused::beside(|| send_smaller(client, &mut plan.known, whole, sender)).await?,
+        Way::Parts(page) => return Reused::beside(|| parts::send(client, plan, app, page)).await,
+        Way::Ask(found, key) => return Reused::beside(|| ask(client, plan, app, found, key)).await,
         Way::Refuse(status) => return Ok(Some(Next::Refuse(status))),
     }
     Ok(None)

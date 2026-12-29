@@ -25,6 +25,12 @@ impl<'a> Fields<'a> {
         Self { items: [const { MaybeUninit::uninit() }; MAX_HEADERS], count: 0 }
     }
 
+    /// The same beside the stack, where it would take 3 KB of whoever can need it, whether it does or not.
+    #[inline(never)]
+    pub fn aside() -> Box<Self> {
+        Box::new(Self::new())
+    }
+
     fn push(&mut self, field: Field<'a>) -> Option<()> {
         self.items.get_mut(self.count)?.write(field);
         self.count += 1;
@@ -874,13 +880,18 @@ pub fn has_word(list: &[u8], word: &str) -> bool {
     list.split(|&c| c == b',').any(|item| item.trim_ascii().eq_ignore_ascii_case(word.as_bytes()))
 }
 
-/// Writes the start of an answer whose body has this length.
-pub fn write_start(status: u16, length: usize, out: &mut Vec<u8>) {
+/// Writes the first line of an answer.
+pub fn write_status(status: u16, out: &mut Vec<u8>) {
     out.extend_from_slice(b"HTTP/1.1 ");
-    write_number(status.into(), out);
+    write_number::<10>(status.into(), out);
     out.push(b' ');
     out.extend_from_slice(reason(status).as_bytes());
     out.extend_from_slice(b"\r\n");
+}
+
+/// Writes the start of an answer whose body has this length.
+pub fn write_start(status: u16, length: usize, out: &mut Vec<u8>) {
+    write_status(status, out);
     // Whoever gets one of these knows that there is no body.
     if !matches!(status, 204 | 304) {
         write_count(b"content-length", length as u64, out);
@@ -891,17 +902,18 @@ pub fn write_start(status: u16, length: usize, out: &mut Vec<u8>) {
 pub fn write_count(name: &[u8], number: u64, out: &mut Vec<u8>) {
     out.extend_from_slice(name);
     out.extend_from_slice(b": ");
-    write_number(number, out);
+    write_number::<10>(number, out);
     out.extend_from_slice(b"\r\n");
 }
 
-/// Writes a number in digits.
-fn write_number(number: u64, out: &mut Vec<u8>) {
+/// Writes a number in digits, 10 or 16 different ones. `write!` needs a text for that in a part of the program that nothing else on the
+/// usual way needs, and that costs more memory than the number.
+pub fn write_number<const DIGITS: u64>(number: u64, out: &mut Vec<u8>) {
     let (mut digits, mut start, mut left) = ([0; 20], 20, number);
     loop {
         start -= 1;
-        digits[start] = b'0' + (left % 10) as u8;
-        left /= 10;
+        digits[start] = b"0123456789abcdef"[(left % DIGITS) as usize];
+        left /= DIGITS;
         if left == 0 {
             return out.extend_from_slice(&digits[start..]);
         }

@@ -445,16 +445,23 @@ pub fn stay_on(cores: &[usize]) {
 
 /// Gives back what the start has needed of the program and of the stack of its first thread.
 pub fn forget_start() {
-    /// More than the start ever needs. The kernel keeps far more than that free below the stack of the first thread.
-    const DEEPEST: usize = 256 * 1024;
-    forget_code();
-    let here = 0_u8;
     // SAFETY: the calls take no pointers.
-    let (is_first, page) = unsafe { (libc::gettid() == libc::getpid(), libc::sysconf(libc::_SC_PAGESIZE)) };
-    // The stacks of the others may have something else right below them.
-    if let Ok(page @ 1..) = usize::try_from(page)
-        && is_first
-    {
+    if unsafe { libc::gettid() == libc::getpid() } {
+        forget_stack();
+    }
+    // At the end, or what was needed until here would come back at once.
+    forget_code();
+}
+
+/// Gives back what this thread has needed of its stack for calls that are over. Only for the first thread and for those that begin with a
+/// stack of the usual size: the others may have something else right below it.
+#[inline(never)]
+pub fn forget_stack() {
+    /// More than anything here ever needs. The usual stack has 2 MB, and the kernel keeps far more free below that of the first thread.
+    const DEEPEST: usize = 256 * 1024;
+    let here = 0_u8;
+    // SAFETY: the call takes no pointers.
+    if let Ok(page @ 1..) = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) {
         // One page stays, for the call itself.
         let end = (&raw const here).map_addr(|address| (address & !(page - 1)) - page);
         // SAFETY: everything that is in use on this stack lies above. What was never used there makes the call fail in the end, but the
@@ -527,8 +534,10 @@ pub fn send_file(to: RawFd, file: RawFd, at: u64, most: usize) -> io::Result<usi
 
 /// A file without a place, whose pages lie in memory.
 pub fn memory_file() -> io::Result<File> {
+    // Something behind the zero keeps this name apart from the texts of the program, of which nothing else is needed here.
+    const NAME: &[u8] = b"page\0.";
     // SAFETY: the name ends with a zero, and nobody else has the number that comes back.
-    unsafe { checked(libc::memfd_create(c"page".as_ptr(), libc::MFD_CLOEXEC)).map(|descriptor| File::from_raw_fd(descriptor)) }
+    unsafe { checked(libc::memfd_create(NAME.as_ptr().cast(), libc::MFD_CLOEXEC)).map(|descriptor| File::from_raw_fd(descriptor)) }
 }
 
 /// Tells the other side that nothing more comes from here, or, with `both`, that nothing is read any more either.

@@ -2,7 +2,7 @@
 use crate::{
     clock,
     exchange::{self, Changes, drive},
-    http::{reason, values, write_field},
+    http::{values, write_count, write_field, write_number, write_status},
     known::Known,
     links::{self, Rule},
     own::Own,
@@ -177,7 +177,18 @@ impl Shelf {
 
 /// The name of the content of a file that many people change: they may do it twice within a second.
 pub fn etag(about: &Metadata) -> String {
-    format!("\"{:x}-{:x}-{:x}\"", about.mtime(), about.mtime_nsec(), about.size())
+    tag([about.mtime() as u64, about.mtime_nsec() as u64, about.size()])
+}
+
+/// These numbers as the name of a content.
+fn tag<const N: usize>(numbers: [u64; N]) -> String {
+    let mut tag = Vec::with_capacity(32);
+    for (n, number) in numbers.into_iter().enumerate() {
+        tag.push(if n == 0 { b'"' } else { b'-' });
+        write_number::<16>(number, &mut tag);
+    }
+    tag.push(b'"');
+    String::from_utf8(tag).unwrap_or_default()
 }
 
 impl File {
@@ -200,7 +211,7 @@ impl File {
             length: id.size,
             modified,
             date: clock::date(modified),
-            etag: if is_drive { etag(&about) } else { format!("\"{modified:x}-{:x}\"", id.size) },
+            etag: if is_drive { etag(&about) } else { tag([modified, id.size]) },
             content: if is_held { Content::Held(Rc::new(Held(shared.clone(), Own::default()))) } else { Content::Open(Arc::new(file)) },
             shared,
             forms: Default::default(),
@@ -498,7 +509,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
         (None, _) => {}
     }
 
-    let _ = write!(head, "HTTP/1.1 {status} {}\r\n", reason(status));
+    write_status(status, head);
     let is_free = |name: &[u8]| !ready.dropped.has(name) && (known.extra.is_empty() || values(&known.extra, name).next().is_none());
     if status != 304 {
         if is_free(b"content-type") {
@@ -508,7 +519,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
             }
         }
         if let Some(length) = length {
-            let _ = write!(head, "content-length: {length}\r\n");
+            write_count(b"content-length", length, head);
         }
         if let Some(coding) = coding {
             write_field(b"content-encoding", coding.name().as_bytes(), head);

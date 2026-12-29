@@ -27,6 +27,13 @@ impl<T> Reused<T> {
 }
 
 impl<T> Reused<T> {
+    /// The same for what only some requests need. It is made in a call of its own, so that the others do not hold the stack for it while
+    /// they do something else.
+    #[inline(never)]
+    pub fn beside(make: impl FnOnce() -> T) -> Self {
+        Self::room().fill(make())
+    }
+
     /// Takes it out, and gives the memory back.
     #[inline(always)]
     pub fn take(self) -> T {

@@ -95,22 +95,34 @@ thread_local! {
 
 /// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs, and lets nobody in until it is told.
 pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Option<&Rights>, ready: impl FnOnce()) -> io::Result<()> {
-    let setup = Rc::new(Setup::new(live, None, number));
-    let (old, endpoints, visitors, handshakes) = Default::default();
-    WORKER.set(Some(Worker { number, shared, setup, old, endpoints, visitors, handshakes }));
+    employ(number, live, shared);
     runtime::run(told, || {
-        // From here on, it can reach no more than what visitors may see.
-        rights.map(Rights::take).transpose()?;
-        let load = &shared.loads[number];
-        load.ring.store(here().ring(), Relaxed);
-        here().spawn(faults::ever(|| load.mail.read()));
-        if number == 0 {
-            here().spawn(faults::ever(tidy_stores));
-        }
-        look_after_applications();
+        begin(number, shared, rights)?;
         ready();
         Ok(())
     })
+}
+
+/// These two are calls of their own, so that what they need of the stack is free again while the worker runs.
+#[inline(never)]
+fn employ(number: usize, live: Arc<Live>, shared: &'static Shared) {
+    let setup = Rc::new(Setup::new(live, None, number));
+    let (old, endpoints, visitors, handshakes) = Default::default();
+    WORKER.set(Some(Worker { number, shared, setup, old, endpoints, visitors, handshakes }));
+}
+
+#[inline(never)]
+fn begin(number: usize, shared: &'static Shared, rights: Option<&Rights>) -> io::Result<()> {
+    // From here on, it can reach no more than what visitors may see.
+    rights.map(Rights::take).transpose()?;
+    let load = &shared.loads[number];
+    load.ring.store(here().ring(), Relaxed);
+    here().spawn(faults::ever(|| load.mail.read()));
+    if number == 0 {
+        here().spawn(faults::ever(tidy_stores));
+    }
+    look_after_applications();
+    Ok(())
 }
 
 /// Lets visitors in who come from now on.

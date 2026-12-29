@@ -163,7 +163,9 @@ impl Client {
         came
     }
 
-    /// Reads a head if it is complete, and has it judged.
+    /// Reads a head if it is complete, and has it judged. In a call of its own: the list of its lines is large, and nobody needs it while
+    /// the request is answered.
+    #[inline(never)]
     fn read_head<'s>(&mut self, setup: &'s Rc<Setup>, visitor: &'s Visitor) -> Option<Reused<Plan<'s>>> {
         visitor.requests.set(visitor.requests.get() + 1);
         let mut fields = http::Fields::new();
@@ -379,7 +381,7 @@ impl Client {
     /// Sends the head of an answer, and a part of a file.
     pub async fn send_file(&mut self, mut head: Text, file: &Arc<File>, range: Range<u64>) -> io::Result<()> {
         if self.pace.is_some() {
-            return Reused::room().fill(self.send_slowly(head, file, range)).await;
+            return Reused::beside(|| self.send_slowly(head, file, range)).await;
         }
         self.end_head(&mut head);
         let left = range.end - range.start;

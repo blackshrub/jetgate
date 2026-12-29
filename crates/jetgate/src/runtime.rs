@@ -6,7 +6,7 @@ use crate::{
     buffers::{Buffers, Kind, Lent},
     datagram::Message,
     epoll::{self, Epoll, Job},
-    memory, own,
+    memory, net, own,
     part::{Part, Text},
     reuse::Reused,
     slab::Slab,
@@ -352,6 +352,8 @@ pub fn ring() -> io::Result<IoUring> {
 type Listen = fn(u32, i32, bool);
 
 /// Makes the runtime of this worker.
+/// In a call of its own: what a worker needs for its start should not lie on its stack for as long as it runs.
+#[inline(never)]
 fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Listen, ring: RawFd) -> &'static Runtime {
     // Used until the process ends.
     let runtime: &Runtime = Box::leak(Box::new(Runtime {
@@ -403,6 +405,7 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
     let _ = submitter.register_ring_fd();
     let runtime = begin(Buffers::new(Some(descriptor))?, None, listen, descriptor);
     start()?;
+    net::forget_stack();
     loop {
         let is_idle = runtime.go_round(|| ());
         let wanted = {
@@ -437,6 +440,7 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
     let runtime = begin(Buffers::new(None)?, Some(jobs), listen, epoll.number());
     let mut done = Vec::new();
     start()?;
+    net::forget_stack();
     loop {
         let is_idle = runtime.go_round(|| {
             if runtime.heavy.get() >= MUCH {
@@ -520,7 +524,7 @@ impl Runtime {
         }
         self.texts.take();
         self.kept.set(0);
-        for (place, mut rooms) in self.rooms.replace([Rooms::NONE; STEPS]).into_iter().enumerate() {
+        for (place, rooms) in self.rooms.borrow_mut().iter_mut().enumerate() {
             // It never fails, as in `rounded`.
             let Ok(layout) = Layout::from_size_align((place + 1) * STEP, 16) else { continue };
             while let Some(room) = rooms.pop() {
@@ -530,6 +534,7 @@ impl Runtime {
         }
         self.buffers.borrow_mut().rest();
         own::rest();
+        net::forget_stack();
         memory::rest();
     }
 
