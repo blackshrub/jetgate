@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import ssl
 import struct
 import subprocess
@@ -31,7 +32,7 @@ APPLICATION, FIRST = 8090, 8100
 OLD = {"JETGATE_WITHOUT_IO_URING": "1"}
 WAYS = [("rules off", {}), ("rules off", OLD), ("rules update off", {}), ("rules update off", OLD)]
 # A browser asks for more than others do, such as a smaller certificate and keys that a quantum computer cannot find.
-KINDS = ["rest", "forward", "files", "secure", "browser", "http2", "http3"]
+KINDS = ["start", "first", "rest", "forward", "files", "secure", "browser", "http2", "http3"]
 # The server tidies up every five seconds, and that has to be seen too.
 SECONDS, CONNECTIONS = 7, 64
 SITE = """
@@ -40,8 +41,7 @@ log off
 {rules}
 * {{
   listen 127.0.0.1:{plain}
-  listen 127.0.0.1:{secure} tls
-  certificate {folder}/site.pem {folder}/site.key
+{certificate}
   /files/* {{
     files {folder}/www
   }}
@@ -49,6 +49,11 @@ log off
     app 127.0.0.1:{application}
   }}
 }}
+"""
+# A site without it does not look after certificates either, and that is much of the program.
+CERTIFICATE = """
+  listen 127.0.0.1:{secure} tls
+  certificate {folder}/site.pem {folder}/site.key
 """
 ANSWERS = """
 workers 2
@@ -59,6 +64,14 @@ rules off
   files {folder}/www
 }}
 """
+# What the first visitor of a new server is: a check that it answers.
+CHECK = {"User-Agent": "curl/8.14.1", "Accept": "*/*"}
+# The C library has some functions once for each kind of processor, and picks one when the program starts.
+VERSIONS = re.compile(r"(__[a-z]+)_(?:sse2|avx2?|evex|avx512)(?:_unaligned_erms|_unaligned|_movbe)?")
+# Who has to wait for another thread needs these, and no visit can make that happen for certain.
+WAITING = re.compile(r"__lll_lock_\w+|.*5futex.*(?:contended|wait|wake)\w*")
+# What busy functions rarely need stays close up to this size: parts that the compiler has set aside, and other functions that they call.
+SMALL, SMALLER = 1024, 512
 # The numbers of the system on x86_64.
 TRACE_ME, READ, WRITE, STEP, LET_GO, GET_NUMBERS, SET_NUMBERS = 0, 1, 4, 9, 17, 12, 13
 ADVISE, NOT_IN_A_DUMP, SYSTEM_CALL = 28, 16, 0x050F
@@ -114,6 +127,8 @@ def link_apart(kept, folder):
     """The program with everything in pages of its own, and the map that the linker draws of it."""
     given = (kept / "given").read_text().split("\n")
     sources = {index: one for index, one in enumerate(given) if one.startswith(f"{kept}/")}
+    if not sources:
+        sys.exit(f"The parts of the program are not in {kept}, where the linker was told to find them.")
     # A program that brings its C library has it from the system, and there it lies in archives too.
     own = ["libc.a", "libm.a", "libgcc.a", "libgcc_eh.a"] if {"-static-pie", "-static"} & set(given) else []
     found = [subprocess.run(["cc", f"-print-file-name={one}"], capture_output=True, text=True).stdout.strip() for one in own]
@@ -225,28 +240,71 @@ class Returning(http.client.HTTPSConnection):
 
 def ask(line, pages, fields, until, answers):
     """Asks for these pages, one after the other."""
+    line.connect()
+    if len(pages) > 1:
+        # It takes a long answer only bit by bit, and the server has to wait for it.
+        line.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     while time.monotonic() < until:
         for page in pages:
             line.request("GET", page, headers=fields)
             answers.append(len(line.getresponse().read()))
-    # Some leave before the answer has come.
+    # Some leave before the answer has come, and some of these without a word, while the application still works for them.
+    for number in range(8):
+        line.close()
+        line.request("GET", pages[-1], headers=fields)
+        if number % 2:
+            line.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            time.sleep(0.0001)
     line.close()
-    line.request("GET", pages[0], headers=fields)
-    line.close()
+
+
+def in_memory(pid, program, how):
+    """The places in the program that are in memory ("Rss"), or that were used since the last forget() ("Referenced")."""
+    places, place = set(), None
+    for line in Path(f"/proc/{pid}/smaps").read_text().splitlines():
+        if re.match(r"[0-9a-f]+-[0-9a-f]+ ", line):
+            low, high, rights, offset = re.match(r"([0-9a-f]+)-([0-9a-f]+) (\S+) ([0-9a-f]+)", line).groups()
+            ours = line.endswith(f" {program}") and rights[1] == "-"
+            place = range(int(offset, 16), int(offset, 16) + int(high, 16) - int(low, 16), PAGE) if ours else None
+        elif place and line.startswith(f"{how}:") and line.split()[1] != "0":
+            places.update(place)
+    return places
 
 
 def look(job):
     """Makes one kind of visit to a server that has just started. Returns the places in its program that were used."""
     number, kind, (rules, more), folder, compare = job
     plain, secure = FIRST + 2 * number, FIRST + 2 * number + 1
-    site = SITE.format(rules=rules, plain=plain, secure=secure, folder=folder, application=APPLICATION)
+    is_plain = kind in ("start", "first", "rest", "forward", "files")
+    certificate = "" if is_plain else CERTIFICATE.format(secure=secure, folder=folder)
+    site = SITE.format(rules=rules, plain=plain, certificate=certificate, folder=folder, application=APPLICATION)
     own = folder / f"look-{number}"
-    running = start(folder / "apart/jetgate", own, site, more, True)
+    # The system also notes at the file itself that a page was used, no matter by whom. So nobody else may use this one.
+    program = folder / f"program-{number}"
+    shutil.copy2(folder / "apart/jetgate", program)
+    running = start(program, own, site, more, True)
     done = threading.Event()
     try:
-        wait(running, secure, own)
-        # What only the start needs goes away once nobody visits.
+        wait(running, plain if is_plain else secure, own)
         rest(running.pid)
+        if kind in ("start", "first"):
+            # The server gives back what has started it. What is there again now, and after the first visitors, stays for a while.
+            places = in_memory(running.pid, program, "Rss")
+            if kind == "start":
+                return places
+            # Several stay at the same time, because the second client of a worker may be given to another one.
+            lines = [http.client.HTTPConnection("127.0.0.1", plain, timeout=20) for _ in range(8)]
+            for line in lines:
+                for page in ("/small?page=1", "/small", "/small"):
+                    line.request("GET", page, headers=CHECK)
+                    line.getresponse().read()
+            line.request("GET", "/small", headers=CHECK)
+            # It leaves without a word, and the answer finds nobody.
+            line.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            line.close()
+            time.sleep(0.2)
+            return places | in_memory(running.pid, program, "Rss")
+        # What only the start needs goes away once nobody visits.
         forget(running.pid)
         crowd = threading.Thread(target=hold_up, args=(running, done))
         if kind != "rest":
@@ -269,6 +327,8 @@ def look(job):
                 raise RuntimeError("The server has not answered as it should.")
         elif kind == "rest":
             ask(http.client.HTTPConnection("127.0.0.1", plain, timeout=20), ["/small"], {}, time.monotonic() + 0.1, [])
+            time.sleep(0.5)
+            forget(running.pid)
             # By then it has also closed the connection to the application.
             time.sleep(SECONDS + 3)
         else:
@@ -281,20 +341,13 @@ def look(job):
             crowd.join()
             # The server still sees them off.
             time.sleep(0.2)
-        places, place = set(), None
-        for line in Path(f"/proc/{running.pid}/smaps").read_text().splitlines():
-            if re.match(r"[0-9a-f]+-[0-9a-f]+ ", line):
-                low, high, rights, offset = re.match(r"([0-9a-f]+)-([0-9a-f]+) (\S+) ([0-9a-f]+)", line).groups()
-                ours = line.endswith(str(folder / "apart/jetgate")) and rights[1] == "-"
-                place = range(int(offset, 16), int(offset, 16) + int(high, 16) - int(low, 16), PAGE) if ours else None
-            elif place and line.startswith("Referenced:") and line.split()[1] != "0":
-                places.update(place)
-        return places
+        return in_memory(running.pid, program, "Referenced")
     finally:
         done.set()
         running.send_signal(signal.SIGCONT)
         running.send_signal(signal.SIGTERM)
         running.wait(60)
+        program.unlink()
 
 
 def contents(folder, tool):
@@ -310,16 +363,64 @@ def contents(folder, tool):
     return functions, sorted(constants)
 
 
+# The place between what files need and what forwarding needs, for what any server may need, and the one behind both.
+BETWEEN, BEHIND = 2.5, 4.5
+
+
 def rank(needed):
     """Who needs a thing decides where it lies: what everybody needs lies between what only some of them need."""
-    plain = {kind for kind, guarded in needed if not guarded}
-    if not plain:
-        return 0
-    if "files" in plain:
-        return 2 if plain & {"forward", "rest"} else 1
-    if "http2" in plain and not plain & {"forward", "secure", "browser"}:
-        return 5
-    return next((place for place, kind in ((3, "forward"), (3, "rest"), (4, "secure"), (6, "browser"), (6, "http2")) if kind in plain), 7)
+    if all(guarded for _, guarded, _ in needed):
+        # Only the firewall.
+        return 9
+    # What somebody needs without it is no part of it. So those who were seen to need this with it count too.
+    kinds, always, common = {kind for kind, *_ in needed}, {"start", "rest"}, {"start", "rest", "first", "forward"}
+    # What only io_uring needs lies at the two ends of what files and forwarding need.
+    is_new = all(ring for *_, ring in needed)
+    if "files" in kinds:
+        return 0 if is_new else 2 if kinds & common else 1
+    if kinds & always and not is_new:
+        # Every server does this, whatever it is for.
+        return BETWEEN
+    if "http2" in kinds and not kinds & {*common, "secure", "browser"}:
+        return 6
+    if kinds & common:
+        return 4 if is_new else 3
+    return 5 if "secure" in kinds else 7 if kinds & {"browser", "http2"} else 8
+
+
+def is_rare(name, size, needed):
+    """Whether any server may need this function at some time, although the visits have not shown that."""
+    if WAITING.fullmatch(name):
+        return True
+    if any(not guarded for _, guarded, _ in needed.get(name, ())):
+        return False
+    return name.endswith(".cold") and size <= SMALL and rank(needed.get(name.removesuffix(".cold"), ())) < BETWEEN + 1
+
+
+def called(data, parts, functions, busy):
+    """The small functions that busy ones can call, and those that these can call. When a visitor leaves at a bad moment, some of them are
+    needed, and it depends on that moment which ones."""
+    starts, places = {}, {}
+    for address, size, name in functions:
+        if size:
+            starts.setdefault(address, (name, size))
+            places[name] = (address, size)
+    found, new = {}, busy
+    for _ in range(2):
+        nexts = {}
+        for address, size in (places[name] for name in new if name in places):
+            code = data[(at := next(address - start + offset for offset, start, length in parts if start <= address < start + length)) : at + size]
+            # The signs of a call and of the jumps, each with the distance behind it. A distance that leads to the start of a function by
+            # chance does no harm.
+            for sign in re.finditer(rb"[\xe8\xe9]|\x0f[\x80-\x8f]", code):
+                if sign.end() + 4 <= size:
+                    to = address + sign.end() + 4 + struct.unpack_from("<i", code, sign.end())[0]
+                    name, length = starts.get(to, ("", 0))
+                    if 0 < length <= SMALLER and name not in busy and name not in found:
+                        nexts[name] = length
+        found.update(nexts)
+        new = nexts
+    return found
 
 
 def visit(folder, kept, compare, tool, before):
@@ -330,6 +431,9 @@ def visit(folder, kept, compare, tool, before):
         sys.exit(f"The program cannot be linked with everything in pages of its own:\n{done.stderr[-2000:]}")
     (folder / "www/small").write_bytes(b"x" * 1024)
     (folder / "www/large").write_bytes(b"x" * 65536)
+    for page in ("small", "large"):
+        # In this date all numbers are below ten, and only those get a zero in front.
+        os.utime(folder / "www" / page, (978_310_861, 978_310_861))
     pages = ["small", "files/small", "large", "files/large"]
     (folder / "gather.txt").write_text("".join(f"https://files.test/{page}\n" for page in pages))
     answers = ANSWERS.format(folder=folder, application=APPLICATION)
@@ -338,7 +442,10 @@ def visit(folder, kept, compare, tool, before):
     try:
         wait(application, APPLICATION, folder / "answers")
         with ProcessPoolExecutor(max(1, min(12, os.cpu_count() // 4)), multiprocessing.get_context("fork")) as pool:
-            seen = list(pool.map(look, jobs))
+            # On a busy machine a server is still starting when it gives back what that has needed.
+            alone = {job[0]: look(job) for job in jobs if job[1] in ("start", "first")}
+            seen = list(pool.map(look, [job for job in jobs if job[0] not in alone]))
+            seen = [alone[job[0]] if job[0] in alone else seen.pop(0) for job in jobs]
     finally:
         application.send_signal(signal.SIGTERM)
         application.wait(60)
@@ -349,26 +456,47 @@ def visit(folder, kept, compare, tool, before):
     found = []
     for things in contents(apart, tool):
         starts, needed, sizes = [one[0] for one in things], collections.defaultdict(set), {}
-        for (_, kind, (rules, _), *_), places in zip(jobs, seen, strict=True):
+        for (_, kind, (rules, more), *_), places in zip(jobs, seen, strict=True):
             for place in places:
                 # The first and the last page of a part may hold the end of another one.
                 address = next(place - offset + at for offset, at, length in parts if offset // PAGE * PAGE <= place < offset + length)
                 index = bisect.bisect(starts, address + PAGE - 1) - 1
                 while index >= 0 and things[index][0] + things[index][1] > address:
-                    needed[things[index][2]].add((kind, rules != "rules off"))
+                    needed[things[index][2]].add((kind, rules != "rules off", more != OLD))
                     sizes[things[index][2]] = things[index][1]
                     index -= 1
+        picked = collections.defaultdict(set)
+        for name in list(needed):
+            if isinstance(name, str) and (version := VERSIONS.fullmatch(name)):
+                picked[version[1]] |= needed[name]
+        for _, size, name in things:
+            if isinstance(name, str) and (version := VERSIONS.fullmatch(name)) and version[1] in picked:
+                needed[name] |= picked[version[1]]
+                sizes[name] = size
         found.append((needed, sizes))
     (functions, sizes), (constants, more) = found
     known = {name: place for place, name in enumerate(before)}
-    front = sorted(functions, key=lambda name: (rank(functions[name]), known.get(name, len(known)), sizes[name]))
-    (folder / "order.txt").write_text("\n".join([*front, *(name for name in before if name not in functions)]) + "\n")
+    # Each of these would bring in 64 KB of its own. Together they lie in a piece that is there anyway.
+    everything = contents(apart, tool)[0]
+    rare = {name: size for _, size, name in everything if is_rare(name, size, functions)}
+    places = {**{name: rank(functions[name]) for name in functions}, **dict.fromkeys(rare, BETWEEN)}
+    busy = {name for name, place in places.items() if place < BEHIND}
+    for name, size in called(data, parts, everything, busy).items():
+        if places.get(name, 9) == 9:
+            places[name], rare[name] = BEHIND, size
+    front = sorted(places, key=lambda name: (places[name], known.get(name, len(known)), rare.get(name) or sizes[name]))
+    (folder / "order.txt").write_text("\n".join([*front, *(name for name in before if name not in places)]) + "\n")
     lines = []
-    for file, section in sorted(constants, key=lambda one: (rank(constants[one]), more[one])):
+    # All texts of the program are one constant, and a large one. In the middle it would part what belongs together.
+    places = {one: BEHIND if more[one] > 65536 else rank(constants[one]) for one in constants}
+    for file, section in sorted(constants, key=lambda one: (places[one], more[one])):
         archive = re.fullmatch(r"(.*)\((.*)\)", file)
         file = "*" if file == "<internal>" else f"*{archive[1]}:{archive[2]}" if archive else f"*{file}"
         lines.append(f"    {file}({section})")
     inside = "\n".join(dict.fromkeys(lines))
     text = f"SECTIONS\n{{\n  .rodata.first : ALIGN(65536)\n  {{\n{inside}\n  }}\n}}\nINSERT BEFORE .rodata;\n"
+    # The jumps to the functions that the C library picks. Every request needs them, and they would lie behind everything else. They must
+    # not begin with a new piece: that leaves a hole in the addresses, and then the system does not take back what lies behind it.
+    text += "SECTIONS\n{\n  .iplt : { *(.iplt) }\n}\nINSERT BEFORE .text;\n"
     (folder / "constants.ld").write_text(text if lines else "")
     print(f"Used: {sum(sizes.values()) >> 10} KB of functions, {sum(more.values()) >> 10} KB of constants.")
