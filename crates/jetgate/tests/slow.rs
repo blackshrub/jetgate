@@ -4,13 +4,10 @@ mod common;
 use common::{authority::*, forms::open, origin::*, *};
 use rustls::{ClientConnection, StreamOwned};
 use std::{
-    ffi::CString,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    mem::MaybeUninit,
     net::{TcpListener, TcpStream},
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
-    path::Path,
+    os::unix::fs::PermissionsExt,
     sync::mpsc,
     thread,
     time::Duration,
@@ -395,18 +392,6 @@ fn an_answer_may_come_before_a_body_from_a_file_has_left() {
     drop(done);
 }
 
-/// Whether the server may put files on this disk. The last tenth of it belongs to others.
-fn has_room(folder: &Path) -> bool {
-    let folder = CString::new(folder.as_os_str().as_bytes()).unwrap();
-    let mut about = MaybeUninit::<libc::statvfs>::uninit();
-    // SAFETY: the path ends with a zero, and the kernel fills in the rest if it returns 0.
-    let about = unsafe {
-        assert_eq!(libc::statvfs(folder.as_ptr(), about.as_mut_ptr()), 0);
-        about.assume_init()
-    };
-    about.f_bavail > about.f_blocks / 10
-}
-
 #[test]
 fn files_have_no_names_and_are_gone_with_their_visitors() {
     let (origin, notes) = large_answers();
@@ -422,23 +407,37 @@ fn files_have_no_names_and_are_gone_with_their_visitors() {
         let (is_fine, said) = server.say("reload");
         assert!(is_fine && !said.contains("may not write"), "{said}");
     }
-    // The numbers of the open files that lie in the folder.
+    // The sizes of the open files that lie in the folder.
     let open = || {
         let all = fs::read_dir(format!("/proc/{}/fd", server.number)).unwrap();
-        all.filter_map(|entry| fs::read_link(entry.unwrap().path()).ok()).filter(|path| path.starts_with(&folder)).count()
+        all.filter_map(|entry| {
+            let fd = entry.unwrap().path();
+            if !fs::read_link(&fd).ok()?.starts_with(&folder) {
+                return None;
+            }
+            fs::metadata(fd).ok().map(|file| file.len())
+        })
+        .collect::<Vec<_>>()
     };
     let stream = visitor(&server, "/chunks", "");
-    if !has_room(&folder) {
-        assert!(server.logged("less than a tenth of the disk is free. Applications wait instead."));
-        assert_eq!(open(), 0);
-        return;
-    }
-    notes.wait("/chunks is done");
-    assert_eq!(open(), 1);
+    // The disk can cross its reserve while the application is sending. Check the outcome of this request instead of
+    // sampling free space before the first write. The warning may only reach the log once the visitor reads again.
+    notes.wait_until_stuck("/chunks");
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "only the file that was there");
-    drop(stream);
+    let files = open();
+    assert!(files.iter().all(|size| *size > 0), "an empty file is still open on the full disk");
+    if notes.has("/chunks is done") {
+        assert_eq!(files.len(), 1);
+        drop(stream);
+    } else {
+        assert!(rest(stream) == body(LARGE));
+        assert!(server.logged(concat!(
+            "less than a tenth of the disk is free. Applications wait instead. ",
+            "Another folder: temporary-files FOLDER (GET example.org/chunks)"
+        )));
+    }
     let start = std::time::Instant::now();
-    while open() > 0 {
+    while !open().is_empty() {
         assert!(start.elapsed() < PATIENCE, "the file is still open");
         thread::sleep(Duration::from_millis(10));
     }

@@ -144,6 +144,8 @@ impl Queue {
         self.trouble.set(Some(error));
         here().unlimited();
         let _ = self.emptied.wait(|| (self.is_left.get() || self.in_file() == 0).then_some(())).await;
+        // No more writes after this failure. Release the file as soon as its last bytes have gone to the visitor.
+        self.spool.take();
         rest
     }
 
