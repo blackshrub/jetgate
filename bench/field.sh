@@ -65,7 +65,7 @@ one() { # script, name of the result, number of cores, round, options
   echo "clock: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq | sort | uniq -c | xargs) kHz"
   echo "timers: $(systemctl list-timers --no-legend | wc -l)"; echo "kernel work: $(cat /sys/devices/virtual/workqueue/cpumask)"
   echo "too hot, times: $(cat /sys/devices/system/cpu/cpu*/thermal_throttle/package_throttle_count | sort -n | tail -1)"; } > results/calm.txt
-rm -f results/failed.txt
+rm -f results/failed.txt results/overloaded.txt
 for ((round = ${FROM:-1}; round <= rounds; round++)); do
     for cores in "${order[@]}"; do
         begun=$SECONDS
@@ -92,7 +92,9 @@ for file in sorted(Path("results").glob("*/*.jsonl")):
     pending = set()
     for row in map(json.loads, file.read_text().splitlines()):
         if "failed" in row:
-            with Path("results/failed.txt").open("a") as log:
+            # A competitor that cannot carry a load, even with more time, is a result. Everything else has to be repaired.
+            kind = "overloaded" if row["failed"] != "jetgate" and "seconds" in row else "failed"
+            with Path(f"results/{kind}.txt").open("a") as log:
                 print(f"{file}: {row['failed']}, {row['case']}: {row['reason'].splitlines()[0]}", file=log)
             continue
         if "case" not in row:

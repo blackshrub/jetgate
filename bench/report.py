@@ -12,7 +12,7 @@ import argparse
 import json
 import math
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import median
 
@@ -46,6 +46,9 @@ def check_load(row, cores, field, available):
         requested = 32 * cores
     if not available:
         raise ValueError("check the CPU list for the load generator")
+    if field == "handshakes":
+        # As scenarios.py does it: every thread of the load has work, and all of them have the same number of connections.
+        requested = max(1, round(requested / available)) * available
     threads, connections = split(available, requested)
     if (row["threads"], row["connections"]) != (threads, connections):
         raise ValueError(f'{name} used {row["threads"]} threads and {row["connections"]} connections for {case}. '
@@ -204,7 +207,7 @@ FIELDS = {
 
 
 def field_round(path, cores, field, clock, topology, reserved):
-    """Check CPU placement and the clean sample that follows any interrupted attempts."""
+    """Check CPU placement and the clean sample that follows any interrupted attempts. Also returns the servers that gave no answer."""
     with path.open() as source:
         head = json.loads(next(source))
         cpus = head["cpus"]
@@ -215,11 +218,15 @@ def field_round(path, cores, field, clock, topology, reserved):
                 or not all(cpus[role] for role in roles) or reserved.intersection(physical)
                 or len(sockets["server"]) != 1 or sockets != head["sockets"]):
             raise ValueError("check the core count, socket and CPU assignments")
-        samples, pending = {}, set()
+        samples, pending, overloaded = {}, set(), set()
         for line in source:
             row = json.loads(line)
             if "failed" in row:
-                raise ValueError(f'{row["failed"]} failed on {row["case"]}. Review the run log.')
+                # A server that starts but cannot carry the load even with more time has a result too. Ours may not have this one.
+                if row["failed"] == OURS or "seconds" not in row:
+                    raise ValueError(f'{row["failed"]} failed on {row["case"]}. Review the run log.')
+                overloaded.add((row["case"], row["failed"]))
+                continue
             key = case, name = row["case"], row["server"]
             if name not in (FIREWALLS if field in ("with", "guardedcurve") else SERVERS) and name != OURS:
                 raise ValueError(f"unexpected server {name}")
@@ -235,7 +242,9 @@ def field_round(path, cores, field, clock, topology, reserved):
             counts = (row["requests"], row["connections"], row["threads"], row.get("streams", 1))
             if not all(type(n) is int and n > 0 for n in counts):
                 raise ValueError(f"invalid count for {key}")
-            check_load(row, cores, field, len(cpus["wrk"]))
+            # A new connection each time costs the client so much that it uses the second thread of its cores too.
+            loaders = {topology[c] for c in cpus["wrk"]}
+            check_load(row, cores, field, sum(place in loaders for place in topology.values()) if field == "handshakes" else len(cpus["wrk"]))
             metrics = [row[k] for k in ("requests_s", "p99_ms", "cpu_us", "pss_mb", "mhz")]
             if field in ("http2", "http3") or "p999_ms" in row:
                 metrics.append(row["p999_ms"])
@@ -257,11 +266,11 @@ def field_round(path, cores, field, clock, topology, reserved):
     proof = f"all {len(FIREWALLS) + 1} servers answered 403 to the 4 attacks"
     if field == "with" and proof not in path.with_suffix(".txt").read_text().splitlines():
         raise ValueError("missing firewall check")
-    return samples
+    return samples, overloaded
 
 
-def field_tables(cores, field, samples):
-    """Keep the actual load separate from the requested number of connections."""
+def field_tables(cores, field, samples, overloaded):
+    """Keep the actual load separate from the requested number of connections. `overloaded` counts the passes without an answer."""
     guarded = field in ("with", "guardedcurve")
     names = (FIREWALLS if guarded else SERVERS).keys() | {OURS}
     cases = {case for case, _ in samples}
@@ -296,6 +305,8 @@ def field_tables(cores, field, samples):
         load = f"Connections used {connections:,} · Load threads {threads}"
         if streams > 1:
             load += f" · {streams} streams per connection"
+        silent = {name: count for (which, name), count in overloaded.items() if which == case}
+        slow = sorted(name for name, rows in entries.items() if any("second_try_s" in r for r in rows))
         if field in ("curve", "guardedcurve"):
             case = f"Connections requested {int(case.split()[0]):,}"
         out.append(f"### {case} · {load}")
@@ -312,8 +323,13 @@ def field_tables(cores, field, samples):
             helper = max(max(r["wrk_busy"], r["application_busy"]) for r in rows)
             body.append([name, *(f"{x:,.3f}" for x in cells), f"{usage:.1%}", f"{helper:.1%}"])
         out.append(table([":Server", *metrics.values(), "Min server CPU", "Max helper CPU"], body))
-        if names - entries.keys():
-            out.append("No measurement at this load for " + ", ".join(sorted(names - entries.keys())) + ".")
+        if silent:
+            out.append("No usable answer in two attempts, the second four times as long: "
+                       + ", ".join(f"{name} (in {n} of {n + len(entries.get(name, []))} passes)" for name, n in sorted(silent.items())) + ".")
+        if slow:
+            out.append("Measured four times as long, after an attempt without a usable answer: " + ", ".join(slow) + ".")
+        if absent := sorted(names - entries.keys() - silent.keys()):
+            out.append("No measurement at this load for " + ", ".join(absent) + ".")
     return "\n\n".join(out)
 
 
@@ -368,14 +384,16 @@ def field_results(root):
                 paths = files[cores, field]
                 if len(paths) != passes:
                     raise ValueError(f"check the pass numbers for {field} on {cores} cores")
-                samples = defaultdict(list)
+                samples, overloaded, tested = defaultdict(list), Counter(), None
                 for _, path in sorted(paths.items()):
-                    current = field_round(path, cores, field, clock, topology, reserved)
-                    if samples and samples.keys() != current.keys():
+                    current, silent = field_round(path, cores, field, clock, topology, reserved)
+                    if tested not in (None, current.keys() | silent):
                         raise ValueError("the servers or cases differ between passes")
+                    tested = current.keys() | silent
+                    overloaded.update(silent)
                     for key, row in current.items():
                         samples[key].append(row)
-                result.append(field_tables(cores, field, samples))
+                result.append(field_tables(cores, field, samples, overloaded))
         return "\n\n".join(result)
     except (OSError, KeyError, TypeError, ValueError, StopIteration, OverflowError) as error:
         raise SystemExit(f"Check the field results in {path}. {error}") from error

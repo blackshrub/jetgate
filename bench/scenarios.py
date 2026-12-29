@@ -32,7 +32,6 @@ from common import (
     application,
     beside,
     certificate,
-    compare,
     content,
     isolate,
     ours,
@@ -42,6 +41,7 @@ from common import (
     setup,
     split,
     status,
+    tried,
     wrk,
 )
 from servers import CACHES, QUIC, SERVERS, program
@@ -184,18 +184,7 @@ def main():
                 for title, load, connections, more, path, size in cases:
                     OPENED.clear()
                     what = {"more": more} if more is not None else {}
-                    try:
-                        compare(
-                            title,
-                            {PORT: name},
-                            pids,
-                            functools.partial(load, seconds=seconds, connections=connections, path=path, size=size, **what),
-                            rounds=1,
-                            cores=server,
-                        )
-                    except SystemExit as reason:
-                        print(f"{name} fails with {title}: {reason}", flush=True)
-                        save_samples([{"case": title, "failed": name, "reason": str(reason)}])
+                    tried(title, name, PORT, pids, functools.partial(load, connections=connections, path=path, size=size, **what), seconds, server)
         except SystemExit as reason:
             print(f"{name} fails: {reason}", flush=True)
             save_samples([{"case": scene, "failed": name, "reason": str(reason)}])

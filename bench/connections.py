@@ -20,7 +20,6 @@ from common import (
     SAME,
     SECONDS,
     application,
-    compare,
     content,
     different,
     isolate,
@@ -28,8 +27,8 @@ from common import (
     parts,
     rules,
     running,
-    save_samples,
     setup,
+    tried,
     wrk,
 )
 from servers import FIREWALLS, SERVERS, program
@@ -95,19 +94,8 @@ def main():
             with running(commands, {PORT: name}) as pids:
                 for connections in (n for n in steps if n <= most):
                     title = f"{connections} connections"
-                    load = functools.partial(
-                        wrk,
-                        load_cores,
-                        seconds=SECONDS or 5,
-                        connections=connections,
-                        more=more,
-                        path="/1k",
-                    )
-                    try:
-                        compare(title, {PORT: name}, pids, load, rounds=1, cores=server)
-                    except SystemExit as reason:
-                        print(f"{name} fails with {title}: {reason}", flush=True)
-                        save_samples([{"case": title, "failed": name, "reason": str(reason)}])
+                    load = functools.partial(wrk, load_cores, connections=connections, more=more, path="/1k")
+                    tried(title, name, PORT, pids, load, SECONDS or 5, server)
 
 
 main()

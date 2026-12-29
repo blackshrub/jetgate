@@ -1,5 +1,6 @@
 """What the benchmarks share: a network of their own, starting servers, loading them, and reading what they cost."""
 import contextlib
+import functools
 import json
 import math
 import os
@@ -471,6 +472,25 @@ def watched(pids, cores=(), clocks=None):
     finally:
         done.set()
         watcher.join()
+
+
+def tried(title, name, port, pids, load, seconds, cores):
+    """compare() for a server that runs alone. Without a usable answer it gets a second chance, with four times the time.
+
+    If that fails too, the samples say so. A server that has more to do than it can may need longer than others for its first answers.
+    """
+    for given in (seconds, 4 * seconds):
+        if given > seconds:
+            OPENED["second_try_s"] = given
+            time.sleep(3)
+        try:
+            return compare(title, {port: name}, pids, functools.partial(load, seconds=given), rounds=1, cores=cores)
+        except SystemExit as reason:
+            print(f"{name} fails with {title} in {given} seconds: {reason}", flush=True)
+            why = str(reason)
+        finally:
+            OPENED.pop("second_try_s", None)
+    save_samples([{"case": title, "failed": name, "seconds": [seconds, 4 * seconds], "reason": why}])
 
 
 def compare(title, names, pids, load, rounds, notes=None, cores=()):
