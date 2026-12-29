@@ -11,6 +11,8 @@ mod certificates;
 mod clock;
 mod commands;
 mod control;
+#[cfg(any(test, target_env = "musl"))]
+mod copies;
 mod datagram;
 mod depot;
 mod doors;

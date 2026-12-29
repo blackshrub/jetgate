@@ -14,6 +14,9 @@ program in pieces of 64 KB, so a server that only forwards then keeps less of it
 does, and Rust uses it on x86_64. With another one everything works as before, just without this order.
 
 It takes as long as two builds, and leaves the program in FOLDER, which is target/learned if you name none.
+
+CARGO_BUILD_TARGET=x86_64-unknown-linux-musl builds the program that brings its own C library and runs on every Linux. That needs a C
+compiler for it, which CC_x86_64_unknown_linux_musl names.
 """
 
 import hashlib
@@ -36,6 +39,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SECURE, PLAIN, FILES, APPLICATION, FORWARD = 8443, 8080, 8081, 8082, 8083
 SECONDS = 30
+# What the program is built for, if it is not this machine. Cargo reads the same variable, and gives the results a folder of that name.
+KIND = os.environ.get("CARGO_BUILD_TARGET", "")
 # So long, and with so many connections, answers are only forwarded: in each of these ways, and what they need lies in this order.
 FORWARDING, CONNECTIONS = 5, 64
 OLD = {"JETGATE_WITHOUT_IO_URING": "1"}
@@ -128,7 +133,7 @@ def build(target, flags):
     before = os.environ.get("RUSTFLAGS", "")
     more = {"RUSTFLAGS": f"{before} {flags}".strip(), "CARGO_TARGET_DIR": str(target)}
     do("cargo", "build", "--release", "-p", "jetgate", cwd=ROOT, env={**os.environ, **more})
-    return target / "release/jetgate"
+    return target / KIND / "release/jetgate"
 
 
 def used(tool, counts):
@@ -151,7 +156,8 @@ def sorting(folder, names):
     order.write_text(lines)
     flags = f"-Clink-arg=-Wl,--symbol-ordering-file={order} -Clink-arg=-Wl,--no-warn-symbol-ordering"
     (folder / "try.rs").write_text("fn main() {}\n")
-    trial = ["rustc", *shlex.split(os.environ.get("RUSTFLAGS", "")), *flags.split(), "-o", folder / "try", folder / "try.rs"]
+    kind = ["--target", KIND] if KIND else []
+    trial = ["rustc", *kind, *shlex.split(os.environ.get("RUSTFLAGS", "")), *flags.split(), "-o", folder / "try", folder / "try.rs"]
     if subprocess.run(trial, cwd=ROOT, capture_output=True).returncode == 0:
         return flags
     print("The linker of this machine cannot put functions in an order, so the program is built without one.")
@@ -292,7 +298,7 @@ def main():
     # In a network of its own no packet filter of this machine has to look at all these connections. Some systems keep that for root.
     ways = (["unshare", "--net"], ["unshare", "--user", "--map-current-user", "--keep-caps", "--net"], [])
     alone = next(way for way in ways if subprocess.run([*way, "true"], capture_output=True).returncode == 0)
-    do(*alone, sys.executable, __file__, "--visit", server, folder / "compare/release/compare", counts)
+    do(*alone, sys.executable, __file__, "--visit", server, folder / "compare" / KIND / "release/compare", counts)
     files = [file for file in counts.iterdir() if file.stat().st_size]
     if not files:
         sys.exit("The run has left no counts, so there is nothing to learn from.")

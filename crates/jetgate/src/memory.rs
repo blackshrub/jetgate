@@ -20,6 +20,8 @@ static AWAKE: AtomicUsize = AtomicUsize::new(0);
 
 /// Sets the limits. It has to come before there are other threads.
 pub fn begin() {
+    #[cfg(target_env = "musl")]
+    crate::copies::begin();
     #[cfg(target_env = "gnu")]
     // SAFETY: this only sets two numbers.
     unsafe {

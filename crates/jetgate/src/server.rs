@@ -439,6 +439,12 @@ impl Worker {
         let own = clients(self.number);
         let place = if own == 0 {
             self.number
+        } else if own == 1 {
+            // Give idle workers a first client before taking a second. Limit the search on large machines.
+            (1..loads.len().min(33))
+                .map(|n| (self.number + n) % loads.len())
+                .find(|&n| clients(n) == 0 && loads[n].ring.load(Relaxed) >= 0)
+                .unwrap_or(self.number)
         } else {
             // Looking at a few of the others is nearly as good as looking at all of them, and costs less.
             let others = (0..4.min(loads.len() - 1)).map(|n| (self.number + 1 + (own + n) % (loads.len() - 1)) % loads.len());
