@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Draws the pictures of README.md: each one wide and once more for phones.
 
-The numbers come from site/src/numbers.json (written by report.py), results/sites.json and results/changes.json (written by changes.py). The pictures move with CSS and SMIL, which also
-runs where a page shows an SVG as an image. A reader whose system asks for less motion sees them at rest. Every loop begins at its last
+The numbers come from site/src/numbers.json (written by report.py) and results/changes.json (written by changes.py). The pictures move
+with CSS and SMIL, which also runs where a page shows an SVG as an image. A reader whose system asks for less motion sees them at rest. Every loop begins at its last
 step, so a program that shows only the first moment shows the result.
 """
 
@@ -339,41 +339,6 @@ def speed(w, servers):
 
 
 # ---------------------------------------------------------------------------------------------------------------------------------------
-# HTTP/3 timings by hostname. Show values above the plot range below the legend.
-
-
-def sites(w, pairs):
-    wide = w == WIDE
-    left, right, top, bottom = (64, 960, 96, 392) if wide else (52, 460, 92, 420)
-    low, high = 36, 100
-    shown = sorted((pair for pair in pairs if max(pair) < high), key=lambda pair: (pair[0], pair[1]))
-
-    def y(ms):
-        return bottom - (ms - low) / (high - low) * (bottom - top)
-
-    out = text(left - 40 if wide else 24, 40, "Response time on an open connection", 21, "b") + text(left - 40 if wide else 24, 64, f"HTTP/3 median in ms for {len(pairs)} hostnames", 16 if wide else 17, "q")
-    for ms in (60, 80, 100):
-        out += f'<path d="M{left} {y(ms):.1f}H{right}" stroke="{LINE}"/>' + text(left - 40 if wide else 12, y(ms) + 6, ms, 16, "q")
-    out += f'<rect x="{left}" y="{y(40):.1f}" width="{right - left}" height="{bottom - y(40):.1f}" fill="#1c2027"/>' + text(right - 10, bottom - 4 if wide else bottom + 24, "40 ms round trip for both", 15 if wide else 17, "q", True)
-    step = (right - left - 12) / len(shown)
-    style = ".d{animation:d 7s cubic-bezier(.3,0,.1,1) -4.4s infinite}@keyframes d{0%,14%{transform:translateY(var(--y))}34%,94%{transform:none}100%{transform:translateY(var(--y))}}@media(prefers-reduced-motion:reduce){.d{animation:none!important}}"
-    for i, (before, after) in enumerate(shown):
-        x = left + 9 + i * step
-        out += f'<path d="M{x:.1f} {y(before):.1f}V{y(after):.1f}" stroke="#7b838f" stroke-width="1.500"/><circle cx="{x:.1f}" cy="{y(before):.1f}" r="{3.4 if wide else 2.2}" fill="#a8afba"/>'
-        out += f'<circle cx="{x:.1f}" cy="{y(after):.1f}" r="{3.8 if wide else 2.5}" fill="{YELLOW}" class="d" style="--y:{y(before) - y(after):.1f}px"/>'
-    y0 = bottom + (36 if wide else 62)
-    out += f'<circle cx="{left}" cy="{y0 - 6}" r="5" fill="#a8afba"/>' + text(left + 14, y0, "Previous web servers", 17) + f'<circle cx="{left + (206 if wide else 206)}" cy="{y0 - 6}" r="5" fill="{YELLOW}"/>' + text(left + 220, y0, "jetgate", 17)
-    above = [f"{a:.1f} → {b:.1f}" for a, b in pairs if max(a, b) >= high]
-    for i in range(0, len(above), 2):
-        y0 += 30
-        out += text(left, y0, f"Above {high} ms", 16, "q")
-        for j, result in enumerate(above[i:i + 2]):
-            out += text(left + 126 + j * 142, y0, result, 16)
-    title = f"HTTP/3 response times before and after migration. {len(shown)} hostnames in the plot and {len(above)} above the scale."
-    return card(w, y0 + 26, title, out, style)
-
-
-# ---------------------------------------------------------------------------------------------------------------------------------------
 # One minute under load, recorded by changes.py. Every process that took over from the one before it has its own piece of the band.
 
 
@@ -448,7 +413,6 @@ def terminal(w):
 
 def main():
     servers = json.loads((ROOT / "site/src/numbers.json").read_text())
-    pairs = json.loads((ROOT / "bench/results/sites.json").read_text())
     run = json.loads((ROOT / "bench/results/changes.json").read_text())
     for w, end in ((WIDE, ""), (PHONE, "-phone")):
         pictures = {
@@ -456,7 +420,6 @@ def main():
             "tier": tier(w),
             "inspection": inspection(w),
             "speed": speed(w, servers),
-            "sites": sites(w, pairs),
             "upgrades": upgrades(w, run),
             "check": terminal(w),
         }

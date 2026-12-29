@@ -27,18 +27,6 @@ We fixed signal forwarding, added a [regression test](../crates/jetgate/tests/li
 These tests cover planned changes and controlled application failures on unencrypted HTTP/1.1 connections.
 They give no uptime guarantee for a forced process termination, a host outage or a public network.
 
-### Production deployment
-
-On 27 December 2026, we moved 87 hostnames, including aliases and redirects, to jetgate on one production server.
-External checks of 322 URLs over HTTP/1.1 and HTTP/2 matched the prior status code, negotiated protocol and certificate verification result
-in all 644 comparisons. This deployment used an earlier build. Those checks covered response metadata only.
-
-For the [speed comparison](../bench/results/next-page.csv), we alternated servers over 12 rounds on a simulated 20 Mbit/s link with a 40 ms round trip.
-The table groups subsequent requests by hostname and protocol. It includes 11,568 pairs with matching status codes and excludes HTTP 429.
-For each group, the [tool](../bench/compare/src/main.rs) counts the times jetgate finished first (`w`) in `n` pairs.
-It scores each group using `(2w − n) / √n`. A score of 3 or higher means faster. A score of −3 or lower means slower. We report all other results as inconclusive.
-Repeated requests can share a connection. This threshold describes the observed sample.
-
 ## Configuration reloads
 
 On 29 December 2026, jetgate completed 300 configuration reloads across five runs with six clients per run.

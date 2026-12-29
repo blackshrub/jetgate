@@ -16,8 +16,7 @@ servers in our benchmark, with the firewall off and with it on, and its open sou
 In 1,000 simulated application failures, all 4,000 requests returned the expected response.
 [How we tested](docs/security-testing.md#reliability-under-load) · [Run log](bench/results/reliability.txt) · [Repeat the tests](docs/security-testing.md#reproduce-the-reliability-tests)
 
-jetgate serves 87 hostnames on one production server. Version 1.0.0 is in preparation.
-We ran the tests internally. There has been no [independent security audit](#project-status).
+Version 1.0.0 is in preparation. We ran the tests internally. There has been no [independent security audit](#project-status).
 
 ## Fourteen technologies, ten of them active from the first start
 
@@ -96,22 +95,6 @@ the [exceptions are listed](docs/firewall.md). The requests above and their resu
 A new version takes over the connections and the cache while requests run. If it fails within its first ten seconds, the previous version is back by
 itself. The clients of this test set the pace, so the height of the band is no measure of speed. The test is
 [`bench/changes.py`](bench/changes.py).
-
-## Median HTTP/3 response time fell from 53.7 to 44.5 ms across 87 hostnames
-
-<p>
-<picture>
-  <source media="(max-width: 600px)" srcset="docs/pictures/sites-phone.svg">
-  <img src="docs/pictures/sites.svg" width="100%" alt="HTTP/3 response times for 87 hostnames. Rounded to tenths of a millisecond, 74 medians fell, four were unchanged and nine rose.">
-</picture>
-</p>
-
-On 27 December 2026 we compared jetgate and the previous servers (H2O in front of Angie) on 322 URLs on one production server.
-The [HTTP/3 chart](bench/results/sites.json) shows the median time to receive a full response on an existing connection.
-Both servers used a simulated 20 Mbit/s link with a 40 ms round trip.
-
-Of [261 comparisons](bench/results/next-page.csv) across HTTP/1.1, HTTP/2 and HTTP/3, 192 met the
-[comparison threshold](docs/security-testing.md#production-deployment) for faster responses with jetgate. The other 69 were inconclusive.
 
 ## What the open source core includes
 
