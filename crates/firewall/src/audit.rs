@@ -107,6 +107,8 @@ pub struct Audit {
     pub relevant: Option<Pattern>,
     pub kind: Kind,
     pub is_json: bool,
+    /// Prepended to each field, header and section in the native format.
+    pub prefix: String,
     /// `SecAuditLog` and `SecAuditLog2`, as the rule file has them.
     pub file: Option<String>,
     pub second: Option<String>,
@@ -143,6 +145,7 @@ impl Default for Audit {
             relevant: None,
             kind: Kind::Serial,
             is_json: false,
+            prefix: String::new(),
             file: None,
             second: None,
             folder: None,
@@ -234,11 +237,16 @@ pub fn index(t: &Inspection, about: &About, p: &Program, file: &str, record: &[u
 
 fn native(p: &Program, t: &Inspection, about: &About, body: &[u8], out: &mut Vec<u8>) {
     let answer = &t.received[..];
+    let prefix = p.settings.audit.prefix.as_bytes();
     for part in Parts::LETTERS.iter().copied().filter(|l| t.parts.has(*l)) {
         if part == b'C' && body.is_empty() || part == b'E' && answer.is_empty() {
             continue;
         }
+        out.extend_from_slice(prefix);
         _ = writeln!(out, "---{}---{}--", about.id, char::from(part));
+        if matches!(part, b'A' | b'B' | b'C' | b'E' | b'F') {
+            out.extend_from_slice(prefix);
+        }
         match part {
             b'A' => {
                 let [_, day, month, time, year] = about.moment();
@@ -250,7 +258,7 @@ fn native(p: &Program, t: &Inspection, about: &About, body: &[u8], out: &mut Vec
             b'B' => {
                 out.extend_from_slice(&[about.method(), about.target, about.protocol].join(&b' '));
                 out.push(b'\n');
-                lines(about.headers, out);
+                lines(about.headers, prefix, out);
             }
             b'C' => {
                 out.extend_from_slice(body);
@@ -263,23 +271,31 @@ fn native(p: &Program, t: &Inspection, about: &About, body: &[u8], out: &mut Vec
             b'F' => {
                 out.extend_from_slice(about.protocol);
                 _ = writeln!(out, " {}", about.status);
-                lines(about.answer_headers, out);
+                lines(about.answer_headers, prefix, out);
             }
             b'H' => {
-                t.audited(p).for_each(|e| finding_line(p, t, about, e, out));
+                for e in t.audited(p) {
+                    out.extend_from_slice(prefix);
+                    finding_line(p, t, about, e, out);
+                }
                 if let Some(reason) = t.refused() {
+                    out.extend_from_slice(prefix);
                     _ = writeln!(out, "ModSecurity: Access denied with code {}. {reason}", about.status);
                 }
             }
             // ModSecurity 3 has nothing to say in the others either.
             _ => {}
         }
+        if part != b'Z' {
+            out.extend_from_slice(prefix);
+        }
         out.push(b'\n');
     }
 }
 
-fn lines(headers: &[(&[u8], &[u8])], out: &mut Vec<u8>) {
+fn lines(headers: &[(&[u8], &[u8])], prefix: &[u8], out: &mut Vec<u8>) {
     for (name, value) in headers {
+        out.extend_from_slice(prefix);
         out.extend_from_slice(&[*name, *value].join(&b": "[..]));
         out.push(b'\n');
     }

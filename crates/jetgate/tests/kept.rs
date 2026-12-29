@@ -5,7 +5,11 @@ use common::{origin::*, *};
 use std::{
     fs,
     io::Write,
-    os::unix::fs::PermissionsExt,
+    mem::MaybeUninit,
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, PermissionsExt},
+    },
     path::PathBuf,
     sync::{
         Arc,
@@ -38,11 +42,52 @@ fn seen(server: &Server, target: &str) -> (String, String) {
     (how.to_owned(), body.split(' ').next().unwrap().to_owned())
 }
 
-fn kept(server: &Server) -> PathBuf {
-    let mut all = fs::read_dir(server.folder.join("state/cache")).unwrap().map(|entry| entry.unwrap().path());
-    let file = all.next().unwrap();
-    assert!(all.next().is_none());
-    file
+/// A restart writes the cache only if a tenth of the volume can stay free.
+/// Keep its small snapshot away from the build files, even when the build disk fills up.
+struct State(PathBuf);
+
+impl State {
+    fn new() -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("jetgate-kept-{}-{}", std::process::id(), COUNT.fetch_add(1, SeqCst));
+        for root in ["/dev/shm", env!("CARGO_TARGET_TMPDIR")] {
+            let path = PathBuf::from(root).join(&name);
+            if fs::DirBuilder::new().mode(0o700).create(&path).is_err() {
+                continue;
+            }
+            let state = Self(path);
+            let dir = fs::File::open(&state.0).unwrap();
+            let mut about = MaybeUninit::<libc::statvfs>::uninit();
+            // SAFETY: the directory stays open and the kernel initializes the result on success.
+            let space = unsafe {
+                if libc::fstatvfs(dir.as_raw_fd(), about.as_mut_ptr()) != 0 {
+                    continue;
+                }
+                about.assume_init()
+            };
+            if space.f_bavail.saturating_sub(space.f_blocks / 10) * space.f_frsize >= 4 << 20 {
+                return state;
+            }
+        }
+        panic!("Free 4 MiB beyond the 10% reserve on the build volume or in /dev/shm for the cache restart test.");
+    }
+
+    fn launch(&self, origin: &Origin) -> Server {
+        Server::launch(&site(origin, ""), &[], &[("JETGATE_STATE", self.0.to_str().unwrap())])
+    }
+
+    fn kept(&self) -> PathBuf {
+        let mut all = fs::read_dir(self.0.join("cache")).unwrap().map(|entry| entry.unwrap().path());
+        let file = all.next().unwrap();
+        assert!(all.next().is_none());
+        file
+    }
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn hit(number: &str) -> (String, String) {
@@ -76,8 +121,9 @@ fn the_next_server_has_the_pages_of_the_one_before() {
 #[test]
 fn the_cache_stays_through_a_restart() {
     let origin = application(20_000);
-    let mut server = Server::with(&site(&origin, ""), &[]);
-    let file = kept(&server);
+    let state = State::new();
+    let mut server = state.launch(&origin);
+    let file = state.kept();
     assert_eq!((fs::metadata(&file).unwrap().len(), fs::metadata(&file).unwrap().permissions().mode() & 0o777), (0, 0o600));
     for number in 0..40 {
         ask(&server, &format!("/{number}"), "");
@@ -148,7 +194,8 @@ fn a_page_that_is_taken_out_does_not_come_back() {
 #[test]
 fn the_server_before_still_has_its_pages_if_the_next_one_falls_over() {
     let origin = application(1000);
-    let mut server = Server::with(&site(&origin, ""), &[]);
+    let state = State::new();
+    let mut server = state.launch(&origin);
     for number in 0..20 {
         ask(&server, &format!("/{number}"), "");
     }

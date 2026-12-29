@@ -598,6 +598,13 @@ impl Reader {
                     }
                     "secauditlog" => s.audit.file = Some(arg(0)?.to_owned()),
                     "secauditlog2" => s.audit.second = Some(arg(0)?.to_owned()),
+                    "secauditlogprefix" => {
+                        let prefix = arg(0)?;
+                        if prefix.len() > 128 || prefix.chars().any(char::is_control) {
+                            return Err("Use a SecAuditLogPrefix of up to 128 bytes without control characters".into());
+                        }
+                        s.audit.prefix = prefix.to_owned();
+                    }
                     "secauditlogstoragedir" => s.audit.folder = Some(arg(0)?.to_owned()),
                     "secauditlogfilemode" => s.audit.file_mode = permissions(arg(0)?)?.unwrap_or(Audit::default().file_mode),
                     "secauditlogdirmode" => s.audit.folder_mode = permissions(arg(0)?)?.unwrap_or(Audit::default().folder_mode),
@@ -620,8 +627,7 @@ impl Reader {
                     | "secserversignature"
                     | "secsensorid"
                     | "secdebuglog"
-                    | "secdebugloglevel"
-                    | "secauditlogprefix" => {
+                    | "secdebugloglevel" => {
                         self.notes.push(format!("{}: the server decides this, not the rules", d.name));
                     }
                     _ => return Err(format!("{} is not supported", d.name)),

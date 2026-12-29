@@ -7,6 +7,20 @@ In a separate run with the default firewall, the server answered a request with 
 At all 20 samples, 250 reloads apart, the process had five threads and 16 open file descriptors.
 Anonymous resident memory ranged from 13,668 to 13,696 KiB. These reload measurements used revision `18ca4d0`.
 
+### Static Linux build
+
+The x86-64 static build completed 10,000 more reloads with the default firewall and two workers.
+After each change, a new HTTP connection had to return status 200, the application body and the exact revision header.
+The [reload test](../bench/reloads.py) sampled the server every 250 changes. These measurements used the quick build profile.
+
+| I/O | Verified changes | Anonymous resident memory | Threads | Open descriptors |
+| --- | ---: | ---: | ---: | ---: |
+| io_uring | 5,000 | 20,172–20,536 KiB | 5 | 16–17 |
+| epoll | 5,000 | 20,416–20,776 KiB | 5 | 18–19 |
+
+During five separate upgrades, the previous process went from 159–162 MiB to 9–54 MiB of anonymous resident memory
+while finishing a request. The [cache test](../crates/jetgate/tests/kept.rs) verifies that the new process receives the last page too.
+
 These are internal regression tests on Linux. Server tests used local applications in isolated networks.
 The results cover the cases below. They do not establish long-term availability or replace an independent security audit.
 
@@ -31,7 +45,7 @@ The checks cover configuration loading, HTTP status, 29 operator results and cap
 | Invalid configurations | All 45 expected parser errors were rejected. |
 | Incomplete rule chains | 23 cases were rejected. The runner then removes the unfinished last rule, which the reference engine leaves inactive. |
 | Other syntax corrections | The parser rejected seven unclosed quotes and one malformed pattern. The runner also checks the corrected rules in memory. |
-| Differences from the reference | 25 HTTP statuses and five audit records differ. The runner lists the cases and reasons. |
+| Differences from the reference | 25 HTTP statuses and four JSON records differ. The runner checks the jetgate product name in one record and the matching rule with an empty offset field in three. |
 
 The [firewall reference](firewall.md#conformance-tests) covers the operator, transformation and detection tests.
 Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an existing rule file.
@@ -41,6 +55,7 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 | Scenario | Observed result |
 | --- | --- |
 | Static x86-64 executable in an isolated root without system libraries | An unprivileged process served a file with the default firewall. A reload changed the response header and preserved the file contents, with both io_uring and epoll. |
+| HTTP/1.1 on a local link with 8 ms delay and 2% simulated packet loss | All 100 requests returned 200 without an HTTP retry. Each file, revision header and access log count matched across eight reloads. Half the requests used io_uring and half used epoll. |
 | A conditional response requires a login | HTTP/1.1, HTTP/2 and HTTP/3 returned 401 without credentials and 204 with valid credentials. |
 | One request per hour with no burst | The first authenticated request counted toward the limit. The second returned 429 with either the client address or the account as the key. |
 | A restricted path has a custom error page | The page kept status 403. An explicit `as page` used the page's own status. |
@@ -54,6 +69,12 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 | A local certificate authority issued test certificates | All 14 Pebble tests passed, including renewal, adoption of existing certificates and restart. |
 
 ## Repeat the checks
+
+To repeat the static tests with a Linux binary, run the following as a user who can create a network namespace.
+
+```sh
+unshare --net sh -c 'ip link set lo up && python3 bench/reloads.py ./jetgate 5000'
+```
 
 Use an isolated Linux test machine. Set the four [firewall test paths](firewall.md#running-the-tests) first.
 Without the checkouts, tests that need them can return without running the cases. Check the printed totals.

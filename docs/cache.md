@@ -168,7 +168,7 @@ middle of a film does not wait for its first half. Smaller responses are stored 
 
 ## Upgrades and restarts
 
-The cache remains filled when the server is replaced or started again. Applications do not have to generate its pages a second time.
+During an upgrade, jetgate transfers cached pages to the new process. At a full stop, it saves as many pages as the time and space limits allow.
 
 | Event | What happens to the cache |
 | --- | --- |
@@ -179,7 +179,8 @@ The cache remains filled when the server is replaced or started again. Applicati
 - The pages requested most recently are transferred first. Each page keeps its time to live.
 - A page that is removed during the change does not return.
 - The file is in the folder `/var/lib/jetgate/cache`. Only the user who starts the server can read it, and it is deleted as soon as the next
-  server has opened it. The server writes for at most three seconds and uses at most half of the free space.
+  server has opened it. The server allows three seconds for pages. It reserves 10% of the disk for other files and budgets half
+  of the remaining free space for pages. If the next page does not fit, the log names the file and asks you to free disk space.
 - `jetgate purge '*'` before the stop empties the cache, so that nothing is written.
 
 ## Directive reference

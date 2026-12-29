@@ -209,8 +209,10 @@ Secrets are not written, neither to this file nor to the journal:
   that contains the name of a secret is left out.
 - Only the owner of the file and its group can read it. After a rotation, `jetgate reopen` continues in a new file with the same permissions.
 
-Rule files for ModSecurity can be used unchanged: `SecAuditLog`, `SecAuditEngine`, `SecAuditLogParts`, `SecAuditLogFormat` and
-`SecAuditLogRelevantStatus` have the same effect as there. With `SecAuditLogType Concurrent`, each record is written to a file of its own below
+Rule files can set `SecAuditLog`, `SecAuditEngine`, `SecAuditLogParts`, `SecAuditLogFormat` and `SecAuditLogRelevantStatus`.
+In the native format, `SecAuditLogPrefix` adds a label to section markers, headers, bodies and messages.
+The label can contain up to 128 bytes without control characters. JSON records do not use the label.
+With `SecAuditLogType Concurrent`, each record is written to a file of its own below
 `SecAuditLogStorageDir`. The user that runs the workers must be allowed to write to this folder, and `jetgate check` reports if this is not
 the case. A `rules log` line takes precedence over `SecAuditLog`.
 
@@ -245,7 +247,7 @@ identical.
   Two upstream tests simulate a fault inside a different detector and are excluded.
 - **ModSecurity 3.0.19.** The [regression tests](../crates/firewall/tests/modsecurity.rs) cover all 1,736 cases, including the 365
   that previously required missing functions. See the [test report](security-testing.md#firewall) for parser checks, adjustments to
-  invalid inputs and the 30 expected differences in HTTP status or audit records.
+  invalid inputs and the 29 expected differences in HTTP status or audit records.
 - **SQL and script injection:** the detectors use the method and the tables of [libinjection](https://github.com/libinjection/libinjection),
   which ModSecurity also uses, in an implementation of our own. The results for 167,656 sample texts from version 4.0.3 fall within
   the [error limits for each category](../crates/firewall/tests/injection.rs).

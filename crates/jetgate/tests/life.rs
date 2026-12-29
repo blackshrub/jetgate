@@ -6,7 +6,10 @@ use std::{
     fs,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
     net::{SocketAddr, TcpStream},
-    os::unix::net::UnixDatagram,
+    os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr as Local, UnixDatagram},
+    },
     process::Command,
     ptr,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
@@ -761,23 +764,22 @@ fn a_new_version_that_does_not_work_harms_nobody() {
 
 /// Where a server tells systemd how it is.
 struct Notes {
-    folder: std::path::PathBuf,
+    name: String,
     ear: UnixDatagram,
 }
 
 impl Notes {
     fn new() -> Self {
         static COUNT: AtomicUsize = AtomicUsize::new(0);
-        let name = format!("notify-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
-        let folder = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
-        fs::create_dir_all(&folder).unwrap();
-        let ear = UnixDatagram::bind(folder.join("notify.sock")).unwrap();
+        // A cross-build directory alone can exceed the Unix socket path limit.
+        let name = format!("jetgate-notify-{}-{}", std::process::id(), COUNT.fetch_add(1, Relaxed));
+        let ear = UnixDatagram::bind_addr(&Local::from_abstract_name(&name).unwrap()).unwrap();
         ear.set_read_timeout(Some(PATIENCE)).unwrap();
-        Self { folder, ear }
+        Self { name, ear }
     }
 
     fn place(&self) -> String {
-        self.folder.join("notify.sock").display().to_string()
+        format!("@{}", self.name)
     }
 
     fn next(&self) -> String {
@@ -794,12 +796,6 @@ impl Notes {
                 return next;
             }
         }
-    }
-}
-
-impl Drop for Notes {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.folder);
     }
 }
 

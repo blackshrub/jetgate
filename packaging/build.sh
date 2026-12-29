@@ -62,6 +62,7 @@ case ${1:-} in
         cp "$out/programs/$cpu-${one%:*}/jetgate" LICENSE README.md CHANGELOG.md packaging/files/jetgate.service "$out/$name/"
         cp crates/firewall/src/injection/LICENSE "$out/$name/LICENSE.libinjection"
         cp crates/firewall/crs/LICENSE "$out/$name/LICENSE.coreruleset"
+        cp packaging/files/LICENSE.dependencies "$out/$name/"
         tar -C "$out" --owner=0 --group=0 --sort=name --mtime="@$(git log -1 --format=%ct)" -czf "$out/files/$name.tar.gz" "$name"
         rm -rf "${out:?}/$name"
       done

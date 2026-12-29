@@ -142,7 +142,6 @@ const DEVIATIONS: &[(&[&str], u16, &str)] = &[
 /// Records of the audit log that differ on purpose: the tests and why.
 const OTHER_RECORDS: &[(&[&str], &str)] = &[
     (&["auditlog-producer 1"], "the program is jetgate"),
-    (&["auditlog 10"], "SecAuditLogPrefix has no effect"),
     (
         &["operator-rxGlobal 10", "operator-validate-byte-range 2", "operator-validate-byte-range 3"],
         "a record does not say where in a value the match is",
@@ -273,6 +272,19 @@ fn regression_tests() {
             }
             if OTHER_RECORDS.iter().any(|d| d.0.contains(&&id[..])) {
                 deviating += 1;
+                // Check the fields we publish even when an upstream pattern cannot match them.
+                let json: Value = serde_json::from_slice(&record).unwrap_or_else(|e| panic!("{id}: {e}"));
+                let transaction = &json["transaction"];
+                if name == "auditlog-producer" {
+                    let product = concat!("jetgate v", env!("CARGO_PKG_VERSION"));
+                    assert_eq!(transaction["producer"]["modsecurity"], product, "{id}");
+                    assert_eq!(transaction["producer"]["connector"], product, "{id}");
+                } else {
+                    let details = &transaction["messages"][0]["details"];
+                    assert_eq!(details["ruleId"], "1", "{id}");
+                    assert_eq!(details["reference"], "", "{id}");
+                    assert!(details["match"].as_str().is_some_and(|s| !s.is_empty()), "{id}");
+                }
             } else if let Some(pattern) = t["expected"]["audit_log"].as_str().filter(|p| !p.is_empty())
                 && !fits(pattern, &record)
             {
@@ -286,6 +298,7 @@ fn regression_tests() {
     if only.is_empty() {
         assert_eq!(strict, UNCLOSED.len() + 1);
         assert_eq!(incomplete, 23, "check the unfinished rule chains");
+        assert_eq!(rejected, 45, "check the expected parser errors");
         assert!(ran >= 1736, "incomplete ModSecurity 3.0.19 fixtures");
         assert!(checks >= 29, "missing operator checks");
     }

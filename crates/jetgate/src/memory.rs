@@ -72,4 +72,14 @@ pub fn trim() {
     unsafe {
         libc::malloc_trim(0)
     };
+    #[cfg(target_env = "musl")]
+    // SAFETY: collects unused pages of the calling thread's heap. Takes no application pointers.
+    unsafe {
+        libmimalloc_sys::mi_collect(true)
+    };
 }
+
+// A static build cannot trim the system heap. Reuse freed pages across configuration reloads.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;

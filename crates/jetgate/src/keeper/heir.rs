@@ -189,7 +189,7 @@ impl Keeper {
             }
             // If it is not sent what it asks for, it hears that nothing comes.
             ("pages", Stage::Starting) if rest == pages::FORMAT => {
-                self.moving = message.sockets.into_iter().next().and_then(|way| Moving::begin(&self.live, way));
+                self.moving = message.sockets.into_iter().next().and_then(|way| Moving::begin(&self.live, way, self.shared));
             }
             ("ready", Stage::Starting) => {
                 self.hand_over(&rest.split(' ').collect::<Vec<_>>());

@@ -40,3 +40,7 @@ zstd-safe = { version = "8", default-features = false, features = ["std"] }
 [lints.rust]
 # bench/learn.py builds with it.
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(learning)"] }
+
+[target.'cfg(target_env = "musl")'.dependencies]
+libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
+mimalloc = { version = "0.1.52", default-features = false, features = ["no_thp"] }

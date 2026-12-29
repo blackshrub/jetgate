@@ -185,6 +185,17 @@ fn both_forms_say_the_same() {
 }
 
 #[test]
+fn only_native_records_have_a_prefix() {
+    let rules = "SecAuditEngine On\nSecAuditLogPrefix \"[site] \"";
+    let native = text(&load(rules).unwrap(), &mut Inspection::default(), "/", 200).unwrap();
+    assert!(native.lines().filter(|s| !s.is_empty()).all(|s| s.starts_with("[site] ")));
+    let json = text(&load(&format!("{rules}\nSecAuditLogFormat JSON")).unwrap(), &mut Inspection::default(), "/", 200).unwrap();
+    assert!(serde_json::from_str::<Value>(&json).is_ok());
+    assert!(load(&format!("SecAuditLogPrefix {}", "x".repeat(129))).is_err());
+    assert!(load("SecAuditLogPrefix \"a\tb\"").is_err());
+}
+
+#[test]
 fn no_request_breaks_the_line() {
     const ODD: [&[u8]; 20] = [
         b"a",

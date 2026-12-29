@@ -26,6 +26,7 @@ use crate::{
     list::short,
     mates::LONGEST_SILENCE,
     memory, say,
+    server::Shared,
     setup::{Live, remembered},
     spool,
 };
@@ -207,7 +208,7 @@ pub(super) struct Moving {
 
 impl Moving {
     /// None if there is nothing to send. The other end hears that.
-    pub fn begin(live: &Live, way: OwnedFd) -> Option<Self> {
+    pub fn begin(live: &Live, way: OwnedFd, shared: &'static Shared) -> Option<Self> {
         let (all, way) = (All::of(live)?, Arc::new(UnixStream::from(way)));
         way.set_write_timeout(Some(SILENCE)).ok()?;
         let (says, hears) = mpsc::channel();
@@ -223,7 +224,7 @@ impl Moving {
             later::let_others_go_first(10);
             noted(NOTING);
             // Whatever goes wrong, the next server asks the applications again for the pages that it has not got.
-            faults::only(|| send(&all, &out, &hears, &is_over));
+            faults::only(|| send(&all, &out, &hears, &is_over, shared));
             is_over.store(true, Relaxed);
             let _ = out.shutdown(Shutdown::Write);
         };
@@ -257,7 +258,7 @@ impl Moving {
     }
 }
 
-fn send(all: &All, way: &UnixStream, hears: &mpsc::Receiver<Word>, has_sent_all: &AtomicBool) -> io::Result<()> {
+fn send(all: &All, way: &UnixStream, hears: &mpsc::Receiver<Word>, has_sent_all: &AtomicBool, shared: &Shared) -> io::Result<()> {
     let mut out = Records::begin(BufWriter::with_capacity(PIECE, way), all)?;
     let (mut left, mut spare) = (all.list(), memory::spare() / 2);
     let (mut settled, mut has_said_all) = (None, false);
@@ -272,6 +273,12 @@ fn send(all: &All, way: &UnixStream, hears: &mpsc::Receiver<Word>, has_sent_all:
                 // Those that the next server has got before.
                 for one in all.list() {
                     all.leaving(one).iter().for_each(|page| all.stores[one.0].1.let_go(page));
+                }
+                // The static allocator returns pages on the thread that allocated them.
+                if cfg!(target_env = "musl") {
+                    for number in 0..shared.loads.len() {
+                        shared.tell(number, memory::trim);
+                    }
                 }
                 memory::trim();
                 has_sent_all.store(true, Relaxed);
@@ -515,6 +522,7 @@ impl Kept {
         let Some(all) = All::of(live).filter(|all| !all.is_empty()) else { return own.remove() };
         match own.fill(&all) {
             Ok(0) => {}
+            Ok(1) => say::info!("1 page of the cache waits for the next start"),
             Ok(pages) => say::info!("{} of the cache wait for the next start", count(pages, "page")),
             Err(e) => {
                 own.remove();
@@ -546,7 +554,14 @@ impl Kept {
         for one in all.list().into_iter().rev() {
             let Some(page) = all.leaving(one) else { continue };
             spare = spare.saturating_sub(page.bytes());
-            if spare == 0 || Instant::now() > until {
+            if spare == 0 {
+                say::warning!(
+                    "The cache in {} has no room for the remaining pages. Free disk space before the next stop. jetgate reserves 10% for other files.",
+                    self.path.display()
+                );
+                break;
+            }
+            if Instant::now() > until {
                 break;
             }
             out.page(one.0, &page)?;

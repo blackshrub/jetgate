@@ -40,6 +40,8 @@ contents:
     dst: /usr/share/doc/jetgate/LICENSE.libinjection
   - src: crates/firewall/crs/LICENSE
     dst: /usr/share/doc/jetgate/LICENSE.coreruleset
+  - src: packaging/files/LICENSE.dependencies
+    dst: /usr/share/doc/jetgate/LICENSE.dependencies
   - src: CHANGELOG.md
     dst: /usr/share/doc/jetgate/CHANGELOG.md
   - src: packaging/files/jetgate.service
