@@ -6,7 +6,7 @@ use crate::{
     runtime::{self, Ask},
     say,
 };
-use io_uring::{Probe, opcode};
+use io_uring::{IoUring, Probe, opcode};
 use std::{
     collections::BTreeSet,
     env,
@@ -108,13 +108,11 @@ pub fn why() -> Option<String> {
     if env::var_os("JETGATE_WITHOUT_IO_URING").is_some_and(|value| value == "1") {
         return Some("JETGATE_WITHOUT_IO_URING is set".to_owned());
     }
-    try_ring().err().map(|e| e.to_string())
+    runtime::ring().and_then(try_ring).err().map(|e| e.to_string())
 }
 
 /// Finds out whether there is a ring that can do all that is needed.
-fn try_ring() -> io::Result<()> {
-    // Its settings came with Linux 6.1, later than receiving and accepting many times for one request.
-    let ring = runtime::ring()?;
+fn try_ring(ring: IoUring) -> io::Result<()> {
     let mut probe = Probe::new();
     ring.submitter().register_probe(&mut probe)?;
     let is_complete = [
@@ -133,7 +131,10 @@ fn try_ring() -> io::Result<()> {
     ]
     .iter()
     .all(|&code| probe.is_supported(code));
-    if is_complete { Ok(()) } else { Err(io::Error::new(ErrorKind::Unsupported, "the kernel does not have all of it")) }
+    if !is_complete {
+        return Err(io::Error::new(ErrorKind::Unsupported, "the kernel does not have all of it"));
+    }
+    Buffers::check(ring).map_err(|e| io::Error::new(e.kind(), format!("cannot register the receive buffers: {e}")))
 }
 
 /// What a system call has returned, as io_uring says it.
@@ -528,4 +529,15 @@ impl Epoll {
             self.leave(descriptor as RawFd);
         }
     }
+}
+
+#[test]
+fn a_ring_that_reports_the_operations_but_refuses_buffers_needs_epoll() {
+    use io_uring::register::Restriction;
+    let Ok(ring) = IoUring::builder().setup_r_disabled().build(8) else { return };
+    const REGISTER_PROBE: u8 = 8;
+    ring.submitter().register_restrictions(&mut [Restriction::register_op(REGISTER_PROBE)]).unwrap();
+    ring.submitter().register_enable_rings().unwrap();
+    ring.submitter().register_probe(&mut Probe::new()).unwrap();
+    assert!(try_ring(ring).is_err());
 }

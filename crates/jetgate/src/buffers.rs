@@ -2,7 +2,11 @@
 //! waits holds none.
 use crate::runtime::here;
 use io_uring::types::BufRingEntry;
-use std::{io, os::fd::RawFd, ptr, slice};
+use std::{
+    io,
+    os::fd::{AsRawFd, RawFd},
+    ptr, slice,
+};
 
 /// The most there can be of any kind. They are used in turn, so all of them should fit into the cache of the processor. If more
 /// connections than this have something at once, the kernel keeps it until it is their turn.
@@ -42,6 +46,11 @@ impl Kind {
         }
     }
 
+    /// The data and the list of buffers share one mapping.
+    const fn mapping(self) -> usize {
+        self.most() * (self.size() + size_of::<BufRingEntry>())
+    }
+
     /// The kind for this much, or for something of unknown length.
     pub fn fitting(length: Option<u64>) -> Self {
         if length.is_some_and(|length| length <= (Self::Short.size() - ROOM) as u64) { Self::Short } else { Self::Long }
@@ -79,6 +88,19 @@ pub struct Buffers {
 }
 
 impl Buffers {
+    /// Some kernels report all receive operations but reject the buffer lists they need.
+    /// Use the same registration as a worker before choosing one engine for all workers.
+    pub fn check(ring: io_uring::IoUring) -> io::Result<()> {
+        let kind = Kind::Short;
+        let pool = Pool::new(Some(ring.as_raw_fd()), kind)?;
+        drop(ring);
+        // SAFETY: this private ring had no requests, and nothing else uses the mapping.
+        if unsafe { libc::munmap(pool.memory.cast(), kind.mapping()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     /// Without a ring that takes them, `next` and `take` do. Those for datagrams have to be asked for.
     pub fn new(ring: Option<RawFd>) -> io::Result<Self> {
         let mut buffers = Self { pools: [Pool::NONE; 3], ring };
@@ -151,7 +173,7 @@ impl Pool {
 
     fn new(ring: Option<RawFd>, kind: Kind) -> io::Result<Self> {
         let (size, most) = (kind.size(), kind.most());
-        let length = most * (size + size_of::<BufRingEntry>());
+        let length = kind.mapping();
         // SAFETY: a new mapping. Its pages take memory once they are used, and the ring in it is as large as it is said to be.
         unsafe {
             let (access, how) = (libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE);
