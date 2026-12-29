@@ -95,6 +95,11 @@ none either. The result of the second run is in [`bench/results/changes.json`](.
 and `bench/sources.sh` install the servers, and `bench/firewalls.sh` installs their firewalls. The configuration of every server is in
 [`bench/servers.py`](../bench/servers.py).
 
+For new measurements, save each run’s console output and its individual rounds together. For example, set
+`BENCH_SAMPLES=bench/results/without-1.jsonl` for the run that produces `bench/results/without-1.txt`. Use runs 1 to 3
+for both `without` and `with`. The report takes the median of the individual rounds for throughput, latency and
+processor time, and reports peak memory. The 26 December archive contains only the summaries of each run.
+
 - **Requests.** In the first column, every request has an address, a cookie, a browser and a referrer that did not occur before. In the
   other columns the same request is repeated, which favours servers that store something about it, as jetgate does. All requests are GET
   requests without a body. The size of every response is verified.
