@@ -51,6 +51,10 @@ impl<'a> Part<'a> {
         self.find(|line| says(&line.words) || line.name() == "no" && says(&line.words[1..])).filter(|line| line.name() == "option")
     }
 
+    fn is_disabled(&self) -> bool {
+        self.find(|line| matches!(line.name(), "enabled" | "disabled")).is_some_and(|line| line.name() == "disabled")
+    }
+
     pub fn timeout(&self, name: &str) -> Option<Word> {
         let line = self.find(|line| line.name() == "timeout" && line.words.get(1).is_some_and(|word| word.text == name))?;
         line.words.get(2).and_then(time)
@@ -98,15 +102,16 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
     let lists = lines.iter().filter(|line| line.name() == "userlist").collect();
     let mut new = Sites { global, lists, ..Sites::default() };
     let mut parts = Vec::new();
-    for (number, head) in lines.iter().enumerate() {
-        parts.push(Part { head, own: own(head), defaults: new.defaults(lines, number) });
+    for head in lines {
+        let defaults = new.defaults(head, lines, &parts);
+        parts.push(Part { head, own: own(head), defaults });
     }
     for part in &parts {
         new.look(part);
     }
     // Requests were not checked before. The first step shows what would be refused, and refuses nothing.
     let at = Word { at: lines.first().map(Line::at).unwrap_or_default(), ..Word::default() };
-    let is_front = |part: &&Part| matches!(part.head.name(), "frontend" | "listen") && part.last("disabled").is_none();
+    let is_front = |part: &&Part| matches!(part.head.name(), "frontend" | "listen") && !part.is_disabled();
     let mut out = Vec::new();
     // Nobody looks into connections that are only sent on.
     let has_sites = !parts.iter().filter(is_front).all(Part::is_tcp) || !parts.iter().any(|part| is_front(&part));
@@ -254,26 +259,46 @@ impl<'a> Sites<'a> {
     }
 
     /// The lines of the defaults that a part names, or of those above it.
-    fn defaults(&mut self, lines: &'a [Line], number: usize) -> Vec<&'a Line> {
-        let (above, part) = (&lines[..number], &lines[number]);
-        let mut behind = part.words.iter().skip_while(|word| word.text != "from").skip(1);
-        let found = match behind.next() {
-            Some(name) => {
-                let is_it = |line: &Line| line.name() == "defaults" && line.words.get(1).is_some_and(|word| word.text == name.text);
-                let found = above.iter().rposition(is_it);
-                if found.is_none() {
+    fn defaults(&mut self, part: &'a Line, lines: &'a [Line], above: &[Part<'a>]) -> Vec<&'a Line> {
+        let defaults = part.name() == "defaults";
+        if !defaults && !matches!(part.name(), "frontend" | "backend" | "listen") {
+            return Vec::new();
+        }
+        // "defaults from web" is anonymous. In "listen from from web" the first "from" is a name.
+        let parent = match &part.words[..] {
+            [_] | [_, _] if defaults => return Vec::new(),
+            [_, _] => above.iter().rfind(|p| p.head.name() == "defaults"),
+            [_, from, name] | [_, _, from, name] if from.text == "from" && !name.text.is_empty() && (defaults || part.words.len() == 4) => {
+                let mut named = lines.iter().enumerate().filter(|(_, line)| {
+                    line.name() == "defaults" && line.words.len() != 3 && line.words.get(1).is_some_and(|word| word.text == name.text)
+                });
+                let Some((index, _)) = named.next().filter(|(i, _)| *i < above.len()) else {
                     let what = format!("Write them above this part: defaults {}", name.text);
                     self.wrong(name.at, format!("there are no defaults with the name \"{}\" above", name.text), what);
+                    return Vec::new();
+                };
+                if named.next().is_some() {
+                    self.wrong(
+                        name.at,
+                        format!("more than one defaults section is named \"{}\"", name.text),
+                        "Give each defaults section a different name and use the intended name after \"from\".",
+                    );
+                    return Vec::new();
                 }
-                found
+                Some(&above[index])
             }
-            None if matches!(part.name(), "frontend" | "backend" | "listen") => above.iter().rposition(|line| line.name() == "defaults"),
-            None => None,
+            words => {
+                let (bad, why) = match words {
+                    [_, _, _, _, extra, ..] => (extra, "nothing may follow the name of the defaults section"),
+                    [_, _, from] if from.text == "from" => (from, "the name of the defaults section is missing after \"from\""),
+                    [_, _, other, ..] => (other, "only \"from\" and a defaults section name may follow the section name"),
+                    _ => (&words[0], "this section needs a name before it can inherit defaults"),
+                };
+                self.wrong(bad.at, why, "Give the section a name. To inherit named defaults, add \"from\" and their name.");
+                return Vec::new();
+            }
         };
-        let Some(found) = found else { return Vec::new() };
-        let mut all = self.defaults(lines, found);
-        all.extend(own(&lines[found]));
-        all
+        parent.map_or_else(Vec::new, |parent| parent.lines().collect())
     }
 
     /// Says what there is to say about the lines of a part that have no word of ours.
@@ -392,6 +417,14 @@ impl<'a> Sites<'a> {
     /// The part with this name that has servers.
     pub fn part_named<'p>(&mut self, name: &Word, parts: &'p [Part<'a>]) -> Option<&'p Part<'a>> {
         let found = parts.iter().find(|part| matches!(part.head.name(), "backend" | "listen") && part.name() == name.text);
+        if found.is_some_and(Part::is_disabled) {
+            self.wrong(
+                name.at,
+                format!("this route leads to the disabled backend \"{}\"", name.text),
+                "Choose an active backend or remove this route. To resume service there, write \"enabled\" in that backend.",
+            );
+            return None;
+        }
         if found.is_none() {
             let what = format!("Write this part, with the servers in it: backend {}", name.text);
             self.wrong(name.at, format!("there is no part \"backend {}\"", name.text), what);

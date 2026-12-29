@@ -689,6 +689,10 @@ the response. `jetgate check` reports the lines that require more.
 `jetgate check /etc/haproxy/haproxy.cfg` reads the file of HAProxy itself and names every line that needs attention, and
 `jetgate convert /etc/haproxy/haproxy.cfg` translates it.
 
+A frontend, backend or listener inherits the preceding `defaults` section unless `from` names another one.
+The last `enabled` or `disabled` setting applies, including inherited settings. If a route names a disabled backend,
+`check` and `convert` stop and identify the route. Choose an active backend or remove the route before switching.
+
 | HAProxy | jetgate |
 | --- | --- |
 | `server a 10.0.0.5:8080 check inter 2s fall 3 rise 2` | `10.0.0.5:8080`, and for the group `check every 2s fails 3 passes 2` |

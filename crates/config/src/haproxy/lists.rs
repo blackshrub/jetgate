@@ -15,7 +15,7 @@ type List = &'static [(&'static str, &'static str, &'static str)];
 
 /// Lines that the sites and groups are made of.
 pub const DONE: &[(&str, &str)] = &[
-    ("", " mode bind acl use_backend default_backend server default-server balance cookie retry-on log source "),
+    ("", " mode enabled disabled bind acl use_backend default_backend server default-server balance cookie retry-on log source "),
     ("option", " httpchk forwardfor "),
     ("timeout", " client server connect http-request http-keep-alive queue check tunnel "),
     ("http-response", " add-header del-header set-header "),
@@ -40,9 +40,8 @@ pub const NOTES: List = &[
     ("option", " allbackups redispatch ", FAILURES),
     ("", " retries ", FAILURES),
     ("http-check", " comment send-state ", PROGRAM),
-    ("", " bind-process description email-alert enabled guid hash-balance-factor hash-type id load-server-state-from-file ", PROGRAM),
+    ("", " bind-process description email-alert guid hash-balance-factor hash-type id load-server-state-from-file ", PROGRAM),
     ("", " compression ", "Answers are compressed without these lines"),
-    ("", " disabled ", "These parts are out of use in HAProxy, and here too"),
     ("", " stats ", NUMBERS),
 ];
 

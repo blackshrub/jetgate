@@ -134,6 +134,62 @@ fn defaults_with_a_name_count_where_they_are_named() {
 }
 
 #[test]
+fn from_can_be_a_name_and_unnamed_defaults_have_no_alias() {
+    let base = "defaults web\nmode http\ntimeout server 13s\ndefaults slow\nmode http\ntimeout server 25s\n";
+    for (i, head) in
+        ["listen from from web", "defaults from web\nlisten api", "defaults from from web\nlisten api from from"].iter().enumerate()
+    {
+        let said = file(&format!("from-name-{i}"), &format!("{base}{head}\nbind :8080\nserver a 127.0.0.1:8081\n"));
+        assert!(said.problems.is_empty(), "{:?}", said.problems);
+        assert!(said.lines.contains("timeout answer 13s"), "{}", said.lines);
+    }
+}
+
+#[test]
+fn bad_defaults_never_silently_fall_back_to_another_section() {
+    let cases = [
+        "listen api from",
+        "listen api form web",
+        "listen api from web extra",
+        "defaults from web\nlisten api from from",
+        "defaults web\nmode http\nlisten api from web",
+        "defaults slow from web\ndefaults web\nmode http\nlisten api",
+    ];
+    for (i, head) in cases.iter().enumerate() {
+        let said = file(&format!("bad-from-{i}"), &format!("defaults web\nmode http\n{head}\nbind :8080\nserver a 127.0.0.1:8081\n"));
+        assert!(said.problems.iter().any(|s| s.contains("defaults")), "{head}: {:?}", said.problems);
+    }
+}
+
+#[test]
+fn the_last_enabled_or_disabled_applies_to_each_listener() {
+    let said = file(
+        "enabled-again",
+        "defaults paused\nmode http\ndisabled\nlisten first\nenabled\nbind :8080\nserver a 127.0.0.1:8081\n\
+         listen second\nenabled\ndisabled\nbind :8082\nserver b 127.0.0.1:8083\n\
+         defaults active from paused\nenabled\nlisten third\nbind :8084\nserver c 127.0.0.1:8085\n",
+    );
+    assert!(said.problems.is_empty(), "{:?}", said.problems);
+    assert!(said.lines.contains("listen 8080") && said.lines.contains("listen 8084"), "{}", said.lines);
+    assert!(!said.lines.contains("8082") && !said.lines.contains("8083"));
+}
+
+#[test]
+fn a_route_must_not_start_a_disabled_backend() {
+    for (i, mode) in ["http", "tcp"].iter().enumerate() {
+        let said = file(
+            &format!("disabled-backend-{i}"),
+            &format!(
+                "defaults\nmode {mode}\ndisabled\nfrontend front\nenabled\nbind :8080\ndefault_backend shop\n\
+                      backend shop\nserver a 127.0.0.1:8081\n"
+            ),
+        );
+        assert!(said.problems.iter().any(|s| s.starts_with("7:") && s.contains("disabled")), "{:?}", said.problems);
+        assert!(!said.lines.contains("127.0.0.1:8081"));
+    }
+}
+
+#[test]
 fn servers_are_chosen_as_before() {
     let cases = [
         ("roundrobin", ""),
