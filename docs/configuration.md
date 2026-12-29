@@ -175,6 +175,7 @@ and log formats, also inside of quotation marks. `jetgate values` lists all of t
 | Group | Values | Content |
 | --- | --- | --- |
 | Request | `{host}`, `{path}`, `{uri}` | The name in small letters, the decoded path without the query, and path and query as they were sent |
+| | `{path.raw}` | The current path without the query, with percent escapes and repeated slashes preserved. After a rewrite, the encoded path sent to the application |
 | | `{query}`, `{?query}`, `{?}` | The query, the query with its question mark, and only this mark if there is a query |
 | | `{method}`, `{scheme}`, `{protocol}`, `{https}`, `{http2}`, `{http3}` | For example `GET`, `https` and `HTTP/2.0`. The last three are `on`, `h2` and `h3`, or nothing |
 | | `{request}`, `{request.size}`, `{id}` | The first line of the request, its size in bytes, and its own number with 32 characters |

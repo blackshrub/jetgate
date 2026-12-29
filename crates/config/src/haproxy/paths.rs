@@ -45,7 +45,7 @@ pub(super) fn asks_for_path(fetch: &str) -> bool {
 
 /// Does a text of ours have something in it that such a line changes? {uri} always is what the visitor sent.
 pub(super) fn has_path(text: &str) -> bool {
-    text.contains("{path}") || text.contains("{query")
+    text.contains("{path}") || text.contains("{path.raw}") || text.contains("{query")
 }
 
 /// A text for "replace-path" with our names for the parts that the pattern finds, if no other sign has a backslash.

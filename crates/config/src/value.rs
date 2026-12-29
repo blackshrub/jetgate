@@ -46,6 +46,7 @@ macro_rules! values {
 values! {
     "host" Host "The name that the visitor asked for, in small letters.",
     "path" Path "The path without its query, decoded. In the address of a redirect or of an application it is encoded again.",
+    "path.raw" RawPath "The current path as sent to the application, without the query and with percent escapes intact.",
     "uri" Uri "The path and the query as the visitor sent them.",
     "query" Query "What follows the question mark.",
     "?query" MarkedQuery "The same with its question mark, or nothing.",

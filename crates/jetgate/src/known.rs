@@ -1053,6 +1053,8 @@ impl<'s> Known<'s> {
                 };
             }
             Value::Path => self.path(),
+            Value::RawPath if self.is_rewritten => return encode(self.path(), out),
+            Value::RawPath => self.asked_path(),
             Value::Uri => self.target(),
             Value::Query => self.query().unwrap_or_default(),
             Value::MarkedQuery => {

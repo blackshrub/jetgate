@@ -244,8 +244,8 @@ fn the_first_backend_that_fits_decides() {
     assert_eq!(
         said.lines,
         "group shop {\n    10.0.0.5:80\n}\n\ngroup api {\n    10.0.0.6:80\n}\n\ngroup static {\n    10.0.0.7:80\n}\n\n\
-         * {\n    listen 80\n    app shop\n\n    if {path} ~ ^/api|^/v2 {\n        app api\n    \
-         } else if {path} ~* \\.png$|\\.jpg$ {\n        app static\n    }\n}\n"
+         * {\n    listen 80\n    app shop\n\n    if {path.raw} ~ ^/api|^/v2 {\n        app api\n    \
+         } else if {path.raw} ~* \\.png$|\\.jpg$ {\n        app static\n    }\n}\n"
     );
     assert_eq!(said.notes, [""; 0]);
 }
@@ -256,9 +256,9 @@ fn names_choose_a_backend() {
                 use_backend api if { req.hdr(host) -i API.example.com api.example.org:80 }\nuse_backend static if static\ndefault_backend shop\n";
     let site = [
         "app shop",
-        "if {host} is api.example.com api.example.org {",
+        r"if {header.host} ~* ^API\.example\.com$|^api\.example\.org:80$ {",
         "app api",
-        r"} else if {host} ~ ^static\.example\.com$|\.static\.example\.com$ {",
+        r"} else if {header.host} ~* ^Static\.example\.com$|^static\.example\.com:443$|\.static\.example\.com$ {",
         "app static",
         "}",
     ];
@@ -266,16 +266,23 @@ fn names_choose_a_backend() {
 }
 
 #[test]
+fn a_condition_can_require_an_explicit_port_and_an_escaped_path() {
+    let text = "use_backend api if { path_beg /a%20b } { hdr(host) a.com:8080 }\ndefault_backend shop\n";
+    let expected = ["app shop", r"if {path.raw} ~ ^/a%20b and {header.host} ~ ^a\.com:8080$ {", "app api", "}"];
+    assert_eq!(front("port-path", text).1, expected);
+}
+
+#[test]
 fn unless_is_the_opposite() {
     let text = "acl shop path_dir shop\nuse_backend api unless shop { method GET }\nuse_backend static unless shop || !{ ssl_fc } or { cook(a) b }\n";
     let site = [
         "respond 503",
-        "if {path} ~ (^|[/?])shop([/?]|$) and {method} is GET {",
+        "if {path.raw} ~ (^|[/?])shop([/?]|$) and {method} is GET {",
         "set {except-api} 1",
         "}",
         "if not {except-api} {",
         "app api",
-        "} else if {path} !~ (^|[/?])shop([/?]|$) and {scheme} is https and {cookie.a} !~ ^b$ {",
+        "} else if {path.raw} !~ (^|[/?])shop([/?]|$) and {scheme} is https and {cookie.a} !~ ^b$ {",
         "app static",
         "}",
     ];
@@ -289,7 +296,7 @@ fn what_no_condition_can_say_gets_a_name() {
                 default_backend shop\n";
     let site = [
         "app shop",
-        "if {path} ~ ^/api {",
+        "if {path.raw} ~ ^/api {",
         "set {is-api} 1",
         "}",
         r"if {header.upgrade} ~* (^|,)\s*websocket\s*(,|$) {",
@@ -298,10 +305,10 @@ fn what_no_condition_can_say_gets_a_name() {
         "if {is-api} {",
         "set {to-api} 1",
         "}",
-        "if {method} is PUT and {path} ~ up {",
+        "if {method} is PUT and {path.raw} ~ up {",
         "set {to-api} 1",
         "}",
-        "if {path} ~ ^/v[0-9]+/ {",
+        "if {path.raw} ~ ^/v[0-9]+/ {",
         "set {is-api-2} 1",
         "}",
         "if {query.v} ~ . {",
@@ -309,7 +316,7 @@ fn what_no_condition_can_say_gets_a_name() {
         "}",
         "if {to-api} {",
         "app api",
-        r"} else if {path} !~ ^/api and {header.upgrade} !~* (^|,)\s*websocket\s*(,|$) and {is-api-2} {",
+        r"} else if {path.raw} !~ ^/api and {header.upgrade} !~* (^|,)\s*websocket\s*(,|$) and {is-api-2} {",
         "app static",
         "} else if {is-api} {",
         "app shop",
@@ -336,7 +343,7 @@ fn a_line_without_a_condition_ends_the_list() {
     let text = "acl old path_beg /old\nacl no always_false\nuse_backend api if no or FALSE\nuse_backend api if TRUE { path /a.b }\n\
                 use_backend static if HTTP\nuse_backend api if { path /c }\ndefault_backend shop\n";
     let (said, site) = front("end", text);
-    assert_eq!(site, ["app static", r"if {path} ~ ^/a\.b$ {", "app api", "}"]);
+    assert_eq!(site, ["app static", r"if {path.raw} ~ ^/a\.b$ {", "app api", "}"]);
     let notes = [
         "5: No line asks for these conditions: acl old",
         "7: No request comes as far as these lines: use_backend api, default_backend shop",
@@ -361,7 +368,7 @@ fn each_backend_keeps_its_own_times() {
         "app api",
         "timeout answer 5m",
         "retry failure timeout",
-        "} else if {path} ~ ^/img/|^/css/ {",
+        "} else if {path.raw} ~ ^/img/|^/css/ {",
         "app static",
         "}",
         "}",
@@ -383,8 +390,6 @@ fn a_condition_that_cannot_be_read_is_a_problem() {
         ("use_backend gone if TRUE", "there is no part \"backend gone\"".to_owned()),
         ("use_backend api if { path_beg /a", "this condition has no end".to_owned()),
         ("use_backend api if { path_beg }", "\"path_beg\" needs a value".to_owned()),
-        ("use_backend api if { path_beg /a%20b }", "signs such as %20 are read before a path is compared".to_owned()),
-        ("use_backend api if { hdr(host) a.com:8080 }", "the name that is compared here has no port".to_owned()),
         ("use_backend api if { src office.example.com }", "\"office.example.com\" is no address and no network".to_owned()),
         ("use_backend api if { path_reg ^/(a }", "this pattern cannot be read".to_owned()),
         ("use_backend api if { path_beg -f /nobody/has/this }", "/nobody/has/this".to_owned()),
@@ -412,9 +417,9 @@ fn everybody_goes_to_https_before_a_backend_is_chosen() {
         "if {scheme} is not https {",
         "redirect 302 https://{host}{uri}",
         "}",
-        "if {path} ~ ^/api {",
+        "if {path.raw} ~ ^/api {",
         "app api",
-        "} else if {path} ~ ^/static {",
+        "} else if {path.raw} ~ ^/static {",
         "app static",
         "}",
     ];
@@ -428,7 +433,7 @@ fn a_redirect_has_its_address_in_our_language() {
         ("redirect prefix / drop-query code 303", "redirect 303 {path}"),
         ("redirect scheme https drop-query", "redirect 302 https://{host}{path}"),
         ("redirect code 307 location /new%20place", "redirect 307 /new%20place"),
-        ("http-request redirect prefix https://%[req.hdr(Host)]/a{b", r"redirect 302 https://{host}/a\{b{uri}"),
+        ("http-request redirect prefix https://%[req.hdr(Host)]/a{b", r"redirect 302 https://{header.host}/a\{b{uri}"),
         ("http-request redirect location https://a.com%[url] code 308", "redirect 308 https://a.com{uri}"),
         ("http-request redirect location https://a.com%[capture.req.uri]", "redirect 302 https://a.com{uri}"),
         (
@@ -438,7 +443,7 @@ fn a_redirect_has_its_address_in_our_language() {
     ];
     for (number, (line, ours)) in cases.into_iter().enumerate() {
         let text = format!("{line} if {{ hdr(host) -i example.com }}\ndefault_backend shop\n");
-        let site = ["app shop", "if {host} is example.com {", ours, "}"];
+        let site = ["app shop", r"if {header.host} ~* ^example\.com$ {", ours, "}"];
         assert_eq!(front(&format!("redirect-{number}"), &text).1, site, "{line}");
     }
 }
@@ -450,24 +455,24 @@ fn the_first_answer_that_fits_decides() {
                 use_backend api if { path_beg /api }\nuse_backend static if { path_beg /api/old }\ndefault_backend shop\n";
     let site = [
         "app shop",
-        "if {path} is /health {",
+        "if {uri} is /health {",
         "respond 200",
         "}",
-        r"if {path} ~ \.env$ {",
+        r"if {path.raw} ~ \.env$ {",
         "respond 403",
         "}",
-        "if {host} is busy.example.com {",
+        r"if {header.host} ~* ^busy\.example\.com$ {",
         "respond 429",
         "}",
-        "if {path} ~ ^/a {",
+        "if {path.raw} ~ ^/a {",
         "redirect 302 /b",
         "}",
-        "if {path} ~ ^/a/b {",
+        "if {path.raw} ~ ^/a/b {",
         "redirect 302 /c",
         "}",
-        "if {path} ~ ^/api {",
+        "if {path.raw} ~ ^/api {",
         "app api",
-        "} else if {path} ~ ^/api/old {",
+        "} else if {path.raw} ~ ^/api/old {",
         "app static",
         "}",
     ];
@@ -478,7 +483,7 @@ fn the_first_answer_that_fits_decides() {
 fn an_answer_can_have_a_text() {
     let text = "http-request return status 503 content-type \"text/plain; charset=UTF-8\" string \"Back at {noon}.\" if { path_beg /shop }\n\
                 default_backend shop\n";
-    let site = ["app shop", "if {path} ~ ^/shop {", r#"respond 503 "Back at \{noon}.""#, "}"];
+    let site = ["app shop", "if {path.raw} ~ ^/shop {", r#"respond 503 "Back at \{noon}.""#, "}"];
     assert_eq!(front("text", text).1, site);
 }
 
@@ -496,7 +501,7 @@ fn an_answer_without_a_condition_is_what_the_site_says() {
     // What stands above it still decides first.
     let text =
         "http-request deny if { path_end .env }\nhttp-request return content-type text/plain string ok\nhttp-request set-header X-A b\n";
-    assert_eq!(front("always-ok", text).1, ["respond 200 ok", r"if {path} ~ \.env$ {", "respond 403", "}"]);
+    assert_eq!(front("always-ok", text).1, ["respond 200 ok", r"if {path.raw} ~ \.env$ {", "respond 403", "}"]);
 }
 
 #[test]
@@ -556,7 +561,7 @@ fn an_answer_that_cannot_be_the_same_is_a_problem() {
                 backend shop\nserver a 10.0.0.5:80\n";
     let said = file("defaults", text);
     assert_eq!(said.problems, [format!("4: {}", unread("http-request deny"))]);
-    assert!(said.lines.contains("    if {path} is /up {\n        respond 200\n    }\n"), "{}", said.lines);
+    assert!(said.lines.contains("    if {uri} is /up {\n        respond 200\n    }\n"), "{}", said.lines);
 }
 
 #[test]
@@ -570,9 +575,9 @@ fn headers_of_a_frontend_hold_for_every_backend() {
         "app-header X-Real-IP {peer}",
         "app-header -X-Debug",
         "app-header X-Way \"port {front.port}\"",
-        "if {path} ~ ^/api {",
+        "if {path.raw} ~ ^/api {",
         "app api",
-        "} else if {path} ~ ^/static {",
+        "} else if {path.raw} ~ ^/static {",
         "app static",
         "}",
     ];
@@ -631,15 +636,15 @@ fn headers_of_a_backend_hold_only_there() {
         "if {method} is POST {",
         "set {to-x-b-2} b",
         "}",
-        r"if {path} ~ \.php$ {",
+        r"if {path.raw} ~ \.php$ {",
         "set {to-x-b-2} \"\"",
         "}",
-        "if {path} ~ ^/own {",
+        "if {path.raw} ~ ^/own {",
         "app own",
         "app-header X-A back",
         "app-header X-B {to-x-b-2}",
         "app-header Host own.example.com",
-        "} else if {path} ~ ^/api {",
+        "} else if {path.raw} ~ ^/api {",
         "app api",
         "}",
     ];
@@ -651,10 +656,10 @@ fn headers_of_a_backend_hold_only_there() {
     let site = [
         "app own",
         "app-header X-A back",
-        "if {path} ~ ^/api {",
+        "if {path.raw} ~ ^/api {",
         "app api",
         "app-header default",
-        "} else if {path} ~ ^/other {",
+        "} else if {path.raw} ~ ^/other {",
         "app other",
         "app-header default",
         "app-header X-B other",
@@ -689,7 +694,7 @@ fn a_header_can_have_the_values_of_haproxy() {
         ("%ci:%cp", "{peer}:{client.port}"),
         ("%[dst]:%fp", "{front.address}:{front.port}"),
         ("\"%H %[method] %[url]\"", "\"{server.name} {method} {uri}\""),
-        ("%[path]?%[query]", "{path}?{query}"),
+        ("%[path]?%[query]", "{path.raw}?{query}"),
         ("%[ssl_fc_sni]", "{tls.name}"),
         ("%[req.hdr(Host)]", "{header.host}"),
         ("%[req.fhdr(User-Agent)]", "{header.user-agent}"),
@@ -758,7 +763,7 @@ fn headers_of_a_part_that_is_both_count_once() {
 fn the_path_can_change_before_an_application_gets_it() {
     let cases = [
         ("set-path /new", "rewrite ^ /new go-on"),
-        ("set-path /%[hdr(host)]%[path]", "rewrite ^ /{host}{path} go-on"),
+        ("set-path /%[hdr(host)]%[path]", "rewrite ^ /{header.host}{path} go-on"),
         (r"replace-path /api(/)?(.*) /\2", "rewrite /api(/)?(.*) /{2} go-on"),
         (r"replace-path (.*) \1/%[method]", "rewrite (.*) {1}/{method} go-on"),
         (r"replace-path ^/a{2}/(.*)$ /b/\1", "rewrite ^/a{2}/(.*)$ /b/{1} go-on"),
@@ -783,11 +788,11 @@ fn a_frontend_changes_the_path_for_all_that_follows() {
                 http-request replace-path ^/old/(.*)$ /new/\\1 if { path_beg /old/ }\n\
                 http-request deny deny_status 404 if { path /new/x }\nredirect location /b if { path /new/y }\n\
                 use_backend api if { path_beg /api }\ndefault_backend shop\n";
-    let site = "app shop|app-header X-Old {to-x-old}|app-header X-A {to-x-a}|set {to-x-old} {path}|\
-                if {path} ~ ^/a {|set {is-x-a} 1|}|if {path} ~ ^/private {|respond 403|}|\
-                if {path} ~ ^/old/ {|rewrite ^/old/(.*)$ /new/{1} go-on|}|if {path} ~ ^/new/x$ {|respond 404|}|\
-                if {path} ~ ^/new/y$ {|redirect 302 /b|}|set {to-x-a} {header.x-a}|if {is-x-a} {|set {to-x-a} a|}|\
-                if {path} ~ ^/api {|app api|}";
+    let site = "app shop|app-header X-Old {to-x-old}|app-header X-A {to-x-a}|set {to-x-old} {path.raw}|\
+                if {path.raw} ~ ^/a {|set {is-x-a} 1|}|if {path.raw} ~ ^/private {|respond 403|}|\
+                if {path.raw} ~ ^/old/ {|rewrite ^/old/(.*)$ /new/{1} go-on|}|if {path.raw} ~ ^/new/x$ {|respond 404|}|\
+                if {path.raw} ~ ^/new/y$ {|redirect 302 /b|}|set {to-x-a} {header.x-a}|if {is-x-a} {|set {to-x-a} a|}|\
+                if {path.raw} ~ ^/api {|app api|}";
     assert_eq!(front("path-front", text).1.join("|"), site);
     // A value that was made before the change says nothing about the new path.
     let text = "acl is_api path_beg /api\nacl is_api hdr(host) -i api.example.com\nhttp-request deny if is_api { method POST }\n\
@@ -808,21 +813,21 @@ fn a_backend_changes_the_path_only_of_its_own_requests() {
         "http-request deny if {{ path /api/x }}\nuse_backend strip if {{ path_beg /api }}\nuse_backend static if {{ path_beg /static }}\n\
          default_backend shop\n{strip}"
     );
-    let site = "app shop|if {path} ~ ^/api/x$ {|respond 403|}|if {path} ~ ^/api {|app strip|rewrite /api(/)?(.*) /{2} go-on|\
-                } else if {path} ~ ^/static {|app static|}";
+    let site = "app shop|if {path.raw} ~ ^/api/x$ {|respond 403|}|if {path.raw} ~ ^/api {|app strip|rewrite /api(/)?(.*) /{2} go-on|\
+                } else if {path.raw} ~ ^/static {|app static|}";
     assert_eq!(front("path-back", &text).1.join("|"), site);
     // Here it is only the one that gets what is left.
     let text = format!("use_backend static if {{ path_beg /static }}\ndefault_backend strip\n{strip}");
-    let site = "app strip|if {path} ~ ^/static {|app static|} else {|rewrite /api(/)?(.*) /{2} go-on|}";
+    let site = "app strip|if {path.raw} ~ ^/static {|app static|} else {|rewrite /api(/)?(.*) /{2} go-on|}";
     assert_eq!(front("path-usual", &text).1.join("|"), site);
     // A header above the change has the path from before.
     let text = "default_backend own\nbackend own\nserver a 10.0.0.8:80\nhttp-request set-header X-Path %[path]\nhttp-request set-path /x\n";
-    let site = ["app own", "app-header X-Path {to-x-path}", "set {to-x-path} {path}", "rewrite ^ /x go-on"];
+    let site = ["app own", "app-header X-Path {to-x-path}", "set {to-x-path} {path.raw}", "rewrite ^ /x go-on"];
     assert_eq!(front("path-header", text).1, site);
     // Each line sees what the one above it has made.
     let text = "default_backend own\nbackend own\nserver a 10.0.0.8:80\nhttp-request replace-path ^/a/(.*)$ /b/\\1 if { path_beg /a/ }\n\
                 http-request set-path /c if { path /b/x }\n";
-    let site = "app own|if {path} ~ ^/a/ {|rewrite ^/a/(.*)$ /b/{1} go-on|}|if {path} ~ ^/b/x$ {|rewrite ^ /c go-on|}";
+    let site = "app own|if {path.raw} ~ ^/a/ {|rewrite ^/a/(.*)$ /b/{1} go-on|}|if {path.raw} ~ ^/b/x$ {|rewrite ^ /c go-on|}";
     assert_eq!(front("path-steps", text).1.join("|"), site);
 }
 
@@ -881,10 +886,10 @@ fn headers_of_an_answer_come_from_the_backend_and_then_from_the_frontend() {
             "header +X-C {to-x-c}",
             "header +X-D {to-x-d}",
             "header +X-E {to-x-e}",
-            "if {path} ~ ^/c {",
+            "if {path.raw} ~ ^/c {",
             "set {to-x-c} 1",
             "}",
-            "if {path} ~ ^/c {",
+            "if {path.raw} ~ ^/c {",
             "set {to-x-d} {peer}",
             "}",
             "if {method} is not POST {",
@@ -894,10 +899,10 @@ fn headers_of_an_answer_come_from_the_backend_and_then_from_the_frontend() {
             "if {from-network} {",
             "set {to-x-own} 2",
             "}",
-            "if {path} ~ ^/old$ {",
+            "if {path.raw} ~ ^/old$ {",
             "redirect 302 /new",
             "}",
-            "if {path} ~ ^/own {",
+            "if {path.raw} ~ ^/own {",
             "app own",
             "header none",
             "header X-A 0",
@@ -1256,31 +1261,31 @@ fn a_list_of_names_becomes_a_login() {
         (
             "acl known http_auth_group(team) boss\nhttp-request auth realm \"Members only\" if { path_beg /admin } !known",
             "",
-            format!("if {{path}} ~ ^/admin {{ login \"Members only\" {{ {alice} }} }}"),
+            format!("if {{path.raw}} ~ ^/admin {{ login \"Members only\" {{ {alice} }} }}"),
         ),
         (
             "http-request auth realm Staff unless { path_beg /open } || { http_auth_group(team) staff }",
             "",
-            format!("if {{path}} !~ ^/open {{ login Staff {{ {bob} }} }}"),
+            format!("if {{path.raw}} !~ ^/open {{ login Staff {{ {bob} }} }}"),
         ),
         // What stands above it, and what is never asked for the same requests, can be there as well.
         (
             "http-request redirect scheme https if !{ ssl_fc }\nhttp-request auth if { path_beg /admin } !{ http_auth(team) }\n\
              http-request deny if { path_beg /hidden }",
             "",
-            format!("if {{path}} ~ ^/admin {{ login web {{ {alice} {bob} }} }} if {{path}} ~ ^/hidden {{ respond 403 }}"),
+            format!("if {{path.raw}} ~ ^/admin {{ login web {{ {alice} {bob} }} }} if {{path.raw}} ~ ^/hidden {{ respond 403 }}"),
         ),
         // Only what stands above a login for all requests goes to everybody.
         (
             "http-request return status 200 if { path /up }\nhttp-request auth unless { http_auth(team) }\n\
              http-request deny if { path /x }",
             "",
-            "if {path} ~ ^/up$ { respond 200 login off } if {path} ~ ^/x$ { respond 403 }".to_owned(),
+            "if {path.raw} ~ ^/up$ { respond 200 login off } if {path.raw} ~ ^/x$ { respond 403 }".to_owned(),
         ),
         (
             "http-request deny if { path /x }",
             "http-request auth unless { http_auth(team) }",
-            "if {path} ~ ^/x$ { respond 403 login off }".to_owned(),
+            "if {path.raw} ~ ^/x$ { respond 403 login off }".to_owned(),
         ),
     ];
     for (number, (front, back, lines)) in cases.iter().enumerate() {
@@ -1372,22 +1377,22 @@ fn a_rule_for_a_server_leads_to_a_group_with_the_others_behind() {
     let of_a = "group shop-a { 10.0.0.5:80 10.0.0.6:80 backup }";
     let of_b = "group shop-b { 10.0.0.6:80 10.0.0.5:80 backup }";
     let cases = [
-        ("use-server a if { path_beg /a }", TWO, vec![of_a, "app shop", "if {path} ~ ^/a { app shop-a }"]),
+        ("use-server a if { path_beg /a }", TWO, vec![of_a, "app shop", "if {path.raw} ~ ^/a { app shop-a }"]),
         (
             "use-server a if { path_beg /a }\nuse-server b if { hdr(X-Server) b }\nuse-server a if { path /c }",
             TWO,
             vec![
                 of_a,
                 of_b,
-                "if {path} ~ ^/a { app shop-a } else if {header.x-server} ~ (^|,)\\s*b\\s*(,|$) { app shop-b } \
-                 else if {path} ~ ^/c$ { app shop-a }",
+                "if {path.raw} ~ ^/a { app shop-a } else if {header.x-server} ~ (^|,)\\s*b\\s*(,|$) { app shop-b } \
+                 else if {path.raw} ~ ^/c$ { app shop-a }",
             ],
         ),
-        ("use-server b unless { path_beg /a }", TWO, vec![of_b, "if {path} !~ ^/a { app shop-b }"]),
+        ("use-server b unless { path_beg /a }", TWO, vec![of_b, "if {path.raw} !~ ^/a { app shop-b }"]),
         (
             "acl old path_beg /a\nacl old path_beg /b\nuse-server a if old { method POST }\nuse-server b unless old",
             TWO,
-            vec!["if {path} ~ ^/a|^/b and {method} is POST { app shop-a } else if {path} !~ ^/a|^/b { app shop-b }"],
+            vec!["if {path.raw} ~ ^/a|^/b and {method} is POST { app shop-a } else if {path.raw} !~ ^/a|^/b { app shop-b }"],
         ),
         (
             "balance source\nhttp-request set-path /new if { path /old }\nuse-server b if { path /new }",
@@ -1395,7 +1400,7 @@ fn a_rule_for_a_server_leads_to_a_group_with_the_others_behind() {
             vec![
                 "group shop { 10.0.0.5:80 10.0.0.6:80 down 10.0.0.7:80 down pick by {client} check every 2s fails 3 passes 2 }",
                 "group shop-b { 10.0.0.6:80 10.0.0.5:80 backup 10.0.0.7:80 down pick by {client} check every 2s fails 3 passes 2 }",
-                "if {path} ~ ^/old$ { rewrite ^ /new go-on } if {path} ~ ^/new$ { app shop-b }",
+                "if {path.raw} ~ ^/old$ { rewrite ^ /new go-on } if {path.raw} ~ ^/new$ { app shop-b }",
             ],
         ),
     ];
@@ -1418,7 +1423,7 @@ fn a_rule_for_a_server_leads_to_a_group_with_the_others_behind() {
     let said = file("pick-listen", &text);
     assert!(said.problems.is_empty(), "{:?}", said.problems);
     let flat = said.lines.replace(';', " ").split_whitespace().collect::<Vec<_>>().join(" ");
-    let nested = "if {path} ~ ^/shop { app shop if {path} ~ ^/shop/a$ { app shop-a } } else { if {path} ~ ^/b$ { app web-b } }";
+    let nested = "if {path.raw} ~ ^/shop { app shop if {path.raw} ~ ^/shop/a$ { app shop-a } } else { if {path.raw} ~ ^/b$ { app web-b } }";
     assert!(flat.contains(nested), "{flat}");
 }
 

@@ -21,7 +21,6 @@ const SAYS: &str = "An answer can have a status, \"content-type text/plain\" and
 const VALUES: &str = "A text can have %[path], %[query], %[url], %[method], %[src], %[dst_port], %[ssl_fc_sni], %[hostname] and \
                       %[req.hdr(NAME)], without a converter such as \",lower\".";
 const SECURE: &str = "Write two lines: http-request set-header X-Secure 1 if { ssl_fc }, and the same with 0 and !{ ssl_fc }.";
-const DECODED: &str = "In these values signs such as %20 are already read";
 const NUMBER: &str = "jetgate has a number of its own for each request, 32 characters long, in place of these values";
 /// The short names of some values.
 const SHORT: &[(&str, &str)] = &[
@@ -186,7 +185,7 @@ impl<'a> Reader<'_, 'a> {
         let Some(path) = line.words.get(1).filter(is_path) else {
             return self.wrong(line.at(), "\"monitor-uri\" needs a path, without a query", "Write one, such as monitor-uri /health");
         };
-        let tests = vec![self.path_is(path)?];
+        let tests = vec![self.monitor_uri(path)?];
         Some(Answer { tests, line: make(line, "respond", vec![word(path, "200")]) })
     }
 
@@ -293,18 +292,11 @@ impl<'a> Reader<'_, 'a> {
             ("query", "") => Some("{query}"),
             ("capture.req.uri" | "pathq" | "url", "") => Some("{uri}"),
             ("ssl_fc_sni", "") => Some("{tls.name}"),
-            ("path", "") => {
-                if is_header {
-                    self.sites.note(from.at, DECODED, &whole);
-                }
-                Some("{path}")
-            }
+            ("path", "") => Some(if is_header { "{path.raw}" } else { "{path}" }),
             ("unique-id" | "uuid", "") => {
                 self.sites.note(from.at, NUMBER, &whole);
                 Some("{id}")
             }
-            // An application gets the name with its port, as the visitor sent it.
-            ("hdr" | "req.hdr" | "req.fhdr", _) if is_header && name.eq_ignore_ascii_case("host") => Some("{header.host}"),
             ("hdr" | "req.hdr", _) if is_in(LISTS, &name.to_ascii_lowercase()) => {
                 let text = format!("HAProxy takes only what stands behind the last comma of \"{name}\" here");
                 return self.wrong(from.at, text, &format!("Write %[req.fhdr({name})] if the whole header is meant."));

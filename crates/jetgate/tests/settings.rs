@@ -1542,6 +1542,44 @@ fn a_file_of_haproxy_limits_its_visitors() {
 }
 
 #[test]
+fn haproxy_compares_the_path_and_host_as_received() {
+    let shop = Origin::new(|head, _, stream| reply(stream, 200, "", head.as_bytes()));
+    let held = TcpListener::bind("127.0.0.7:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let lines = format!(
+        "defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\nmonitor-uri /health\n\
+         http-request set-header X-Path %[path]\n\
+         http-request return status 204 if {{ path /shop/item }}\n\
+         http-request return status 201 if {{ hdr(host) -i SHOP.test }}\n\
+         http-request return status 202 if {{ hdr(host) Exact.test }}\n\
+         default_backend shop\nbackend shop\nserver a {}\n",
+        shop.address
+    );
+    let server = Server::with(&lines, &[]);
+    for (path, host, status, sent) in [
+        ("/shop/item?q=1", "one.test", 204, false),
+        ("/shop//item", "one.test", 200, true),
+        ("/shop/./item", "one.test", 200, true),
+        ("/shop%2Fitem", "one.test", 200, true),
+        ("/shop/a%20b?q=1", "one.test", 200, true),
+        ("/", "shop.test", 201, false),
+        ("/", "shop.test:8080", 200, true),
+        ("/", "Exact.test", 202, false),
+        ("/", "exact.test", 200, true),
+        ("/health", "one.test", 200, false),
+        ("/health?q=1", "one.test", 200, true),
+    ] {
+        let bytes = server.send(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
+        let answer = String::from_utf8_lossy(&bytes);
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{host}{path}: {answer}");
+        assert_eq!(answer.contains("X-Path: "), sent, "{host}{path}: {answer}");
+        if sent {
+            assert!(answer.contains(&format!("X-Path: {}\r\n", path.split('?').next().unwrap())), "{answer}");
+        }
+    }
+}
+
+#[test]
 fn a_file_of_haproxy_decides_in_its_order() {
     let (shop, api) = (Application::start(), Application::start());
     // Such a file cannot leave its port open, so one is held at an address that no server has.

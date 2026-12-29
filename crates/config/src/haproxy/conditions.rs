@@ -285,8 +285,7 @@ pub(super) fn is_name(name: &str) -> bool {
 pub(super) fn ours(fetch: &str, name: &str) -> Option<String> {
     let is_name = is_name(name);
     Some(match fetch {
-        "path" if name.is_empty() => "{path}".to_owned(),
-        "hdr" | "req.hdr" if name.eq_ignore_ascii_case("host") => "{host}".to_owned(),
+        "path" if name.is_empty() => "{path.raw}".to_owned(),
         "hdr" | "req.hdr" if is_name => format!("{{header.{}}}", name.to_ascii_lowercase()),
         "url_param" | "urlp" if is_name => format!("{{query.{name}}}"),
         "cook" | "req.cook" if is_name => format!("{{cookie.{name}}}"),
@@ -547,14 +546,9 @@ impl Reader<'_, '_> {
             None => return self.wrong(what.at, format!("\"{}\" needs a value", what.text), "Write it behind it, such as path_beg /api"),
             Some(_) => {}
         }
-        // The name of a request is always in small letters.
-        let is_small = value == "{host}" && any_case && how != "reg";
         let mut texts = Vec::<String>::new();
         for one in &values {
-            let mut text = self.text(one, fetch, &value, how)?;
-            if is_small {
-                text.make_ascii_lowercase();
-            }
+            let text = self.text(one, fetch, how)?;
             if !texts.contains(&text) {
                 texts.push(text);
             }
@@ -564,13 +558,9 @@ impl Reader<'_, '_> {
             "src" => return alone(self.visitor(what.at)?, Asks::From(texts)),
             _ => {}
         }
-        let is_plain = |text: &String| text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._".contains(&byte));
-        if value == "{host}" && how == "str" && texts.iter().all(is_plain) {
-            return alone(value, Asks::Is(texts));
-        }
-        let is_list = value.starts_with("{header.");
+        let is_list = value.starts_with("{header.") && value != "{header.host}";
         let patterns = texts.iter().map(|text| pattern(how, text, is_list)).collect();
-        alone(value, Asks::Fits(patterns, any_case && !is_small))
+        alone(value, Asks::Fits(patterns, any_case))
     }
 
     /// The values in a file, one in each line.
@@ -596,26 +586,16 @@ impl Reader<'_, '_> {
         self.address
     }
 
-    /// Is the path exactly this one?
-    pub fn path_is(&mut self, path: &Word) -> Option<Test> {
-        let text = self.text(path, "path", "{path}", "str")?;
+    /// monitor-uri matches the whole request target, including any query.
+    pub fn monitor_uri(&mut self, path: &Word) -> Option<Test> {
+        let text = self.text(path, "path", "str")?;
         let is_plain = text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"-._/".contains(&byte));
         let asks = if is_plain { Asks::Is(vec![text]) } else { Asks::Fits(vec![pattern("str", &text, false)], false) };
-        Some(Test::new("{path}", asks))
+        Some(Test::new("{uri}", asks))
     }
 
-    /// What is compared, as our values have it: names have no port, and signs such as %20 in a path are read.
-    fn text(&mut self, from: &Word, fetch: &str, value: &str, how: &str) -> Option<String> {
-        let (is_host, is_pattern, mut text) = (value == "{host}", how == "reg", &*from.text);
-        if is_host && !is_pattern {
-            text = text.strip_suffix(":443").or_else(|| text.strip_suffix(":80")).unwrap_or(text);
-        }
-        let has_port = if is_pattern {
-            // A port that may also be missing is no hindrance.
-            text.replace("(?:", "").replace("[:", "").split_once(':').is_some_and(|(_, rest)| !rest.contains(['?', '*', '|']))
-        } else {
-            text.rsplit_once(':').is_some_and(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
-        };
+    fn text(&mut self, from: &Word, fetch: &str, how: &str) -> Option<String> {
+        let (is_pattern, text) = (how == "reg", &*from.text);
         let is_part = matches!(how, "dir" | "dom");
         let has_number = |two: &[u8]| two[0] == b'\\' && matches!(two[1], b'1'..=b'9');
         if text.is_empty() || is_part && text.trim_matches(['/', '?', '.', ':']).is_empty() {
@@ -627,13 +607,6 @@ impl Reader<'_, '_> {
         if fetch == "src" && load::net(text).is_none() {
             let what = "Write an address or a network, such as 192.0.2.7 or 192.0.2.0/24";
             return self.wrong(from.at, format!("\"{text}\" is no address and no network"), what);
-        }
-        if is_host && has_port {
-            return self.wrong(from.at, "the name that is compared here has no port", "Write it without the port: shop.example.com");
-        }
-        if value == "{path}" && text.contains('%') {
-            let what = "Write the sign itself, such as a space in quotes in place of %20.";
-            return self.wrong(from.at, "signs such as %20 are read before a path is compared", what);
         }
         if is_pattern && text.as_bytes().windows(2).any(has_number) {
             return self.wrong(from.at, "this pattern asks for a part of itself, such as \\1", "Write the condition without it.");
