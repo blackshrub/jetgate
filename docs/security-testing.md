@@ -2,18 +2,24 @@
 
 ## Reliability under load
 
-We tested jetgate under synthetic HTTP/1.1 traffic on 29 December 2026. Every response passed the checks below.
+On 29 December 2026, jetgate served **1,000,000,000 responses** in a two-hour HTTP/1.1 test with the default firewall enabled.
+Every response passed verification without a retry. The client, server and firewall totals matched exactly.
+[Run log](../bench/results/reliability.txt) · [Reproduce the tests](#reproduce-the-reliability-tests)
 
 | Test | Result |
 | --- | --- |
+| [Sustained load](../bench/reliability/endurance.py) | The [client](../bench/reliability/verify.rs) checked the status, sequence number, length and every byte of each response across 128 persistent connections. |
 | [Application recovery](../bench/reliability/recovery.py) | All 4,000 requests across 1,000 failure and recovery cycles returned the expected body and HTTP 200. |
 | [Planned version changes](../bench/reliability/upgrades.py) | 1,000 rollbacks and 1,000 upgrades. All 325,636 responses passed, including 6,000 checks at the transitions. |
 
-We ran the tests separately on one rented Linux server. The client, jetgate and the test applications used loopback in private network namespaces.
+We ran the three tests separately on a rented Linux server using synthetic, unencrypted HTTP/1.1 traffic over loopback in isolated networks.
 The [run log](../bench/results/reliability.txt) includes the machine specifications, source revisions, executable hashes and counts.
 The static x86-64 builds used epoll. The tested server code was at `3ff6553`. Only a WebSocket test fixture changed between compilation and that commit.
 
 ### What the tests measured
+
+The two-hour test used 12 workers and OWASP Core Rule Set 4.32.0. The client requested each of four files 250 million times.
+The server and firewall counters agreed in all 240 samples. The server shut down cleanly after the final check.
 
 During each recovery cycle the primary application served one request, then returned HTTP 503. jetgate retried that request on the backup.
 The backup served a separate request during the 100 ms exclusion period, even though the primary was already healthy.
@@ -24,8 +30,7 @@ It checked the process ID and executable at every change, a new connection to th
 Another client opened fresh connections throughout the test. In an earlier trial, a stop signal failed to reach a process after four rapid changes.
 We fixed signal forwarding, added a [regression test](../crates/jetgate/tests/life.rs) and verified shutdown at the end of the run.
 
-These tests cover planned changes and controlled application failures on unencrypted HTTP/1.1 connections.
-They give no uptime guarantee for a forced process termination, a host outage or a public network.
+The recovery and upgrade tests covered planned changes and controlled application failures. Forced termination, host outages and public networks were outside their scope.
 
 ## Configuration reloads
 
@@ -66,7 +71,8 @@ requests with and without optimizations. Both versions share test cases.
 The table counts test inputs, including requests that should pass. The [test code](../crates/firewall/tests/crs.rs) lists
 the expected differences.
 
-The [ModSecurity 3.0.19 runner](../crates/firewall/tests/modsecurity.rs) checks all 1,736 cases. All 365 previously excluded cases run. Eight require syntax corrections and three return a different HTTP status.
+The [ModSecurity 3.0.19 runner](../crates/firewall/tests/modsecurity.rs) checks all 1,736 cases, including all 365 previously excluded cases.
+Of those 365, eight require syntax corrections and three return a different HTTP status. The table covers the full suite.
 The checks cover configuration loading, HTTP status, 29 operator results and captures, and audit records. They do not compare every debug message.
 
 | Check | Result |
@@ -101,15 +107,21 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 
 ### Reproduce the reliability tests
 
-Use an isolated x86-64 Linux machine with Python 3.12, iproute2, util-linux and permission to create network namespaces.
-The programs refuse to run in the host network. Only loopback is used. Each run creates its own configuration and test data.
+From the repository root, run `python3 bench/reliability/check.py` to compare the published counts with the log.
+It checks the source hashes of the test programs, completion of all three runs and agreement between the counters and the client.
+This consistency check works offline.
 
-Build the two server revisions with cargo-zigbuild, Zig and the `x86_64-unknown-linux-musl` toolchain target.
-From the repository root, run these commands in a shell with enough disk space for both builds.
+To repeat the measurements, use a dedicated x86-64 Linux machine with Python 3.12, iproute2, util-linux and a checkout containing both revisions.
+The three `unshare` commands need permission to create network namespaces, bring up loopback and read process details in `/proc`.
+The test programs refuse to send requests outside a private namespace with only loopback available.
+
+Install Git, tar, a C build toolchain, Cargo, cargo-zigbuild, Zig and the `x86_64-unknown-linux-musl` target. We used rustc 1.97.1.
+The build may download dependencies. Run the commands from a writable checkout with space for both builds on a filesystem that supports
+executables and hard links. Use a temporary directory such as `/tmp` that the server workers can traverse.
 
 ```sh
 set -eu
-work=$(mktemp -d)
+work=$(mktemp -d "$PWD/jetgate-test.XXXXXXXX")
 for rev in fe04f01 3ff6553
 do
   mkdir "$work/$rev"
@@ -117,13 +129,17 @@ do
   (cd "$work/$rev" && OUT="$work/build-$rev" sh packaging/build.sh programs x86_64-musl)
   cp "$work/build-$rev/programs/x86_64-musl/jetgate" "$work/jetgate-$rev"
 done
-cp bench/reliability/*.py "$work/"
+cp bench/reliability/*.py bench/reliability/verify.rs "$work/"
 cd "$work"
+rustc --edition 2024 -O -C panic=abort --target x86_64-unknown-linux-musl verify.rs
 unshare --net sh -c 'ip link set lo up && python3 recovery.py ./jetgate-3ff6553'
 unshare --net sh -c 'ip link set lo up && python3 upgrades.py ./jetgate-fe04f01 ./jetgate-3ff6553 1000'
+unshare --net sh -c 'ip link set lo up && python3 endurance.py ./jetgate-3ff6553 full'
 ```
 
-For a short check, use `--cycles 3` for recovery and `2` pairs for upgrades. Keep the output and remove the temporary build directory when finished.
+For a short check, add `--cycles 3` to the recovery command, replace `1000` with `2` for upgrades and use `smoke` in place of `full` for 4,096 requests.
+The full endurance test targets two hours. The driver checks for a timeout after 13,500 seconds. The scripts stop on a failed check.
+Keep the output and remove the temporary build directory when finished.
 
 ### Reload and firewall tests
 

@@ -12,11 +12,8 @@ servers in our benchmark, with the firewall off and with it on, and its open sou
 
 [Website](https://jetgate.io) | [Documentation](https://jetgate.io/docs/) | [Test results](docs/numbers.md) | [Getting started](#getting-started)
 
-**Battle-tested under controlled load.** We verified all 325,636 HTTP/1.1 responses across 1,000 planned upgrades and 1,000 rollbacks.
-In 1,000 simulated application failures, all 4,000 requests returned the expected response.
-[How we tested](docs/security-testing.md#reliability-under-load) · [Run log](bench/results/reliability.txt) · [Repeat the tests](docs/security-testing.md#reproduce-the-reliability-tests)
-
-Version 1.0.0 is in preparation. We ran the tests internally. There has been no [independent security audit](#project-status).
+**Battle-tested under controlled load.** All **1 billion responses** passed verification with the firewall enabled and no client retries.
+[How we tested](docs/security-testing.md#reliability-under-load) · [Run log](bench/results/reliability.txt) · [Project status](#project-status)
 
 ## Fourteen technologies, ten of them active from the first start
 
@@ -222,7 +219,7 @@ and nothing on the server changes.
 | | |
 | --- | --- |
 | Version | Available from source. Version 1.0.0 is in preparation. |
-| Tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,000 tests of its own |
+| Internal tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,000 tests of its own |
 | Security testing | [What is tested, how, and with which result](docs/security-testing.md) |
 | Independent audit | Not carried out yet |
 | Compatibility | [What stays the same within version 1](docs/compatibility.md) and which versions receive fixes |
