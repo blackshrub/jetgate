@@ -8,10 +8,6 @@ cd "$(dirname "$0")/.."
 root=$(pwd)
 out=${OUT:-$root/target/packages}
 next=$out/next
-work=$(mktemp -d)
-box=''
-trap '[ -z "$box" ] || docker rm --force "$box" >/dev/null 2>&1; rm -rf "$work"' EXIT
-trap 'exit 1' INT TERM
 fail() { echo "FAILED on $image: $*" >&2; docker logs "$box" 2>&1 | tail -n 20 >&2; exit 1; }
 within() { docker exec "$box" sh -c "$1" >"$work/said" 2>&1 || { cat "$work/said" >&2; fail "$1"; }; }
 processes() { docker top "$box" -eo pid,comm | sed -n 's/ *jetgate$//p'; }
@@ -39,7 +35,7 @@ try() {
 
   # The update, while somebody asks for a page of their own, one time after the other. Some systems take the files of a package
   # away before they write the new ones, so the first page is not there for a moment.
-  within 'mkdir /var/www/own && echo own >/var/www/own/index.html && printf ":8080 {\n files /var/www/own\n}\n" >/etc/jetgate/sites/own.conf && jetgate reload /etc/jetgate'
+  within 'mkdir -p /var/www/own && echo own >/var/www/own/index.html && printf ":8080 {\n files /var/www/own\n}\n" >/etc/jetgate/sites/own.conf && jetgate reload /etc/jetgate'
   : >"$work/go"
   ( while [ -f "$work/go" ]; do status ":8080/"; echo; done >"$work/answers" ) &
   asking=$!
@@ -59,16 +55,33 @@ try() {
   docker rm --force "$box" >/dev/null && box=''
 }
 
+# All at the same time, each with a folder and a container of its own.
+waiting=''
 while read -r image pattern install remove; do
   [ $# = 0 ] || case " $* " in *" $image "*) ;; *) continue ;; esac
   # shellcheck disable=SC2086
   ls $out/files/$pattern >/dev/null 2>&1 || { echo "$image: left out, there is no package" >&2; continue; }
-  try "$image" "$(echo "$install" | tr '+' ' ')" "$(echo "$remove" | tr '+' ' ')" "$pattern" </dev/null
+  (
+    work=$(mktemp -d) box=''
+    trap '[ -z "$box" ] || docker rm --force "$box" >/dev/null 2>&1; rm -rf "$work"' EXIT
+    trap 'exit 1' INT TERM
+    try "$image" "$(echo "$install" | tr '+' ' ')" "$(echo "$remove" | tr '+' ' ')" "$pattern"
+  ) </dev/null &
+  waiting="$waiting $!"
 done <<'LIST'
 debian:12 *_amd64.deb dpkg+-i dpkg+-r+jetgate
+debian:13 *_amd64.deb dpkg+-i dpkg+-P+jetgate
 ubuntu:24.04 *_amd64.deb dpkg+-i dpkg+-P+jetgate
+ubuntu:26.04 *_amd64.deb dpkg+-i dpkg+-r+jetgate
 rockylinux:9 *.x86_64.rpm rpm+-U rpm+-e+jetgate
+rockylinux/rockylinux:10 *.x86_64.rpm rpm+-U rpm+-e+jetgate
+fedora:44 *.x86_64.rpm rpm+-U rpm+-e+jetgate
 opensuse/leap:15.6 *.x86_64.rpm rpm+-U rpm+-e+jetgate
+opensuse/leap:16.0 *.x86_64.rpm rpm+-U rpm+-e+jetgate
 archlinux:latest *-x86_64.pkg.tar.zst pacman+-U+--noconfirm pacman+-R+--noconfirm+jetgate
 alpine:3.22 *_x86_64.apk apk+add+--allow-untrusted apk+del+jetgate
+alpine:3.24 *_x86_64.apk apk+add+--allow-untrusted apk+del+jetgate
 LIST
+failed=0
+for one in $waiting; do wait "$one" || failed=1; done
+exit $failed
