@@ -440,7 +440,6 @@ const NOT_NEEDED: &[&str] = &[
     "acme_dns_port",
     "acme_http_port",
     "acme_shared_zone",
-    "add_header_inherit",
     "aio",
     "aio_write",
     "auth_delay",
@@ -1533,8 +1532,10 @@ impl<'a> Translator<'a> {
         for (own, theirs, usual) in [("every", "interval", "5s"), ("fails", "fails", "1"), ("passes", "passes", "1")] {
             words.extend([word(first, own), word(first, find(theirs).unwrap_or(usual))]);
         }
-        let host =
-            around.iter().find(|line| SET_HEADERS.contains(&line.name()) && line.words.get(1).is_some_and(|name| name.text == "Host"));
+        let header = if is_grpc { "grpc_set_header" } else { "proxy_set_header" };
+        let host = around
+            .iter()
+            .find(|line| line.name() == header && line.words.get(1).is_some_and(|name| name.text.eq_ignore_ascii_case("Host")));
         if let Some(name) = host.and_then(|line| line.words.get(2)).filter(|name| (is_http || is_grpc) && !name.text.contains('$')) {
             words.extend([word(first, "host"), name.clone()]);
         }
@@ -1751,6 +1752,7 @@ const MAIN: &[&str] = &["http", "stream", "user", "worker_processes", "pid", "wo
 const TRANSLATED: &[&str] = &[
     "access_log",
     "add_header",
+    "add_header_inherit",
     "alias",
     "allow",
     "auth_basic",
@@ -1851,6 +1853,14 @@ impl Translator<'_> {
             let before = out.len();
             self.setting(line, level, reach, &mut done, out);
             Self::keep_remarks(line, before, out);
+        }
+        // The mode also applies in a child that has no header directives of its own.
+        if !done.contains("header")
+            && let Some(mode) = level.one("add_header_inherit")
+            && mode.words.get(1).is_some_and(|word| word.text == "off")
+            && level.has_above(&["add_header"])
+        {
+            out.push(make(mode, "header", vec![word(&mode.words[0], "none")]));
         }
     }
 
@@ -1973,7 +1983,7 @@ impl Translator<'_> {
                 };
                 out.push(make(line, "expires", vec![own(text)]));
             }
-            "add_header" if once("header") => self.headers(level, line, out),
+            "add_header" | "add_header_inherit" if once("header") => self.headers(level, line, out),
             "error_page" if once("errors") => self.errors(level, line, out),
             "gzip" | "brotli" | "zstd" | "gzip_types" | "brotli_types" | "zstd_types" if once("compress") => {
                 self.compress(level, line, out)
@@ -2403,10 +2413,30 @@ impl Translator<'_> {
     }
 
     fn headers(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
+        if let Some(mode) = level.here(&["add_header_inherit"]).first().and_then(|line| line.words.get(1))
+            && !matches!(&*mode.text, "on" | "off" | "merge")
+        {
+            self.wrong(mode.at, "add_header_inherit expects on, off or merge", Fix::Here("on".to_owned()));
+            return;
+        }
+        // The mode itself is inherited. A local list comes first, followed by each parent that it includes.
+        let mut lines = Vec::new();
+        for at in level.all() {
+            let mode = at.word("add_header_inherit").map_or("on", |word| &word.text);
+            let here = at.here(&["add_header"]);
+            if lines.is_empty() && here.is_empty() && mode != "off" {
+                return;
+            }
+            let stop = mode == "off" || (mode == "on" && !here.is_empty());
+            lines.extend(here);
+            if stop {
+                break;
+            }
+        }
         if level.has_above(&["add_header"]) {
             out.push(make(first, "header", vec![word(&first.words[0], "none")]));
         }
-        for line in level.here(&["add_header"]) {
+        for line in lines {
             let (Some(name), Some(value)) = (line.words.get(1), line.words.get(2)) else { continue };
             let small = name.text.to_ascii_lowercase();
             if value.text.is_empty() || small == "alt-svc" {
@@ -2630,7 +2660,12 @@ impl Translator<'_> {
 
     /// Headers for the application. If all are there that every application gets, they need no line.
     fn app_headers(&mut self, level: &Level, first: &Line, out: &mut Vec<Line>) {
-        let lines = level.here(&SET_HEADERS);
+        // Each module inherits its own list, even when the other module has settings closer to the application.
+        let lines = match level.list(&["proxy_pass", "grpc_pass"]).first().map(|line| line.name()) {
+            Some("grpc_pass") => level.list(&["grpc_set_header"]),
+            Some("proxy_pass") => level.list(&["proxy_set_header"]),
+            _ => level.here(&SET_HEADERS),
+        };
         let has = |name: &str| lines.iter().any(|line| line.words.get(1).is_some_and(|word| word.text.eq_ignore_ascii_case(name)));
         let here = &first.words[0];
         // Start with the native defaults only when the file also defines these headers.
@@ -2980,6 +3015,7 @@ fn is_done_with(name: &str) -> bool {
         "cache_purge_legacy_status",
         "index",
         "add_header",
+        "add_header_inherit",
         "error_page",
         "gzip",
         "gzip_types",
@@ -3180,6 +3216,7 @@ fn is_needed(line: &Line, is_renewed: bool) -> bool {
         "source_charset",
         "override_charset",
         "add_header",
+        "add_header_inherit",
         "expires",
     ];
     let of_everybody =
@@ -3208,7 +3245,7 @@ fn place(line: &Line) -> Option<(&str, Word)> {
         _ => return None,
     };
     // `location ~\.php$` is written without a space now and then. After a sign of its own, `~$` is a pattern for names that end so.
-    let joined = ["~*", "~", "="].into_iter().filter(|_| sign.is_empty());
+    let joined = ["~*", "~", "=", "^~"].into_iter().filter(|_| sign.is_empty());
     let (sign, text) = joined
         .filter_map(|sign| Some((sign, path.text.strip_prefix(sign)?.to_owned())))
         .next()
@@ -3736,7 +3773,7 @@ impl Translator<'_> {
                     }
                 }
                 out.push(make(line, "app", vec![to]));
-                self.tell_nothing(level, line, out);
+                self.inherited_headers(level, line, out);
             }
             "grpc_pass" => {
                 let Some(to) = line.words.get(1) else { return };
@@ -3753,7 +3790,7 @@ impl Translator<'_> {
                     to.text.insert_str(0, "grpc://");
                 }
                 out.push(make(line, "app", vec![to]));
-                self.tell_nothing(level, line, out);
+                self.inherited_headers(level, line, out);
             }
             "fastcgi_pass" => self.php(level, line, out),
             "uwsgi_pass" | "scgi_pass" => self.program(level, line, out),
@@ -3768,12 +3805,14 @@ impl Translator<'_> {
         Self::keep_remarks(line, before, out);
     }
 
-    /// Without a line about headers, nginx tells the application nothing about the visitor, and calls it by its own name.
-    fn tell_nothing(&self, level: &Level, line: &Line, out: &mut Vec<Line>) {
-        let here = &line.words[0];
-        if level.list(&SET_HEADERS).is_empty() && !self.is_piece {
-            out.push(make(line, "app-header", vec![word(here, "none")]));
-            out.push(make(line, "app-header", vec![word(here, "Host"), word(here, "{app}")]));
+    /// A local header list was handled with the other settings. Otherwise select the inherited list for this application.
+    fn inherited_headers(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
+        if self.is_piece || !level.here(&SET_HEADERS).is_empty() {
+            return;
+        }
+        let other = if line.name() == "grpc_pass" { ["proxy_set_header", "proxy_pass"] } else { ["grpc_set_header", "grpc_pass"] };
+        if level.has_above(&other) || !level.has_above(&SET_HEADERS) {
+            self.app_headers(level, line, out);
         }
     }
 
@@ -3959,6 +3998,40 @@ mod tests {
         let kind = |path: &str| config.sites[0].find(path.as_bytes()).answer.fcgi().map(|fcgi| (fcgi.dialect, fcgi.gzip));
         assert_eq!(kind("/a"), Some((Dialect::Memcached, 2)));
         assert_eq!(kind("/plain/a"), Some((Dialect::Memcached, 0)));
+    }
+
+    #[test]
+    fn each_application_inherits_only_the_headers_for_its_protocol() {
+        let (_, config) = good(
+            "http { proxy_set_header X-Web site; grpc_set_header X-Call service;
+                server { listen 80;
+                    location /web { grpc_set_header X-Call ignored; proxy_pass http://localhost:8000; }
+                    location /rpc { proxy_set_header X-Web ignored; grpc_pass grpc://localhost:9000; }
+                    location /other { grpc_set_header X-Other own; grpc_pass grpc://localhost:9000; }
+                    location /default { proxy_pass http://localhost:8001; }
+                } }",
+        );
+        for (path, name, value) in
+            [("/web", "X-Web", "site"), ("/rpc", "X-Call", "service"), ("/other", "X-Other", "own"), ("/default", "X-Web", "site")]
+        {
+            let area = config.sites[0].find(path.as_bytes());
+            let headers: Vec<_> = area.settings.app_headers.iter().filter(|(name, _)| name.starts_with("X-")).cloned().collect();
+            assert_eq!(headers, [(name.to_owned(), Some(Text::fixed(value)))], "{path}");
+        }
+
+        let (_, config) = good(
+            "http { proxy_set_header X-Web site; server { location /rpc/ { grpc_pass grpc://localhost:9000;
+                location /rpc/web { proxy_pass http://localhost:8000; } } } }",
+        );
+        let has_web = |path: &str| config.sites[0].find(path.as_bytes()).settings.app_headers.iter().any(|(name, _)| name == "X-Web");
+        assert!(!has_web("/rpc/"));
+        assert!(has_web("/rpc/web"));
+    }
+
+    #[test]
+    fn joined_prefix_modifier_means_the_same_as_a_separate_one() {
+        let (new, _) = good("server { location ^~/docs/ { return 200 docs; } }");
+        assert!(new.contains("^~ /docs/*"), "{new}");
     }
 
     #[test]
@@ -4372,6 +4445,8 @@ mod tests {
         assert_eq!(checks("", "proxy_pass http://shop; health_check;"), "check / every 5s fails 1 passes 1");
         let more = "proxy_pass http://shop; proxy_set_header Host shop.test; health_check uri=/up interval=10 fails=3 passes=2 jitter=1s;";
         assert_eq!(checks("", more), "check /up every 10 fails 3 passes 2 host shop.test");
+        let both = "grpc_set_header Host rpc.test; proxy_set_header Host shop.test; proxy_pass http://shop; health_check;";
+        assert_eq!(checks("", both), "check / every 5s fails 1 passes 1 host shop.test");
         let good = "proxy_pass http://shop; proxy_set_header Host $host; health_check match=good;";
         assert_eq!(checks("match good { status 200; }", good), "check / every 5s fails 1 passes 1 status 200");
         assert_eq!(checks("match good { status 200-399 404; }", good), "check / every 5s fails 1 passes 1 status 200-399 404");

@@ -1116,6 +1116,66 @@ fn a_set_in_one_place_leaves_the_map_to_all_others() {
 }
 
 #[test]
+fn nested_matches_precede_outer_patterns_but_an_ordinary_prefix_does_not() {
+    let server = Server::with(
+        r#"events {}
+        http { server { listen 127.0.0.1:0;
+            location /docs/ {
+                location = /docs/one { return 200 exact; }
+                location ~ /(two)$ { return 200 "inner-$1"; }
+                location ^~ /docs/files/ { return 200 files; }
+            }
+            location ^~ /books/ { location ~ two$ { return 200 book; } return 200 books; }
+            location ~ ^/(docs|books)/ { return 200 "outer-$1"; }
+        } }"#,
+        &[],
+    );
+    for (path, expected) in [
+        ("/docs/one", "exact"),
+        ("/docs/two", "inner-two"),
+        ("/docs/other", "outer-docs"),
+        ("/docs/files/one", "outer-docs"),
+        ("/books/one", "books"),
+        ("/books/two", "book"),
+    ] {
+        let answer = ask(&server, path, "");
+        assert_eq!(answer.split_once("\r\n\r\n").unwrap().1, expected, "{path}");
+    }
+}
+
+#[test]
+fn inherited_response_headers_can_be_merged_or_switched_off() {
+    let server = Server::with(
+        r#"events {}
+        http { add_header X-From global;
+            server { listen 127.0.0.1:0;
+                add_header_inherit merge;
+                add_header X-From site;
+                location /docs/ {
+                    add_header X-From docs;
+                    location /docs/own { add_header_inherit on; add_header X-From own; return 200 ok; }
+                    location /docs/all { return 200 ok; }
+                }
+                location /off/ {
+                    add_header_inherit off;
+                    add_header X-From local;
+                    location /off/sub { return 200 ok; }
+                    location /off/on { add_header_inherit on; return 200 ok; }
+                }
+                location /none { add_header_inherit off; return 200 ok; }
+            }
+        }"#,
+        &[],
+    );
+    for (path, expected) in [("/docs/all", "docs site global"), ("/docs/own", "own"), ("/off/sub", ""), ("/off/on", "local"), ("/none", "")]
+    {
+        let answer = ask(&server, path, "");
+        let values = answer.lines().filter_map(|line| line.strip_prefix("X-From: ")).collect::<Vec<_>>();
+        assert_eq!(values.join(" "), expected, "{path}: {answer}");
+    }
+}
+
+#[test]
 fn paths_and_folders_lead_where_nginx_leads() {
     let origin = Origin::new(|head, _, stream| reply(stream, 200, "", format!("app {}", target(head)).as_bytes()));
     let config = r#"events {}

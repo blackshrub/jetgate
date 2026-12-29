@@ -1636,7 +1636,7 @@ impl Site {
     /// The same. `each` gets the patterns that have led there, if somebody wants to know what they have found.
     pub fn find_by<'a>(&'a self, path: &[u8], mut each: impl FnMut(&'a Pattern)) -> &'a Arc<Area> {
         let mut area = &self.area;
-        while let Some((below, pattern)) = area.find(path) {
+        while let Some((below, pattern, _)) = area.find(path) {
             area = below;
             pattern.filter(|pattern| below.keeps_parts || !pattern.names().is_empty()).into_iter().for_each(&mut each);
         }
@@ -1672,18 +1672,31 @@ impl Area {
         is_same(self) && self.cases.iter().all(|case| is_same(case))
     }
 
-    /// The block below this one that answers a path, if there is one, and its pattern if it has one.
-    fn find(&self, path: &[u8]) -> Option<(&Arc<Self>, Option<&Pattern>)> {
+    /// An exact or pattern match settles the choice. A prefix alone can still yield to a pattern one level up.
+    fn find(&self, path: &[u8]) -> Option<(&Arc<Self>, Option<&Pattern>, bool)> {
         if let Some(&number) = self.exact.get(path) {
-            return Some((&self.below[number], None));
+            return Some((&self.below[number], None, true));
         }
-        let start = self.starts.iter().find(|(start, ..)| path.starts_with(start));
-        if let Some(&(_, number, true)) = start {
-            return Some((&self.below[number], None));
+        let mut prefix = None;
+        if let Some(&(_, number, first)) = self.starts.iter().find(|(start, ..)| path.starts_with(start)) {
+            let below = &self.below[number];
+            prefix = Some((below, None, false));
+            if self.settings.like_nginx
+                && !below.below.is_empty()
+                && let Some(found) = below.find(path)
+            {
+                if found.2 {
+                    return Some(found);
+                }
+                prefix = Some(found);
+            }
+            if first {
+                return prefix;
+            }
         }
         if let Some((pattern, number)) = self.patterns.iter().find(|(pattern, _)| pattern.is_match(path)) {
-            return Some((&self.below[*number], Some(pattern)));
+            return Some((&self.below[*number], Some(pattern), true));
         }
-        start.map(|&(_, number, _)| (&self.below[number], None))
+        prefix
     }
 }

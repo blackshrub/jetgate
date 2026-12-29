@@ -96,8 +96,12 @@ If an application states the wrong encoding, `charset utf-8 from windows-1251 al
 
 ## Migrating from nginx
 
-jetgate reads `add_header`, `expires`, `charset`, `source_charset`, `override_charset`, `proxy_hide_header` and `proxy_pass_header`
-unchanged. An `add_header` line does not replace the headers of the application, as before. Three differences apply:
+jetgate reads `add_header`, `add_header_inherit`, `expires`, `charset`, `source_charset`, `override_charset`, `proxy_hide_header` and `proxy_pass_header`
+unchanged. By default, a location inherits its parent’s `add_header` lines only when it has none of its own.
+With `add_header_inherit merge`, local headers come first, followed by the parent’s headers. With `off`, only local headers apply.
+Child locations inherit the mode until they set a different one.
+
+An `add_header` line leaves application headers in place. Three differences apply.
 
 - **Removed headers:** `X-Powered-By` and the other headers listed above are removed. `proxy_pass_header X-Powered-By` allows the header
   again.
