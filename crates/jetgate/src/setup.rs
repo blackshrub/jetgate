@@ -879,7 +879,7 @@ impl Setup {
         let target = listener.and_then(|listener| self.hosts(listener).any());
         // There may be no website at all.
         static USUAL: LazyLock<Times> = LazyLock::new(Times::default);
-        self.config().sites.get(target.map_or(0, |target| target.site)).map_or(&*USUAL, |site| &site.area.settings.times)
+        self.config().sites.get(target.map_or(0, |target| target.site)).map_or_else(|| &*USUAL, |site| &site.area.settings.times)
     }
 
     pub fn ready(&self, area: &Area) -> &Ready {
