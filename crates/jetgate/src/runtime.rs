@@ -362,9 +362,18 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
     start()?;
     loop {
         let is_idle = runtime.go_round();
-        epoll.turn(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), is_idle, &mut done)?;
+        epoll.work(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), &mut done);
+        epoll.look(is_idle && done.is_empty())?;
         runtime.resume();
         runtime.look_at_clocks();
+        while epoll.hear(&mut runtime.buffers.borrow_mut(), &mut done) {
+            // First what has come, then what became of the answers, which frees their buffers.
+            for _ in 0..2 {
+                done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
+                epoll.work(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), &mut done);
+            }
+        }
+        epoll.call(&mut runtime.buffers.borrow_mut(), &mut done);
         done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
         runtime.rest();
     }
@@ -1055,6 +1064,7 @@ pub mod tests {
             fd::{AsRawFd, IntoRawFd},
             unix::net::UnixStream,
         },
+        pin::pin,
         sync::mpsc,
         thread,
     };
@@ -1130,6 +1140,54 @@ pub mod tests {
             [held, still_held, is_whole, is_empty, is_free, *receive().await == *b"What?"]
         }
         assert_eq!(in_both(rest), [[true; 6]; 2]);
+    }
+
+    #[test]
+    fn nothing_that_has_come_is_overlooked() {
+        async fn hear() -> [bool; 9] {
+            let pause = || sleep(Duration::from_millis(5));
+            let say = async |to: &Socket, what: &'static [u8]| to.send(Text::from(what.to_vec()).into(), false).await.unwrap();
+            // The end comes together with the last bytes.
+            let (other, own) = Socket::pair().unwrap();
+            own.receive_later();
+            say(&other, b"One").await;
+            drop(other);
+            pause().await;
+            let is_first = *own.receive().await.unwrap() == *b"One";
+            own.receive_later();
+            pause().await;
+            let ends = [own.is_disturbed(), own.receive().await.unwrap().is_empty()];
+            // Something comes while nobody waits for it.
+            let (other, own) = Socket::pair().unwrap();
+            say(&other, b"One").await;
+            let is_next = *own.receive().await.unwrap() == *b"One";
+            say(&other, b"Two").await;
+            pause().await;
+            own.receive_later();
+            pause().await;
+            let is_heard = own.is_disturbed() && *own.receive().await.unwrap() == *b"Two";
+            // More than one turn takes, and then nothing any more, not even the end.
+            let (mut other, own) = pair();
+            let mut first = pin!(own.receive());
+            let is_early = poll_fn(|context| Poll::Ready(first.as_mut().poll(context).is_ready())).await;
+            pause().await;
+            other.write_all(&[7; 60_000]).unwrap();
+            let mut count = first.await.unwrap().len();
+            while count < 60_000 {
+                count += own.receive().await.unwrap().len();
+            }
+            // Whoever only wants to know whether something is there learns it as often as they ask.
+            let (mut other, own) = UnixStream::pair().unwrap();
+            other.write_all(b"One").unwrap();
+            let mut is_there = [false; 2];
+            for is_there in &mut is_there {
+                let ask = Ask::Ready { descriptor: own.as_raw_fd(), events: libc::POLLIN };
+                *is_there = here().ask(ask, Keep::Nothing).once().await.is_ok();
+                pause().await;
+            }
+            [is_first, ends[0], ends[1], is_next, is_heard, !is_early, count == 60_000, is_there[0], is_there[1]]
+        }
+        assert_eq!(in_both(hear), [[true; 9]; 2]);
     }
 
     #[test]

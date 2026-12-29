@@ -35,6 +35,8 @@ use std::{
     time::Duration,
 };
 
+/// A worker keeps a new client as long as it has at most this part more of them than another one. Whoever has more answers more slowly.
+const EVEN: usize = 32;
 /// How many requests take as long as a handshake.
 const HANDSHAKE: u32 = 16;
 /// More workers than this cannot tell each other about connections, nor can they do so for more doors.
@@ -441,7 +443,7 @@ impl Worker {
             // Looking at a few of the others is nearly as good as looking at all of them, and costs less.
             let others = (0..4.min(loads.len() - 1)).map(|n| (self.number + 1 + (own + n) % (loads.len() - 1)) % loads.len());
             let least = others.filter(|&n| loads[n].ring.load(Relaxed) >= 0).min_by_key(|&n| clients(n));
-            least.filter(|&n| own > clients(n) + own / 8).unwrap_or(self.number)
+            least.filter(|&n| own > clients(n) + own / EVEN).unwrap_or(self.number)
         };
         loads[place].clients.fetch_add(1, Relaxed);
         if place == self.number {

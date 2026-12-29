@@ -12,6 +12,7 @@ use std::{
     env,
     io::{self, ErrorKind},
     mem,
+    ops::Range,
     os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
     ptr,
     sync::{Mutex, MutexGuard, OnceLock, PoisonError, RwLock},
@@ -30,12 +31,22 @@ const AT_ONCE: usize = 8;
 const TURNS: u32 = 4;
 /// How many descriptors epoll names at once.
 const NAMED: usize = 256;
+/// With so many of them the worker goes on before it looks at the next ones, and sends what has come of it. One after the other would
+/// wake the application for each request, and all at once would hold a buffer for each and have the first one wait for the last.
+const TOGETHER: usize = 16;
 const IN: u32 = libc::EPOLLIN as u32;
 const OUT: u32 = libc::EPOLLOUT as u32;
+/// The other side sends nothing more.
+const ENDED: u32 = libc::EPOLLRDHUP as u32;
+/// Epoll says each thing once, in the order in which it has happened. Otherwise a descriptor would keep its old place in the queue: those
+/// that share the connections to an application would overtake each other all the time, and some would wait much longer than others.
+const ONCE: u32 = libc::EPOLLET as u32;
 /// Epoll says these without being asked. Whatever waits learns what has happened when it is tried again.
 const BROKEN: u32 = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
 /// Stands for the mailbox, where the number of a descriptor would be.
 const MAIL: u64 = u64::MAX;
+/// The same for a descriptor that was closed after epoll had named it.
+const GONE: u64 = u64::MAX - 1;
 const MILLISECOND: u64 = 1_000_000;
 
 /// The tag of an operation, its result, and flags.
@@ -74,6 +85,8 @@ struct Work {
 struct Watch {
     /// What epoll looks for. With nothing, it does not know the descriptor.
     events: u32,
+    /// What epoll has said, as far as it may still be so. It does not say it again unless it is asked to look anew.
+    heard: u32,
     /// The operations that wait.
     waiting: Vec<u64>,
 }
@@ -89,6 +102,8 @@ pub struct Epoll {
     /// When to call, in nanoseconds, and with which tag.
     calls: BTreeSet<(u64, u64)>,
     events: Vec<libc::epoll_event>,
+    /// Those of them that nobody has looked at yet.
+    named: Range<usize>,
     /// Turns since epoll was asked.
     turns: u32,
 }
@@ -178,10 +193,12 @@ impl Work {
         match self.ask {
             // Of the workers that share a local listener, only one has to wake up.
             Ask::Accept(listener) => (listener, IN | libc::EPOLLEXCLUSIVE as u32),
-            Ask::Receive { from, .. } | Ask::Datagrams(from, _) => (from, IN),
-            Ask::Send { to, .. } | Ask::Message(to, _) => (to, OUT),
-            Ask::Connect { socket, .. } => (socket, OUT),
-            Ask::Ready { descriptor, events } => (descriptor, events as u32),
+            Ask::Datagrams(from, _) => (from, IN),
+            Ask::Message(to, _) => (to, OUT),
+            Ask::Receive { from, .. } => (from, IN | ENDED | ONCE),
+            Ask::Send { to, .. } => (to, OUT | ONCE),
+            Ask::Connect { socket, .. } => (socket, OUT | ONCE),
+            Ask::Ready { descriptor, events } => (descriptor, events as u32 | ONCE),
             Ask::Read { .. } | Ask::Write { .. } | Ask::Pass(_) => (-1, 0),
         }
     }
@@ -191,8 +208,8 @@ impl Work {
         matches!(self.ask, Ask::Accept(_) | Ask::Datagrams(..) | Ask::Message(..))
     }
 
-    /// Goes on with it. Returns its last result, or nothing if it has to wait. `fired` is what epoll has said.
-    fn go_on(&mut self, tag: u64, fired: u32, buffers: &mut Buffers, done: &mut Vec<Done>) -> Option<(i32, u32)> {
+    /// Goes on with it. Returns its last result, or nothing if it has to wait. `heard` is what epoll has said, and loses what is no longer so.
+    fn go_on(&mut self, tag: u64, heard: &mut u32, buffers: &mut Buffers, done: &mut Vec<Done>) -> Option<(i32, u32)> {
         match self.ask {
             Ask::Accept(listener) => {
                 for _ in 0..AT_ONCE {
@@ -209,23 +226,34 @@ impl Work {
             Ask::Receive { from, kind, always, .. } => {
                 for _ in 0..AT_ONCE {
                     let Some((id, start, room)) = buffers.next(kind) else {
-                        return net::more_has_come(from).then_some((-libc::ENOBUFS, 0));
+                        if net::more_has_come(from) {
+                            return Some((-libc::ENOBUFS, 0));
+                        }
+                        *heard &= !(IN | ENDED);
+                        return None;
                     };
                     // SAFETY: the buffer is free and has this much room.
                     let result = match outcome(unsafe { libc::recv(from, start.cast(), room, 0) }) {
-                        LATER => return None,
+                        LATER => {
+                            *heard &= !(IN | ENDED);
+                            return None;
+                        }
                         came @ 1.. => came,
                         last => return Some((last, 0)),
                     };
                     buffers.take(kind);
                     let is_full = result as usize == room;
                     let flags = BUFFER | u32::from(id) << 16 | if is_full { NOT_EMPTY } else { 0 };
+                    // Trying again would find nothing but the end. Whatever comes now, epoll says it.
+                    let is_all = !is_full && *heard & (ENDED | BROKEN) == 0;
+                    if is_all {
+                        *heard &= !IN;
+                    }
                     if !always {
                         return Some((result, flags));
                     }
                     done.push((tag, result, flags | MORE));
-                    // Trying again would find nothing. Whatever comes now, epoll says it.
-                    if !is_full {
+                    if is_all {
                         break;
                     }
                 }
@@ -256,10 +284,17 @@ impl Work {
                 let flags = libc::MSG_NOSIGNAL | if more { libc::MSG_MORE } else { 0 };
                 // SAFETY: the bytes are kept until the operation is finished, and so many of them are left.
                 match outcome(unsafe { libc::send(to, bytes.add(self.progress).cast(), length - self.progress, flags) }) {
-                    LATER => None,
+                    LATER => {
+                        *heard &= !OUT;
+                        None
+                    }
                     sent @ 0.. => {
                         self.progress += sent as usize;
-                        (self.progress >= length).then_some((length as i32, 0))
+                        if self.progress >= length {
+                            return Some((length as i32, 0));
+                        }
+                        *heard &= !OUT;
+                        None
                     }
                     error => Some((if self.progress > 0 { self.progress as i32 } else { error }, 0)),
                 }
@@ -291,7 +326,7 @@ impl Work {
                 // SAFETY: the bytes are kept until the operation is finished.
                 Some((outcome(unsafe { libc::pwrite(file, bytes.cast(), length, at as i64) }), 0))
             }
-            Ask::Ready { events, .. } => Some(((fired & (events as u32 | BROKEN)) as i32, 0)),
+            Ask::Ready { events, .. } => Some(((*heard & (events as u32 | BROKEN)) as i32, 0)),
             Ask::Pass(time) => {
                 // SAFETY: the time is kept until the operation is finished. It is seconds and nanoseconds, like this one.
                 let time = unsafe { time.cast::<libc::timespec>().read() };
@@ -326,6 +361,7 @@ impl Epoll {
             watches: Vec::new(),
             calls: BTreeSet::new(),
             events: vec![libc::epoll_event { events: 0, u64: 0 }; NAMED],
+            named: 0..0,
             turns: 0,
         })
     }
@@ -335,10 +371,13 @@ impl Epoll {
         self.number
     }
 
-    /// Does these jobs. If nothing has come of them and the worker `is_idle`, waits until something happens.
-    pub fn turn(&mut self, jobs: &mut Vec<Job>, buffers: &mut Buffers, is_idle: bool, done: &mut Vec<Done>) -> io::Result<()> {
+    /// Does these jobs.
+    pub fn work(&mut self, jobs: &mut Vec<Job>, buffers: &mut Buffers, done: &mut Vec<Done>) {
         jobs.drain(..).for_each(|job| self.begin(job, buffers, done));
-        let is_idle = is_idle && done.is_empty();
+    }
+
+    /// Asks epoll where something has happened. If the worker `is_idle`, waits until it does.
+    pub fn look(&mut self, is_idle: bool) -> io::Result<()> {
         self.turns += 1;
         if !is_idle && self.turns < TURNS {
             return Ok(());
@@ -355,15 +394,30 @@ impl Epoll {
             let error = io::Error::last_os_error();
             return if error.kind() == ErrorKind::Interrupted { Ok(()) } else { Err(error) };
         }
-        for place in 0..named as usize {
+        self.named = 0..named as usize;
+        Ok(())
+    }
+
+    /// Goes on with what waits for the next few descriptors that epoll has named. Returns whether there are more of them.
+    pub fn hear(&mut self, buffers: &mut Buffers, done: &mut Vec<Done>) -> bool {
+        let next = self.named.start..self.named.end.min(self.named.start + TOGETHER);
+        self.named.start = next.end;
+        for place in next {
             let event = self.events[place];
-            if event.u64 == MAIL {
-                let letters = mem::take(&mut *self.mailbox.letters());
-                done.extend(letters.into_iter().map(|tag| (tag, 0, 0)));
-            } else {
-                self.fire(event.u64 as usize, event.events, buffers, done);
+            match event.u64 {
+                MAIL => {
+                    let letters = mem::take(&mut *self.mailbox.letters());
+                    done.extend(letters.into_iter().map(|tag| (tag, 0, 0)));
+                }
+                GONE => {}
+                descriptor => self.fire(descriptor as usize, event.events, buffers, done),
             }
         }
+        !self.named.is_empty()
+    }
+
+    /// Goes on with what waits for a time that has come.
+    pub fn call(&mut self, buffers: &mut Buffers, done: &mut Vec<Done>) {
         while let Some(&(due, tag)) = self.calls.first()
             && due <= now()
         {
@@ -379,7 +433,6 @@ impl Epoll {
                 }
             }
         }
-        Ok(())
     }
 
     fn begin(&mut self, job: Job, buffers: &mut Buffers, done: &mut Vec<Done>) {
@@ -417,6 +470,11 @@ impl Epoll {
                 }
                 // Closing it is not enough: a program that is being started has it too for a moment, and so long epoll would go on.
                 self.leave(descriptor);
+                for event in &mut self.events[self.named.clone()] {
+                    if event.u64 == descriptor as u64 {
+                        event.u64 = GONE;
+                    }
+                }
                 // SAFETY: whoever asked for this has given it up.
                 unsafe { libc::close(descriptor) };
             }
@@ -441,7 +499,9 @@ impl Epoll {
 
     fn go_on(&mut self, tag: u64, buffers: &mut Buffers, done: &mut Vec<Done>) {
         let Some(work) = &mut self.works[tag as usize] else { return };
-        let Some((result, flags)) = work.go_on(tag, 0, buffers, done) else { return self.wait(tag, done) };
+        let mut nothing = 0;
+        let heard = self.watches.get_mut(work.wanted().0 as usize).map_or(&mut nothing, |watch| &mut watch.heard);
+        let Some((result, flags)) = work.go_on(tag, heard, buffers, done) else { return self.wait(tag, done) };
         let shared = work.is_shared().then(|| work.wanted().0);
         self.finish(tag, result, flags, done);
         shared.into_iter().for_each(|descriptor| self.leave(descriptor));
@@ -465,8 +525,10 @@ impl Epoll {
         if self.watches.len() <= number {
             self.watches.resize_with(number + 1, Watch::default);
         }
-        let all = self.watches[number].events | events;
-        if all != self.watches[number].events
+        let watch = &self.watches[number];
+        let all = watch.events | events;
+        // What it has said already may still be so. Asked again, it looks.
+        if (all != watch.events || watch.heard & (events | BROKEN) != 0)
             && let Err(e) = self.look_for(descriptor, all)
         {
             return self.finish(tag, -e.raw_os_error().unwrap_or(libc::EIO), 0, done);
@@ -488,7 +550,7 @@ impl Epoll {
         if unsafe { libc::epoll_ctl(self.epoll.as_raw_fd(), how, descriptor, &raw mut event) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        watch.events = events;
+        (watch.events, watch.heard) = (events, 0);
         Ok(())
     }
 
@@ -497,31 +559,39 @@ impl Epoll {
     fn leave(&mut self, descriptor: RawFd) {
         if self.watches.get(descriptor as usize).is_some_and(|watch| watch.events != 0 && watch.waiting.is_empty()) {
             let _ = self.look_for(descriptor, 0);
-            self.watches[descriptor as usize].events = 0;
+            let watch = &mut self.watches[descriptor as usize];
+            (watch.events, watch.heard) = (0, 0);
         }
     }
 
     /// Goes on with what waits for a descriptor.
     fn fire(&mut self, descriptor: usize, fired: u32, buffers: &mut Buffers, done: &mut Vec<Done>) {
-        let mut waiting = mem::take(&mut self.watches[descriptor].waiting);
-        let (mut is_wanted, mut is_shared, mut wanted) = (false, false, 0);
+        let watch = &mut self.watches[descriptor];
+        let (all, mut heard, mut waiting) = (watch.events, watch.heard | fired, mem::take(&mut watch.waiting));
+        let (mut is_wanted, mut is_shared, mut wanted, mut left) = (false, false, 0, 0);
         waiting.retain(|&tag| {
             let Some(work) = &mut self.works[tag as usize] else { return false };
             let events = work.wanted().1;
             wanted |= events;
-            if fired & (events | BROKEN) == 0 {
-                return true;
+            if heard & (events | BROKEN) != 0 {
+                is_wanted = true;
+                is_shared |= work.is_shared();
+                if let Some((result, flags)) = work.go_on(tag, &mut heard, buffers, done) {
+                    self.finish(tag, result, flags, done);
+                    return false;
+                }
             }
-            is_wanted = true;
-            is_shared |= work.is_shared();
-            let last = work.go_on(tag, fired, buffers, done);
-            if let Some((result, flags)) = last {
-                self.finish(tag, result, flags, done);
-            }
-            last.is_none()
+            left |= events;
+            true
         });
         self.watches[descriptor].waiting = waiting;
-        if !is_wanted {
+        if all & ONCE != 0 {
+            self.watches[descriptor].heard = heard;
+            // More has come than one turn takes, and epoll would not say so again.
+            if heard & left != 0 {
+                let _ = self.look_for(descriptor as RawFd, all);
+            }
+        } else if !is_wanted {
             // Nobody waits for this any more, and epoll would say it again and again. Until then it costs nothing to leave it,
             // and mostly somebody waits for it again soon.
             let _ = self.look_for(descriptor as RawFd, wanted);
