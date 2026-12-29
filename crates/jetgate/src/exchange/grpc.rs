@@ -1,13 +1,11 @@
 //! Calls with gRPC. Both directions go at once, and each piece goes on as soon as it is here: nothing is held, made smaller or stored.
 use super::{
     App, Body, Client, Fault, Head, Hold, IN_MEMORY, Kept, Known, MOST_HELD, Next, Part, Plan, Refused, Reply, Reused, Shape, Text,
-    add_lines, complete, fault, group_for, here, hold_body, http, say, write_field,
+    add_lines, complete, fault, group_for, here, hold_body, http, say, unless_gone, write_field,
 };
 use crate::{
     application::{Busy, Tried},
     grpc::{self, Call, End, Piece},
-    runtime::sleep,
-    socket::{Either, first_of},
     streams,
 };
 use grpcweb::Form;
@@ -25,9 +23,6 @@ use std::{
 
 /// A request that is not longer than this can go to another member until its answer begins.
 const MOST_KEPT: usize = 64 << 10;
-
-/// Whoever has closed its side of a connection gets what the application says within this time.
-const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// A browser cannot send a call as it is. It packs it into an ordinary request, and gets the answer in the same way: gRPC-Web.
 struct Web {
@@ -191,7 +186,7 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
         let is_again = again.is_some();
         let mut chosen = again.take().map_or_else(|| group.choose(&key, &tried, own), Ok);
         if matches!(chosen, Err(Refused::Full)) && group.has_queue() {
-            chosen = Reused::new(group.wait(&key, &tried, own)).await;
+            chosen = Reused::new(unless_gone(client, false, group.wait(&key, &tried, own))).await?;
         }
         let (number, busy) = match chosen {
             Ok(chosen) => chosen,
@@ -346,29 +341,6 @@ async fn end_with<'f>(client: &mut Client<'_>, packs: Option<Form>, fields: impl
     }
     fields.for_each(|(name, value)| write_field(name, value, &mut out));
     if let Client::Many(visitor) = client { visitor.trailers(&out) } else { client.send(Part::EMPTY, true).await }
-}
-
-/// Waits for the application as long as somebody waits for its answer.
-async fn unless_gone<T>(client: &mut Client<'_>, is_answered: bool, coming: impl Future<Output = T>) -> io::Result<T> {
-    let mut coming = pin!(coming);
-    let came = poll_fn(|context| match coming.as_mut().poll(context) {
-        Poll::Pending if client.is_silent() => Poll::Ready(None),
-        came => came.map(Some),
-    });
-    if let Some(came) = came.await {
-        return Ok(came);
-    }
-    let left = async {
-        match client {
-            Client::One(client) if !is_answered => client.has_left().await,
-            // Within an answer there is no way to ask. Hardly anybody who closes one side goes on reading.
-            _ => sleep(LAST_WORDS).await,
-        }
-    };
-    match first_of(coming, pin!(left)).await {
-        Either::First(came) => Ok(came),
-        Either::Second(()) => Err(ErrorKind::ConnectionAborted.into()),
-    }
 }
 
 /// Passes both directions on until the application has ended. Returns how the call ended if its answer is not complete.

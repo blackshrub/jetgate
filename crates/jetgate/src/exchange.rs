@@ -686,6 +686,32 @@ impl Client<'_> {
     }
 }
 
+/// Whoever has closed its side of a connection gets what the application says within this time.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
+/// Waits for the application as long as somebody waits for its answer.
+async fn unless_gone<T>(client: &mut Client<'_>, is_answered: bool, coming: impl Future<Output = T>) -> io::Result<T> {
+    let mut coming = pin!(coming);
+    let came = poll_fn(|context| match coming.as_mut().poll(context) {
+        Poll::Pending if client.is_silent() => Poll::Ready(None),
+        came => came.map(Some),
+    });
+    if let Some(came) = came.await {
+        return Ok(came);
+    }
+    let left = async {
+        match client {
+            Client::One(client) if !is_answered => client.has_left().await,
+            // Within an answer there is no way to ask. Hardly anybody who closes one side goes on reading.
+            _ => sleep(LAST_WORDS).await,
+        }
+    };
+    match first_of(coming, pin!(left)).await {
+        Either::First(came) => Ok(came),
+        Either::Second(()) => Err(ErrorKind::ConnectionAborted.into()),
+    }
+}
+
 /// What comes next of the head of an answer. Fails if nobody waits for it any more.
 async fn from_app(client: &mut Client<'_>, link: &Socket) -> io::Result<io::Result<Part>> {
     let came = poll_fn(|_| match link.poll_receive() {
@@ -1753,7 +1779,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         // From here on it counts as busy, so that nobody ends it.
         let mut chosen = again.take().map_or_else(|| group.choose(&key, &tried, bound.or(own)), Ok);
         if matches!(chosen, Err(Refused::Full)) && group.has_queue() {
-            chosen = Reused::new(group.wait(&key, &tried, bound.or(own))).await;
+            chosen = Reused::new(unless_gone(client, false, group.wait(&key, &tried, bound.or(own)))).await?;
         }
         let (number, busy) = match chosen {
             Ok(chosen) => chosen,
