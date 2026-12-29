@@ -271,7 +271,7 @@ impl Client {
     /// How much of this may leave now. An answer with a speed waits here until some of it is due.
     async fn step(&self, length: usize) -> usize {
         let Some(mut pace) = self.pace.take() else { return length };
-        let step = Reused::new(pace.next(length, self.patience.get())).await;
+        let step = Reused::room().fill(pace.next(length, self.patience.get())).await;
         self.pace.set(Some(pace));
         step
     }

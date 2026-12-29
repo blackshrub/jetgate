@@ -14,13 +14,33 @@ use std::{
 /// Something in such memory, as a box holds it.
 pub struct Reused<T: ?Sized>(NonNull<T>);
 
+/// Such memory for something that does not exist yet.
+pub struct Room<T>(NonNull<T>);
+
 impl<T> Reused<T> {
+    /// Comes before what is to be put into it, as in `Reused::room().fill(it)`. So the compiler can make it there at once. Otherwise it
+    /// would be made on the stack and copied, and with some of them these are thousands of bytes for each request.
     #[inline(always)]
-    pub fn new(it: T) -> Self {
-        let place = runtime::spare_room(Layout::new::<T>()).cast();
+    pub fn room() -> Room<T> {
+        Room(runtime::spare_room(Layout::new::<T>()).cast())
+    }
+}
+
+impl<T> Room<T> {
+    #[inline(always)]
+    pub fn fill(self, it: T) -> Reused<T> {
+        let place = self.0;
+        mem::forget(self);
         // SAFETY: the room is as large as it has to be, and nobody else has it.
         unsafe { place.write(it) };
-        Self(place)
+        Reused(place)
+    }
+}
+
+impl<T> Drop for Room<T> {
+    fn drop(&mut self) {
+        // SAFETY: nothing was put into it, and it was made for this layout.
+        unsafe { runtime::keep_room(self.0.cast(), Layout::new::<T>()) };
     }
 }
 

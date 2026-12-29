@@ -480,7 +480,7 @@ impl Runtime {
 
     /// Starts a task. It runs for the first time when the present one waits.
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> u32 {
-        let future = Some(Reused::new(future).into_task());
+        let future = Some(Reused::room().fill(future).into_task());
         let task = Task { future, due: NEVER, looked: NEVER, expired: false, is_reminded: false };
         let number = self.tasks.borrow_mut().insert(task);
         self.ready.borrow_mut().push(number);

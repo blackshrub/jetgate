@@ -215,7 +215,7 @@ pub async fn copy<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, copies: &'s 
     let is_small = !matches!(plan.body, Body::Length(length) if length > MOST_HELD);
     if has_body && !is_here(plan) && is_small && copies.iter().any(|copy| copy.with_body) {
         let hold = Hold { most: MOST_HELD, memory: MOST_HELD, otherwise: MOST_HELD, packed: None };
-        if let Err(status) = Reused::new(hold_body(client, plan, hold)).await? {
+        if let Err(status) = Reused::room().fill(hold_body(client, plan, hold)).await? {
             return Ok(Some(Next::Refuse(status)));
         }
     }

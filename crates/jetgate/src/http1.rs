@@ -140,13 +140,13 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
                 continue;
             };
             seen = false;
-            if Reused::new(exchange::run(&setup, &mut exchange::Client::One(&mut client), plan)).await.is_err() {
+            if Reused::room().fill(exchange::run(&setup, &mut exchange::Client::One(&mut client), plan)).await.is_err() {
                 // An answer that ends early must not look complete.
                 return;
             }
             limit(client.times.idle);
         }
-        let _ = Reused::new(client.leave()).await;
+        let _ = Reused::room().fill(client.leave()).await;
     }
 }
 
@@ -320,7 +320,7 @@ impl Client {
     /// How much of this may leave now. An answer with a speed waits here until some of it is due.
     async fn step(&mut self, length: usize) -> usize {
         let Some(pace) = &mut self.pace else { return STEP };
-        Reused::new(pace.next(length.min(STEP), Duration::from_millis(self.times.send.into()))).await
+        Reused::room().fill(pace.next(length.min(STEP), Duration::from_millis(self.times.send.into()))).await
     }
 
     /// Agrees to speak something else than HTTP. Returns what the client has already sent in it.
@@ -368,7 +368,7 @@ impl Client {
     /// Sends the head of an answer, and a part of a file.
     pub async fn send_file(&mut self, mut head: Text, file: &Arc<File>, range: Range<u64>) -> io::Result<()> {
         if self.pace.is_some() {
-            return Reused::new(self.send_slowly(head, file, range)).await;
+            return Reused::room().fill(self.send_slowly(head, file, range)).await;
         }
         self.end_head(&mut head);
         let left = range.end - range.start;

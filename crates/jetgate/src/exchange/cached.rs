@@ -309,10 +309,10 @@ pub async fn go<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
         Way::Past => return forward(client, plan, app).await,
         Way::Here(head, body, part) => client.answer(head, body, part, true).await?,
         // Most requests need none of this, so they should not carry the memory for it.
-        Way::Long(pieces, sender) => Reused::new(send_all(client, &mut plan.known, pieces, sender)).await?,
-        Way::Made(whole, sender) => Reused::new(send_smaller(client, &mut plan.known, whole, sender)).await?,
-        Way::Parts(page) => return Reused::new(parts::send(client, plan, app, page)).await,
-        Way::Ask(found, key) => return Reused::new(ask(client, plan, app, found, key)).await,
+        Way::Long(pieces, sender) => Reused::room().fill(send_all(client, &mut plan.known, pieces, sender)).await?,
+        Way::Made(whole, sender) => Reused::room().fill(send_smaller(client, &mut plan.known, whole, sender)).await?,
+        Way::Parts(page) => return Reused::room().fill(parts::send(client, plan, app, page)).await,
+        Way::Ask(found, key) => return Reused::room().fill(ask(client, plan, app, found, key)).await,
         Way::Refuse(status) => return Ok(Some(Next::Refuse(status))),
     }
     Ok(None)

@@ -55,7 +55,7 @@ pub fn take_out<'s>(known: &Known<'s>, what: &TakeOut) -> Next<'s> {
 /// Waits until the disk knows what was taken out, so that nobody hears of it and gets the old page after a crash.
 pub async fn once_noted<'s>(known: &Known<'s>, next: Next<'s>) -> Next<'s> {
     let live = &known.setup.live;
-    if depot::is_noted(live) || Reused::new(depot::noted(live)).await { next } else { Next::Refuse(500) }
+    if depot::is_noted(live) || Reused::room().fill(depot::noted(live)).await { next } else { Next::Refuse(500) }
 }
 
 fn told<'s>(count: usize, missing: u16) -> Next<'s> {
