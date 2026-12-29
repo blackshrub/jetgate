@@ -1,6 +1,7 @@
 //! Memory that nobody needs any more goes back to the system.
 //!
 //! The library of the system would keep nearly all that was ever in use at the same time, up to 64 MB for each thread.
+use crate::net;
 use std::{
     fs,
     path::Path,
@@ -36,6 +37,7 @@ pub fn wake() {
 pub fn rest() {
     if AWAKE.fetch_sub(1, Relaxed) == 1 {
         trim();
+        net::forget_code();
     }
 }
 

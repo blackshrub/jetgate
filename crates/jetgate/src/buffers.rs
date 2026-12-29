@@ -124,6 +124,19 @@ impl Buffers {
         self.pools[kind as usize].count
     }
 
+    /// How many pages the buffers take.
+    #[cfg(test)]
+    pub fn pages(&self) -> usize {
+        let of = |pool: &Pool| {
+            let length = pool.count * pool.size;
+            let mut there = vec![0; length / 4096];
+            // SAFETY: inside the mapping, and there is a byte for each page.
+            assert_eq!(unsafe { libc::mincore(pool.memory.cast(), length, there.as_mut_ptr()) }, 0);
+            there.iter().filter(|page| **page & 1 == 1).count()
+        };
+        self.pools.iter().filter(|pool| pool.count > 0).map(of).sum()
+    }
+
     /// How many are free for those that found none. Each time there are a few more of them, up to the most there can be.
     pub fn find(&mut self, kind: Kind, wanted: usize) -> usize {
         let pool = &mut self.pools[kind as usize];
@@ -158,6 +171,15 @@ impl Buffers {
     /// Takes the buffer that `next` has shown.
     pub fn take(&mut self, kind: Kind) {
         self.pools[kind as usize].tail -= 1;
+    }
+
+    /// Gives back the pages of the buffers, where nobody has one. They come back empty when they are needed. Without a call of the
+    /// kernel under way, and with all that it has said dealt with, none of them holds anything.
+    pub fn rest(&mut self) {
+        for pool in self.pools.iter().filter(|pool| pool.count > 0 && pool.in_use == 0) {
+            // SAFETY: inside the mapping, before the list that the kernel reads. Nobody has any of these bytes now.
+            unsafe { libc::madvise(pool.memory.cast(), pool.count * pool.size, libc::MADV_DONTNEED) };
+        }
     }
 
     /// Lets the kernel use a buffer again.

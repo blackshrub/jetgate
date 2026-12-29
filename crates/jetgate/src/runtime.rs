@@ -6,6 +6,7 @@ use crate::{
     buffers::{Buffers, Kind, Lent},
     datagram::Message,
     epoll::{self, Epoll, Job},
+    memory,
     part::{Part, Text},
     reuse::Reused,
     slab::Slab,
@@ -256,6 +257,9 @@ pub struct Runtime {
     texts: RefCell<Vec<Vec<u8>>>,
     /// The first ones have one step, the next ones two, and so on.
     rooms: RefCell<[Vec<NonNull<u8>>; STEPS]>,
+    /// How often bytes have come in, and whether what is kept for the next ones can go.
+    received: Cell<u64>,
+    has_to_rest: Cell<bool>,
     /// Milliseconds since the system started, and since 1970.
     now: Cell<u64>,
     time: Cell<u64>,
@@ -295,6 +299,8 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         has_no_buffers: Cell::new(false),
         texts: RefCell::default(),
         rooms: RefCell::new([const { Vec::new() }; STEPS]),
+        received: Cell::new(0),
+        has_to_rest: Cell::new(false),
         now: Cell::new(0),
         time: Cell::new(0),
         wheel: RefCell::new(Wheel { slots: (0..SLOTS).map(|_| Vec::new()).collect(), seen: 0, calls: Vec::new() }),
@@ -343,6 +349,7 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
         for event in &mut completions {
             runtime.complete(event.user_data(), event.result(), event.flags());
         }
+        runtime.rest();
     }
 }
 
@@ -359,6 +366,7 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
         runtime.resume();
         runtime.look_at_clocks();
         done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
+        runtime.rest();
     }
 }
 
@@ -393,6 +401,34 @@ impl Runtime {
     /// Seconds since 1970.
     pub fn second(&self) -> u64 {
         self.time.get() / 1000
+    }
+
+    // Memory.
+
+    /// How often bytes have come in until now.
+    pub fn received(&self) -> u64 {
+        self.received.get()
+    }
+
+    /// Nobody needs this worker for now, so it gives back what it keeps for the next requests.
+    pub fn rest_soon(&self) {
+        self.has_to_rest.set(true);
+    }
+
+    /// Does that. It has to come when everything that the kernel has said is dealt with, so that no buffer holds anything.
+    fn rest(&self) {
+        if !self.has_to_rest.replace(false) {
+            return;
+        }
+        self.texts.take();
+        for (place, rooms) in self.rooms.replace([const { Vec::new() }; STEPS]).into_iter().enumerate() {
+            // It never fails, as in `rounded`.
+            let Ok(layout) = Layout::from_size_align((place + 1) * STEP, 16) else { continue };
+            // SAFETY: each was allocated with this layout, and nobody has it now.
+            rooms.into_iter().for_each(|room| unsafe { alloc::dealloc(room.as_ptr(), layout) });
+        }
+        self.buffers.borrow_mut().rest();
+        memory::rest();
     }
 
     // Tasks.
@@ -658,6 +694,7 @@ impl Runtime {
         let number = tag as u32;
         if let Some(id) = cqueue::buffer_select(flags) {
             self.buffers.borrow_mut().count(id);
+            self.received.set(self.received.get() + 1);
         }
         let mut operations = self.operations.borrow_mut();
         let Some(operation) = operations.get_mut(number) else { return };
@@ -1063,6 +1100,36 @@ pub mod tests {
             here().buffers.borrow().made(Kind::Short) == before
         }
         assert_eq!(in_both(answer_all), [true; 2]);
+    }
+
+    #[test]
+    fn a_worker_that_rests_gives_back_its_memory() {
+        async fn rest() -> [bool; 6] {
+            let receive = async || {
+                let (mut other, own) = pair();
+                other.write_all(b"What?").unwrap();
+                own.receive().await.unwrap()
+            };
+            let holds = || here().buffers.borrow().pages() > 0;
+            let begin = async || {
+                memory::wake();
+                here().rest_soon();
+                sleep(Duration::from_millis(5)).await;
+            };
+            let part = receive().await;
+            assert!(part.is_lent());
+            keep_text(b"Something".to_vec());
+            let held = holds();
+            // As long as somebody has a buffer, all of its kind stay.
+            begin().await;
+            let (still_held, is_whole) = (holds(), *part == *b"What?");
+            let is_empty = here().texts.borrow().is_empty();
+            drop(part);
+            begin().await;
+            let is_free = !holds();
+            [held, still_held, is_whole, is_empty, is_free, *receive().await == *b"What?"]
+        }
+        assert_eq!(in_both(rest), [[true; 6]; 2]);
     }
 
     #[test]

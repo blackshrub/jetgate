@@ -54,6 +54,8 @@ impl<T: ?Sized> Unpin for Reused<T> {}
 impl<F: Future + ?Sized> Future for Reused<F> {
     type Output = F::Output;
 
+    // Whoever calls this must not make room for all that lies behind it. A worker did, 190 KB on its stack.
+    #[inline(never)]
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: it stays where it is until it is dropped.
         unsafe { Pin::new_unchecked(self.0.as_mut()) }.poll(context)

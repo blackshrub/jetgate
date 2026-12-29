@@ -7,8 +7,9 @@ form that counts, has visitors use it for half a minute, and builds it again wit
 side, and what is not lies elsewhere. A first visit gains most: it finds the processor busy with something else, so each piece of the
 program has to come from far away.
 
-Before that, visitors only have small answers forwarded for a few seconds, first without the firewall and then with it. The functions
-that this needs lie at the very front, the busiest first, and those that the other visitors need come after them. The system reads a
+Before that, visitors only have small answers forwarded for a few seconds, first without the firewall and then with it, over io_uring
+and then over epoll. The functions that this needs lie at the very front, the busiest first, and those that the other visitors need
+come after them. The system reads a
 program in pieces of 64 KB, so a server that only forwards then keeps less of it in memory. The linker has to know how to do this. LLD
 does, and Rust uses it on x86_64. With another one everything works as before, just without this order.
 
@@ -37,7 +38,12 @@ SECURE, PLAIN, FILES, APPLICATION, FORWARD = 8443, 8080, 8081, 8082, 8083
 SECONDS = 30
 # So long, and with so many connections, answers are only forwarded: in each of these ways, and what they need lies in this order.
 FORWARDING, CONNECTIONS = 5, 64
-WAYS = {"plain": "rules off", "guarded": "rules update off"}
+OLD = {"JETGATE_WITHOUT_IO_URING": "1"}
+WAYS = {
+    "plain": ("rules off", {}), "guarded": ("rules update off", {}),
+    # Where the system does not allow io_uring, like in most containers.
+    "old-plain": ("rules off", OLD), "old-guarded": ("rules update off", OLD),
+}
 # Without signs like a dot in the middle of a line, which an address cannot hold as they are.
 WORDS = [word for word in (ROOT / "README.md").read_text().split() if word.isascii()]
 SITE = """
@@ -234,12 +240,12 @@ def visit(server, visitor, counts):
         application = ThreadingHTTPServer(("127.0.0.1", APPLICATION), Application)
         threading.Thread(target=application.serve_forever, daemon=True).start()
         said = (folder / "said.txt").open("w")
-        for name, rules in WAYS.items():
+        for name, (rules, more) in WAYS.items():
             alone = folder / name
             alone.mkdir()
             (alone / "jetgate.conf").write_text(FORWARDS.format(rules=rules, forward=FORWARD, application=APPLICATION))
             apart = {"LLVM_PROFILE_FILE": f"{counts}/{name}-%m-%p.profraw", "JETGATE_STATE": str(alone / "state")}
-            running = subprocess.Popen([server, alone], stdout=said, stderr=said, env={**os.environ, **apart})
+            running = subprocess.Popen([server, alone], stdout=said, stderr=said, env={**os.environ, **apart, **more})
             wait(running, FORWARD, folder)
             try:
                 # The first one asks here, so that a mistake ends everything.

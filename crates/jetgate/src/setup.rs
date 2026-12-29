@@ -190,6 +190,8 @@ pub struct Lines {
 }
 
 const CODINGS: &str = "accept-encoding";
+/// After so many seconds in which nothing came in, a worker gives back the memory that it keeps for the next requests.
+const QUIET: u32 = 10;
 
 /// With these a visitor can have an application answer for another path, method or address than the one it was asked for. If such an
 /// answer were kept, everybody would get it.
@@ -1021,7 +1023,7 @@ impl Setup {
     }
 
     /// Sees to it that somebody writes the logs and closes what nobody uses. As long as there is nothing of the kind, nobody has to wake
-    /// up for it.
+    /// up for it. A worker that hears nothing for a while also gives back its memory.
     pub fn tidy(self: &Rc<Self>) {
         if self.is_tidied.replace(true) {
             return;
@@ -1029,11 +1031,23 @@ impl Setup {
         memory::wake();
         let setup = self.clone();
         here().spawn(async move {
+            let (mut seen, mut quiet, mut is_awake) = (here().received(), 0, true);
             loop {
                 sleep(Duration::from_secs(1)).await;
                 // Without it no log would be written any more, whatever else has gone wrong.
-                if faults::only(|| setup.is_tidy()) == Some(true) {
-                    return memory::rest();
+                let is_tidy = faults::only(|| setup.is_tidy()) == Some(true);
+                let received = here().received();
+                quiet = if received == seen { quiet + 1 } else { 0 };
+                seen = received;
+                if is_awake && (is_tidy || quiet == QUIET) {
+                    here().rest_soon();
+                    is_awake = false;
+                } else if !is_awake && quiet == 0 {
+                    memory::wake();
+                    is_awake = true;
+                }
+                if is_tidy {
+                    return;
                 }
             }
         });
