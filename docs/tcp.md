@@ -172,13 +172,14 @@ changes count for connections that come afterwards. After a restart, the old pro
 | `use_backend apps if { req.ssl_sni -m end .example.com }` | `tcp://*.example.com:443` |
 | `default_backend rest` | `tcp://:443` |
 | `tcp-request inspect-delay 5s` | not needed |
-| `bind :1936 ssl crt /etc/ssl/live.pem` | `tls://live.example.com:1936`, and in it `certificate /etc/ssl/live.pem /etc/ssl/live.pem` |
+| `bind :1936 ssl crt /etc/ssl/live.pem` | `tls://:1936`, and in it `certificate /etc/ssl/live.pem` |
 | `server a 10.0.0.5:3306 check inter 5s fall 3 rise 2` | `10.0.0.5:3306` in a group with `check every 5s fails 3 passes 2` |
 | `send-proxy-v2`, `send-proxy` | `app-proxy v2`, `app-proxy v1` |
 | `source 10.0.0.9` | `app-from 10.0.0.9` |
-| `timeout client 1h` and `timeout server 1h` | `idle 1h` |
+| `timeout client 1h` and `timeout server 1h` | `idle 1h`, the shorter of the two. `timeout tunnel` comes before both. |
+| `option mysql-check`, `option tcp-check` and others like them | `check every 5s`, which opens a connection and closes it again |
 | `tcp-request connection reject if !{ src 10.0.0.0/8 }` | `allow 10.0.0.0/8` |
-| `option tcplog` | `log /var/log/jetgate/db.log` |
+| `option tcplog` | `log /var/log/jetgate/tcp.log` |
 
 `balance` and the commands for the servers of a group are [with the applications](applications.md#migrating-from-haproxy).
 

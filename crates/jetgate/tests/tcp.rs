@@ -873,3 +873,29 @@ fn a_file_of_nginx_chooses_by_the_name() {
         }
     });
 }
+
+#[test]
+fn a_file_of_haproxy_sends_connections_on_by_name_and_by_port() {
+    both(|has_ring| {
+        let (names, everybody, closed) = (nobody(), nobody(), nobody());
+        let (shop, apps, back) = (named("shop"), named("apps"), echo());
+        let config = format!(
+            "defaults\nmode tcp\nfrontend names\nbind :{}\ntcp-request inspect-delay 5s\n\
+             tcp-request content accept if {{ req_ssl_hello_type 1 }}\nuse_backend shop if {{ req_ssl_sni -i shop.test }}\n\
+             use_backend apps if {{ req.ssl_sni -m end .apps.test }}\nbackend shop\nserver a {shop}\nbackend apps\nserver a {apps}\n\
+             listen db\nbind :{}\nserver a {back} check\n\
+             listen closed\nbind :{}\ntcp-request connection reject if {{ src 127.0.0.0/8 }}\nserver a {back}\n",
+            names.port(),
+            everybody.port(),
+            closed.port()
+        );
+        let _front = Server::begin(&config, &[], has_ring);
+        for (name, server) in [("shop.test", "shop"), ("a.apps.test", "apps")] {
+            let bytes = greeting(name);
+            assert!(exchange(visit(names), &bytes).unwrap() == [server.as_bytes(), &bytes].concat(), "{name}");
+        }
+        assert_eq!(exchange(visit(names), &greeting("other.test")).unwrap_or_default(), b"");
+        assert_eq!(exchange(visit(everybody), b"select 1").unwrap(), b"select 1");
+        assert_eq!(exchange(visit(closed), b"select 1").unwrap_or_default(), b"");
+    });
+}

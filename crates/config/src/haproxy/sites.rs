@@ -53,7 +53,7 @@ impl<'a> Part<'a> {
         line.words.get(2).and_then(time)
     }
 
-    fn has_log(&self) -> bool {
+    pub fn has_log(&self) -> bool {
         let is_off = |line: &Line| line.name() == "no" && line.words.get(1).is_some_and(|word| word.text == "log");
         self.find(|line| line.name() == "log" || is_off(line)).is_some_and(|line| line.name() == "log")
     }
@@ -99,20 +99,29 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
     }
     // Requests were not checked before. The first step shows what would be refused, and refuses nothing.
     let at = Word { at: lines.first().map(Line::at).unwrap_or_default(), ..Word::default() };
-    let remarks = vec![
-        "HAProxy did not check requests here. Now everything is checked, and what looks like an attack is".to_owned(),
-        "written to the log but still let through. When the log is clean, take this line out.".to_owned(),
-    ];
-    let mut out = vec![Line { words: vec![word(&at, "rules"), word(&at, "watch")], block: None, remarks }];
-    let remarks = vec!["HAProxy takes uploads of any size. A limit such as 100MB protects the applications.".to_owned()];
-    out.push(Line { words: vec![word(&at, "upload"), word(&at, "unlimited")], block: None, remarks });
     let is_front = |part: &&Part| matches!(part.head.name(), "frontend" | "listen") && part.last("disabled").is_none();
-    let has_log = parts.iter().filter(is_front).any(Part::has_log);
+    let mut out = Vec::new();
+    // Nobody looks into connections that are only sent on.
+    let has_sites = !parts.iter().filter(is_front).all(Part::is_tcp) || !parts.iter().any(|part| is_front(&part));
+    if has_sites {
+        let remarks = vec![
+            "HAProxy did not check requests here. Now everything is checked, and what looks like an attack is".to_owned(),
+            "written to the log but still let through. When the log is clean, take this line out.".to_owned(),
+        ];
+        out.push(Line { words: vec![word(&at, "rules"), word(&at, "watch")], block: None, remarks });
+        let remarks = vec!["HAProxy takes uploads of any size. A limit such as 100MB protects the applications.".to_owned()];
+        out.push(Line { words: vec![word(&at, "upload"), word(&at, "unlimited")], block: None, remarks });
+    }
+    let has_log = parts.iter().filter(is_front).any(|part| !part.is_tcp() && part.has_log());
     if has_log {
         out.push(Line { words: vec![word(&at, "log"), word(&at, LOG)], ..Line::default() });
     }
     let (mut groups, mut sites, mut behind) = (Vec::<Group>::new(), Vec::new(), Vec::<&Part>::new());
     'fronts: for part in parts.iter().filter(is_front) {
+        if part.is_tcp() {
+            sites.extend(new.passes_on(part, &parts, &mut groups, has_log));
+            continue;
+        }
         if !new.is_http(part) {
             continue;
         }
@@ -238,6 +247,9 @@ impl<'a> Sites<'a> {
             "global" => part.own.iter().for_each(|line| self.look_at_global(line)),
             "defaults" | "frontend" | "backend" | "listen" => {
                 for line in part.own {
+                    if part.is_tcp() && self.look_at_tcp(line, name == "defaults") {
+                        continue;
+                    }
                     let is_own = is_answer(line) && line.name() != "monitor-uri";
                     if name == "defaults" && (is_own || is_reply(line)) {
                         // A frontend reads its own ones, and those of a backend count when something leads there.
@@ -299,16 +311,15 @@ impl<'a> Sites<'a> {
         let is_http = mode.and_then(|line| line.words.get(1)).is_some_and(|word| word.text == "http");
         if !is_http {
             let own = mode.filter(|line| part.own.iter().any(|own| std::ptr::eq(own, *line)));
-            let text = "this part passes on connections of any kind, and jetgate reads only \"mode http\" of HAProxy yet";
-            let what =
-                "Is it for a web site? Then write \"mode http\" into it. For the rest jetgate has sites with tcp:// in its language.";
+            let text = "requests of a website cannot go to a part with another mode";
+            let what = "Write \"mode http\" into it. A part with \"mode tcp\" needs a frontend with \"mode tcp\".";
             self.wrong(own.unwrap_or(part.head).at(), text, what);
         }
         is_http
     }
 
     /// The part with the servers that requests go to.
-    fn leads_to<'p>(&mut self, part: &'p Part<'a>, parts: &'p [Part<'a>]) -> Option<&'p Part<'a>> {
+    pub fn leads_to<'p>(&mut self, part: &'p Part<'a>, parts: &'p [Part<'a>]) -> Option<&'p Part<'a>> {
         let Some(line) = part.last("default_backend") else {
             if part.own.iter().any(|line| line.name() == "server") {
                 return Some(part);

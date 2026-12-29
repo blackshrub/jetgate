@@ -507,7 +507,7 @@ impl Reader<'_, '_> {
     }
 
     /// The values in a file, one in each line.
-    fn lines_of(&mut self, file: &Word) -> Option<Vec<Word>> {
+    pub fn lines_of(&mut self, file: &Word) -> Option<Vec<Word>> {
         match fs::read_to_string(&file.text) {
             Ok(text) => {
                 let lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));

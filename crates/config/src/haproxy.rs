@@ -15,6 +15,7 @@ mod paths;
 mod replies;
 mod servers;
 mod sites;
+mod tcp;
 
 /// The file that a folder of HAProxy begins with.
 pub const MAIN: &str = "haproxy.cfg";

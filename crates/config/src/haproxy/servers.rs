@@ -93,7 +93,9 @@ impl<'a> Sites<'a> {
         let mut block: Vec<Line> = servers.iter().map(Server::line).collect();
         block.extend(self.pick(part));
         block.extend(self.check(part, &servers));
-        block.extend(self.sticky(part));
+        if !part.is_tcp() {
+            block.extend(self.sticky(part));
+        }
         if let Some(limit) = servers.iter().find_map(|server| server.limit) {
             let time = part.timeout("queue").or_else(|| part.timeout("connect"));
             block.push(Line { words: [word(limit, "queue"), word(limit, WAITING)].into_iter().chain(time).collect(), ..Line::default() });
@@ -268,7 +270,7 @@ impl<'a> Sites<'a> {
                 self.note(server.line.at(), lists::CHECKS, &format!("server {}", server.line.words[1].text));
             }
         }
-        let mut words = part.option("httpchk").map(|line| self.asks(part, line)).unwrap_or_default();
+        let mut words = part.option("httpchk").filter(|_| !part.is_tcp()).map(|line| self.asks(part, line)).unwrap_or_default();
         words.extend([word(from, "every"), every]);
         if let Some(time) = part.timeout("check") {
             words.extend([word(&time, "within"), time]);

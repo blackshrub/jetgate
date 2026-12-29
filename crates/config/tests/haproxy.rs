@@ -1040,3 +1040,114 @@ fn servers_learn_who_comes_and_from_where() {
         assert!(said.starts_with(problem), "{name}: {said}");
     }
 }
+
+#[test]
+fn connections_are_sent_on_by_port_and_by_name() {
+    let text = "global\nlog /dev/log local0\n\
+                defaults\nmode tcp\nlog global\noption tcplog\noption dontlognull\ntimeout connect 5s\ntimeout client 50000\ntimeout server 1m\n\
+                frontend db\nbind :3306\nbind *:3307\ntcp-request connection reject if !{ src 10.0.0.0/8 192.168.0.0/16 }\n\
+                tcp-request connection reject if { src 10.0.0.9 }\ndefault_backend db\n\
+                backend db\nbalance leastconn\noption mysql-check user haproxy\ntimeout tunnel 8h\nsource 10.0.0.2\n\
+                default-server inter 5s fall 3 rise 2 send-proxy-v2\n\
+                server a 10.0.0.5:3306 check weight 3\nserver b 10.0.0.6:3306 check backup\n\
+                listen mail\nbind 10.0.0.1:25 accept-proxy\nno log\nbalance source\nserver a 10.0.0.7:25 maxconn 100 send-proxy\n\
+                frontend names\nbind :443\nbind [::]:443 v6only\nacl is_shop req.ssl_sni -i shop.example.com www.example.com\n\
+                acl is_shop req_ssl_sni -m end .shop.example.com\nacl tls req.ssl_hello_type 1\n\
+                tcp-request inspect-delay 5s\ntcp-request content accept if { req_ssl_hello_type 1 }\n\
+                use_backend shop if tls is_shop\nuse_backend turn if { req_ssl_sni -i turn.example.com } or { req.ssl_sni -m end .example.org }\n\
+                use_backend shop if { req.ssl_sni a.example.org }\ndefault_backend rest\n\
+                backend shop\nserver a 10.0.0.8:443\nbackend turn\nserver a 10.0.0.9:5349\nbackend rest\nserver a 10.0.0.10:443\n";
+    let said = file("tcp", text);
+    assert_eq!(said.problems, [""; 0], "{}", said.lines);
+    assert_eq!(said.lines, include_str!("haproxy-tcp.conf"));
+    assert_eq!(
+        said.notes[1..],
+        [
+            "19: A check opens a connection to the server and closes it again, and asks for nothing in it: option mysql-check",
+            "32: These lines are about the program of HAProxy itself: v6only",
+            "40: No request comes as far as these lines: use_backend shop",
+        ]
+    );
+    let path = place("tcp.conf");
+    fs::write(&path, &said.lines).unwrap();
+    let problems: Vec<String> = check(&path).problems.iter().map(|problem| problem.text.clone()).collect();
+    fs::remove_file(&path).unwrap();
+    assert_eq!(problems, [""; 0]);
+}
+
+#[test]
+fn tls_ends_here_when_a_part_for_connections_says_so() {
+    let text = "listen live\nbind :1936 ssl crt /etc/ssl/live.pem ssl-min-ver TLSv1.3\n\
+                tcp-request content accept if { src 10.0.0.0/8 }\ntcp-request content accept if { src 192.0.2.7 }\n\
+                tcp-request content reject\nserver a 127.0.0.1:1935\n";
+    let said = file("tcp-tls", text);
+    assert_eq!(said.problems, [""; 0]);
+    let site = "group live {\n    127.0.0.1:1935\n}\n\ntls://:1936 {\n    certificate /etc/ssl/live.pem\n    tls 1.3\n    \
+                app live\n    allow 10.0.0.0/8 192.0.2.7\n}\n";
+    assert_eq!(said.lines, site);
+}
+
+/// The numbers and the first words of what is wrong with a part for connections on port 443.
+fn wrong_in_tcp(name: &str, lines: &str, servers: &str) -> Vec<String> {
+    let text = format!("frontend all\nmode tcp\nbind :443\n{lines}default_backend rest\nbackend rest\nmode tcp\n{servers}");
+    file(name, &text).problems
+}
+
+#[test]
+fn what_connections_cannot_do_is_said() {
+    let server = "server a 10.0.0.5:443 check\n";
+    let cases = [
+        ("use_backend rest if { path_beg /a }\n", server, "4: jetgate cannot ask a connection for \"path_beg /a\""),
+        ("use_backend rest if { req.ssl_sni -m reg ^a }\n", server, "4: jetgate cannot ask a connection for \"req.ssl_sni -m reg ^a\""),
+        ("use_backend rest if { src 10.0.0.1 }\n", server, "4: jetgate cannot choose the servers of a connection by this condition"),
+        ("use_backend rest if gone\n", server, "4: there is no condition \"gone\""),
+        (
+            "acl a src 10.0.0.1\nacl a req.ssl_sni -i a.org\ntcp-request content reject if a\n",
+            server,
+            "6: the lines \"acl a\" ask for different things",
+        ),
+        (
+            "use_backend rest if { req.ssl_hello_type 1 }\n",
+            server,
+            "4: jetgate cannot send TLS to one server and everything else on this port to another",
+        ),
+        (
+            "tcp-request content accept if { req.ssl_hello_type 1 }\ntcp-request content reject\n",
+            server,
+            "5: jetgate cannot say who gets in with this line and those above it",
+        ),
+        (
+            "tcp-request content accept if { src 10.0.0.1 }\ntcp-request content reject if { src 10.0.0.0/8 }\n",
+            server,
+            "5: jetgate cannot say who gets in with this line and those above it",
+        ),
+        (
+            "tcp-request connection track-sc0 src\n",
+            server,
+            "4: jetgate does not read \"tcp-request connection track-sc0\" of HAProxy yet, and visitors may get something else without it",
+        ),
+        (
+            "",
+            "option httpchk GET /primary\nserver a 10.0.0.5:5432 check\n",
+            "7: a check of these servers cannot ask for a page, and one that says no there would still get visitors",
+        ),
+        ("", "server a 10.0.0.5:443 ssl verify none\n", "7: jetgate opens no TLS to a server when it sends connections on"),
+        ("", "balance uri\nserver a 10.0.0.5:443\n", "7: nobody reads requests here, so \"uri\" cannot choose a server"),
+    ];
+    for (number, (lines, servers, problem)) in cases.into_iter().enumerate() {
+        assert_eq!(wrong_in_tcp(&format!("tcp-wrong-{number}"), lines, servers), [problem], "{lines}{servers}");
+    }
+}
+
+#[test]
+fn a_website_behind_a_part_for_connections_stays_and_a_note_says_there_is_a_shorter_way() {
+    let text = "frontend all\nmode tcp\nbind :443\nuse_backend turn if { req.ssl_sni -i turn.example.com }\ndefault_backend web\n\
+                backend turn\nmode tcp\nserver a 10.0.0.9:5349\nbackend web\nmode tcp\nserver web 127.0.0.1:8443 send-proxy-v2\n\
+                frontend web\nmode http\nbind 127.0.0.1:8443 ssl crt /etc/ssl/a.pem accept-proxy\ndefault_backend shop\n\
+                backend shop\nmode http\nhttp-request set-path /x\nserver a 10.0.0.5:80\n";
+    let said = file("tcp-shared", text);
+    assert_eq!(said.problems, [""; 0]);
+    assert!(said.lines.contains("tcp://:443 {\n    app web\n    app-proxy v2\n}"), "{}", said.lines);
+    assert!(said.lines.contains("    listen 127.0.0.1:8443 tls proxy\n"), "{}", said.lines);
+    assert!(said.notes.iter().any(|note| note.starts_with("11: Websites and other names can share a port here.")), "{:?}", said.notes);
+}

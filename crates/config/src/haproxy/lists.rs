@@ -63,6 +63,9 @@ pub const GONE: &str = " reqadd reqallow reqdel reqdeny reqiallow reqidel reqide
 pub const NEWER: &str =
     "Write the line that took its place, such as http-request set-header, http-request deny or http-response set-header.";
 
+/// Checks that speak the language of a server. With `mode tcp` they are read as one that opens a connection.
+pub const PORT_CHECKS: &str = " ldap-check mysql-check pgsql-check redis-check smtpchk ssl-hello-chk tcp-check ";
+
 /// Lines and parts that are a problem, and what can be done about them.
 pub const LATER: List = &[
     ("", " use-server ", "Write a backend with only this server, and a line \"use_backend\" that leads to it."),
@@ -72,7 +75,8 @@ pub const LATER: List = &[
     ("", " http-after-response ", "Write http-response in its place. Here such a header also stands in the answers of jetgate itself."),
     ("", " tcp-request tcp-response ", LINES),
     ("", " stick stick-table ", "To keep a visitor with the same server, write \"balance source\" in its place."),
-    ("option", " external-check ldap-check mysql-check pgsql-check redis-check smtpchk ssl-hello-chk tcp-check ", CHECK),
+    ("option", " external-check ", CHECK),
+    ("option", PORT_CHECKS, CHECK),
     ("http-check", " connect disable-on-404 set-var unset-var ", CHECK),
     ("", " external-check tcp-check ", CHECK),
     ("", " program ", "Start this program as a service of its own, and write \"# jetgate: skip\" above this part."),
