@@ -1846,7 +1846,8 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                                 return Ok(None);
                             }
                         }
-                        let result = deliver(client, plan, app, busy, link, answer, part).await;
+                        // Whoever waits for an application does not hold the room for its answer yet.
+                        let result = Reused::new(deliver(client, plan, app, busy, link, answer, part)).await;
                         let ended = plan.known.reply.ended.take().unwrap_or_else(|| here().now());
                         plan.known.reply.whole = ended - started;
                         return result;
@@ -2266,7 +2267,7 @@ async fn deliver<'s>(
     let setup = plan.known.setup;
     let finishes = plan.settings().app_finishes;
     if matches!(client, Client::Nobody) && (finishes || fill.is_some()) {
-        let _ = ahead::finish(source, fill, &setup.live.temporary).await.inspect_err(|e| fault::cut(&plan.known, e));
+        let _ = Reused::new(ahead::finish(source, fill, &setup.live.temporary)).await.inspect_err(|e| fault::cut(&plan.known, e));
         return Ok(None);
     }
     if fill.is_none() && (sender.range.is_empty() || matches!(client, Client::Nobody)) {
