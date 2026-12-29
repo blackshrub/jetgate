@@ -1,244 +1,18 @@
 //! A page behind `login with` is closed for everybody who has not signed in, whatever a request brings along.
 mod common;
 
-use aws_lc_rs::{
-    digest::{SHA256, digest},
-    signature::{Ed25519KeyPair, KeyPair},
-};
-use common::{
-    bearer::base64url,
-    origin::{Origin, reply, target},
-    *,
-};
-use signin::{Attempt, Purpose, Seal, Session};
+use common::{provider::*, *};
+use signin::{Attempt, Purpose, Session};
 use std::{
-    env, fs,
+    fs,
     path::PathBuf,
-    process::{self, Command},
-    sync::{
-        Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
-    },
+    process::Command,
+    sync::atomic::Ordering::SeqCst,
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const FAR: u64 = 99_999_999_999;
-const HOST: &str = "example.org";
-const KEY: &[u8] = b"0123456789abcdef0123456789abcdef\n";
-const BROWSER: &str = "Sec-Fetch-Mode: navigate\r\n";
-
-/// What the provider knows about a code: who may bring it, and what the token says then.
-struct Grant {
-    code: String,
-    challenge: String,
-    back: String,
-    claims: String,
-}
-
-/// A provider that is the application as well: there it answers with the request that it got.
-struct House {
-    origin: Origin,
-    folder: PathBuf,
-    answers: Arc<AtomicBool>,
-    /// Whoever asks for a token waits for ever.
-    is_silent: Arc<AtomicBool>,
-    /// Its description names a place to sign out.
-    signs_out: Arc<AtomicBool>,
-    /// The key that signs its tokens.
-    key: Arc<AtomicU8>,
-    grants: Arc<Mutex<Vec<Grant>>>,
-}
-
-impl Drop for House {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.folder);
-    }
-}
-
-impl House {
-    fn new(name: &str) -> Self {
-        let answers = Arc::new(AtomicBool::new(true));
-        let may = answers.clone();
-        let signs_out = Arc::<AtomicBool>::default();
-        let has_way_out = signs_out.clone();
-        let (is_silent, key, grants) = (Arc::<AtomicBool>::default(), Arc::new(AtomicU8::new(1)), Arc::<Mutex<Vec<Grant>>>::default());
-        let (silent, signs, open) = (is_silent.clone(), key.clone(), grants.clone());
-        let seen: Arc<OnceLock<Arc<Mutex<Vec<String>>>>> = Arc::default();
-        let all = seen.clone();
-        let origin = Origin::new(move |head, _, stream| {
-            let host = head.lines().find_map(|line| line.strip_prefix("Host: ")).unwrap_or_default();
-            let text = match target(head) {
-                "/.well-known/openid-configuration" => {
-                    while !may.load(SeqCst) {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    let mut places = vec!["authorization_endpoint", "token_endpoint", "jwks_uri"];
-                    places.extend(has_way_out.load(SeqCst).then_some("end_session_endpoint"));
-                    let places: Vec<_> = places.iter().map(|name| format!(r#""{name}":"http://{host}/{name}""#)).collect();
-                    format!(r#"{{"issuer":"http://{host}",{}}}"#, places.join(","))
-                }
-                "/jwks_uri" => keys(signs.load(SeqCst)),
-                "/token_endpoint" => {
-                    while silent.load(SeqCst) {
-                        thread::sleep(Duration::from_millis(5));
-                    }
-                    let is_ours = |request: &&String| target(request) == "/token_endpoint";
-                    let request = all.get().unwrap().lock().unwrap().iter().rfind(is_ours).unwrap().clone();
-                    let (status, text) = token_for(&request, &open, signs.load(SeqCst));
-                    return reply(stream, status, "", text.as_bytes());
-                }
-                _ => head.to_owned(),
-            };
-            reply(stream, 200, "", text.as_bytes());
-        });
-        seen.set(origin.seen.clone()).unwrap();
-        let folder = env::temp_dir().join(format!("jetgate-oidc-{name}-{}", process::id()));
-        fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("secret"), "very secret\n").unwrap();
-        fs::write(folder.join("key"), KEY).unwrap();
-        Self { origin, folder, answers, is_silent, signs_out, key, grants }
-    }
-
-    fn address(&self) -> String {
-        self.origin.address.to_string()
-    }
-
-    /// A server with the key of the tests.
-    fn server(&self, more: &str) -> Server {
-        let key = self.folder.join("key");
-        self.server_of(&self.address(), &format!("key file {}\n{more}", key.display()))
-    }
-
-    fn server_of(&self, provider: &str, more: &str) -> Server {
-        let secret = self.folder.join("secret");
-        let login = format!("login with http://{provider} {{\nclient shop\nsecret file {}\n{more}\n}}", secret.display());
-        let rest = format!("app {}\napp-header remote-user {{login.email}}\n/open {{\nlogin off\n}}", self.address());
-        let kept = "/kept/* {\ncache 1m\n}\n/each/* {\ncache 1m\ncache-key \"{path} {login.sub}\"\n}\n\
-                    /address/* {\ncache 1m\ncache-key \"{path} {login.email}\"\n}\n/group {\napp shop\n}";
-        let group = format!("group shop {{\n{}\nsticky shop-server\n}}\n", self.address());
-        Server::with(&format!("{HOST} {{\nlisten 127.0.0.1:0\nrules off\n{login}\n{rest}\n{kept}\n}}\n{group}"), &[])
-    }
-
-    /// Asks for a page, and signs in at the provider as Anna. Returns the address that leads back, and the cookie of the attempt.
-    fn sign_in(&self, server: &Server, page: &str, change: impl Fn(String) -> String) -> (String, String) {
-        let answer = ask(server, page, BROWSER);
-        let [state, nonce, challenge, back] =
-            ["state", "nonce", "code_challenge", "redirect_uri"].map(|name| field(&answer, name).to_owned());
-        let claims = format!(
-            r#"{{"iss":"http://{}","aud":"shop","sub":"17","email":"anna@example.com","nonce":"{nonce}","iat":{},"exp":{}}}"#,
-            self.address(),
-            now(),
-            now() + 300
-        );
-        let code = format!("a%2F{state}");
-        self.grants.lock().unwrap().push(Grant { code: code.clone(), challenge, back, claims: change(claims) });
-        let cookie = line(&answer, "set-cookie").split(';').next().unwrap().to_owned();
-        (format!("/.jetgate/login?code={code}&state={state}"), cookie)
-    }
-
-    fn cookie(&self, session: &Session) -> String {
-        cookie(KEY, &realm(HOST, &self.address(), "shop"), session)
-    }
-}
-
-/// A key of the provider, made for these tests.
-fn signer(number: u8) -> Ed25519KeyPair {
-    Ed25519KeyPair::from_seed_unchecked(&[number; 32]).unwrap()
-}
-
-fn keys(number: u8) -> String {
-    let public = base64url(signer(number).public_key().as_ref());
-    format!(r#"{{"keys":[{{"kty":"OKP","crv":"Ed25519","alg":"EdDSA","kid":"{number}","x":"{public}"}}]}}"#)
-}
-
-/// The line of a client that shows its secret.
-fn basic(secret: &str) -> String {
-    let mut text = base64url(format!("shop:{secret}").as_bytes()).replace('-', "+").replace('_', "/");
-    while !text.len().is_multiple_of(4) {
-        text.push('=');
-    }
-    format!("Authorization: Basic {text}\r\n")
-}
-
-/// What the token endpoint answers. A code is good once, and only for the client and the browser that have asked for it.
-fn token_for(request: &str, grants: &Mutex<Vec<Grant>>, key: u8) -> (u16, String) {
-    let (head, body) = request.split_once("\r\n\r\n").unwrap();
-    let fields: Vec<_> = body.split('&').filter_map(|pair| pair.split_once('=')).collect();
-    let field = |name: &str| fields.iter().find(|(own, _)| *own == name).map(|(_, value)| (*value).to_owned()).unwrap_or_default();
-    let mut grants = grants.lock().unwrap();
-    let found = grants.iter().position(|grant| grant.code == field("code")).map(|at| grants.remove(at));
-    let is_client = head.starts_with("POST ") && ["very%20secret", "very+secret"].iter().any(|secret| head.contains(&basic(secret)));
-    let challenge = base64url(digest(&SHA256, field("code_verifier").as_bytes()).as_ref());
-    let is_good = |grant: &Grant| {
-        is_client && field("grant_type") == "authorization_code" && grant.challenge == challenge && grant.back == field("redirect_uri")
-    };
-    let Some(grant) = found.filter(is_good) else {
-        return (400, r#"{"error":"invalid_grant","error_description":"<i>evil</i>"}"#.to_owned());
-    };
-    let text = [format!(r#"{{"alg":"EdDSA","kid":"{key}"}}"#), grant.claims].map(|part| base64url(part.as_bytes())).join(".");
-    let seal = base64url(signer(key).sign(text.as_bytes()).as_ref());
-    (200, format!(r#"{{"access_token":"1","token_type":"Bearer","id_token":"{text}.{seal}"}}"#))
-}
-
-/// A browser that the provider has sent back, with its cookies.
-fn come_back(server: &Server, back: &str, cookies: &str) -> String {
-    ask(server, back, &format!("{BROWSER}Cookie: {cookies}\r\n"))
-}
-
-/// What an answer has in it that takes the session away.
-const NO_SESSION: &str = "__Host-jetgate=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax\r\n";
-
-/// Asks to sign out. What a button sends has a body.
-fn sign_out(server: &Server, method: &str, more: &str) -> String {
-    let body = if method == "POST" { "a=b" } else { "" };
-    let head = request("/.jetgate/logout", &format!("Content-Length: {}\r\nConnection: close\r\n{more}", body.len()));
-    String::from_utf8_lossy(&server.send(&(head.replacen("GET", method, 1) + body))).into_owned()
-}
-
-/// The cookie of the session that an answer brings.
-fn session_of(answer: &str) -> &str {
-    let mut cookies = answer.lines().filter_map(|line| line.split_once(": ")?.1.split(';').next());
-    cookies.find(|cookie| cookie.starts_with("__Host-jetgate=")).unwrap_or_else(|| panic!("no session in {answer}"))
-}
-
-/// What a cookie is made for.
-fn realm(host: &str, provider: &str, client: &str) -> String {
-    format!("{host}\nhttp://{provider}\n{client}")
-}
-
-fn seal(key: &[u8]) -> Seal {
-    let mut short = [0; 32];
-    short.copy_from_slice(digest(&SHA256, key.trim_ascii()).as_ref());
-    Seal::new(&short)
-}
-
-/// The line of somebody who has signed in.
-fn cookie(key: &[u8], realm: &str, session: &Session) -> String {
-    let text = session.to_text().unwrap();
-    format!("Cookie: __Host-jetgate={}\r\n", seal(key).seal(Purpose::Session, realm, text.as_bytes(), [7; 12]))
-}
-
-fn anna(until: u64) -> Session {
-    Session { sub: "17".to_owned(), email: Some("anna@example.com".to_owned()), name: None, claims: Vec::new(), until }
-}
-
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
-}
-
-/// The value of a line in the head of an answer.
-fn line<'a>(answer: &'a str, name: &str) -> &'a str {
-    let mut lines = answer.lines().filter_map(|line| line.split_once(": "));
-    lines.find(|(own, _)| own.eq_ignore_ascii_case(name)).unwrap_or_else(|| panic!("no {name} in {answer}")).1
-}
-
-/// A field of the address that a browser is sent to.
-fn field<'a>(answer: &'a str, name: &str) -> &'a str {
-    let mut fields = line(answer, "location").split(['?', '&']).filter_map(|field| field.split_once('='));
-    fields.find(|(own, _)| *own == name).unwrap_or_else(|| panic!("no {name} in {answer}")).1
-}
-
 #[test]
 fn a_browser_is_sent_to_the_provider() {
     let house = House::new("sent");
@@ -671,4 +445,26 @@ fn an_application_gets_what_does_not_sign_out() {
     for method in ["GET", "POST"] {
         has(&sign_out(&server, method, ""), &["HTTP/1.1 200 ", &format!("{method} /.jetgate/logout ")]);
     }
+}
+
+#[test]
+fn a_browser_keeps_its_five_newest_attempts() {
+    let house = House::new("attempts");
+    let server = house.server("");
+    let (mut jar, mut attempts) = (Vec::new(), Vec::new());
+    for page in 1..=40 {
+        let answer = ask(&server, &format!("/orders?page={page}"), &format!("{BROWSER}Cookie: {}\r\n", jar.join("; ")));
+        keep(&mut jar, answer.lines().filter_map(|line| line.strip_prefix("set-cookie: ")));
+        attempts.push((house.agree(line(&answer, "location"), |claims| claims), jar.last().unwrap().clone()));
+        let newest: Vec<_> = attempts.iter().skip(attempts.len().saturating_sub(5)).map(|(_, cookie)| cookie.clone()).collect();
+        assert_eq!(jar, newest);
+    }
+    // The newest one works, and so does the oldest that is left.
+    for page in [40, 36] {
+        let answer = come_back(&server, &attempts[page - 1].0, &jar.join("; "));
+        has(&answer, &["HTTP/1.1 303 ", &format!("location: https://{HOST}/orders?page={page}\r\n")]);
+        session_of(&answer);
+    }
+    let answer = come_back(&server, &attempts[34].0, &jar.join("; "));
+    assert!(!answer.starts_with("HTTP/1.1 303 ") && !answer.contains("__Host-jetgate="), "{answer}");
 }

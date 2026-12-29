@@ -972,8 +972,8 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
         return client.answer(head, length, part, true).await;
     }
     match client {
-        Client::One(client) => client.send_file(head, file.descriptor(), range).await,
-        Client::Many(client) => client.send_file(head, file.descriptor(), range).await,
+        Client::One(client) => client.send_file(head, file.on_disk()?, range).await,
+        Client::Many(client) => client.send_file(head, file.on_disk()?, range).await,
         Client::Aside(aside) if known.within.is_some() => match includes::all_of(&Whole::File(file), includes::LONGEST_PART).await? {
             Some(text) => aside.answer(head, &text),
             None => Err(ErrorKind::OutOfMemory.into()),

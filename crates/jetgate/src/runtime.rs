@@ -20,10 +20,11 @@ use std::{
     io::{self, ErrorKind},
     marker::PhantomData,
     mem,
-    os::fd::{AsRawFd, RawFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     ptr::NonNull,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{
@@ -185,8 +186,10 @@ pub enum Keep {
     Request(Part),
     /// The same for what goes into a file. Without the file, its number could belong to another one before the kernel has looked at it.
     File(Part, #[expect(dead_code, reason = "only kept")] Arc<File>),
-    /// Memory that it writes into.
-    Room(Text),
+    /// Memory that it writes into, and the file that this comes from. The number of the file counts as with `File`.
+    Room(Text, #[expect(dead_code, reason = "only kept")] Arc<File>),
+    /// A socket of our own, for the same reason.
+    Link(#[expect(dead_code, reason = "only kept")] Rc<OwnedFd>),
     Address(#[expect(dead_code, reason = "only kept")] Box<libc::sockaddr_storage>),
     Time(#[expect(dead_code, reason = "only kept")] Box<types::Timespec>),
     Message(Box<Message>),
@@ -846,7 +849,7 @@ impl Asked {
         if !operation.finished {
             return Text::new();
         }
-        let Keep::Room(mut text) = mem::replace(&mut operation.keep, Keep::Nothing) else { return Text::new() };
+        let Keep::Room(mut text, _) = mem::replace(&mut operation.keep, Keep::Nothing) else { return Text::new() };
         if length <= text.capacity() {
             // SAFETY: the kernel has written these bytes.
             unsafe { text.set_len(length) };

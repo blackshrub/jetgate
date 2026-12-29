@@ -1,7 +1,7 @@
 //! Checks what visitors see who speak HTTP/3. They come over a real socket, and once each to a server with io_uring and without.
 mod common;
 
-use common::{authority::*, calls::Calls, origin::*, *};
+use common::{authority::*, calls::Calls, origin::*, provider::House, *};
 use protocols::http3::qpack;
 use quinn_proto::{
     Connection, ConnectionError, ConnectionHandle, DatagramEvent, Dir, Endpoint, EndpointConfig, Event, ReadError, StreamId, VarInt,
@@ -1010,4 +1010,18 @@ fn a_call_over_http3_may_be_silent() {
         client.step();
     }
     assert!(client.left.is_some());
+}
+
+#[test]
+fn a_visitor_signs_in_and_out_over_http3() {
+    let house = House::new("http3");
+    let lines = house.lines(&house.address(), &house.with_key(""));
+    for has_ring in [true, false] {
+        let server = two_sites(&lines, "respond 200", &[], has_ring);
+        let mut client = Client::new(&server);
+        house.whole_way("site.test", |method, target, more| {
+            let stream = client.ask(method, target, more, true);
+            client.answer(stream).clone()
+        });
+    }
 }

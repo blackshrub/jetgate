@@ -1285,3 +1285,64 @@ fn a_text_has_no_value_that_means_something_else() {
     }
     assert!(problems("values-right", ":80 {\nrewrite /old /new{?query}\nrespond {orig_uri}\n}\n").is_empty());
 }
+
+#[test]
+fn a_part_of_a_path_is_changed() {
+    let app = "reverse_proxy app:3000";
+    let files = "root * /srv\nfile_server";
+    for (number, (text, expected)) in [
+        (format!("route /a/* {{\nuri strip_prefix /a\n{app}\n}}"), "/a/* { app app:3000/ "),
+        (format!("uri strip_prefix /a\n{app}"), "/a { app app:3000/ "),
+        (format!("uri /a/* strip_prefix /a\nredir /a/x /y\n{app}"), "/a/x { redirect 302 /y } /a/* { app app:3000/ "),
+        (format!("uri strip_prefix /a\ntry_files {{path}} /index.html\n{files}"), "/a/* { try {path} /a/index.html "),
+        (format!("uri strip_suffix .html\n{app}"), r"rewrite ^(/.*)(?i:\.html)$ {1}"),
+        (format!("uri path_regexp ^/v([0-9]{{1,2}})(?:-[a|b])?/ /${{1}}/\n{app}"), "rewrite ^/v([0-9]{1,2})(?:-[a|b])?/(.*)$ /{1}/{2}"),
+        (format!("@a file {{path}} /index.html\nrewrite @a {{file_match.relative}}\n{files}"), "try {path} /index.html "),
+        (
+            format!("@a {{\nfile {{\ntry_files {{path}} /a.html\n}}\n}}\nrewrite @a {{http.matchers.file.relative}}\n{files}"),
+            "try {path} /a.html ",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let row = row(&format!("part-of-a-path-{number}"), text);
+        assert!(row.contains(expected) && row.contains(if text.contains(app) { "app app:3000" } else { "files /srv" }), "{text}\n{row}");
+    }
+}
+
+#[test]
+fn a_part_of_a_path_that_stays_a_mistake() {
+    let (block, whole) = ("2 jetgate leaves out the start of a path for a whole block", "for a whole site only");
+    let (several, before) = ("may change several places here", "jetgate changes the path before all other lines");
+    for (number, (text, expected)) in [
+        ("uri strip_prefix /a\nhandle /b/* {\nrespond b\n}", block),
+        ("uri strip_prefix /a/", block),
+        ("uri /b/* strip_prefix /a", block),
+        ("route /a/* {\nrespond /a/x no\nuri strip_prefix /a\n}", "4 jetgate leaves out the start"),
+        ("handle /a/* {\nlog_skip /a/x\nuri strip_prefix /a\n}", "4 jetgate leaves out the start"),
+        ("handle {\nuri strip_suffix .html\n}", whole),
+        ("uri /a/* strip_suffix .html", whole),
+        ("uri strip_suffix /", "without a slash and without a placeholder"),
+        ("uri strip_suffix .html\nredir /x.html /y", before),
+        ("uri strip_suffix .html\nheader X-Path {path}", before),
+        ("uri strip_suffix .html\nuri path_regexp ^/a/ /b/", before),
+        ("uri path_regexp /a/ /b/", several),
+        ("uri path_regexp ^/a|/b /c", several),
+        ("uri path_regexp (?i)^/a /c", several),
+        ("uri path_regexp ^/(a) /$2", several),
+        ("uri path_regexp ^/(a) /$1x", several),
+        ("uri path_regexp ^/a \"\"", several),
+        ("uri path_regexp ^/a(*) /b", "this pattern cannot be read"),
+        ("uri replace /a /b", "changes every place with this text"),
+        ("uri query -token", "does not change the query"),
+        ("@a {\nfile {path} /index.html\nmethod GET\n}\nrewrite @a {file_match.relative}", "\"rewrite\" with a fixed path"),
+        ("@a file {path} /index.html\nrewrite @a {file_match.relative}", "\"try_files\" looks for files here"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let found = problems(&format!("no-part-of-a-path-{number}"), &format!(":8080 {{\n{text}\nreverse_proxy app:3000\n}}\n"));
+        assert!(found.iter().any(|problem| problem.contains(expected)), "{text}\n{found:#?}");
+    }
+}

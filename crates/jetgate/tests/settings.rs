@@ -4,7 +4,7 @@ mod common;
 use common::{origin::*, *};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     os::unix::net::UnixStream,
     thread,
@@ -1628,6 +1628,91 @@ fn logins_and_pages_for_errors_of_caddy() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}\n{lines}");
+}
+
+/// "uri" of Caddy, and the long form of "try_files". The application answers with the first line that it gets.
+#[test]
+fn changed_paths_of_caddy() {
+    let folder = format!("{}/caddy-paths", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(format!("{folder}/pages/sub")).unwrap();
+    for (name, text) in [("index.html", "the start"), ("about.html", "about us"), ("sub/index.html", "below")] {
+        fs::write(format!("{folder}/pages/{name}"), text).unwrap();
+    }
+    let application = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = application.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for stream in application.incoming() {
+            let mut stream = stream.unwrap();
+            let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            let first = lines.next().and_then(Result::ok).unwrap_or_default();
+            lines.map_while(Result::ok).take_while(|line| !line.is_empty()).for_each(drop);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}", first.len());
+        }
+    });
+    let mut wrong = Vec::new();
+    for (text, answers) in [
+        (
+            "handle /api/* {\nuri strip_prefix /api\nreverse_proxy APP\n}\nroute /r/* {\nuri strip_prefix /r\nreverse_proxy APP\n}",
+            &[("/api/x?q=1", "GET /x?q=1 "), ("/api/a%20b", "GET /a%20b "), ("/r/x?q=1", "GET /x?q=1 "), ("/x", "")][..],
+        ),
+        (
+            "uri strip_prefix /a\nreverse_proxy APP",
+            &[
+                ("/a/x?q=1", "GET /x?q=1 "),
+                ("/a?q=1", "GET /?q=1 "),
+                ("/a/a/x", "GET /a/x "),
+                ("/ab", "GET /ab "),
+                ("/b/a/x?q=1", "GET /b/a/x?q=1 "),
+            ],
+        ),
+        (
+            "uri strip_suffix .html\nreverse_proxy APP",
+            &[
+                ("/x.html?q=1", "GET /x?q=1 "),
+                ("/x.html.html", "GET /x.html "),
+                ("/x.HTML", "GET /x "),
+                ("/.html", "GET / "),
+                ("/xhtml", "GET /xhtml "),
+                ("/x.html/y", "GET /x.html/y "),
+                ("/y%20z.html", "GET /y%20z "),
+            ],
+        ),
+        (
+            "uri path_regexp ^/old(-\\d+)?/ /new$1/\nreverse_proxy APP",
+            &[
+                ("/old/a?q=1", "GET /new/a?q=1 "),
+                ("/old-12/old/a", "GET /new-12/old/a "),
+                ("/x/old/a", "GET /x/old/a "),
+                ("/old/a%20b", "GET /new/a%20b "),
+            ],
+        ),
+        (
+            "root * FOLDER/pages\nuri strip_suffix .html\ntry_files {path} {path}.html /index.html\nfile_server",
+            &[("/about.html", "about us"), ("/about", "about us"), ("/none", "the start"), ("/", "the start")],
+        ),
+        (
+            "root * FOLDER/pages\nuri strip_prefix /a\nfile_server",
+            &[("/a/about.html", "about us"), ("/about.html", "about us"), ("/a/", "the start"), ("/a/sub", "/a/sub/\r\n")],
+        ),
+        (
+            "root * FOLDER/pages\n@a file {path} /index.html\nrewrite @a {file_match.relative}\nfile_server",
+            &[("/about.html?q=1", "about us"), ("/none", "the start")],
+        ),
+    ] {
+        let own = text.replace("APP", &address).replace("FOLDER", &folder);
+        fs::write(format!("{folder}/Caddyfile"), format!(":8080 {{\n{own}\n}}\n")).unwrap();
+        let checked = config::report::check(folder.as_ref());
+        assert!(checked.problems.is_empty(), "{text}: {:#?}", checked.problems);
+        let lines = config::tree::write(checked.lines.last().unwrap().block.as_ref().unwrap());
+        let server = site(&lines);
+        for (target, expected) in answers {
+            let answer = String::from_utf8_lossy(&server.send(&request(target, "Connection: close\r\n"))).into_owned();
+            if !answer.contains(expected) {
+                wrong.push(format!("{target} is not {expected}: {answer}\n{lines}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// As many sites with Authelia, authentik or oauth2-proxy have it: a service says who comes in, and tells the application the name.

@@ -98,7 +98,7 @@ Each page of this documentation names the directives that jetgate reads unchange
 | Copies of requests | `mirror`, `mirror_request_body` | [Shadow Traffic](copy.md#migrating-from-nginx) |
 | Files that can be changed | `dav_methods`, `dav_ext_methods`, `dav_access`, `create_full_put_path`, `min_delete_depth` | [Shared Drive](drive.md#migrating-from-nginx) |
 | Metrics | `stub_status`, Angie's `prometheus` and `api` | [Metrics](metrics.md#coming-from-nginx) |
-| TCP and TLS by server name | `stream`, `ssl_preread` | [TCP](tcp.md#coming-from-nginx) |
+| TCP and TLS by server name | `stream`, `ssl_preread` | [TCP](tcp.md#migrating-from-nginx) |
 | UDP | `listen ... udp`, `proxy_responses`, `proxy_timeout` | [UDP](udp.md#migrating-from-nginx) |
 | Signals and command line | `-t`, `-T`, `-c`, `-g`, `-s reload` | [Operation](running.md#migrating-from-nginx) |
 
@@ -175,6 +175,9 @@ the longest path decides. The translation gives each path the answer that it has
 | `reverse_proxy a:80 b:80 { lb_policy least_conn; health_uri /health }` | a [server group](applications.md#server-groups) with `pick least-busy` and `check /health` |
 | `php_fastcgi unix//run/php/php-fpm.sock` | `php /run/php/php-fpm.sock` |
 | `redir /old /new permanent` | `/old redirect 301 /new` |
+| `handle /api/* { uri strip_prefix /api; reverse_proxy 127.0.0.1:3000 }` | `/api/* app 127.0.0.1:3000/` |
+| `uri strip_suffix .html` | `rewrite ^(/.*)(?i:\.html)$ {1}` |
+| `uri path_regexp ^/old/ /new/` | `rewrite ^/old/(.*)$ /new/{1}` |
 | `header X-Frame-Options DENY` | `header X-Frame-Options DENY` |
 | `@post method POST` with `respond @post 405` | `if {method} is POST { respond 405 }` |
 | `respond "Hello {remote_host}"` | `respond 200 "Hello {peer}"` |
@@ -184,6 +187,8 @@ the longest path decides. The translation gives each path the answer that it has
 | `tls /etc/ssl/shop.pem /etc/ssl/shop.key` | `certificate /etc/ssl/shop.pem /etc/ssl/shop.key` |
 
 - **Certificates:** jetgate obtains new ones for the same names. It does not read the storage of Caddy.
+- **Changed paths:** `uri strip_suffix` and `uri path_regexp` are read for a whole site without lines for single paths. The check names every other `uri` line and says what to do about it. With
+  `handle_path` and `uri strip_prefix`, `%2F` in an address reaches the application as a slash, and capitals count in the prefix.
 - **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. A path with a login keeps this, so that nobody gets around
   it. Other paths apply as they are written, and a note names them.
 - **Values that are read:** `{host}`, `{uri}`, `{path}`, `{query}`, `{?query}`, `{method}`, `{scheme}`, `{orig_uri}`, `{remote_host}`,

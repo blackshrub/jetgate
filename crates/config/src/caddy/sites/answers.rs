@@ -6,7 +6,7 @@ use super::{
     logins::is_guard,
     matchers::{Asks, Condition, Fit, Matcher, always, is_on_path, with_groups},
     options::begin_anew,
-    paths::{Php, SCRIPT, strips, usual_try},
+    paths::{CAPITALS, Php, SCRIPT, SLASHES, split, strips, usual_try, with_try},
     proxy::App,
     smaller::WHOLE,
 };
@@ -88,6 +88,8 @@ enum Answer {
 /// What the lines of a site say.
 #[derive(Default)]
 struct Plan {
+    /// Changes the path of the whole site, before a block is looked for.
+    path: Option<Line>,
     answers: Vec<Answer>,
     changes: Vec<Change>,
     conditions: Vec<Condition>,
@@ -598,7 +600,18 @@ impl Sites<'_> {
         let (errors, pages) = self.errors(lines);
         out.extend(errors);
         let mut plan = Plan::default();
-        let mut routes = self.routes(lines, &Named::new(), None, &mut plan);
+        let parted = split(lines, ORDER);
+        let mut routes = self.routes(parted.as_deref().unwrap_or(lines), &Named::new(), None, &mut plan);
+        if parted.is_some() {
+            self.note(site.at(), SLASHES);
+            self.note(site.at(), CAPITALS);
+            // Both blocks have told about the same lines.
+            for problem in self.said.problems.split_off(before) {
+                if !self.said.problems.iter().any(|known| known.at == problem.at && known.text == problem.text) {
+                    self.said.problems.push(problem);
+                }
+            }
+        }
         self.check_names();
         sort(&mut routes);
         let has_php = plan.answers.iter().any(|answer| matches!(answer, Answer::Php(_)));
@@ -735,6 +748,7 @@ impl Sites<'_> {
             }
         }
         blocks.sort_by_key(|(path, _)| open.iter().position(|other| other == path));
+        out.extend(plan.path.clone());
         out.extend(guards);
         out.extend(blocks.into_iter().map(|(_, block)| block));
         out.extend(pages);
@@ -988,6 +1002,8 @@ impl Sites<'_> {
 
     /// The lines of a site, or of a block inside it. Those in a block do not see `cut` at the start of the path.
     fn routes(&mut self, lines: &[Line], named: &Named, cut: Option<&str>, plan: &mut Plan) -> Vec<Route> {
+        let with_try = with_try(lines);
+        let lines = with_try.as_deref().unwrap_or(lines);
         let mut named = named.clone();
         // One that nobody uses changes nothing.
         for line in lines.iter().filter(|line| line.name().starts_with('@') && lines.iter().any(|user| is_user(user, line.name()))) {
@@ -1064,7 +1080,7 @@ impl Sites<'_> {
                     own.map(|own| Change { lines: vec![own], is_late: false })
                 }
                 "uri" => {
-                    self.uri(line, words);
+                    plan.path = self.uri(line, words, lines, cut.is_some()).or(plan.path.take());
                     None
                 }
                 _ => None,
@@ -1117,8 +1133,12 @@ impl Sites<'_> {
             return None;
         };
         let start = line.words.get(1).map_or("", |path| path.text.trim_end_matches('*').trim_end_matches('/'));
-        let strip = (name == "handle" && has_path).then(|| strips(block, start)).flatten();
+        let strip = (name != "handle_path" && has_path).then(|| strips(block, start, name == "route")).flatten();
         let block: Vec<_> = block.iter().enumerate().filter(|(number, _)| Some(*number) != strip).map(|(_, line)| line.clone()).collect();
+        if strip.is_some() {
+            self.note(line.at(), SLASHES);
+            self.note(line.at(), CAPITALS);
+        }
         if name == "handle_path" || strip.is_some() {
             *fits = match fits.pop()? {
                 Fit::Start(start) if !start.is_empty() && !start.ends_with('/') => {

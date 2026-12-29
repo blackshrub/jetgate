@@ -429,7 +429,7 @@ impl Parts<'_> {
                 let range = *at..file.length.min(*at + SLICE);
                 let part = match file.part(&range) {
                     Some(part) => part,
-                    None => socket::read(file.descriptor(), range).await?,
+                    None => socket::read(file.on_disk()?, range).await?,
                 };
                 *at += part.len() as u64;
                 Ok(part)

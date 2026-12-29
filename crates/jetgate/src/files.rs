@@ -21,12 +21,9 @@ use std::{
     fs::{self, Metadata},
     io::{self, ErrorKind, Read, Write},
     ops::Range,
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::{
-            ffi::{OsStrExt, OsStringExt},
-            fs::{FileExt, MetadataExt, OpenOptionsExt},
-        },
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt},
     },
     path::Path,
     rc::Rc,
@@ -103,7 +100,7 @@ pub struct File {
 
 enum Content {
     Held(Rc<Held>),
-    Open(fs::File),
+    Open(Arc<fs::File>),
 }
 
 /// What all workers have together of a file: its bytes if it is small, and its smaller forms. Each of them counts for itself who uses
@@ -193,7 +190,7 @@ impl File {
             modified,
             date: clock::date(modified),
             etag: if is_drive { etag(&about) } else { format!("\"{modified:x}-{:x}\"", id.size) },
-            content: if is_held { Content::Held(Rc::new(Held(shared.clone()))) } else { Content::Open(file) },
+            content: if is_held { Content::Held(Rc::new(Held(shared.clone()))) } else { Content::Open(Arc::new(file)) },
             shared,
             forms: Default::default(),
             uses: Cell::default(),
@@ -251,8 +248,8 @@ impl File {
     }
 
     /// A file that is not in memory.
-    pub fn descriptor(&self) -> RawFd {
-        if let Content::Open(file) = &self.content { file.as_raw_fd() } else { -1 }
+    pub fn on_disk(&self) -> io::Result<&Arc<fs::File>> {
+        if let Content::Open(file) = &self.content { Ok(file) } else { Err(ErrorKind::NotFound.into()) }
     }
 }
 

@@ -10,6 +10,7 @@ use std::{
     cell::{Cell, RefCell},
     error::Error,
     fmt,
+    fs::File,
     future::{Future, poll_fn},
     io::{self, ErrorKind},
     mem,
@@ -17,6 +18,7 @@ use std::{
     ops::Range,
     os::fd::{AsRawFd, IntoRawFd, RawFd},
     pin::{Pin, pin},
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
@@ -504,12 +506,12 @@ impl Drop for Socket {
 }
 
 /// Reads a part of a file into memory, as much of it as is sent at once.
-pub async fn read(file: RawFd, range: Range<u64>) -> io::Result<Part> {
+pub async fn read(file: &Arc<File>, range: Range<u64>) -> io::Result<Part> {
     let length = (range.end - range.start).min(PIECE) as usize;
     let mut text = Text::new();
     text.reserve(length);
-    let ask = Ask::Read { file, at: range.start, room: text.as_mut_ptr(), length };
-    let asked = here().ask(ask, Keep::Room(text));
+    let ask = Ask::Read { file: file.as_raw_fd(), at: range.start, room: text.as_mut_ptr(), length };
+    let asked = here().ask(ask, Keep::Room(text, file.clone()));
     let (result, _) = poll_fn(|_| asked.next().map_or(Poll::Pending, Poll::Ready)).await;
     match result {
         0 => Err(ErrorKind::UnexpectedEof.into()),
@@ -753,4 +755,27 @@ pub async fn pump_both(a: &impl End, b: &impl End, times: (Duration, Duration)) 
         if is_over && (back_done || back_dry && !to_a.get()) { Poll::Ready(Ok(())) } else { Poll::Pending }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::{sleep, tests::in_both};
+
+    /// Otherwise its number could belong to a new connection before the kernel looks at it, and what came there would be lost.
+    #[test]
+    fn a_file_stays_open_until_the_kernel_has_read_it() {
+        let both = in_both(|| async {
+            let file = Arc::new(File::open("/proc/self/exe").unwrap());
+            let left = Arc::downgrade(&file);
+            let mut reading = Box::pin(read(&file, 0..4));
+            assert!(poll_fn(|context| Poll::Ready(reading.as_mut().poll(context).is_pending())).await);
+            drop(reading);
+            drop(file);
+            let is_kept = left.strong_count() == 1;
+            sleep(Duration::from_millis(200)).await;
+            (is_kept, left.strong_count())
+        });
+        assert_eq!(both, [(true, 0), (true, 0)]);
+    }
 }

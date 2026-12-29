@@ -103,8 +103,7 @@ impl Spool {
 
     /// Reads as much of this as is sent at once.
     pub async fn read(&self, range: Range<u64>) -> io::Result<Part> {
-        let file = self.0.clone().ok_or(ErrorKind::NotFound)?;
-        socket::read(file.as_raw_fd(), range).await
+        socket::read(self.0.as_ref().ok_or(ErrorKind::NotFound)?, range).await
     }
 }
 

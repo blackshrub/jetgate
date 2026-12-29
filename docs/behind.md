@@ -72,7 +72,7 @@ example.com {
 
 Every application receives `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` without configuration. The address and
 the protocol in them are those of the client. An application that expects the PROXY protocol receives it with
-[`app-proxy`](applications.md#source-address-and-proxy-protocol), also [without HTTP](tcp.md#telling-the-application-who-comes).
+[`app-proxy`](applications.md#source-address-and-proxy-protocol), also [without HTTP](tcp.md#client-address-for-the-application).
 
 The following values can be used in every line, including those for logs:
 

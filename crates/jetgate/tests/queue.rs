@@ -3,6 +3,7 @@ mod common;
 
 use common::{PATIENCE, Server, next_answer, request};
 use std::{
+    fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
     sync::{
@@ -77,10 +78,20 @@ fn site(lines: &str) -> String {
     format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp shop\n}}\n{strangers}\ngroup shop {{\n{lines}\n}}\n")
 }
 
-/// Sends a request on a connection of its own, and gives it time to line up.
+/// Sends a request on a connection of its own, and gives it time to line up once the server has read it.
 fn send(server: &Server, path: &str) -> BufReader<TcpStream> {
     let mut stream = server.connect();
     stream.write_all(request(path, "").as_bytes()).unwrap();
+    let client = format!("0100007F:{:04X}", stream.local_addr().unwrap().port());
+    let start = Instant::now();
+    // In the line of the server the client is the other side, and nothing is left to read.
+    while !fs::read_to_string("/proc/net/tcp").unwrap().lines().any(|line| {
+        let words: Vec<_> = line.split_whitespace().collect();
+        words[2] == client && words[4].ends_with(":00000000") && words[3] == "01"
+    }) {
+        assert!(start.elapsed() < Duration::from_secs(20), "nobody has read {path}");
+        thread::sleep(Duration::from_millis(1));
+    }
     thread::sleep(Duration::from_millis(60));
     BufReader::new(stream)
 }

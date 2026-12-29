@@ -316,6 +316,9 @@ fn members(folder: &File) -> io::Result<impl Iterator<Item = io::Result<(Vec<u8>
     Ok(all.map(|entry| entry.map(|entry| (entry.file_name().into_vec(), entry))))
 }
 
+/// Whoever changes what is said about a file, or puts another one at its place. Two at the same time would lose what one of them says.
+static ONE: Mutex<()> = Mutex::new(());
+
 /// What programs have said about a file, or about something in a folder. A link has nothing of its own.
 fn said_about(file: &File, member: Option<&[u8]>) -> Vec<u8> {
     let own = format!("/proc/self/fd/{}", file.as_raw_fd()).into_bytes();
@@ -325,14 +328,21 @@ fn said_about(file: &File, member: Option<&[u8]>) -> Vec<u8> {
     };
     let Ok(path) = CString::new(path) else { return Vec::new() };
     // SAFETY: both texts end with a zero, and the system writes no more than there is room.
-    let read = |room: &mut [u8]| unsafe { ask(path.as_ptr(), PROPERTIES.as_ptr(), room.as_mut_ptr().cast(), room.len()) };
-    // Without room, the system says how much it would be.
-    let mut text = vec![0; usize::try_from(read(&mut [])).unwrap_or_default()];
-    if !text.is_empty() {
-        let length = usize::try_from(read(&mut text)).unwrap_or_default();
-        text.truncate(length);
+    let read = |room: &mut [u8]| -> isize { unsafe { ask(path.as_ptr(), PROPERTIES.as_ptr(), room.as_mut_ptr().cast(), room.len()) } };
+    loop {
+        // Without room, the system says how much it would be.
+        let mut text = vec![0; usize::try_from(read(&mut [])).unwrap_or_default()];
+        if text.is_empty() {
+            return text;
+        }
+        let length = read(&mut text);
+        // It has become longer in between.
+        if length < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ERANGE) {
+            continue;
+        }
+        text.truncate(usize::try_from(length).unwrap_or_default());
+        return text;
     }
-    text
 }
 
 /// Keeps what programs have said about a file.
@@ -630,12 +640,18 @@ impl Work {
         let old = arrival.goal.about().map_err(failed)?;
         self.judge_goal(&self.here, old.as_ref())?;
         is_replaceable(old.as_ref())?;
-        // What programs have said about a file also counts for its new content.
+        if old.is_some() {
+            // A large file takes its time, and nobody else has to wait for that.
+            arrival.file.sync_data().map_err(failed)?;
+        }
+        // What programs have said about a file also counts for its new content, and so does what they say right now.
+        let one = old.is_some().then(|| ONE.lock().unwrap_or_else(PoisonError::into_inner));
         let said = if old.is_some() { said_about(&arrival.goal.folder, Some(arrival.goal.name.as_bytes())) } else { Vec::new() };
         settle(&mut arrival, self.drive.mode, changed, &said, old.is_some()).map_err(|e| match e.kind() {
             ErrorKind::AlreadyExists => 409.into(),
             _ => failed(e),
         })?;
+        drop(one);
         let mut said = Said::from(if old.is_some() { 204 } else { 201 });
         write_field(b"etag", files::etag(&arrival.file.metadata().map_err(failed)?).as_bytes(), &mut said.head);
         Ok(said)
@@ -986,11 +1002,9 @@ impl Work {
 
     /// Keeps what a program says about a file.
     pub fn patch(&self, changes: Vec<Change>) -> Done {
-        static ONE: Mutex<()> = Mutex::new(());
+        let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let (about, file) = self.source().map_err(|e| no(&self.here.on_disk, &e))?;
         self.judge(Some(&about), &[(&self.here.on_disk, false)])?;
-        // Two at the same time would lose what one of them says.
-        let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let (mut own, is_from_windows) = (Properties::read(&said_about(&file, None)), dav::is_from_windows(&changes));
         let mut said = own.change(changes);
         let is_fine = said.iter().all(|(_, status)| *status == 200);

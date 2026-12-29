@@ -14,12 +14,14 @@ use crate::{
 };
 use config::model::{self, REQUEST_HEAD};
 use std::{
+    fs::File,
     future::{pending, poll_fn},
     io::{self, Write},
     mem,
     ops::Range,
-    os::fd::RawFd,
+    os::fd::AsRawFd,
     rc::Rc,
+    sync::Arc,
     task::Poll,
     time::Duration,
 };
@@ -359,7 +361,7 @@ impl Client {
     }
 
     /// Sends the head of an answer, and a part of a file.
-    pub async fn send_file(&mut self, mut head: Text, file: RawFd, range: Range<u64>) -> io::Result<()> {
+    pub async fn send_file(&mut self, mut head: Text, file: &Arc<File>, range: Range<u64>) -> io::Result<()> {
         if self.pace.is_some() {
             return Reused::new(self.send_slowly(head, file, range)).await;
         }
@@ -367,7 +369,10 @@ impl Client {
         let left = range.end - range.start;
         self.sent = (head.len() as u64 + left, head.len() as u64);
         if !self.socket.is_secure() {
-            return self.pour(head.into(), Source::File(file, range.start), &mut { left }, Duration::ZERO, None).await.map(|_| ());
+            return self
+                .pour(head.into(), Source::File(file.as_raw_fd(), range.start), &mut { left }, Duration::ZERO, None)
+                .await
+                .map(|_| ());
         }
         let (mut at, mut head) = (range.start, Some(head));
         while at < range.end {
@@ -384,7 +389,7 @@ impl Client {
     }
 
     /// The same for an answer with a speed, which leaves in small steps.
-    async fn send_slowly(&mut self, head: Text, file: RawFd, range: Range<u64>) -> io::Result<()> {
+    async fn send_slowly(&mut self, head: Text, file: &Arc<File>, range: Range<u64>) -> io::Result<()> {
         let (mut at, mut head) = (range.start, Some(head));
         while at < range.end {
             let part = socket::read(file, at..range.end).await?;

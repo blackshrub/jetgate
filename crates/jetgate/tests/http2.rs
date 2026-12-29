@@ -1,7 +1,11 @@
 //! Checks what visitors see who speak HTTP/2. The client writes and reads every frame itself.
 mod common;
 
-use common::{origin::*, *};
+use common::{
+    origin::*,
+    provider::{HOST, House},
+    *,
+};
 use protocols::http2::hpack::{Decoder, Encoder};
 use std::{
     collections::HashMap,
@@ -1014,4 +1018,15 @@ fn new_rules_only_watch_over_http2_too() {
             assert_eq!(client.answer(stream).status(), status, "{form}");
         }
     }
+}
+
+#[test]
+fn a_visitor_signs_in_and_out_over_http2() {
+    let house = House::new("http2");
+    let server = house.server("");
+    let mut client = Client::new(&server);
+    house.whole_way(HOST, |method, target, more| {
+        let stream = client.ask(method, target, more, true);
+        client.answer(stream).clone()
+    });
 }

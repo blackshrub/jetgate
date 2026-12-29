@@ -6,6 +6,7 @@ pub mod calls;
 pub mod forms;
 pub mod logins;
 pub mod origin;
+pub mod provider;
 pub mod visitors;
 
 use std::{

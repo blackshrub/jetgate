@@ -3151,10 +3151,10 @@ Caddyfile:7:5: jetgate does not change the query of a request
     |     ^^^
   Take the line out if the application does without it
 
-Caddyfile:8:5: jetgate does not change a part of a path with "uri"
+Caddyfile:8:5: "uri path_regexp" may change several places here, and jetgate changes the start of a path once
   8 |     uri path_regexp /+ /
     |     ^^^
-  jetgate has a line for that: rewrite ^/old/(.*)$ /new/{1}
+  Begin the pattern with ^ and the new text with /, as in: uri path_regexp ^/old/ /new/
 
 Caddyfile:10:9: jetgate does not read "rewrite" inside another block
   10 |         rewrite /shop/old /shop/new
@@ -3796,4 +3796,35 @@ jetgate.conf:11:9: "login" stands in this block twice, and only the last one wou
 
 2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== Caddy: a part of a path is changed
+:8080 {
+    uri strip_suffix .html
+    uri replace /a /b
+    uri path_regexp /old/ /new/
+    redir /x /y
+    reverse_proxy app:3000
+}
+---
+Caddyfile:2:5: jetgate changes the path before all other lines, and "uri" in this site depends on the path
+  2 |     uri strip_suffix .html
+    |     ^^^
+  Give the paths of "uri strip_suffix" a site of their own
+
+Caddyfile:3:5: "uri replace" changes every place with this text, and jetgate changes a path as a whole
+  3 |     uri replace /a /b
+    |     ^^^
+  jetgate has a line for that: rewrite ^/old/(.*)$ /new/{1}
+
+Caddyfile:4:5: "uri path_regexp" may change several places here, and jetgate changes the start of a path once
+  4 |     uri path_regexp /old/ /new/
+    |     ^^^
+  Begin the pattern with ^ and the new text with /, as in: uri path_regexp ^/old/ /new/
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check Caddyfile
+
+Notes:
+  Caddyfile:1: Caddy compresses only with "encode", and jetgate compresses texts by itself unless a site has "compress off"
+  Caddyfile:5: Caddy takes /x in large and small letters, and jetgate only as it is written here
 

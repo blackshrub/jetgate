@@ -13,12 +13,13 @@ use crate::{
 use protocols::Fields;
 use std::{
     cell::{Cell, LazyCell, RefCell},
+    fs::File,
     hash::{BuildHasher, RandomState},
     io::{self, ErrorKind},
     mem,
     ops::Range,
-    os::fd::RawFd,
     rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -276,7 +277,7 @@ impl Client {
     }
 
     /// Sends the head of an answer, and a part of a file.
-    pub async fn send_file(&self, head: Text, file: RawFd, range: Range<u64>) -> io::Result<()> {
+    pub async fn send_file(&self, head: Text, file: &Arc<File>, range: Range<u64>) -> io::Result<()> {
         let (mut at, mut head) = (range.start, Some(head));
         while at < range.end {
             // The next piece is read while the last one leaves.

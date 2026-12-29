@@ -381,11 +381,11 @@ impl Session {
     }
 
     /// Passes on what the server says. None says that it is gone.
-    async fn hear(&self, link: &OwnedFd, member: &Member) -> Option<Ended> {
+    async fn hear(&self, link: &Rc<OwnedFd>, member: &Member) -> Option<Ended> {
         let since = Instant::now();
         let mut is_first = true;
         loop {
-            let asked = here().ask(Ask::Datagrams(link.as_raw_fd(), datagram::shape()), Keep::Nothing);
+            let asked = here().ask(Ask::Datagrams(link.as_raw_fd(), datagram::shape()), Keep::Link(link.clone()));
             let error = loop {
                 let next = poll_fn(|_| match asked.next() {
                     Some(next) => Poll::Ready(Some(next)),
