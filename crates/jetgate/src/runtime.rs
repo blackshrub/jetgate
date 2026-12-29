@@ -370,6 +370,9 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
             // First what has come, then what became of the answers, which frees their buffers.
             for _ in 0..2 {
                 done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
+                if !epoll.is_urgent(&jobs.borrow()) {
+                    break;
+                }
                 epoll.work(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), &mut done);
             }
         }
