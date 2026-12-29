@@ -249,15 +249,15 @@ fn go_on(connection: &mut Connection, number: u32, open: &mut Open, sent: &Atomi
 /// HTTP/1.1: short answers, or a WebSocket that says hello once.
 fn talk_plainly(mut stream: TcpStream, mut head: String, seen: &Mutex<Vec<String>>) -> io::Result<()> {
     let mut room = [0; 1 << 14];
-    if head.contains("upgrade: websocket") {
-        let accept = "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
-        write!(stream, "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n{accept}\r\n\r\n")?;
-        let _ = stream.read(&mut room)?;
-        stream.write_all(b"\x81\x05hello")?;
-    }
     while !head.is_empty() {
+        // A client can check the request log as soon as it receives the reply.
         seen.lock().unwrap().push(format!("plain {head}"));
-        if !head.contains("upgrade: websocket") {
+        if head.contains("upgrade: websocket") {
+            let accept = "sec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+            write!(stream, "HTTP/1.1 101 Switching Protocols\r\nconnection: upgrade\r\nupgrade: websocket\r\n{accept}\r\n\r\n")?;
+            let _ = stream.read(&mut room)?;
+            stream.write_all(b"\x81\x05hello")?;
+        } else {
             stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\ncontent-length: 5\r\n\r\nhello")?;
         }
         let size = stream.read(&mut room)?;

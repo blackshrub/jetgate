@@ -604,6 +604,31 @@ fn nobody_notices_that_another_server_takes_over() {
     }
 }
 
+/// The process in the middle has begun to exit and cannot forward the signal any more.
+/// Its child is still serving. A single stop request to the original PID must reach it.
+#[test]
+fn a_stop_reaches_a_server_adopted_after_the_signal() {
+    use std::process::Stdio;
+    let script = r#"
+        (trap 'exit 0' TERM; sleep 5 & echo ready; wait) &
+        export JETGATE_TASK='stand in'
+        exec "$1"
+    "#;
+    let mut first = Command::new("sh").args(["-c", script, "test", env!("CARGO_BIN_EXE_jetgate")]).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(first.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    let pid = first.id();
+    wait_until("the supervisor listens for signals", || {
+        fs::read_dir(format!("/proc/{pid}/fd"))
+            .unwrap()
+            .flatten()
+            .any(|fd| fs::read_link(fd.path()).is_ok_and(|path| path == std::path::Path::new("anon_inode:[signalfd]")))
+    });
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    assert_eq!(first.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+}
+
 #[test]
 fn many_servers_can_follow_each_other() {
     let application = Application::start();

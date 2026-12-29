@@ -13,7 +13,7 @@ use crate::{
 };
 use config::report::count;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io, mem, ptr,
     time::{Duration, Instant},
 };
@@ -413,19 +413,39 @@ pub(super) fn stand_in(signals: &super::Signals) -> i32 {
     // SAFETY: the call takes no pointer.
     unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
     let mut last = 0;
+    let mut stopping = None;
+    let mut told = BTreeSet::new();
     loop {
         loop {
             let mut status = 0;
             // SAFETY: the status has room for what the kernel writes.
             match unsafe { libc::waitpid(-1, &raw mut status, libc::WNOHANG) } {
                 0 => break,
-                1.. => last = status,
+                pid @ 1.. => {
+                    last = status;
+                    told.remove(&pid);
+                }
                 _ => return last,
+            }
+        }
+        // A child already exiting may never read the stop signal. Once it has
+        // exited, its children belong to us. Tell each new arrival once.
+        if let Some(signal) = stopping {
+            for child in handover::children() {
+                if told.insert(child) {
+                    pass_on(child, signal);
+                }
             }
         }
         signals.wait();
         while let Some(heard) = signals.next() {
-            if heard.signal != libc::SIGCHLD && !heard.is_for_all {
+            if heard.signal == libc::SIGCHLD || heard.is_for_all {
+                continue;
+            }
+            if matches!(heard.signal, libc::SIGTERM | libc::SIGINT | libc::SIGQUIT) {
+                stopping = Some(heard.signal);
+                told.clear();
+            } else {
                 handover::children().into_iter().for_each(|child| pass_on(child, heard.signal));
             }
         }
