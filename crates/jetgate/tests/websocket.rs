@@ -2,7 +2,7 @@
 mod common;
 
 use common::{
-    Server, ask, has, newer_rules, on_trial,
+    PATIENCE, Server, ask, has, newer_rules, on_trial,
     origin::{Notes, Origin, frame, next_frame, noted, talker},
     request,
 };
@@ -115,10 +115,18 @@ fn a_message_reaches_the_application_only_after_the_rules() {
             assert!(server.logged(&format!("firewall: client 127.0.0.1 {word} at example.org GET /chat: [file")));
         }
         let line = "jetgate_firewall_messages_total{site=\"example.org\",verdict=";
-        let page = ask(&server, "/numbers", "Connection: close\r\n");
+        // The request that has opened the connection counts when it is over. The application hears of the end a moment before.
+        let (since, opened) = (Instant::now(), "jetgate_firewall_requests_total{site=\"example.org\",verdict=\"passed\"} 1\n");
+        let page = loop {
+            let page = ask(&server, "/numbers", "Connection: close\r\n");
+            if page.contains(opened) || since.elapsed() > PATIENCE {
+                break page;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
         has(&page, &[&format!("{line}\"passed\"}} 4\n"), &format!("{line}\"noticed\"}} 1\n"), &format!("{line}\"refused\"}} 1\n")]);
-        // The request that has opened the connection counts once, and not with its messages.
-        has(&page, &["jetgate_firewall_requests_total{site=\"example.org\",verdict=\"passed\"} 1\n"]);
+        // It counts once, and not with its messages.
+        has(&page, &[opened]);
     }
 }
 

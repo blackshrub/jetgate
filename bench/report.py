@@ -223,7 +223,7 @@ def field_round(path, cores, field, clock, topology, reserved):
             row = json.loads(line)
             if "failed" in row:
                 # A server that starts but cannot carry the load even with more time has a result too. Ours may not have this one.
-                if row["failed"] == OURS or "seconds" not in row:
+                if row["failed"] == OURS or row.get("no_responses") is not True or "seconds" not in row:
                     raise ValueError(f'{row["failed"]} failed on {row["case"]}. Review the run log.')
                 overloaded.add((row["case"], row["failed"]))
                 continue

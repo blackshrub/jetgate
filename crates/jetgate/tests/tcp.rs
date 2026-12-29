@@ -301,7 +301,8 @@ fn a_check_finds_out_who_is_away_before_a_visitor_does() {
         wait_until("visitors of the first", || who() == "first hello");
         wait_until("visitors of the second", || who() == "second hello");
         drop(first);
-        assert!(front.logged(&format!("{away} in the group rooms gets no requests until its checks pass: nobody listens there")));
+        // Nobody listens there any more, or a check was waiting at that moment and is thrown out.
+        assert!(front.logged(&format!("{away} in the group rooms gets no requests until its checks pass: ")));
         for _ in 0..10 {
             assert_eq!(who(), "second hello");
         }

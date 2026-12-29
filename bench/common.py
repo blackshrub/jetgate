@@ -400,6 +400,10 @@ def split(cores, connections):
     return most, connections // most * most
 
 
+class NoResponses(SystemExit):
+    """The client finished without errors but completed no requests."""
+
+
 def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, checked=False, scheme="http", program="wrk"):
     """Loads one server, whose answers have to be at least `size` bytes. Returns requests per second, the time 99% stayed within in ms, and the number of requests."""
     threads, connections = split(len(cores), connections)
@@ -415,7 +419,9 @@ def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, chec
     totals = re.search(r"(\d+) requests in \S+, (\d+(?:\.\d+)?)([KMG]?)B read", out)
     slowest = re.search(r"^\s*99(?:\.0+)?%\s+(\d+(?:\.\d+)?)(us|ms|s)", out, re.M)
     rate = re.search(r"Requests/sec:\s+(\d+(?:\.\d+)?)(?:\s|$)", out)
-    if not totals or not slowest or not rate or not int(totals[1]) or not float(rate[1]) or not float(slowest[1]):
+    if totals and not int(totals[1]):
+        raise NoResponses(f"port {port} completed no requests. Check the load and the server log.\n{out}")
+    if not totals or not slowest or not rate or not float(rate[1]) or not float(slowest[1]):
         sys.exit(f"port {port} has no usable measurement. Check the request count, rate and 99th percentile below.\n{out}")
     count, amount, unit = totals.groups()
     if checked and f"Checked responses: {count}" not in out.splitlines():
@@ -475,7 +481,7 @@ def watched(pids, cores=(), clocks=None):
 
 
 def tried(title, name, port, pids, load, seconds, cores):
-    """compare() for a server that runs alone. Without a usable answer it gets a second chance, with four times the time.
+    """compare() for a server that runs alone. Without a completed request it gets a second chance, with four times the time.
 
     If that fails too, the samples say so. A server that has more to do than it can may need longer than others for its first answers.
     """
@@ -485,12 +491,12 @@ def tried(title, name, port, pids, load, seconds, cores):
             time.sleep(3)
         try:
             return compare(title, {port: name}, pids, functools.partial(load, seconds=given), rounds=1, cores=cores)
-        except SystemExit as reason:
+        except NoResponses as reason:
             print(f"{name} fails with {title} in {given} seconds: {reason}", flush=True)
             why = str(reason)
         finally:
             OPENED.pop("second_try_s", None)
-    save_samples([{"case": title, "failed": name, "seconds": [seconds, 4 * seconds], "reason": why}])
+    save_samples([{"case": title, "failed": name, "no_responses": True, "seconds": [seconds, 4 * seconds], "reason": why}])
 
 
 def compare(title, names, pids, load, rounds, notes=None, cores=()):
