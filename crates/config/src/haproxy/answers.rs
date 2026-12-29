@@ -213,7 +213,7 @@ impl<'a> Reader<'_, 'a> {
                     rest
                 }
                 ("drop-query", _) => {
-                    uri = "{path}";
+                    uri = "{path.raw}";
                     rest
                 }
                 (other, _) => return self.unread(option, &format!("{} {other}", name(line)), REDIRECTS),
@@ -229,7 +229,7 @@ impl<'a> Reader<'_, 'a> {
         }
         let text = self.address_of(line, from)?;
         let address = match kind {
-            "scheme" => format!("{text}://{{host}}{uri}"),
+            "scheme" => format!("{text}://{{header.host}}{uri}"),
             "prefix" if text == "/" => uri.to_owned(),
             "prefix" => text + uri,
             _ => text,
@@ -246,11 +246,11 @@ impl<'a> Reader<'_, 'a> {
             }
             return Some(plain(&from.text));
         }
-        self.filled(from, false)
+        self.filled(from, true)
     }
 
-    /// A text with values of HAProxy in our language, for a header or for an address.
-    pub fn filled(&mut self, from: &Word, is_header: bool) -> Option<String> {
+    /// A text with values of HAProxy in our language, for a header, a redirect or a rewrite. Only a rewrite works on a decoded path.
+    pub fn filled(&mut self, from: &Word, raw_path: bool) -> Option<String> {
         let (mut out, mut rest) = (String::new(), &*from.text);
         while let Some((text, more)) = rest.split_once('%') {
             out += &plain(text);
@@ -258,7 +258,7 @@ impl<'a> Reader<'_, 'a> {
                 out.push('%');
                 more
             } else if let Some((what, more)) = more.strip_prefix('[').and_then(|more| more.split_once(']')) {
-                out += &self.value_of(from, what, is_header)?;
+                out += &self.value_of(from, what, raw_path)?;
                 more
             } else {
                 let (name, more) = more.split_at(more.find(|sign: char| !sign.is_ascii_alphanumeric()).unwrap_or(more.len()));
@@ -266,7 +266,7 @@ impl<'a> Reader<'_, 'a> {
                     let name = if name.is_empty() { more.split(' ').next().unwrap_or_default() } else { name };
                     return self.unread(from, &format!("%{name}"), VALUES);
                 };
-                out += &self.value_of(from, what, is_header)?;
+                out += &self.value_of(from, what, raw_path)?;
                 more
             };
         }
@@ -274,7 +274,7 @@ impl<'a> Reader<'_, 'a> {
     }
 
     /// Our value for what stands in %[...].
-    fn value_of(&mut self, from: &Word, what: &str, is_header: bool) -> Option<String> {
+    fn value_of(&mut self, from: &Word, what: &str, raw_path: bool) -> Option<String> {
         if let Some(name) = self.changed(what) {
             return self.too_late(from.at, name, "Write here what that line sets, in place of the header.");
         }
@@ -292,7 +292,7 @@ impl<'a> Reader<'_, 'a> {
             ("query", "") => Some("{query}"),
             ("capture.req.uri" | "pathq" | "url", "") => Some("{uri}"),
             ("ssl_fc_sni", "") => Some("{tls.name}"),
-            ("path", "") => Some(if is_header { "{path.raw}" } else { "{path}" }),
+            ("path", "") => Some(if raw_path { "{path.raw}" } else { "{path}" }),
             ("unique-id" | "uuid", "") => {
                 self.sites.note(from.at, NUMBER, &whole);
                 Some("{id}")

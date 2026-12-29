@@ -415,7 +415,7 @@ fn everybody_goes_to_https_before_a_backend_is_chosen() {
     let site = [
         "app shop",
         "if {scheme} is not https {",
-        "redirect 302 https://{host}{uri}",
+        "redirect 302 https://{header.host}{uri}",
         "}",
         "if {path.raw} ~ ^/api {",
         "app api",
@@ -430,15 +430,15 @@ fn everybody_goes_to_https_before_a_backend_is_chosen() {
 fn a_redirect_has_its_address_in_our_language() {
     let cases = [
         ("redirect prefix https://www.example.com code 301", "redirect 301 https://www.example.com{uri}"),
-        ("redirect prefix / drop-query code 303", "redirect 303 {path}"),
-        ("redirect scheme https drop-query", "redirect 302 https://{host}{path}"),
+        ("redirect prefix / drop-query code 303", "redirect 303 {path.raw}"),
+        ("redirect scheme https drop-query", "redirect 302 https://{header.host}{path.raw}"),
         ("redirect code 307 location /new%20place", "redirect 307 /new%20place"),
         ("http-request redirect prefix https://%[req.hdr(Host)]/a{b", r"redirect 302 https://{header.host}/a\{b{uri}"),
         ("http-request redirect location https://a.com%[url] code 308", "redirect 308 https://a.com{uri}"),
         ("http-request redirect location https://a.com%[capture.req.uri]", "redirect 302 https://a.com{uri}"),
         (
             "http-request redirect location https://a.com%[path]?%[query]&from=%[src]&by=%[hdr(X-By)]&part=5%%",
-            "redirect 302 https://a.com{path}?{query}&from={peer}&by={header.x-by}&part=5%",
+            "redirect 302 https://a.com{path.raw}?{query}&from={peer}&by={header.x-by}&part=5%",
         ),
     ];
     for (number, (line, ours)) in cases.into_iter().enumerate() {
@@ -492,7 +492,7 @@ fn an_answer_without_a_condition_is_what_the_site_says() {
     let text =
         "redirect scheme https code 301\nredirect location /a set-cookie A=1\nuse_backend api if { path_beg /api }\ndefault_backend shop\n";
     let (said, site) = front("always", text);
-    assert_eq!(site, ["redirect 301 https://{host}{uri}"]);
+    assert_eq!(site, ["redirect 301 https://{header.host}{uri}"]);
     let notes = [
         "6: No request comes as far as these lines: redirect location /a set-cookie A=1, use_backend api, default_backend shop",
         "9: Nothing leads to these parts: backend shop, backend static",
@@ -511,7 +511,7 @@ fn a_frontend_without_a_backend_has_a_site() {
     let said = file("nobody", text);
     assert_eq!(said.problems, [""; 0]);
     let site = "* {\n    listen 80\n    respond 503\n    timeout body 30s\n    timeout send 30s\n\n    if {scheme} is not https {\n        \
-                redirect 302 https://{host}{uri}\n    }\n}\n";
+                redirect 302 https://{header.host}{uri}\n    }\n}\n";
     assert!(said.lines.ends_with(site), "{}", said.lines);
 }
 

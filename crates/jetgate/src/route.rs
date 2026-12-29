@@ -716,7 +716,16 @@ fn say<'s>(known: &Known<'s>, respond: &'s Respond) -> Next<'s> {
     let kind = if is_page { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" };
     match (respond.status, &respond.text) {
         (444, _) => Next::Drop,
-        (status @ (301 | 302 | 303 | 307 | 308), to) => Next::Move(status, to.as_ref().map(|to| known.address(to)).unwrap_or_default()),
+        (status @ (301 | 302 | 303 | 307 | 308), to) => {
+            let mut address = to.as_ref().map(|to| known.address(to)).unwrap_or_default();
+            // A redirect to the request path must keep the current authority even with repeated leading slashes.
+            if matches!(to.as_ref().and_then(|text| text.0.first()), Some(Piece::Value(Value::RawPath | Value::Uri)))
+                && matches!(address.as_slice(), [b'/', b'/' | b'\\', ..])
+            {
+                address.splice(..0, *b"/.");
+            }
+            Next::Move(status, address)
+        }
         (status @ 300.., None) => Next::Refuse(status),
         (status, text) => {
             let keep_status = status == 200 && known.is_page && !known.area.settings.like_nginx;

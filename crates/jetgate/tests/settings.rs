@@ -1580,6 +1580,31 @@ fn haproxy_compares_the_path_and_host_as_received() {
 }
 
 #[test]
+fn haproxy_redirects_keep_the_authority_and_only_drop_the_query() {
+    let held = TcpListener::bind("127.0.0.7:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    let lines = format!(
+        "defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\n\
+         http-request redirect scheme https if {{ path_beg /item }}\n\
+         http-request redirect prefix /new drop-query if {{ path_beg /shop }}\n\
+         http-request redirect location /go%[path] if {{ path_beg /offer }}\n\
+         http-request redirect prefix / drop-query\n"
+    );
+    let server = Server::with(&lines, &[]);
+    for (at, to) in [
+        ("/item?a=1", "https://Shop.test:8080/item?a=1"),
+        ("/shop//item?q=yes", "/new/shop//item"),
+        ("/shop/a%2Fb?q=yes", "/new/shop/a%2Fb"),
+        ("/offer//blue?q=1", "/go/offer//blue"),
+        ("/catalog/a%20b?view=1", "/catalog/a%20b"),
+        ("//catalog/item?view=1", "/.//catalog/item"),
+    ] {
+        let bytes = server.send(&format!("GET {at} HTTP/1.1\r\nHost: Shop.test:8080\r\nConnection: close\r\n\r\n"));
+        has(&String::from_utf8_lossy(&bytes), &["HTTP/1.1 302 ", &format!("\r\nlocation: {to}\r\n")]);
+    }
+}
+
+#[test]
 fn a_file_of_haproxy_decides_in_its_order() {
     let (shop, api) = (Application::start(), Application::start());
     // Such a file cannot leave its port open, so one is held at an address that no server has.
