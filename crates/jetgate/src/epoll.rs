@@ -439,6 +439,11 @@ impl Epoll {
         Ok(())
     }
 
+    /// How many descriptors epoll has named that nobody has looked at yet.
+    pub fn waiting(&self) -> usize {
+        self.named.len()
+    }
+
     /// Goes on with what waits for the next few descriptors that epoll has named. Returns whether there are more of them.
     pub fn hear(&mut self, buffers: &mut Buffers, done: &mut Vec<Done>) -> bool {
         let next = self.named.start..self.named.end.min(self.named.start + TOGETHER);

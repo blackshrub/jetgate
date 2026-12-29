@@ -50,6 +50,10 @@ const KEPT_TOGETHER: usize = 256 * 1024;
 /// So much of new memory may wait to be sent, over epoll. The kernel copies it, so the next answers can have the same memory, which is
 /// still in the cache of the processor. With a limit for their number alone, all long answers of a round would be there at the same time.
 const MUCH: usize = 64 * 1024;
+/// So much when only `FEW` have something to say. Then the first answers leave while the last questions are still read, and all of them
+/// need less memory. With more, the kernel is faster when it sends many at once.
+const LITTLE: usize = 16 * 1024;
+const FEW: usize = 64;
 /// So many results at most come early because of that, before the others get their turn.
 const EARLY: usize = 64;
 /// The same for all other memory. Its sizes are rounded up to the next step, so that few of them are enough for everything.
@@ -328,6 +332,8 @@ pub struct Runtime {
     kept: Cell<usize>,
     /// So much waits to be sent.
     heavy: Cell<usize>,
+    /// With so much it leaves at once.
+    much: Cell<usize>,
     /// The first ones have one step, the next ones two, and so on.
     rooms: RefCell<[Rooms; STEPS]>,
     /// How often bytes have come in, and whether what is kept for the next ones can go.
@@ -376,6 +382,7 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         texts: RefCell::default(),
         kept: Cell::new(0),
         heavy: Cell::new(0),
+        much: Cell::new(LITTLE),
         rooms: RefCell::new([Rooms::NONE; STEPS]),
         received: Cell::new(0),
         has_to_rest: Cell::new(false),
@@ -443,7 +450,7 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
     net::forget_stack();
     loop {
         let is_idle = runtime.go_round(|| {
-            if runtime.heavy.get() >= MUCH {
+            if runtime.heavy.get() >= runtime.much.get() {
                 runtime.do_jobs(&mut epoll, jobs, &mut done);
                 runtime.deal_with(&mut epoll, jobs, &mut done);
             }
@@ -454,6 +461,7 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
             runtime.do_jobs(&mut epoll, jobs, &mut done);
         }
         epoll.look(is_idle && done.is_empty(), is_late)?;
+        runtime.much.set(if epoll.waiting() > FEW { MUCH } else { LITTLE });
         runtime.resume();
         runtime.look_at_clocks();
         while epoll.hear(&mut runtime.buffers.borrow_mut(), &mut done) {
@@ -876,7 +884,7 @@ impl Runtime {
         while let Some(&(tag, result, flags)) = done.get(next) {
             next += 1;
             self.complete(tag, result, flags);
-            if self.heavy.get() >= MUCH && done.len() < most {
+            if self.heavy.get() >= self.much.get() && done.len() < most {
                 self.do_jobs(epoll, jobs, done);
             }
         }
