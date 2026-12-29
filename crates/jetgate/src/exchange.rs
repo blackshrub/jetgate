@@ -948,14 +948,18 @@ async fn lead_to_tls(client: &mut Client<'_>, known: &mut Known<'_>, status: u16
 
 /// Answers with the numbers of the server. What the configuration says about types is meant for files: a program that gets another one
 /// than it knows reads nothing.
-async fn send_numbers(client: &mut Client<'_>, known: &mut Known<'_>, is_short: bool, text: String) -> io::Result<()> {
+async fn send_numbers(client: &mut Client<'_>, known: &mut Known<'_>, is_short: bool, text: Arc<[u8]>) -> io::Result<()> {
     let mut head = Text::new();
     http::write_start(200, text.len(), &mut head);
     write_field(b"content-type", if is_short { b"text/plain" } else { numbers::KIND }, &mut head);
     if !known.setup.ready(known.area).dropped.has(b"cache-control") {
         write_field(b"cache-control", b"no-store", &mut head);
     }
-    send_text(client, known, 200, head, text.into_bytes()).await
+    add_lines(known, 200, true, &mut head);
+    let length = text.len();
+    // The numbers come from another thread. A scrape must not add a spare buffer to this worker's pool.
+    let part = if known.is_head() { Part::EMPTY } else { Part::shared(Rc::new(text), 0, length) };
+    client.answer(head, Body::Length(length as u64), part, true).await
 }
 
 /// Answers with what is in a folder.

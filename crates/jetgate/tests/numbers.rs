@@ -326,6 +326,30 @@ fn only_who_may_reads_the_numbers() {
     assert!(!answer.contains("numbers of the server"), "{answer}");
 }
 
+/// Readers can ask together, share a snapshot, and read it in a different order.
+#[test]
+fn simultaneous_readers_receive_their_own_format() {
+    let server = Server::answering("/short {\nmetrics short\n}\n/long {\nmetrics\n}\nrespond 200 hello", None);
+    let mut clients: Vec<_> = (0..16).map(|_| BufReader::new(server.connect())).collect();
+    for round in 0..4 {
+        let short = |i: usize| (i + round).is_multiple_of(2);
+        for (i, client) in clients.iter_mut().enumerate() {
+            let path = if short(i) { "/short" } else { "/long" };
+            client.get_mut().write_all(request(path, "").as_bytes()).unwrap();
+        }
+        for (i, client) in clients.iter_mut().enumerate().rev() {
+            let (head, body) = next_head(client);
+            has(&head, &["HTTP/1.1 200 ", "\r\ncache-control: no-store\r\n"]);
+            let text = String::from_utf8(body).unwrap();
+            if short(i) {
+                assert!(text.starts_with("Active connections: ") && text.lines().count() == 4);
+            } else {
+                assert!(read(&text).contains_key("jetgate_workers"));
+            }
+        }
+    }
+}
+
 #[test]
 fn the_short_form_is_that_of_nginx() {
     let server = Server::answering("/short {\nmetrics short\n}\n/long {\nmetrics\n}\nrespond 200 hello", None);

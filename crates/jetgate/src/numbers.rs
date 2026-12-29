@@ -358,11 +358,14 @@ pub fn note_configuration(is_in_use: bool) {
     }
 }
 
+/// Workers answering the same batch share the rendered bytes, even on different threads.
+type Snapshot = Arc<[u8]>;
+
 /// Somebody who wants to know the numbers.
 struct Asker {
     is_short: bool,
     /// Where the text is put.
-    text: Arc<Mutex<Option<String>>>,
+    text: Arc<Mutex<Option<Snapshot>>>,
     /// The worker that serves it, and what calls it there.
     worker: usize,
     call: Box<dyn FnOnce() + Send>,
@@ -377,10 +380,10 @@ fn lock<T>(what: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The numbers as a text. Nothing if a worker does not say its own, because everybody would believe a sum that is too small.
-pub async fn page(is_short: bool) -> Option<String> {
+pub async fn page(is_short: bool) -> Option<Snapshot> {
     let (worker, shared) = server::place()?;
     let (call, make) = runtime::call();
-    let text = Arc::<Mutex<Option<String>>>::default();
+    let text = Arc::<Mutex<Option<Snapshot>>>::default();
     lock(&ASKERS).push(Asker { is_short, text: text.clone(), worker, call: Box::new(make) });
     if !TELLER.add(Box::new(|| tell(shared))) {
         return None;
@@ -401,8 +404,8 @@ fn tell(shared: &'static Shared) {
     let (mut full, mut short) = (None, None);
     for Asker { is_short, text, worker, call } in askers {
         *lock(&text) = sum.as_ref().map(|sum| match is_short {
-            true => short.get_or_insert_with(|| sum.short()).clone(),
-            false => full.get_or_insert_with(|| sum.full()).clone(),
+            true => short.get_or_insert_with(|| Snapshot::from(sum.short().as_bytes())).clone(),
+            false => full.get_or_insert_with(|| Snapshot::from(sum.full().as_bytes())).clone(),
         });
         shared.tell(worker, call);
     }
