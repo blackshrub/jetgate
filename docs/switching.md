@@ -157,7 +157,8 @@ visitor with one server. [Migrating from HAProxy](applications.md#migrating-from
 - **Logins:** `http-request auth` with a `userlist` becomes `login` with the same names. A line above it still answers everybody, and a line
   below it only those who have signed in.
 - **Same server for a visitor:** `stick on src` becomes `pick by {client}`. The server follows from the address, and no table is needed.
-- **Choice of a server:** `use-server` is reported as a mistake. A backend with only this server and a `use_backend` line do the same.
+- **Choice of a server:** `use-server` becomes an `if` with a group of its own, in which the chosen server comes first and the others are
+  `backup`. If the chosen server is down, the others answer.
 - **Changes to an answer:** `http-response set-status` and `http-response deny` are reported as mistakes. The application itself has to send
   the status.
 - **Runtime socket:** `jetgate pause`, `jetgate resume` and `jetgate apps` take the place of `set server` and `show stat`.

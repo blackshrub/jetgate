@@ -1,0 +1,154 @@
+# What may stand behind the lines of Apache, as its source code of 2026-12-28 says it.
+# The line, how many words it takes at most ("*": any number), and then after how many free words only these may follow, also with "+" and "-" in front.
+acceptfilter 2
+acceptpathinfo 1
+action 3
+adddefaultcharset 1
+alias 2
+aliasmatch 2
+allowoverride * 0 All None AuthConfig FileInfo Indexes Limit Options Nonfatal= Options=
+asyncrequestworkerfactor 1
+authbasicauthoritative 1 0 on off
+authbasicfake 2
+authgroupfile 1
+authmerging 1
+authname 1
+authtype 1
+authuserfile 1
+brotlialteretag 1
+brotlicompressionmaxinputblock 1
+brotlicompressionquality 1
+brotlicompressionwindow 1
+brotlifilternote 2
+cgipassauth 1 0 on off
+coredumpdirectory 1
+customlog 3
+dav 1
+davbasepath 1
+davdepthinfinity 1 0 on off
+davlockdb 1
+davlockdiscovery 1 0 on off
+davmintimeout 1
+defaulticon 1
+defaultlanguage 1
+defaultruntimedir 1
+define 2
+deflatealteretag 1
+deflatebuffersize 1
+deflatecompressionlevel 1
+deflatefilternote 2
+deflateinflatelimitrequestbody 1
+deflateinflateratioburst 1
+deflateinflateratiolimit 1
+deflatememlevel 1
+deflatewindowsize 1
+directoryindexredirect 1
+directoryslash 1
+documentroot 1
+enablemmap 1
+enablesendfile 1
+errordocument 2
+errorlog 2
+errorlogformat 2
+expiresactive 1 0 on off
+expiresbytype 2
+expiresdefault 1
+extendedstatus 1 0 on off
+fallbackresource 1
+forcetype 1
+group 1
+headername 1
+hostnamelookups 1
+include 1
+includeoptional 1
+indexignorereset 1 0 on off
+indexorderdefault 2
+indexstylesheet 1
+keepalive 1 0 on off
+keepalivetimeout 1
+limitrequestbody 1
+limitxmlrequestbody 1
+listen * 1 http https options=
+loadmodule 2
+logformat 2
+maxclients 1
+maxconnectionsperchild 1
+maxkeepaliverequests 1
+maxmemfree 1
+maxrequestworkers 1
+maxrequestsperchild 1
+maxspareservers 1
+maxsparethreads 1
+mimemagicfile 1
+minspareservers 1
+minsparethreads 1
+options * 0 All None Indexes Includes IncludesNOEXEC FollowSymLinks SymLinksIfOwnerMatch ExecCGI MultiViews
+pidfile 1
+port 1
+protocol 1
+protocols * 0 h3 h2 h2c http/1.1 acme-tls/1
+protocolshonororder 1
+proxyaddheaders 1 0 on off
+proxyfcgibackendtype 1
+proxypassreverse 3
+proxypassreversecookiedomain 3
+proxypassreversecookiepath 3
+proxypreservehost 1 0 on off
+proxyrequests 1 0 on off
+proxysourceaddress 1
+proxytimeout 1
+proxyvia 1
+readmename 1
+redirect 3
+redirectmatch 3
+redirectpermanent 2
+redirecttemp 2
+rewritebase 1
+rewriteengine 1 0 on off
+ssietag 1 0 on off
+ssilastmodified 1 0 on off
+sslcacertificatefile 1
+sslcacertificatepath 1
+sslcarevocationfile 1
+sslcarevocationpath 1
+sslcertificatechainfile 1
+sslcertificatefile 1
+sslcertificatekeyfile 1
+sslengine 1 0 on off optional
+sslproxycacertificatefile 1
+sslproxycacertificatepath 1
+sslproxycarevocationfile 1
+sslproxycarevocationpath 1
+sslproxycheckpeercn 1 0 on off
+sslproxycheckpeerexpire 1 0 on off
+sslproxycheckpeername 1 0 on off
+sslproxyengine 1 0 on off
+sslproxymachinecertificatefile 1
+sslproxyverify 1 0 none optional require optional_no_ca
+sslverifyclient 1 0 none optional require optional_no_ca
+satisfy 1
+scoreboardfile 1
+script 2
+serveradmin 1
+serverlimit 1
+servername 1
+serverroot 1
+serversignature 1
+servertokens 1
+session 1 0 on off
+setenv 2
+sethandler 1
+setinputfilter 1
+setoutputfilter 1
+startservers 1
+threadlimit 1
+threadsperchild 1
+timeout 1
+traceenable 1
+transferlog 1
+typesconfig 1
+undefine 1
+usecanonicalname 1
+usecanonicalphysicalport 1
+user 1
+xbithack 1

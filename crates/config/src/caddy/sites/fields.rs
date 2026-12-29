@@ -41,14 +41,19 @@ impl Sites<'_> {
                 }
             }
         }
-        let mut texts = change.lines.iter().flat_map(|line| &line.words).map(|word| &word.text);
+        self.whole_path(line, &change.lines, is_cut);
+        // In one block Caddy adds first, then it writes, and it takes out at the end.
+        change.lines.sort_by_key(|line| (line.words[1].text.starts_with('-'), !line.words[1].text.starts_with('+')));
+        change
+    }
+
+    /// In "handle_path" the path has another meaning.
+    pub(super) fn whole_path(&mut self, line: &Line, lines: &[Line], is_cut: bool) {
+        let mut texts = lines.iter().flat_map(|line| &line.words).map(|word| &word.text);
         if is_cut && texts.any(|text| text.contains("{uri}") || text.contains("{path}")) {
             let text = "in \"handle_path\" Caddy leaves out the start of the path here, and jetgate puts in the whole path";
             self.wrong(line.at(), text, "Write the value without {path} and {uri}, or take \"handle\" instead of \"handle_path\"");
         }
-        // In one block Caddy adds first, then it writes, and it takes out at the end.
-        change.lines.sort_by_key(|line| (line.words[1].text.starts_with('-'), !line.words[1].text.starts_with('+')));
-        change
     }
 
     /// Our line for one header. `name` is the line of Caddy that it belongs to, and `words` say which header, and what becomes of it.

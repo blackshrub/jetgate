@@ -105,7 +105,7 @@ fn status(text: &str) -> Option<String> {
 }
 
 /// Our name for what Caddy puts in for each request.
-fn own_name(name: &str) -> Option<String> {
+pub(super) fn own_name(name: &str) -> Option<String> {
     let header = name.strip_prefix("header.").or_else(|| name.strip_prefix("http.request.header."));
     Some(match name {
         "host" | "uri" | "path" | "query" | "method" | "scheme" => name.to_owned(),
@@ -147,6 +147,18 @@ pub(super) fn begin_anew<'a>(around: impl Iterator<Item = &'a Line>, block: &mut
         block.retain(|line| !is_said(line));
     } else {
         usual.push(Line::new(at, ["header", "none"]));
+    }
+    // A name that has a value around this block and none in it is empty here.
+    for line in around.iter().filter(|line| line.name() == "set") {
+        let name = &line.words[1].text;
+        let has_name = |line: &Line| line.words[1..].iter().any(|word| word.text.contains(name));
+        let is_asked = block.iter().chain(around.iter().copied().filter(|line| line.name() != "set")).any(has_name);
+        if is_asked && !block.iter().chain(&usual).any(|own| starts(own, &["set", name])) {
+            usual.push(Line {
+                words: vec![word(&line.words[0], "set"), line.words[1].clone(), Word { quoted: true, ..word(&line.words[0], "") }],
+                ..Line::default()
+            });
+        }
     }
     if around.iter().any(|line| starts(line, &["log", "off"])) {
         block.retain(|line| !starts(line, &["log", "off"]));
@@ -356,7 +368,7 @@ impl Sites<'_> {
         let mut parts = from.text.split('{');
         let mut text = parts.next().unwrap_or_default().to_owned();
         for part in parts {
-            let own = part.split_once('}').and_then(|(name, rest)| Some((own_name(name)?, rest)));
+            let own = part.split_once('}').and_then(|(name, rest)| Some((self.names.own(name)?, rest)));
             let part = format!("{{{part}");
             match own {
                 Some((name, rest)) => text.push_str(&format!("{{{name}}}{rest}")),

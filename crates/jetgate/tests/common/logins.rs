@@ -18,8 +18,8 @@ pub fn basic(who: &str) -> String {
 /// The lines of a site whose application is only for those with a password.
 pub fn lines(app: &str) -> String {
     format!(
-        "rules off\nlogin users \"Staff only\"\napp {app}\napp-header X-User {{user}}
-        /some/* login users \"Some\" for bob\n/open/* login off\n\
+        "rules off\nlogin ./users \"Staff only\"\napp {app}\napp-header X-User {{user}}
+        /some/* login ./users \"Some\" for bob\n/open/* login off\n\
         /members {{ if {{method}} is GET {{ respond 204 }} }}\n"
     )
 }

@@ -149,11 +149,7 @@ fn nothing_is_left_out_in_silence() {
         }
         // What the advice says is a line that works. PHP needs to know where the scripts are.
         let folder = if instead.starts_with("php") { "files /var/www\n" } else { "" };
-        let text = if instead.starts_with("map") {
-            format!("{instead}\n:8080 respond 204")
-        } else {
-            format!("example.com {{\n{folder}{instead}\n/ok respond 204\n}}")
-        };
+        let text = format!("example.com {{\n{folder}{instead}\n/ok respond 204\n}}");
         let checked = check_text("jetgate.conf", text, "");
         mistakes.extend(checked.problems.iter().map(|problem| format!("{instead}: {}", problem.text)));
     }
@@ -960,7 +956,7 @@ fn what_is_not_read_of_matchers() {
     let expression = "2 jetgate does not read this expression of Caddy";
     let all = [
         ("vars a b", "2 jetgate does not read the matcher \"vars\" of Caddy".to_owned()),
-        ("geo ID", "2 Caddy itself has no matcher \"geo\", so it belongs to a plugin".to_owned()),
+        ("geo ID", "2 jetgate does not know the matcher \"geo\". It belongs to a plugin or to a newer Caddy".to_owned()),
         ("remote_ip forwarded 10.0.0.0/8", "2 jetgate believes X-Forwarded-For only if it comes from a server that it knows".to_owned()),
         ("protocol http/2", odd("protocol")),
         ("header X-A a b", odd("header")),
@@ -1117,4 +1113,112 @@ fn errors_have_pages_and_texts() {
         let ours = ours.replace("files /var/www/shop", "files /var/www/shop index index.html index.txt");
         assert_eq!(row("errors", &format!("{files}{caddy}")), ours, "{caddy}");
     }
+}
+
+/// All that comes out of a file, in one line.
+fn whole(name: &str, text: &str) -> String {
+    let (_, checked) = folder(name, &[("Caddyfile", text)]);
+    assert!(checked.problems.is_empty(), "{text}: {:#?}", checked.problems);
+    let all = config::tree::write(&checked.lines);
+    all.lines().filter(|line| !line.trim_start().starts_with('#')).flat_map(str::split_whitespace).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn names_have_values() {
+    let end = "respond 200 \"ok\"";
+    for (caddy, ours) in [
+        ("vars shop blue\nheader X-A {vars.shop}\nrespond ok", format!("set {{shop}} blue header X-A {{shop}} {end}")),
+        // A name that is ours already gets another one.
+        (
+            "vars {\nshop blue\nclient {host}\n}\nheader X-A \"{http.vars.shop} {vars.client}\"\nrespond ok",
+            format!("set {{shop}} blue set {{vars_client}} {{host}} header X-A \"{{shop}} {{vars_client}}\" {end}"),
+        ),
+        // The most special path has the last word.
+        (
+            "vars /a/b* x 1\nvars x 2\nvars /a/* x 3\nheader X-A {vars.x}\nrespond ok",
+            format!(
+                "set {{x}} 2 header X-A {{x}} {end} /a/* {{ set {{x}} 2 set {{x}} 3 {end} }} \
+                 /a/b* {{ set {{x}} 2 set {{x}} 3 set {{x}} 1 {end} }}"
+            ),
+        ),
+        (
+            "@old header X-Old yes\nvars @old x 1\nvars x 2\nheader X-A {vars.x}\nrespond ok",
+            format!("set {{x}} 2 header X-A {{x}} if {{header.x-old}} is yes {{ set {{x}} 1 }} {end}"),
+        ),
+        (
+            "handle /a/* {\nheader X-A \"a{vars.x}\"\nrespond ok\n}\nhandle {\nvars x 1\nheader X-A \"b{vars.x}\"\nrespond ok\n}",
+            format!("set {{x}} 1 header X-A b{{x}} {end} /a/* {{ header none set {{x}} \"\" header X-A a{{x}} {end} }}"),
+        ),
+        ("metrics /metrics\nreverse_proxy a:1", format!("app a:1 {FOR} {LONG} /metrics {{ metrics }}")),
+    ] {
+        assert_eq!(row("names", caddy), ours, "{caddy}");
+    }
+}
+
+#[test]
+fn maps_and_named_routes() {
+    let mut wrong = Vec::new();
+    for (caddy, ours) in [
+        (
+            ":80 {\nmap {header.user-agent} {kind} {size} {\n~(?i)phone small -\n~^Bot-([a-z]+)$ bot-${1} $1\nMy-App app 7\ndefault other 0\n}\n\
+             header X-A {kind}{size}\nrespond ok\n}",
+            "map {kind} from {header.user-agent} { ~*phone small ~^Bot-([a-z]+)$ bot-{1} ~^My-App$ app else other } \
+             map {size} from {header.user-agent} { ~^Bot-([a-z]+)$ {1} ~^My-App$ 7 else 0 } \
+             http://* { header X-A {kind}{size} respond 200 \"ok\" }",
+        ),
+        // Texts come before patterns here, so one that stands behind a pattern becomes a pattern as well.
+        (
+            "http://a.test {\nmap * {host} {x} {\na.test 1\n}\nheader X-A {x}\nrespond ok\n}\n\
+             http://b.test {\nmap {query} {x} {\n12 {host}\n\"~^a b\" 2\n13 3\n}\nheader X-A {x}\nrespond ok\n}",
+            "map {x} from {host} { a.test 1 } map {x_2} from {query} { 12 {host} ~ \"^a b\" 2 ~^13$ 3 } \
+             http://a.test { header X-A {x} respond 200 \"ok\" } http://b.test { header X-A {x_2} respond 200 \"ok\" }",
+        ),
+        (
+            "&(shop) {\nheader X-A 1\nrespond /s/a/* a\nrespond ok\n}\n:80 {\nhandle /s/* {\ninvoke shop\n}\nrespond ok\n}",
+            "http://* { respond 200 \"ok\" /s/* { header X-A 1 respond 200 \"ok\" } /s/a/* { respond 200 a } }",
+        ),
+        (
+            "&(shop) {\nrespond /a a\nrespond ok\n}\n:80 {\nhandle_path /t/* {\ninvoke shop\n}\ninvoke /u/* shop\nrespond ok\n}",
+            "http://* { respond 200 \"ok\" /u/* { respond 200 \"ok\" } /t/* { respond 200 \"ok\" } /t/a { respond 200 a } }",
+        ),
+    ] {
+        let ours = format!("rules watch upload unlimited {ours}");
+        let all = whole("maps", caddy);
+        if all != ours {
+            wrong.push(format!("{caddy}\n  {all}\n  {ours}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+#[test]
+fn names_that_mean_nothing_are_mistakes() {
+    let placeholder = "jetgate does not read what Caddy puts in for each request here:";
+    let cut = "in \"handle_path\" Caddy leaves out the start of the path here, and jetgate puts in the whole path";
+    let mut wrong = Vec::new();
+    for (text, line, said) in [
+        ("vars x", 1, "\"vars\" needs a name and a value"),
+        ("vars root /srv", 1, "\"root\" in \"vars\" is not a name of your own"),
+        ("header X-A {vars.y}", 1, &format!("{placeholder} {{vars.y}}")),
+        (
+            "@a header A b\nvars @a x 1\nvars y {vars.x}",
+            3,
+            "this value is made of another one that \"vars\" gives with a matcher, and jetgate would not know it yet",
+        ),
+        ("handle_path /a/* {\nvars x {path}\nrespond ok\n}", 2, cut),
+        ("map /a {host} {x} {\na 1\n}", 1, "jetgate gives the values of a \"map\" to every request, and this one has a matcher"),
+        ("map {host} {x}", 1, "\"map\" needs a value, a name and a block"),
+        ("map {host} {x} {\na 1 2\n}", 2, "this line of \"map\" needs a text and 1 behind it, one for each name"),
+        ("map {host} x {\na 1\n}", 1, "\"map\" cannot give a value to x"),
+        ("map {host} {x} {\n~a(.) $0\n}", 2, "behind a pattern jetgate reads text and groups such as ${1}, and not $0"),
+        ("invoke", 1, "\"invoke\" needs the name of a route"),
+        ("invoke other", 1, "there is no route with the name \"other\""),
+        ("invoke own", -2, "the route \"own\" invokes itself"),
+    ] {
+        let all = problems("names-wrong", &format!("&(own) {{\ninvoke own\n}}\n:80 {{\n{text}\nrespond ok\n}}\n"));
+        if all != [format!("{} {said}", line + 4)] {
+            wrong.push(format!("{text}: {} {said}\n  {all:#?}", line + 4));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
 }

@@ -152,20 +152,24 @@ impl<'s, 'a> Reader<'s, 'a> {
         Some(vec![word(theirs, pattern), word(last, new), word(last, "go-on")])
     }
 
-    /// The steps of each backend that changes the path. They count only for the requests that it gets.
+    /// The steps of each backend that changes the path or chooses a server. They count only for the requests that it gets.
     pub fn moves(&mut self, ways: &[(&Line, &'s Part<'a>)]) -> Vec<(String, Vec<Line>)> {
         let (part, mut out) = (self.part, Vec::<(String, Vec<Line>)>::new());
         for &(_, to) in ways {
-            if ptr::eq(to, part) || out.iter().any(|(name, _)| *name == to.name()) {
+            if out.iter().any(|(name, _)| *name == to.name()) {
                 continue;
             }
             // An acl counts only in the part where it stands, and a value only in the block that makes it.
             let (known, sets) = (mem::take(&mut self.known), mem::take(&mut self.sets));
             self.part = to;
-            to.own.iter().filter(|line| is_move(line)).for_each(|line| self.move_on(line));
+            if !ptr::eq(to, part) {
+                to.own.iter().filter(|line| is_move(line)).for_each(|line| self.move_on(line));
+            }
+            let picks = self.picks();
             self.forget();
             (self.part, self.known) = (part, known);
-            let steps = mem::replace(&mut self.sets, sets);
+            let mut steps = mem::replace(&mut self.sets, sets);
+            steps.extend(picks);
             if !steps.is_empty() {
                 out.push((to.name().to_owned(), steps));
             }

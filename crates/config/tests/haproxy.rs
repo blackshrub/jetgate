@@ -1343,3 +1343,105 @@ fn a_table_of_addresses_keeps_visitors_with_one_server() {
         assert!(said.problems.iter().any(|one| one.contains("\"stick\"")), "{lines}: {:?}", said.problems);
     }
 }
+
+fn with_picks(name: &str, lines: &str, servers: &str) -> Said {
+    let text = format!("defaults\nmode http\nfrontend web\nbind :80\ndefault_backend shop\nbackend shop\n{lines}\n{servers}\n");
+    file(name, &text)
+}
+
+const TWO: &str = "server a 10.0.0.5:80\nserver b 10.0.0.6:80";
+
+#[test]
+fn a_rule_for_a_server_leads_to_a_group_with_the_others_behind() {
+    let of_a = "group shop-a { 10.0.0.5:80 10.0.0.6:80 backup }";
+    let of_b = "group shop-b { 10.0.0.6:80 10.0.0.5:80 backup }";
+    let cases = [
+        ("use-server a if { path_beg /a }", TWO, vec![of_a, "app shop", "if {path} ~ ^/a { app shop-a }"]),
+        (
+            "use-server a if { path_beg /a }\nuse-server b if { hdr(X-Server) b }\nuse-server a if { path /c }",
+            TWO,
+            vec![
+                of_a,
+                of_b,
+                "if {path} ~ ^/a { app shop-a } else if {header.x-server} ~ (^|,)\\s*b\\s*(,|$) { app shop-b } \
+                 else if {path} ~ ^/c$ { app shop-a }",
+            ],
+        ),
+        ("use-server b unless { path_beg /a }", TWO, vec![of_b, "if {path} !~ ^/a { app shop-b }"]),
+        (
+            "acl old path_beg /a\nacl old path_beg /b\nuse-server a if old { method POST }\nuse-server b unless old",
+            TWO,
+            vec!["if {path} ~ ^/a|^/b and {method} is POST { app shop-a } else if {path} !~ ^/a|^/b { app shop-b }"],
+        ),
+        (
+            "balance source\nhttp-request set-path /new if { path /old }\nuse-server b if { path /new }",
+            "server a 10.0.0.5:80 check\nserver b 10.0.0.6:80 check weight 0\nserver c 10.0.0.7:80 check disabled",
+            vec![
+                "group shop { 10.0.0.5:80 10.0.0.6:80 down 10.0.0.7:80 down pick by {client} check every 2s fails 3 passes 2 }",
+                "group shop-b { 10.0.0.6:80 10.0.0.5:80 backup 10.0.0.7:80 down pick by {client} check every 2s fails 3 passes 2 }",
+                "if {path} ~ ^/old$ { rewrite ^ /new go-on } if {path} ~ ^/new$ { app shop-b }",
+            ],
+        ),
+    ];
+    for (number, (lines, servers, parts)) in cases.into_iter().enumerate() {
+        let said = with_picks(&format!("pick-{number}"), lines, servers);
+        assert!(
+            said.problems.is_empty() && said.notes.iter().all(|note| !note.contains("use-server")),
+            "{:?} {:?}",
+            said.problems,
+            said.notes
+        );
+        let flat = said.lines.replace(';', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+        parts.iter().for_each(|part| assert!(flat.contains(part), "{part}\n{flat}"));
+    }
+    // A part that is both, and a backend behind a condition.
+    let text = format!(
+        "defaults\nmode http\nlisten web\nbind :80\nuse_backend shop if {{ path_beg /shop }}\nuse-server b if {{ path /b }}\n{TWO}\n\
+         backend shop\nuse-server a if {{ path /shop/a }}\n{TWO}\n"
+    );
+    let said = file("pick-listen", &text);
+    assert!(said.problems.is_empty(), "{:?}", said.problems);
+    let flat = said.lines.replace(';', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let nested = "if {path} ~ ^/shop { app shop if {path} ~ ^/shop/a$ { app shop-a } } else { if {path} ~ ^/b$ { app web-b } }";
+    assert!(flat.contains(nested), "{flat}");
+}
+
+#[test]
+fn a_rule_for_a_server_that_cannot_be_the_same_is_a_problem() {
+    let rule = "use-server a if { path_beg /a }";
+    let cases = [
+        (format!("cookie SHOP insert indirect nocache\n{rule}"), TWO, "\"cookie\" keeps a visitor with one server"),
+        (format!("stick-table type ip size 1m\nstick on src\n{rule}"), TWO, "\"stick\" keeps a visitor with one server"),
+        ("use-server %[hdr(X-Server)] if { path_beg /a }".to_owned(), TWO, "is made anew for every request"),
+        ("use-server c if { path_beg /a }".to_owned(), TWO, "this part has no server \"c\""),
+        ("use-server a".to_owned(), TWO, "the same server for every request"),
+        ("use-server".to_owned(), TWO, "names no server"),
+        ("use-server a if { nbsrv(shop) gt 1 }".to_owned(), TWO, "nbsrv"),
+        (format!("http-request set-header X-A 1\n{}", "use-server a if { hdr(x-a) 1 }"), TWO, "changes the header"),
+        (rule.to_owned(), "server a 10.0.0.5:80 maxconn 9\nserver b 10.0.0.6:80", "as soon as its own server is full"),
+        (rule.to_owned(), "server a 10.0.0.5:80\nserver b 10.0.0.6:80\nserver c 10.0.0.7:80 backup", "servers with \"backup\""),
+    ];
+    for (number, (lines, servers, text)) in cases.iter().enumerate() {
+        let said = with_picks(&format!("no-pick-{number}"), lines, servers);
+        assert!(said.problems.len() == 1 && said.problems[0].contains(text), "{lines}: {:?}", said.problems);
+    }
+    let said = wrong_in_tcp("no-pick-tcp", "", &format!("{TWO}\nuse-server a if {{ src 10.0.0.9 }}"));
+    assert!(said.iter().any(|one| one.contains("use-server")), "{said:?}");
+}
+
+/// A newer HAProxy may know more words behind a line. They are not left out without a word about it.
+#[test]
+fn a_word_that_is_new_behind_a_line_is_said() {
+    let problems = |lines: &str| {
+        let text = "defaults\nmode http\nfrontend web\nbind :80\ndefault_backend shop\nbackend shop\nserver a 10.0.0.5:80 cookie a\n";
+        file("new-behind", &format!("{text}{lines}\n")).problems
+    };
+    for (line, text) in [
+        ("cookie SRV insert indirect partitioned", "8: jetgate does not know \"partitioned\" behind \"cookie\""),
+        ("option forwardfor hashed", "8: jetgate does not know \"hashed\" behind \"option forwardfor\""),
+        ("balance roundrobin sticky", "8: jetgate does not know \"sticky\" behind \"balance roundrobin\""),
+    ] {
+        assert_eq!(problems(line), [text]);
+    }
+    assert_eq!(problems("cookie SRV insert domain .example.com nocache\noption forwardfor except 10.0.0.0/8"), Vec::<String>::new());
+}

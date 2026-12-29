@@ -5,7 +5,7 @@ use crate::{
     tree::{At, Fix, Line, Problem, Sources, Word},
 };
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     net::IpAddr,
     path::Path,
 };
@@ -15,22 +15,18 @@ mod errors;
 mod fields;
 mod logins;
 mod matchers;
+mod names;
 mod options;
 mod paths;
 mod proxy;
 mod smaller;
 
 /// Directives that are not read yet, and a line of ours that does the same.
-pub const LATER: &[(&[&str], &str)] = &[
-    (&["intercept"], "errors-from-app on"),
-    (&["log_append", "log_name"], "log /var/log/jetgate/shop.log \"{client} {status}\""),
-    (&["vars"], "set {name} {header.x-name}"),
-    (&["map"], "map {mobile} from {header.user-agent} { ~*phone 1 }"),
-    (&["metrics"], "metrics"),
-];
+pub const LATER: &[(&[&str], &str)] =
+    &[(&["intercept"], "errors-from-app on"), (&["log_append", "log_name"], "log /var/log/jetgate/shop.log \"{client} {status}\"")];
 
 /// Directives that jetgate has no line for.
-const WITHOUT: &[&str] = &["acme_server", "fs", "invoke", "method", "push", "templates", "tracing"];
+const WITHOUT: &[&str] = &["acme_server", "fs", "method", "push", "templates", "tracing"];
 
 const DONE: &[&str] = &[
     "root",
@@ -60,6 +56,10 @@ const DONE: &[&str] = &[
     "basicauth",
     "forward_auth",
     "handle_errors",
+    "vars",
+    "map",
+    "metrics",
+    "invoke",
 ];
 
 /// Settings that change nothing for visitors.
@@ -105,17 +105,39 @@ struct Sites<'a> {
     told: HashSet<&'static str>,
     /// Whether the name of the site that is read says gRPC.
     has_calls: bool,
+    names: names::Names,
+    /// The named routes of the file, and those whose lines are being read.
+    named: HashMap<String, Vec<Line>>,
+    invoking: Vec<String>,
 }
 
 pub fn translate(sources: &Sources, blocks: &[Line], said: Translated) -> Translated {
     let (top, told) = (Vec::new(), HashSet::new());
-    let mut sites =
-        Sites { sources, said, top, http: 80, https: 443, http3: true, leads: true, gets: true, inside: false, told, has_calls: false };
+    let mut sites = Sites {
+        sources,
+        said,
+        top,
+        http: 80,
+        https: 443,
+        http3: true,
+        leads: true,
+        gets: true,
+        inside: false,
+        told,
+        has_calls: false,
+        names: names::Names::default(),
+        named: HashMap::new(),
+        invoking: Vec::new(),
+    };
+    sites.names.learn(blocks);
+    let route = |block: &Line| block.name().strip_prefix("&(").and_then(|name| name.strip_suffix(')')).map(str::to_owned);
+    sites.named = blocks.iter().filter_map(|block| Some((route(block)?, block.block.clone().unwrap_or_default()))).collect();
     let is_server = |block: &&Line| block.name() == "{" && !block.words[0].quoted;
     for option in blocks.iter().filter(is_server).flat_map(|block| block.block.iter().flatten()) {
         sites.setting(option);
     }
-    let all: Vec<_> = blocks.iter().filter(|block| !is_server(block)).map(|site| (site, sites.addresses(site))).collect();
+    let all: Vec<_> =
+        blocks.iter().filter(|block| !is_server(block) && route(block).is_none()).map(|site| (site, sites.addresses(site))).collect();
     let on = |port: u16| all.iter().flat_map(|(_, all)| all).filter(move |address| address.port == port).map(|address| &*address.host);
     // Who has a site of their own for HTTP is not sent on from there.
     let taken: HashSet<_> = on(sites.http).collect();
@@ -212,11 +234,6 @@ impl<'a> Sites<'a> {
         if is_directive(&first.text) {
             let text = format!("the file begins with \"{}\", and the address of the site is missing", first.text);
             self.wrong(first.at, text, "Write it into the line above, such as example.com or :8080");
-            return Vec::new();
-        }
-        if first.text.starts_with("&(") {
-            let text = format!("jetgate does not read named routes such as {}", first.text);
-            self.wrong(first.at, text, "Write these lines into a snippet, (name) { ... }, and import it where the route is invoked");
             return Vec::new();
         }
         let has_tls = site.block.iter().flatten().any(|line| line.name() == "tls");

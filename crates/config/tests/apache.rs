@@ -1860,10 +1860,10 @@ fn a_login_that_cannot_be_checked_says_what_to_write() {
 #[test]
 fn a_login_can_be_for_some_names_only() {
     for (line, title, names) in [
-        ("login users", "Login", &[][..]),
-        ("login users Staff", "Staff", &[]),
-        ("login users for alice bob", "Login", &["alice", "bob"]),
-        ("login users \"Staff only\" for alice", "Staff only", &["alice"]),
+        ("login ./users", "Login", &[][..]),
+        ("login ./users Staff", "Staff", &[]),
+        ("login ./users for alice bob", "Login", &["alice", "bob"]),
+        ("login ./users \"Staff only\" for alice", "Staff only", &["alice"]),
     ] {
         let text = format!("http://example.com {{\n    {line}\n    respond 200 fine\n}}\n");
         let login = at(&text, "/", |settings| settings.login.clone()).unwrap();
@@ -2615,4 +2615,22 @@ fn rules_for_some_methods_that_cannot_be_said_are_mistakes() {
         }
     }
     assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// A newer Apache may know more words behind a line. They are not left out without a word about it.
+#[test]
+fn a_word_that_is_new_behind_a_line_is_said() {
+    let problems = |lines: &str| -> Vec<String> {
+        let text =
+            format!("Listen 80\n<VirtualHost *:80>\nServerName example.com\nRedirect / https://example.com/\n{lines}\n</VirtualHost>\n");
+        folder("new-behind", &[("httpd.conf", &text)]).1.problems.into_iter().map(|problem| problem.text).collect()
+    };
+    for (line, text) in [
+        ("Options -Indexes +LinksOfTomorrow", "jetgate does not know \"+LinksOfTomorrow\" behind \"Options\""),
+        ("ProxyPreserveHost Sometimes", "jetgate does not know \"Sometimes\" behind \"ProxyPreserveHost\""),
+        ("ProxyTimeout 60 soft", "jetgate does not know \"soft\" behind \"ProxyTimeout\""),
+    ] {
+        assert_eq!(problems(line).iter().map(|text| text.to_ascii_lowercase()).collect::<Vec<_>>(), [text.to_ascii_lowercase()]);
+    }
+    assert_eq!(problems("Options -Indexes +FollowSymLinks\nProxyPreserveHost On\nProxyTimeout 60"), Vec::<String>::new());
 }

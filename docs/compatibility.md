@@ -7,11 +7,20 @@ jetgate follows [semantic versioning](https://semver.org/). Within version 1, an
 | Part | Promise |
 | --- | --- |
 | Configuration | Every directive, option and value that a version accepts keeps its meaning in all later versions 1.x. |
-| Configurations of nginx and Apache | A file that a version reads without a problem is read by later versions, with the same result for visitors. |
+| Names of your own | A name that you give with `set` or `map` stays yours. New values of jetgate always contain a dot, and your names cannot. |
+| Configurations of nginx, Apache, HAProxy and Caddy | A file that a version reads without a problem is read by later versions, with the same result for visitors. |
 | Commands | Names, arguments and exit codes stay. The output of `--json` only gains fields. Output for people may change its wording. |
 | Metrics | Names, labels and units stay. New metrics may be added. |
 | Access logs | The default format keeps its fields and their order. |
 | Stored files | Certificates, keys and account files under `/var/lib/jetgate` are read by every later version. |
+| Clusters | Servers with different versions 1.x share their limits and purges, so that a cluster can be updated one server after the other. |
+
+A correction is not a change of this kind. If a version does something other than this documentation says, or other than the server whose
+file it reads, a later version corrects it, and the [list of changes](../CHANGELOG.md) names the correction.
+
+Other servers add directives, parameters and values as well. One that is newer than your version of jetgate is reported as a mistake with its
+line, and is never left out without a word about it. The sources of these servers are compared with jetgate every week, and a later version
+reads what is new. Until then, `# jetgate: skip` leaves the line to the other server.
 
 A directive that has a better successor remains valid for the whole of version 1. `jetgate check` then names the successor in a note.
 

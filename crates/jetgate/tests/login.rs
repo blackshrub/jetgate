@@ -22,7 +22,7 @@ fn get(server: &Server, target: &str, who: &str) -> (u16, String) {
 }
 
 fn site(users: &str) -> Server {
-    let lines = "listen 127.0.0.1:0\nrules off\nlogin users \"Staff\"\nrespond 200 in\n/open/* login off";
+    let lines = "listen 127.0.0.1:0\nrules off\nlogin ./users \"Staff\"\nrespond 200 in\n/open/* login off";
     Server::with(&format!("workers 1\nexample.org {{\n{lines}\n}}\n"), &[("users", users)])
 }
 
@@ -49,7 +49,7 @@ fn only_a_right_password_lets_in() {
 fn a_conditional_response_waits_for_the_name_and_counts_the_first_request() {
     for key in ["client", "{user}"] {
         let config = format!(
-            "example.org {{\nlisten 127.0.0.1:0\nrules off\nlogin users\nlimit 1/h per {key} burst 0\n\
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nlogin ./users\nlimit 1/h per {key} burst 0\n\
              if {{method}} is GET {{ respond 200 {{user}} }}\n}}"
         );
         let server = Server::with(&config, &[("users", USERS)]);
@@ -61,7 +61,7 @@ fn a_conditional_response_waits_for_the_name_and_counts_the_first_request() {
 
 #[test]
 fn a_conditional_response_waits_for_the_firewall_on_the_first_login() {
-    let config = "example.org {\nlisten 127.0.0.1:0\nrules rules.conf\nlogin users\n\
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules rules.conf\nlogin ./users\n\
                   if {method} is GET { respond 200 {user} }\n}";
     let server = Server::with(config, &[("users", USERS), ("rules.conf", RULES)]);
     assert_eq!(get(&server, "/?q=attack", "bob:bobs").0, 403);
@@ -188,7 +188,7 @@ fn a_page_in_the_cache_is_only_for_those_who_come_in() {
 fn the_check_of_a_configuration_names_the_lines_that_let_nobody_in() {
     let server = site(USERS);
     let check = |users: &str| {
-        let text = format!("example.org {{\nlisten 127.0.0.1:0\nlogin {users} \"Staff\"\nrespond 200 in\n}}\n");
+        let text = format!("example.org {{\nlisten 127.0.0.1:0\nlogin ./{users} \"Staff\"\nrespond 200 in\n}}\n");
         fs::write(server.folder.join("check.conf"), text).unwrap();
         let folder = server.folder.to_str().unwrap();
         let out = Command::new(env!("CARGO_BIN_EXE_jetgate")).args(["-t", "-p", folder, "-c", "check.conf"]).output().unwrap();

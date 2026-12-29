@@ -1,0 +1,25 @@
+# What may stand behind the lines of HAProxy 3.6, as its manual says it.
+# The line ("option.x" is "option x"), how many words it takes at most ("*": any number), and then after how many free words only these may follow. "x+" has its value in the next word.
+default_backend 1
+mode 1 0 http tcp log spop haterm health
+balance.roundrobin 0
+balance.static-rr 0
+balance.leastconn 0
+balance.first 0
+balance.source 0
+cookie * 1 rewrite insert prefix indirect nocache postonly preserve httponly secure dynamic domain+ maxidle+ maxlife+ attr+
+option.forwardfor * 0 except+ header+ if-none
+option.http-server-close 0
+option.http-keep-alive 0
+option.httpclose 0
+option.redispatch 1
+option.httplog 1 0 clf
+option.httpslog 0
+option.tcplog 1 0 clf
+option.http-ignore-probes 0
+option.dontlognull 0
+option.abortonclose 0
+option.allbackups 0
+timeout 2
+maxconn 1
+hash-type 3 0 map-based consistent sdbm djb2 wt6 crc32 none avalanche

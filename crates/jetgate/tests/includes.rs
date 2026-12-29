@@ -250,7 +250,7 @@ fn a_visitor_who_leaves_ends_what_is_fetched_for_him() {
 fn a_page_shows_no_more_than_its_visitor_may_open() {
     let origin = application();
     let more = format!(
-        "includes on\n/members/* {{\nlogin users\n}}\n/asked/* {{\nask {0}/app/ask\n}}\n/closed/* {{\nask {0}/app/none\n}}",
+        "includes on\n/members/* {{\nlogin ./users\n}}\n/asked/* {{\nask {0}/app/ask\n}}\n/closed/* {{\nask {0}/app/none\n}}",
         origin.address
     );
     let long = "long ".repeat(400_000);

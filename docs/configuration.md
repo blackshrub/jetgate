@@ -57,6 +57,9 @@ A line consists of its name and further words, with spaces between them. These s
 | `\` | Continues the line in the next row, if it stands at the end |
 | `{path}` | A name in braces is a [value](#values). `\{` is an ordinary brace |
 
+Where a file or a word may stand, as in `log off` and `log access.log`, a single word is always a word of the language. A file with such a
+name is written with its folder: `./access`.
+
 Indentation and empty rows have no meaning. A block for a path needs no braces if it contains a single line, such as `/images/* expires 30d`
 in the example above.
 
@@ -196,7 +199,8 @@ and log formats, also inside of quotation marks. `jetgate values` lists all of t
 | | `{app.status}`, `{app.size}`, `{app.header.content-type}`, `{app.connect}`, `{app.head}`, `{app.seconds}` | The number, the bytes and a header of its answer, and the time to the connection, to the head and to the end |
 
 `set {name} {header.x-name}` gives a name to a value. `map`, outside of sites, derives one value from another. This line sets `{mobile}` to
-`1` for a browser on a phone: `map {mobile} from {header.user-agent} { ~*phone 1 }`.
+`1` for a browser on a phone: `map {mobile} from {header.user-agent} { ~*phone 1 }`. A name of your own has no dot, because names with a dot
+are kept for the values of jetgate.
 
 ## Several servers for one application
 

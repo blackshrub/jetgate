@@ -3,7 +3,7 @@ use crate::{
     encodings,
     model::*,
     pattern::Pattern,
-    tree::{At, Fix, Line, Problem, Word, nearest, sorted},
+    tree::{At, Fix, Line, Problem, Word, is_alone, nearest, sorted},
     value::{Text, Value},
     words::{ELSEWHERE, LINES, Place, examples, most},
 };
@@ -221,6 +221,7 @@ struct Loader {
     config: Config,
     /// The folder of the configuration.
     base: PathBuf,
+    is_translated: bool,
     problems: Vec<Problem>,
     notes: Vec<Problem>,
     /// What the configuration itself has given names to.
@@ -271,6 +272,11 @@ fn number_of<T: PartialEq>(all: &mut Vec<T>, wanted: T) -> usize {
 /// Turns lines into a configuration, or says everything that is wrong with them. The second part is worth knowing.
 pub fn load(lines: &[Line], base: &Path) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
     Loader { base: base.to_owned(), ..Loader::default() }.load(lines)
+}
+
+/// The same for lines out of the file of another server, where a word alone may be a file.
+pub fn load_translated(lines: &[Line], base: &Path) -> Result<(Config, Vec<Problem>), Vec<Problem>> {
+    Loader { base: base.to_owned(), is_translated: true, ..Loader::default() }.load(lines)
 }
 
 /// `example.com files /var/www` is a site too. Gives back the usual form.
@@ -663,6 +669,9 @@ impl Loader {
         if crate::value::value(&name, &|_| None).is_some() {
             let fix = Fix::Here(format!("{{my_{}}}", name.replace(['.', '-'], "_")));
             self.wrong(at, format!("{{{name}}} is a value of the server already"), fix);
+        } else if name.contains('.') {
+            let fix = Fix::Here(format!("{{{}}}", name.replace('.', "_")));
+            self.wrong(at, "a name with a dot is kept for values of the server", fix);
         } else if self.known.insert(name.clone(), value).is_some() {
             self.wrong(at, format!("{{{name}}} was given a value before"), Fix::Here(format!("{{{name}_2}}")));
         }
@@ -670,6 +679,27 @@ impl Loader {
 
     fn known_text(&self, text: &str) -> Text {
         Text::parse(text, &|name| self.known.get(name).cloned()).unwrap_or_default()
+    }
+
+    /// The path of a file where a word of the language may stand too. A word alone is kept free, so that a later version can give it a meaning.
+    fn file_no_word(&mut self, line: &Line, word: &Word) -> PathBuf {
+        self.no_word(line, word);
+        self.file(word)
+    }
+
+    fn no_word(&mut self, line: &Line, word: &Word) {
+        if !self.is_translated && !word.quoted && is_alone(&word.text) {
+            let fix = format!("If this is the name of a file, write ./{0} or its whole path.", word.text);
+            self.wrong(word.at, format!("\"{}\" does not know the word \"{}\"", line.name(), word.text), Fix::Do(fix));
+        }
+    }
+
+    /// A text that tells visitors or pages apart. One without a value is the same for all of them, which only quotes say on purpose.
+    fn key(&mut self, word: &Word, so: &str, fix: &str) -> Text {
+        if !self.is_translated && !word.quoted && !word.text.contains('{') {
+            self.wrong(word.at, format!("\"{}\" is the same for all {so}", word.text), Fix::Do(fix.to_owned()));
+        }
+        self.text(word)
     }
 
     /// A path of this configuration. Without a slash at its start it counts from the folder of the configuration.
@@ -812,7 +842,7 @@ impl Loader {
                 self.wrong(line.at(), "there is a line \"countries\" already", fix);
             }
             ("countries", Some(_)) => {
-                let files = words.iter().map(|word| self.file(word)).collect();
+                let files = words.iter().map(|word| self.file_no_word(line, word)).collect();
                 self.config.countries = files;
             }
             ("finish-within", Some(word)) => match time(&word.text) {
@@ -1055,7 +1085,10 @@ impl Loader {
                         ("least-busy", _) => Pick::LeastBusy,
                         ("fastest", _) => Pick::Fastest,
                         ("random", _) => Pick::Random,
-                        ("by", Some(text)) => Pick::By(self.text(text)),
+                        ("by", Some(text)) => {
+                            let fix = "Write a value, as in: pick by {client}.";
+                            Pick::By(self.key(text, "visitors, so they would all get the same server", fix))
+                        }
                         _ => {
                             let near = nearest(&word.text, ["turns", "least-busy", "fastest", "random"]).unwrap_or("by {client}");
                             let text =
@@ -1403,7 +1436,7 @@ impl Loader {
                     };
                     draft.tls.revoked = revoked;
                     match words {
-                        [file] => draft.tls.clients = Some((self.file(file), true)),
+                        [file] => draft.tls.clients = Some((self.file_no_word(line, file), true)),
                         [file, word] if word.text == "optional" => draft.tls.clients = Some((self.file(file), false)),
                         words => {
                             let wrong = words.iter().skip(1).find(|word| word.text != "optional");
@@ -1520,7 +1553,7 @@ impl Loader {
         };
         let (chain, key) = match files {
             // Many tools write both into one file.
-            [both] => (self.file(both), PathBuf::from(&both.text)),
+            [both] => (self.file_no_word(line, both), PathBuf::from(&both.text)),
             [chain, key] => (self.file(chain), self.file(key)),
             _ => return self.needs(line, files.get(2), "the file of the certificate and that of its key"),
         };
@@ -1824,7 +1857,7 @@ impl Loader {
                     has_log = true;
                     match words {
                         [word] if matches!(&*word.text, "off" | "none") && !word.quoted => stream.logs.clear(),
-                        [file] => stream.logs.push(self.file(file)),
+                        [file] => stream.logs.push(self.file_no_word(line, file)),
                         [file, more, ..] => {
                             let text = "a log of connections has lines of its own form, because there are no requests in it";
                             self.wrong(more.at, text, Fix::Line(format!("log {}", file.text)));
@@ -2759,7 +2792,7 @@ impl Loader {
         match &line.words[1..] {
             [what, word] if what.text == "log" && word.text == "off" && !word.quoted => settings.rule_log = None,
             [what, file] if what.text == "log" => {
-                let path = self.file(file);
+                let path = self.file_no_word(line, file);
                 settings.rule_log = Some(number_of(&mut self.config.rule_logs, path));
             }
             [what, word] if what.text == "responses" && matches!(&*word.text, "on" | "off") => {
@@ -2948,7 +2981,7 @@ impl Loader {
                     }
                     let title = words.get(1).filter(|_| at != Some(1));
                     let realm = title.map_or_else(|| Text::fixed("Login"), |word| self.text(word));
-                    settings.login = Some(Login { realm, users: Users::File(self.file(file)), names });
+                    settings.login = Some(Login { realm, users: Users::File(self.file_no_word(line, file)), names });
                     settings.sign_in = None;
                 }
                 None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
@@ -2998,7 +3031,7 @@ impl Loader {
             "rules" => {
                 settings.watch = words.iter().any(|word| word.text == "watch" && !word.quoted);
                 let is_file = |word: &&Word| word.quoted || !matches!(&*word.text, "on" | "watch");
-                let files: Vec<_> = words.iter().filter(is_file).map(|word| self.file(word)).collect();
+                let files: Vec<_> = words.iter().filter(is_file).map(|word| self.file_no_word(line, word)).collect();
                 let built_in = files.is_empty() || words.iter().any(|word| word.text == "on");
                 let set = RuleSet { built_in, files, responses: None, is_logged: false, at: line.at() };
                 settings.rules = Some(number_of(&mut self.sets, set));
@@ -3061,7 +3094,7 @@ impl Loader {
                 settings.app_certificate = match first.map(|word| (word, &*word.text)) {
                     Some((_, "any")) => Some(Checked::No),
                     Some((_, "checked")) => Some(Checked::ByKnown),
-                    Some((file, _)) => Some(Checked::ByFile(self.file(file), None)),
+                    Some((file, _)) => Some(Checked::ByFile(self.file_no_word(line, file), None)),
                     None => return self.needs(line, None, "checked, any, or a file with the authority").unwrap_or(true),
                 };
                 settings.app_name = None;
@@ -3158,7 +3191,7 @@ impl Loader {
                         self.wrong(words[1].at, format!("there is no log-format \"{name}\""), fix);
                         return true;
                     };
-                    let log = LogFile { path: self.file(file), format };
+                    let log = LogFile { path: self.file_no_word(line, file), format };
                     let next = self.config.logs.len();
                     let number = self.config.logs.iter().position(|known| *known == log).unwrap_or(next);
                     if number == next {
@@ -3435,6 +3468,7 @@ impl Loader {
                 if word.text.starts_with('@') {
                     self.called.push((word.at, word.text.clone()));
                 }
+                self.no_word(line, word);
                 page.to = self.text(word);
             }
         }
@@ -3533,7 +3567,10 @@ impl Loader {
             at += 2;
             match (&*word.text, next, number) {
                 ("per", Some(next), _) if next.text == "client" => {}
-                ("per", Some(next), _) => key = self.text(next),
+                ("per", Some(next), _) => {
+                    let fix = "Write \"per client\", or a value as in: per {header.x-api-key}. If one limit for all is meant, put the text in quotes.";
+                    key = self.key(next, "visitors, so they would share one limit", fix);
+                }
                 ("burst", _, Some(number)) if rate > 0 => limit.burst = number,
                 ("wait", _, Some(number)) if rate > 0 => (limit.waiting, waits) = (number, Some(at - 2)),
                 ("as", Some(next), _) => name = Some(next.text.clone()),
@@ -3667,7 +3704,10 @@ impl Loader {
                 settings.cache.purge = Some(purge);
             }
             "cache-key" => match first {
-                Some(word) => settings.cache.key = Some(self.text(word)),
+                Some(word) => {
+                    let fix = "Write values, as in: cache-key {host}{uri}.";
+                    settings.cache.key = Some(self.key(word, "pages, so they would all get the same answer", fix));
+                }
                 None => self.needs(line, None, "a text").unwrap_or_default(),
             },
             "cache-private" if is_off => (cache.skip, cache.leave_out) = (Vec::new(), Vec::new()),

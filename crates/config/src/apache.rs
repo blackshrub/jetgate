@@ -1,6 +1,6 @@
 //! Reads the configuration of Apache httpd, and says the same in our language.
 use crate::{
-    glob,
+    behind, glob,
     nginx::Translated,
     tree::{At, Fix, Line, Problem, SKIP, Sources, Word},
 };
@@ -320,5 +320,6 @@ impl Reader<'_> {
 pub fn translate(sources: &Sources, lines: &[Line]) -> Translated {
     let mut sites = sites::Sites::new(sources, lines);
     sites.translate();
+    behind::check(behind::APACHE, lines, &mut sites.said.problems);
     sites.said
 }

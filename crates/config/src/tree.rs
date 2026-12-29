@@ -438,7 +438,20 @@ fn write_lines(lines: &[Line], depth: usize, out: &mut String) {
             if n > 0 {
                 out.push(' ');
             }
-            write_word(word, n == 0, out);
+            // A text that is the same for everybody has to say with quotes that it is meant.
+            let is_key = match (line.name(), n) {
+                ("limit", 2..) => line.words[n - 1].text == "per" && word.text != "client",
+                ("pick", 2) => line.words[1].text == "by",
+                ("cache-key", 1) => word.text != "off",
+                // The address of a page, unless it is "as" or what stands behind it.
+                ("errors", 2..) => is_alone(&word.text) && word.text != "as" && line.words[n - 1].text != "as",
+                _ => false,
+            };
+            if is_key && !word.text.contains('{') {
+                write_quoted(&word.text, out);
+            } else {
+                write_word(word, n == 0, out);
+            }
             if word.comma {
                 out.push(',');
             }
@@ -458,6 +471,11 @@ fn write_lines(lines: &[Line], depth: usize, out: &mut String) {
 /// A value in a condition. One that would be a word of the condition itself gets quotes.
 pub(crate) fn as_value(word: Word) -> Word {
     Word { quoted: word.quoted || matches!(&*word.text, "and" | "not" | "or"), ..word }
+}
+
+/// Whether this is a word such as `syslog`, and no path, address, value or number.
+pub(crate) fn is_alone(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_alphabetic()) && text.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c))
 }
 
 /// Whether this is a value that would be a word of the language, or a pattern, without its quotes.

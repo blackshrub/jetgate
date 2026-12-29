@@ -26,6 +26,80 @@ jetgate.conf:2:5: there is no line "flies"
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a name of one's own with a dot
+example.com {
+    set {client.kind} {header.x-kind}
+    respond 200 "{client.kind}"
+}
+---
+jetgate.conf:2:9: a name with a dot is kept for values of the server
+  2 |     set {client.kind} {header.x-kind}
+    |         ^^^^^^^^^^^^^
+  Write this instead:
+    |     set {client_kind} {header.x-kind}
+
+jetgate.conf:3:19: there is no value {client.kind}
+  3 |     respond 200 "{client.kind}"
+    |                   ^^^^^^^^^^^
+  Write this instead:
+    |     respond 200 "{client.city}"
+
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a word alone where a file may stand
+example.com {
+    log syslog
+    login page
+    errors 500 json
+    files /var/www
+}
+---
+jetgate.conf:2:9: "log" does not know the word "syslog"
+  2 |     log syslog
+    |         ^^^^^^
+  If this is the name of a file, write ./syslog or its whole path.
+
+jetgate.conf:3:11: "login" does not know the word "page"
+  3 |     login page
+    |           ^^^^
+  If this is the name of a file, write ./page or its whole path.
+
+jetgate.conf:4:16: "errors" does not know the word "json"
+  4 |     errors 500 json
+    |                ^^^^
+  If this is the name of a file, write ./json or its whole path.
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a key that is the same for everybody
+group shop { 10.0.0.5:8080; 10.0.0.6:8080; pick by cookie }
+example.com {
+    limit 5/m per network
+    cache-key auto
+    cache 10m
+    app shop
+}
+---
+jetgate.conf:1:52: "cookie" is the same for all visitors, so they would all get the same server
+  1 | group shop { 10.0.0.5:8080; 10.0.0.6:8080; pick by cookie }
+    |                                                    ^^^^^^
+  Write a value, as in: pick by {client}.
+
+jetgate.conf:3:19: "network" is the same for all visitors, so they would share one limit
+  3 |     limit 5/m per network
+    |                   ^^^^^^^
+  Write "per client", or a value as in: per {header.x-api-key}. If one limit for all is meant, put the text in quotes.
+
+jetgate.conf:4:15: "auto" is the same for all pages, so they would all get the same answer
+  4 |     cache-key auto
+    |               ^^^^
+  Write values, as in: cache-key {host}{uri}.
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a local socket whose path starts nowhere
 example.com {
     listen unix:door.sock
@@ -550,7 +624,7 @@ server {
     }
 }
 ---
-nginx.conf:5:9: neither nginx nor Angie has a line "proxy_pas"
+nginx.conf:5:9: jetgate does not know the line "proxy_pas"
   5 |         proxy_pas http://127.0.0.1:3000;
     |         ^^^^^^^^^
   Write this instead:

@@ -37,6 +37,7 @@ const CRITERIA: &str = "A condition can ask for path, hdr, method, ssl_fc, url_p
                         dir, dom, reg or found, and without a converter such as \",lower\".";
 const EACH: &str = "Write one line for each name: use_backend shop if { hdr(host) -i shop.example.com }";
 pub(super) const UNREACHED: &str = "No request comes as far as these lines";
+pub(super) const DEPENDS: &str = "Ask here for what that line depends on, in place of the header.";
 const UNASKED: &str = "No line asks for these conditions";
 /// One question about a request.
 #[derive(Clone, PartialEq)]
@@ -149,7 +150,7 @@ impl Test {
     }
 
     /// The words of a line that asks for all of these.
-    fn all(from: &Word, first: &str, tests: &[Self]) -> Vec<Word> {
+    pub fn all(from: &Word, first: &str, tests: &[Self]) -> Vec<Word> {
         let each = tests.iter().enumerate().flat_map(|(at, test)| {
             let and = (at > 0).then(|| word(from, "and"));
             and.into_iter().chain(test.words(from))
@@ -350,7 +351,7 @@ impl Reader<'_, '_> {
             return self.moved(first.at, FIRST);
         }
         if let Some(name) = self.changed_in(words) {
-            return self.too_late(first.at, name, "Ask here for what that line depends on, in place of the header.");
+            return self.too_late(first.at, name, DEPENDS);
         }
         let groups = merge(self.condition(words)?);
         let is_always = groups.iter().any(Vec::is_empty);

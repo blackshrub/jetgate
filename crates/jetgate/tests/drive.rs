@@ -401,7 +401,7 @@ fn links_do_not_lead_out_of_a_drive() {
 /// A lock keeps all others away, also with the token, and also from the folder around it.
 #[test]
 fn a_locked_file_waits_for_its_owner() {
-    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\n/files/* {\nfiles www\nlogin users\nwebdav on\n}\n}\n";
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\n/files/* {\nfiles www\nlogin ./users\nwebdav on\n}\n}\n";
     let server = writable(config, &[("users", USERS), ("www/a.txt", "a"), ("www/folder/b.txt", "b")]);
     let [bob, dora] = ["bob:bobs", "dora:doras"].map(|who| format!("Authorization: {}\r\n", basic(who)));
     fs::write(server.folder.join("users"), "bob:{PLAIN}bobs\ndora:{PLAIN}doras\n").unwrap();
@@ -460,7 +460,7 @@ fn a_locked_file_waits_for_its_owner() {
 /// With `{user}` in the name of the folder, all have the same address and each of them their own files.
 #[test]
 fn everybody_has_a_folder_of_their_own() {
-    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www/{user}\nlogin users\nwebdav on\n\
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\nfiles www/{user}\nlogin ./users\nwebdav on\n\
                   /office/* {\nneed any\nallow 127.0.0.1\nfiles www/{user}\n}\n}\n";
     let logins = "bob:{PLAIN}bobs\ndora:{PLAIN}doras\nbob/in:{PLAIN}x\n";
     let server = writable(config, &[("users", logins), ("www/bob/a.txt", "of bob"), ("www/dora/a.txt", "of dora")]);
@@ -554,8 +554,8 @@ fn a_file_changes_only_if_it_is_still_the_same() {
 fn other_blocks_below_keep_their_own_rules() {
     let config = |more: &str| {
         format!(
-            "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n/files/* {{\nlogin users\nwebdav on\n}}\n\
-             /files/a/private/* {{\nlogin admins\nwebdav on\n}}\n/files/a/read/* {{\nwebdav off\n}}\n/files/a/same/* {{\nheader x-same 1\n}}\n\
+            "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles www\n/files/* {{\nlogin ./users\nwebdav on\n}}\n\
+             /files/a/private/* {{\nlogin ./admins\nwebdav on\n}}\n/files/a/read/* {{\nwebdav off\n}}\n/files/a/same/* {{\nheader x-same 1\n}}\n\
              /files/a/closed/* {{\ndeny all\n}}\n{more}\n}}\n"
         )
     };

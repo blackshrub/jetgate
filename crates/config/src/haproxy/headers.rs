@@ -2,10 +2,11 @@
 //! those of the backend, each in their order.
 use super::{
     answers::text,
-    conditions::{Reader, Test, UNREACHED, is_name, under},
+    conditions::{DEPENDS, Reader, Test, UNREACHED, is_name, under},
     is_in,
     lists::CONNECTIONS,
     paths::{has_path, is_move},
+    picks::is_pick,
     sites::Part,
 };
 use crate::{
@@ -163,6 +164,12 @@ impl<'s, 'a> Reader<'s, 'a> {
                     self.change(line);
                 } else if is_move(line) && !mem::replace(&mut self.is_late, true) {
                     self.keep();
+                }
+            }
+            // A server is chosen when all headers have changed.
+            for line in to.own.iter().filter(|line| is_pick(line) && line.words.len() > 2) {
+                if let Some(name) = self.changed_in(&line.words) {
+                    self.too_late::<()>(line.words[2].at, name, DEPENDS);
                 }
             }
             (self.part, self.known, self.is_late) = (part, known, false);

@@ -433,7 +433,10 @@ impl Sites<'_> {
                 let fix = "Take it out if the site can do without it, or ask for something that comes with the request, such as header X-Kind value";
                 (format!("jetgate does not read the matcher \"{name}\" of Caddy"), fix)
             } else {
-                (format!("Caddy itself has no matcher \"{name}\", so it belongs to a plugin"), "Take it out if the site can do without it")
+                (
+                    format!("jetgate does not know the matcher \"{name}\". It belongs to a plugin or to a newer Caddy"),
+                    "Take it out if the site can do without it",
+                )
             };
             self.wrong(line.at(), text, fix);
             return None;

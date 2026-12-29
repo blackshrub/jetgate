@@ -1,0 +1,486 @@
+# What may stand behind the lines of nginx 1.31.12 and Angie 1.13.0, as their source code says it.
+# The line, how many words it takes at most ("*": any number), and then after how many free words only these may follow. "x=" stands for x with a value.
+acceptex_read 1 0 off on
+access_log * 2 buffer= combined flush= gzip if= off syslog:
+acme_client_path 1
+acme_dns_ttl 1
+acme_hook 2
+acme_max_response_size 1
+add_after_body 1
+add_before_body 1
+add_header 3 2 always
+add_trailer 3 2 always
+add_trailer_inherit 1 0 merge off on
+alias 1
+allow 1
+ancient_browser_value 1
+api 1
+api_config_files 1 0 off on
+auth_basic 1
+auth_basic_user_file 1
+auth_request 1
+auth_request_set 2
+auto_redirect 1 0 default off on
+autoindex 1 0 off on
+autoindex_exact_size 1 0 off on
+autoindex_format 1 0 html json jsonp xml
+autoindex_localtime 1 0 off on
+break 0
+charset 1
+charset_map 2
+client 0
+client_body_timeout 1
+client_header_timeout 1
+client_max_body_size 1
+create_full_put_path 1 0 off on
+dav_access 3
+default_type 1
+degradation 1
+degrade 1
+deny 1
+devpoll_changes 1
+devpoll_events 1
+disable_symlinks 2 0 from= if_not_owner off on
+docker_endpoint 1
+docker_max_object_size 1
+doh_bind 2
+doh_buffer_size 1
+doh_connect_timeout 1
+doh_max_size 1
+doh_next_upstream * 0 error invalid_response off timeout
+doh_next_upstream_timeout 1
+doh_next_upstream_tries 1
+doh_pass 1
+doh_read_timeout 1
+doh_send_timeout 1
+doh_socket_keepalive 1 0 off on
+doh_transport 1
+empty_gif 0
+epoll_events 1
+error_log_user_tag 1
+eventport_events 1
+expires 2
+fastcgi_bind 2
+fastcgi_buffer_size 1
+fastcgi_buffering 1 0 off on
+fastcgi_buffers 2
+fastcgi_busy_buffers_size 1
+fastcgi_cache 1
+fastcgi_cache_background_update 1 0 off on
+fastcgi_cache_key 1
+fastcgi_cache_lock 1 0 off on
+fastcgi_cache_lock_age 1
+fastcgi_cache_lock_timeout 1
+fastcgi_cache_max_range_offset 1
+fastcgi_cache_min_uses 1
+fastcgi_cache_path * 1 inactive= keys_zone= levels= loader_files= loader_sleep= loader_threshold= manager_files= manager_sleep= manager_threshold= max_size= min_free= purger= purger_files= purger_sleep= purger_threshold= use_temp_path=
+fastcgi_cache_revalidate 1 0 off on
+fastcgi_catch_stderr 1
+fastcgi_connect_timeout 1
+fastcgi_connection_drop 1
+fastcgi_force_ranges 1 0 off on
+fastcgi_hide_header 1
+fastcgi_ignore_client_abort 1 0 off on
+fastcgi_intercept_errors 1 0 off on
+fastcgi_keep_conn 1 0 off on
+fastcgi_limit_rate 1
+fastcgi_max_temp_file_size 1
+fastcgi_next_upstream * 0 error http_403 http_404 http_429 http_500 http_503 invalid_header non_idempotent off timeout updating
+fastcgi_next_upstream_timeout 1
+fastcgi_next_upstream_tries 1
+fastcgi_pass 1
+fastcgi_pass_header 1
+fastcgi_pass_request_body 1 0 off on
+fastcgi_pass_request_headers 1 0 off on
+fastcgi_read_timeout 1
+fastcgi_request_buffering 1 0 off on
+fastcgi_send_lowat 1
+fastcgi_send_timeout 1
+fastcgi_socket_keepalive 1 0 off on
+fastcgi_socket_rcvbuf 1
+fastcgi_socket_sndbuf 1
+fastcgi_store 1 0 off on
+fastcgi_store_access 3
+fastcgi_temp_file_write_size 1
+fastcgi_temp_path 4
+geo 2
+geoip_city 2
+geoip_country 2
+geoip_org 2
+geoip_proxy 1
+geoip_proxy_recursive 1 0 off on
+goto 1
+grpc_bind 2
+grpc_buffer_size 1
+grpc_connect_timeout 1
+grpc_connection_drop 1
+grpc_hide_header 1
+grpc_intercept_errors 1 0 off on
+grpc_next_upstream * 0 error http_403 http_404 http_429 http_500 http_502 http_503 http_504 invalid_header non_idempotent off timeout
+grpc_next_upstream_timeout 1
+grpc_next_upstream_tries 1
+grpc_pass 1
+grpc_pass_header 1
+grpc_read_timeout 1
+grpc_send_timeout 1
+grpc_set_header 2
+grpc_socket_keepalive 1 0 off on
+grpc_socket_rcvbuf 1
+grpc_socket_sndbuf 1
+grpc_ssl_certificate 1
+grpc_ssl_certificate_cache 3
+grpc_ssl_certificate_key 1
+grpc_ssl_ciphers 1
+grpc_ssl_conf_command 2
+grpc_ssl_crl 1
+grpc_ssl_name 1
+grpc_ssl_password_file 1
+grpc_ssl_protocols * 0 SSLv2 SSLv3 TLSv1 TLSv1.1 TLSv1.2 TLSv1.3
+grpc_ssl_server_name 1 0 off on
+grpc_ssl_session_reuse 1 0 off on
+grpc_ssl_trusted_certificate 1
+grpc_ssl_verify 1 0 off on
+grpc_ssl_verify_depth 1
+gunzip 1 0 off on
+gzip 1 0 off on
+gzip_hash 1
+gzip_no_buffer 1 0 off on
+gzip_static 1 0 always off on
+gzip_window 1
+hash 2 1 consistent
+http 0
+http2_pool_size 1
+http2_streams_index_size 1
+http3_max_table_capacity 1
+image_filter 3
+image_filter_avif_quality 2
+image_filter_buffer 1
+image_filter_heic_quality 1
+image_filter_interlace 1 0 off on
+image_filter_jpeg_quality 1
+image_filter_sharpen 1
+image_filter_transparency 1 0 off on
+image_filter_webp_quality 1
+include 1
+internal 0
+iocp_threads 1
+ip_hash 0
+json_max_depth 1
+json_set 3
+keepalive 2 1 local
+keepalive_timeout 2
+kqueue_changes 1
+kqueue_events 1
+least_conn 0
+limit_conn 2
+limit_conn_dry_run 1 0 off on
+limit_conn_status 1
+limit_conn_zone 2 1 zone=
+limit_rate 1
+limit_rate_after 1
+limit_req 3 0 burst= delay= nodelay zone=
+limit_req_dry_run 1 0 off on
+limit_req_status 1
+limit_req_zone 3 1 rate= zone=
+listen * 1 accept_filter= backlog= bind default default_server deferred fastopen= ff http2 ipv6only= multipath n off on proxy_protocol quic rcvbuf= reuseport setfib= sndbuf= so_keepalive= ssl udp
+map 2
+memcached_bind 2
+memcached_buffer_size 1
+memcached_connect_timeout 1
+memcached_gzip_flag 1
+memcached_next_upstream * 0 error invalid_response not_found off timeout
+memcached_next_upstream_timeout 1
+memcached_next_upstream_tries 1
+memcached_pass 1
+memcached_read_timeout 1
+memcached_send_timeout 1
+memcached_socket_keepalive 1 0 off on
+metric 3
+metric_complex_zone 3 0 discard_key= expire= off on
+min_delete_depth 1
+mirror 1
+mirror_request_body 1 0 off on
+modern_browser 2
+modern_browser_value 1
+mqtt_preread 1 0 off on
+open_file_cache_events 1 0 off on
+override_charset 1 0 off on
+pass 1
+perl 1
+perl_modules 1
+perl_require 1
+perl_set 2
+pid 1
+post_acceptex 1
+post_action 1
+postpone_gzipping 1
+preread_buffer_size 1
+preread_timeout 1
+prometheus 1
+prometheus_template 1
+proxy_bind 2 1 off transparent
+proxy_buffer_size 1
+proxy_buffering 1 0 off on
+proxy_buffers 2
+proxy_busy_buffers_size 1
+proxy_cache 1
+proxy_cache_background_update 1 0 off on
+proxy_cache_convert_head 1 0 off on
+proxy_cache_key 1
+proxy_cache_lock 1 0 off on
+proxy_cache_lock_age 1
+proxy_cache_lock_timeout 1
+proxy_cache_max_range_offset 1
+proxy_cache_min_uses 1
+proxy_cache_path * 1 inactive= keys_zone= levels= loader_files= loader_sleep= loader_threshold= manager_files= manager_sleep= manager_threshold= max_size= min_free= purger= purger_files= purger_sleep= purger_threshold= use_temp_path=
+proxy_cache_revalidate 1 0 off on
+proxy_connect_timeout 1
+proxy_connection_drop 1 0 off on
+proxy_cookie_domain 2
+proxy_cookie_flags 4 1 httponly nohttponly nosamesite nosecure off samesite samesite= secure
+proxy_cookie_path 2
+proxy_download_rate 1
+proxy_downstream_buffer 1
+proxy_force_ranges 1 0 off on
+proxy_half_close 1 0 off on
+proxy_headers_hash_bucket_size 1
+proxy_headers_hash_max_size 1
+proxy_hide_header 1
+proxy_http3_hq 1 0 off on
+proxy_http3_max_concurrent_streams 1
+proxy_http3_max_table_capacity 1
+proxy_http3_stream_buffer_size 1
+proxy_http_version 1 0 1.0 1.1 2 2.0 3
+proxy_ignore_client_abort 1 0 off on
+proxy_intercept_errors 1 0 off on
+proxy_limit_rate 1
+proxy_max_temp_file_size 1
+proxy_method 1
+proxy_next_upstream * 0 error http_403 http_404 http_429 http_500 http_502 http_503 http_504 invalid_header non_idempotent off on timeout updating
+proxy_next_upstream_timeout 1
+proxy_next_upstream_tries 1
+proxy_pass 1
+proxy_pass_header 1
+proxy_pass_request_body 1 0 off on
+proxy_pass_request_headers 1 0 off on
+proxy_pass_trailers 1 0 off on
+proxy_protocol 1 0 off on v2
+proxy_protocol_timeout 1
+proxy_protocol_tlv 2
+proxy_protocol_version 1
+proxy_quic_active_connection_id_limit 1
+proxy_quic_gso 1 0 off on
+proxy_quic_host_key 1
+proxy_read_timeout 1
+proxy_redirect 2
+proxy_request_buffering 1 0 off on
+proxy_requests 1
+proxy_responses 1
+proxy_send_lowat 1
+proxy_send_timeout 1
+proxy_set_body 1
+proxy_set_header 2
+proxy_socket_keepalive 1 0 off on
+proxy_socket_rcvbuf 1
+proxy_socket_sndbuf 1
+proxy_ssl 1 0 off on
+proxy_ssl_certificate 2
+proxy_ssl_certificate_cache 3
+proxy_ssl_certificate_key 2
+proxy_ssl_ciphers 1
+proxy_ssl_conf_command 2
+proxy_ssl_crl 1
+proxy_ssl_keylog_file 1
+proxy_ssl_name 1
+proxy_ssl_ntls 1 0 off on
+proxy_ssl_password_file 1
+proxy_ssl_protocols * 0 SSLv2 SSLv3 TLSv1 TLSv1.1 TLSv1.2 TLSv1.3
+proxy_ssl_server_name 1 0 off on
+proxy_ssl_session_reuse 1 0 off on
+proxy_ssl_trusted_certificate 1
+proxy_ssl_verify 1 0 off on
+proxy_ssl_verify_depth 1
+proxy_store 1 0 off on
+proxy_store_access 3
+proxy_temp_file_write_size 1
+proxy_temp_path 4
+proxy_timeout 1
+proxy_upload_rate 1
+proxy_upstream_buffer 1
+random 2 0 least_conn least_time= two
+random_index 1 0 off on
+rdp_preread 1 0 off on
+real_ip_header 1
+response_time_factor 1
+return 2
+rewrite 3 2 $scheme break http:// https:// last permanent redirect
+root 1
+satisfy 1 0 all any
+scgi_bind 2
+scgi_buffer_size 1
+scgi_buffering 1 0 off on
+scgi_buffers 2
+scgi_busy_buffers_size 1
+scgi_cache 1
+scgi_cache_background_update 1 0 off on
+scgi_cache_key 1
+scgi_cache_lock 1 0 off on
+scgi_cache_lock_age 1
+scgi_cache_lock_timeout 1
+scgi_cache_max_range_offset 1
+scgi_cache_min_uses 1
+scgi_cache_path * 1 inactive= keys_zone= levels= loader_files= loader_sleep= loader_threshold= manager_files= manager_sleep= manager_threshold= max_size= min_free= purger= purger_files= purger_sleep= purger_threshold= use_temp_path=
+scgi_cache_revalidate 1 0 off on
+scgi_connect_timeout 1
+scgi_connection_drop 1
+scgi_force_ranges 1 0 off on
+scgi_hide_header 1
+scgi_ignore_client_abort 1 0 off on
+scgi_intercept_errors 1 0 off on
+scgi_limit_rate 1
+scgi_max_temp_file_size 1
+scgi_next_upstream * 0 error http_403 http_404 http_429 http_500 http_503 invalid_header non_idempotent off timeout updating
+scgi_next_upstream_timeout 1
+scgi_next_upstream_tries 1
+scgi_param 3
+scgi_pass 1
+scgi_pass_header 1
+scgi_pass_request_body 1 0 off on
+scgi_pass_request_headers 1 0 off on
+scgi_read_timeout 1
+scgi_request_buffering 1 0 off on
+scgi_send_timeout 1
+scgi_socket_keepalive 1 0 off on
+scgi_socket_rcvbuf 1
+scgi_socket_sndbuf 1
+scgi_store 1 0 off on
+scgi_store_access 3
+scgi_temp_file_write_size 1
+scgi_temp_path 4
+secure_link 1
+secure_link_md5 1
+secure_link_secret 1
+send_timeout 1
+server * 1 backup client down drain fail_timeout= max_conns= max_fails= resolve route= service= sid= slow_start= weight=
+set 2
+set_real_ip_from 1
+slice 1
+source_charset 1
+split_clients 2
+ssi 1 0 off on
+ssi_ignore_recycled_buffers 1 0 off on
+ssi_last_modified 1 0 off on
+ssl_certificate 2
+ssl_certificate_key 2
+ssl_client_certificate 1
+ssl_crl 1
+ssl_ecdh_curve 1
+ssl_encrypted_hello_key 1
+ssl_handshake_timeout 1
+ssl_keylog_file 1
+ssl_ntls 1 0 off on
+ssl_password_file 1
+ssl_preread 1 0 off on
+ssl_protocols * 0 SSLv2 SSLv3 TLSv1 TLSv1.1 TLSv1.2 TLSv1.3
+ssl_reject_handshake 1 0 off on
+ssl_verify_client 1 0 off on optional optional_no_ca
+sticky_secret 1
+sticky_strict 1 0 off on
+stream 0
+stub_status 1
+sub_filter 2
+sub_filter_last_modified 1 0 off on
+sub_filter_once 1 0 off on
+time_format 2
+tunnel_bind 2
+tunnel_buffer_size 1
+tunnel_connect_timeout 1
+tunnel_next_upstream * 0 error off timeout
+tunnel_next_upstream_timeout 1
+tunnel_next_upstream_tries 1
+tunnel_pass 1
+tunnel_read_timeout 1
+tunnel_send_lowat 1
+tunnel_send_timeout 1
+tunnel_socket_keepalive 1 0 off on
+tunnel_socket_rcvbuf 1
+tunnel_socket_sndbuf 1
+types 0
+underscores_in_headers 1 0 off on
+upstream 1
+user 2
+userid 1
+userid_domain 1
+userid_expires 1
+userid_flags 3
+userid_mark 1
+userid_name 1
+userid_p3p 1
+userid_path 1
+userid_service 1
+uwsgi_bind 2
+uwsgi_buffer_size 1
+uwsgi_buffering 1 0 off on
+uwsgi_buffers 2
+uwsgi_busy_buffers_size 1
+uwsgi_cache 1
+uwsgi_cache_background_update 1
+uwsgi_cache_key 1
+uwsgi_cache_lock 1 0 off on
+uwsgi_cache_lock_age 1
+uwsgi_cache_lock_timeout 1
+uwsgi_cache_max_range_offset 1
+uwsgi_cache_min_uses 1
+uwsgi_cache_path * 1 inactive= keys_zone= levels= loader_files= loader_sleep= loader_threshold= manager_files= manager_sleep= manager_threshold= max_size= min_free= purger= purger_files= purger_sleep= purger_threshold= use_temp_path=
+uwsgi_cache_revalidate 1 0 off on
+uwsgi_connect_timeout 1
+uwsgi_connection_drop 1
+uwsgi_force_ranges 1 0 off on
+uwsgi_hide_header 1
+uwsgi_ignore_client_abort 1 0 off on
+uwsgi_intercept_errors 1 0 off on
+uwsgi_limit_rate 1
+uwsgi_max_temp_file_size 1
+uwsgi_modifier1 1
+uwsgi_modifier2 1
+uwsgi_next_upstream * 0 error http_403 http_404 http_429 http_500 http_503 invalid_header non_idempotent off timeout updating
+uwsgi_next_upstream_timeout 1
+uwsgi_next_upstream_tries 1
+uwsgi_param 3
+uwsgi_pass 1
+uwsgi_pass_header 1
+uwsgi_pass_request_body 1 0 off on
+uwsgi_pass_request_headers 1 0 off on
+uwsgi_read_timeout 1
+uwsgi_request_buffering 1 0 off on
+uwsgi_send_timeout 1
+uwsgi_socket_keepalive 1 0 off on
+uwsgi_socket_rcvbuf 1
+uwsgi_socket_sndbuf 1
+uwsgi_ssl_certificate 1
+uwsgi_ssl_certificate_cache 3
+uwsgi_ssl_certificate_key 1
+uwsgi_ssl_ciphers 1
+uwsgi_ssl_conf_command 2
+uwsgi_ssl_crl 1
+uwsgi_ssl_name 1
+uwsgi_ssl_password_file 1
+uwsgi_ssl_protocols * 0 SSLv2 SSLv3 TLSv1 TLSv1.1 TLSv1.2 TLSv1.3
+uwsgi_ssl_server_name 1 0 off on
+uwsgi_ssl_session_reuse 1 0 off on
+uwsgi_ssl_trusted_certificate 1
+uwsgi_ssl_verify 1 0 off on
+uwsgi_ssl_verify_depth 1
+uwsgi_store 1 0 off on
+uwsgi_store_access 3
+uwsgi_string 1
+uwsgi_temp_file_write_size 1
+uwsgi_temp_path 4
+worker_processes 1
+worker_shutdown_timeout 1
+xml_entities 1
+xml_external_entities 1 0 off on
+xslt_last_modified 1 0 off on
+xslt_param 2
+xslt_string_param 2
+zone 2

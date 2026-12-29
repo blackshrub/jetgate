@@ -2,7 +2,7 @@
 use config::{
     load::load,
     model::{Certificate, Pair},
-    report::{check_text, explain},
+    report::{check, check_text, explain},
     tree::{Sources, parse},
 };
 use std::path::Path;
@@ -86,4 +86,21 @@ fn explain_names_the_conditions_that_may_change_its_answer() {
   rules     off
 ";
     assert_eq!(explain(&checked, "http://example.org/api/x").unwrap(), wanted);
+}
+
+#[test]
+fn a_word_alone_in_a_file_of_nginx_is_still_a_file() {
+    let text = "events {}\nhttp {\n  limit_req_zone all zone=all:1m rate=5r/s;\n  upstream shop { hash fixed; server 10.0.0.5; server 10.0.0.6; }\n  \
+                server {\n    listen 80;\n    access_log access;\n    auth_basic shop;\n    auth_basic_user_file users;\n    limit_req zone=all;\n    \
+                error_page 500 sorry;\n    location / { proxy_pass http://shop; }\n  }\n}\n";
+    let folder = std::env::temp_dir().join(format!("jetgate-{}-word-alone", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("nginx.conf"), text).unwrap();
+    let checked = check(&folder.join("nginx.conf"));
+    std::fs::remove_file(folder.join("nginx.conf")).unwrap();
+    std::fs::remove_dir(&folder).unwrap();
+    let new = checked.converted(Path::new("/etc/nginx")).unwrap();
+    for line in ["log /etc/nginx/access", "login /etc/nginx/users", "per \"all\"", "pick by \"fixed\"", "errors 500 \"sorry\""] {
+        assert!(new.contains(line), "{line} is not in\n{new}");
+    }
 }

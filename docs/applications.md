@@ -713,6 +713,7 @@ the response. `jetgate check` reports the lines that require more.
 | `stick-table type ip size 100k expire 30s store http_req_rate(10s)`, `http-request track-sc0 src`, `http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }` | `limit 10/s per client burst 99` |
 | `userlist team`, `user alice password $6$...`, `http-request auth realm Team unless { http_auth(team) }` | `login "Team" { user alice $6$... }` |
 | `stick-table type ip size 200k expire 30m`, `stick on src` | `pick by {client}` |
+| `use-server a if { path_beg /reports }` | `if {path} ~ ^/reports { app shop-a; }`, with a group `shop-a` that has the other servers as `backup` |
 | `set server shop/a state maint` | `jetgate pause 10.0.0.5:8080` |
 | `set server shop/a state ready` | `jetgate resume 10.0.0.5:8080` |
 | `show stat` | `jetgate apps --json` and the [metrics](metrics.md) |

@@ -23,6 +23,7 @@ use std::{
 
 /// The order of Caddy. "handle_path" has the place of "handle", and "skip_log" is the old name of "log_skip".
 const ORDER: &[&str] = &[
+    "vars",
     "root",
     "log_skip",
     "header",
@@ -33,11 +34,13 @@ const ORDER: &[&str] = &[
     "basic_auth",
     "forward_auth",
     "request_header",
+    "invoke",
     "handle",
     "route",
     "abort",
     "error",
     "respond",
+    "metrics",
     "reverse_proxy",
     "php_fastcgi",
     "file_server",
@@ -47,7 +50,7 @@ const ORDER: &[&str] = &[
 const MOST_FORKS: usize = 200;
 
 /// Matchers with a name. One that is not read is none, and a problem tells about it.
-type Named = HashMap<String, Option<Matcher>>;
+pub(super) type Named = HashMap<String, Option<Matcher>>;
 
 /// A line that has a say in who answers.
 struct Route {
@@ -153,7 +156,7 @@ impl Answer {
 
     /// Whether it keeps visitors out. Then no other way of writing the path may lead around it.
     fn refuses(&self) -> bool {
-        matches!(self, Self::Respond(line) if line.words[1].text.parse::<u16>().is_ok_and(|status| status >= 400))
+        matches!(self, Self::Respond(line) if line.words.get(1).is_some_and(|word| word.text.parse::<u16>().is_ok_and(|status| status >= 400)))
     }
 }
 
@@ -562,6 +565,8 @@ fn is_before(one: &Route, other: &Route) -> bool {
         let place = |route: &Route| ORDER.iter().position(|name| *name == route.name);
         return place(one) < place(other);
     }
+    // The last value counts, so the line for the most special path comes last.
+    let (one, other) = if one.name == "vars" { (other, one) } else { (one, other) };
     match (&*one.written, &*other.written) {
         ([one], [other]) if one.trim_end_matches('*') == other.trim_end_matches('*') => one.len() < other.len(),
         ([one], [other]) => one.len() > other.len(),
@@ -595,6 +600,7 @@ impl Sites<'_> {
         out.extend(errors);
         let mut plan = Plan::default();
         let mut routes = self.routes(lines, &Named::new(), None, &mut plan);
+        self.check_names();
         sort(&mut routes);
         let has_php = plan.answers.iter().any(|answer| matches!(answer, Answer::Php(_)));
         let closed = has_php.then_some(plan.answers.len());
@@ -988,8 +994,10 @@ impl Sites<'_> {
         for line in lines.iter().filter(|line| line.name().starts_with('@') && lines.iter().any(|user| is_user(user, line.name()))) {
             named.insert(line.name().to_owned(), self.matcher(line));
         }
+        let around = self.names.maps.clone();
+        self.maps(lines);
         let mut routes = Vec::new();
-        for line in lines.iter().filter(|line| !line.name().starts_with('@')) {
+        for line in lines.iter().filter(|line| !line.name().starts_with('@') && line.name() != "map") {
             let name = line.name();
             let known = match name {
                 "handle_path" => "handle",
@@ -1030,6 +1038,11 @@ impl Sites<'_> {
             let answer = match place {
                 "redir" | "abort" | "error" => self.away(line, words, cut).map(Answer::Respond),
                 "respond" => self.respond(line, words).map(Answer::Respond),
+                "metrics" => {
+                    line.block.iter().flatten().for_each(|option| self.unread(option, "metrics"));
+                    self.note(line.at(), "only this machine may read the numbers of \"metrics\", unless \"allow\" says who else");
+                    Some(Answer::Respond(make(line, "metrics", Vec::new())))
+                }
                 "file_server" => self.files(line, words),
                 "reverse_proxy" => self.proxy(line, words).map(Answer::App),
                 "php_fastcgi" => self.php(line, words, cut.unwrap_or_default()).map(Answer::Php),
@@ -1037,6 +1050,7 @@ impl Sites<'_> {
             };
             let change = match place {
                 "header" | "request_header" => Some(self.fields(line, words, cut.is_some_and(|cut| !cut.is_empty()))),
+                "vars" => self.vars(line, words, (asks.is_some(), cut.is_some_and(|cut| !cut.is_empty()))),
                 "basic_auth" | "forward_auth" if asks.is_some() => {
                     let fix =
                         format!("Give it paths, as in {place} /admin/*. Who comes in without it says our \"need any\" with \"allow\"");
@@ -1074,6 +1088,12 @@ impl Sites<'_> {
                     self.wrong(line.at(), "\"root\" needs one folder", "Write root * /var/www");
                     None
                 }
+                ("invoke", _) => self.invoked(line, words).map(|(name, lines)| {
+                    self.invoking.push(name);
+                    let inner = self.routes(&lines, &Named::new(), Some(cut.unwrap_or_default()), plan);
+                    self.invoking.pop();
+                    Does::Block(inner, cut.unwrap_or_default().to_owned())
+                }),
                 ("handle" | "route", _) if cut.is_some() => {
                     let fix = "Move it out of that block, with the whole path in front of it: handle /api/v1/* { respond 404 }";
                     self.wrong(line.at(), format!("jetgate does not read \"{name}\" inside another block"), fix);
@@ -1084,6 +1104,7 @@ impl Sites<'_> {
             };
             routes.extend(does.map(|does| Route { name: place, at: line.at(), written, is_for_all, fits, never, asks, does }));
         }
+        self.names.maps = around;
         routes
     }
 
@@ -1161,7 +1182,7 @@ impl Sites<'_> {
             let text = format!("jetgate has nothing like \"{name}\" of Caddy");
             self.wrong(line.at(), text, "Take it out if the site can do without it, or let an application do this");
         } else {
-            let text = format!("Caddy itself has no directive \"{name}\", so it belongs to a plugin");
+            let text = format!("jetgate does not know the directive \"{name}\". It belongs to a plugin or to a newer Caddy");
             let fix = "Take it out if the site can do without it. If it is the address of another site, put braces around each site";
             self.wrong(line.at(), text, fix);
         }

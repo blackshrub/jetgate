@@ -6,6 +6,7 @@ use super::{
     is_in, lists,
     logins::{ONCE, TWICE, is_login},
     paths::{Moves, is_move},
+    picks::{is_pick, lead},
     replies::{cookie_flags, is_reply},
     servers::{Group, is_kept, is_of_addresses, is_on_address},
     tables::is_table,
@@ -150,7 +151,7 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         let replies: Vec<Vec<Line>> = ways.iter().map(|(_, to)| reader.replies(Some(to))).collect();
         // What jetgate answers by itself stands outside of all blocks with an application.
         let own = if last.is_none() { reader.replies(None) } else { Vec::new() };
-        let moves = Moves { usual: last.map(|(_, to)| to.name().to_owned()), steps: reader.moves(&ways) };
+        let mut moves = Moves { usual: last.map(|(_, to)| to.name().to_owned()), steps: reader.moves(&ways) };
         let (sets, login, has_login) = (reader.sets, reader.login, !reader.logins.is_empty());
         let mut lines = Vec::new();
         for (((from, to), headers), replies) in ways.into_iter().zip(headers).zip(replies) {
@@ -178,6 +179,11 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
             }
             let common = headers::with(new.common(part, from, Some((to, &groups[at]))), headers);
             lines.push([common, replies, login.into_iter().collect()].concat());
+        }
+        for (name, steps) in &mut moves.steps {
+            if let Some(group) = groups.iter().find(|group| group.part == *name) {
+                lead(steps, group);
+            }
         }
         if lines.is_empty() {
             lines.push(new.common(part, part.head, None));
@@ -210,7 +216,10 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
             new.note(head.at(), "No line asks for the names in these lists", &format!("userlist {name}"));
         }
     }
-    out.extend(groups.into_iter().map(|group| group.line));
+    for group in groups {
+        out.push(group.line);
+        out.extend(group.picks.into_iter().map(|(_, line)| line));
+    }
     out.extend(new.maps);
     out.extend(sites);
     let notes = new.notes.into_iter().map(|(text, at, names)| Problem::note(at, format!("{text}: {}", names.join(", ")))).collect();
@@ -281,6 +290,9 @@ impl<'a> Sites<'a> {
                 let is_kept = matches!(name, "backend" | "listen") && is_kept(part.own);
                 for line in part.own {
                     if is_kept && (is_on_address(line) || is_of_addresses(line)) {
+                        continue;
+                    }
+                    if is_pick(line) && matches!(name, "backend" | "listen") && !part.is_tcp() {
                         continue;
                     }
                     if part.is_tcp() && self.look_at_tcp(line, name == "defaults") {

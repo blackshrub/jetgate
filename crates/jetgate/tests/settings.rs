@@ -1632,6 +1632,59 @@ fn logins_and_pages_for_errors_of_caddy() {
 
 /// As many sites with Authelia, authentik or oauth2-proxy have it: a service says who comes in, and tells the application the name.
 #[test]
+fn names_of_caddy_have_values() {
+    let text = "&(shop) {\n\theader X-Shop yes\n\trespond /shop/a/* \"a shop\"\n\trespond shop\n}\n:80 {
+        map {header.x-kind} {kind} {
+            ~(?i)^phone small
+            ~^Bot-([a-z]+)$ bot-${1}
+            Exact app
+            default other
+        }
+        @old header X-Old yes
+        vars shop blue
+        vars /a/* shop red
+        vars @old shop old
+        header X-Kind {kind}
+        header X-Color {vars.shop}
+        handle /none/* {
+            respond none
+        }
+        invoke /shop/* shop
+        respond ok
+    }";
+    let folder = format!("{}/caddy-names", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(format!("{folder}/Caddyfile"), text).unwrap();
+    let checked = config::report::check(folder.as_ref());
+    assert!(checked.problems.is_empty(), "{:#?}", checked.problems);
+    let config = config::tree::write(&checked.lines).replace("http://* {", "http://* {\n    listen 127.0.0.1:0");
+    let server = Server::with(&config, &[]);
+    let mut wrong = Vec::new();
+    for (target, more, kind, color, end) in [
+        ("/", "X-Kind: PHONE 1", "small", "blue", "ok"),
+        ("/", "X-Kind: Bot-abc", "bot-abc", "blue", "ok"),
+        ("/", "X-Kind: Exact", "app", "blue", "ok"),
+        ("/", "X-Kind: exact", "other", "blue", "ok"),
+        ("/a/b", "X-Kind: 1", "other", "red", "ok"),
+        ("/a/b", "X-Old: yes", "other", "old", "ok"),
+        ("/", "X-Old: yes", "other", "old", "ok"),
+        ("/none/x", "X-Old: no", "other", "blue", "none"),
+        ("/none/x", "X-Old: yes", "other", "old", "none"),
+        ("/shop/x", "X-Old: yes", "other", "old", "shop"),
+        ("/shop/a/x", "X-Old: no", "other", "blue", "a shop"),
+    ] {
+        let answer = server.send(&request(target, &format!("{more}\r\nConnection: close\r\n")));
+        let answer = String::from_utf8_lossy(&answer).to_ascii_lowercase();
+        let has = |line: String| answer.contains(&line);
+        let is_shop = has("\r\nx-shop: yes\r\n".to_owned()) == end.ends_with("shop");
+        if !(has(format!("\r\nx-kind: {kind}\r\n")) && has(format!("\r\nx-color: {color}\r\n")) && is_shop && answer.ends_with(end)) {
+            wrong.push(format!("{target} {more}: {kind} {color} {end}\n{answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{config}\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn a_service_of_caddy_says_who_comes_in() {
     let gate = Origin::new(|head, _, stream| {
         let has = |text: &str| head.to_ascii_lowercase().contains(text);
@@ -1705,4 +1758,32 @@ fn a_service_of_caddy_says_who_comes_in() {
     let seen = gate.seen.lock().unwrap().join("\n").to_ascii_lowercase();
     assert!(seen.contains("get /verify?for=house http/1.1") && seen.contains("x-forwarded-uri: /head?a=1"), "{seen}");
     assert!(!seen.contains("x-forwarded-uri: /in/") && !seen.contains("10.9.9.9"), "{seen}");
+}
+
+#[test]
+fn a_file_of_haproxy_chooses_a_server() {
+    let (first, second) = (Application::start(), Application::start());
+    let held = TcpListener::bind("127.0.0.31:0").unwrap();
+    let port = held.local_addr().unwrap().port();
+    // Nobody listens at the address of the third one.
+    let lines = format!(
+        "defaults\nmode http\nfrontend web\nbind 127.0.0.30:{port}\nuse_backend shop if {{ path_beg /shop }}\ndefault_backend shop\n\
+         backend shop\nhttp-request set-header X-Shop 1\nuse-server gone if {{ path_end /gone }}\n\
+         use-server second if {{ path_end /second /head }}\nserver first {}\nserver second {} weight 0\nserver gone 127.0.0.32:9 weight 0\n",
+        first.address, second.address
+    );
+    let server = Server::with(&lines, &[]);
+    for number in 0..4 {
+        for path in ["/shop", ""] {
+            has(&ask(&server, &format!("{path}/{number}/second"), ""), &["HTTP/1.1 200 "]);
+            has(&ask(&server, &format!("{path}/{number}/usual"), ""), &["HTTP/1.1 200 "]);
+            // The others take over.
+            has(&ask(&server, &format!("{path}/{number}/gone"), ""), &["HTTP/1.1 200 "]);
+        }
+    }
+    // What the backend says about its requests holds for the chosen server as well.
+    has(&ask(&server, "/head", ""), &["HTTP/1.1 200 ", "\r\nX-Shop: 1\r\n"]);
+    assert!(second.saw("/head ") && !first.saw("/head "));
+    assert!(second.saw("/second ") && !second.saw("/usual ") && !second.saw("/gone "));
+    assert!(first.saw("/usual ") && first.saw("/gone ") && !first.saw("/second "));
 }

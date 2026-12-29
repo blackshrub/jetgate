@@ -2,6 +2,7 @@
 use super::{
     binds::{Address, Certificate, address},
     is_in, lists,
+    picks::is_pick,
     sites::{Part, Sites, time},
 };
 use crate::{
@@ -31,6 +32,9 @@ const FOR_FAILURES: &str = " downinter error-limit fastinter init-state observe 
 /// How many requests may wait. HAProxy has no limit there.
 const WAITING: &str = "10000";
 
+const OWN_BACKEND: &str = "Write a backend with only this server, and a line \"use_backend\" that leads to it.";
+const EACH: &str = "Write one line for each server: use-server a if { hdr(X-Server) a }";
+
 /// A backend in our words.
 pub(super) struct Group {
     /// Its name in HAProxy.
@@ -40,9 +44,12 @@ pub(super) struct Group {
     /// What stands in front of its name, and the lines about the way to it.
     pub scheme: &'static str,
     pub way: Vec<Line>,
+    /// The groups for its lines "use-server", each with the name of the server that comes first in it.
+    pub picks: Vec<(String, Line)>,
 }
 
 /// One server, with what "default-server" says about it.
+#[derive(Clone)]
 struct Server<'a> {
     slow: Option<Word>,
     /// The word that asks for HTTP/2.
@@ -136,9 +143,58 @@ impl<'a> Sites<'a> {
                 self.wrong(server.line.at(), text, "Write the same words behind each server, or give this one a backend of its own.");
             }
         }
-        let name = own_name(part.name(), others);
+        let name = own_name(part.name(), |own| others.iter().any(|other| other.has(own)));
         let line = make(head, "group", vec![word(head.words.get(1).unwrap_or(&head.words[0]), &name)]).with_block(block);
-        Group { part: part.name().to_owned(), name, line, scheme, way }
+        let mut group = Group { part: part.name().to_owned(), name, line, scheme, way, picks: Vec::new() };
+        if !part.is_tcp() {
+            self.pick_servers(part, &servers, &mut group, others);
+        }
+        group
+    }
+
+    /// A group for each server that a line "use-server" names. The others get its requests when it is down.
+    fn pick_servers(&mut self, part: &Part<'a>, servers: &[Server<'a>], group: &mut Group, others: &[Group]) {
+        let rules: Vec<&Line> = part.own.iter().filter(|line| is_pick(line) && line.words.len() > 1).collect();
+        let Some(first) = rules.first() else { return };
+        if let Some(line) = part.last("cookie").or_else(|| part.own.iter().find(|line| line.name() == "stick")) {
+            let text = format!("\"{}\" keeps a visitor with one server, and this line may name another one", line.name());
+            self.wrong(first.at(), text, OWN_BACKEND);
+        }
+        if servers.iter().any(|server| server.limit.is_some()) {
+            let text = "with \"maxconn\" the other servers would get requests of this line as soon as its own server is full";
+            self.wrong(first.at(), text, OWN_BACKEND);
+        }
+        let known: Vec<&str> =
+            part.own.iter().filter(|line| line.name() == "server").filter_map(|line| Some(&*line.words.get(1)?.text)).collect();
+        for name in rules.iter().map(|line| &line.words[1]) {
+            if group.picks.iter().any(|(server, _)| *server == name.text) {
+                continue;
+            }
+            if name.text.contains('%') {
+                self.wrong(name.at, "the name of this server is made anew for every request", EACH);
+                continue;
+            }
+            if !known.contains(&&*name.text) {
+                let what = format!("Write the name of one that stands in it: {}", known.join(", "));
+                self.wrong(name.at, format!("this part has no server \"{}\"", name.text), what);
+                continue;
+            }
+            // What is wrong with a server that is missing here has been said.
+            let is_chosen = |server: &&Server| server.line.words[1].text == name.text;
+            let Some(chosen) = servers.iter().find(is_chosen) else { continue };
+            let rest: Vec<&Server> = servers.iter().filter(|server| !is_chosen(server)).collect();
+            let mut spare = rest.iter().filter(|server| server.off.is_none()).map(|server| server.backup.is_some());
+            if spare.next().is_some_and(|first| spare.any(|other| other != first)) {
+                let text = "without its server this line would lead to the servers with \"backup\" as often as to the others";
+                self.wrong(name.at, text, OWN_BACKEND);
+            }
+            let mut block = vec![chosen.line_for_pick(true)];
+            block.extend(rest.iter().map(|server| server.line_for_pick(false)));
+            block.extend(group.line.block.iter().flatten().skip(servers.len()).cloned());
+            let own =
+                own_name(&format!("{}-{}", part.name(), name.text), |own| group.has(own) || others.iter().any(|other| other.has(own)));
+            group.picks.push((name.text.to_string(), make(first, "group", vec![word(name, own)]).with_block(block)));
+        }
     }
 
     fn server(&mut self, line: &'a Line, usual: &[&'a Word]) -> Option<Server<'a>> {
@@ -190,13 +246,13 @@ impl<'a> Sites<'a> {
                 ("inter", Some(value)) => new.every = time(value),
                 ("fall", _) => new.fails = value,
                 ("rise", _) => new.passes = value,
-                ("weight", Some(value)) if value.text == "0" => new.off = Some(value),
-                ("weight", _) => new.weight = value,
+                ("weight", Some(value)) if value.text == "0" => new.off = new.off.or(Some(value)),
+                ("weight", _) => (new.weight, new.off) = (value, new.off.filter(|off| off.text != "0")),
                 ("maxconn", _) => new.limit = value.filter(|value| value.text != "0"),
                 ("backup", _) => new.backup = Some(option),
                 ("no-backup", _) => new.backup = None,
                 ("disabled", _) => new.off = Some(option),
-                ("enabled", _) => new.off = None,
+                ("enabled", _) => new.off = new.off.filter(|off| off.text == "0"),
                 ("ssl", _) => new.is_tls = true,
                 ("no-ssl", _) => new.is_tls = false,
                 ("verify", _) => new.verify = value,
@@ -467,7 +523,21 @@ impl<'a> Sites<'a> {
     }
 }
 
+impl Group {
+    fn has(&self, name: &str) -> bool {
+        self.name == name || self.picks.iter().any(|(_, line)| line.words[1].text == name)
+    }
+}
+
 impl Server<'_> {
+    /// The server in a group for "use-server". One with the weight 0 gets the requests of these lines, and no others.
+    fn line_for_pick(&self, is_chosen: bool) -> Line {
+        let mut new = self.clone();
+        new.off = new.off.filter(|off| !is_chosen || off.text != "0");
+        new.backup = (!is_chosen && new.off.is_none()).then(|| &self.line.words[0]);
+        new.line()
+    }
+
     fn line(&self) -> Line {
         let mut words = vec![self.address.clone()];
         for (name, value) in [("weight", self.weight), ("limit", self.limit)] {
@@ -481,12 +551,11 @@ impl Server<'_> {
 }
 
 /// A name for a group that no other one has.
-fn own_name(name: &str, others: &[Group]) -> String {
+fn own_name(name: &str, is_taken: impl Fn(&str) -> bool) -> String {
     let mut own: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '-' }).collect();
     if !own.starts_with(|c: char| c.is_ascii_alphabetic()) {
         own.insert_str(0, "app-");
     }
-    let is_taken = |own: &str| others.iter().any(|other| other.name == own);
     let base = own.clone();
     let mut number = 2;
     while is_taken(&own) {

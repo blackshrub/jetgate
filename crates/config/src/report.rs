@@ -271,7 +271,8 @@ impl Checked {
         }
         // In our own language a note with a cure is a mistake. One without a cure is only good to know.
         let is_mistake = |note: &Problem| !matches!(note.fix, crate::tree::Fix::Nothing);
-        match load::load(&self.lines, &base) {
+        let load = if self.kind == Kind::Own { load::load } else { load::load_translated };
+        match load(&self.lines, &base) {
             // nginx starts with a site that never answers, and only warns.
             Ok((config, notes)) if self.kind != Kind::Own || !notes.iter().any(is_mistake) => {
                 self.config = Some(config);

@@ -1,6 +1,6 @@
 //! Reads the configuration of nginx, Angie, OpenResty and Tengine, and says the same in our language.
 use crate::{
-    encodings, glob,
+    behind, encodings, glob,
     load::{self, is_public},
     model::REQUEST_HEAD,
     tree::{At, Ends, Fix, Line, Problem, Sources, Word, as_value, nearest, sorted},
@@ -874,6 +874,11 @@ struct Translator<'a> {
     zones: HashMap<String, &'a Line>,
     /// Variables that the files make, and their names here.
     own: HashMap<String, String>,
+    /// Which of `$request_port` and `$is_request_port` stand somewhere. Each becomes a table.
+    ports: [bool; 2],
+    /// The paths behind `auth_request`, and the lines that leave the body out, with the path of their internal location.
+    asked: HashSet<String>,
+    without_body: Vec<(String, At)>,
     /// Those that a table makes. A `set` in a server may give them another value there.
     of_maps: HashSet<String>,
     /// Somebody takes pages out of a cache and has to know their keys.
@@ -993,8 +998,19 @@ pub fn translate(lines: &[Line]) -> Translated {
     if has("stream") {
         translator.streams(&streams, &mut out);
     }
+    for lines in [http, &streams] {
+        behind::check(behind::NGINX, lines, &mut translator.problems);
+    }
+    for ((name, pattern, value), _) in PORTS.iter().zip(translator.ports).filter(|(_, is_used)| *is_used) {
+        let table = Line::new(At::default(), [*pattern, *value]);
+        let line = Line::new(At::default(), ["map", &*format!("{{{name}}}"), "from", "{header.host}"]);
+        out.insert(0, Line { block: Some(vec![table]), ..line });
+    }
     Translated { lines: out, problems: translator.problems, notes: translator.notes, first_by_chance: translator.first_by_chance }
 }
+
+/// The port that the visitor has written behind the name, and `:` if there is one: a table for each, with its pattern and what it gives.
+const PORTS: [(&str, &str, &str); 2] = [("request_port", "~:([0-9]+)$", "{1}"), ("is_request_port", "~:[0-9]+$", ":")];
 
 pub(crate) fn word(from: &Word, text: impl Into<String>) -> Word {
     Word { text: text.into(), at: from.at, ..Word::default() }
@@ -1083,6 +1099,18 @@ impl<'a> Translator<'a> {
                     self.own.insert(name, format!("{start}.{}", path.join(".")));
                     None
                 }
+                "auth_request" => {
+                    self.asked.extend(line.words.get(1).map(|path| path.text.clone()));
+                    None
+                }
+                "location" => {
+                    let block = line.block.as_deref().unwrap_or_default();
+                    if let Some(path) = line.words.last().filter(|_| block.iter().any(|line| line.name() == "internal")) {
+                        let lines = block.iter().filter(|line| line.name().ends_with("_pass_request_body"));
+                        self.without_body.extend(lines.map(|line| (path.text.clone(), line.at())));
+                    }
+                    None
+                }
                 "set" | "auth_request_set" => line.words.get(1),
                 "map" | "geo" | "split_clients" if line.block.is_some() => line.words.last(),
                 "upstream" => {
@@ -1130,6 +1158,10 @@ impl<'a> Translator<'a> {
             return Some(name.to_owned());
         }
         if name == "invalid_referer" {
+            return Some(name.to_owned());
+        }
+        if let Some(at) = PORTS.iter().position(|(known, ..)| *known == name) {
+            self.ports[at] = true;
             return Some(name.to_owned());
         }
         own_name(name)
@@ -1244,6 +1276,8 @@ impl<'a> Translator<'a> {
     fn other(&mut self, line: &Line) {
         let name = line.name();
         match fate(name) {
+            // A question about a visitor never has a body.
+            Fate::Missing(_) if self.without_body.iter().any(|(path, at)| *at == line.at() && self.asked.contains(path)) => {}
             // The line `app` says it.
             Fate::NotNeeded if name == "proxy_http_version" && line.words.get(1).is_some_and(asks_http2) => {}
             Fate::NotNeeded => {
@@ -1263,7 +1297,7 @@ impl<'a> Translator<'a> {
             Fate::Unknown => {
                 let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied()).chain(MAIN.iter().copied());
                 let fix = nearest(name, known).map_or(Fix::Skip, |near| Fix::Here(near.to_owned()));
-                self.wrong(line.at(), format!("neither nginx nor Angie has a line \"{name}\""), fix);
+                self.wrong(line.at(), format!("jetgate does not know the line \"{name}\""), fix);
             }
         }
     }
@@ -4282,6 +4316,33 @@ mod tests {
         }
     }
 
+    /// A newer nginx may know more words behind a line. They are not left out without a word about it.
+    #[test]
+    fn a_word_that_is_new_behind_a_line_is_said() {
+        let file = |lines: &str| {
+            format!(
+                "limit_req_zone $binary_remote_addr zone=one:1m rate=5r/s; server {{ listen 80; {lines} proxy_pass http://127.0.0.1:1; }}"
+            )
+        };
+        for (line, strange) in [
+            ("listen 443 quic quick;", "\"quick\" behind \"listen\""),
+            ("listen 81 cork=yes;", "\"cork=yes\" behind \"listen\""),
+            ("limit_req zone=one burst=10 later;", "\"later\" behind \"limit_req\""),
+            ("add_header X-A b sometimes;", "\"sometimes\" behind \"add_header\""),
+            ("proxy_read_timeout 60s soft;", "\"soft\" behind \"proxy_read_timeout\""),
+            ("proxy_next_upstream error http_418;", "\"http_418\" behind \"proxy_next_upstream\""),
+            ("gzip auto;", "\"auto\" behind \"gzip\""),
+        ] {
+            let (_, problems, _) = say(&file(line));
+            assert!(problems.iter().any(|problem| problem.contains(strange)), "{line}: {problems:?}");
+        }
+        for line in
+            ["limit_req zone=one burst=10 nodelay;", "add_header X-A b always;", "access_log /tmp/x combined buffer=32k;", "gzip on;"]
+        {
+            assert_eq!(say(&file(line)).1, Vec::<String>::new(), "{line}");
+        }
+    }
+
     /// Whatever stands in a file of nginx, somebody has decided what becomes of it.
     #[test]
     fn every_line_of_nginx_has_an_answer() {
@@ -4296,7 +4357,7 @@ mod tests {
                 format!("events {{}} {name} a b; http {{}}"),
                 format!("stream {{ {name} a b; }}"),
             ];
-            places.iter().any(|text| !say(text).1.iter().any(|problem| problem.contains("neither nginx nor Angie has a line")))
+            places.iter().any(|text| !say(text).1.iter().any(|problem| problem.contains("jetgate does not know the line")))
         };
         // If the message gets other words, this test must not go on without them.
         assert!(!has_answer("line_that_nobody_has"));
@@ -4387,6 +4448,32 @@ mod tests {
         assert_eq!(hidden("proxy_hide_header X-A;", "proxy_pass_header Server; proxy_pass_header X-C;"), "x-a x-powered-by");
         assert_eq!(hidden("proxy_pass_header X-Powered-By;", ""), "server");
         assert_eq!(hidden("proxy_pass_header Server;", "proxy_pass_header Date;"), "server x-powered-by");
+    }
+
+    #[test]
+    fn the_port_behind_the_name_is_known() {
+        let (new, _) = good(
+            "server { server_name x.test; location / { proxy_pass http://127.0.0.1:1; proxy_set_header X-Forwarded-Port $request_port;
+                proxy_set_header X-Original-URL $scheme://$host$is_request_port$request_port$request_uri; } }",
+        );
+        let tables = "map {request_port} from {header.host} {\n    ~:([0-9]+)$ {1}\n}";
+        assert!(new.contains(tables) && new.contains("map {is_request_port} from {header.host} {\n    ~:[0-9]+$ :\n}"), "{new}");
+        assert!(new.contains("{scheme}://{host}{is_request_port}{request_port}{uri}"), "{new}");
+        assert!(!good("server { server_name x.test; location / { proxy_pass http://127.0.0.1:1; } }").0.contains("map"));
+    }
+
+    #[test]
+    fn a_question_about_a_visitor_has_no_body() {
+        let site = |path: &str, more: &str| {
+            say(&format!(
+                "server {{ server_name x.test; location / {{ auth_request /auth; proxy_pass http://127.0.0.1:1; }}
+                    location {path} {{ {more} proxy_pass http://127.0.0.1:2; proxy_pass_request_body off; }} }}"
+            ))
+            .1
+        };
+        assert_eq!(site("/auth", "internal;"), Vec::<String>::new());
+        // Whoever else comes there may have a body.
+        assert_eq!((site("/auth", "").len(), site("/other", "internal;").len()), (1, 1));
     }
 
     #[test]
@@ -4632,7 +4719,7 @@ server {
                 location / { proxy_set_header X-A $remote_adr; proxy_pass http://127.0.0.1:1; }
             }"#);
         assert_eq!(problems.len(), 3, "{problems:?}");
-        assert!(problems.iter().any(|text| text.contains("has a line \"proxy_pas\"")), "{problems:?}");
+        assert!(problems.iter().any(|text| text.contains("does not know the line \"proxy_pas\"")), "{problems:?}");
         assert!(problems.iter().any(|text| text.contains("no value $remote_adr")), "{problems:?}");
         for wanted in ["\"sendfile\" is not needed", "the headers of a request may have 32 KB here, all of them together"] {
             assert!(notes.iter().any(|text| text == wanted), "{notes:?}");

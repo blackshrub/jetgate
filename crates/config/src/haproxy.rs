@@ -1,6 +1,6 @@
 //! Reads the configuration of HAProxy, and says the same in our language.
 use crate::{
-    load,
+    behind, load,
     nginx::Translated,
     tree::{At, Fix, Line, Problem, SKIP, Sources, Word},
 };
@@ -13,6 +13,7 @@ mod headers;
 mod lists;
 mod logins;
 mod paths;
+mod picks;
 mod replies;
 mod servers;
 mod sites;
@@ -170,5 +171,7 @@ pub fn read(sources: &mut Sources, path: &Path) -> Result<Vec<Line>, Problem> {
 
 /// Says in our language what the parts say.
 pub fn translate(parts: &[Line]) -> Translated {
-    sites::translate(parts)
+    let mut new = sites::translate(parts);
+    behind::check(behind::HAPROXY, parts, &mut new.problems);
+    new
 }
