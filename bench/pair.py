@@ -2,10 +2,13 @@
 """Compare two builds of jetgate on the same two cores, alternating which goes first.
 
 As root on an idle Linux machine with curl, wrk and 18 cores:
-    python3 bench/pair.py BEFORE AFTER [--check]
+    python3 bench/pair.py BEFORE AFTER [--check] [--eight]
 
 The first binary also serves the same files from eight application ports on eight
 other cores. The last eight generate HTTP/1.1 load and check every response.
+By default each file gets six rounds at 64 connections. --eight adds /1k at
+8 connections and runs all cases four times per port assignment. Group the
+results by firewall setting, file and connections before comparing builds.
 --check only checks the configuration and responses, without generating load.
 """
 import argparse
@@ -15,6 +18,7 @@ import os
 import shutil
 import subprocess
 import time
+from itertools import product
 from pathlib import Path
 
 from common import FOLDER, SAME, content, cpu, isolate, quiet_cores, running, status, watched, wrk
@@ -82,6 +86,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("builds", nargs=2, type=Path)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--eight", action="store_true", help="include /1k at 8 connections and swap ports after four rounds")
     args = parser.parse_args()
     isolate()
     cores = quiet_cores(18)
@@ -96,26 +101,36 @@ def main():
     application = FOLDER / "origin"
     shutil.copy(builds[0], application)
     backend = server(application, "application", 8, f"rules off\n* {{\n{listen}files {www}\n}}")
-    for guarded in (False, True):
+    workloads = [(name, 64) for name in CASES]
+    ports = tuple(BUILDS)
+    assignments = [ports]
+    if args.eight:
+        workloads.insert(0, ("1k", 8))
+        assignments.append(ports[::-1])
+    rounds = 4 if args.eight else 6
+    for guarded, (phase, ports) in product((False, True), enumerate(assignments)):
+        names = dict(zip(ports, BUILDS.values()))
         commands = {BACKENDS.start: (cores[2:10], backend)}
-        for (port, name), binary in zip(BUILDS.items(), builds):
-            commands[port] = (cores[:2], server(binary, f"{name}-{guarded}", 2, frontend(port, guarded)))
-        with running(commands, BUILDS) as pids:
-            for port in BUILDS:
+        for port, binary in zip(ports, builds):
+            commands[port] = (cores[:2], server(binary, f"{names[port]}-{guarded}-{port}", 2, frontend(port, guarded)))
+        with running(commands, names) as pids:
+            for port in ports:
                 validate(port, guarded)
-            print(json.dumps({"firewall_and_responses": guarded, "checks": "passed"}), flush=True)
+            print(json.dumps({"firewall_and_responses": guarded, "ports": names, "checks": "passed"}), flush=True)
             if args.check:
                 continue
-            for name, size in CASES.items():
+            for name, connections in workloads:
+                size = CASES[name]
                 script = FOLDER / "check.lua"
                 script.write_text(CHECK.replace("SIZE", str(size)))
-                for turn in range(6):
-                    for port in list(BUILDS)[::1 if turn % 2 == 0 else -1]:
+                for turn in range(rounds):
+                    for position, port in enumerate(ports if turn % 2 == 0 else ports[::-1], 1):
                         start = cpu(pids[port])
                         with watched(pids[port]) as samples:
-                            rate, p99, count = wrk(cores[10:], port, 3, 64, [*SAME, "-s", str(script)], f"/{name}", size, checked=True)
+                            rate, p99, count = wrk(cores[10:], port, 3, connections, [*SAME, "-s", str(script)], f"/{name}", size, checked=True)
                         cost = (cpu(pids[port]) - start) * 1e6 / count
-                        print(json.dumps({"build": BUILDS[port], "firewall_and_responses": guarded, "file": name, "round": turn + 1,
+                        print(json.dumps({"build": names[port], "firewall_and_responses": guarded, "file": name, "round": phase * rounds + turn + 1,
+                                          "connections": connections, "position": position, "port": port,
                                           "checked": count, "requests_s": rate, "p99_ms": p99, "cpu_us": cost, "pss_mb": max(samples)}), flush=True)
                         time.sleep(0.3)
 

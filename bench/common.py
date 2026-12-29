@@ -1,5 +1,6 @@
 """What the benchmarks share: a network of their own, starting servers, loading them, and reading what they cost."""
 import contextlib
+import json
 import os
 import re
 import resource
@@ -174,6 +175,14 @@ def memory(pids):
     return sum(int(re.search(r"^Pss:\s+(\d+)", text, re.M)[1]) for text in about(pids, "smaps_rollup")) / 1024
 
 
+def save_samples(rows):
+    """Set BENCH_SAMPLES to a JSON Lines file to append the CPU selection and each round behind a table."""
+    if path := os.getenv("BENCH_SAMPLES"):
+        with open(path, "a") as output:
+            for row in rows:
+                print(json.dumps(row), file=output)
+
+
 def quiet_cores(count):
     """The cores that did the least in the last two seconds."""
 
@@ -185,7 +194,9 @@ def quiet_cores(count):
     time.sleep(2)
     after = read()
     idle = {c: (after[c][0] - before[c][0]) / max(1, after[c][1] - before[c][1]) for c in before}
-    return sorted(idle, key=idle.get, reverse=True)[:count]
+    cores = sorted(idle, key=idle.get, reverse=True)[:count]
+    save_samples([{"cpus": cores}])
+    return cores
 
 
 def status(port, target, wanted="%{http_code}"):
@@ -259,14 +270,21 @@ def compare(title, names, pids, load, rounds, notes=None):
     Other work on the machine can only make a round worse, so the best one says most about the server.
     """
     ports, results = list(names), {port: [] for port in names}
+    samples = []
     for n in range(rounds):
-        for port in ports[n % len(ports) :] + ports[: n % len(ports)]:
+        for position, port in enumerate(ports[n % len(ports) :] + ports[: n % len(ports)], 1):
             before = cpu(pids[port])
             with watched(pids[port]) as amounts:
                 rate, slowest, count = load(port)
-            results[port].append((rate, slowest, (cpu(pids[port]) - before) / count * 1e6, max(amounts)))
+            after = cpu(pids[port])
+            cost, peak = (after - before) / count * 1e6, max(amounts)
+            results[port].append((rate, slowest, cost, peak))
+            samples.append({"case": title, "round": n + 1, "position": position, "port": port, "server": names[port],
+                            "requests": count, "requests_s": rate, "p99_ms": slowest, "cpu_us": cost, "pss_mb": peak,
+                            "cpu_before_s": before, "cpu_after_s": after})
             # wrk leaves up to 64 requests unfinished. A slow server still works on them, and the next one uses the same cores.
             time.sleep(0.3)
+    save_samples(samples)
     width = max(28, len(title) + 2)
     print(f"\n{title:{width}}{'requests/s':>12}{'99% within':>14}{'CPU/request':>14}{'memory':>13}")
     for port, runs in results.items():
