@@ -159,7 +159,7 @@ impl Sites<'_> {
     }
 
     /// Reads an address: how it is reached, and how we write it.
-    fn server(&mut self, from: &Word) -> Option<(&'static str, Word)> {
+    pub(super) fn server(&mut self, from: &Word) -> Option<(&'static str, Word)> {
         let text = &*from.text;
         if text.contains('{') {
             self.placeholder(from);

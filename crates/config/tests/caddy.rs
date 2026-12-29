@@ -1009,6 +1009,63 @@ fn a_login_has_its_names_in_the_block() {
     }
 }
 
+#[test]
+fn another_service_is_asked_who_may_come_in() {
+    let begin = "app-header X-Forwarded-For {client} ask 127.0.0.1:9091/verify";
+    let all = [
+        ("copy_headers Remote-User Remote-Groups", format!("{begin} {{ pass Remote-User Remote-Groups }} respond ok")),
+        (
+            "copy_headers {\nRemote-User\nX-Mail\n}\nheader_up X-Real-IP {remote_host}",
+            format!("{begin} {{ pass Remote-User X-Mail }} respond ok"),
+        ),
+        (
+            "copy_headers Remote-User>X-User",
+            format!("{begin} {{ set {{asked_x_user}} {{app.header.remote-user}} }} app-header X-User {{asked_x_user}} respond ok"),
+        ),
+        (
+            "@no status 401\nhandle_response @no {\nredir * /in?to={uri}\n}",
+            format!("{begin} errors 401 {{scheme}}://{{header.host}}/in?to={{uri}} respond ok"),
+        ),
+        (
+            "@no status 401 403\nhandle_response @no {\nredir https://login.test/ permanent\n}",
+            format!("{begin} errors 401 403 as 301 https://login.test/ respond ok"),
+        ),
+    ];
+    for (block, ours) in all {
+        let caddy = format!("forward_auth 127.0.0.1:9091 {{\nuri /verify\n{block}\n}}\nrespond ok");
+        assert_eq!(row("ask", &caddy), ours.replace("respond ok", "respond 200 \"ok\""), "{caddy}");
+    }
+    // A path that Caddy answers before the question stays open, and one in other letters does not.
+    let open = "route {\nrespond /open/* free\nforward_auth https://login.test {\nuri /verify?for=all\n}\nrespond ok\n}";
+    let text = row("ask-open", open);
+    let ours = "app-certificate checked app-header X-Forwarded-For {client} ask https://login.test/verify?for=all respond 200 \"ok\" \
+                /open/* { ask off respond 200 free }";
+    assert_eq!(text, ours);
+    let admin = row("ask-path", "forward_auth /admin/* 127.0.0.1:9091 {\nuri /verify\n}\nrespond ok");
+    assert_eq!(admin, format!("respond 200 \"ok\" ~* ^/admin/ {{ {begin} respond 200 \"ok\" }}"));
+}
+
+#[test]
+fn a_question_that_cannot_be_asked_in_the_same_way_is_a_mistake() {
+    let ask = |more: &str| format!("forward_auth 127.0.0.1:9091 {{\n{more}\n}}");
+    let name = "alice $2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW";
+    let all = [
+        (ask("copy_headers A"), "does not say which path"),
+        (ask("uri /verify?to={uri}"), "at one path only"),
+        (ask("uri /verify\nheader_up X-Secret abc"), "with the headers of the visitor"),
+        (ask("uri /verify\n@no status 4xx\nhandle_response @no {\nrespond no\n}"), "only a redirect"),
+        (ask("uri /verify\ntransport http {\ntls_insecure_skip_verify\n}"), "does not read \"transport\""),
+        (format!("@get method GET\n{}", ask("uri /verify").replace("auth ", "auth @get ")), "by the path only"),
+        (format!("handle_path /app/* {{\n{}\nrespond ok\n}}", ask("uri /verify")), "tells it the whole path"),
+        (format!("{}\n{}", ask("uri /all"), ask("uri /admins").replace("auth ", "auth /admin/* ")), "Caddy wants both to agree"),
+        (format!("basic_auth {{\n{name}\n}}\nbasic_auth /admin/* {{\n{}\n}}", name.replace("alice", "bob")), "Caddy wants both to agree"),
+    ];
+    for (caddy, text) in all {
+        let found = problems("ask-wrong", &format!(":8080 {{\n{caddy}\nrespond ok\n}}\n"));
+        assert!(found.len() == 1 && found[0].contains(text), "{caddy}: {found:?}");
+    }
+}
+
 /// Compared with Caddy 2.11: nobody gets a page here without the password.
 #[test]
 fn nothing_leads_around_a_login() {
@@ -1025,11 +1082,11 @@ fn nothing_leads_around_a_login() {
         format!(":8080 {{\n\t@get method GET\n\t{line}\n\tbasic_auth /admin/* {names}\n\tfile_server\n\troot * /var/www\n}}\n")
     };
     let found = problems("login-early", &site("respond @get got"));
-    assert!(found.len() == 1 && found[0].starts_with("3 jetgate would send this answer before it asks for the password"), "{found:?}");
+    assert!(found.len() == 1 && found[0].starts_with("3 jetgate would send this answer before the visitor has shown"), "{found:?}");
     // Caddy does not ask here either: "redir" comes first, and a refusal shows nothing.
     for line in ["redir @get /a.txt", "respond @get 403"] {
         let found = problems("login-early-too", &site(line));
-        assert!(!found.iter().any(|one| one.contains("password")), "{line}: {found:?}");
+        assert!(!found.iter().any(|one| one.contains("has shown who")), "{line}: {found:?}");
     }
 }
 

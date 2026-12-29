@@ -117,6 +117,7 @@ fn own_name(name: &str) -> Option<String> {
         "hostport" | "http.request.hostport" => "header.host".to_owned(),
         "remote_host" => "peer".to_owned(),
         "client_ip" => "client".to_owned(),
+        "http.auth.user.id" => "user".to_owned(),
         _ => format!("header.{}", header?.to_lowercase()),
     })
 }

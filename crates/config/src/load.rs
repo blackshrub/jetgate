@@ -2254,8 +2254,23 @@ impl Loader {
         result
     }
 
+    /// Whoever writes two of these lines wants both to agree, and only the last one counts.
+    fn guard_once(&mut self, lines: &[Line], name: &str) {
+        let text = |line: &Line| crate::tree::write(std::slice::from_ref(line));
+        let mut last: Option<&Line> = None;
+        for line in lines.iter().filter(|line| line.name() == name && !is_sign_in(line)) {
+            let is_off = line.words.get(1).is_some_and(|word| word.text == "off");
+            if !is_off && last.is_some_and(|last| text(last) != text(line)) {
+                let fix = Fix::Do("Keep the line that decides who gets in here, and take out the other one.".to_owned());
+                self.wrong(line.at(), format!("\"{name}\" stands in this block twice, and only the last one would count"), fix);
+            }
+            last = (!is_off).then_some(line);
+        }
+    }
+
     /// Sorts the lines of a block, or of a condition.
     fn level<'l>(&mut self, lines: &'l [Line], title: &Line, is_condition: bool) -> Level<'l> {
+        ["login", "token", "ask"].iter().for_each(|name| self.guard_once(lines, name));
         let mut level = Level::default();
         let mut goes_on = false;
         for line in lines {

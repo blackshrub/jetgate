@@ -23,7 +23,6 @@ mod smaller;
 /// Directives that are not read yet, and a line of ours that does the same.
 pub const LATER: &[(&[&str], &str)] = &[
     (&["intercept"], "errors-from-app on"),
-    (&["forward_auth"], "ask 127.0.0.1:9091/verify { pass Remote-User }"),
     (&["log_append", "log_name"], "log /var/log/jetgate/shop.log \"{client} {status}\""),
     (&["vars"], "set {name} {header.x-name}"),
     (&["map"], "map {mobile} from {header.user-agent} { ~*phone 1 }"),
@@ -59,6 +58,7 @@ const DONE: &[&str] = &[
     "php_fastcgi",
     "basic_auth",
     "basicauth",
+    "forward_auth",
     "handle_errors",
 ];
 

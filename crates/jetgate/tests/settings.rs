@@ -1477,3 +1477,62 @@ fn logins_and_pages_for_errors_of_caddy() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}\n{lines}");
 }
+
+/// As many sites with Authelia, authentik or oauth2-proxy have it: a service says who comes in, and tells the application the name.
+#[test]
+fn a_service_of_caddy_says_who_comes_in() {
+    let gate = Origin::new(|head, _, stream| {
+        let has = |text: &str| head.to_ascii_lowercase().contains(text);
+        let answer = match () {
+            () if has("x-key: alice") => "HTTP/1.1 204 No Content\r\nRemote-User: alice\r\nX-Mail: a@example.org\r\n\r\n",
+            () if has("x-key: nameless") => "HTTP/1.1 204 No Content\r\n\r\n",
+            () if has("x-key: wrong") => "HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\n\r\nGo away",
+            () => "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+        };
+        stream.write_all(answer.as_bytes()).unwrap();
+    });
+    let house = Application::start();
+    let text = ":8080 {
+        handle /in/* {
+            respond \"sign in here\"
+        }
+        handle {
+            forward_auth GATE {
+                uri /verify?for=house
+                copy_headers Remote-User X-Mail>X-Address
+                @no status 401
+                handle_response @no {
+                    redir * /in/?to={uri}
+                }
+            }
+            reverse_proxy HOUSE
+        }
+    }";
+    let folder = format!("{}/caddy-asks", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(format!("{folder}/Caddyfile"), text.replace("GATE", &gate.address.to_string()).replace("HOUSE", &house.address.to_string()))
+        .unwrap();
+    let checked = config::report::check(folder.as_ref());
+    assert!(checked.problems.is_empty(), "{:#?}", checked.problems);
+    let lines = config::tree::write(checked.lines.last().unwrap().block.as_ref().unwrap());
+    let server = site(&lines);
+    let ask = |target: &str, more: &str| {
+        String::from_utf8_lossy(&server.send(&request(target, &format!("{more}Connection: close\r\n")))).to_ascii_lowercase()
+    };
+    let forged = "Remote-User: root\r\nX-Address: root\r\nX-Forwarded-For: 10.9.9.9\r\nX-Forwarded-Uri: /in/\r\n";
+    let alice = ask("/head?a=1", &format!("X-Key: alice\r\n{forged}"));
+    assert!(alice.starts_with("http/1.1 200 ") && alice.contains("remote-user: alice"), "{alice}");
+    assert!(alice.contains("x-address: a@example.org") && !alice.contains("root") && !alice.contains("10.9.9.9"), "{alice}");
+    let nameless = ask("/head", &format!("X-Key: nameless\r\n{forged}"));
+    assert!(nameless.starts_with("http/1.1 200 ") && !nameless.contains("root"), "{nameless}");
+    let wrong = ask("/head", "X-Key: wrong\r\n");
+    assert!(wrong.starts_with("http/1.1 403 ") && wrong.ends_with("go away"), "{wrong}");
+    let nobody = ask("/head?a=1", forged);
+    assert!(nobody.starts_with("http/1.1 302 ") && nobody.contains("/in/?to=/head?a=1\r\n"), "{nobody}");
+    for target in ["/in/", "/in/x"] {
+        assert!(ask(target, "").ends_with("sign in here"), "{target}");
+    }
+    let seen = gate.seen.lock().unwrap().join("\n").to_ascii_lowercase();
+    assert!(seen.contains("get /verify?for=house http/1.1") && seen.contains("x-forwarded-uri: /head?a=1"), "{seen}");
+    assert!(!seen.contains("x-forwarded-uri: /in/") && !seen.contains("10.9.9.9"), "{seen}");
+}

@@ -4,6 +4,7 @@ use super::{
     LATER, Sites, WITHOUT,
     fields::{self, Change},
     has_placeholder,
+    logins::is_guard,
     matchers::{Asks, Condition, Fit, Matcher, always, is_on_path, with_groups},
     options::begin_anew,
     paths::{Php, SCRIPT, strips, usual_try},
@@ -30,6 +31,7 @@ const ORDER: &[&str] = &[
     "uri",
     "try_files",
     "basic_auth",
+    "forward_auth",
     "request_header",
     "handle",
     "route",
@@ -200,8 +202,7 @@ impl Plan {
 
     /// The logins on the way to an answer.
     fn logins(&self, found: &Found) -> Vec<usize> {
-        let is_login = |number: &usize| self.changes[*number].lines.iter().any(|line| line.name() == "login");
-        found.changes.iter().map(|(number, _)| *number).filter(is_login).collect()
+        found.changes.iter().map(|(number, _)| *number).filter(|number| self.changes[*number].lines.iter().any(is_guard)).collect()
     }
 
     fn refuses(&self, found: &Found) -> bool {
@@ -499,15 +500,17 @@ fn is_same_field(one: &Line, other: &Line) -> bool {
 
 /// Lines that may stand around a condition and around blocks, because these can take them back.
 fn is_shared(line: &Line) -> bool {
-    matches!(line.name(), "header" | "log" | "login")
+    matches!(line.name(), "header" | "log") || is_guard(line)
 }
 
-/// Takes back a login from around these lines if Caddy has none here.
-fn open_again<'l>(mut around: impl DoubleEndedIterator<Item = &'l Line>, lines: &mut Vec<Line>) {
-    let is_login = |line: &&Line| line.name() == "login";
-    let has_one = around.rfind(is_login).is_some_and(|line| line.block.is_some());
-    if has_one && !lines.is_empty() && !lines.iter().any(|line| line.name() == "login") {
-        lines.insert(0, Line::new(lines[0].at(), ["login", "off"]));
+/// Takes back a login and a question from around these lines if Caddy has none here.
+fn open_again<'l>(around: impl DoubleEndedIterator<Item = &'l Line> + Clone, lines: &mut Vec<Line>) {
+    for name in ["login", "ask"] {
+        let last = around.clone().rfind(|line| line.name() == name);
+        let has_one = last.is_some_and(|line| line.words.get(1).is_none_or(|word| word.text != "off"));
+        if has_one && !lines.is_empty() && !lines.iter().any(|line| line.name() == name) {
+            lines.insert(0, Line::new(lines[0].at(), [name, "off"]));
+        }
     }
 }
 
@@ -639,7 +642,7 @@ impl Sites<'_> {
         open_answers.sort_unstable();
         open_answers.dedup();
         for number in open_answers {
-            let text = "jetgate would send this answer before it asks for the password, because a matcher for more than paths stands here";
+            let text = "jetgate would send this answer before the visitor has shown who they are, because a matcher for more than paths stands here";
             self.wrong(plan.answers[number].at(), text, "Give it a path only, such as respond /admin/door, or let an application answer");
         }
         // With "handle_path" the block has to stay a path. So nobody comes around its login by the same path in other letters.
@@ -867,6 +870,41 @@ impl Sites<'_> {
         }
     }
 
+    /// Caddy asks for each of these on the way to a page, and in our block only one of them counts.
+    fn guards(&mut self, lines: &mut Vec<Line>) {
+        let text = |line: &Line| crate::tree::write(std::slice::from_ref(line));
+        for name in ["login", "ask"] {
+            let all: Vec<_> = lines.iter().filter(|line| line.name() == name).cloned().collect();
+            if let Some(other) = all.iter().skip(1).find(|line| text(line) != text(&all[0])) {
+                let said = if name == "ask" { "forward_auth" } else { "basic_auth" };
+                let fix = format!("Let each {said} have paths of its own, for example with a matcher that has \"not path /admin/*\"");
+                let what =
+                    format!("two lines \"{said}\" are for the same paths here. Caddy wants both to agree, and jetgate asks one of them");
+                self.wrong(other.at(), what, fix);
+            }
+            let mut is_first = true;
+            lines.retain(|line| line.name() != name || std::mem::take(&mut is_first));
+        }
+    }
+
+    /// A service that is asked first and the application behind it have the same lines about certificates and addresses.
+    fn once(&mut self, lines: &mut Vec<Line>) {
+        if !lines.iter().any(|line| line.name() == "ask") {
+            return;
+        }
+        let texts = |line: &Line| line.words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
+        let certificates: Vec<_> = lines.iter().filter(|line| line.name() == "app-certificate").collect();
+        if let [one, .., other] = &certificates[..]
+            && texts(one) != texts(other)
+        {
+            let text = "jetgate checks the certificates of this application and of the service in \"forward_auth\" in the same way";
+            let at = other.at();
+            self.wrong(at, text, "Give both a certificate that this server trusts, or reach one of them with http://");
+        }
+        let mut known = HashSet::new();
+        lines.retain(|line| !matches!(line.name(), "app-header" | "app-certificate") || known.insert(texts(line)));
+    }
+
     /// The lines for an answer, and before them those that change something on the way to it.
     fn lines(&mut self, plan: &Plan, found: &Found, block: Option<(&String, bool)>) -> Vec<Line> {
         let before = fields::lines(&plan.changes, &found.changes);
@@ -897,6 +935,8 @@ impl Sites<'_> {
         let mut is_first = lines.iter().any(|line| line.name() == "files");
         lines.splice(0..0, before.into_iter().filter(|(_, asks)| asks.is_none()).map(|(line, _)| line));
         lines.retain(|line| line.name() != "try" || std::mem::take(&mut is_first));
+        self.guards(&mut lines);
+        self.once(&mut lines);
         // Inside of a condition nothing comes after these two.
         let end = lines.iter().position(|line| matches!(line.name(), "respond" | "redirect")).unwrap_or(lines.len());
         for (at, (number, block)) in ifs.into_iter().enumerate() {
@@ -991,13 +1031,14 @@ impl Sites<'_> {
             };
             let change = match place {
                 "header" | "request_header" => Some(self.fields(line, words, cut.is_some_and(|cut| !cut.is_empty()))),
-                "basic_auth" if asks.is_some() => {
+                "basic_auth" | "forward_auth" if asks.is_some() => {
                     let fix =
-                        "Give it paths, as in basic_auth /admin/*. Who comes in without a password says our \"need any\" with \"allow\"";
-                    self.wrong(line.at(), "jetgate asks for a password by the path only", fix);
+                        format!("Give it paths, as in {place} /admin/*. Who comes in without it says our \"need any\" with \"allow\"");
+                    self.wrong(line.at(), "jetgate decides by the path only who has to show who they are", fix);
                     None
                 }
                 "basic_auth" => self.login(line, words),
+                "forward_auth" => self.ask(line, words, cut.is_some_and(|cut| !cut.is_empty())),
                 "log_skip" => self.log_skip(line, cut.is_some()),
                 "try_files" => {
                     let own = self.tries(line, words, cut.unwrap_or_default());
