@@ -27,8 +27,8 @@ build() {
   name=$1 kind=$2 oldest=${3:-}
   flags=${RUSTFLAGS:-}
   [ -z "${PROFILE:-}" ] || flags="$flags -Cprofile-use=$PROFILE"
-  # What is hardly ever needed goes to a place of its own. Only the compiler for x86_64 can do that.
-  case ${PROFILE:-}$kind in ?*x86_64-*) [ -z "${PROFILE:-}" ] || flags="$flags -Cllvm-args=-enable-split-machine-functions" ;; esac
+  # What was never needed goes to a place of its own. Only the compiler for x86_64 can do that.
+  case ${PROFILE:-}$kind in ?*x86_64-*) [ -z "${PROFILE:-}" ] || flags="$flags -Cllvm-args=-enable-split-machine-functions -Cllvm-args=-mfs-psi-cutoff=0" ;; esac
   RUSTFLAGS=$flags CARGO_TARGET_DIR="$target/$name" cargo zigbuild --release --locked -p jetgate --target "$kind$oldest"
   mkdir -p "$out/programs/$name"
   cp "$target/$name/$kind/release/jetgate" "$out/programs/$name/jetgate"

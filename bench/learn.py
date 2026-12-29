@@ -7,13 +7,21 @@ form that counts, has visitors use it for half a minute, and builds it again wit
 side, and what is not lies elsewhere. A first visit gains most: it finds the processor busy with something else, so each piece of the
 program has to come from far away.
 
+Before that, visitors only have small answers forwarded for a few seconds, first without the firewall and then with it. The functions
+that this needs lie at the very front, the busiest first, and those that the other visitors need come after them. The system reads a
+program in pieces of 64 KB, so a server that only forwards then keeps less of it in memory. The linker has to know how to do this. LLD
+does, and Rust uses it on x86_64. With another one everything works as before, just without this order.
+
 It takes as long as two builds, and leaves the program in FOLDER, which is target/learned if you name none.
 """
 
+import hashlib
 import http.client
 import os
 import platform
 import random
+import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -25,9 +33,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SECURE, PLAIN, FILES, APPLICATION = 8443, 8080, 8081, 8082
+SECURE, PLAIN, FILES, APPLICATION, FORWARD = 8443, 8080, 8081, 8082, 8083
 SECONDS = 30
-WORDS = (ROOT / "README.md").read_text().split()
+# So long, and with so many connections, answers are only forwarded: in each of these ways, and what they need lies in this order.
+FORWARDING, CONNECTIONS = 5, 64
+WAYS = {"plain": "rules off", "guarded": "rules update off"}
+# Without signs like a dot in the middle of a line, which an address cannot hold as they are.
+WORDS = [word for word in (ROOT / "README.md").read_text().split() if word.isascii()]
 SITE = """
 worker_processes 2;
 pid {folder}/pid;
@@ -66,15 +78,28 @@ http {{
   }}
 }}
 """
+FORWARDS = """
+workers 2
+log off
+{rules}
+* {{
+  listen 127.0.0.1:{forward}
+  app 127.0.0.1:{application}
+}}
+"""
 PAGES = ["files.test/", "files.test/style.css", "files.test/script.js", "files.test/photo.jpg", "files.test/data.json?page=2&sort=name"]
 PAGES += ["app.test/", "app.test/style.css", "app.test/kept/index.html", "app.test/kept/script.js", "app.test/missing"]
 PAGES += ["old.test/", "old.test/about?from=mail"]
 
 
 class Application(BaseHTTPRequestHandler):
-    """Takes what a form sends."""
+    """Takes what a form sends, and gives a small answer to everything else."""
 
     protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        # In one piece. In two, the second one would wait until the first one is confirmed.
+        self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 1024\r\n\r\n" + b"x" * 1024)
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -98,6 +123,33 @@ def build(target, flags):
     more = {"RUSTFLAGS": f"{before} {flags}".strip(), "CARGO_TARGET_DIR": str(target)}
     do("cargo", "build", "--release", "-p", "jetgate", cwd=ROOT, env={**os.environ, **more})
     return target / "release/jetgate"
+
+
+def used(tool, counts):
+    """The functions that a run has used, the busiest first."""
+    said = subprocess.run([tool, "show", "--all-functions", "--counts", counts], capture_output=True, text=True, check=True).stdout
+    found = {}
+    for name, numbers in re.findall(r"^  (\S.*):\n.*\n.*\n    Block counts: \[(.*)\]", said, re.M):
+        # A function that only its own file can see has the name of that file in front.
+        name, most = name.split(";")[-1], max(map(int, numbers.split(",")))
+        if most:
+            found[name] = max(found.get(name, 0), most)
+    return sorted(found, key=found.get, reverse=True)
+
+
+def sorting(folder, names):
+    """What makes the linker put these functions side by side. Nothing if it cannot do that."""
+    lines = "\n".join(names) + "\n"
+    # The build tool only looks at the name of the file, not at what is in it. So other names get another file.
+    order = folder / f"order-{hashlib.sha256(lines.encode()).hexdigest()[:12]}.txt"
+    order.write_text(lines)
+    flags = f"-Clink-arg=-Wl,--symbol-ordering-file={order} -Clink-arg=-Wl,--no-warn-symbol-ordering"
+    (folder / "try.rs").write_text("fn main() {}\n")
+    trial = ["rustc", *shlex.split(os.environ.get("RUSTFLAGS", "")), *flags.split(), "-o", folder / "try", folder / "try.rs"]
+    if subprocess.run(trial, cwd=ROOT, capture_output=True).returncode == 0:
+        return flags
+    print("The linker of this machine cannot put functions in an order, so the program is built without one.")
+    return ""
 
 
 def text(count):
@@ -155,7 +207,24 @@ def ask(until):
                 line.close()
 
 
-def visit(server, visitor):
+def forward(until):
+    """Asks for small answers, one after the other."""
+    line = http.client.HTTPConnection("127.0.0.1", FORWARD, timeout=20)
+    while time.monotonic() < until:
+        line.request("GET", "/")
+        if line.getresponse().read() != b"x" * 1024:
+            sys.exit("The server has not forwarded the answer as it is.")
+
+
+def wait(running, port, folder):
+    """Until the server listens there."""
+    while f":{port:04X} 00000000:0000 0A" not in Path("/proc/net/tcp").read_text():
+        if running.poll() is not None:
+            sys.exit("The server has not started. It said:\n" + (folder / "said.txt").read_text())
+        time.sleep(0.1)
+
+
+def visit(server, visitor, counts):
     # Where it has a network of its own.
     subprocess.run(["ip", "link", "set", "lo", "up"], stderr=subprocess.DEVNULL)
     with tempfile.TemporaryDirectory(prefix="learn-") as name:
@@ -165,13 +234,26 @@ def visit(server, visitor):
         application = ThreadingHTTPServer(("127.0.0.1", APPLICATION), Application)
         threading.Thread(target=application.serve_forever, daemon=True).start()
         said = (folder / "said.txt").open("w")
+        for name, rules in WAYS.items():
+            alone = folder / name
+            alone.mkdir()
+            (alone / "jetgate.conf").write_text(FORWARDS.format(rules=rules, forward=FORWARD, application=APPLICATION))
+            apart = {"LLVM_PROFILE_FILE": f"{counts}/{name}-%m-%p.profraw", "JETGATE_STATE": str(alone / "state")}
+            running = subprocess.Popen([server, alone], stdout=said, stderr=said, env={**os.environ, **apart})
+            wait(running, FORWARD, folder)
+            try:
+                # The first one asks here, so that a mistake ends everything.
+                forward(time.monotonic() + 0.1)
+                visitors = [threading.Thread(target=forward, args=(time.monotonic() + FORWARDING,)) for _ in range(CONNECTIONS)]
+                [one.start() for one in visitors]
+                [one.join() for one in visitors]
+            finally:
+                running.send_signal(signal.SIGTERM)
+                running.wait(60)
         running = subprocess.Popen([server, folder / "site.conf"], stdout=said, stderr=said)
         here = f"127.0.0.1:{SECURE}"
         compare = [visitor, here, here, folder / "pages.txt", "--roots", folder / "own.pem", "--at-once", "2", "--rounds"]
-        while f":{SECURE:04X} 00000000:0000 0A" not in Path("/proc/net/tcp").read_text():
-            if running.poll() is not None:
-                sys.exit("The server has not started. It said:\n" + (folder / "said.txt").read_text())
-            time.sleep(0.1)
+        wait(running, SECURE, folder)
         until = time.monotonic() + SECONDS
         for _ in range(2):
             threading.Thread(target=ask, args=(until,)).start()
@@ -187,7 +269,7 @@ def visit(server, visitor):
 
 def main():
     if sys.argv[1:2] == ["--visit"]:
-        return visit(*sys.argv[2:4])
+        return visit(*sys.argv[2:5])
     folder = Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "target/learned").resolve()
     home = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True, check=True, cwd=ROOT).stdout.strip()
     tool = next(Path(home).glob("lib/rustlib/*/bin/llvm-profdata"), None)
@@ -204,13 +286,22 @@ def main():
     # In a network of its own no packet filter of this machine has to look at all these connections. Some systems keep that for root.
     ways = (["unshare", "--net"], ["unshare", "--user", "--map-current-user", "--keep-caps", "--net"], [])
     alone = next(way for way in ways if subprocess.run([*way, "true"], capture_output=True).returncode == 0)
-    do(*alone, sys.executable, __file__, "--visit", server, folder / "compare/release/compare")
+    do(*alone, sys.executable, __file__, "--visit", server, folder / "compare/release/compare", counts)
     files = [file for file in counts.iterdir() if file.stat().st_size]
     if not files:
         sys.exit("The run has left no counts, so there is nothing to learn from.")
     do(tool, "merge", "-o", folder / "counts.profdata", *files)
-    apart = " -Cllvm-args=-enable-split-machine-functions" if platform.machine() == "x86_64" else ""
-    program = build(folder / "build", f"-Cprofile-use={folder}/counts.profdata{apart}")
+    names = []
+    for way in WAYS:
+        own = [file for file in files if file.name.startswith(f"{way}-")]
+        if not own:
+            sys.exit("Forwarding has left no counts, so nobody knows which functions it needs.")
+        do(tool, "merge", "-o", folder / f"{way}.profdata", *own)
+        names += used(tool, folder / f"{way}.profdata")
+    order = sorting(folder, dict.fromkeys(names + used(tool, folder / "counts.profdata")))
+    # What no visitor has needed lies elsewhere. Without the second option that would also hold for what each connection needs only once.
+    apart = " -Cllvm-args=-enable-split-machine-functions -Cllvm-args=-mfs-psi-cutoff=0" if platform.machine() == "x86_64" else ""
+    program = build(folder / "build", f"-Cprofile-use={folder}/counts.profdata{apart} {order}")
     shutil.copy2(program, folder / "jetgate")
     print(f"Ready: {folder / 'jetgate'}")
 
