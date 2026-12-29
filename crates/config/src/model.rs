@@ -931,7 +931,7 @@ pub struct Settings {
     pub expires: Option<Expires>,
     pub charset: Option<String>,
     pub recode: Option<Recode>,
-    pub types: Arc<HashMap<String, String>>,
+    pub types: Arc<crate::types::Types>,
     pub type_of_others: String,
     /// Bytes in a second, for each answer. Zero: as fast as it goes.
     pub speed: u64,

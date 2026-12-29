@@ -3,9 +3,10 @@ use crate::{
     behind, encodings, glob,
     load::{self, is_public},
     model::REQUEST_HEAD,
+    texts::{behind, is_in, pairs},
     tree::{At, Ends, Fix, Line, Problem, Sources, Word, as_value, nearest, sorted},
     types,
-    value::{self, VALUES, Value},
+    value::{self, Value},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -356,406 +357,211 @@ impl<'a> Level<'a> {
 }
 
 /// What the variables of nginx are called here.
-const VARIABLES: &[(&str, &str)] = &[
-    ("angie_version", "version"),
-    ("args", "query"),
-    ("binary_remote_addr", "client"),
-    ("body_bytes_sent", "sent.body"),
-    ("bytes_sent", "sent"),
-    ("connection", "connection"),
-    ("connection_requests", "connection.requests"),
-    ("content_length", "header.content-length"),
-    ("content_type", "header.content-type"),
-    ("document_root", "root"),
-    ("document_uri", "path"),
-    ("fastcgi_path_info", "script.rest"),
-    ("fastcgi_script_name", "script"),
-    ("host", "host"),
-    ("hostname", "server.name"),
-    ("http2", "http2"),
-    ("http3", "http3"),
-    ("https", "https"),
-    ("is_args", "?"),
-    ("msec", "time.unix"),
-    ("nginx_version", "version"),
-    ("pid", "process"),
-    ("proxy_add_x_forwarded_for", "forwarded-for"),
-    ("proxy_host", "app"),
-    ("proxy_port", "app.port"),
-    ("proxy_protocol_addr", "front.client"),
-    ("proxy_protocol_port", "front.client.port"),
-    ("proxy_protocol_server_addr", "front.address"),
-    ("proxy_protocol_server_port", "front.port"),
-    ("query_string", "query"),
-    ("realip_remote_addr", "peer"),
-    ("realpath_root", "root.real"),
-    ("remote_addr", "client"),
-    ("remote_port", "client.port"),
-    ("remote_user", "user"),
-    ("request", "request"),
-    ("request_filename", "file"),
-    ("request_id", "id"),
-    ("request_length", "request.size"),
-    ("request_method", "method"),
-    ("request_time", "seconds"),
-    ("request_uri", "uri"),
-    ("secure_link", "signed"),
-    ("secure_link_expires", "signed.until"),
-    ("scheme", "scheme"),
-    ("server_addr", "server.address"),
-    ("server_name", "site"),
-    ("server_port", "port"),
-    ("server_protocol", "protocol"),
-    ("ssl_cipher", "tls.cipher"),
-    ("ssl_client_fingerprint", "tls.client.print"),
-    ("ssl_client_i_dn", "tls.client.issuer"),
-    ("ssl_client_s_dn", "tls.client.name"),
-    ("ssl_client_serial", "tls.client.serial"),
-    ("ssl_client_verify", "tls.client"),
-    ("ssl_curve", "tls.group"),
-    ("ssl_early_data", "tls.early"),
-    ("ssl_protocol", "tls"),
-    ("ssl_server_name", "tls.name"),
-    ("ssl_session_reused", "tls.resumed"),
-    ("status", "status"),
-    ("time_iso8601", "time.iso"),
-    ("time_local", "time"),
-    ("upstream_addr", "app.address"),
-    ("upstream_bytes_received", "app.size"),
-    ("upstream_cache_status", "cache"),
-    ("upstream_connect_time", "app.connect"),
-    ("upstream_header_time", "app.head"),
-    ("upstream_response_length", "app.size"),
-    ("upstream_response_time", "app.seconds"),
-    ("upstream_status", "app.status"),
-    ("uri", "path"),
-];
+const VARIABLES: &str = "
+angie_version version
+args query
+binary_remote_addr client
+body_bytes_sent sent.body
+bytes_sent sent
+connection connection
+connection_requests connection.requests
+content_length header.content-length
+content_type header.content-type
+document_root root
+document_uri path
+fastcgi_path_info script.rest
+fastcgi_script_name script
+host host
+hostname server.name
+http2 http2
+http3 http3
+https https
+is_args ?
+msec time.unix
+nginx_version version
+pid process
+proxy_add_x_forwarded_for forwarded-for
+proxy_host app
+proxy_port app.port
+proxy_protocol_addr front.client
+proxy_protocol_port front.client.port
+proxy_protocol_server_addr front.address
+proxy_protocol_server_port front.port
+query_string query
+realip_remote_addr peer
+realpath_root root.real
+remote_addr client
+remote_port client.port
+remote_user user
+request request
+request_filename file
+request_id id
+request_length request.size
+request_method method
+request_time seconds
+request_uri uri
+secure_link signed
+secure_link_expires signed.until
+scheme scheme
+server_addr server.address
+server_name site
+server_port port
+server_protocol protocol
+ssl_cipher tls.cipher
+ssl_client_fingerprint tls.client.print
+ssl_client_i_dn tls.client.issuer
+ssl_client_s_dn tls.client.name
+ssl_client_serial tls.client.serial
+ssl_client_verify tls.client
+ssl_curve tls.group
+ssl_early_data tls.early
+ssl_protocol tls
+ssl_server_name tls.name
+ssl_session_reused tls.resumed
+status status
+time_iso8601 time.iso
+time_local time
+upstream_addr app.address
+upstream_bytes_received app.size
+upstream_cache_status cache
+upstream_connect_time app.connect
+upstream_header_time app.head
+upstream_response_length app.size
+upstream_response_time app.seconds
+upstream_status app.status
+uri path
+";
 
 /// The server does this by itself, or it has no such thing.
-const NOT_NEEDED: &[&str] = &[
-    "absolute_redirect",
-    "accept_mutex",
-    "accept_mutex_delay",
-    "acme",
-    "acme_dns_port",
-    "acme_http_port",
-    "acme_shared_zone",
-    "aio",
-    "aio_write",
-    "auth_delay",
-    "auth_jwt_key_cache",
-    "brotli_buffers",
-    "brotli_comp_level",
-    "brotli_min_length",
-    "brotli_window",
-    "cache_purge_background_queue",
-    "cache_purge_batch_size",
-    "cache_purge_queue_size",
-    "cache_purge_response_type",
-    "cache_purge_throttle_ms",
-    "cache_purge_vary_aware",
-    "charset_types",
-    "chunked_transfer_encoding",
-    "client_body_buffer_size",
-    "client_body_early_read",
-    "client_body_in_file_only",
-    "client_body_in_single_buffer",
-    "client_body_temp_path",
-    "client_header_buffer_size",
-    "client_path",
-    "connection_pool_size",
-    "daemon",
-    "dav_ext_lock",
-    "dav_ext_lock_zone",
-    "debug_connection",
-    "debug_points",
-    "directio",
-    "directio_alignment",
-    "early_hints",
-    "env",
-    "error_log",
-    "error_log_tag",
-    "etag",
-    "events",
-    "fastcgi_index",
-    "fastcgi_param",
-    "fastcgi_split_path_info",
-    "flv",
-    "google_perftools_profiles",
-    "gunzip_buffers",
-    "gzip_buffers",
-    "gzip_comp_level",
-    "gzip_disable",
-    "gzip_http_version",
-    "gzip_min_length",
-    "gzip_proxied",
-    "gzip_vary",
-    "http2",
-    "http2_body_preread_size",
-    "http2_chunk_size",
-    "http2_idle_timeout",
-    "http2_max_concurrent_pushes",
-    "http2_max_concurrent_streams",
-    "http2_max_field_size",
-    "http2_max_header_size",
-    "http2_max_requests",
-    "http2_push",
-    "http2_push_preload",
-    "http2_recv_buffer_size",
-    "http2_recv_timeout",
-    "http3",
-    "http3_hq",
-    "http3_max_concurrent_streams",
-    "http3_stream_buffer_size",
-    "if_modified_since",
-    "ignore_invalid_headers",
-    "keepalive_disable",
-    "keepalive_min_timeout",
-    "keepalive_requests",
-    "keepalive_time",
-    "large_client_header_buffers",
-    "limit_conn_log_level",
-    "limit_req_log_level",
-    "lingering_close",
-    "lingering_time",
-    "lingering_timeout",
-    "load_module",
-    "lock_file",
-    "log_not_found",
-    "log_subrequest",
-    "map_hash_bucket_size",
-    "map_hash_max_size",
-    "master_process",
-    "max_headers",
-    "max_ranges",
-    "merge_slashes",
-    "mgmt",
-    "modsecurity_transaction_id",
-    "mp4",
-    "mp4_buffer_size",
-    "mp4_limit_rate",
-    "mp4_limit_rate_after",
-    "mp4_max_buffer_size",
-    "mp4_start_key_frame",
-    "msie_padding",
-    "msie_refresh",
-    "multi_accept",
-    "ntlm",
-    "open_file_cache",
-    "open_file_cache_errors",
-    "open_file_cache_min_uses",
-    "open_file_cache_valid",
-    "open_log_file_cache",
-    "output_buffers",
-    "pcre_jit",
-    "port_in_redirect",
-    "postpone_output",
-    "quic_active_connection_id_limit",
-    "quic_bpf",
-    "quic_gso",
-    "quic_host_key",
-    "quic_retry",
-    "read_ahead",
-    "real_ip_recursive",
-    "recursive_error_pages",
-    "referer_hash_bucket_size",
-    "referer_hash_max_size",
-    "request_pool_size",
-    "reset_timedout_connection",
-    "resolver_timeout",
-    "rewrite_log",
-    "send_lowat",
-    "sendfile",
-    "sendfile_max_chunk",
-    "server_name_in_redirect",
-    "server_names_hash_bucket_size",
-    "server_names_hash_max_size",
-    "server_tokens",
-    "ssi_min_file_chunk",
-    "ssi_silent_errors",
-    "ssi_value_length",
-    "ssl",
-    "ssl_buffer_size",
-    "ssl_certificate_cache",
-    "ssl_certificate_compression",
-    "ssl_ciphers",
-    "ssl_conf_command",
-    "ssl_dhparam",
-    "ssl_dyn_rec_enable",
-    "ssl_early_data",
-    "ssl_ech_file",
-    "ssl_engine",
-    "ssl_key_log",
-    "ssl_object_cache_inheritable",
-    "ssl_ocsp",
-    "ssl_ocsp_cache",
-    "ssl_ocsp_responder",
-    "ssl_prefer_server_ciphers",
-    "ssl_session_cache",
-    "ssl_session_ticket_key",
-    "ssl_session_tickets",
-    "ssl_session_timeout",
-    "ssl_stapling",
-    "ssl_stapling_file",
-    "ssl_stapling_responder",
-    "ssl_stapling_verify",
-    "ssl_trusted_certificate",
-    "ssl_verify_depth",
-    "stall_threshold",
-    "status_zone",
-    "subrequest_output_buffer_size",
-    "tcp_nodelay",
-    "tcp_nopush",
-    "thread_pool",
-    "timer_resolution",
-    "types_hash_bucket_size",
-    "types_hash_max_size",
-    "uninitialized_variable_warn",
-    "use",
-    "variables_hash_bucket_size",
-    "variables_hash_max_size",
-    "worker_aio_requests",
-    "worker_connections",
-    "worker_cpu_affinity",
-    "worker_priority",
-    "worker_rlimit_core",
-    "worker_rlimit_nofile",
-    "working_directory",
-    "zstd_buffers",
-    "zstd_comp_level",
-    "zstd_min_length",
-];
+const NOT_NEEDED: &str = "
+absolute_redirect accept_mutex accept_mutex_delay acme acme_dns_port acme_http_port acme_shared_zone aio aio_write auth_delay
+auth_jwt_key_cache brotli_buffers brotli_comp_level brotli_min_length brotli_window cache_purge_background_queue
+cache_purge_batch_size cache_purge_queue_size cache_purge_response_type cache_purge_throttle_ms cache_purge_vary_aware
+charset_types chunked_transfer_encoding client_body_buffer_size client_body_early_read client_body_in_file_only
+client_body_in_single_buffer client_body_temp_path client_header_buffer_size client_path connection_pool_size daemon dav_ext_lock
+dav_ext_lock_zone debug_connection debug_points directio directio_alignment early_hints env error_log error_log_tag etag events
+fastcgi_index fastcgi_param fastcgi_split_path_info flv google_perftools_profiles gunzip_buffers gzip_buffers gzip_comp_level
+gzip_disable gzip_http_version gzip_min_length gzip_proxied gzip_vary http2 http2_body_preread_size http2_chunk_size
+http2_idle_timeout http2_max_concurrent_pushes http2_max_concurrent_streams http2_max_field_size http2_max_header_size
+http2_max_requests http2_push http2_push_preload http2_recv_buffer_size http2_recv_timeout http3 http3_hq
+http3_max_concurrent_streams http3_stream_buffer_size if_modified_since ignore_invalid_headers keepalive_disable
+keepalive_min_timeout keepalive_requests keepalive_time large_client_header_buffers limit_conn_log_level limit_req_log_level
+lingering_close lingering_time lingering_timeout load_module lock_file log_not_found log_subrequest map_hash_bucket_size
+map_hash_max_size master_process max_headers max_ranges merge_slashes mgmt modsecurity_transaction_id mp4 mp4_buffer_size
+mp4_limit_rate mp4_limit_rate_after mp4_max_buffer_size mp4_start_key_frame msie_padding msie_refresh multi_accept ntlm
+open_file_cache open_file_cache_errors open_file_cache_min_uses open_file_cache_valid open_log_file_cache output_buffers pcre_jit
+port_in_redirect postpone_output quic_active_connection_id_limit quic_bpf quic_gso quic_host_key quic_retry read_ahead
+real_ip_recursive recursive_error_pages referer_hash_bucket_size referer_hash_max_size request_pool_size reset_timedout_connection
+resolver_timeout rewrite_log send_lowat sendfile sendfile_max_chunk server_name_in_redirect server_names_hash_bucket_size
+server_names_hash_max_size server_tokens ssi_min_file_chunk ssi_silent_errors ssi_value_length ssl ssl_buffer_size
+ssl_certificate_cache ssl_certificate_compression ssl_ciphers ssl_conf_command ssl_dhparam ssl_dyn_rec_enable ssl_early_data
+ssl_ech_file ssl_engine ssl_key_log ssl_object_cache_inheritable ssl_ocsp ssl_ocsp_cache ssl_ocsp_responder
+ssl_prefer_server_ciphers ssl_session_cache ssl_session_ticket_key ssl_session_tickets ssl_session_timeout ssl_stapling
+ssl_stapling_file ssl_stapling_responder ssl_stapling_verify ssl_trusted_certificate ssl_verify_depth stall_threshold status_zone
+subrequest_output_buffer_size tcp_nodelay tcp_nopush thread_pool timer_resolution types_hash_bucket_size types_hash_max_size
+uninitialized_variable_warn use variables_hash_bucket_size variables_hash_max_size worker_aio_requests worker_connections
+worker_cpu_affinity worker_priority worker_rlimit_core worker_rlimit_nofile working_directory zstd_buffers zstd_comp_level
+zstd_min_length
+";
 
 /// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
-const NOT_NEEDED_THERE: &[&str] = &[
-    "allow_upstream",
-    "bind_dynamic",
-    "buffer_size",
-    "buffers",
-    "busy_buffers_size",
-    "cache_background_update",
-    "cache_convert_head",
-    "cache_lock",
-    "cache_lock_age",
-    "cache_lock_timeout",
-    "cache_max_range_offset",
-    "cache_revalidate",
-    "catch_stderr",
-    "force_ranges",
-    "headers_hash_bucket_size",
-    "headers_hash_max_size",
-    "http_version",
-    "limit_rate",
-    "request_dynamic",
-    "send_lowat",
-    "socket_keepalive",
-    "socket_rcvbuf",
-    "socket_sndbuf",
-    "ssl_certificate_cache",
-    "ssl_ciphers",
-    "ssl_conf_command",
-    "ssl_key_log",
-    "ssl_protocols",
-    "ssl_server_name",
-    "ssl_session_reuse",
-    "ssl_verify_depth",
-    "temp_file_write_size",
-    "temp_path",
-];
+const NOT_NEEDED_THERE: &str = "
+allow_upstream bind_dynamic buffer_size buffers busy_buffers_size cache_background_update cache_convert_head cache_lock
+cache_lock_age cache_lock_timeout cache_max_range_offset cache_revalidate catch_stderr force_ranges headers_hash_bucket_size
+headers_hash_max_size http_version limit_rate request_dynamic send_lowat socket_keepalive socket_rcvbuf socket_sndbuf
+ssl_certificate_cache ssl_ciphers ssl_conf_command ssl_key_log ssl_protocols ssl_server_name ssl_session_reuse ssl_verify_depth
+temp_file_write_size temp_path
+";
 
 /// What the server cannot do yet, and what it would change.
-const MISSING: &[(&str, &str)] = &[
-    ("add_after_body", "nothing is added to answers"),
-    ("add_before_body", "nothing is added to answers"),
-    ("add_trailer", "nothing can be sent behind an answer yet"),
-    ("add_trailer_inherit", "nothing can be sent behind an answer yet"),
-    ("addition_types", "nothing is added to answers"),
-    ("ancient_browser", "write a \"map\" with {header.user-agent} instead"),
-    ("ancient_browser_value", "write a \"map\" with {header.user-agent} instead"),
-    ("auth_require", "write an \"if\" with \"deny all\" instead"),
-    ("degradation", "there is no such switch"),
-    ("empty_gif", "write the small picture into a file"),
-    ("internal_redirect", "write a \"rewrite\" instead"),
-    ("limit_zone", "this old line is called limit_conn_zone now"),
-    ("mail", "mail is not passed on"),
-    ("modern_browser", "write a \"map\" with {header.user-agent} instead"),
-    ("modern_browser_value", "write a \"map\" with {header.user-agent} instead"),
-    ("num_map", "a map compares texts, not the size of numbers"),
-    ("random_index", "a folder has a fixed index"),
-    ("state", "the addresses of a group stand in the configuration"),
-    ("status_format", "the numbers of the server are where a line \"metrics\" stands"),
-    ("stream", "it has to stand beside \"http\", not in it"),
-    ("upstream_conf", "the addresses of a group stand in the configuration"),
-    ("status", "the numbers of the server are where a line \"metrics\" stands"),
-];
+const MISSING: &str = r#"
+add_after_body nothing is added to answers
+add_before_body nothing is added to answers
+add_trailer nothing can be sent behind an answer yet
+add_trailer_inherit nothing can be sent behind an answer yet
+addition_types nothing is added to answers
+ancient_browser write a "map" with {header.user-agent} instead
+ancient_browser_value write a "map" with {header.user-agent} instead
+auth_require write an "if" with "deny all" instead
+degradation there is no such switch
+empty_gif write the small picture into a file
+internal_redirect write a "rewrite" instead
+limit_zone this old line is called limit_conn_zone now
+mail mail is not passed on
+modern_browser write a "map" with {header.user-agent} instead
+modern_browser_value write a "map" with {header.user-agent} instead
+num_map a map compares texts, not the size of numbers
+random_index a folder has a fixed index
+state the addresses of a group stand in the configuration
+status_format the numbers of the server are where a line "metrics" stands
+stream it has to stand beside "http", not in it
+upstream_conf the addresses of a group stand in the configuration
+status the numbers of the server are where a line "metrics" stands
+"#;
 
 /// The same for lines that begin with `proxy_`, `fastcgi_` and so on.
-const MISSING_THERE: &[(&str, &str)] = &[
-    ("method", "the method of a request is not changed"),
-    ("pass_trailers", "nothing can be sent behind an answer yet"),
-    ("set_body", "the body of a request is not changed"),
-    ("ssl_certificate", "the certificate for an application cannot be chosen with a variable"),
-    ("ssl_certificate_key", "the certificate for an application cannot be chosen with a variable"),
-    ("store", "answers are not written into files"),
-    ("store_access", "answers are not written into files"),
-    ("cache_methods", "only answers to GET and HEAD are kept"),
-    ("pass_request_body", "the body of a request always goes along"),
-    ("pass_request_headers", "the headers of a request always go along"),
-];
+const MISSING_THERE: &str = "
+method the method of a request is not changed
+pass_trailers nothing can be sent behind an answer yet
+set_body the body of a request is not changed
+ssl_certificate the certificate for an application cannot be chosen with a variable
+ssl_certificate_key the certificate for an application cannot be chosen with a variable
+store answers are not written into files
+store_access answers are not written into files
+cache_methods only answers to GET and HEAD are kept
+pass_request_body the body of a request always goes along
+pass_request_headers the headers of a request always go along
+";
 
 /// Modules of nginx, by the first letters of their lines.
-const MODULES: &[(&str, &str)] = &[
-    ("db_", "databases are not asked"),
-    ("f4f", "old formats for videos are not made"),
-    ("geoip2", "jetgate reads the file itself: write \"countries FILE\" above the sites, and use values such as {client.country}"),
-    (
-        "geoip",
-        "files .dat are no longer made: take one in the format .mmdb, write \"countries FILE\" above the sites, and use {client.country}",
-    ),
-    ("hls", "old formats for videos are not made"),
-    ("image_filter", "pictures are not changed"),
-    ("js_", "programs of modules do not run here"),
-    ("json_", "JSON is not taken apart"),
-    ("keyval", "there is no table that can be changed while the server runs"),
-    ("lua_", "programs of modules do not run here"),
-    ("perl", "programs of modules do not run here"),
-    ("rtmp", "only HTTP is passed on"),
-    ("secure_link_secret", "links are only signed in the newer way: with secure_link and secure_link_md5"),
-    ("session_log", "there is one log line for each request, not for each visit"),
-    ("tunnel_", "the server is no proxy for browsers"),
-    ("userid", "no cookies are made for statistics"),
-    ("vod_", "videos are sent as files"),
-    ("xml_", "XML is not changed"),
-    ("xslt_", "XML is not changed"),
-];
+const MODULES: &str = r#"
+db_ databases are not asked
+f4f old formats for videos are not made
+geoip2 jetgate reads the file itself: write "countries FILE" above the sites, and use values such as {client.country}
+geoip files .dat are no longer made: take one in the format .mmdb, write "countries FILE" above the sites, and use {client.country}
+hls old formats for videos are not made
+image_filter pictures are not changed
+js_ programs of modules do not run here
+json_ JSON is not taken apart
+keyval there is no table that can be changed while the server runs
+lua_ programs of modules do not run here
+perl programs of modules do not run here
+rtmp only HTTP is passed on
+secure_link_secret links are only signed in the newer way: with secure_link and secure_link_md5
+session_log there is one log line for each request, not for each visit
+tunnel_ the server is no proxy for browsers
+userid no cookies are made for statistics
+vod_ videos are sent as files
+xml_ XML is not changed
+xslt_ XML is not changed
+"#;
 
 /// What every PHP script is told anyway.
-const PARAMS: &[(&str, &[&str])] = &[
-    ("CONTENT_LENGTH", &["$content_length"]),
-    ("CONTENT_TYPE", &["$content_type"]),
-    ("DOCUMENT_ROOT", &["$document_root", "$realpath_root"]),
-    ("DOCUMENT_URI", &["$document_uri"]),
-    ("GATEWAY_INTERFACE", &["CGI/1.1"]),
-    ("HTTPS", &["$https"]),
-    ("HTTP_PROXY", &[""]),
-    ("PATH_INFO", &["$fastcgi_path_info", "$path_info"]),
-    ("PATH_TRANSLATED", &["$document_root$fastcgi_path_info", "$document_root$path_info"]),
-    ("QUERY_STRING", &["$query_string", "$args"]),
-    ("REDIRECT_STATUS", &["200"]),
-    ("REMOTE_ADDR", &["$remote_addr"]),
-    ("REMOTE_PORT", &["$remote_port"]),
-    ("REMOTE_USER", &["$remote_user"]),
-    ("REQUEST_METHOD", &["$request_method", "$upstream_request_method"]),
-    ("REQUEST_SCHEME", &["$scheme"]),
-    ("REQUEST_URI", &["$request_uri"]),
-    ("SCRIPT_FILENAME", &["$document_root$fastcgi_script_name", "$realpath_root$fastcgi_script_name", "$request_filename"]),
-    ("SCRIPT_NAME", &["$fastcgi_script_name"]),
-    ("SERVER_ADDR", &["$server_addr"]),
-    ("SERVER_NAME", &["$server_name", "$host"]),
-    ("SERVER_PORT", &["$server_port"]),
-    ("SERVER_PROTOCOL", &["$server_protocol"]),
-    ("SERVER_SOFTWARE", &["nginx/$nginx_version", "nginx", "Angie/$angie_version"]),
-];
+const PARAMS: &str = "
+CONTENT_LENGTH $content_length
+CONTENT_TYPE $content_type
+DOCUMENT_ROOT $document_root $realpath_root
+DOCUMENT_URI $document_uri
+GATEWAY_INTERFACE CGI/1.1
+HTTPS $https
+PATH_INFO $fastcgi_path_info $path_info
+PATH_TRANSLATED $document_root$fastcgi_path_info $document_root$path_info
+QUERY_STRING $query_string $args
+REDIRECT_STATUS 200
+REMOTE_ADDR $remote_addr
+REMOTE_PORT $remote_port
+REMOTE_USER $remote_user
+REQUEST_METHOD $request_method $upstream_request_method
+REQUEST_SCHEME $scheme
+REQUEST_URI $request_uri
+SCRIPT_FILENAME $document_root$fastcgi_script_name $realpath_root$fastcgi_script_name $request_filename
+SCRIPT_NAME $fastcgi_script_name
+SERVER_ADDR $server_addr
+SERVER_NAME $server_name $host
+SERVER_PORT $server_port
+SERVER_PROTOCOL $server_protocol
+SERVER_SOFTWARE nginx/$nginx_version nginx Angie/$angie_version
+";
 
 /// The name of something that an application is told, its value, and whether it is only told if there is one.
 type Param<'l> = (&'l Word, &'l Word, bool);
@@ -775,7 +581,7 @@ fn params<'l>(level: &Level<'l>, key: &str) -> Vec<Param<'l>> {
 }
 
 fn is_usual(name: &str, value: &str) -> bool {
-    PARAMS.iter().any(|(known, values)| *known == name && values.contains(&value))
+    value.is_empty() && name == "HTTP_PROXY" || behind(PARAMS, name).is_some_and(|values| is_in(values, value))
 }
 
 /// What becomes of a line that has no translation.
@@ -790,16 +596,15 @@ enum Fate {
 
 fn fate(name: &str) -> Fate {
     let there = family(name).map_or("", |(_, rest)| rest);
-    let find = |table: &[(&str, &'static str)], name: &str| table.iter().find(|(known, _)| *known == name).map(|(_, why)| *why);
-    let of_module = MODULES.iter().find(|(start, _)| name.starts_with(start)).map(|(_, why)| *why);
-    if NOT_NEEDED.contains(&name) || NOT_NEEDED_THERE.contains(&there) {
+    let of_module = pairs(MODULES).find(|(start, _)| name.starts_with(start)).map(|(_, why)| why);
+    if is_in(NOT_NEEDED, name) || is_in(NOT_NEEDED_THERE, there) {
         Fate::NotNeeded
     } else if ["otel_", "opentelemetry", "docker_", "metric", "prometheus"].iter().any(|start| name.starts_with(start)) {
         Fate::Counted
     } else if name.contains("_by_lua") {
         Fate::Missing("programs of modules do not run here")
     } else {
-        find(MISSING, name).or_else(|| find(MISSING_THERE, there)).or(of_module).map_or(Fate::Unknown, Fate::Missing)
+        behind(MISSING, name).or_else(|| behind(MISSING_THERE, there)).or(of_module).map_or(Fate::Unknown, Fate::Missing)
     }
 }
 
@@ -1157,7 +962,7 @@ impl<'a> Translator<'a> {
                 self.of_maps.extend(made.clone());
             }
             for name in made.into_iter().chain(in_patterns(line).map(str::to_owned)) {
-                let is_taken = VALUES.iter().any(|(known, ..)| *known == name);
+                let is_taken = Value::named(&name).is_some();
                 let new = if is_taken { format!("{name}_") } else { name.clone() };
                 self.own.insert(name, new);
             }
@@ -1214,7 +1019,7 @@ impl<'a> Translator<'a> {
             } else if let Some((text, fix)) = oidc::instead(name) {
                 self.wrong(from.at, text, fix);
             } else {
-                let known = VARIABLES.iter().map(|(name, _)| *name).chain(sorted(&self.own));
+                let known = pairs(VARIABLES).map(|(name, _)| name).chain(sorted(&self.own));
                 // Within a longer text only the name is marked, not the whole of it.
                 let shift = from.text.find(&format!("${name}")).filter(|_| !from.quoted || from.at.length as usize == from.text.len() + 2);
                 let at = shift.map_or(from.at, |shift| At {
@@ -1313,7 +1118,7 @@ impl<'a> Translator<'a> {
             }
             Fate::Missing(why) => self.wrong(line.at(), format!("jetgate cannot do \"{name}\" yet: {why}"), Fix::Skip),
             Fate::Unknown => {
-                let known = NOT_NEEDED.iter().copied().chain(TRANSLATED.iter().copied()).chain(MAIN.iter().copied());
+                let known = [NOT_NEEDED, TRANSLATED, MAIN].into_iter().flat_map(str::split_ascii_whitespace);
                 let fix = nearest(name, known).map_or(Fix::Skip, |near| Fix::Here(near.to_owned()));
                 self.wrong(line.at(), format!("jetgate does not know the line \"{name}\""), fix);
             }
@@ -1699,7 +1504,7 @@ fn no_semicolon(sources: &Sources, last: &Word) -> Problem {
 
 /// Whether nginx has a line of this name.
 fn is_a_line(name: &str) -> bool {
-    TRANSLATED.contains(&name)
+    is_in(TRANSLATED, name)
         || family(name).is_some_and(|(_, rest)| matches!(rest, "pass" | "set_header" | "read_timeout"))
         || !matches!(fate(name), Fate::Unknown)
 }
@@ -1746,92 +1551,22 @@ fn uses_rules(lines: &[Line]) -> bool {
 }
 
 /// Lines outside of `http` that say something here too.
-const MAIN: &[&str] = &["http", "stream", "user", "worker_processes", "pid", "worker_shutdown_timeout"];
+const MAIN: &str = "
+http stream user worker_processes pid worker_shutdown_timeout
+";
 
 /// Lines that have a translation, for suggestions.
-const TRANSLATED: &[&str] = &[
-    "access_log",
-    "add_header",
-    "add_header_inherit",
-    "alias",
-    "allow",
-    "auth_basic",
-    "auth_basic_user_file",
-    "auth_request",
-    "autoindex",
-    "autoindex_exact_size",
-    "autoindex_format",
-    "autoindex_localtime",
-    "brotli",
-    "charset",
-    "client_max_body_size",
-    "default_type",
-    "deny",
-    "error_page",
-    "expires",
-    "fastcgi_cache",
-    "fastcgi_pass",
-    "scgi_pass",
-    "memcached_pass",
-    "uwsgi_pass",
-    "geo",
-    "grpc_pass",
-    "grpc_read_timeout",
-    "grpc_set_header",
-    "gzip",
-    "gzip_types",
-    "health_check",
-    "if",
-    "index",
-    "internal",
-    "keepalive_timeout",
-    "limit_conn",
-    "limit_conn_zone",
-    "limit_except",
-    "limit_rate",
-    "limit_rate_after",
-    "limit_req",
-    "limit_req_zone",
-    "listen",
-    "location",
-    "log_format",
-    "map",
-    "proxy_cache",
-    "proxy_cache_key",
-    "proxy_cache_path",
-    "proxy_cache_valid",
-    "proxy_bind",
-    "proxy_connect_timeout",
-    "proxy_cookie_domain",
-    "proxy_cookie_flags",
-    "proxy_cookie_path",
-    "proxy_pass",
-    "proxy_read_timeout",
-    "proxy_redirect",
-    "proxy_set_header",
-    "real_ip_header",
-    "return",
-    "rewrite",
-    "root",
-    "satisfy",
-    "server",
-    "server_name",
-    "set",
-    "set_real_ip_from",
-    "ssl_certificate",
-    "ssl_certificate_key",
-    "ssl_ecdh_curve",
-    "ssl_password_file",
-    "ssl_protocols",
-    "try_files",
-    "types",
-    "underscores_in_headers",
-    "upstream",
-    "charset_map",
-    "override_charset",
-    "source_charset",
-    "slice",
-];
+const TRANSLATED: &str = "
+access_log add_header add_header_inherit alias allow auth_basic auth_basic_user_file auth_request autoindex autoindex_exact_size
+autoindex_format autoindex_localtime brotli charset client_max_body_size default_type deny error_page expires fastcgi_cache
+fastcgi_pass scgi_pass memcached_pass uwsgi_pass geo grpc_pass grpc_read_timeout grpc_set_header gzip gzip_types health_check if
+index internal keepalive_timeout limit_conn limit_conn_zone limit_except limit_rate limit_rate_after limit_req limit_req_zone
+listen location log_format map proxy_cache proxy_cache_key proxy_cache_path proxy_cache_valid proxy_bind proxy_connect_timeout
+proxy_cookie_domain proxy_cookie_flags proxy_cookie_path proxy_pass proxy_read_timeout proxy_redirect proxy_set_header
+real_ip_header return rewrite root satisfy server server_name set set_real_ip_from ssl_certificate ssl_certificate_key
+ssl_ecdh_curve ssl_password_file ssl_protocols try_files types underscores_in_headers upstream charset_map override_charset
+source_charset slice
+";
 
 /// Times that both know under different names.
 const TIMES: &[(&str, &str)] = &[
@@ -2275,14 +2010,13 @@ impl Translator<'_> {
 
     /// Standard types are known. Only what is new or different is worth a line.
     fn types(&mut self, line: &Line, out: &mut Vec<Line>) {
-        let known = types::known();
         let block = line.block.as_deref().unwrap_or_default();
         if block.is_empty() {
             return out.push(make(line, "type", vec![word(&line.words[0], "none")]));
         }
         for line in block {
             let is_same = |end: &Word| {
-                let usual = known.get(&end.text.to_lowercase());
+                let usual = types::known(&end.text.to_lowercase());
                 usual.is_some_and(|usual| usual == line.name() || block.len() > 40)
             };
             let new: Vec<_> = line.words.iter().skip(1).filter(|end| !is_same(end)).cloned().collect();
@@ -3087,8 +2821,8 @@ fn is_done_with(name: &str) -> bool {
 
 /// What a variable that everybody knows is called here.
 fn own_name(name: &str) -> Option<String> {
-    if let Some((_, own)) = VARIABLES.iter().find(|(known, _)| *known == name) {
-        return Some((*own).to_owned());
+    if let Some(own) = behind(VARIABLES, name) {
+        return Some(own.to_owned());
     }
     let starts = [("http_", "header."), ("sent_http_", "answer."), ("upstream_http_", "app.header.")];
     for (start, own) in starts {
@@ -3187,7 +2921,7 @@ fn is_only_a_way_to_https(lines: &[Line], names: &[Word]) -> bool {
             }
             name => {
                 let has_no_part = ["listen", "server_name", "root", "access_log", "include", "index", "charset", "client_max_body_size"];
-                has_no_part.contains(&name) || NOT_NEEDED.contains(&name)
+                has_no_part.contains(&name) || is_in(NOT_NEEDED, name)
             }
         }
     });
@@ -3225,7 +2959,7 @@ fn is_needed(line: &Line, is_renewed: bool) -> bool {
         "try_files" => line.words.last().is_some_and(|last| last.text.starts_with('=')),
         // Nobody is to see the folder itself.
         "return" => matches!(&line.words[1..], [status] if status.text.starts_with('4')),
-        name => of_a_folder.contains(&name) || of_everybody.contains(&name) || NOT_NEEDED.contains(&name),
+        name => of_a_folder.contains(&name) || of_everybody.contains(&name) || is_in(NOT_NEEDED, name),
     });
     !is_renewed || !is_only_a_folder
 }

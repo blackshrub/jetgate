@@ -1,4 +1,5 @@
 //! Reads the configuration of HAProxy, and says the same in our language.
+use crate::texts::is_in;
 use crate::{
     behind, load,
     nginx::Translated,
@@ -26,10 +27,6 @@ pub const MAIN: &str = "haproxy.cfg";
 /// The words that begin a part of the file.
 const PARTS: &str = " global defaults frontend backend listen acme cache crt-store fcgi-app http-errors log-forward log-profile \
                      mailers peers program resolvers ring traces userlist ";
-
-fn is_in(list: &str, name: &str) -> bool {
-    list.split_ascii_whitespace().any(|one| one == name)
-}
 
 /// The first line of such a file begins a part, and there are no braces and semicolons around it.
 pub fn is_haproxy(path: &Path, text: &str) -> bool {

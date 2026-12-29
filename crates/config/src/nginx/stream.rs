@@ -1,80 +1,54 @@
 //! The `stream` block of nginx: connections that are sent on without looking into them. Its servers become sites with `tcp://` and `tls://`.
 use super::sync::is_sync;
-use super::{Level, Listen, Server, TRANSLATED, Translator, access, make, option, share_ports, word};
+use super::{Level, Listen, Server, TRANSLATED, Translator, access, behind, is_in, make, option, share_ports, word};
 use crate::tree::{At, Fix, Line, Problem, Word, nearest};
 
 /// Lines that are read where they hold: in a server, or around all of them.
-const READ: &[&str] = &[
-    "access_log",
-    "allow",
-    "deny",
-    "listen",
-    "proxy_bind",
-    "proxy_connect_timeout",
-    "proxy_pass",
-    "proxy_protocol",
-    "proxy_responses",
-    "proxy_timeout",
-    "server_name",
-    "ssl_certificate",
-    "ssl_certificate_key",
-    "ssl_client_certificate",
-    "ssl_crl",
-    "ssl_ecdh_curve",
-    "ssl_preread",
-    "ssl_protocols",
-    "ssl_reject_handshake",
-    "ssl_trusted_certificate",
-    "ssl_verify_client",
-];
+const READ: &str = "
+access_log allow deny listen proxy_bind proxy_connect_timeout proxy_pass proxy_protocol proxy_responses proxy_timeout server_name
+ssl_certificate ssl_certificate_key ssl_client_certificate ssl_crl ssl_ecdh_curve ssl_preread ssl_protocols ssl_reject_handshake
+ssl_trusted_certificate ssl_verify_client
+";
 
 /// Lines that jetgate can do without here, and why.
-const NOT_NEEDED: &[(&[&str], &str)] = &[
-    (&["log_format"], "a log of connections has lines of its own form"),
-    (&["preread_buffer_size", "preread_timeout"], "the greeting of TLS has a limit for its size and its time here"),
-    (&["proxy_next_upstream", "proxy_next_upstream_timeout", "proxy_next_upstream_tries"], "a group tries its other addresses by itself"),
-    (&["proxy_requests"], "a visitor keeps one way to the application until that is over"),
-    (&["ssl_handshake_timeout"], "opening TLS has a time limit of its own here"),
-];
+const NOT_NEEDED: &str = "
+log_format a log of connections has lines of its own form
+preread_buffer_size the greeting of TLS has a limit for its size and its time here
+preread_timeout the greeting of TLS has a limit for its size and its time here
+proxy_next_upstream a group tries its other addresses by itself
+proxy_next_upstream_timeout a group tries its other addresses by itself
+proxy_next_upstream_tries a group tries its other addresses by itself
+proxy_requests a visitor keeps one way to the application until that is over
+ssl_handshake_timeout opening TLS has a time limit of its own here
+";
 
 /// Lines that jetgate has nothing for yet, and what that means.
-const MISSING: &[(&[&str], &str)] = &[
-    (&["geo", "split_clients"], "only the name in the greeting of TLS can choose where a connection goes"),
-    (&["set"], "connections have no variables"),
-    (&["return"], "it sends connections on, and cannot answer them by itself"),
-    (&["pass"], "connections go on to an address, with \"proxy_pass\""),
-    (
-        &["proxy_ssl"],
-        "what goes on to the application cannot be encrypted. Without \"ssl\" behind \"listen\", the TLS of the visitor reaches it",
-    ),
-    (&["limit_conn", "limit_conn_zone"], "the connections of one visitor cannot be limited"),
-    (&["proxy_download_rate", "proxy_upload_rate"], "the speed of a connection cannot be limited"),
-    (&["proxy_half_close", "proxy_session_drop"], "how a connection ends cannot be chosen"),
-    (&["set_real_ip_from"], "nobody can say whom to believe about the visitor"),
-    (&["ssl_alpn"], "the protocols that TLS offers cannot be named"),
-    (&["health_check", "match"], "checks are not read from this block. In jetgate's own language, \"check\" stands in the group"),
-    (&["mqtt_preread", "rdp_preread"], "a name is only looked for in the greeting of TLS"),
-];
+const MISSING: &str = r#"
+geo only the name in the greeting of TLS can choose where a connection goes
+split_clients only the name in the greeting of TLS can choose where a connection goes
+set connections have no variables
+return it sends connections on, and cannot answer them by itself
+pass connections go on to an address, with "proxy_pass"
+proxy_ssl what goes on to the application cannot be encrypted. Without "ssl" behind "listen", the TLS of the visitor reaches it
+limit_conn the connections of one visitor cannot be limited
+limit_conn_zone the connections of one visitor cannot be limited
+proxy_download_rate the speed of a connection cannot be limited
+proxy_upload_rate the speed of a connection cannot be limited
+proxy_half_close how a connection ends cannot be chosen
+proxy_session_drop how a connection ends cannot be chosen
+set_real_ip_from nobody can say whom to believe about the visitor
+ssl_alpn the protocols that TLS offers cannot be named
+health_check checks are not read from this block. In jetgate's own language, "check" stands in the group
+match checks are not read from this block. In jetgate's own language, "check" stands in the group
+mqtt_preread a name is only looked for in the greeting of TLS
+rdp_preread a name is only looked for in the greeting of TLS
+"#;
 
 /// What may stand behind the port. All but the first three are about the socket, and jetgate decides that by itself.
-const LISTEN: &[&str] = &[
-    "ssl",
-    "proxy_protocol",
-    "default_server",
-    "accept_filter",
-    "backlog",
-    "bind",
-    "deferred",
-    "fastopen",
-    "ipv6only",
-    "multipath",
-    "rcvbuf",
-    "reuseport",
-    "udp",
-    "setfib",
-    "sndbuf",
-    "so_keepalive",
-];
+const LISTEN: &str = "
+ssl proxy_protocol default_server accept_filter backlog bind deferred fastopen ipv6only multipath rcvbuf reuseport udp setfib
+sndbuf so_keepalive
+";
 
 /// How the name in the greeting of TLS chooses an address.
 const BY_NAME: &str = "Write each name with its address, such as map $ssl_preread_server_name $to { a.example.com 10.0.0.5:443; }, and in the server \
@@ -210,11 +184,10 @@ impl Translator<'_> {
     /// A line that has no translation. What guards something, or decides where connections go, is a mistake.
     fn stream_line(&mut self, line: &Line) {
         let name = line.name();
-        let find = |table: &[(&[&str], &'static str)]| table.iter().find(|(names, _)| names.contains(&name)).map(|(_, why)| *why);
-        if READ.contains(&name) {
-        } else if let Some(why) = find(NOT_NEEDED) {
+        if is_in(READ, name) {
+        } else if let Some(why) = behind(NOT_NEEDED, name) {
             self.note(line.at(), format!("\"{name}\" is not needed: {why}"));
-        } else if let Some(why) = find(MISSING) {
+        } else if let Some(why) = behind(MISSING, name) {
             if line.words.get(1).is_some_and(|word| word.text == "off") {
                 self.note(line.at(), format!("\"{name} off\" is not needed, because jetgate never does that"));
             } else {
@@ -224,7 +197,7 @@ impl Translator<'_> {
             self.note(line.at(), format!("\"{name}\" is not needed: jetgate decides itself how the servers of a cluster reach each other"));
         } else if name.starts_with("proxy_ssl_") {
             self.note(line.at(), format!("\"{name}\" is not needed without \"proxy_ssl on\""));
-        } else if TRANSLATED.contains(&name) {
+        } else if is_in(TRANSLATED, name) {
             let fix = Fix::Do("Take it out, or move it into \"http\".".to_owned());
             self.wrong(line.at(), format!("\"{name}\" is a line for websites, and nginx has none in \"stream\""), fix);
         } else {
@@ -271,8 +244,8 @@ impl Translator<'_> {
                     let fix = format!("Take \"{name}\" out. Or take \"udp\" out, if this port is for TCP.");
                     self.wrong(flag.at, format!("nginx does not take \"{name}\" together with \"udp\""), Fix::Do(fix));
                 }
-                if !LISTEN.contains(&name) {
-                    let near = nearest(name, LISTEN.iter().copied()).unwrap_or_default();
+                if !is_in(LISTEN, name) {
+                    let near = nearest(name, LISTEN.split_ascii_whitespace()).unwrap_or_default();
                     self.wrong(flag.at, format!("nginx has nothing like \"{}\" for a port", flag.text), Fix::Here(near.to_owned()));
                 }
             }

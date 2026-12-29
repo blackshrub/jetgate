@@ -86,8 +86,9 @@ mod tests {
     /// Both crates have a list of them.
     #[test]
     fn every_value_of_a_place_has_its_fact() {
-        for (name, value, _) in config::value::VALUES {
-            assert_eq!(value.is_place(), super::fact(value).is_some(), "{name}");
+        for (name, _) in config::value::all() {
+            let value = config::value::Value::named(name).unwrap();
+            assert_eq!(value.is_place(), super::fact(&value).is_some(), "{name}");
         }
     }
 }

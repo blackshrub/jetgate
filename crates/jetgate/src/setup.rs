@@ -280,7 +280,7 @@ impl Lines {
         for line in &settings.headers {
             match &line.change {
                 Change::Add(text) => _ = text.as_fixed().map(|value| ready.dropped.add_same(&line.name, value, line.always)),
-                Change::Set(_) | Change::Remove => ready.dropped.add(&line.name, line.always),
+                Change::Set(_) | Change::Remove => ready.dropped.add(line.name.clone(), line.always),
             }
             if let Change::Set(text) | Change::Add(text) = &line.change {
                 match text.as_fixed() {
@@ -292,16 +292,16 @@ impl Lines {
             }
         }
         if settings.expires.is_some() {
-            ["expires", "cache-control"].iter().for_each(|name| ready.dropped.add(name, false));
+            ["expires", "cache-control"].into_iter().for_each(|name| ready.dropped.add(name, false));
         }
-        settings.hidden.iter().for_each(|name| ready.dropped.add(name, true));
+        settings.hidden.iter().for_each(|name| ready.dropped.add(name.clone(), true));
         // What an application says about its own ports would lead visitors past this server.
         if site.tls.http3 {
             ready.dropped.add("alt-svc", true);
         }
         ready.dropped_if_known = ready.dropped.clone();
         ["content-length", "content-type", "content-encoding", "accept-ranges"]
-            .iter()
+            .into_iter()
             .for_each(|name| ready.dropped_if_known.add(name, true));
         let is_vary = |name: &str| name.eq_ignore_ascii_case("vary");
         let is_hidden = settings.hidden.iter().any(|name| is_vary(name));
@@ -314,10 +314,12 @@ impl Lines {
         let tells: Vec<bool> = tells.map(|line| line.always).collect();
         ready.tells_vary = [is_hidden || tells.contains(&true), is_hidden || !tells.is_empty()];
         ready.dropped_if_smaller = ready.dropped.clone();
-        ["content-length", "content-encoding", "accept-ranges", "etag"].iter().for_each(|name| ready.dropped_if_smaller.add(name, true));
+        ["content-length", "content-encoding", "accept-ranges", "etag"]
+            .into_iter()
+            .for_each(|name| ready.dropped_if_smaller.add(name, true));
         ready.dropped_if_changed = ready.dropped_if_smaller.clone();
         ["last-modified", "digest", "repr-digest", "content-md5", "content-digest"]
-            .iter()
+            .into_iter()
             .for_each(|name| ready.dropped_if_changed.add(name, true));
         for (name, value) in &settings.app_headers {
             let host = Piece::Value(Value::Header("host".to_owned()));

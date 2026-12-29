@@ -38,8 +38,29 @@ macro_rules! values {
             Map(usize),
         }
 
+        impl Value {
+            /// The value with this name of its own.
+            pub fn named(name: &str) -> Option<Self> {
+                Some(match name {
+                    $($name => Self::$kind,)*
+                    _ => return None,
+                })
+            }
+
+            fn own_name(&self) -> Option<&'static str> {
+                Some(match self {
+                    $(Self::$kind => $name,)*
+                    _ => return None,
+                })
+            }
+        }
+
+        const VALUES: &str = concat!($($name, " ", $about, "\n",)*);
+
         /// Every value that has a name of its own, and what it is.
-        pub const VALUES: &[(&str, Value, &str)] = &[$(($name, Value::$kind, $about),)*];
+        pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
+            crate::texts::pairs(VALUES)
+        }
     };
 }
 
@@ -177,8 +198,8 @@ pub const NAMED_VALUES: &[(&str, &str)] = &[
 
 /// Finds the value that a name stands for. `known` gives those that the configuration has made itself.
 pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value> {
-    if let Some((_, value, _)) = VALUES.iter().find(|(known, ..)| *known == name) {
-        return Some(value.clone());
+    if let Some(value) = Value::named(name) {
+        return Some(value);
     }
     if let Ok(number) = name.parse() {
         return (number < 10).then_some(Value::Group(number));
@@ -333,7 +354,7 @@ pub fn plain(text: &str) -> String {
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        if let Some((name, ..)) = VALUES.iter().find(|(_, value, _)| value == self) {
+        if let Some(name) = self.own_name() {
             return write!(f, "{{{name}}}");
         }
         match self {
@@ -417,9 +438,9 @@ mod tests {
 
     #[test]
     fn names_are_unique() {
-        for (at, (name, value, _)) in VALUES.iter().enumerate() {
-            assert!(VALUES[..at].iter().all(|(other, ..)| other != name));
-            assert_eq!(value.to_string(), format!("{{{name}}}"));
+        for (at, (name, _)) in all().enumerate() {
+            assert!(all().take(at).all(|(other, _)| other != name));
+            assert_eq!(Value::named(name).unwrap().to_string(), format!("{{{name}}}"));
         }
     }
 }

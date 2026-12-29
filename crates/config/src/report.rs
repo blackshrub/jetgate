@@ -4,7 +4,7 @@ use crate::{
     model::{Answer, App, Area, Config, Dialect, Messages, Site, Speaks, Step, To},
     nginx,
     tree::{self, At, Fix, Line, Problem, Sources},
-    value::{NAMED_VALUES, VALUES},
+    value::{self, NAMED_VALUES},
 };
 use std::{
     collections::BTreeMap,
@@ -659,12 +659,12 @@ fn limit_text(limit: &crate::model::Limit) -> String {
 
 /// Every word of our language with an example, for those who look for one.
 pub fn words(wanted: Option<&str>) -> String {
-    list("words", crate::words::LINES.iter().map(|(name, _, example, about)| (*name, (*example).to_owned(), *about)), wanted)
+    list("words", crate::words::all().map(|(name, example, about)| (name, example.to_owned(), about)), wanted)
 }
 
 /// Every value that can stand in braces, laid out in the same way.
 pub fn values(wanted: Option<&str>) -> String {
-    let all = VALUES.iter().map(|(name, _, about)| (*name, *about)).chain(NAMED_VALUES.iter().copied());
+    let all = value::all().chain(NAMED_VALUES.iter().copied());
     list("values", all.map(|(name, about)| (name, format!("{{{name}}}"), about)), wanted.map(|name| name.trim_matches(['{', '}'])))
 }
 

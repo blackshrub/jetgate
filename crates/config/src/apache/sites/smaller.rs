@@ -61,7 +61,7 @@ fn type_of(ending: &str, places: &[&[Line]]) -> Option<String> {
     let ending = ending.trim_start_matches('.').to_ascii_lowercase();
     let is_for = |line: &&Line| line.words.iter().skip(2).any(|one| one.text.trim_start_matches('.').eq_ignore_ascii_case(&ending));
     let said = places.iter().rev().find_map(|lines| all(lines, "addtype").rev().find(is_for));
-    said.map(|line| line.words[1].text.clone()).or_else(|| types::known().remove(&ending))
+    said.map(|line| line.words[1].text.clone()).or_else(|| types::known(&ending).map(str::to_owned))
 }
 
 fn is_none(line: &Line) -> bool {

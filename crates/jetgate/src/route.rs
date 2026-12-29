@@ -801,7 +801,7 @@ pub fn page<'s>(known: &mut Known<'s>, status: u16) -> Option<Next<'s>> {
 }
 
 /// The type of what is sent, from the end of its name.
-fn kind<'s>(settings: &'s Settings, path: &[u8]) -> Option<&'s String> {
+fn kind<'s>(settings: &'s Settings, path: &[u8]) -> Option<&'s str> {
     let name = path.rsplit(|&c| c == b'/').next()?;
     let end = &name[name.iter().rposition(|&c| c == b'.')? + 1..];
     let end = std::str::from_utf8(end).ok()?;

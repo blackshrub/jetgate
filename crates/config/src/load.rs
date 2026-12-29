@@ -6,7 +6,7 @@ use crate::{
     quick::Quick,
     tree::{At, Fix, Line, Problem, Word, is_alone, nearest, sorted},
     value::{Text, Value},
-    words::{ELSEWHERE, LINES, Place, examples, most},
+    words::{self, ELSEWHERE, Place, examples, most},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -288,7 +288,7 @@ fn whole(line: &Line) -> Line {
     };
     let names = line.words.iter().take_while(|word| is_name(word)).count();
     match line.words.get(names) {
-        Some(next) if names > 0 && (next.text.starts_with('/') || LINES.iter().any(|(name, ..)| *name == next.text)) => {
+        Some(next) if names > 0 && (next.text.starts_with('/') || words::place(&next.text).is_some()) => {
             let inner = Line { words: line.words[names..].to_vec(), block: line.block.clone(), remarks: Vec::new() };
             Line { words: line.words[..names].to_vec(), block: Some(vec![inner]), remarks: line.remarks.clone() }
         }
@@ -365,7 +365,7 @@ impl Loader {
         )];
         loader.sets.push(RuleSet { built_in: true, files: Vec::new(), responses: None, is_logged: false, at: At::default() });
         let mut base = Base::default();
-        base.settings.types = Arc::new(crate::types::known());
+        base.settings.types = Arc::new(crate::types::Types::usual());
         base.settings.index = vec![Text::fixed("index.html")];
         // Settings hold for all sites, wherever they are written.
         let (sites, others): (Vec<_>, Vec<_>) = lines.iter().partition(|line| loader.is_site(line));
@@ -536,7 +536,7 @@ impl Loader {
         let config = Config { groups, ..Config::default() };
         let trial = Loader { trial: true, passes_on: false, known: self.known.clone(), config, ..Loader::default() };
         let line = Line { words: words.to_vec(), block: from.block.clone(), remarks: Vec::new() };
-        let is_top = LINES.iter().any(|(name, place, ..)| *name == line.name() && *place == Place::Top);
+        let is_top = words::place(line.name()) == Some(Place::Top);
         let mut site = Line::new(from.at(), [if self.passes_on { "tls://example.com" } else { "example.com" }]);
         let mut inner = match self.passes_on {
             true if line.name() == "app" => Vec::new(),
@@ -556,9 +556,9 @@ impl Loader {
 
     fn unknown(&mut self, line: &Line, names: impl Iterator<Item = &'static str>) {
         let name = line.name();
-        let elsewhere = ELSEWHERE.iter().find(|(other, _)| *other == name).map(|(_, own)| *own);
+        let elsewhere = crate::texts::behind(ELSEWHERE, name);
         let at = line.at();
-        let is_for_streams = |name: &str| LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Stream);
+        let is_for_streams = |name: &str| words::place(name) == Some(Place::Stream);
         if !self.passes_on && is_for_streams(name) {
             let sites = if name == "answers" { "udp://, which send datagrams on" } else { "tcp:// or tls://, which send connections on" };
             let text = format!("\"{name}\" is only for sites with {sites} as they are");
@@ -583,7 +583,7 @@ impl Loader {
             // Caddy writes the path that a line is for behind its first word.
             let path = words.get(1).filter(|word| CADDY.contains(&name) && word.text.starts_with(['/', '*'])).map(|word| word.text.clone());
             let path = path.inspect(|_| drop(words.remove(1))).filter(|path| path != "*").map_or(String::new(), |path| path + " ");
-            let is_line = LINES.iter().any(|(known, ..)| *known == words[0].text);
+            let is_line = words::place(&words[0].text).is_some();
             let fix = if !is_line {
                 Fix::Do(format!("Write {own}, for example: example.com {{ files /var/www }}"))
             } else if self.trial || self.reads(&words, line) {
@@ -731,7 +731,7 @@ impl Loader {
             Err((offset, name)) => {
                 let shift = offset as u32 + u32::from(word.quoted);
                 let at = At { column: word.at.column + shift, length: name.len() as u32, ..word.at };
-                let known = crate::value::VALUES.iter().map(|(name, ..)| *name).chain(sorted(&self.known));
+                let known = crate::value::all().map(|(name, _)| name).chain(sorted(&self.known));
                 // Two values that are equally near: the one that is used more often stands first in the table.
                 let all =
                     Fix::Do("See all values with: jetgate values\n  A brace that is only a brace is written like this: \\{".to_owned());
@@ -885,7 +885,7 @@ impl Loader {
                 | "cache-store" | "certificates" | "countries",
                 None,
             ) => self.needs(line, None, "more words").unwrap_or_default(),
-            (name, _) if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Site) => {
+            (name, _) if words::place(name) == Some(Place::Site) => {
                 let own = as_written(&line.words, false);
                 let fix = Fix::Line(format!("example.com {{\n    {own}\n    files /var/www\n}}"));
                 self.wrong(line.at(), format!("\"{name}\" says something about one site, so it belongs into its block"), fix);
@@ -904,10 +904,10 @@ impl Loader {
             (name, _) => {
                 let is_answer = self.answer(line, &mut base.settings, None).is_some();
                 let is_told = !is_answer && self.problems.last().is_some_and(|problem| problem.at.line == line.at().line);
-                if is_answer || !is_told && LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Inside) {
+                if is_answer || !is_told && words::place(name) == Some(Place::Inside) {
                     self.needs_site(line, lines, is_answer);
                 } else if !is_told {
-                    self.unknown(line, LINES.iter().map(|(name, ..)| *name));
+                    self.unknown(line, words::names());
                 }
             }
         }
@@ -1446,7 +1446,7 @@ impl Loader {
                         }
                     }
                 }
-                name if LINES.iter().any(|(known, place, ..)| *known == name && *place == Place::Top) => {
+                name if words::place(name) == Some(Place::Top) => {
                     let text = format!("\"{name}\" holds for the whole server, so it does not belong to one site");
                     self.wrong(line.at(), text, Fix::Do("Move this line out of the block, to the beginning of the file.".to_owned()));
                 }
@@ -1976,7 +1976,7 @@ impl Loader {
     fn needs_http(&mut self, line: &Line, title: &Line) {
         let (name, at, head) = (line.name(), line.at(), title.name());
         let (scheme, bare) = head.split_once("://").unwrap_or(("tcp", head));
-        let place = LINES.iter().find(|(known, ..)| *known == name).map(|(_, place, ..)| *place);
+        let place = words::place(name);
         let is_path = name.starts_with(['/', '~', '@', '*', '=', '^']);
         if place == Some(Place::Top) {
             let text = format!("\"{name}\" holds for the whole server, so it does not belong to one site");
@@ -2385,7 +2385,7 @@ impl Loader {
                     (_, found) => Some(found),
                 };
             } else if self.problems.len() == problems {
-                self.unknown(line, LINES.iter().filter(|(_, place, ..)| *place != Place::Top).map(|(name, ..)| *name));
+                self.unknown(line, words::names().filter(|name| words::place(name) != Some(Place::Top)));
             }
         }
         if let Some(around) = access {
@@ -3759,7 +3759,7 @@ impl Loader {
                 Some(uses) => cache.uses = uses,
                 None => self.needs(line, first, "a number").unwrap_or_default(),
             },
-            _ => self.unknown(line, LINES.iter().map(|(name, ..)| *name)),
+            _ => self.unknown(line, words::names()),
         }
     }
 
@@ -4830,8 +4830,9 @@ mod tests {
         // These take a text with spaces, or as many words as people like.
         let free = "countries index type header set hide app-header rules respond user login cache-key cache-private cache-skip cache-leave-out cache-ignore";
         let mut accepted = Vec::new();
-        for (text, place) in
-            LINES.iter().filter(|(name, ..)| *name != "include").flat_map(|(_, place, text, _)| text.lines().map(move |l| (l, *place)))
+        for (text, place) in words::all()
+            .filter(|(name, ..)| *name != "include")
+            .flat_map(|(name, text, _)| text.lines().map(move |l| (l, words::place(name).unwrap())))
         {
             let mut sources = crate::tree::Sources::default();
             let whole = match place {
@@ -4907,10 +4908,9 @@ mod tests {
 
     #[test]
     fn every_example_is_right() {
-        let lines: Vec<(&str, Place)> = LINES
-            .iter()
+        let lines: Vec<(&str, Place)> = words::all()
             .filter(|(name, ..)| *name != "include")
-            .flat_map(|(_, place, text, _)| text.lines().map(|line| (line, *place)))
+            .flat_map(|(name, text, _)| text.lines().map(move |line| (line, words::place(name).unwrap())))
             .collect();
         for (text, place) in lines {
             let mut sources = crate::tree::Sources::default();

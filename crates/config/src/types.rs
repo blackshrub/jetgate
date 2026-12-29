@@ -1,92 +1,123 @@
 //! The types of files by their endings.
 use std::collections::HashMap;
 
-/// Those that files on the web have.
-const TYPES: &str = "
-text/html html htm shtml
-text/css css
-text/javascript js mjs
-text/plain txt text conf log
-text/csv csv
-text/markdown md
-text/vtt vtt
-text/xml xml
-text/calendar ics
-text/vcard vcf
-application/json json map
-application/ld+json jsonld
-application/geo+json geojson
-application/manifest+json webmanifest
-application/rss+xml rss
-application/atom+xml atom
-application/xhtml+xml xhtml
-application/wasm wasm
-application/pdf pdf
-application/rtf rtf
-application/zip zip
-application/gzip gz tgz
-application/x-7z-compressed 7z
-application/vnd.rar rar
-application/x-tar tar
-application/x-bzip2 bz2
-application/zstd zst
-application/java-archive jar war ear
-application/x-debian-package deb
-application/x-redhat-package-manager rpm
-application/vnd.android.package-archive apk
-application/x-apple-diskimage dmg
-application/octet-stream bin exe dll iso img msi
-application/postscript ps eps ai
-application/epub+zip epub
-application/msword doc
-application/vnd.ms-excel xls
-application/vnd.ms-powerpoint ppt
-application/vnd.openxmlformats-officedocument.wordprocessingml.document docx
-application/vnd.openxmlformats-officedocument.spreadsheetml.sheet xlsx
-application/vnd.openxmlformats-officedocument.presentationml.presentation pptx
-application/vnd.apple.mpegurl m3u8
-application/x-x509-ca-cert der pem crt
-image/avif avif
-image/bmp bmp
-image/gif gif
-image/heic heic
-image/jpeg jpg jpeg
-image/jxl jxl
-image/png png
-image/svg+xml svg svgz
-image/tiff tif tiff
-image/webp webp
-image/x-icon ico
-font/otf otf
-font/ttf ttf
-font/woff woff
-font/woff2 woff2
-font/collection ttc
-application/vnd.ms-fontobject eot
-audio/aac aac
-audio/flac flac
-audio/midi mid midi
-audio/mpeg mp3
-audio/mp4 m4a
-audio/ogg ogg oga
-audio/opus opus
-audio/wav wav
-audio/webm weba
-video/mp2t ts
-video/mp4 mp4 m4v
-video/mpeg mpg mpeg
-video/ogg ogv
-video/quicktime mov
-video/webm webm
-video/x-matroska mkv
-video/x-msvideo avi
-video/3gpp 3gp
-";
+macro_rules! types {
+    ($($kind:literal $($end:literal)+,)*) => {
+        /// The type of files with this ending. A table would cost memory in every server, and would be slower to ask.
+        pub fn known(end: &str) -> Option<&'static str> {
+            Some(match end.as_bytes() {
+                $($($end)|+ => $kind,)*
+                _ => return None,
+            })
+        }
+    };
+}
 
-/// The type of each ending.
-pub fn known() -> HashMap<String, String> {
-    let lines = TYPES.lines().filter_map(|line| line.split_once(' '));
-    lines.flat_map(|(kind, ends)| ends.split(' ').map(|end| (end.to_owned(), kind.to_owned()))).collect()
+types! {
+    "text/html" b"html" b"htm" b"shtml",
+    "text/css" b"css",
+    "text/javascript" b"js" b"mjs",
+    "text/plain" b"txt" b"text" b"conf" b"log",
+    "text/csv" b"csv",
+    "text/markdown" b"md",
+    "text/vtt" b"vtt",
+    "text/xml" b"xml",
+    "text/calendar" b"ics",
+    "text/vcard" b"vcf",
+    "application/json" b"json" b"map",
+    "application/ld+json" b"jsonld",
+    "application/geo+json" b"geojson",
+    "application/manifest+json" b"webmanifest",
+    "application/rss+xml" b"rss",
+    "application/atom+xml" b"atom",
+    "application/xhtml+xml" b"xhtml",
+    "application/wasm" b"wasm",
+    "application/pdf" b"pdf",
+    "application/rtf" b"rtf",
+    "application/zip" b"zip",
+    "application/gzip" b"gz" b"tgz",
+    "application/x-7z-compressed" b"7z",
+    "application/vnd.rar" b"rar",
+    "application/x-tar" b"tar",
+    "application/x-bzip2" b"bz2",
+    "application/zstd" b"zst",
+    "application/java-archive" b"jar" b"war" b"ear",
+    "application/x-debian-package" b"deb",
+    "application/x-redhat-package-manager" b"rpm",
+    "application/vnd.android.package-archive" b"apk",
+    "application/x-apple-diskimage" b"dmg",
+    "application/octet-stream" b"bin" b"exe" b"dll" b"iso" b"img" b"msi",
+    "application/postscript" b"ps" b"eps" b"ai",
+    "application/epub+zip" b"epub",
+    "application/msword" b"doc",
+    "application/vnd.ms-excel" b"xls",
+    "application/vnd.ms-powerpoint" b"ppt",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document" b"docx",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" b"xlsx",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation" b"pptx",
+    "application/vnd.apple.mpegurl" b"m3u8",
+    "application/x-x509-ca-cert" b"der" b"pem" b"crt",
+    "image/avif" b"avif",
+    "image/bmp" b"bmp",
+    "image/gif" b"gif",
+    "image/heic" b"heic",
+    "image/jpeg" b"jpg" b"jpeg",
+    "image/jxl" b"jxl",
+    "image/png" b"png",
+    "image/svg+xml" b"svg" b"svgz",
+    "image/tiff" b"tif" b"tiff",
+    "image/webp" b"webp",
+    "image/x-icon" b"ico",
+    "font/otf" b"otf",
+    "font/ttf" b"ttf",
+    "font/woff" b"woff",
+    "font/woff2" b"woff2",
+    "font/collection" b"ttc",
+    "application/vnd.ms-fontobject" b"eot",
+    "audio/aac" b"aac",
+    "audio/flac" b"flac",
+    "audio/midi" b"mid" b"midi",
+    "audio/mpeg" b"mp3",
+    "audio/mp4" b"m4a",
+    "audio/ogg" b"ogg" b"oga",
+    "audio/opus" b"opus",
+    "audio/wav" b"wav",
+    "audio/webm" b"weba",
+    "video/mp2t" b"ts",
+    "video/mp4" b"mp4" b"m4v",
+    "video/mpeg" b"mpg" b"mpeg",
+    "video/ogg" b"ogv",
+    "video/quicktime" b"mov",
+    "video/webm" b"webm",
+    "video/x-matroska" b"mkv",
+    "video/x-msvideo" b"avi",
+    "video/3gpp" b"3gp",
+}
+
+/// The types of a block: ours, if they count there, and those that the configuration adds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Types {
+    has_usual: bool,
+    own: HashMap<String, String>,
+}
+
+impl Types {
+    /// Those that files on the web have.
+    pub fn usual() -> Self {
+        Self { has_usual: true, own: HashMap::new() }
+    }
+
+    pub fn get(&self, end: &str) -> Option<&str> {
+        self.own.get(end).map(String::as_str).or_else(|| if self.has_usual { known(end) } else { None })
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn extend(&mut self, more: impl Iterator<Item = (String, String)>) {
+        self.own.extend(more);
+    }
 }
 
 /// Types whose name does not say that they are texts, or that shrink like texts.

@@ -1,5 +1,6 @@
 //! Says in our language what the sites of Apache say.
 use super::{Line, Problem, RULES, Sources, Translated, Word, htaccess};
+use crate::texts::is_in;
 use crate::{
     load::is_public,
     nginx::{is_fetched, make, word},
@@ -79,10 +80,6 @@ pub(super) const DONE: &str = " rewriteengine rewritebase rewritecond rewriterul
 
 /// What is about the messages of the server itself.
 const MESSAGES: &str = " errorlog errorlogformat loglevel ";
-
-fn is_in(list: &str, name: &str) -> bool {
-    list.split_ascii_whitespace().any(|word| word == name)
-}
 
 /// A site of Apache, with the addresses it answers at.
 struct Host<'a> {

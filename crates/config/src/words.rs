@@ -17,8 +17,31 @@ pub enum Place {
 
 use Place::{Anywhere, Inside, Site, Stream, Top};
 
-/// The name of a line, where it may stand, an example, and what it does.
-pub const LINES: &[(&str, Place, &str, &str)] = &[
+macro_rules! lines {
+    ($(($name:literal, $place:ident, $example:literal, $about:literal $(,)?),)*) => {
+        /// Where a line with this name may stand, if there is one.
+        pub fn place(name: &str) -> Option<Place> {
+            Some(match name {
+                $($name => $place,)*
+                _ => return None,
+            })
+        }
+
+        /// Lines that are right, the usual one first.
+        pub fn examples(name: &str) -> &'static str {
+            match name {
+                $($name => $example,)*
+                _ => "",
+            }
+        }
+
+        /// All of it in one text, which costs no memory in a running server.
+        const LINES: &str = concat!($($name, "\0", $example, "\0", $about, "\0",)*);
+    };
+}
+
+// The name of a line, where it may stand, an example, and what it does.
+lines! {
     // Who answers.
     ("files", Inside, "files /var/www", "Answers with the files of a folder."),
     ("file", Inside, "file /var/www/{1}.png", "Answers with one file."),
@@ -435,11 +458,17 @@ pub const LINES: &[(&str, Place, &str, &str)] = &[
         "Files that say where an address is, in the format .mmdb. They fill {client.country}, {client.city}, {client.network-owner} and the \
          other values of this kind. A new file counts within a minute.",
     ),
-];
+}
 
-/// Lines that are right, the usual one first.
-pub fn examples(name: &str) -> &'static str {
-    LINES.iter().find(|(known, ..)| *known == name).map_or("", |(_, _, example, _)| example)
+/// The name of every line, its examples, and what it does.
+pub fn all() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    let mut parts = LINES.split_terminator('\0');
+    std::iter::from_fn(move || Some((parts.next()?, parts.next()?, parts.next()?)))
+}
+
+/// The names of all lines.
+pub fn names() -> impl Iterator<Item = &'static str> {
+    all().map(|(name, ..)| name)
 }
 
 /// How many words may follow this one at most.
@@ -474,63 +503,63 @@ pub fn most(name: &str, first: &str) -> usize {
 }
 
 /// What people write who come from another server, and what it is here.
-pub const ELSEWHERE: &[(&str, &str)] = &[
-    ("root", "files"),
-    ("alias", "files"),
-    ("proxy_pass", "app"),
-    ("grpc_pass", "app"),
-    ("reverse_proxy", "app"),
-    ("proxy", "app"),
-    ("backend", "app"),
-    ("upstream", "group"),
-    ("server_name", "the names before the block"),
-    ("server", "the names before the block"),
-    ("location", "the path before the block"),
-    ("return", "redirect or respond"),
-    ("add_header", "header"),
-    ("proxy_set_header", "app-header"),
-    ("grpc_set_header", "app-header"),
-    ("proxy_cookie_domain", "app-cookie domain"),
-    ("proxy_cookie_flags", "app-cookie flags"),
-    ("proxy_cookie_path", "app-cookie path"),
-    ("header_up", "app-header"),
-    ("client_max_body_size", "upload"),
-    ("proxy_buffering", "buffer"),
-    ("proxy_request_buffering", "buffer"),
-    ("request_buffers", "buffer"),
-    ("response_buffers", "buffer"),
-    ("proxy_temp_path", "temporary-files"),
-    ("limit_req", "limit"),
-    ("limit_conn", "limit"),
-    ("auth_basic", "login"),
-    ("basic_auth", "login"),
-    ("basicauth", "login"),
-    ("auth_request", "ask"),
-    ("auth_jwt", "token"),
-    ("jwt", "token"),
-    ("secure_link", "signed"),
-    ("disable_symlinks", "links"),
-    ("ssi", "includes"),
-    ("dav_methods", "webdav"),
-    ("dav", "webdav"),
-    ("sub_filter", "replace"),
-    ("forward_auth", "ask"),
-    ("mirror", "copy"),
-    ("try_files", "try"),
-    ("error_page", "errors"),
-    ("autoindex", "list"),
-    ("file_server", "files"),
-    ("php_fastcgi", "php"),
-    ("fastcgi_pass", "php or fastcgi"),
-    ("gzip", "compress"),
-    ("encode", "compress"),
-    ("brotli", "compress"),
-    ("ssl_certificate", "certificate"),
-    ("access_log", "log"),
-    ("proxy_cache", "cache"),
-    ("redir", "redirect"),
-    ("rewrite_rule", "rewrite"),
-];
+pub const ELSEWHERE: &str = "
+root files
+alias files
+proxy_pass app
+grpc_pass app
+reverse_proxy app
+proxy app
+backend app
+upstream group
+server_name the names before the block
+server the names before the block
+location the path before the block
+return redirect or respond
+add_header header
+proxy_set_header app-header
+grpc_set_header app-header
+proxy_cookie_domain app-cookie domain
+proxy_cookie_flags app-cookie flags
+proxy_cookie_path app-cookie path
+header_up app-header
+client_max_body_size upload
+proxy_buffering buffer
+proxy_request_buffering buffer
+request_buffers buffer
+response_buffers buffer
+proxy_temp_path temporary-files
+limit_req limit
+limit_conn limit
+auth_basic login
+basic_auth login
+basicauth login
+auth_request ask
+auth_jwt token
+jwt token
+secure_link signed
+disable_symlinks links
+ssi includes
+dav_methods webdav
+dav webdav
+sub_filter replace
+forward_auth ask
+mirror copy
+try_files try
+error_page errors
+autoindex list
+file_server files
+php_fastcgi php
+fastcgi_pass php or fastcgi
+gzip compress
+encode compress
+brotli compress
+ssl_certificate certificate
+access_log log
+proxy_cache cache
+redir redirect
+rewrite_rule rewrite
+";
 
 #[cfg(test)]
 mod tests {
@@ -538,8 +567,8 @@ mod tests {
 
     #[test]
     fn every_line_is_there_once_and_begins_its_example() {
-        for (at, (name, _, example, about)) in LINES.iter().enumerate() {
-            assert!(LINES[..at].iter().all(|(other, ..)| other != name), "{name}");
+        for (at, (name, example, about)) in all().enumerate() {
+            assert!(names().take(at).all(|other| other != name) && place(name).is_some() && examples(name) == example, "{name}");
             assert!(example.lines().all(|line| line.split(' ').next() == Some(name)) && about.ends_with('.'), "{name}");
         }
     }
@@ -558,7 +587,8 @@ mod tests {
     #[test]
     fn every_line_may_stand_where_its_place_says() {
         let mut wrong = Vec::new();
-        for (name, place, examples, _) in LINES {
+        for (name, examples, _) in all() {
+            let place = place(name).unwrap();
             for example in examples.lines() {
                 let told = told(&format!("{example}\nexample.com {{\n    files /var/www\n}}\n"));
                 let is_refused = told.contains("nobody knows which site") || told.contains("says something about one site");
@@ -582,8 +612,8 @@ mod tests {
         };
         let placed = |places: &[Place]| {
             // "match" is for configurations that come from nginx, so another page has it.
-            let lines = LINES.iter().filter(|(name, place, ..)| places.contains(place) && *name != "match");
-            let mut names: Vec<&str> = lines.map(|(name, ..)| *name).collect();
+            let lines = super::names().filter(|name| places.contains(&place(name).unwrap()) && *name != "match");
+            let mut names: Vec<&str> = lines.collect();
             names.sort_unstable();
             names
         };

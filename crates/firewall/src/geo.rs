@@ -108,7 +108,8 @@ fn city(bytes: &[u8], nodes: usize, six: bool, metro: bool, ip: IpAddr) -> Optio
     let mut record = bytes.get(nodes * 6 + 1 + offset..)?;
     let (&id, data) = record.split_first()?;
     record = data;
-    let mut country = COUNTRIES[usize::from(id)].splitn(4, ' ');
+    let [start, end] = [0, 1].map(|more| usize::from(STARTS[usize::from(id) + more]));
+    let mut country = COUNTRIES[start..end - 1].splitn(4, ' ');
     let code = country.next()?;
     let mut out = vec![
         ("COUNTRY_CODE", code.to_owned()),
@@ -227,264 +228,277 @@ fn region(country: &str, code: &str) -> Option<&'static str> {
 }
 
 /// ISO 3166-1 codes and names in GeoIP City country-number order, including its special network codes.
-const COUNTRIES: [&str; 256] = [
-    "-- -- -- N/A",
-    "AP AP AS Asia/Pacific Region",
-    "EU EU EU Europe",
-    "AD AND EU Andorra",
-    "AE ARE AS United Arab Emirates",
-    "AF AFG AS Afghanistan",
-    "AG ATG NA Antigua and Barbuda",
-    "AI AIA NA Anguilla",
-    "AL ALB EU Albania",
-    "AM ARM AS Armenia",
-    "CW CUW NA Curaçao",
-    "AO AGO AF Angola",
-    "AQ ATA AN Antarctica",
-    "AR ARG SA Argentina",
-    "AS ASM OC American Samoa",
-    "AT AUT EU Austria",
-    "AU AUS OC Australia",
-    "AW ABW NA Aruba",
-    "AZ AZE AS Azerbaijan",
-    "BA BIH EU Bosnia and Herzegovina",
-    "BB BRB NA Barbados",
-    "BD BGD AS Bangladesh",
-    "BE BEL EU Belgium",
-    "BF BFA AF Burkina Faso",
-    "BG BGR EU Bulgaria",
-    "BH BHR AS Bahrain",
-    "BI BDI AF Burundi",
-    "BJ BEN AF Benin",
-    "BM BMU NA Bermuda",
-    "BN BRN AS Brunei Darussalam",
-    "BO BOL SA Bolivia, Plurinational State of",
-    "BR BRA SA Brazil",
-    "BS BHS NA Bahamas",
-    "BT BTN AS Bhutan",
-    "BV BVT AN Bouvet Island",
-    "BW BWA AF Botswana",
-    "BY BLR EU Belarus",
-    "BZ BLZ NA Belize",
-    "CA CAN NA Canada",
-    "CC CCK AS Cocos (Keeling) Islands",
-    "CD COD AF Congo, The Democratic Republic of the",
-    "CF CAF AF Central African Republic",
-    "CG COG AF Congo",
-    "CH CHE EU Switzerland",
-    "CI CIV AF Côte d'Ivoire",
-    "CK COK OC Cook Islands",
-    "CL CHL SA Chile",
-    "CM CMR AF Cameroon",
-    "CN CHN AS China",
-    "CO COL SA Colombia",
-    "CR CRI NA Costa Rica",
-    "CU CUB NA Cuba",
-    "CV CPV AF Cabo Verde",
-    "CX CXR AS Christmas Island",
-    "CY CYP AS Cyprus",
-    "CZ CZE EU Czechia",
-    "DE DEU EU Germany",
-    "DJ DJI AF Djibouti",
-    "DK DNK EU Denmark",
-    "DM DMA NA Dominica",
-    "DO DOM NA Dominican Republic",
-    "DZ DZA AF Algeria",
-    "EC ECU SA Ecuador",
-    "EE EST EU Estonia",
-    "EG EGY AF Egypt",
-    "EH ESH AF Western Sahara",
-    "ER ERI AF Eritrea",
-    "ES ESP EU Spain",
-    "ET ETH AF Ethiopia",
-    "FI FIN EU Finland",
-    "FJ FJI OC Fiji",
-    "FK FLK SA Falkland Islands (Malvinas)",
-    "FM FSM OC Micronesia, Federated States of",
-    "FO FRO EU Faroe Islands",
-    "FR FRA EU France",
-    "SX SXM NA Sint Maarten (Dutch part)",
-    "GA GAB AF Gabon",
-    "GB GBR EU United Kingdom",
-    "GD GRD NA Grenada",
-    "GE GEO AS Georgia",
-    "GF GUF SA French Guiana",
-    "GH GHA AF Ghana",
-    "GI GIB EU Gibraltar",
-    "GL GRL NA Greenland",
-    "GM GMB AF Gambia",
-    "GN GIN AF Guinea",
-    "GP GLP NA Guadeloupe",
-    "GQ GNQ AF Equatorial Guinea",
-    "GR GRC EU Greece",
-    "GS SGS AN South Georgia and the South Sandwich Islands",
-    "GT GTM NA Guatemala",
-    "GU GUM OC Guam",
-    "GW GNB AF Guinea-Bissau",
-    "GY GUY SA Guyana",
-    "HK HKG AS Hong Kong",
-    "HM HMD AN Heard Island and McDonald Islands",
-    "HN HND NA Honduras",
-    "HR HRV EU Croatia",
-    "HT HTI NA Haiti",
-    "HU HUN EU Hungary",
-    "ID IDN AS Indonesia",
-    "IE IRL EU Ireland",
-    "IL ISR AS Israel",
-    "IN IND AS India",
-    "IO IOT AS British Indian Ocean Territory",
-    "IQ IRQ AS Iraq",
-    "IR IRN AS Iran, Islamic Republic of",
-    "IS ISL EU Iceland",
-    "IT ITA EU Italy",
-    "JM JAM NA Jamaica",
-    "JO JOR AS Jordan",
-    "JP JPN AS Japan",
-    "KE KEN AF Kenya",
-    "KG KGZ AS Kyrgyzstan",
-    "KH KHM AS Cambodia",
-    "KI KIR OC Kiribati",
-    "KM COM AF Comoros",
-    "KN KNA NA Saint Kitts and Nevis",
-    "KP PRK AS Korea, Democratic People's Republic of",
-    "KR KOR AS Korea, Republic of",
-    "KW KWT AS Kuwait",
-    "KY CYM NA Cayman Islands",
-    "KZ KAZ AS Kazakhstan",
-    "LA LAO AS Lao People's Democratic Republic",
-    "LB LBN AS Lebanon",
-    "LC LCA NA Saint Lucia",
-    "LI LIE EU Liechtenstein",
-    "LK LKA AS Sri Lanka",
-    "LR LBR AF Liberia",
-    "LS LSO AF Lesotho",
-    "LT LTU EU Lithuania",
-    "LU LUX EU Luxembourg",
-    "LV LVA EU Latvia",
-    "LY LBY AF Libya",
-    "MA MAR AF Morocco",
-    "MC MCO EU Monaco",
-    "MD MDA EU Moldova, Republic of",
-    "MG MDG AF Madagascar",
-    "MH MHL OC Marshall Islands",
-    "MK MKD EU North Macedonia",
-    "ML MLI AF Mali",
-    "MM MMR AS Myanmar",
-    "MN MNG AS Mongolia",
-    "MO MAC AS Macao",
-    "MP MNP OC Northern Mariana Islands",
-    "MQ MTQ NA Martinique",
-    "MR MRT AF Mauritania",
-    "MS MSR NA Montserrat",
-    "MT MLT EU Malta",
-    "MU MUS AF Mauritius",
-    "MV MDV AS Maldives",
-    "MW MWI AF Malawi",
-    "MX MEX NA Mexico",
-    "MY MYS AS Malaysia",
-    "MZ MOZ AF Mozambique",
-    "NA NAM AF Namibia",
-    "NC NCL OC New Caledonia",
-    "NE NER AF Niger",
-    "NF NFK OC Norfolk Island",
-    "NG NGA AF Nigeria",
-    "NI NIC NA Nicaragua",
-    "NL NLD EU Netherlands",
-    "NO NOR EU Norway",
-    "NP NPL AS Nepal",
-    "NR NRU OC Nauru",
-    "NU NIU OC Niue",
-    "NZ NZL OC New Zealand",
-    "OM OMN AS Oman",
-    "PA PAN NA Panama",
-    "PE PER SA Peru",
-    "PF PYF OC French Polynesia",
-    "PG PNG OC Papua New Guinea",
-    "PH PHL AS Philippines",
-    "PK PAK AS Pakistan",
-    "PL POL EU Poland",
-    "PM SPM NA Saint Pierre and Miquelon",
-    "PN PCN OC Pitcairn",
-    "PR PRI NA Puerto Rico",
-    "PS PSE AS Palestine, State of",
-    "PT PRT EU Portugal",
-    "PW PLW OC Palau",
-    "PY PRY SA Paraguay",
-    "QA QAT AS Qatar",
-    "RE REU AF Réunion",
-    "RO ROU EU Romania",
-    "RU RUS EU Russian Federation",
-    "RW RWA AF Rwanda",
-    "SA SAU AS Saudi Arabia",
-    "SB SLB OC Solomon Islands",
-    "SC SYC AF Seychelles",
-    "SD SDN AF Sudan",
-    "SE SWE EU Sweden",
-    "SG SGP AS Singapore",
-    "SH SHN AF Saint Helena, Ascension and Tristan da Cunha",
-    "SI SVN EU Slovenia",
-    "SJ SJM EU Svalbard and Jan Mayen",
-    "SK SVK EU Slovakia",
-    "SL SLE AF Sierra Leone",
-    "SM SMR EU San Marino",
-    "SN SEN AF Senegal",
-    "SO SOM AF Somalia",
-    "SR SUR SA Suriname",
-    "ST STP AF Sao Tome and Principe",
-    "SV SLV NA El Salvador",
-    "SY SYR AS Syrian Arab Republic",
-    "SZ SWZ AF Eswatini",
-    "TC TCA NA Turks and Caicos Islands",
-    "TD TCD AF Chad",
-    "TF ATF AN French Southern Territories",
-    "TG TGO AF Togo",
-    "TH THA AS Thailand",
-    "TJ TJK AS Tajikistan",
-    "TK TKL OC Tokelau",
-    "TM TKM AS Turkmenistan",
-    "TN TUN AF Tunisia",
-    "TO TON OC Tonga",
-    "TL TLS AS Timor-Leste",
-    "TR TUR EU Türkiye",
-    "TT TTO NA Trinidad and Tobago",
-    "TV TUV OC Tuvalu",
-    "TW TWN AS Taiwan, Province of China",
-    "TZ TZA AF Tanzania, United Republic of",
-    "UA UKR EU Ukraine",
-    "UG UGA AF Uganda",
-    "UM UMI OC United States Minor Outlying Islands",
-    "US USA NA United States",
-    "UY URY SA Uruguay",
-    "UZ UZB AS Uzbekistan",
-    "VA VAT EU Holy See (Vatican City State)",
-    "VC VCT NA Saint Vincent and the Grenadines",
-    "VE VEN SA Venezuela, Bolivarian Republic of",
-    "VG VGB NA Virgin Islands, British",
-    "VI VIR NA Virgin Islands, U.S.",
-    "VN VNM AS Viet Nam",
-    "VU VUT OC Vanuatu",
-    "WF WLF OC Wallis and Futuna",
-    "WS WSM OC Samoa",
-    "YE YEM AS Yemen",
-    "YT MYT AF Mayotte",
-    "RS SRB EU Serbia",
-    "ZA ZAF AF South Africa",
-    "ZM ZMB AF Zambia",
-    "ME MNE EU Montenegro",
-    "ZW ZWE AF Zimbabwe",
-    "A1 A1 -- Anonymous Proxy",
-    "A2 A2 -- Satellite Provider",
-    "O1 O1 -- Other",
-    "AX ALA EU Åland Islands",
-    "GG GGY EU Guernsey",
-    "IM IMN EU Isle of Man",
-    "JE JEY EU Jersey",
-    "BL BLM NA Saint Barthélemy",
-    "MF MAF NA Saint Martin (French part)",
-    "BQ BES NA Bonaire, Sint Eustatius and Saba",
-    "SS SSD AF South Sudan",
-    "O1 O1 -- Other",
-];
+const COUNTRIES: &str = "\
+-- -- -- N/A
+AP AP AS Asia/Pacific Region
+EU EU EU Europe
+AD AND EU Andorra
+AE ARE AS United Arab Emirates
+AF AFG AS Afghanistan
+AG ATG NA Antigua and Barbuda
+AI AIA NA Anguilla
+AL ALB EU Albania
+AM ARM AS Armenia
+CW CUW NA Curaçao
+AO AGO AF Angola
+AQ ATA AN Antarctica
+AR ARG SA Argentina
+AS ASM OC American Samoa
+AT AUT EU Austria
+AU AUS OC Australia
+AW ABW NA Aruba
+AZ AZE AS Azerbaijan
+BA BIH EU Bosnia and Herzegovina
+BB BRB NA Barbados
+BD BGD AS Bangladesh
+BE BEL EU Belgium
+BF BFA AF Burkina Faso
+BG BGR EU Bulgaria
+BH BHR AS Bahrain
+BI BDI AF Burundi
+BJ BEN AF Benin
+BM BMU NA Bermuda
+BN BRN AS Brunei Darussalam
+BO BOL SA Bolivia, Plurinational State of
+BR BRA SA Brazil
+BS BHS NA Bahamas
+BT BTN AS Bhutan
+BV BVT AN Bouvet Island
+BW BWA AF Botswana
+BY BLR EU Belarus
+BZ BLZ NA Belize
+CA CAN NA Canada
+CC CCK AS Cocos (Keeling) Islands
+CD COD AF Congo, The Democratic Republic of the
+CF CAF AF Central African Republic
+CG COG AF Congo
+CH CHE EU Switzerland
+CI CIV AF Côte d'Ivoire
+CK COK OC Cook Islands
+CL CHL SA Chile
+CM CMR AF Cameroon
+CN CHN AS China
+CO COL SA Colombia
+CR CRI NA Costa Rica
+CU CUB NA Cuba
+CV CPV AF Cabo Verde
+CX CXR AS Christmas Island
+CY CYP AS Cyprus
+CZ CZE EU Czechia
+DE DEU EU Germany
+DJ DJI AF Djibouti
+DK DNK EU Denmark
+DM DMA NA Dominica
+DO DOM NA Dominican Republic
+DZ DZA AF Algeria
+EC ECU SA Ecuador
+EE EST EU Estonia
+EG EGY AF Egypt
+EH ESH AF Western Sahara
+ER ERI AF Eritrea
+ES ESP EU Spain
+ET ETH AF Ethiopia
+FI FIN EU Finland
+FJ FJI OC Fiji
+FK FLK SA Falkland Islands (Malvinas)
+FM FSM OC Micronesia, Federated States of
+FO FRO EU Faroe Islands
+FR FRA EU France
+SX SXM NA Sint Maarten (Dutch part)
+GA GAB AF Gabon
+GB GBR EU United Kingdom
+GD GRD NA Grenada
+GE GEO AS Georgia
+GF GUF SA French Guiana
+GH GHA AF Ghana
+GI GIB EU Gibraltar
+GL GRL NA Greenland
+GM GMB AF Gambia
+GN GIN AF Guinea
+GP GLP NA Guadeloupe
+GQ GNQ AF Equatorial Guinea
+GR GRC EU Greece
+GS SGS AN South Georgia and the South Sandwich Islands
+GT GTM NA Guatemala
+GU GUM OC Guam
+GW GNB AF Guinea-Bissau
+GY GUY SA Guyana
+HK HKG AS Hong Kong
+HM HMD AN Heard Island and McDonald Islands
+HN HND NA Honduras
+HR HRV EU Croatia
+HT HTI NA Haiti
+HU HUN EU Hungary
+ID IDN AS Indonesia
+IE IRL EU Ireland
+IL ISR AS Israel
+IN IND AS India
+IO IOT AS British Indian Ocean Territory
+IQ IRQ AS Iraq
+IR IRN AS Iran, Islamic Republic of
+IS ISL EU Iceland
+IT ITA EU Italy
+JM JAM NA Jamaica
+JO JOR AS Jordan
+JP JPN AS Japan
+KE KEN AF Kenya
+KG KGZ AS Kyrgyzstan
+KH KHM AS Cambodia
+KI KIR OC Kiribati
+KM COM AF Comoros
+KN KNA NA Saint Kitts and Nevis
+KP PRK AS Korea, Democratic People's Republic of
+KR KOR AS Korea, Republic of
+KW KWT AS Kuwait
+KY CYM NA Cayman Islands
+KZ KAZ AS Kazakhstan
+LA LAO AS Lao People's Democratic Republic
+LB LBN AS Lebanon
+LC LCA NA Saint Lucia
+LI LIE EU Liechtenstein
+LK LKA AS Sri Lanka
+LR LBR AF Liberia
+LS LSO AF Lesotho
+LT LTU EU Lithuania
+LU LUX EU Luxembourg
+LV LVA EU Latvia
+LY LBY AF Libya
+MA MAR AF Morocco
+MC MCO EU Monaco
+MD MDA EU Moldova, Republic of
+MG MDG AF Madagascar
+MH MHL OC Marshall Islands
+MK MKD EU North Macedonia
+ML MLI AF Mali
+MM MMR AS Myanmar
+MN MNG AS Mongolia
+MO MAC AS Macao
+MP MNP OC Northern Mariana Islands
+MQ MTQ NA Martinique
+MR MRT AF Mauritania
+MS MSR NA Montserrat
+MT MLT EU Malta
+MU MUS AF Mauritius
+MV MDV AS Maldives
+MW MWI AF Malawi
+MX MEX NA Mexico
+MY MYS AS Malaysia
+MZ MOZ AF Mozambique
+NA NAM AF Namibia
+NC NCL OC New Caledonia
+NE NER AF Niger
+NF NFK OC Norfolk Island
+NG NGA AF Nigeria
+NI NIC NA Nicaragua
+NL NLD EU Netherlands
+NO NOR EU Norway
+NP NPL AS Nepal
+NR NRU OC Nauru
+NU NIU OC Niue
+NZ NZL OC New Zealand
+OM OMN AS Oman
+PA PAN NA Panama
+PE PER SA Peru
+PF PYF OC French Polynesia
+PG PNG OC Papua New Guinea
+PH PHL AS Philippines
+PK PAK AS Pakistan
+PL POL EU Poland
+PM SPM NA Saint Pierre and Miquelon
+PN PCN OC Pitcairn
+PR PRI NA Puerto Rico
+PS PSE AS Palestine, State of
+PT PRT EU Portugal
+PW PLW OC Palau
+PY PRY SA Paraguay
+QA QAT AS Qatar
+RE REU AF Réunion
+RO ROU EU Romania
+RU RUS EU Russian Federation
+RW RWA AF Rwanda
+SA SAU AS Saudi Arabia
+SB SLB OC Solomon Islands
+SC SYC AF Seychelles
+SD SDN AF Sudan
+SE SWE EU Sweden
+SG SGP AS Singapore
+SH SHN AF Saint Helena, Ascension and Tristan da Cunha
+SI SVN EU Slovenia
+SJ SJM EU Svalbard and Jan Mayen
+SK SVK EU Slovakia
+SL SLE AF Sierra Leone
+SM SMR EU San Marino
+SN SEN AF Senegal
+SO SOM AF Somalia
+SR SUR SA Suriname
+ST STP AF Sao Tome and Principe
+SV SLV NA El Salvador
+SY SYR AS Syrian Arab Republic
+SZ SWZ AF Eswatini
+TC TCA NA Turks and Caicos Islands
+TD TCD AF Chad
+TF ATF AN French Southern Territories
+TG TGO AF Togo
+TH THA AS Thailand
+TJ TJK AS Tajikistan
+TK TKL OC Tokelau
+TM TKM AS Turkmenistan
+TN TUN AF Tunisia
+TO TON OC Tonga
+TL TLS AS Timor-Leste
+TR TUR EU Türkiye
+TT TTO NA Trinidad and Tobago
+TV TUV OC Tuvalu
+TW TWN AS Taiwan, Province of China
+TZ TZA AF Tanzania, United Republic of
+UA UKR EU Ukraine
+UG UGA AF Uganda
+UM UMI OC United States Minor Outlying Islands
+US USA NA United States
+UY URY SA Uruguay
+UZ UZB AS Uzbekistan
+VA VAT EU Holy See (Vatican City State)
+VC VCT NA Saint Vincent and the Grenadines
+VE VEN SA Venezuela, Bolivarian Republic of
+VG VGB NA Virgin Islands, British
+VI VIR NA Virgin Islands, U.S.
+VN VNM AS Viet Nam
+VU VUT OC Vanuatu
+WF WLF OC Wallis and Futuna
+WS WSM OC Samoa
+YE YEM AS Yemen
+YT MYT AF Mayotte
+RS SRB EU Serbia
+ZA ZAF AF South Africa
+ZM ZMB AF Zambia
+ME MNE EU Montenegro
+ZW ZWE AF Zimbabwe
+A1 A1 -- Anonymous Proxy
+A2 A2 -- Satellite Provider
+O1 O1 -- Other
+AX ALA EU Åland Islands
+GG GGY EU Guernsey
+IM IMN EU Isle of Man
+JE JEY EU Jersey
+BL BLM NA Saint Barthélemy
+MF MAF NA Saint Martin (French part)
+BQ BES NA Bonaire, Sint Eustatius and Saba
+SS SSD AF South Sudan
+O1 O1 -- Other
+";
+
+/// Where each of them begins. References to them would cost memory in every server.
+static STARTS: [u16; 257] = {
+    let (text, mut starts, mut at, mut n) = (COUNTRIES.as_bytes(), [0; 257], 0, 0);
+    while at < text.len() {
+        at += 1;
+        if text[at - 1] == b'\n' {
+            n += 1;
+            starts[n] = at as u16;
+        }
+    }
+    starts
+};
 
 #[cfg(test)]
 mod tests {

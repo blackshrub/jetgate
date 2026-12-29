@@ -1,4 +1,5 @@
 //! HTTP/1.1 head parsing and rewriting. Strict by default: anything ambiguous is refused.
+use std::borrow::Cow;
 use std::{mem::MaybeUninit, slice};
 
 const MAX_HEADERS: usize = 100;
@@ -159,31 +160,31 @@ pub struct Dropped {
 
 #[derive(Debug, Clone)]
 struct DroppedLine {
-    name: Vec<u8>,
+    name: Cow<'static, str>,
     /// Only with this value, because the same line is added here.
-    value: Option<Vec<u8>>,
+    value: Option<Box<[u8]>>,
     from_errors: bool,
 }
 
 impl Dropped {
     /// All lines with this name, or only those of answers that are no error.
-    pub fn add(&mut self, name: &str, from_errors: bool) {
-        self.add_line(name, None, from_errors);
+    pub fn add(&mut self, name: impl Into<Cow<'static, str>>, from_errors: bool) {
+        self.add_line(name.into(), None, from_errors);
     }
 
     /// Only the same line, which nobody needs twice.
     pub fn add_same(&mut self, name: &str, value: &str, from_errors: bool) {
-        self.add_line(name, Some(value.trim_ascii().into()), from_errors);
+        self.add_line(name.to_owned().into(), Some(value.trim_ascii().as_bytes().into()), from_errors);
     }
 
-    fn add_line(&mut self, name: &str, value: Option<Vec<u8>>, from_errors: bool) {
+    fn add_line(&mut self, name: Cow<'static, str>, value: Option<Box<[u8]>>, from_errors: bool) {
         self.marks |= mark(name.as_bytes());
-        self.lines.push(DroppedLine { name: name.into(), value, from_errors });
+        self.lines.push(DroppedLine { name, value, from_errors });
     }
 
     fn all(&self, name: &[u8]) -> impl Iterator<Item = &DroppedLine> {
         let lines = if self.marks & mark(name) == 0 { &[] } else { &self.lines[..] };
-        lines.iter().filter(move |line| line.name.eq_ignore_ascii_case(name))
+        lines.iter().filter(move |line| line.name.as_bytes().eq_ignore_ascii_case(name))
     }
 
     /// Whether good answers never have a line with this name of their own.
@@ -192,7 +193,7 @@ impl Dropped {
     }
 
     pub fn takes(&self, name: &[u8], value: &[u8], is_good: bool) -> bool {
-        self.all(name).any(|line| (is_good || line.from_errors) && line.value.as_ref().is_none_or(|only| only == value))
+        self.all(name).any(|line| (is_good || line.from_errors) && line.value.as_ref().is_none_or(|only| **only == *value))
     }
 }
 
