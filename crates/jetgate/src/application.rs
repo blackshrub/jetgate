@@ -189,7 +189,7 @@ pub struct Member {
     /// Requests of this worker that it is working on. Others may read it.
     busy: Arc<AtomicU32>,
     /// Connections that wait for a request, and since when.
-    idle: RefCell<Vec<(Connected, u64)>>,
+    idle: RefCell<Vec<(Box<Connected>, u64)>>,
     /// The connections of this worker that carry calls with gRPC.
     pub links: RefCell<Vec<Rc<Link>>>,
     keep: usize,
@@ -291,7 +291,7 @@ impl Connected {
 pub struct Seat {
     /// A server in front may send the requests of many visitors over one connection.
     pub visitor: IpAddr,
-    link: RefCell<Option<(Rc<Member>, Connected)>>,
+    link: RefCell<Option<(Rc<Member>, Box<Connected>)>>,
 }
 
 impl Seat {
@@ -307,7 +307,7 @@ impl Seat {
     }
 
     /// The connection, if it leads to this server and is still open.
-    pub fn take(&self, member: &Rc<Member>, contact: &Contact) -> Option<Connected> {
+    pub fn take(&self, member: &Rc<Member>, contact: &Contact) -> Option<Box<Connected>> {
         let (_, link) = self.link.borrow_mut().take_if(|(own, link)| Rc::ptr_eq(own, member) && member.fits(link, contact))?;
         (!link.is_disturbed()).then_some(link)
     }
@@ -510,7 +510,7 @@ impl Member {
 
     /// A connection that is still open, and that has carried requests before. One that is encrypted belongs to its name and its kind of
     /// check.
-    pub fn used(&self, contact: &Contact) -> Option<Connected> {
+    pub fn used(&self, contact: &Contact) -> Option<Box<Connected>> {
         // A new one shows first whether the application is there.
         if contact.told.is_some() || contact.is_translated && !crate::grpc::has_room(self, contact) {
             return None;
@@ -538,7 +538,7 @@ impl Member {
     }
 
     /// A new connection, with the handshake of TLS if it is to be encrypted, all within this time.
-    pub async fn connect(self: &Rc<Self>, time: Duration, contact: &Contact) -> io::Result<Connected> {
+    pub async fn connect(self: &Rc<Self>, time: Duration, contact: &Contact) -> io::Result<Box<Connected>> {
         if contact.is_translated {
             return translate::connect(self, time, contact).await;
         }
@@ -547,7 +547,7 @@ impl Member {
     }
 
     /// Makes a connection. With HTTP/2 both sides may speak first, so what came with the handshake is returned too.
-    pub async fn open(&self, time: Duration, contact: &Contact) -> io::Result<(Connected, Part)> {
+    pub async fn open(&self, time: Duration, contact: &Contact) -> io::Result<(Box<Connected>, Part)> {
         here().limit(time);
         let secured = contact.secured.as_ref();
         let is_http2 = secured.is_some_and(|secured| secured.by.is_for_http2());
@@ -571,7 +571,8 @@ impl Member {
             }
         }
         let is_for_one = Cell::new(contact.told.is_some());
-        Ok((Connected { socket, from: contact.from, is_for_one, seat: RefCell::default(), translated: None }, came))
+        let link = Connected { socket, from: contact.from, is_for_one, seat: RefCell::default(), translated: None };
+        Ok((Box::new(link), came))
     }
 
     /// A socket for datagrams to one of its addresses. None if there are no more of them.
@@ -618,7 +619,7 @@ impl Member {
     }
 
     /// Keeps a connection for the next request.
-    pub fn keep(self: &Rc<Self>, link: Connected) {
+    pub fn keep(self: &Rc<Self>, link: Box<Connected>) {
         if link.is_for_one.get() {
             let seat = link.seat.borrow().upgrade();
             if let Some(seat) = seat.filter(|_| !link.is_cut() && !self.health.is_paused()) {
@@ -1053,13 +1054,13 @@ mod tests {
                 let member = &group.members[0];
                 let (_peer, own) = UnixStream::pair().unwrap();
                 own.set_nonblocking(true).unwrap();
-                let link = Connected {
+                let link = Box::new(Connected {
                     socket: Socket::accepted(own.into_raw_fd()),
                     from: None,
                     is_for_one: Cell::default(),
                     seat: RefCell::default(),
                     translated: None,
-                };
+                });
                 member.keep(link);
                 give_way().await;
                 let link = member.used(&Contact::default()).unwrap();

@@ -112,7 +112,7 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
         }
     }
     head.extend_from_slice(b"\r\n");
-    let mut asked = Plan::new(Known::nothing(known.setup, known.visitor, known.site), Next::Drop);
+    let mut asked = Plan::new(known.setup, known.visitor, known.site, Next::Drop);
     let mut fields = http::Fields::new();
     match http::request_again(&head, &mut fields).filter(|_| head.len() < LONGEST_HEAD) {
         Some(r) => asked.known.read(&r),
@@ -280,7 +280,7 @@ async fn send(
     _room: Room,
 ) {
     head.extend_from_slice(b"\r\n");
-    let mut plan = Plan::new(Known::nothing(&setup, &visitor, &setup.config().sites[site]), Next::Drop);
+    let mut plan = Plan::new(&setup, &visitor, &setup.config().sites[site], Next::Drop);
     let mut fields = http::Fields::new();
     let Some(r) = http::request_again(&head, &mut fields) else { return };
     plan.known.read(&r);

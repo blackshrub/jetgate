@@ -389,7 +389,7 @@ async fn fetch(
     target: Vec<u8>,
     errand: Rc<Errand>,
 ) {
-    let mut plan = Plan::new(Known::nothing(&setup, &visitor, &setup.config().sites[site]), Next::Drop);
+    let mut plan = Plan::new(&setup, &visitor, &setup.config().sites[site], Next::Drop);
     plan.next = begin(&mut plan.known, &head, carried, within, &target);
     let mut aside = Aside::for_page(LONGEST_PART);
     let unwanted = std::future::poll_fn(|_| if errand.is_unwanted.get() { Poll::Ready(()) } else { Poll::Pending });

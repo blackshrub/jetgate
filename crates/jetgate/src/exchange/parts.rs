@@ -12,6 +12,7 @@ use crate::{
     http::{self, Body, write_field},
     known::Known,
     part::{Part, Text},
+    reuse::Reused,
     route::Next,
     runtime::{self, here},
     smaller::LONGEST,
@@ -180,7 +181,7 @@ fn read_part<'s>(plan: &mut Plan<'s>, app: &App, r: &http::Response, is_whole: b
         }
     };
     let ahead = if is_whole { 0 } else { ahead::wanted(plan.settings(), r) };
-    Read::Answer(Answer::with(sender, r, ahead))
+    Read::Answer(Reused::room().fill(Answer::with(sender, r, ahead)))
 }
 
 /// A file in the store.

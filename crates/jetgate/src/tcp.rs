@@ -321,7 +321,7 @@ pub async fn turn(group: &Group, stream: &Stream, key: &[u8], tried: &Tried) -> 
 }
 
 /// Connects to the server of an application whose turn it is, or to the next one if it does not answer.
-async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Connected, Busy)> {
+async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Box<Connected>, Busy)> {
     let group = &setup.groups[stream.app];
     let key = key_of(group, client);
     // What the application learns goes together with the first bytes of the visitor.

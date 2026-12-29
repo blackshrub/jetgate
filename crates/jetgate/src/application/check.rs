@@ -264,7 +264,7 @@ fn question(service: &str) -> Vec<u8> {
 }
 
 /// Takes the rest of an answer, so that the application does not see a broken connection each time.
-async fn finish(link: Connected) {
+async fn finish(link: Box<Connected>) {
     here().limit(Duration::from_secs(1));
     let mut left = MOST;
     while let Ok(part) = link.receive().await {

@@ -25,7 +25,7 @@ use crate::{
 };
 use cache::{Fill, Stale, Stored};
 use compress::{Codings, Packing, Then};
-use config::model::{App, Dialect, Fits, Hosts, IN_MEMORY, NewPath, Settings, Target, To};
+use config::model::{App, Dialect, Fits, Hosts, IN_MEMORY, NewPath, Settings, Site, Target, To};
 use firewall::engine::{self, Inspection, Purpose, Verdict};
 use messages::Frames;
 use std::{
@@ -176,9 +176,9 @@ impl Drop for Attempt<'_> {
 }
 
 impl<'s> Plan<'s> {
-    fn new(known: Known<'s>, next: Next<'s>) -> Reused<Self> {
+    fn new(setup: &'s Rc<Setup>, visitor: &'s Visitor, site: &'s Site, next: Next<'s>) -> Reused<Self> {
         Reused::room().fill(Self {
-            known,
+            known: Known::nothing(setup, visitor, site),
             next,
             text: None,
             body: Body::NONE,
@@ -212,7 +212,7 @@ impl<'s> Plan<'s> {
     pub fn refuse(setup: &'s Rc<Setup>, visitor: &'s Visitor, status: u16) -> Reused<Self> {
         let target = setup.listener(visitor).and_then(|listener| setup.hosts(listener).any());
         let site = &setup.config().sites[target.map_or(0, |target| target.site)];
-        let mut plan = Self::new(Known::nothing(setup, visitor, site), Next::Refuse(status));
+        let mut plan = Self::new(setup, visitor, site, Next::Refuse(status));
         plan.counting = Counting::begin(setup, site);
         plan
     }
@@ -268,7 +268,7 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
     // Only an old client says no name, and no other site can be mistaken for the first one then.
     let found = if r.host().is_empty() { hosts.any() } else { site_for(hosts, r.host()) };
     let site = &setup.config().sites[found.or_else(|| hosts.any()).map_or(0, |target| target.site)];
-    let mut plan = Plan::new(Known::nothing(setup, visitor, site), Next::Drop);
+    let mut plan = Plan::new(setup, visitor, site, Next::Drop);
     if !is_renewal {
         plan.counting = Counting::begin(setup, site);
     }
@@ -1294,7 +1294,7 @@ enum Read<'s> {
     Again(bool),
     /// Something else is answered. Says whether this answer is complete, so that its connection can be used again.
     Stop(Next<'s>, bool),
-    Answer(Answer),
+    Answer(Reused<Answer>),
 }
 
 fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: bool) -> Read<'s> {
@@ -1407,7 +1407,8 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
     }
     if start_of.is_some() {
         // The visitor gets it out of the store.
-        return Read::Answer(Answer { used, body, reusable, is_watched, packing, start_of, ..Answer::with(Sender::NOBODY, &r, 0) });
+        let answer = Answer { used, body, reusable, is_watched, packing, start_of, ..Answer::with(Sender::NOBODY, &r, 0) };
+        return Read::Answer(Reused::room().fill(answer));
     }
     let shape = Shape { is_page: plan.asks_page, is_kept: plan.fill.is_some(), age: None };
     match shape.apply(&mut plan.known, app, &r) {
@@ -1415,7 +1416,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
             let ahead = if is_whole || upgrades { 0 } else { ahead::wanted(settings, &r) };
             let speed = r.header(b"x-accel-limit-rate").and_then(|said| str::from_utf8(said).ok()?.trim().parse().ok());
             let learner = Learner::new(&plan.known, &r);
-            Read::Answer(Answer {
+            Read::Answer(Reused::room().fill(Answer {
                 offer: bound::offer(&r).filter(|_| app.fcgi().is_none()),
                 sender,
                 speed,
@@ -1430,7 +1431,7 @@ fn read_answer<'s>(plan: &mut Plan<'s>, app: &'s App, bytes: &[u8], has_others: 
                 ahead,
                 learner,
                 start_of,
-            })
+            }))
         }
         Err(status) => {
             // Others ask for the page without the conditions of this visitor.
@@ -1688,7 +1689,7 @@ impl Rest {
 
 /// What has come of asking an application.
 enum Asked<'s> {
-    Answer(Answer, Part),
+    Answer(Reused<Answer>, Part),
     /// No answer, or one that another application may do better.
     Nothing(Fault),
     Again(bool),
@@ -2057,7 +2058,7 @@ async fn ask<'s>(
 /// The rest of an answer, which is still coming from its application.
 struct Source {
     busy: Busy,
-    link: Connected,
+    link: Box<Connected>,
     rest: Rest,
     reusable: bool,
     /// Of the whole answer with its head, as far as it says what kind of buffer the next one needs.
@@ -2165,13 +2166,13 @@ async fn deliver<'s>(
     plan: &mut Plan<'s>,
     app: &'s App,
     busy: Busy,
-    link: Connected,
-    answer: Answer,
+    link: Box<Connected>,
+    answer: Reused<Answer>,
     mut part: Part,
 ) -> io::Result<Option<Next<'s>>> {
     let time = plan.settings().times.answer;
     let Answer { speed, mut sender, body, reusable, upgrades, reading, is_watched, packing, records, ahead, learner, start_of, .. } =
-        answer;
+        answer.take();
     // The application may know better than the block.
     let speed = speed.unwrap_or(plan.settings().speed);
     client.pace(speed, plan.settings().speed_after);
@@ -2422,7 +2423,7 @@ fn widest() -> Kind {
 }
 
 /// Keeps a connection for the next request. The next answer will probably be as long as this one.
-fn give_back(member: &Rc<Member>, link: Connected, reusable: bool, length: Option<u64>) {
+fn give_back(member: &Rc<Member>, link: Box<Connected>, reusable: bool, length: Option<u64>) {
     if reusable {
         link.kind.set(match length {
             Some(length) if length > LARGE => widest(),

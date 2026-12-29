@@ -26,7 +26,7 @@ const KEPT: usize = 64 << 10;
 const SMALL: usize = 16 << 10;
 
 /// A connection that takes requests with HTTP/1.1, once the application is there.
-pub async fn connect(member: &Rc<Member>, time: Duration, contact: &Contact) -> io::Result<Connected> {
+pub async fn connect(member: &Rc<Member>, time: Duration, contact: &Contact) -> io::Result<Box<Connected>> {
     here().limit(time);
     let contact = Rc::new(contact.clone());
     grpc::reach(member, time, &contact).await?;
@@ -37,7 +37,7 @@ pub async fn connect(member: &Rc<Member>, time: Duration, contact: &Contact) -> 
         while serve(&near, &mut came, &member, time, &own).await.is_some() {}
     });
     let is_for_one = Cell::new(contact.told.is_some());
-    Ok(Connected { socket, from: contact.from, is_for_one, seat: RefCell::default(), translated: Some(contact) })
+    Ok(Box::new(Connected { socket, from: contact.from, is_for_one, seat: RefCell::default(), translated: Some(contact) }))
 }
 
 /// What is still to come of the body of a request.

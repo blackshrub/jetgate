@@ -26,6 +26,21 @@ impl<T> Reused<T> {
     }
 }
 
+impl<T> Reused<T> {
+    /// Takes it out, and gives the memory back.
+    #[inline(always)]
+    pub fn take(self) -> T {
+        let place = self.0;
+        mem::forget(self);
+        // SAFETY: from here on nobody else has it, and the room was made for this layout.
+        unsafe {
+            let it = place.read();
+            runtime::keep_room(place.cast(), Layout::new::<T>());
+            it
+        }
+    }
+}
+
 impl<T> Room<T> {
     #[inline(always)]
     pub fn fill(self, it: T) -> Reused<T> {
