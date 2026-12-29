@@ -35,8 +35,6 @@ use std::{
 const FRESH: u64 = 1000;
 /// Files up to this size stay in memory,
 const SMALL: u64 = 256 * 1024;
-/// and from this size on also open,
-const MUCH: u64 = 32 * 1024;
 /// unless all of them together would need more than this, with their smaller forms.
 const TOGETHER: u64 = 64 << 20;
 /// So many places a worker remembers.
@@ -110,8 +108,6 @@ enum Content {
 /// it, so that they do not have to wait for each other.
 struct Common {
     bytes: Option<(Vec<u8>, Room)>,
-    /// The file itself, if it is worth more to send it out of the kernel than to copy it.
-    open: Option<Arc<fs::File>>,
     forms: Forms,
     budget: Arc<Budget>,
 }
@@ -123,8 +119,9 @@ impl Shared for Held {
         self.0.bytes.as_ref().map_or(&[], |(bytes, _)| bytes)
     }
 
+    /// Never the file on the disk: it may be written over while it is sent.
     fn file(&self) -> Option<Arc<fs::File>> {
-        self.1.file(self.bytes()).or_else(|| self.0.open.clone())
+        self.1.file(self.bytes())
     }
 }
 
@@ -161,8 +158,7 @@ impl Shelf {
             return shared;
         }
         let bytes = self.read(id.size, file);
-        let open = if bytes.is_some() && id.size >= MUCH { file.try_clone().ok().map(Arc::new) } else { None };
-        let shared = Arc::new(Common { bytes, open, forms: Forms::default(), budget: self.budget.clone() });
+        let shared = Arc::new(Common { bytes, forms: Forms::default(), budget: self.budget.clone() });
         if known.len() > MANY {
             known.retain(|_, shared| shared.strong_count() > 0);
         }

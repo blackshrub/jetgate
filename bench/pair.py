@@ -32,11 +32,16 @@ function setup(t) table.insert(threads, t) end
 local expected = string.rep("x", SIZE)
 checked = 0
 function response(status, headers, body)
-    if status == 200 and body == expected then checked = checked + 1 end
+    if status ~= 200 or body ~= expected then return end
+    if wrk.path == "/cache.txt" and (headers["X-Cache"] or headers["x-cache"]) ~= "HIT" then return end
+    checked = checked + 1
 end
 function done(summary, latency, requests)
     local count = 0
     for _, t in ipairs(threads) do count = count + t:get("checked") end
+    if count ~= summary.requests and wrk.path == "/cache.txt" then
+        print("Check that every /cache.txt response has X-Cache: HIT and the expected body.")
+    end
     print("Checked responses: " .. count)
 end
 """

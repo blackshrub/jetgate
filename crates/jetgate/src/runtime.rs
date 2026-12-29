@@ -251,8 +251,8 @@ pub struct Runtime {
     jobs: Option<&'static RefCell<Vec<Job>>>,
     buffers: RefCell<Buffers>,
     /// Those that found no buffer, for each kind, and for how many rounds there has been none.
-    starving: [RefCell<VecDeque<u32>>; 3],
-    hungry: [Cell<u8>; 3],
+    starving: [RefCell<VecDeque<u32>>; Kind::ALL.len()],
+    hungry: [Cell<u8>; Kind::ALL.len()],
     has_no_buffers: Cell<bool>,
     texts: RefCell<Vec<Vec<u8>>>,
     /// The first ones have one step, the next ones two, and so on.
@@ -748,7 +748,7 @@ impl Runtime {
 
     // Buffers.
 
-    /// Makes those that a kind of messages needs. `Ask::Datagrams` cannot do without.
+    /// Makes those of a kind that is not there from the start. `Ask::Datagrams` cannot do without.
     pub fn make_buffers(&self, kind: Kind) -> io::Result<()> {
         self.buffers.borrow_mut().make(kind)
     }

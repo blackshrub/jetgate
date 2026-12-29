@@ -23,18 +23,21 @@ pub enum Kind {
     Short,
     /// For a whole answer, as long as it is not much longer than most pages are. What it does not fill takes no memory.
     Long,
-    /// For all datagrams that the kernel hands over at once, with their address.
+    /// For all datagrams that the kernel hands over at once, with their address. Nothing else may take these: datagrams cannot come in
+    /// without one, and whoever is slow keeps what he has.
     Wide,
+    /// For as much as possible of a long answer.
+    Large,
 }
 
 impl Kind {
-    pub const ALL: [Self; 3] = [Self::Short, Self::Long, Self::Wide];
+    pub const ALL: [Self; 4] = [Self::Short, Self::Long, Self::Wide, Self::Large];
 
     pub const fn size(self) -> usize {
         match self {
             Self::Short => 4 * 1024,
             Self::Long => 20 * 1024,
-            Self::Wide => 68 * 1024,
+            Self::Wide | Self::Large => 68 * 1024,
         }
     }
 
@@ -42,7 +45,7 @@ impl Kind {
     const fn most(self) -> usize {
         match self {
             Self::Short | Self::Long => MOST,
-            Self::Wide => 64,
+            Self::Wide | Self::Large => 64,
         }
     }
 
@@ -82,7 +85,7 @@ struct Pool {
 }
 
 pub struct Buffers {
-    pools: [Pool; 3],
+    pools: [Pool; Kind::ALL.len()],
     /// The ring that takes them, if there is one.
     ring: Option<RawFd>,
 }
@@ -101,9 +104,9 @@ impl Buffers {
         Ok(())
     }
 
-    /// Without a ring that takes them, `next` and `take` do. Those for datagrams have to be asked for.
+    /// Without a ring that takes them, `next` and `take` do. The largest have to be asked for.
     pub fn new(ring: Option<RawFd>) -> io::Result<Self> {
-        let mut buffers = Self { pools: [Pool::NONE; 3], ring };
+        let mut buffers = Self { pools: [Pool::NONE; Kind::ALL.len()], ring };
         buffers.make(Kind::Short)?;
         buffers.make(Kind::Long)?;
         Ok(buffers)

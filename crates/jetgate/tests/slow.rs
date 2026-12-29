@@ -443,6 +443,35 @@ fn files_have_no_names_and_are_gone_with_their_visitors() {
     }
 }
 
+/// Whoever is slow gets a file of this size as it was, also when it is written over in the meantime.
+#[test]
+fn a_file_that_is_written_over_arrives_as_it_was() {
+    let old = "0123456789abcde\n".repeat(16 * 1024);
+    let names: Vec<_> = (0..40).map(|number| format!("www/{number}")).collect();
+    let files: Vec<_> = names.iter().map(|name| (&name[..], &old[..])).collect();
+    let server = Server::with("* {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n", &files);
+    let mut stream = server.connect();
+    hold_little(&stream, libc::SO_RCVBUF);
+    // They are known then, and none of them has been sent often.
+    for number in 0..files.len() {
+        assert!(server.get(&format!("/{number}")) == (200, old.clone().into_bytes()));
+    }
+    let asked: String = (0..files.len()).map(|number| request(&format!("/{number}"), "")).collect();
+    stream.write_all(asked.as_bytes()).unwrap();
+    thread::sleep(Duration::from_millis(300));
+    let new = "x".repeat(100_000);
+    for name in &names {
+        // The same file, with less in it and other bytes.
+        fs::write(server.folder.join(name), &new).unwrap();
+    }
+    let mut reader = BufReader::new(stream);
+    for number in 0..files.len() {
+        let (status, came) = next_answer(&mut reader);
+        let is_whole = came == old.as_bytes() || came == new.as_bytes();
+        assert!(status == 200 && is_whole, "file {number}: {status} with {} bytes", came.len());
+    }
+}
+
 /// A long file leaves straight out of the kernel, after some time from pages that only one worker has, and a short one out of memory. A
 /// visitor who does not read makes all of them wait.
 #[test]

@@ -129,6 +129,8 @@ impl Hints {
         if hosts.len() >= PAGES {
             hosts.clear();
         }
+        // Before the page is there: whoever has to forget it from now on waits for the lock.
+        self.seen.add(path);
         let host = hosts.entry(host).or_default();
         if is_open && host.last != page {
             let of_all: Vec<_> = named.iter().filter(|name| is_for_all(name, path)).cloned().collect();
@@ -145,7 +147,6 @@ impl Hints {
             (is_open || is_sure).then(|| Named { name: same.unwrap_or(name), is_sure })
         });
         pages.insert(page, named.collect());
-        self.seen.add(path);
     }
 
     /// There is no page any more, or one that cannot be read.

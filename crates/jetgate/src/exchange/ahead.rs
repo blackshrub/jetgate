@@ -297,8 +297,8 @@ async fn read(mut source: Source, mut fill: Option<Fill>, queue: Rc<Queue>, fini
     let (mut left, mut came, mut gathered) = (None, 0, Vec::new());
     let result = loop {
         let is_long = came > LARGE || matches!(source.rest, Rest::Left(left) if left > LARGE as u64);
-        if is_long && fill.is_some() && source.link.kind.get() != Kind::Wide && here().make_buffers(Kind::Wide).is_ok() {
-            source.link.kind.set(Kind::Wide);
+        if is_long && fill.is_some() && source.link.kind.get() != Kind::Large && here().make_buffers(Kind::Large).is_ok() {
+            source.link.kind.set(Kind::Large);
         }
         if fill.is_none() && !queue.takes_more(&source.rest) {
             // It is not kept, so the visitor says how fast it goes.

@@ -2416,9 +2416,9 @@ async fn inspect_answer<'s>(
     Ok(next.map_or(Ok(last), Err))
 }
 
-/// The largest buffers there are.
+/// The largest buffers there are for an answer.
 fn widest() -> Kind {
-    if here().make_buffers(Kind::Wide).is_ok() { Kind::Wide } else { Kind::Long }
+    if here().make_buffers(Kind::Large).is_ok() { Kind::Large } else { Kind::Long }
 }
 
 /// Keeps a connection for the next request. The next answer will probably be as long as this one.

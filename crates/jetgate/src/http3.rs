@@ -186,6 +186,10 @@ pub async fn recover(error: i32) {
                 Poll::Pending
             })
             .await;
+            // All of them are in use, and nothing can come in without one.
+            if here().has_no_buffers() {
+                sleep(Duration::from_millis(1)).await;
+            }
         }
         0 | libc::ECANCELED => {}
         // Trying again at once would only spin.

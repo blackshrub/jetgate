@@ -19,6 +19,7 @@ use std::{
     collections::HashMap,
     io::{BufReader, ErrorKind, Write},
     net::{SocketAddr, TcpStream, UdpSocket},
+    os::fd::FromRawFd,
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -343,6 +344,67 @@ fn an_application_does_not_wait_for_a_visitor_over_http3() {
         }
         assert!(client.answer(large).body == body(LARGE), "{path}");
     }
+}
+
+/// A visitor whose packets are as small as those from the internet. The kernel keeps little for such a connection, so the server soon
+/// has to wait when nobody reads.
+fn far_visitor(to: SocketAddr) -> TcpStream {
+    let SocketAddr::V4(to) = to else { panic!("{to}") };
+    // SAFETY: the calls only read what is given to them, and the new descriptor belongs to nobody else.
+    unsafe {
+        let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+        assert!(socket >= 0);
+        let stream = TcpStream::from_raw_fd(socket);
+        let size: libc::c_int = 1400;
+        assert_eq!(libc::setsockopt(socket, libc::IPPROTO_TCP, libc::TCP_MAXSEG, (&raw const size).cast(), 4), 0);
+        hold_little(&stream, libc::SO_RCVBUF);
+        let address = libc::sockaddr_in {
+            sin_family: libc::AF_INET as u16,
+            sin_port: to.port().to_be(),
+            sin_addr: libc::in_addr { s_addr: u32::from(*to.ip()).to_be() },
+            sin_zero: [0; 8],
+        };
+        assert_eq!(libc::connect(socket, (&raw const address).cast(), size_of_val(&address) as u32), 0);
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        stream
+    }
+}
+
+/// Long answers to visitors who read nothing hold many buffers. Datagrams need some too, and those who send them are not to wait.
+#[test]
+fn slow_visitors_over_tls_hold_up_nobody_over_http3() {
+    const SIZE: usize = 3_000_000;
+    let whole = Arc::new(body(SIZE));
+    let text = whole.clone();
+    let origin = Origin::new(move |_, _, stream| {
+        hold_little(stream, libc::SO_SNDBUF);
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {SIZE}\r\n\r\n").and_then(|()| stream.write_all(&text));
+    });
+    let check = &|has_ring: bool, more: &str| {
+        let server =
+            two_sites(&format!("files www\n /app/* app {}{more}", origin.address), "respond 200", &[("www/index.html", "here")], has_ring);
+        // Enough that each of the two workers has more of them than there are buffers of any kind.
+        let slow: Vec<_> = (0..360)
+            .map(|_| {
+                let connection = ClientConnection::new(client(false, false), ServerName::try_from("site.test").unwrap()).unwrap();
+                let mut stream = StreamOwned::new(connection, far_visitor(server.address));
+                stream.write_all(b"GET /app/ HTTP/1.1\r\nHost: site.test\r\n\r\n").unwrap();
+                stream
+            })
+            .collect();
+        thread::sleep(Duration::from_secs(1));
+        for _ in 0..8 {
+            assert_eq!(Client::new(&server).text("/"), "here", "with io_uring: {has_ring}{more}");
+        }
+        // One who begins to read gets all of it.
+        let (status, came) = next_answer(&mut BufReader::new(slow.into_iter().next().unwrap()));
+        assert!(status == 200 && came == *whole, "{status} with {} bytes", came.len());
+    };
+    thread::scope(|scope| {
+        for (has_ring, more) in [(true, ""), (false, ""), (true, "\n buffer answers off"), (false, "\n buffer answers off")] {
+            scope.spawn(move || check(has_ring, more));
+        }
+    });
 }
 
 #[test]
