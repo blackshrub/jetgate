@@ -99,5 +99,5 @@ with the official test suites of the OWASP Core Rule Set and of ModSecurity.
 
 ## License
 
-jetgate is available under the [Apache License 2.0](LICENSE). Your contribution is published under the same license, as its section 5 states.
-You keep the copyright. There is no agreement to sign.
+By submitting a contribution, you confirm that you have the right to license it under the
+[Elastic License 2.0 (ELv2)](LICENSE) and agree to do so. Identify any third-party material and include its license and notices.

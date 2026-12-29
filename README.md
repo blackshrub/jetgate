@@ -8,7 +8,7 @@
 # jetgate
 
 jetgate is web server, load balancer, cache, firewall and certificate manager in one program for Linux. It is the fastest of the 15 web
-servers in our benchmark, with the firewall off and with it on, and it is open source with every function included.
+servers in our benchmark, with the firewall off and with it on, and includes every feature at no charge.
 
 [Website](https://jetgate.io) | [Documentation](https://jetgate.io/docs/) | [Test results](docs/numbers.md) | [Getting started](#getting-started)
 
@@ -109,8 +109,8 @@ jetgate was faster in 192, without a significant difference in 69 and significan
 ## One edition includes the functions that others sell
 
 Other vendors sell a web application firewall, active health checks, a request queue, JSON Web Tokens, cache purging and protection against
-password guessing with their commercial editions. jetgate has a single edition under the [Apache License 2.0](LICENSE). No function waits
-for a licence, nothing is limited by sites, processor cores or memory, and a security fix reaches every user on the same day.
+password guessing with their commercial editions. jetgate includes all these features under the [Elastic License 2.0](LICENSE).
+There are no limits on sites, processor cores or memory. Security fixes reach every user on the same day.
 [Who sells which function](https://jetgate.io/#editions)
 
 ## Getting started
@@ -248,5 +248,9 @@ Every function will be part of the same edition. [`PRODUCT.md`](PRODUCT.md) has 
 
 ## License
 
-[Apache License 2.0](LICENSE). The tables of the injection detectors come from libinjection and keep
-[its licence](crates/firewall/src/injection/LICENSE).
+jetgate is available under the [Elastic License 2.0 (ELv2)](LICENSE). You can run it for your business, including in front of a paid
+application. You can also modify and redistribute it under the terms of the license. You may not offer jetgate as a hosted or
+managed service that gives customers access to a substantial set of its features.
+
+The [OWASP Core Rule Set](crates/firewall/crs/LICENSE) and the [libinjection tables](crates/firewall/src/injection/LICENSE)
+retain their own licenses. Copies previously distributed under Apache 2.0 retain that license.

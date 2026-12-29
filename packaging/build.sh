@@ -60,6 +60,8 @@ case ${1:-} in
         [ -f "$out/programs/$cpu-${one%:*}/jetgate" ] || continue
         rm -rf "${out:?}/$name" && mkdir "$out/$name"
         cp "$out/programs/$cpu-${one%:*}/jetgate" LICENSE README.md CHANGELOG.md packaging/files/jetgate.service "$out/$name/"
+        cp crates/firewall/src/injection/LICENSE "$out/$name/LICENSE.libinjection"
+        cp crates/firewall/crs/LICENSE "$out/$name/LICENSE.coreruleset"
         tar -C "$out" --owner=0 --group=0 --sort=name --mtime="@$(git log -1 --format=%ct)" -czf "$out/files/$name.tar.gz" "$name"
         rm -rf "${out:?}/$name"
       done
