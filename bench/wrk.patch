@@ -1,0 +1,51 @@
+diff --git a/src/ssl.c b/src/ssl.c
+index fb191d5..f3b3d88 100644
+--- a/src/ssl.c
++++ b/src/ssl.c
+@@ -8,6 +8,13 @@
+ 
+ #include "ssl.h"
+ 
++// AWS-LC hands over the ticket for the next handshake here, OpenSSL keeps it in the connection.
++static int ssl_ticket(SSL *ssl, SSL_SESSION *session) {
++    SSL_SESSION_free(SSL_get_app_data(ssl));
++    SSL_set_app_data(ssl, session);
++    return 1;
++}
++
+ SSL_CTX *ssl_init() {
+     SSL_CTX *ctx = NULL;
+ 
+@@ -20,6 +27,13 @@ SSL_CTX *ssl_init() {
+         SSL_CTX_set_verify_depth(ctx, 0);
+         SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
+         SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
++        SSL_CTX_sess_set_new_cb(ctx, ssl_ticket);
++        // The same key exchanges and ciphers in the same order as with OpenSSL 3.0, so that the servers get the same work.
++        if (!SSL_CTX_set1_groups_list(ctx, "X25519:P-256:P-521:P-384") ||
++            !SSL_CTX_set_ciphersuites(ctx, "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256:TLS_AES_128_GCM_SHA256")) {
++            SSL_CTX_free(ctx);
++            return NULL;
++        }
+     }
+ 
+     return ctx;
+@@ -27,7 +41,9 @@ SSL_CTX *ssl_init() {
+ 
+ status ssl_connect(connection *c, char *host) {
+     int r;
+-    SSL_set_fd(c->ssl, c->fd);
++    // SSL_set_fd of AWS-LC makes one more system call for every read and write.
++    BIO *bio = BIO_new_fd(c->fd, BIO_NOCLOSE);
++    SSL_set_bio(c->ssl, bio, bio);
+     SSL_set_tlsext_host_name(c->ssl, host);
+     if ((r = SSL_connect(c->ssl)) != 1) {
+         switch (SSL_get_error(c->ssl, r)) {
+@@ -42,6 +58,7 @@ status ssl_connect(connection *c, char *host) {
+ status ssl_close(connection *c) {
+     SSL_shutdown(c->ssl);
+     SSL_clear(c->ssl);
++    if (SSL_get_app_data(c->ssl)) SSL_set_session(c->ssl, SSL_get_app_data(c->ssl));
+     return OK;
+ }
+ 

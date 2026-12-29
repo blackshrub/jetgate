@@ -1,4 +1,6 @@
-"""How the servers in the comparison are started: one process tree each, on two cores, with settings made for speed.
+"""How the servers in the comparison are started: one process tree each, with settings made for speed.
+
+Each gets as many workers or threads as it has cores. The Go programs take the number from the cores they may use.
 
 Every server forwards / to the application and serves /files/ from a folder, if it can serve files at all. With `s.rules`
 it checks every request with the firewall that exists for it. A server runs from the unpacked official image in the folder
@@ -11,6 +13,13 @@ import shutil
 from pathlib import Path
 
 IMAGES = Path(os.environ.get("IMAGES", "/nowhere"))
+#: How many idle connections to the application a server keeps for each worker, if it counts them for all workers together.
+KEPT = 128
+
+
+def kept(s):
+    """The same for the whole server, and never fewer than the test opens."""
+    return max(KEPT * s.workers, s.connections)
 
 
 def program(name, path):
@@ -29,14 +38,22 @@ def nginx_family(command, s):
     forward = 'proxy_pass http://application; proxy_http_version 1.1; proxy_set_header Connection "";'
     load = f"load_module {s.module};" if s.rules else ""
     guard = f"modsecurity on; modsecurity_rules_file {s.rules};" if s.rules else ""
+    listen, store = f"listen 127.0.0.1:{s.port} reuseport backlog=4096;", ""
+    if s.tls:
+        listen = f"listen 127.0.0.1:{s.port} ssl reuseport backlog=4096; http2 on; ssl_certificate {s.tls.cert}; ssl_certificate_key {s.tls.key};"
+        listen += f" listen 127.0.0.1:{s.port} quic reuseport; http3 on;" if s.quic else ""
+    if s.cache:
+        store = f"proxy_cache_path {s.folder}/cache levels=1:2 keys_zone=answers:32m max_size=256m inactive=1h use_temp_path=off;\n"
+        forward += " proxy_cache answers; proxy_cache_lock on;"
     (s.folder / "nginx.conf").write_text(
         f"{load} user root; worker_processes {s.workers}; daemon off; pid nginx.pid; error_log error.log crit;\n"
         "worker_rlimit_nofile 65536; events { worker_connections 16384; }\n"
-        f"http {{ {TEMPORARY} access_log off; sendfile on; tcp_nopush on; keepalive_requests 1000000000;\n"
+        f"http {{ {TEMPORARY} access_log off; keepalive_requests 1000000000;\n"
         "open_file_cache max=1000 inactive=60s;\n"
-        f"upstream application {{ server 127.0.0.1:{s.application}; keepalive 256; keepalive_requests 1000000000; }}\n"
-        f"server {{ listen 127.0.0.1:{s.port} reuseport backlog=4096; {guard} location / {{ {forward} }}\n"
-        f"location /files/ {{ alias {s.www}/; }} }} }}\n"
+        f"{store}upstream application {{ server 127.0.0.1:{s.application}; keepalive {max(256, s.connections)}; keepalive_requests 1000000000; }}\n"
+        # What each size is fastest with. With sendfile and tcp_nopush, one in a hundred answers of 64 KB would come 40 ms late.
+        f"server {{ {listen} {guard} location / {{ {forward} }} location /64k {{ sendfile on; {forward} }}\n"
+        f"location /files/ {{ alias {s.www}/; }} location /files/64k {{ sendfile on; alias {s.www}/64k; }} }} }}\n"
     )
     return [*command, "-p", f"{s.folder}/", "-c", f"{s.folder}/nginx.conf", "-e", f"{s.folder}/error.log"]
 
@@ -47,11 +64,16 @@ def h2o(command, s):
         "/files/": {"file.dir": str(s.www)},
         "/": {"proxy.reverse.url": f"http://127.0.0.1:{s.application}/"},
     }
+    listen = [{"host": "127.0.0.1", "port": s.port}]
+    if s.tls:
+        # Without a second process for the key, which would make each new connection slower.
+        listen[0]["ssl"] = {"certificate-file": str(s.tls.cert), "key-file": str(s.tls.key), "neverbleed": "OFF"}
+        listen += [{**listen[0], "type": "quic"}] if s.quic else []
     settings = {
         "user": "root",
         "num-threads": s.workers,
         "max-connections": 16384,
-        "listen": {"host": "127.0.0.1", "port": s.port},
+        "listen": listen,
         "hosts": {"default": {"paths": paths}},
     }
     (s.folder / "h2o.yaml").write_text(json.dumps(settings))
@@ -86,10 +108,17 @@ def haproxy(command, s):
         guard = {"name": "bench", "directives": f"Include {s.rules}", "response_check": False, "transaction_ttl_ms": 60000, **log}
         settings = {"bind": f"127.0.0.1:{s.port + 1000}", "default_application": "bench", "applications": [guard], **log}
         (s.folder / "agent.yaml").write_text(json.dumps(settings))
+    bind, store = f" bind 127.0.0.1:{s.port}\n", ""
+    if s.tls:
+        bind = f" bind 127.0.0.1:{s.port} ssl crt {s.tls.both} alpn h2,http/1.1\n"
+        bind += f" bind quic4@127.0.0.1:{s.port} ssl crt {s.tls.both} alpn h3\n" if s.quic else ""
+    if s.cache:
+        store = "cache answers\n total-max-size 256\n max-object-size 1000000\n max-age 3600\n"
+        check += " http-request cache-use answers\n http-response cache-store answers\n"
     (s.folder / "haproxy.cfg").write_text(
         f"global\n nbthread {s.workers}\n tune.bufsize 65536\n maxconn 20000\n"
         "defaults\n mode http\n timeout connect 1s\n timeout client 60s\n timeout server 60s\n http-reuse always\n"
-        f"frontend f\n bind 127.0.0.1:{s.port}\n{check} default_backend b\n"
+        f"{store}frontend f\n{bind}{check} default_backend b\n"
         f"backend b\n server s 127.0.0.1:{s.application}\n{agent}"
     )
     command = [*command, "-db", "-f", f"{s.folder}/haproxy.cfg"]
@@ -102,11 +131,13 @@ def haproxy(command, s):
 def caddy(command, s):
     order = " order coraza_waf first\n" if s.rules else ""
     guard = f" coraza_waf {{\n  directives `Include {s.rules}`\n }}\n" if s.rules else ""
+    site = f"https://:{s.port}" if s.tls else f"http://:{s.port}"
+    guard += f" tls {s.tls.cert} {s.tls.key}\n" if s.tls else ""
     (s.folder / "Caddyfile").write_text(
-        f"{{\n admin off\n auto_https off\n persist_config off\n{order}}}\nhttp://:{s.port} {{\n bind 127.0.0.1\n{guard}"
+        f"{{\n admin off\n auto_https off\n persist_config off\n{order}}}\n{site} {{\n bind 127.0.0.1\n{guard}"
         f" handle_path /files/* {{\n  root * {s.www}\n  file_server\n }}\n"
         f" handle {{\n  reverse_proxy 127.0.0.1:{s.application} {{\n"
-        "   transport http {\n    keepalive_idle_conns_per_host 256\n   }\n  }\n }\n}\n"
+        f"   transport http {{\n    keepalive_idle_conns_per_host {kept(s)}\n   }}\n  }}\n }}\n}}\n"
     )
     return [*command, "run", "--config", f"{s.folder}/Caddyfile", "--adapter", "caddyfile"]
 
@@ -116,12 +147,16 @@ def traefik(command, s):
     http = {
         "routers": {"all": {"rule": "PathPrefix(`/`)", "service": "application"}},
         "services": {"application": service},
-        "serversTransports": {"fast": {"maxIdleConnsPerHost": 256}},
+        "serversTransports": {"fast": {"maxIdleConnsPerHost": kept(s)}},
     }
     if s.rules:
         http["routers"]["all"]["middlewares"] = ["guard"]
         http["middlewares"] = {"guard": {"plugin": {"coraza": {"directives": [f"Include {s.rules}"]}}}}
-    (s.folder / "routes.yaml").write_text(json.dumps({"http": http}))
+    routes = {"http": http}
+    if s.tls:
+        own = {"certFile": str(s.tls.cert), "keyFile": str(s.tls.key)}
+        routes["tls"] = {"certificates": [own], "stores": {"default": {"defaultCertificate": own}}}
+    (s.folder / "routes.yaml").write_text(json.dumps(routes))
     options = {
         "entrypoints.web.address": f"127.0.0.1:{s.port}",
         "providers.file.filename": f"{s.folder}/routes.yaml",
@@ -130,6 +165,9 @@ def traefik(command, s):
         "global.sendanonymoususage": "false",
         "log.level": "ERROR",
     }
+    if s.tls:
+        options["entrypoints.web.http.tls"] = "true"
+        options["entrypoints.web.http3"] = str(s.quic).lower()
     if s.rules:
         options["experimental.localplugins.coraza.modulename"] = "github.com/jcchavezs/coraza-http-wasm-traefik"
         options["experimental.localplugins.coraza.settings.mounts"] = str(s.rules.parent)
@@ -151,14 +189,18 @@ def envoy(command, s):
         names = {"library_id": "coraza-waf", "library_path": "/coraza.so", "plugin_name": "coraza-waf"}
         filters.insert(0, typed("envoy.filters.http.golang", "http.golang.v3alpha.Config", **names, plugin_config=plugin))
     routes = [{"match": {"prefix": "/"}, "route": {"cluster": "application"}}]
-    manager = typed(
-        "envoy.filters.network.http_connection_manager",
-        "network.http_connection_manager.v3.HttpConnectionManager",
-        stat_prefix="f",
-        generate_request_id=False,
-        route_config={"virtual_hosts": [{"name": "all", "domains": ["*"], "routes": routes}]},
-        http_filters=filters,
-    )
+
+    def manager(**codec):
+        return typed(
+            "envoy.filters.network.http_connection_manager",
+            "network.http_connection_manager.v3.HttpConnectionManager",
+            stat_prefix="f",
+            generate_request_id=False,
+            route_config={"virtual_hosts": [{"name": "all", "domains": ["*"], "routes": routes}]},
+            http_filters=filters,
+            **codec,
+        )
+
     limits = {"max_connections": 100000, "max_pending_requests": 100000, "max_requests": 100000}
     endpoints = [{"lb_endpoints": [{"endpoint": {"address": address(s.application)}}]}]
     cluster = {
@@ -167,44 +209,79 @@ def envoy(command, s):
         "circuit_breakers": {"thresholds": [limits]},
         "load_assignment": {"cluster_name": "application", "endpoints": endpoints},
     }
-    listener = {"address": address(s.port), "enable_reuse_port": True, "filter_chains": [{"filters": [manager]}]}
-    settings = {"static_resources": {"listeners": [listener], "clusters": [cluster]}}
+    listener = {"address": address(s.port), "enable_reuse_port": True, "filter_chains": [{"filters": [manager()]}]}
+    listeners = [listener]
+    if s.tls:
+        files = {"certificate_chain": {"filename": str(s.tls.cert)}, "private_key": {"filename": str(s.tls.key)}}
+        secure = {"common_tls_context": {"tls_certificates": [files], "alpn_protocols": ["h2", "http/1.1"]}}
+        kind = "type.googleapis.com/envoy.extensions.transport_sockets"
+        listener["filter_chains"][0]["transport_socket"] = {"name": "tls", "typed_config": {"@type": f"{kind}.tls.v3.DownstreamTlsContext", **secure}}
+        if s.quic:
+            quic = {"downstream_tls_context": {"common_tls_context": {"tls_certificates": [files], "alpn_protocols": ["h3"]}}}
+            chain = {
+                "filters": [manager(codec_type="HTTP3", http3_protocol_options={})],
+                "transport_socket": {"name": "quic", "typed_config": {"@type": f"{kind}.quic.v3.QuicDownstreamTransport", **quic}},
+            }
+            where = {"socket_address": {**address(s.port)["socket_address"], "protocol": "UDP"}}
+            listeners.append({"address": where, "enable_reuse_port": True, "udp_listener_config": {"quic_options": {}}, "filter_chains": [chain]})
+    settings = {"static_resources": {"listeners": listeners, "clusters": [cluster]}}
     (s.folder / "envoy.json").write_text(json.dumps(settings))
     return [*command, "-c", f"{s.folder}/envoy.json", "--concurrency", str(s.workers), "--disable-hot-restart", "-l", "off"]
 
 
 def varnish(command, s):
-    """Varnish keeps every answer in its cache, which is what it is for."""
+    """Varnish keeps every answer in its cache, which is what it is for. Its threads and its cache grow with the cores."""
     (s.folder / "default.vcl").write_text(
         f'vcl 4.1; backend default {{ .host = "127.0.0.1"; .port = "{s.application}"; }}\n'
         "sub vcl_backend_response { set beresp.ttl = 1h; }\n"
     )
-    options = ["-p", "thread_pools=2", "-p", "thread_pool_min=200", "-s", "malloc,256m"]
-    return [*command, "-F", "-a", f"127.0.0.1:{s.port}", "-f", f"{s.folder}/default.vcl", "-n", f"{s.folder}/run", "-T", "none", *options]
+    listen = ["-a", f"127.0.0.1:{s.port}"]
+    if s.tls:
+        (s.folder / "tls.cfg").write_text(
+            f'frontend = {{\n host = "127.0.0.1"\n port = "{s.port}"\n}}\npem-file = "{s.tls.both}"\n'
+        )
+        listen = ["-A", f"{s.folder}/tls.cfg", "-p", "feature=+http2"]
+    options = ["-p", f"thread_pools={s.workers}", "-p", "thread_pool_min=200", "-s", f"malloc,{128 * s.workers}m"]
+    return [*command, "-F", *listen, "-f", f"{s.folder}/default.vcl", "-n", f"{s.folder}/run", "-T", "none", *options]
 
 
 def apache(command, s):
+    # One thread for each request that runs, 64 in a process.
+    processes = max(2 * s.workers, -(-s.connections // 64))
     modules = "mpm_event unixd authz_core alias proxy proxy_http".split() + (["unique_id", "security2"] if s.rules else [])
+    extra = ""
+    if s.tls:
+        modules += ["ssl", "http2"]
+        extra += f"SSLEngine on\nSSLCertificateFile {s.tls.cert}\nSSLCertificateKeyFile {s.tls.key}\nSSLSessionCache none\nProtocols h2 http/1.1\n"
+    if s.cache:
+        modules += ["cache", "cache_disk"]
+        (s.folder / "cache").mkdir(mode=0o777)
+        (s.folder / "cache").chmod(0o777)
+        extra += f"CacheRoot {s.folder}/cache\nCacheEnable disk /\nCacheQuickHandler on\nCacheLock on\nCacheLockPath {s.folder}/lock\n"
     (s.folder / "httpd.conf").write_text(
         "".join(f"LoadModule {m}_module modules/mod_{m}.so\n" for m in modules)
         + f"ServerName localhost\nListen 127.0.0.1:{s.port}\nPidFile {s.folder}/pid\nErrorLog {s.folder}/error.log\nLogLevel crit\n"
         # The fastest of six ways to split it up. With fewer threads in a process it drops a connection now and then.
-        f"ServerLimit {2 * s.workers}\nStartServers {2 * s.workers}\nMaxRequestWorkers {128 * s.workers}\n"
-        f"ThreadLimit 64\nThreadsPerChild 64\nMinSpareThreads 1\nMaxSpareThreads {128 * s.workers}\n"
+        f"ServerLimit {processes}\nStartServers {processes}\nMaxRequestWorkers {64 * processes}\n"
+        f"ThreadLimit 64\nThreadsPerChild 64\nMinSpareThreads 1\nMaxSpareThreads {64 * processes}\n"
         "AsyncRequestWorkerFactor 32\nMaxKeepAliveRequests 0\nKeepAliveTimeout 60\nEnableSendfile On\n"
         f'ProxyPass "/files" "!"\nProxyPass "/" "http://127.0.0.1:{s.application}/" enablereuse=on keepalive=On\n'
         f'Alias "/files" "{s.www}"\n<Directory "{s.www}">\nRequire all granted\n</Directory>\n'
+        + extra
         + (f"Include {s.rules}\n" if s.rules else "")
     )
     return [*command, "-D", "FOREGROUND", "-f", f"{s.folder}/httpd.conf"]
 
 
 def lighttpd(command, s):
+    tls = ("", 'server.feature-flags = ("server.h2proto" => "disable")\n')
+    if s.tls:
+        tls = (', "mod_openssl", "mod_h2"', f'ssl.engine = "enable"\nssl.pemfile = "{s.tls.cert}"\nssl.privkey = "{s.tls.key}"\n')
     (s.folder / "lighttpd.conf").write_text(
-        'server.modules = ("mod_alias", "mod_proxy")\n'
+        f'server.modules = ("mod_alias", "mod_proxy"{tls[0]})\n{tls[1]}'
         f'server.port = {s.port}\nserver.bind = "127.0.0.1"\nserver.document-root = "{s.www}"\n'
         f"server.max-worker = {s.workers}\nserver.max-connections = 16384\nserver.max-fds = 40000\n"
-        f'server.max-keep-alive-requests = 0\nserver.errorlog = "{s.folder}/error.log"\nserver.feature-flags = ("server.h2proto" => "disable")\n'
+        f'server.max-keep-alive-requests = 0\nserver.errorlog = "{s.folder}/error.log"\n'
         f'$HTTP["url"] =~ "^/files/" {{ alias.url = ("/files/" => "{s.www}/") }}\n'
         f'else {{ proxy.server = ("" => (("host" => "127.0.0.1", "port" => {s.application}))) }}\n'
     )
@@ -215,17 +292,27 @@ def litespeed(command, s):
     """OpenLiteSpeed reads its settings from its own folder, so the image gets a copy of them in memory."""
     conf = IMAGES / "openlitespeed/usr/local/lsws/conf"
     guard = f"module mod_security {{\n modsecurity on\n modsecurity_rules_file {s.rules}\n ls_enabled 1\n}}\n" if s.rules else ""
+    secure = "secure 0"
+    if s.tls:
+        secure = f"secure 1\n keyFile {s.tls.key}\n certFile {s.tls.cert}\n enableSpdy 15\n enableQuic {int(s.quic)}"
+    if s.cache:
+        (s.folder / "cache").mkdir(mode=0o777)
+        (s.folder / "cache").chmod(0o777)
+        guard += (
+            f"module cache {{\n ls_enabled 1\n enableCache 1\n checkPublicCache 1\n checkPrivateCache 0\n qsCache 1\n reqCookieCache 1\n"
+            f" respCookieCache 1\n expireInSeconds 3600\n ignoreReqCacheCtrl 1\n maxCacheObjSize 10000000\n maxStaleAge 200\n ignoreRespCacheCtrl 0\n storagePath {s.folder}/cache\n}}\n"
+        )
     (conf / "httpd_config.conf").write_text(
         "serverName bench\nuser nobody\ngroup nogroup\npriority 0\n"
         f"httpdWorkers {s.workers}\nenableChroot 0\ninMemBufSize 60M\nswappingDir /tmp/swap\nmime conf/mime.properties\n"
         f"errorlog {s.folder}/error.log {{\n logLevel ERROR\n debugLevel 0\n rollingSize 10M\n}}\n"
-        "tuning {\n maxConnections 16384\n connTimeout 300\n maxKeepAliveReq 1000000000\n keepAliveTimeout 60\n"
+        f"tuning {{\n quicEnable {int(s.quic)}\n maxConnections 16384\n connTimeout 300\n maxKeepAliveReq 1000000000\n keepAliveTimeout 60\n"
         " maxCachedFileSize 65536\n totalInMemCacheSize 64M\n maxMMapFileSize 1M\n totalMMapCacheSize 64M\n useSendfile 1\n"
         " enableGzipCompress 0\n enableBrCompress 0\n}\n"
-        f"extprocessor application {{\n type proxy\n address http://127.0.0.1:{s.application}\n maxConns 256\n pcKeepAliveTimeout 60\n"
+        f"extprocessor application {{\n type proxy\n address http://127.0.0.1:{s.application}\n maxConns {max(256, s.connections)}\n pcKeepAliveTimeout 60\n"
         " initTimeout 60\n retryTimeout 0\n respBuffer 0\n}\n"
         f"virtualhost bench {{\n vhRoot {s.folder}/\n configFile {s.folder}/vhost.conf\n allowSymbolLink 1\n enableScript 0\n restrained 0\n}}\n"
-        f"listener web {{\n address 127.0.0.1:{s.port}\n reusePort 1\n secure 0\n map bench *\n}}\n{guard}"
+        f"listener web {{\n address 127.0.0.1:{s.port}\n reusePort 1\n {secure}\n map bench *\n}}\n{guard}"
     )
     (s.folder / "vhost.conf").write_text(
         f"docRoot {s.www}/\ncontext /files/ {{\n type static\n location {s.www}/\n allowBrowse 1\n}}\n"
@@ -235,8 +322,9 @@ def litespeed(command, s):
 
 
 def pingora(command, s):
-    (s.folder / "pingora.yaml").write_text(f"version: 1\nthreads: {s.workers}\nupstream_keepalive_pool_size: 256\n")
+    (s.folder / "pingora.yaml").write_text(f"version: 1\nthreads: {s.workers}\nupstream_keepalive_pool_size: {kept(s)}\n")
     where = [f"LISTEN=127.0.0.1:{s.port}", f"APPLICATION=127.0.0.1:{s.application}"]
+    where += [f"CERTIFICATE={s.tls.cert}", f"KEY={s.tls.key}"] if s.tls else []
     return ["env", *where, *command, "-c", f"{s.folder}/pingora.yaml"]
 
 
@@ -250,9 +338,12 @@ def zentinel(command, s):
             'filters {\n filter "rules" {\n  type "agent"\n  agent "rules"\n  failure-mode "closed"\n }\n}\n'
         )
         asks = '  filters "rules"\n'
+    protocol = 'protocol "http"\n'
+    if s.tls:
+        protocol = f'protocol "https"\n  tls {{\n   cert-file "{s.tls.cert}"\n   key-file "{s.tls.key}"\n  }}\n'
     (s.folder / "zentinel.kdl").write_text(
         f"system {{\n worker-threads {s.workers}\n}}\n"
-        f'listeners {{\n listener "web" {{\n  address "127.0.0.1:{s.port}"\n  protocol "http"\n }}\n}}\n{agent}'
+        f'listeners {{\n listener "web" {{\n  address "127.0.0.1:{s.port}"\n  {protocol} }}\n}}\n{agent}'
         f'routes {{\n route "all" {{\n  matches {{\n   path-prefix "/"\n  }}\n  upstream "application"\n{asks} }}\n}}\n'
         f'upstreams {{\n upstream "application" {{\n  target "127.0.0.1:{s.application}"\n }}\n}}\n'
         'observability {\n logging {\n  level "error"\n }\n}\n'
@@ -281,6 +372,11 @@ SERVERS = {
     "OpenLiteSpeed": ("openlitespeed", "/usr/local/lsws/bin/openlitespeed", litespeed, True),
     "Varnish": ("varnish", "/usr/sbin/varnishd", varnish, False),
 }
+
+#: The servers that speak HTTP/3 in the programs we use.
+QUIC = {"Angie", "nginx", "OpenResty", "H2O", "HAProxy", "Envoy", "Caddy", "Traefik", "OpenLiteSpeed"}
+#: The servers that keep answers in a cache without a program or a module from somebody else.
+CACHES = {"Angie", "nginx", "OpenResty", "HAProxy", "Apache", "OpenLiteSpeed", "Varnish"}
 
 #: The servers that can check requests with the OWASP rules: (image or program, path in the image, how it is set up, its firewall,
 #: the settings in IMAGES/rules it starts from, its module). We know of none for H2O and lighttpd. Varnish

@@ -1,0 +1,168 @@
+diff --git a/src/ae.c b/src/ae.c
+index 90be4e2..8fefbb2 100644
+--- a/src/ae.c
++++ b/src/ae.c
+@@ -147,24 +147,25 @@ int aeGetFileEvents(aeEventLoop *eventLoop, int fd) {
+     return fe->mask;
+ }
+ 
++/* All times here are in microseconds, whatever their names say. */
+ static void aeGetTime(long *seconds, long *milliseconds)
+ {
+     struct timeval tv;
+ 
+     gettimeofday(&tv, NULL);
+     *seconds = tv.tv_sec;
+-    *milliseconds = tv.tv_usec/1000;
++    *milliseconds = tv.tv_usec;
+ }
+ 
+ static void aeAddMillisecondsToNow(long long milliseconds, long *sec, long *ms) {
+     long cur_sec, cur_ms, when_sec, when_ms;
+ 
+     aeGetTime(&cur_sec, &cur_ms);
+-    when_sec = cur_sec + milliseconds/1000;
+-    when_ms = cur_ms + milliseconds%1000;
+-    if (when_ms >= 1000) {
++    when_sec = cur_sec + milliseconds/1000000;
++    when_ms = cur_ms + milliseconds%1000000;
++    if (when_ms >= 1000000) {
+         when_sec ++;
+-        when_ms -= 1000;
++        when_ms -= 1000000;
+     }
+     *sec = when_sec;
+     *ms = when_ms;
+@@ -344,16 +345,11 @@ int aeProcessEvents(aeEventLoop *eventLoop, int flags)
+             /* Calculate the time missing for the nearest
+              * timer to fire. */
+             aeGetTime(&now_sec, &now_ms);
++            long long wait = (shortest->when_sec - now_sec) * 1000000LL + shortest->when_ms - now_ms;
++            if (wait < 0) wait = 0;
+             tvp = &tv;
+-            tvp->tv_sec = shortest->when_sec - now_sec;
+-            if (shortest->when_ms < now_ms) {
+-                tvp->tv_usec = ((shortest->when_ms+1000) - now_ms)*1000;
+-                tvp->tv_sec --;
+-            } else {
+-                tvp->tv_usec = (shortest->when_ms - now_ms)*1000;
+-            }
+-            if (tvp->tv_sec < 0) tvp->tv_sec = 0;
+-            if (tvp->tv_usec < 0) tvp->tv_usec = 0;
++            tvp->tv_sec = wait / 1000000;
++            tvp->tv_usec = wait % 1000000;
+         } else {
+             /* If we have to check for events but need to return
+              * ASAP because of AE_DONT_WAIT we need to se the timeout
+diff --git a/src/ae_epoll.c b/src/ae_epoll.c
+index 4823c28..4752d4f 100644
+--- a/src/ae_epoll.c
++++ b/src/ae_epoll.c
+@@ -104,8 +104,8 @@ static int aeApiPoll(aeEventLoop *eventLoop, struct timeval *tvp) {
+     aeApiState *state = eventLoop->apidata;
+     int retval, numevents = 0;
+ 
+-    retval = epoll_wait(state->epfd,state->events,eventLoop->setsize,
+-            tvp ? (tvp->tv_sec*1000 + tvp->tv_usec/1000) : -1);
++    struct timespec wait = { tvp ? tvp->tv_sec : 0, tvp ? tvp->tv_usec * 1000 : 0 };
++    retval = epoll_pwait2(state->epfd,state->events,eventLoop->setsize, tvp ? &wait : NULL, NULL);
+     if (retval > 0) {
+         int j;
+ 
+diff --git a/src/wrk.c b/src/wrk.c
+index 1049f0b..f2761f0 100644
+--- a/src/wrk.c
++++ b/src/wrk.c
+@@ -1,6 +1,7 @@
+ // Copyright (C) 2012 - Will Glozer.  All rights reserved.
+ 
+ #include "wrk.h"
++#include <sys/prctl.h>
+ #include "script.h"
+ #include "main.h"
+ #include "hdr_histogram.h"
+@@ -250,6 +251,7 @@ int main(int argc, char **argv) {
+ void *thread_main(void *arg) {
+     thread *thread = arg;
+     aeEventLoop *loop = thread->loop;
++    prctl(PR_SET_TIMERSLACK, 1);
+ 
+     thread->cs = zcalloc(thread->connections * sizeof(connection));
+     tinymt64_init(&thread->rand, time_us());
+@@ -277,14 +279,14 @@ void *thread_main(void *arg) {
+         c->complete   = 0;
+         c->caught_up  = true;
+         // Stagger connects 5 msec apart within thread:
+-        aeCreateTimeEvent(loop, i * 5, delayed_initial_connect, c, NULL);
++        aeCreateTimeEvent(loop, i * 5000, delayed_initial_connect, c, NULL);
+     }
+ 
+     uint64_t calibrate_delay = CALIBRATE_DELAY_MS + (thread->connections * 5);
+     uint64_t timeout_delay = TIMEOUT_INTERVAL_MS + (thread->connections * 5);
+ 
+-    aeCreateTimeEvent(loop, calibrate_delay, calibrate, thread, NULL);
+-    aeCreateTimeEvent(loop, timeout_delay, check_timeouts, thread, NULL);
++    aeCreateTimeEvent(loop, calibrate_delay * 1000, calibrate, thread, NULL);
++    aeCreateTimeEvent(loop, timeout_delay * 1000, check_timeouts, thread, NULL);
+ 
+     thread->start = time_us();
+     aeMain(loop);
+@@ -349,7 +351,7 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
+             thread->latency_histogram, 90.0) / 1000.0L;
+     long double interval = MAX(latency * 2, 10);
+ 
+-    if (mean == 0) return CALIBRATE_DELAY_MS;
++    if (mean == 0) return CALIBRATE_DELAY_MS * 1000;
+ 
+     thread->mean     = (uint64_t) mean;
+     hdr_reset(thread->latency_histogram);
+@@ -363,7 +365,7 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
+             (thread->mean)/1000.0,
+             thread->interval);
+ 
+-    aeCreateTimeEvent(loop, thread->interval, sample_rate, thread, NULL);
++    aeCreateTimeEvent(loop, thread->interval * 1000, sample_rate, thread, NULL);
+ 
+     return AE_NOMORE;
+ }
+@@ -385,7 +387,7 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
+         aeStop(loop);
+     }
+ 
+-    return TIMEOUT_INTERVAL_MS;
++    return TIMEOUT_INTERVAL_MS * 1000;
+ }
+ 
+ static int sample_rate(aeEventLoop *loop, long long id, void *data) {
+@@ -401,7 +403,7 @@ static int sample_rate(aeEventLoop *loop, long long id, void *data) {
+     thread->requests = 0;
+     thread->start    = time_us();
+ 
+-    return thread->interval;
++    return thread->interval * 1000;
+ }
+ 
+ static int header_field(http_parser *parser, const char *at, size_t len) {
+@@ -475,7 +477,7 @@ static int delay_request(aeEventLoop *loop, long long id, void *data) {
+     connection* c = data;
+     uint64_t time_usec_to_wait = usec_to_next_send(c);
+     if (time_usec_to_wait) {
+-        return round((time_usec_to_wait / 1000.0L) + 0.5); /* don't send, wait */
++        return time_usec_to_wait; /* don't send, wait */
+     }
+     aeCreateFileEvent(c->thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
+     return AE_NOMORE;
+@@ -601,12 +603,10 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
+     if (!c->written) {
+         uint64_t time_usec_to_wait = usec_to_next_send(c);
+         if (time_usec_to_wait) {
+-            int msec_to_wait = round((time_usec_to_wait / 1000.0L) + 0.5);
+-
+             // Not yet time to send. Delay:
+             aeDeleteFileEvent(loop, fd, AE_WRITABLE);
+             aeCreateTimeEvent(
+-                    thread->loop, msec_to_wait, delay_request, c, NULL);
++                    thread->loop, time_usec_to_wait, delay_request, c, NULL);
+             return;
+         }
+         c->latest_write = time_us();

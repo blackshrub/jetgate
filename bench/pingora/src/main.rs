@@ -1,4 +1,4 @@
-//! The smallest proxy that Pingora allows. LISTEN and APPLICATION are addresses in the environment.
+//! The smallest proxy that Pingora allows. LISTEN and APPLICATION are addresses in the environment. With CERTIFICATE and KEY, two files, it speaks HTTPS.
 use async_trait::async_trait;
 use pingora::prelude::*;
 use pingora::proxy::{http_proxy_service, ProxyHttp, Session};
@@ -16,7 +16,15 @@ fn main() {
     s.bootstrap();
     let application = std::env::var("APPLICATION").unwrap().parse().unwrap();
     let mut svc = http_proxy_service(&s.configuration, P(application));
-    svc.add_tcp(&std::env::var("LISTEN").unwrap());
+    let listen = std::env::var("LISTEN").unwrap();
+    match (std::env::var("CERTIFICATE"), std::env::var("KEY")) {
+        (Ok(certificate), Ok(key)) => {
+            let mut tls = pingora::listeners::tls::TlsSettings::intermediate(&certificate, &key).unwrap();
+            tls.enable_h2();
+            svc.add_tls_with_settings(&listen, None, tls);
+        }
+        _ => svc.add_tcp(&listen),
+    }
     s.add_service(svc);
     s.run_forever();
 }

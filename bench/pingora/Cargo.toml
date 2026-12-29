@@ -11,7 +11,7 @@ name = "pingora"
 path = "src/main.rs"
 
 [dependencies]
-pingora = { version = "0.9.1", features = ["proxy"] }
+pingora = { version = "0.9.1", features = ["proxy", "openssl"] }
 async-trait = "0.1"
 
 [profile.release]
