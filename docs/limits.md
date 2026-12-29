@@ -3,6 +3,9 @@
 This page lists what version 1 does not do, so that you can decide before the installation. `jetgate check` compares an existing configuration
 with these limits. It names the line, the reason and, where there is one, the alternative.
 
+Some rarely used directives of other web servers have no counterpart in jetgate. They are not listed here one by one. `jetgate check` reports
+each of them as a mistake with its line, so none is skipped without notice.
+
 ## Systems
 
 jetgate runs on Linux, on x86-64 and ARM64 processors. There is no version for Windows, macOS or FreeBSD. On these systems it runs in a
@@ -21,6 +24,9 @@ Linux container or in a virtual machine.
 | --- | --- | --- |
 | Mail proxy with a login of its own | Mail servers check the login themselves. | [TCP forwarding](tcp.md) of the mail ports |
 | HTTP/3 to applications | Its advantage is a line that loses data. Between servers in one network that is rare. | HTTP/1.1 or [HTTP/2](applications.md#applications-over-http2) |
+
+For [TCP services](tcp.md), jetgate does not encrypt the connection to the application, limit the number of connections of one client, or
+limit their speed.
 
 ## TLS
 

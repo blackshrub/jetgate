@@ -115,7 +115,7 @@ def hero(w, servers):
         scene, style = runway(w, left, wide, top, foot, end, 990)
         words = f'<svg x="40" y="36" width="36" height="36" viewBox="0 0 64 64">{LOGO}</svg>' + text(87, 63, "jetgate", 27, "b")
         words += text(40, 134, "The fastest web server,", 52, "b") + text(40, 192, "complete in one program", 52, "b")
-        words += text(188, sign + 77, f"{rate:,}", 80, "b y", more=' letter-spacing="-3"') + text(464, sign + 47, "requests per second", 27, "b") + text(464, sign + 76, f"on two processor cores, the most of {len(servers)} web servers", 17, "q")
+        words += text(188, sign + 77, f"{rate:,}", 80, "b y", more=' letter-spacing="-3"') + text(464, sign + 47, "requests per second", 27, "b") + text(464, sign + 76, f"firewall off, on two cores: the highest of {len(servers)} web servers", 17, "q")
         rows, high, size = ((0, 1, 2, 3, 4),), 46, 20
     else:
         left, wide, sign, top, foot, end = 22, 436, 246, 446, 536, 616
@@ -123,7 +123,7 @@ def hero(w, servers):
         words = f'<svg x="22" y="26" width="38" height="38" viewBox="0 0 64 64">{LOGO}</svg>' + text(72, 54, "jetgate", 28, "b")
         for i, line in enumerate(("The fastest", "web server, complete", "in one program")):
             words += text(22, 118 + i * 47, line, 42, "b")
-        words += text(44, sign + 69, f"{rate:,}", 62, "b y", more=' letter-spacing="-2"') + text(246, sign + 38, "requests per second", 19, "b") + text(246, sign + 62, "on two cores, the most", 17, "q") + text(246, sign + 84, f"of {len(servers)} web servers", 17, "q")
+        words += text(44, sign + 69, f"{rate:,}", 62, "b y", more=' letter-spacing="-2"') + text(246, sign + 38, "requests per second", 19, "b") + text(246, sign + 62, "firewall off, two cores", 17, "q") + text(246, sign + 84, f"the highest of {len(servers)} servers", 17, "q")
         rows, high, size = ((0, 1, 2), (3, 4)), 48, 19
     under = top - high * len(rows)
     board = f'<rect x="{left + 1.5}" y="{sign}" width="{wide - 3}" height="{under - sign + 8}" rx="7" fill="#131519" stroke="{YELLOW}" stroke-width="3"/><rect x="{left}" y="{under}" width="{wide}" height="{top - under}" fill="{YELLOW}"/>'
@@ -136,7 +136,7 @@ def hero(w, servers):
         below += f'<path d="M{x + 1.5} {y}v96" stroke="{YELLOW}" stroke-width="3"/>' + text(x + 17, y + 33, figure, 42, "b y")
         below += "".join(text(x + 17, y + 64 + at * 25, line, 19, "") for at, line in enumerate(lines))
     title = (
-        f"The fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. {rate:,} requests per second on two processor cores, "
+        f"The fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. {rate:,} requests per second on two processor cores with the firewall off, "
         f"the highest rate of {len(servers)} web servers. {times} times the throughput of the second fastest with the firewall on. No request lost during upgrades. Free, with the functions that others sell."
     )
     return card(w, end + (140 if w == WIDE else 266), title, scene + board + words + below, style)

@@ -629,8 +629,12 @@ mod tests {
         let (place, asked) = (listener.local_addr().unwrap().to_string(), Arc::new(AtomicU64::new(0)));
         let count = asked.clone();
         thread::spawn(move || {
-            for _connection in listener.incoming() {
-                count.fetch_add(1, Ordering::SeqCst);
+            for connection in listener.incoming() {
+                // Some machines have a program that asks every new port with plain HTTP. Only a greeting of TLS is ours.
+                let mut first = [0];
+                if connection.is_ok_and(|mut connection| connection.read_exact(&mut first).is_ok()) && first == [0x16] {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
             }
         });
         (place, move || asked.load(Ordering::SeqCst))
