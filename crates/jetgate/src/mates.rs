@@ -52,6 +52,12 @@ const FAREWELL: u64 = 10;
 const GONE: u64 = 10_000;
 /// The others say every second that they are there. Some of that may get lost.
 const HERE: u64 = 5_000;
+/// After a shorter silence nothing was missed but what was lost on the way.
+const MISSED: u64 = 2_500;
+/// So often a server that was away asks each of the others what it has missed, once a second. An answer can get lost.
+const ASKED: u64 = 3;
+/// About so many keys go into the answer, for all limits together.
+const MOST_LEFT: usize = 16_000;
 
 /// By the number that each of them has on every server.
 type Counters = HashMap<u64, Arc<Counter>>;
@@ -276,6 +282,11 @@ impl Heard {
         now_ms.abs_diff(*self.last.get(&number).unwrap_or(&self.start))
     }
 
+    /// Whether something of what this one counted was missed, because it was silent, or this server was not there.
+    fn has_missed(&self, number: u32, now_ms: u64) -> bool {
+        self.last.get(&number).is_none_or(|last| now_ms.abs_diff(*last) > MISSED)
+    }
+
     /// Notes that this one is heard now. If it was silent for too long, or the log has said so, this is how long it was.
     fn note(&mut self, number: u32, now_ms: u64) -> Option<u64> {
         let silence = self.silence(number, now_ms);
@@ -357,11 +368,14 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
     let others: Vec<(u32, SocketAddr)> = mates.members.iter().filter(|(other, _)| *other != number).copied().collect();
     let (mut pending, mut lost, mut quiet_until) = (Pending::default(), 0, 0);
     let (mut proofs, mut last_tick): (Vec<(u64, mpsc::Sender<()>)>, Option<u64>) = Default::default();
+    // Those that this server asks what it has missed, since this tick.
+    let mut asked: Vec<(u32, u64)> = Vec::new();
     let mut socket = None;
     for tick in 0_u64.. {
         let next = Instant::now() + TICK;
         if socket.is_none() {
             socket = UdpSocket::bind(address).ok();
+            asked = others.iter().filter(|_| socket.is_some()).map(|(other, _)| (*other, tick)).collect();
             if socket.is_none() && tick == PATIENCE {
                 say::warning!(
                     "{address} is still in use over UDP. Until it is free, this server shares neither limits nor purges with its cluster."
@@ -378,7 +392,13 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                     mates.refused.fetch_add(1, Ordering::Relaxed);
                     return;
                 };
-                let silence = lock(&mates.heard).note(from.0, now_ms);
+                let mut heard = lock(&mates.heard);
+                if heard.has_missed(from.0, now_ms) {
+                    asked.retain(|(other, _)| *other != from.0);
+                    asked.push((from.0, tick));
+                }
+                let silence = heard.note(from.0, now_ms);
+                drop(heard);
                 silence.iter().for_each(|silence| lock(shared).welcome(from.1.ip(), *silence));
                 match message {
                     Message::Used { counter, keys } => {
@@ -396,6 +416,18 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
                     }
                     Message::Heard { number } => _ = pending.heard(from.0, number),
                     Message::Bye => _ = lock(&mates.heard).left.insert(from.0),
+                    Message::Ask => {
+                        let counters: Vec<_> = lock(shared).counters.iter().map(|(number, counter)| (*number, counter.clone())).collect();
+                        for (number, counter) in &counters {
+                            let keys = counter.left(MOST_LEFT / counters.len(), clock::now());
+                            send(socket, &mut cluster, &Message::Left { counter: *number, keys }, slice::from_ref(from));
+                        }
+                    }
+                    Message::Left { counter, keys } => {
+                        let Some(counter) = lock(shared).counters.get(&counter).cloned() else { return };
+                        let now = clock::now();
+                        keys.iter().for_each(|(key, left)| counter.learn(*key, *left, now));
+                    }
                     Message::Alive { .. } => {}
                 }
             }),
@@ -434,6 +466,11 @@ fn run(mates: &Mates, own: usize, shared: &Mutex<Shared>, is_over: &AtomicBool) 
         if let Some(socket) = &socket {
             // Counts that get lost are not sent again. The next tick brings newer ones.
             messages.iter().for_each(|message| send(socket, &mut cluster, message, &others));
+            for (other, _) in asked.iter().filter(|(_, since)| (tick - since).is_multiple_of(ALIVE)) {
+                let other: Vec<_> = others.iter().filter(|(number, _)| number == other).copied().collect();
+                send(socket, &mut cluster, &Message::Ask, &other);
+            }
+            asked.retain(|(_, since)| tick - since < (ASKED - 1) * ALIVE);
             for due in pending.due(now) {
                 // Who has not answered until the end takes out everything when it is back.
                 let Due::Again { message, to } = due else { continue };
@@ -598,6 +635,8 @@ mod tests {
         assert_eq!(heard.note(1, start + 100_000), None);
         assert_eq!(heard.note(2, start + 135_002), Some(60_001));
         assert_eq!(heard.note(1, start), Some(100_000), "the clock was put back");
+        assert!(heard.has_missed(3, start), "it was never heard");
+        assert_eq!([2_500, 2_501].map(|later| heard.has_missed(1, start + later)), [false, true]);
     }
 
     #[test]

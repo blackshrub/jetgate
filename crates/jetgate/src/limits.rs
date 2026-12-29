@@ -1,6 +1,7 @@
 //! Counts requests and connections, for all workers together. The servers of a cluster count requests together as well.
 use cluster::Secret;
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     hash::{BuildHasher, RandomState},
     mem,
@@ -234,6 +235,36 @@ impl Counter {
         self.tidy(shard, now);
         self.raise(shard.seen.entry(key).or_insert(Seen::new(now)), count, now);
     }
+
+    /// How much is not forgiven yet of the keys that did the most, about so many of them, for a server that has missed it. What `drain`
+    /// has still to tell is no part of it, or that server would count it twice.
+    pub fn left(&self, most: usize, now: u64) -> Vec<(u64, u32)> {
+        let (most, mut all) = (most.div_ceil(SHARDS), Vec::new());
+        for shard in &self.shards {
+            let left = |(key, seen): (&u64, &Seen)| {
+                let untold = self.forgiven(seen, now) + u64::from(seen.fresh & !LISTED) * 1000;
+                let left = u32::try_from(seen.count.saturating_sub(untold)).unwrap_or(u32::MAX);
+                (left > 0).then_some((*key, left))
+            };
+            let mut keys: Vec<_> = shard.lock().unwrap_or_else(PoisonError::into_inner).seen.iter().filter_map(left).collect();
+            if keys.len() > most {
+                keys.select_nth_unstable_by_key(most, |(_, left)| Reverse(*left));
+                keys.truncate(most);
+            }
+            all.append(&mut keys);
+        }
+        all
+    }
+
+    /// Another server knows that so much is left of this key. Where less is known here, something was missed.
+    pub fn learn(&self, key: u64, left: u32, now: u64) {
+        let shard = &mut *self.shard(key);
+        self.tidy(shard, now);
+        let known = shard.seen.entry(key).or_insert(Seen::new(now));
+        if u64::from(left) > known.count.saturating_sub(self.forgiven(known, now)) {
+            (known.last, known.count) = (known.last.max(now), left.into());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -384,6 +415,33 @@ mod tests {
         }
         assert_eq!([&first, &second].map(|counter| counter.attempt(key, 5, true, 0)), [Verdict::Refuse, Verdict::Refuse]);
         assert!(tell(&second, &first, 0).is_empty(), "nobody hears what is known already");
+    }
+
+    #[test]
+    fn who_was_away_learns_what_is_left() {
+        let [first, second] = both(1000);
+        let key = first.number(b"a");
+        // The second one has missed five bad ends, and has counted two of its own.
+        (0..5).for_each(|_| first.end(key, true, false, 0));
+        first.drain(&mut Vec::new());
+        (0..2).for_each(|_| second.end(key, true, false, 0));
+        let teach = |now| first.left(100, now).iter().for_each(|&(key, left)| second.learn(key, left, now));
+        // The last one is on its way already, and is no part of the answer.
+        first.end(key, true, false, 1000);
+        assert_eq!(first.left(100, 1000), [(key, 4000)]);
+        (0..3).for_each(|_| teach(1000));
+        tell(&first, &second, 1000);
+        assert_eq!([999, 1000].map(|later| second.attempt(key, 5, false, 1000 + later)), [Verdict::Refuse, Verdict::Pass]);
+        teach(1_000_000);
+        assert_eq!(first.left(100, 1_000_000), [], "all is forgiven");
+
+        // Of many, those that did the most.
+        for n in 0..100_000_u32 {
+            first.add(first.number(&n.to_le_bytes()), 1 + n % 50, 1_000_000);
+        }
+        let told = first.left(640, 1_000_000);
+        assert_eq!(told.len(), 640);
+        assert!(told.iter().all(|&(_, left)| left > 45_000), "{:?}", told.iter().map(|(_, left)| left).min());
     }
 
     #[test]

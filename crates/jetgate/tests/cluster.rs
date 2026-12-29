@@ -252,6 +252,22 @@ fn a_new_server_hears_the_others_while_the_one_before_still_works() {
     assert_ne!(get(&one, "/page"), page);
 }
 
+#[test]
+fn who_was_away_hears_who_is_blocked() {
+    let meeting = Meeting::new();
+    let start = |number| Server::with(&meeting.lines(number, "127.0.0.1 127.0.0.2", "key"), &[]);
+    let (one, two) = (start(1), start(2));
+    thread::sleep(TOLD);
+    drop(two);
+    let most = use_up(&one, "/1/");
+    // Longer than a count is on its way.
+    thread::sleep(TOLD);
+    let two = start(2);
+    thread::sleep(TOLD * 3 / 2);
+    assert!(!is_let_in(&two, "/1/"), "it was not there when this visitor used up the limit");
+    assert_eq!(use_up(&two, "/2/"), most, "and nobody has used up this one");
+}
+
 /// The server 127.0.0.3, which the test plays itself.
 struct Played {
     cluster: Cluster,
@@ -272,13 +288,13 @@ impl Played {
         self.socket.send_to(&datagrams[0], ("127.0.0.1", self.port)).unwrap();
     }
 
-    /// What the first server says within this time, except that it is there.
+    /// What the first server says within this time, except that it is there and that it asks what it has missed.
     fn hear(&mut self, time: Duration) -> Vec<Message> {
         let (begin, mut said, mut datagram) = (Instant::now(), Vec::new(), [0; 1500]);
         while begin.elapsed() < time {
             let Ok(length) = self.socket.recv(&mut datagram) else { continue };
             let message = self.cluster.open(&datagram[..length], since_1970()).map(|(_, message)| message);
-            said.extend(message.filter(|message| !matches!(message, Message::Alive { .. })));
+            said.extend(message.filter(|message| !matches!(message, Message::Alive { .. } | Message::Ask)));
         }
         said
     }

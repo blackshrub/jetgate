@@ -8,6 +8,8 @@ const PURGE: u8 = 3;
 const HEARD: u8 = 4;
 const ALIVE: u8 = 5;
 const BYE: u8 = 6;
+const ASK: u8 = 7;
+const LEFT: u8 = 8;
 
 /// The hash of a key and its count.
 const KEY: usize = 8 + 4;
@@ -36,6 +38,10 @@ pub enum Message {
     Alive { since_ms: u64 },
     /// The sender ends, and whoever hears this has everything that it had to say.
     Bye,
+    /// The sender has not heard this server for a while, or never, and wants to know what it has missed.
+    Ask,
+    /// The answer: how much of what each key did is not forgiven yet, in thousandths of one time. It may come twice, because it is not added.
+    Left { counter: u64, keys: Vec<(u64, u32)> },
 }
 
 impl Message {
@@ -43,16 +49,17 @@ impl Message {
     pub(crate) fn number(&self) -> Option<u64> {
         match self {
             Self::Proof { number, .. } | Self::Purge { number, .. } => Some(*number),
-            Self::Used { .. } | Self::Heard { .. } | Self::Alive { .. } | Self::Bye => None,
+            Self::Used { .. } | Self::Heard { .. } | Self::Alive { .. } | Self::Bye | Self::Ask | Self::Left { .. } => None,
         }
     }
 
     /// The texts to seal: one, several for a long list of keys, none for an empty one.
     pub(crate) fn write(&self) -> Result<Vec<Vec<u8>>, String> {
         let text = match self {
-            Self::Used { counter, keys } => {
+            Self::Used { counter, keys } | Self::Left { counter, keys } => {
+                let kind = if matches!(self, Self::Used { .. }) { USED } else { LEFT };
                 let write = |keys: &[(u64, u32)]| {
-                    let mut text = begin(USED, &[*counter]);
+                    let mut text = begin(kind, &[*counter]);
                     for (hash, count) in keys {
                         text.extend(hash.to_be_bytes());
                         text.extend(count.to_be_bytes());
@@ -83,6 +90,7 @@ impl Message {
             Self::Heard { number } => begin(HEARD, &[*number]),
             Self::Alive { since_ms } => begin(ALIVE, &[*since_ms]),
             Self::Bye => begin(BYE, &[]),
+            Self::Ask => begin(ASK, &[]),
         };
         Ok(vec![text])
     }
@@ -92,7 +100,7 @@ impl Message {
         let text = &mut &text[..];
         let [kind] = take::<1>(text)?;
         let message = match kind {
-            USED => {
+            USED | LEFT => {
                 let counter = number(text)?;
                 let (keys, []) = std::mem::take(text).as_chunks::<KEY>() else { return None };
                 if keys.is_empty() {
@@ -102,7 +110,8 @@ impl Message {
                     let key = &mut &key[..];
                     Some((number(key)?, take(key).map(u32::from_be_bytes)?))
                 };
-                Self::Used { counter, keys: keys.iter().map(read).collect::<Option<_>>()? }
+                let keys = keys.iter().map(read).collect::<Option<_>>()?;
+                if kind == USED { Self::Used { counter, keys } } else { Self::Left { counter, keys } }
             }
             PROOF => Self::Proof { number: number(text)?, answer: String::from_utf8(std::mem::take(text).to_vec()).ok()? },
             PURGE => {
@@ -117,6 +126,7 @@ impl Message {
             HEARD => Self::Heard { number: number(text)? },
             ALIVE => Self::Alive { since_ms: number(text)? },
             BYE => Self::Bye,
+            ASK => Self::Ask,
             _ => return None,
         };
         text.is_empty().then_some(message)
@@ -173,13 +183,13 @@ mod tests {
     #[test]
     fn no_reader_stumbles_over_random_bytes() {
         let mut random = Random(2);
-        let mut read = [0; 8];
+        let mut read = [0; 10];
         for round in 0..100_000 {
             // Few bits make small numbers and valid names, so that the readers come further than the first field.
             let few = [0xff, 0x7f, 0x01][round % 3];
             let mut text = vec![0];
             text.extend(random.bytes([40, ROOM - 1][round % 2]).iter().map(|byte| byte & few));
-            for kind in 0..8 {
+            for kind in 0..10 {
                 text[0] = kind;
                 if let Some(message) = Message::read(&text) {
                     assert_eq!(message.write().unwrap(), [&text[..]]);
@@ -187,7 +197,7 @@ mod tests {
                 }
             }
         }
-        assert!(read[1..7].iter().all(|&times| times > 500), "{read:?}");
-        assert_eq!((read[0], read[7], Message::read(&[])), (0, 0, None));
+        assert!(read[1..9].iter().all(|&times| times > 500), "{read:?}");
+        assert_eq!((read[0], read[9], Message::read(&[])), (0, 0, None));
     }
 }

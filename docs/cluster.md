@@ -71,6 +71,9 @@ A purge reaches the other servers with the next message, within about a tenth of
 ## Failures
 
 - **A server fails:** the others continue without waiting for it.
+- **A server was unreachable or has been restarted:** as soon as it hears the others again, it asks them for their counts. A client that has
+  been blocked in the meantime is blocked on this server as well, about one second after its return. If the servers have counted separately,
+  the higher count applies. If there are more than 16,000 clients, it receives the highest counts.
 - **A message is lost:** a purge is repeated until every server has confirmed it, for 62 seconds.
 - **A server was unreachable for more than one minute:** it may have missed a purge. As soon as it is heard again, the caches on both sides
   are emptied, so that no client receives a page that has been purged. This also applies to a server that joins later.
