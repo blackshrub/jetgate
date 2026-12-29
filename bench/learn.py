@@ -38,6 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import gather
+import relative
 
 ROOT = Path(__file__).resolve().parent.parent
 SECURE, PLAIN, FILES, APPLICATION, FORWARD = 8443, 8080, 8081, 8082, 8083
@@ -288,12 +289,16 @@ def side_by_side(folder, alone, visitor, tool, names):
     """Links the program that was just built again, with what each kind of visitor uses side by side."""
     before = folder / "before.txt"
     before.write_text("\n".join(names))
+    changed = [relative.change(one) for one in (folder / "kept").glob("*-jetgate-*.o")]
     do(*alone, sys.executable, __file__, "--gather", folder, visitor, tool.with_name("llvm-nm"))
     given = (folder / "kept/given").read_text().split("\n")
     more = [f"-Wl,--symbol-ordering-file={folder}/order.txt", "-Wl,--no-warn-symbol-ordering", f"-Wl,-T,{folder}/constants.ld"]
     done = gather.link(given, folder / "gathered", *more)
     if done.returncode:
         sys.exit(f"The program cannot be linked in the new order:\n{done.stderr[-2000:]}")
+    if relative.check(folder / "gathered") != sum(few for few, _ in changed):
+        sys.exit("Places of possible faults were lost in the last link.")
+    print(f"Not written at the start: {sum(few for few, _ in changed)} of {sum(all_ for _, all_ in changed)} places of possible faults.")
     return folder / "gathered"
 
 

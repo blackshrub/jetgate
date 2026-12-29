@@ -87,6 +87,7 @@ fn fail(message: impl Display) -> ! {
 
 fn main() {
     memory::begin();
+    faults::watch();
     rights::settle_names();
     match handover::task() {
         Some(Task::StandIn) => keeper::stand_in(),

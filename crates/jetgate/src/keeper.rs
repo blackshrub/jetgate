@@ -180,7 +180,7 @@ struct Keeper {
 
 /// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
 pub fn run(start: Start, line: Option<Line>) -> ! {
-    faults::watch();
+    faults::serve();
     let Start { place, base, mut live, shown, program, messages, caller, .. } = start;
     say::as_json(live.config.messages_json);
     let signals = Signals::catch().unwrap_or_else(|e| fail(format_args!("the system does not hand over signals: {e}")));
