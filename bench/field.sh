@@ -26,9 +26,13 @@ uname -a > results/kernel.txt
 cat /proc/cmdline >> results/kernel.txt
 { cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor 2>/dev/null || echo "no governor"; } | sort | uniq -c > results/governor.txt
 cat /sys/devices/system/cpu/smt/control > results/smt.txt 2>/dev/null || true
-sha256sum "$jetgate" "$bench"/*.py > results/programs.sha256
 
 export PATH="$IMAGES/bin:$PATH" H2O="$IMAGES/built/h2o/bin/h2o" LIGHTTPD="$IMAGES/bin/lighttpd"
+sha256sum "$jetgate" "$bench"/*.py "$(command -v wrk)" "$(command -v wrk2)" "$(command -v h2load)" > results/programs.new
+if [ "${FROM:-1}" -gt 1 ]; then
+    cmp results/programs.sha256 results/programs.new || { echo "The programs changed. Use a new results folder and start from round 1." >&2; exit 1; }
+fi
+mv results/programs.new results/programs.sha256
 cat > "$LIGHTTPD" <<'EOF'
 #!/bin/sh
 exec "$IMAGES/built/lighttpd/sbin/lighttpd" -m "$IMAGES/built/lighttpd/lib/lighttpd" "$@"
@@ -85,12 +89,27 @@ from pathlib import Path
 
 found = 0
 for file in sorted(Path("results").glob("*/*.jsonl")):
+    pending = set()
     for row in map(json.loads, file.read_text().splitlines()):
+        if "failed" in row:
+            with Path("results/failed.txt").open("a") as log:
+                print(f"{file}: {row['failed']}, {row['case']}: {row['reason'].splitlines()[0]}", file=log)
+            continue
+        if "case" not in row:
+            continue
+        key = row["server"], row["case"], row["round"]
         if row.get("disturbed"):
+            pending.add(key)
             print(f"{file}: {row['server']}, {row['case']}, round {row['round']}: DISTURBED, others {row['others']}%, {row['mhz']} MHz")
-        elif row.get("busy", 1) < 0.95:
+            continue
+        pending.discard(key)
+        if row.get("busy", 1) < 0.95:
             found += 1
             print(f"{file}: {row['server']}, {row['case']}, round {row['round']}: {row['busy']:.0%} of {row['cores']} cores")
+    if pending:
+        with Path("results/failed.txt").open("a") as log:
+            for name, case, number in sorted(pending):
+                print(f"{file}: {name}, {case}, round {number}: all attempts disturbed", file=log)
 print(f"{found} samples in which the server was not the limit")
 PY
 echo "too hot, times: $(cat /sys/devices/system/cpu/cpu*/thermal_throttle/package_throttle_count | sort -n | tail -1)" >> results/calm.txt

@@ -306,7 +306,7 @@ def place(threads, count, heavy=0):
     left = len(cores) - count
     load = application = min(max(8, 2 * count), left // 2)
     if left < 3 * count:
-        load = max(8, round(left * 0.56))
+        load = max(least[0], min(round(left * 0.56), left - least[1]))
         application = left - load
     if heavy:
         load, least = heavy * count, [heavy * count, 8]
