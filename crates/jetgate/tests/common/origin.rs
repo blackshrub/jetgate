@@ -38,6 +38,10 @@ impl Origin {
                                 return;
                             }
                         }
+                        // Another program on the machine may ask every new port who is there. That is no part of a test.
+                        if head.contains("\r\nUser-Agent: Go-http-client/") {
+                            return;
+                        }
                         let Ok(body) = content(&head, &mut reader) else { return };
                         let count = {
                             let mut all = all.lock().unwrap();
