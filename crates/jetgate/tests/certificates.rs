@@ -223,6 +223,27 @@ fn sites_that_share_a_certificate_of_another_program_all_use_it() {
 }
 
 #[test]
+fn a_repaired_chain_with_the_same_site_certificate_takes_effect() {
+    let (chain, key) = &authority().signed[0];
+    let leaf = chain.strip_suffix(&authority().middle.0).unwrap();
+    let config = "site.test {\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200\n}\n";
+    let server = Server::with(config, &[("a.pem", leaf), ("a.key", key)]);
+    // The client trusts the root and needs the server to send the intermediate.
+    fs::write(server.folder.join("a.pem"), chain).unwrap();
+    assert!(server.say("certificates").0);
+    assert!(shown(&server, "site.test") == CertificateDer::from_pem_slice(leaf.as_bytes()).unwrap());
+}
+
+#[test]
+fn a_certificate_that_starts_tomorrow_is_reported_at_startup() {
+    let (chain, key) = signed_between("site.test", 1, 90);
+    let config = "site.test {\n listen 127.0.0.1:0 tls\n rules off\n certificate a.pem a.key\n respond 200\n}\n";
+    let server = Server::with(config, &[("a.pem", &chain), ("a.key", &key)]);
+    let (is_fine, list) = server.say("certificates");
+    assert!(!is_fine && list.contains("the certificate in a.pem is not valid until") && list.contains("1 of 1 name without"), "{list}");
+}
+
+#[test]
 fn a_new_certificate_in_the_files_needs_no_reload() {
     let server = two_sites("respond 200", "respond 200", &[], true);
     let put = |(chain, key): (String, String)| {
@@ -247,6 +268,7 @@ fn a_new_certificate_in_the_files_needs_no_reload() {
         ((others[2].1.to_owned(), others[3].1.to_owned()), "a.pem is not for site.test, and the one in use is. Put another one there, or"),
         ((chain.clone(), "nothing".to_owned()), "a.key"),
         ((chain.clone(), others[3].1.to_owned()), "does not belong to the certificate"),
+        (signed_between("site.test", 1, 90), "a.pem is not valid until"),
         (signed_between("site.test", -90, -1), "a.pem ended on 20"),
     ] {
         put(files);

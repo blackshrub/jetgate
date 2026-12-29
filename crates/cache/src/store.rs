@@ -146,12 +146,12 @@ impl Store {
     pub fn with_page_limit(bytes: u64, idle: Duration, page: u64) -> Self {
         let parts = parts_for(bytes);
         let notes = (bytes as usize / parts / 4096).clamp(64, 1 << 16) / 4 * 4;
-        let budget = Budget::new(bytes);
+        // The tables stay for the lifetime of the store.
+        let tables = (size_of::<Part>() + notes * size_of::<Note>()) * parts + LANES * size_of::<Lane>();
+        let budget = Budget::with_used(bytes, tables as u64);
         let changes: Box<[_]> = (0..parts).map(|_| Arc::<Changes>::default()).collect();
         let all = changes.iter().map(|changes| Part(RwLock::new(Shard::new(budget.clone(), changes.clone(), notes)))).collect();
         let lanes = (0..LANES).map(|_| Lane::default()).collect();
-        // The tables of the store itself. Never given back.
-        std::mem::forget(budget.take(((size_of::<Part>() + notes * size_of::<Note>()) * parts + LANES * size_of::<Lane>()) as u64));
         let (hand, serial) = (AtomicUsize::new(0), AtomicU64::new(0));
         let (idle, page_limit, mixer) = (AtomicU64::new(millis(idle)), AtomicU64::new(page), RandomState::new());
         let (watchers, behind) = (Watchers::default(), RwLock::default());
@@ -187,7 +187,7 @@ impl Store {
 
     /// Whether a page of this length fits in, with what is noted about it.
     pub fn takes(&self, length: u64) -> bool {
-        length + length / 1024 + 8192 <= self.0.page_limit()
+        length.checked_add(length / 1024 + 8192).is_some_and(|bytes| bytes <= self.0.page_limit())
     }
 
     pub(crate) fn number(&self, key: &[u8]) -> u64 {
@@ -208,7 +208,11 @@ impl Store {
         if !matches!(ask.method, "GET" | "HEAD") {
             return Found::Fetch(Fill::nothing());
         }
-        let (number, mut form) = (self.0.mixer.hash_one(ask.key), Form::default());
+        self.find_numbered(ask, self.number(ask.key), now)
+    }
+
+    pub(crate) fn find_numbered(&self, ask: &Ask, number: u64, now: u64) -> Found {
+        let mut form = Form::default();
         let new = ask.settings.obey_visitor && rules::wants_new(ask.head);
         if !new && let Some(page) = self.0.fresh(number, ask.key, ask.head, &mut form, now) {
             return Found::Fresh(page);
@@ -301,8 +305,9 @@ impl Part {
 
     /// The page that should go first. The lock is free now and then while many pages are put in order.
     fn oldest(&self, regular: bool, now: u64) -> Option<(u64, Id)> {
+        let mut after = None;
         loop {
-            match self.write().oldest(regular, now) {
+            match self.write().oldest(regular, now, &mut after) {
                 Oldest::Page(used, id) => return Some((used, id)),
                 Oldest::Nothing => return None,
                 Oldest::NotSorted => {}
@@ -499,5 +504,47 @@ impl Errand {
         let fetching = Fetching::new(self.key.clone(), now);
         shard.fetching.insert(place, fetching.clone());
         Fill::new(Job { errand: self, place, fetching, old, regular, alone, draft: None })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_store_tables_do_not_keep_the_budget_alive() {
+        let store = Store::new(1 << 20, Duration::from_secs(60));
+        assert!(store.numbers().bytes > 0);
+        let budget = Arc::downgrade(&store.0.budget);
+        drop(store);
+        assert!(budget.upgrade().is_none());
+    }
+
+    #[test]
+    fn the_cost_of_a_body_must_fit_without_wrapping() {
+        let store = Store::new(1 << 20, Duration::from_secs(60));
+        assert!(!store.takes(18_428_747_250_222_997_528));
+        assert!(!store.takes(u64::MAX));
+    }
+
+    #[test]
+    fn busy_pages_do_not_hide_a_free_page_of_the_same_age() {
+        let (limit, now) = (1 << 20, 1000);
+        let store = Store::new(limit, Duration::from_secs(60));
+        let settings = Arc::new(Settings::default());
+        // More than one batch. Keep every page except the last one in the eviction order.
+        let mut pages = Vec::new();
+        for key in 0_u8..40 {
+            let ask = Ask { method: "GET", key: &[key], head: b"", settings: &settings };
+            let mut fill = store.pass(&ask, now);
+            assert!(fill.head(200, b"Cache-Control: max-age=60\r\n", now));
+            pages.push((store.number(ask.key), fill.commit(now).unwrap()));
+        }
+        pages.sort_unstable_by_key(|(number, _)| *number);
+        let need = limit - store.numbers().bytes + 1;
+        assert!(store.room(need, now).is_none());
+        pages.pop();
+        assert!(store.room(need, now).is_some());
+        assert_eq!(store.numbers().pages as usize, pages.len());
     }
 }

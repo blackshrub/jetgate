@@ -1,6 +1,6 @@
 //! Visitors who stay with the application that answered them first. A cookie says which one it was, as a hash that only this server and
 //! the others of its cluster can make, so nobody learns an address from it or can try whether a guess is right.
-use super::{Busy, Group, Member, group_of};
+use super::{Busy, Group, Member, Tried, group_of};
 use crate::{
     certificates, clock,
     http::{Names, Response},
@@ -104,9 +104,9 @@ impl Group {
     }
 
     /// Whether it still answers its own visitors. One that is paused does, until they are done or somebody ends that.
-    pub(super) fn answers_its_own(&self, own: usize, tried: u64) -> bool {
+    pub(super) fn answers_its_own(&self, own: usize, tried: &Tried) -> bool {
         let member = &self.members[own];
-        !member.is_down && !member.health.is_ended() && (own >= 64 || tried >> own & 1 == 0) && member.health.is_open(clock::now())
+        !member.is_down && !member.health.is_ended() && !tried.contains(own) && member.health.is_open(clock::now())
     }
 
     /// Its own one, if that has room.
@@ -118,7 +118,7 @@ impl Group {
 
     /// The line that lets a visitor stay with this member. Empty if nothing is to be said: they have the cookie, or it names one that
     /// only has no room at the moment, and they come back to it.
-    pub fn cookie(&self, known: &Known, own: Option<usize>, number: usize, tried: u64) -> Vec<u8> {
+    pub fn cookie(&self, known: &Known, own: Option<usize>, number: usize, tried: &Tried) -> Vec<u8> {
         let Some(Sticky { name, time, values }) = &self.sticky else { return Vec::new() };
         if own.is_some_and(|own| values[own] == values[number] || self.answers_its_own(own, tried)) {
             return Vec::new();

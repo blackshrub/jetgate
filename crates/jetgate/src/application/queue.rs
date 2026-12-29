@@ -1,5 +1,5 @@
 //! Requests that wait while all applications of a group are at their limit. All workers share the line, and whoever came first is next.
-use super::{Busy, Group, Refused};
+use super::{Busy, Group, Refused, Tried};
 use crate::runtime::{call, here};
 use std::{
     collections::{HashMap, VecDeque},
@@ -44,7 +44,7 @@ struct Place<'a> {
 }
 
 impl Front {
-    fn add(&mut self, own: Option<usize>) {
+    pub(super) fn add(&mut self, own: Option<usize>) {
         match own {
             Some(own) if !self.wants(own) => self.wanted.push(own),
             Some(_) => {}
@@ -89,7 +89,12 @@ impl Queue {
     /// What everybody in the line waits for.
     pub fn front(&self) -> Front {
         let mut front = Front::default();
-        self.line().iter().for_each(|waiting| front.add(waiting.own));
+        for waiting in self.line().iter() {
+            front.add(waiting.own);
+            if front.takes_any {
+                break;
+            }
+        }
         front
     }
 
@@ -165,13 +170,14 @@ impl Drop for Place<'_> {
 impl Group {
     /// Waits until somebody has room, for as long as the group allows. A visitor who stays with one of them waits for that one, and goes
     /// elsewhere only when the time is over.
-    pub async fn wait(&self, key: &[u8], tried: u64, own: Option<usize>) -> Result<(usize, Busy), Refused> {
+    pub async fn wait(&self, key: &[u8], tried: &Tried, own: Option<usize>) -> Result<(usize, Busy), Refused> {
         let Some((queue, most, time)) = &self.queue else { return Err(Refused::Full) };
         let own_now = || own.filter(|&own| self.answers_its_own(own, tried));
         let id = |own: usize| self.members[own].id();
         let elsewhere = || {
+            own_now().ok_or(Refused::Full)?;
             let front = queue.front();
-            if own_now().is_some() && front.leaves(None) { self.look_behind(&front, key, tried) } else { Err(Refused::Full) }
+            if front.leaves(None) { self.look_behind(&front, key, tried) } else { Err(Refused::Full) }
         };
         let Some(place) = queue.line_up(*most, own_now().map(id)) else { return elsewhere() };
         let until = here().now() + time.as_millis() as u64;

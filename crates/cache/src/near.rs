@@ -2,7 +2,7 @@
 //! threads share: with one page that everybody wants, these are what costs the most time.
 use crate::store::{Ask, Found, Store};
 use crate::stored::Stored;
-use crate::{rules, vary};
+use crate::{Fill, rules, vary};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -19,10 +19,9 @@ pub struct Held<T> {
     pub more: T,
     key: Box<[u8]>,
     /// What tells it apart from other forms of the page.
-    names: Option<Arc<[u8]>>,
     text: Vec<u8>,
     /// How the one said it who brought it here.
-    words: Box<[Box<[u8]>]>,
+    words: Box<[Option<Box<[u8]>>]>,
     /// The state of its part of the store when it was found there, and the time.
     changes: Cell<u64>,
     looked: Cell<u64>,
@@ -56,6 +55,9 @@ impl<T> Default for Near<T> {
 impl<T: Default> Near<T> {
     /// The same as `Store::find`.
     pub fn find(&self, store: &Store, ask: &Ask, now: u64) -> Look<T> {
+        if !matches!(ask.method, "GET" | "HEAD") {
+            return Look::Far(Found::Fetch(Fill::nothing()));
+        }
         let number = store.number(ask.key);
         let group = (number >> 20) as usize % (SLOTS / GROUP) * GROUP;
         let changes = store.changes(number);
@@ -69,7 +71,7 @@ impl<T: Default> Near<T> {
             store.count_hit();
             return Look::Near(held.clone());
         }
-        let page = match store.find(ask, now) {
+        let page = match store.find_numbered(ask, number, now) {
             Found::Fresh(page) => page,
             other => return Look::Far(other),
         };
@@ -91,12 +93,12 @@ impl<T: Default> Near<T> {
             *slot = Slot::Seen(number, now);
             return Look::Far(Found::Fresh(page));
         }
-        let names: Option<Arc<[u8]>> = page.vary().map(Into::into);
-        let text = names.as_deref().map(|names| vary::text(names, ask.head)).unwrap_or_default();
-        let words = names.iter().flat_map(|names| vary::words(names, ask.head)).map(Into::into).collect();
+        let names = page.vary();
+        let text = names.map(|names| vary::text(names, ask.head)).unwrap_or_default();
+        let words = names.into_iter().flat_map(|names| vary::words(names, ask.head)).map(|word| word.map(Into::into)).collect();
         let key = ask.key.into();
         let (changes, looked, used) = (changes.into(), now.into(), now.into());
-        let held = Rc::new(Held { page, more: T::default(), key, names, text, words, changes, looked, used });
+        let held = Rc::new(Held { page, more: T::default(), key, text, words, changes, looked, used });
         *slot = Slot::Held(number, held.clone());
         Look::Near(held)
     }
@@ -136,8 +138,8 @@ impl<T> Slot<T> {
 
 impl<T> Held<T> {
     fn is_for(&self, ask: &Ask) -> bool {
-        let says_the_same = |names| vary::words(names, ask.head).eq(self.words.iter().map(|word| &**word));
-        *self.key == *ask.key && self.names.as_deref().is_none_or(|names| says_the_same(names) || vary::text(names, ask.head) == self.text)
+        let says_the_same = |names| vary::words(names, ask.head).eq(self.words.iter().map(Option::as_deref));
+        *self.key == *ask.key && self.page.vary().is_none_or(|names| says_the_same(names) || vary::text(names, ask.head) == self.text)
     }
 
     /// The store would say the same.
@@ -145,7 +147,6 @@ impl<T> Held<T> {
         self.changes.get() == changes
             && now.saturating_sub(self.looked.get()) < TRUST
             && self.page.is_fresh(now)
-            && matches!(ask.method, "GET" | "HEAD")
             && !(ask.settings.obey_visitor && rules::wants_new(ask.head))
     }
 }

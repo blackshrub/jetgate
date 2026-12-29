@@ -1,5 +1,5 @@
 //! What `jetgate certificates` shows.
-use crate::setup::Live;
+use crate::{clock, setup::Live};
 use certificates::{Certificate, covers, day};
 use config::{model, report::count};
 use std::{
@@ -61,7 +61,7 @@ fn rows(live: &Live, now: u64) -> BTreeSet<Row> {
         }
         for name in names {
             let fitting = shown.iter().enumerate().filter_map(|(at, one)| Some((at, one.as_ref()?)));
-            let found = fitting.filter(|(_, one)| covers(&one.names, &name)).min_by_key(|(_, one)| one.until);
+            let found = fitting.filter(|(_, one)| covers(&one.names, &name)).min_by_key(|(_, one)| (one.from <= now, one.until));
             let path = paths.get(found.map_or(0, |(at, _)| at));
             let troubles = &live.ports.troubles;
             let known = if path.is_some() { troubles.of_site(site) } else { troubles.of_name(&name) };
@@ -110,13 +110,20 @@ fn row(name: String, found: Option<&Certificate>, path: Option<&String>, mut tro
     let own = path.map(|path| format!("not by jetgate, in {path}"));
     let by = own.unwrap_or_else(|| found.map_or("by jetgate".to_owned(), |one| format!("by jetgate, about {}", day(one.renewal()))));
     let is_wrong = path.is_some() && trouble.is_some();
-    let is_bad = is_wrong || found.is_none_or(|one| one.is_ending(now));
+    let is_bad = is_wrong || found.is_none_or(|one| one.from > now || one.is_ending(now));
     if trouble.is_none() && is_bad {
         let more = "See how jetgate can do that by itself with: jetgate words certificate";
         trouble = Some(match (found, path) {
             (None, None) => "the certificate is ordered, and not here yet. The log says it when it comes.".to_owned(),
             (None, Some(path)) => {
                 format!("the certificate in {path} is for other names, so browsers warn their users. Get one that has this name too.")
+            }
+            (Some(one), _) if one.from > now => {
+                let place = path.map_or_else(String::new, |path| format!(" in {path}"));
+                format!(
+                    "the certificate{place} is not valid until {}. Check the server clock or use a certificate that is valid now.",
+                    clock::date(one.from)
+                )
             }
             (Some(one), None) if one.until > now => "the next certificate is late. The log says why.".to_owned(),
             (Some(_), None) => "the certificate has ended, so browsers warn their users. The log says why there is no new one.".to_owned(),

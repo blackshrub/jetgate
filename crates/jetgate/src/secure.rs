@@ -231,10 +231,18 @@ impl Ports {
         *self.lacks[site].write().unwrap_or_else(PoisonError::into_inner) = Some(lacks);
     }
 
+    fn serving(&self, site: usize) -> Option<(&Tls, usize)> {
+        self.ports.iter().flatten().find_map(|port| Some((&port.tls, port.sites.iter().position(|&own| own == site)?)))
+    }
+
+    /// Whether visitors already receive these complete chains.
+    pub fn shows(&self, site: usize, certificates: &[Certificate]) -> bool {
+        self.serving(site).is_some_and(|(tls, place)| tls.shows(place, certificates))
+    }
+
     /// The certificates that new visitors of a site get, without those of their authorities.
     pub fn shown(&self, site: usize) -> Vec<CertificateDer<'static>> {
-        let place = |port: &Arc<Port>| Some(port.tls.shown(port.sites.iter().position(|&own| own == site)?));
-        self.ports.iter().flatten().find_map(place).unwrap_or_default()
+        self.serving(site).map(|(tls, place)| tls.shown(place)).unwrap_or_default()
     }
 
     /// Whether the site has a certificate for this name.

@@ -121,14 +121,15 @@ impl Lab {
         Wanted { names: names.iter().map(ToString::to_string).collect(), issuer, profile: None, files: Vec::new() }
     }
 
-    fn run(&self, wanted: Wanted, now: u64) -> Server {
-        let (time, control, answers) = (Arc::new(AtomicU64::new(now)), Arc::new(Control::default()), self.answers.clone());
+    fn run(&self, wanted: Wanted, start: u64) -> Server {
+        let (time, control, answers) = (Arc::new(AtomicU64::new(start)), Arc::new(Control::default()), self.answers.clone());
         let clock = time.clone();
         let settings = Settings {
             folder: self.folder.join("store"),
             roots: vec![CertificateDer::from_pem_file(self.programs.join("pebble.minica.pem")).unwrap()],
             control: control.clone(),
-            clock: Box::new(move || clock.load(Ordering::SeqCst)),
+            // The issuer uses real time. Keep pace with it until the test advances to a renewal date.
+            clock: Box::new(move || clock.load(Ordering::SeqCst).max(now())),
         };
         let (send, events) = channel();
         let thread = thread::spawn(move || run(&settings, &[wanted], &answers, |_, event| send.send(event).unwrap()));

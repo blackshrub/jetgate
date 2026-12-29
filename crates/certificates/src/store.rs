@@ -167,6 +167,9 @@ pub fn look(files: &[crate::Files], names: &[String], now: u64) -> Result<(Certi
     for (path, key, password) in files {
         match read(path, key, password.as_deref()) {
             Err(why) => wrong.push(why),
+            Ok((found, _)) if found.from > now => {
+                wrong.push(format!("The certificate in {} is not valid yet. Use a certificate that is valid now.", path.display()));
+            }
             Ok((found, _)) if found.until <= now => {
                 wrong.push(format!("The certificate in {} ended on {}.", path.display(), day(found.until)));
             }

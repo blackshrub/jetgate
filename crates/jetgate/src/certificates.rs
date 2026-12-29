@@ -36,7 +36,7 @@ struct Order {
     /// The numbers of the sites that show it.
     sites: Vec<usize>,
     /// The one in use.
-    shown: Option<CertificateDer<'static>>,
+    shown: Option<tls::Certificate>,
     /// The last problem that was said.
     said: String,
 }
@@ -195,8 +195,7 @@ impl Keeper {
         let order = &mut self.orders[place];
         match event {
             Event::Ready { names, chain, key, until } => {
-                let first = chain.first().cloned();
-                if order.shown == first {
+                if order.shown.as_ref().is_some_and(|shown| shown.chain() == chain) {
                     return;
                 }
                 let certificate = match tls::Certificate::from_der(chain, &key) {
@@ -205,7 +204,7 @@ impl Keeper {
                 };
                 let (names, lacks): (Vec<_>, Vec<_>) = order.wanted.names.iter().cloned().partition(|name| covers(&names, name));
                 order.sites.iter().for_each(|&site| self.live.ports.renew(site, slice::from_ref(&certificate), lacks.clone()));
-                (order.shown, order.said) = (first, String::new());
+                (order.shown, order.said) = (Some(certificate), String::new());
                 if !is_start {
                     say::info!("{}: the certificate is here and in use. It is good until {}.", names.join(", "), clock::date(until));
                 }

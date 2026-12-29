@@ -115,9 +115,9 @@ pub async fn send_smaller(client: &mut Client<'_>, known: &mut Known<'_>, whole:
         sender.tell(known, &mut head, None, Some(length));
         sender.head = Some(head);
     }
-    let mut at = 0;
+    let (mut parts, mut at) = (whole.parts(), 0);
     loop {
-        let part = whole.part(at).await?;
+        let part = parts.next().await?;
         at += part.len() as u64;
         if sender.send(client, known, part, if at < length { Then::More } else { Then::Nothing }).await? {
             return Ok(());

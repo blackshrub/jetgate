@@ -6,6 +6,7 @@ use crate::vary::Form;
 use crate::wait::Fetching;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed, Ordering::Release};
 
@@ -229,17 +230,25 @@ impl Shard {
         }
     }
 
-    pub fn oldest(&mut self, regular: bool, now: u64) -> Oldest {
+    pub fn oldest(&mut self, regular: bool, now: u64, after: &mut Option<Place>) -> Oldest {
         let mut best: Option<(u64, Id)> = None;
         for _ in 0..STEPS {
-            let first = self.order[usize::from(regular)].first().copied();
-            let Some((queued, key, form)) = first else { return Oldest::Nothing };
+            let order = &self.order[usize::from(regular)];
+            let first = match *after {
+                Some(place) => order.range((Excluded(place), Unbounded)).next(),
+                None => order.first(),
+            };
+            let Some(&(queued, key, form)) = first else { return Oldest::Nothing };
             let Some(page) = self.page((key, form)) else { return Oldest::Nothing };
             let (busy, stays) = (page.busy(), regular || !page.again.load(Relaxed));
             let used = if busy { now } else { page.used.load(Relaxed) }.max(queued);
-            if used == queued && (busy || stays) {
-                // All others are younger.
-                return if busy { Oldest::Nothing } else { Oldest::Page(used, (key, form)) };
+            if used == queued && stays {
+                if !busy {
+                    return Oldest::Page(used, (key, form));
+                }
+                // Other pages of the same age may be free. Resume after this one even across lock breaks.
+                *after = Some((queued, key, form));
+                continue;
             }
             self.requeue((key, form), used);
             if stays && !busy && best.is_none_or(|(time, _)| used < time) {
@@ -271,6 +280,16 @@ impl Shard {
     /// The latest fetch of a page.
     pub fn running(&self, id: Id) -> Option<&Arc<Fetching>> {
         self.fetching.range((id.0, id.1, 0)..=(id.0, id.1, u64::MAX)).next_back().map(|(_, fetching)| fetching)
+    }
+
+    /// All serials of this form are next to one another. Leave unrelated fetches alone.
+    pub fn stop_for(&mut self, id: Id) -> Vec<Arc<Fetching>> {
+        let mut stopped = Vec::new();
+        let serials = (id.0, id.1, 0)..=(id.0, id.1, u64::MAX);
+        while let Some((&place, _)) = self.fetching.range(serials.clone()).next() {
+            stopped.extend(self.fetching.remove(&place));
+        }
+        stopped
     }
 
     /// Takes out the fetches that fit. The caller ends them once the lock is free.
@@ -319,5 +338,23 @@ impl Hasher for AsIs {
 
     fn write_u64(&mut self, number: u64) {
         self.0 = number;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finishing_a_form_only_detaches_fetches_for_that_form() {
+        let mut shard = Shard::new(Budget::new(1 << 20), Arc::default(), 4);
+        let others = [(1, 3, 0), (2, 2, 0), (2, 4, 0), (3, 3, 0)];
+        for place in others.into_iter().chain([(2, 3, 0), (2, 3, u64::MAX)]) {
+            shard.fetching.insert(place, Fetching::new(Arc::default(), 1));
+        }
+        let stopped = shard.stop_for((2, 3));
+        assert_eq!(stopped.len(), 2);
+        assert!(stopped.iter().all(|fetching| !fetching.is_over()));
+        assert!(shard.fetching.keys().copied().eq(others));
     }
 }

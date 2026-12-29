@@ -165,11 +165,17 @@ fn nobody_asks_the_application_for_a_page_that_lies_behind() {
 
 /// A site with one page that lies only behind the store.
 fn with_one_page(settings: impl FnOnce(&mut cache::Settings), answer: &str) -> (Site, Arc<Place>) {
-    let site = Site::with(Store::new(16 << 20, Duration::from_secs(3600)), settings);
+    with_body(settings, answer, b"page")
+}
+
+const LIMIT: u64 = 16 << 20;
+
+fn with_body(settings: impl FnOnce(&mut cache::Settings), answer: &str, body: &[u8]) -> (Site, Arc<Place>) {
+    let site = Site::new(LIMIT, settings);
     let place = Place::behind(&site.store);
     for _ in 0..site.settings.uses {
         if let Found::Fetch(fill) = site.ask("/a", "", NOW) {
-            complete(fill, 200, answer, b"page", NOW);
+            complete(fill, 200, answer, body, NOW);
         }
     }
     place.write(&site.store);
@@ -287,6 +293,37 @@ fn a_page_without_room_is_only_for_one() {
     assert_eq!((whole(&page), site.store.numbers().pages), (b"page".to_vec(), 0));
     drop(all);
     assert_eq!(kind(&site.ask("/a", "", LATER)), "behind");
+}
+
+#[test]
+fn a_304_without_room_serves_only_the_waiting_visitor() {
+    let body = vec![b'x'; 64 * 1024];
+    let (site, place) = with_body(|_| {}, MINUTE, &body);
+    let (fill, _held) = renew_without_room(&site, &place);
+    let page = fill.refresh(b"", LATER).unwrap();
+    assert!(page.is_fresh(LATER) && whole(&page) == body);
+    assert_eq!(site.store.numbers().pages, 0);
+}
+
+#[test]
+fn an_identical_200_still_pays_for_the_body() {
+    let body = vec![b'x'; 64 * 1024];
+    let (site, place) = with_body(|_| {}, MINUTE, &body);
+    let empty = site.store.numbers().bytes;
+    let (fill, held) = renew_without_room(&site, &place);
+    drop(held);
+    complete(fill, 200, MINUTE, &body, LATER).unwrap();
+    let numbers = site.store.numbers();
+    assert_eq!(numbers.pages, 1);
+    assert!(numbers.bytes >= empty + body.len() as u64);
+}
+
+fn renew_without_room(site: &Site, place: &Place) -> (Fill, cache::Room) {
+    // The headers fit, but the body from disk can only be used for this request.
+    let held = site.store.room(LIMIT - site.store.numbers().bytes - 4096, LATER).unwrap();
+    let Found::Renew { fill, .. } = behind(site.ask("/a", "", LATER)).arrive(place.read("/a", ""), LATER) else { panic!() };
+    assert_eq!(site.store.numbers().pages, 0);
+    (fill, held)
 }
 
 #[test]

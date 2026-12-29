@@ -1,6 +1,6 @@
 //! What happens to a request, whichever protocol brought it.
 use crate::{
-    application::{self, Busy, Connected, Contact, Group, Member, Refused, Secured, sticky},
+    application::{self, Busy, Connected, Contact, Group, Member, Refused, Secured, Tried, sticky},
     buffers::Kind,
     clock, errors,
     files::{self, Offer, Sent},
@@ -1746,14 +1746,14 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
     };
     let started = here().now();
     let own = group.own(&plan.known);
-    let (mut tried, mut tries, mut status) = (0, 0, 502);
+    let (mut tried, mut tries, mut status) = (Tried::default(), 0, 502);
     let mut again = None;
     loop {
         let is_again = again.is_some();
         // From here on it counts as busy, so that nobody ends it.
-        let mut chosen = again.take().map_or_else(|| group.choose(&key, tried, bound.or(own)), Ok);
+        let mut chosen = again.take().map_or_else(|| group.choose(&key, &tried, bound.or(own)), Ok);
         if matches!(chosen, Err(Refused::Full)) && group.has_queue() {
-            chosen = Reused::new(group.wait(&key, tried, bound.or(own))).await;
+            chosen = Reused::new(group.wait(&key, &tried, bound.or(own))).await;
         }
         let (number, busy) = match chosen {
             Ok(chosen) => chosen,
@@ -1769,7 +1769,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
             }
         };
         let member = &busy.0;
-        plan.known.place = group.cookie(&plan.known, own, number, tried);
+        plan.known.place = group.cookie(&plan.known, own, number, &tried);
         let since = (plan.known.setup.counts() || member.is_timed()).then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
         let used =
@@ -1780,7 +1780,6 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
             None => member.connect(times.connect, &contact).await,
         };
         let has_left = link.is_ok() && !busy.is_over();
-        let now_tried = tried | 1u64.checked_shl(number as u32).unwrap_or(0);
         let fault = match link {
             _ if busy.is_over() => Fault::ended(),
             Err(e) => Fault::away(&e, times.connect),
@@ -1792,7 +1791,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
                     bound::reserve(client, &plan.known, &link);
                 }
                 link.start_to_send(request, false);
-                let has_others = is_repeatable && tries + 1 < most && group.has_more(now_tried);
+                let has_others = is_repeatable && tries + 1 < most && group.has_more(&tried, number);
                 let wait = app.fcgi().filter(|fcgi| fcgi.keeps && is_fresh && !is_memcached).map(|_| member.wait());
                 let asked = match busy.unless_over(pin!(ask(client, plan, app, &link, whole, has_others))).await {
                     Err(_) if busy.is_over() => {
@@ -1864,7 +1863,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         } else if !busy.is_over() {
             member.has_failed(|| if fault.why().is_empty() { format!("it answered with {status}") } else { fault.why().to_owned() });
         }
-        (tried, tries) = (now_tried, tries + 1);
+        tries += 1;
         let is_wanted = match status {
             _ if fault.is_answer() => true,
             504 => retry.on_timeout,
@@ -1874,6 +1873,7 @@ async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App)
         if !is_wanted || !has_time || tries >= most || has_left && !is_repeatable {
             return Ok(Some(plan.failed(app, status)));
         }
+        tried.insert(number);
     }
 }
 
@@ -2350,19 +2350,18 @@ async fn inspect_answer<'s>(
     let Some((number, t)) = &mut plan.inspection else { return Ok(Ok(last)) };
     let (firewall, watch) = setup.firewall(*number);
     let limit = firewall.program.settings.response_limit;
-    let mut whole = part.to_vec();
-    while !last && whole.len() <= limit {
+    while !last && part.len() <= limit {
         match source.next().await {
             Ok((next, is_last)) => {
                 last = is_last;
-                whole.extend_from_slice(&next);
+                part.append(&next);
             }
             Err(e) => return Ok(Err(broken(plan, app, &e))),
         }
     }
     // One byte more than the rules read tells them that there is more. What is not packed, whatever it says, is read as it is.
-    let text = packing.map(|packing| packing.unpack(&whole, limit.saturating_add(1))).filter(|text| !text.is_empty());
-    let seen = text.as_deref().unwrap_or(&whole);
+    let text = packing.map(|packing| packing.unpack(part, limit.saturating_add(1))).filter(|text| !text.is_empty());
+    let seen = text.as_deref().unwrap_or(part);
     let verdict = firewall.response_body(&mut watch.borrow_mut(), t, Some(seen));
     let verdict = plan.second_opinion(verdict, true, |known, firewall, watch, t| {
         let lines = known.reply.lines.split(|&byte| byte == b'\n');
@@ -2374,7 +2373,6 @@ async fn inspect_answer<'s>(
             verdict => verdict,
         }
     });
-    *part = Text::from(whole).into();
     let next = plan.follow(&verdict);
     if next.is_some() {
         plan.keep_nothing();

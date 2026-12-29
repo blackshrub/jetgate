@@ -1,7 +1,7 @@
 //! Connections that go on to an application, whatever is spoken in them. The name in their TLS greeting says to which one. With `tcp://`
 //! they go on as they came, with `tls://` jetgate takes the encryption off.
 use crate::{
-    application::{Busy, Connected, Contact, Group, Refused},
+    application::{Busy, Connected, Contact, Group, Refused, Tried},
     clock,
     exchange::fault::Fault,
     known::Visitor,
@@ -309,7 +309,7 @@ pub fn key_of(group: &Group, client: IpAddr) -> Vec<u8> {
 }
 
 /// The server whose turn it is, without those that were tried.
-pub async fn turn(group: &Group, stream: &Stream, key: &[u8], tried: u64) -> Option<(usize, Busy)> {
+pub async fn turn(group: &Group, stream: &Stream, key: &[u8], tried: &Tried) -> Option<(usize, Busy)> {
     let mut chosen = group.choose(key, tried, None);
     if matches!(chosen, Err(Refused::Full)) {
         chosen = group.wait(key, tried, None).await;
@@ -326,9 +326,9 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Conn
     let key = key_of(group, client);
     // What the application learns goes together with the first bytes of the visitor.
     let contact = Contact { from: stream.app_from, ..Contact::default() };
-    let mut tried = 0;
+    let mut tried = Tried::default();
     for _ in 0..group.members().len() {
-        let (number, busy) = turn(group, stream, &key, tried).await?;
+        let (number, busy) = turn(group, stream, &key, &tried).await?;
         let member = &busy.0;
         let since = Instant::now();
         match member.connect(stream.connect, &contact).await {
@@ -344,7 +344,7 @@ async fn connect(setup: &Setup, stream: &Stream, client: IpAddr) -> Option<(Conn
                 complain(stream, &member.name, fault.why());
             }
         }
-        tried |= 1u64.checked_shl(number as u32).unwrap_or(0);
+        tried.insert(number);
     }
     None
 }

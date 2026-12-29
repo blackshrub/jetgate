@@ -65,6 +65,44 @@ fn a_page_that_breaks_off_is_no_whole_one() {
 }
 
 #[test]
+fn fragmented_pages_finish_even_when_the_budget_fills_up() {
+    let site = Site::new(1 << 20, |_| ());
+    let mut fill = site.fetch("/", "", NOW);
+    assert!(fill.head(200, &head(65_536, ""), NOW));
+    let coming = fill.coming().unwrap();
+    let reserved = site.store.numbers().bytes;
+    let _rest = site.store.room((1 << 20) - reserved, NOW).unwrap();
+    let byte: Arc<[u8]> = b"x"[..].into();
+    for _ in 0..65_536 {
+        assert!(fill.piece(Arc::default(), NOW));
+        assert!(fill.piece(byte.clone(), NOW));
+    }
+    let kept = fill.commit(NOW).unwrap();
+    assert_eq!(kept.pieces().concat(), vec![b'x'; 65_536]);
+    assert_eq!(text(&coming, 0), "x");
+    assert!(matches!(coming.piece(1), More::Piece(part) if part.len() == 65_535));
+    assert!(matches!(coming.piece(2), More::End));
+    assert!(site.store.numbers().bytes <= 1 << 20);
+}
+
+#[test]
+fn a_short_commit_wakes_readers_waiting_for_the_rest() {
+    let site = Site::new(1 << 20, |_| ());
+    let mut fill = site.fetch("/", "", NOW);
+    let (ticket, _) = site.wait("/", NOW);
+    assert!(fill.head(200, &head(8, ""), NOW));
+    assert!(fill.piece(b"half"[..].into(), NOW));
+    let mut coming = ticket.coming(NOW).unwrap();
+    let calls = Calls::default();
+    coming.on_more(1, calls.hook());
+    assert_eq!(calls.count(), 0);
+    assert!(fill.commit(NOW).is_none());
+    assert_eq!(calls.count(), 1);
+    assert!(matches!(coming.piece(1), More::Broken));
+    assert_eq!(kind(&ticket.again(NOW)), "fetch");
+}
+
+#[test]
 fn a_purge_does_not_cut_off_those_who_send_a_page_already() {
     let site = Site::new(1 << 20, |_| ());
     let (mut fill, ticket) = (site.fetch("/", "", NOW), site.wait("/", NOW).0);
@@ -72,6 +110,7 @@ fn a_purge_does_not_cut_off_those_who_send_a_page_already() {
     assert!(fill.piece(b"half"[..].into(), NOW));
     let coming = ticket.coming(NOW).unwrap();
     site.store.purge(b"/");
+    assert!(fill.piece(Arc::default(), NOW));
     assert!(fill.piece(b"rest"[..].into(), NOW));
     assert!(fill.commit(NOW).is_none(), "it may be from before the purge");
     assert_eq!((text(&coming, 1), text(&coming, 2)), ("rest".into(), "end".into()));
@@ -154,4 +193,16 @@ fn a_thread_keeps_what_it_is_asked_for_again() {
     assert!(!near.tidy(NOW + 60_000));
     assert!(near.tidy(NOW + 62_000));
     assert_eq!(find("/forms", forms[0], NOW + 3000).0, "far");
+}
+
+#[test]
+fn a_thread_keeps_values_with_their_own_vary_field() {
+    let site = Site::new(1 << 20, |_| ());
+    let near = Near::<()>::default();
+    let find = |head: &[u8]| near.find(&site.store, &Ask { method: "GET", key: b"/", head, settings: &site.settings }, NOW);
+    let first = "Color: size\r\n";
+    site.put("/", first, &format!("Vary: Color, Size\r\n{MINUTE}"), b"one", NOW).unwrap();
+    assert!(matches!(find(first.as_bytes()), Look::Far(Found::Fresh(_))));
+    assert!(matches!(find(first.as_bytes()), Look::Near(_)));
+    assert!(matches!(find(b"Size: size\r\n"), Look::Far(Found::Fetch(_))));
 }

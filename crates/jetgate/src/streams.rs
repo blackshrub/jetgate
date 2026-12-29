@@ -12,7 +12,7 @@ use crate::{
 };
 use protocols::Fields;
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, LazyCell, RefCell},
     hash::{BuildHasher, RandomState},
     io::{self, ErrorKind},
     mem,
@@ -136,8 +136,8 @@ async fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) {
             Some(length) => Body::Length(length),
             None => Body::Chunked,
         };
-        let (key, mut room) = (websocket_key(), http::Fields::new());
-        match http::request_of(request.fields.iter(), request.fields.has_odd, request.version, body, &key, &mut room) {
+        let (key, mut room) = (LazyCell::new(websocket_key), http::Fields::new());
+        match http::request_of(request.fields.iter(), request.fields.has_odd, request.version, body, || &*key, &mut room) {
             Ok(r) => {
                 client.expects.set(r.expects);
                 exchange::prepare(&setup, &visitor, &r)

@@ -43,8 +43,9 @@ pub fn text(names: &[u8], request: &[u8]) -> Vec<u8> {
 }
 
 /// The same, but as the request says it. Equal words mean equal forms, and to compare them is much faster.
-pub fn words<'a>(names: &'a [u8], request: &'a [u8]) -> impl Iterator<Item = &'a [u8]> {
-    let of = move |name: &'a [u8]| [name].into_iter().chain(heads::values(request, name));
+/// A boundary cannot be confused with an empty value or a value spelling a header name.
+pub fn words<'a>(names: &'a [u8], request: &'a [u8]) -> impl Iterator<Item = Option<&'a [u8]>> {
+    let of = move |name: &'a [u8]| std::iter::once(None).chain(heads::values(request, name).map(Some));
     names.split(|byte| *byte == b',').flat_map(of)
 }
 

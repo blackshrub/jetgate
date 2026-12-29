@@ -377,25 +377,10 @@ impl Whole {
         }
     }
 
-    /// A part of it, from this place on.
-    pub async fn part(&self, at: u64) -> io::Result<Part> {
-        let end = self.length().min(at + SLICE);
+    pub fn parts(&self) -> Parts<'_> {
         match self {
-            Self::Page(page, _) => {
-                let mut start = 0;
-                for piece in page.pieces() {
-                    let next = start + piece.len() as u64;
-                    if at < next {
-                        return Ok(Part::shared(Rc::new(piece.clone()), (at - start) as usize, (end.min(next) - start) as usize));
-                    }
-                    start = next;
-                }
-                Ok(Part::EMPTY)
-            }
-            Self::File(file) => match file.part(&(at..end)) {
-                Some(part) => Ok(part),
-                None => socket::read(file.descriptor(), at..end).await,
-            },
+            Self::Page(page, _) => Parts::Page(page.pieces(), 0),
+            Self::File(file) => Parts::File(file, 0),
         }
     }
 
@@ -403,8 +388,9 @@ impl Whole {
     pub async fn press(&self, known: &Known<'_>, codings: Codings) -> io::Result<Option<Vec<u8>>> {
         let (length, mut at, mut out) = (self.length(), 0, Vec::new());
         let Some(mut press) = Press::begin(known, codings, Some(length), self.is_personal(known), None) else { return Ok(None) };
+        let mut parts = self.parts();
         loop {
-            let part = self.part(at).await?;
+            let part = parts.next().await?;
             at += part.len() as u64;
             let is_last = at >= length;
             press.write(&part, if is_last { Then::Nothing } else { Then::More }, &mut out);
@@ -414,6 +400,40 @@ impl Whole {
                 return Ok(is_right.then_some(out));
             }
             give_way().await;
+        }
+    }
+}
+
+/// Where to continue reading a page or file after the worker has given way.
+pub enum Parts<'a> {
+    Page(&'a [Arc<[u8]>], usize),
+    File(&'a File, u64),
+}
+
+impl Parts<'_> {
+    pub async fn next(&mut self) -> io::Result<Part> {
+        match self {
+            Self::Page(pieces, offset) => {
+                while let Some((piece, rest)) = pieces.split_first() {
+                    if *offset < piece.len() {
+                        let start = *offset;
+                        *offset = piece.len().min(start + SLICE as usize);
+                        return Ok(Part::shared(Rc::new(piece.clone()), start, *offset));
+                    }
+                    *pieces = rest;
+                    *offset = 0;
+                }
+                Ok(Part::EMPTY)
+            }
+            Self::File(file, at) => {
+                let range = *at..file.length.min(*at + SLICE);
+                let part = match file.part(&range) {
+                    Some(part) => part,
+                    None => socket::read(file.descriptor(), range).await?,
+                };
+                *at += part.len() as u64;
+                Ok(part)
+            }
         }
     }
 }
@@ -493,4 +513,24 @@ fn at_once<'a>(which: Which, level: u8, parts: impl Iterator<Item = &'a [u8]> + 
     parts.for_each(|part| encoder.add(part, Then::More, &mut out));
     encoder.add(b"", Then::Nothing, &mut out);
     out
+}
+
+#[test]
+fn a_page_continues_within_a_piece_and_across_empty_ones() {
+    use std::{
+        pin::pin,
+        task::{Context, Poll, Waker},
+    };
+    let mut first = vec![b'a'; SLICE as usize];
+    first.push(b'b');
+    let pieces = [Arc::from(first), Arc::from(&b""[..]), Arc::from(&b"cd"[..])];
+    let mut parts = Parts::Page(&pieces, 0);
+    let mut next = || {
+        let Poll::Ready(Ok(part)) = pin!(parts.next()).poll(&mut Context::from_waker(Waker::noop())) else { panic!() };
+        part
+    };
+    assert_eq!(&*next(), &[b'a'; SLICE as usize]);
+    assert_eq!(&*next(), b"b");
+    assert_eq!(&*next(), b"cd");
+    assert!(next().is_empty());
 }

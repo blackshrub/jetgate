@@ -15,7 +15,8 @@ use crate::{
 use config::model::{self, REQUEST_HEAD};
 use std::{
     future::{pending, poll_fn},
-    io, mem,
+    io::{self, Write},
+    mem,
     ops::Range,
     os::fd::RawFd,
     rc::Rc,
@@ -277,10 +278,12 @@ impl Client {
 
     /// Sends more of the answer's body.
     pub async fn send(&mut self, mut part: Part, last: bool) -> io::Result<()> {
-        let mut line = Text::new();
-        self.frame(&mut line, &mut part, last);
-        if !line.is_empty() {
-            part.prepend(&line);
+        if self.chunked.is_some() {
+            let mut line = Text::new();
+            self.frame(&mut line, &mut part, last);
+            if !line.is_empty() {
+                part.prepend(&line);
+            }
         }
         self.sent.0 += part.len() as u64;
         self.push(part).await
@@ -291,7 +294,7 @@ impl Client {
         let Some(started) = &mut self.chunked else { return };
         if !part.is_empty() {
             let line = if *started { "\r\n" } else { "" };
-            before.extend_from_slice(format!("{line}{:x}\r\n", part.len()).as_bytes());
+            let _ = write!(before, "{line}{:x}\r\n", part.len());
             *started = true;
         }
         if last {

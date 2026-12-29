@@ -278,7 +278,11 @@ impl ResolvesServerCert for Keys {
     fn resolve(&self, hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
         let fits = |key: &&Arc<CertifiedKey>| key.key.choose_scheme(hello.signature_schemes()).is_some();
         let keys = self.0.read().unwrap_or_else(PoisonError::into_inner);
-        keys.iter().find(fits).or(keys.first()).cloned()
+        // With one certificate the handshake itself chooses the signature scheme.
+        match keys.as_slice() {
+            [only] => Some(only.clone()),
+            _ => keys.iter().find(fits).or(keys.first()).cloned(),
+        }
     }
 }
 
@@ -348,6 +352,14 @@ impl Tls {
         if let Some(keys) = self.current.read().unwrap_or_else(PoisonError::into_inner).sites.keys.get(site) {
             *keys.0.write().unwrap_or_else(PoisonError::into_inner) = new;
         }
+    }
+
+    /// Whether visitors already receive these chains, including all intermediate certificates.
+    pub fn shows(&self, site: usize, certificates: &[Certificate]) -> bool {
+        let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(keys) = current.sites.keys.get(site) else { return false };
+        let keys = keys.0.read().unwrap_or_else(PoisonError::into_inner);
+        keys.iter().map(|key| key.cert.as_slice()).eq(certificates.iter().map(Certificate::chain))
     }
 
     /// The certificates that new visitors of this site get, without those of their authorities.

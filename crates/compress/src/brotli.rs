@@ -55,11 +55,15 @@ impl Brotli {
     }
 
     fn write(&mut self, text: &[u8], operation: BrotliEncoderOperation, out: &mut Vec<u8>) {
+        // Take complete blocks straight from the encoder. A piece may produce no bytes at all, or many pieces at once.
+        // Flush and padding still write directly so each operation ends in the same call that drains it.
+        use BrotliEncoderOperation::{BROTLI_OPERATION_FINISH, BROTLI_OPERATION_PROCESS};
+        let take = matches!(operation, BROTLI_OPERATION_PROCESS | BROTLI_OPERATION_FINISH);
         let (mut left, mut read) = (text.len(), 0);
         loop {
             let start = out.len();
-            out.resize(start + room(left), 0);
-            let (mut free, mut written) = (out.len() - start, 0);
+            let (mut free, mut written) = (if take { 0 } else { room(left) }, 0);
+            out.resize(start + free, 0);
             let is_right = self.state.compress_stream(
                 operation,
                 &mut left,
@@ -74,6 +78,14 @@ impl Brotli {
             out.truncate(start + written);
             if !is_right || left == 0 && !self.state.has_more_output() {
                 return;
+            }
+            if take {
+                let mut size = 0;
+                let block = self.state.take_output(&mut size);
+                out.extend_from_slice(&block[..size]);
+                if self.state.is_finished() {
+                    return;
+                }
             }
         }
     }

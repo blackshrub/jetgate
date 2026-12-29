@@ -653,7 +653,7 @@ pub fn request_of<'a>(
     has_odd: bool,
     version: &'a [u8],
     body: Body,
-    key: &'a [u8],
+    key: impl FnOnce() -> &'a [u8; 24],
     fields: &'a mut Fields<'a>,
 ) -> Result<Request<'a>, u16> {
     let mut lines = Lines { unusual: true, ..Lines::default() };
@@ -684,7 +684,7 @@ pub fn request_of<'a>(
     if upgrade.is_some() {
         method = b"GET";
         lines.names |= mark(b"sec-websocket-key");
-        fields.push((b"sec-websocket-key", key)).ok_or(431u16)?;
+        fields.push((b"sec-websocket-key", key())).ok_or(431u16)?;
     }
     // What follows belongs to the WebSocket, not to the request.
     let body = if upgrade.is_some() { Body::NONE } else { body };
@@ -970,6 +970,14 @@ mod tests {
         r.write(&Names::default(), false, &mut out);
         let line = [r.method, r.target].map(|part| String::from_utf8_lossy(part).into_owned()).join(" ");
         Some(format!("{line} HTTP/1.1\r\n{}\r\n", String::from_utf8(out).unwrap()))
+    }
+
+    #[test]
+    fn ordinary_streams_need_no_websocket_key() {
+        let headers: [Field; 2] = [(b":method", b"GET"), (b":path", b"/")];
+        let mut fields = Fields::new();
+        let request = request_of(headers.into_iter(), false, b"HTTP/2", Body::NONE, || panic!("no upgrade"), &mut fields).unwrap();
+        assert!(request.upgrade.is_none());
     }
 
     #[test]

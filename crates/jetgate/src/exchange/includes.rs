@@ -84,8 +84,9 @@ pub async fn all_of(whole: &Whole, most: usize) -> io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     let mut text = Vec::with_capacity(length as usize);
+    let mut parts = whole.parts();
     while (text.len() as u64) < length {
-        let part = whole.part(text.len() as u64).await?;
+        let part = parts.next().await?;
         if part.is_empty() {
             return Err(ErrorKind::UnexpectedEof.into());
         }

@@ -73,6 +73,11 @@ impl Certificate {
         }
     }
 
+    /// The full chain that a visitor receives, starting with the certificate of the site.
+    pub fn chain(&self) -> &[CertificateDer<'static>] {
+        &self.key.cert
+    }
+
     /// The certificate of the site itself, without those of its authorities.
     pub fn first(&self) -> Option<&CertificateDer<'static>> {
         self.key.cert.first()

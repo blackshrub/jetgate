@@ -33,6 +33,8 @@ pub struct Draft {
     form: Form,
     room: Room,
     pieces: Vec<Arc<[u8]>>,
+    // Used only if unusually small pieces exhaust the space for their bookkeeping.
+    pending: Vec<u8>,
     body: Room,
     length: u64,
     /// What the application said.
@@ -128,15 +130,19 @@ impl Fill {
 
     /// The answer is complete. None: it is not in the store, for example because it was shorter than announced.
     pub fn commit(mut self, now: u64) -> Option<Arc<Stored>> {
-        let draft = self.job.as_mut()?.draft.take()?;
+        let job = self.job.as_mut()?;
+        // On a short response leave the draft in place so Drop can wake readers with a failure.
+        let draft = job.draft.as_ref()?;
         if draft.expected.is_some_and(|length| length != draft.length) {
             return None;
         }
-        let Draft { mut front, form, room, pieces, body, length, growing, .. } = draft;
+        let Draft { mut front, form, room, pieces, mut body, length, growing, .. } = job.draft.take()?;
+        body.shrink(length + PIECE * pieces.len() as u64);
         front.finish(length);
         let job = self.job.take()?;
         // Many applications make the same page again and again. Then all that was made of the old one is still right.
-        let same = job.old.as_ref().map(|old| &old.body).filter(|old| old.length == length && is_same(&old.pieces, &pieces));
+        let same =
+            job.old.as_ref().map(|old| &old.body).filter(|old| old.room.is_some() && old.length == length && is_same(&old.pieces, &pieces));
         let new = || Arc::new(Body { pieces: tidy(pieces, length), length, room: Some(body), forms: OnceLock::new() });
         let stored = Arc::new(Stored { front, body: same.cloned().unwrap_or_else(new), room: Some(room) });
         let is_kept = job.keep(stored.clone(), form, now);
@@ -157,7 +163,8 @@ impl Fill {
         front.finish(old.length());
         let form = errand.store.numbered(front.form(&errand.head));
         let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
-        let room = if keep { errand.store.make_room(bytes, now) } else { None };
+        // A disk read can serve the current request even when its body did not fit in memory.
+        let room = if keep && old.body.room.is_some() { errand.store.make_room(bytes, now) } else { None };
         let keep = room.is_some();
         let stored = Arc::new(Stored { front, body: old.body.clone(), room });
         match self.job.take_if(|_| keep) {
@@ -219,21 +226,22 @@ impl Job {
         }
         let form = store.numbered(front.form(&errand.head));
         let bytes = PAGE + front.bytes() + (errand.key.len() + form.text.len()) as u64;
-        // With a known length there is room for all of it from the start, so that nothing can stop those who send it already.
-        let all = expected.map_or(0, |length| length + PIECE * (1 + length / LARGE as u64));
-        if bytes + all > store.page_limit() {
+        // The first piece goes out at once. Reserve enough slots for the rest even under memory pressure.
+        let length = expected.unwrap_or(0);
+        let all = if length == 0 { 0 } else { length.checked_add(PIECE * (1 + (length - 1).div_ceil(LARGE as u64)))? };
+        if bytes.checked_add(all)? > store.page_limit() {
             return None;
         }
         let (room, body) = (store.make_room(bytes, now)?, store.make_room(all, now)?);
         let growing = expected.map(|length| Growing::new(front.clone(), form.clone(), length));
-        Some(Draft { front, form, room, pieces: Vec::new(), body, length: 0, expected, growing })
+        Some(Draft { front, form, room, pieces: Vec::new(), pending: Vec::new(), body, length: 0, expected, growing })
     }
 
     /// None: too large, no room, or somebody ended this fetch.
-    fn add(&mut self, piece: Arc<[u8]>, now: u64) -> Option<()> {
+    fn add(&mut self, mut piece: Arc<[u8]>, now: u64) -> Option<()> {
         let (store, draft) = (&self.errand.store, self.draft.as_mut()?);
         let (bytes, is_over) = (piece.len() as u64, self.fetching.is_over());
-        draft.length += bytes;
+        draft.length = draft.length.checked_add(bytes)?;
         match (&draft.growing, draft.expected) {
             (Some(growing), Some(expected)) => {
                 // Two hold it here: the draft, and the fetch that it was shown to.
@@ -241,12 +249,38 @@ impl Job {
                 if draft.length > expected || is_over && !is_sent {
                     return None;
                 }
+                if bytes == 0 {
+                    return Some(());
+                }
+                // Every piece costs space in both lists. When that would exceed the budget,
+                // gather a full block instead, so readers of a page already in flight still get it all.
+                let left = expected - draft.length;
+                let slots = draft.pieces.len() as u64 + 1 + left.div_ceil(LARGE as u64);
+                if slots > (draft.body.bytes() - expected) / PIECE {
+                    let fits = draft.room.bytes() + draft.body.bytes() <= store.page_limit().saturating_sub(PIECE);
+                    if fits
+                        && draft.pending.is_empty()
+                        && let Some(extra) = store.budget.take(PIECE)
+                    {
+                        draft.body.join(extra);
+                    } else {
+                        draft.pending.extend_from_slice(&piece);
+                        return Some(());
+                    }
+                }
+                if !draft.pending.is_empty() {
+                    draft.pending.extend_from_slice(&piece);
+                    piece = std::mem::take(&mut draft.pending).into();
+                }
                 growing.add(piece.clone());
                 if draft.pieces.is_empty() {
                     self.fetching.show(growing.clone());
                 }
             }
             _ => {
+                if bytes == 0 {
+                    return (!is_over).then_some(());
+                }
                 if is_over || draft.room.bytes() + draft.body.bytes() + bytes + PIECE > store.page_limit() {
                     return None;
                 }
@@ -265,7 +299,7 @@ impl Job {
         if !shard.fetching.contains_key(&self.place) {
             return false;
         }
-        let stopped = shard.stop(|place, _| (place.0, place.1) == (number, asked));
+        let stopped = shard.stop_for((number, asked));
         shard.note(number, now, errand.store.idle()).alone = false;
         let (form_number, listener) = (form.number, errand.store.listener(&errand.key, &form, stored.came()));
         shard.put(New { id: (number, form_number), key: errand.key, form, stored, regular: self.regular }, now, &mut gone);

@@ -4,7 +4,7 @@ use super::{
     add_lines, complete, fault, group_for, here, hold_body, http, say, write_field,
 };
 use crate::{
-    application::Busy,
+    application::{Busy, Tried},
     grpc::{self, Call, End, Piece},
     runtime::sleep,
     socket::{Either, first_of},
@@ -185,13 +185,13 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
     let key = group.key().map_or(Vec::new(), |text| plan.known.filled(text));
     let most = if retry.tries == 0 { group.members().len() } else { retry.tries as usize };
     let own = group.own(&plan.known);
-    let (mut tried, mut tries, mut status) = (0, 0, 502);
+    let (mut tried, mut tries, mut status) = (Tried::default(), 0, 502);
     let mut again = None;
     loop {
         let is_again = again.is_some();
-        let mut chosen = again.take().map_or_else(|| group.choose(&key, tried, own), Ok);
+        let mut chosen = again.take().map_or_else(|| group.choose(&key, &tried, own), Ok);
         if matches!(chosen, Err(Refused::Full)) && group.has_queue() {
-            chosen = Reused::new(group.wait(&key, tried, own)).await;
+            chosen = Reused::new(group.wait(&key, &tried, own)).await;
         }
         let (number, busy) = match chosen {
             Ok(chosen) => chosen,
@@ -208,7 +208,7 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
             }
         };
         let member = busy.0.clone();
-        plan.known.place = group.cookie(&plan.known, own, number, tried);
+        plan.known.place = group.cookie(&plan.known, own, number, &tried);
         let since = plan.known.setup.counts().then(Instant::now);
         plan.known.reply = Reply { member: Some(member.clone()), since, ..Reply::default() };
         let marks = Marks { packs: Cell::new(packs), ..Marks::default() };
@@ -255,12 +255,13 @@ pub async fn forward<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s 
         if !busy.is_over() && !is_past && !matches!(end, End::TooLong) {
             member.has_failed(|| if fault.why().is_empty() { format!("it answered with {status}") } else { fault.why().to_owned() });
         }
-        (tried, tries) = (tried | 1u64.checked_shl(number as u32).unwrap_or(0), tries + 1);
+        tries += 1;
         let is_wanted = retry.on_failure || retry.statuses.contains(&status);
         let has_time = retry.time.is_zero() || here().now() - started < retry.time.as_millis() as u64;
         if !is_untouched || !is_wanted || !has_time || tries >= most {
             return refuse(client, plan, app, (is_call.then_some((code, sentence)), packs), status).await;
         }
+        tried.insert(number);
     }
 }
 

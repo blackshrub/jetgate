@@ -340,7 +340,7 @@ impl<'a> Task<'a> {
         tries.next = if tries.failures == 0 { now } else { tries.next.min(latest) };
         tries.ask = tries.ask.min(latest);
         match store::load(&settings.folder, &self.entry) {
-            Ok(Some((certificate, issued))) if certificate.until > now => {
+            Ok(Some((certificate, issued))) if certificate.from <= now && now < certificate.until => {
                 tell(ready(&certificate, &issued));
                 self.renew = certificate.renewal();
                 self.held = Some(certificate);
@@ -532,6 +532,11 @@ impl<'a> Task<'a> {
         let replaces = self.held.as_ref().and_then(Certificate::id);
         let issued = accounts.get(issuer)?.order(names, profile, replaces.as_deref(), answers, now, tell)?;
         let certificate = issued.chain.first().and_then(|first| Certificate::read(first)).ok_or("The new certificate is broken.")?;
+        // Issuing a certificate can take time. Its start can be later than the start of the order.
+        let received = (accounts.settings.clock)();
+        if !(certificate.from..certificate.until).contains(&received) {
+            return Err("The new certificate is outside its validity period. Check the server clock and the issuer.".into());
+        }
         Ok((certificate, issued))
     }
 }
@@ -667,6 +672,8 @@ mod tests {
         let renew = |at: u64| store::save(&others.0, "other", &store::tests::issued("a.example", at)).unwrap();
         let start = || Run::start(&folder.0, &time, false, vec![wanted.clone()]);
         let text = |path: &Path| std::fs::read_to_string(path).unwrap();
+        // A newer certificate on disk is no use before its first day. Resume with the valid external one.
+        store::save(&folder.0, &Task::new(&wanted).entry, &store::tests::issued("a.example", START + 2 * DAY)).unwrap();
         renew(START - DAY);
         let run = start();
         assert_eq!(run.ready(), START + 5 * DAY);
@@ -704,7 +711,12 @@ mod tests {
     fn files_that_are_no_good_are_named_and_a_new_one_is_ordered() {
         const START: u64 = 1_800_000_000;
         let (folder, others) = (store::tests::Folder::new("none"), store::tests::Folder::new("bad"));
-        for (entry, name, at) in [("old", "a.example", START - 10 * 86400), ("other", "b.example", START), ("star", "*.a.example", START)] {
+        for (entry, name, at) in [
+            ("old", "a.example", START - 10 * 86400),
+            ("other", "b.example", START),
+            ("star", "*.a.example", START),
+            ("later", "b.example", START + 2 * 86400),
+        ] {
             store::save(&others.0, entry, &store::tests::issued(name, at)).unwrap();
         }
         let file = |entry: &str, name: &str| others.0.join(entry).join(name);
@@ -715,6 +727,11 @@ mod tests {
         };
         let say = |text: &str| Err(text.to_owned());
         assert_eq!(check(&[pair("other")], "b.example"), Ok(()));
+        assert_eq!(
+            check(&[pair("later")], "b.example"),
+            say("The certificate in later/chain.pem is not valid yet. Use a certificate that is valid now.")
+        );
+        assert_eq!(check(&[pair("later"), pair("other")], "b.example"), Ok(()));
         assert_eq!(check(&[pair("old"), pair("star")], "x.a.example"), Ok(()));
         assert_eq!(check(&[pair("old")], "a.example"), say("The certificate in old/chain.pem ended on 2027-01-11."));
         assert_eq!(check(&[pair("other")], "b.example c.example"), say("The certificate that is there is not for c.example."));

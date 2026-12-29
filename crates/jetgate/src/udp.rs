@@ -1,7 +1,7 @@
 //! UDP services. Each client, which is an address with its port, has a session with one server of the application: what it sends goes
 //! there, and what comes back goes to the client.
 use crate::{
-    application::{Busy, Member},
+    application::{Busy, Member, Tried},
     buffers::Kind,
     clock,
     datagram::{self, Batch},
@@ -322,10 +322,9 @@ impl Session {
         }
         let group = &self.setup.groups[stream.app];
         let key = key_of(group, client);
-        let mut tried = 0;
+        let mut tried = Tried::default();
         for _ in 0..group.members().len() {
-            let Some((number, chosen)) = turn(group, stream, &key, tried).await else { break };
-            tried |= 1u64.checked_shl(number as u32).unwrap_or(0);
+            let Some((number, chosen)) = turn(group, stream, &key, &tried).await else { break };
             let busy = busy.insert(chosen);
             let member = &busy.0;
             // A name may have several addresses.
@@ -367,6 +366,7 @@ impl Session {
                     return ended;
                 }
             }
+            tried.insert(number);
         }
         Ended::Unreachable
     }

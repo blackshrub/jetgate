@@ -1033,6 +1033,10 @@ pub mod tests {
         })
     }
 
+    pub fn task_count() -> usize {
+        here().tasks.borrow().numbers().count()
+    }
+
     fn pair() -> (UnixStream, Socket) {
         let (other, own) = UnixStream::pair().unwrap();
         own.set_nonblocking(true).unwrap();

@@ -24,7 +24,11 @@ pub struct Room {
 
 impl Budget {
     pub fn new(limit: u64) -> Arc<Self> {
-        Arc::new(Self { limit: AtomicU64::new(limit), used: AtomicU64::new(0), newcomers: AtomicU64::new(0) })
+        Self::with_used(limit, 0)
+    }
+
+    pub(crate) fn with_used(limit: u64, used: u64) -> Arc<Self> {
+        Arc::new(Self { limit: AtomicU64::new(limit), used: AtomicU64::new(used), newcomers: AtomicU64::new(0) })
     }
 
     pub fn used(&self) -> u64 {
@@ -60,9 +64,10 @@ impl Room {
 
     /// Gives back all but this much.
     pub fn shrink(&mut self, bytes: u64) {
-        let more = self.bytes.saturating_sub(bytes);
-        self.bytes -= more;
-        self.budget.used.fetch_sub(more, Relaxed);
+        if bytes < self.bytes {
+            self.budget.used.fetch_sub(self.bytes - bytes, Relaxed);
+            self.bytes = bytes;
+        }
     }
 }
 

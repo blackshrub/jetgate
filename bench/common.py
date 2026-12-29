@@ -217,7 +217,7 @@ def running(commands, names):
                     process.wait(3)
 
 
-def wrk(cores, port, seconds, connections, more=(), path="/", size=1024):
+def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, checked=False):
     """Loads one server, whose answers have to be at least `size` bytes. Returns requests per second, the time 99% stayed within in ms, and the number of requests."""
     threads = min(len(cores), connections)
     command = ["taskset", "-c", ",".join(cores), "wrk", f"-t{threads}", f"-c{connections}", f"-d{seconds}s", "--timeout", "20s", "--latency", *more]
@@ -226,6 +226,8 @@ def wrk(cores, port, seconds, connections, more=(), path="/", size=1024):
         sys.exit(f"port {port} did not answer every request:\n{out}")
     # A server that answers with something else is fast for nothing. wrk rounds the amount.
     count, amount, unit = re.search(r"(\d+) requests in \S+, ([\d.]+)([KMG]?)B read", out).groups()
+    if checked and (not int(count) or f"Checked responses: {count}" not in out.splitlines()):
+        sys.exit(f"port {port} did not return the expected status and body for every request:\n{out}")
     if float(amount) * 1024 ** " KMG".index(unit or " ") < 0.98 * size * int(count):
         sys.exit(f"port {port} sent less than {size} bytes for each request:\n{out}")
     slowest = re.search(r"99%\s+([\d.]+)(us|ms|s)", out)

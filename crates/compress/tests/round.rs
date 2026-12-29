@@ -31,6 +31,20 @@ fn whole_answers() {
     }
 }
 
+#[test]
+fn brotli_needs_room_only_for_what_it_writes() {
+    let text = vec![b'a'; 128 * 1024];
+    let mut encoder = Encoder::new(Coding::Brotli, 5);
+    let mut out = Vec::new();
+    encoder.begin(Some(text.len() as u64));
+    for part in text.chunks(32 * 1024) {
+        encoder.add(part, Then::More, &mut out);
+    }
+    encoder.add(&[], Then::Nothing, &mut out);
+    assert!(out.capacity() < 1024);
+    assert!(read(Coding::Brotli, &out) == text);
+}
+
 /// Where the search, the codes or the blocks of our own engine come to a limit.
 #[test]
 fn texts_at_the_limits() {

@@ -120,17 +120,26 @@ impl Group {
             tls::Certificate::from_files(&pair.chain, &pair.key, password).map_err(|problem| problem.to_string())
         };
         let new = self.pairs.iter().map(read).collect::<Result<Vec<_>, _>>()?;
-        let shown = live.ports.shown(self.sites[0]);
-        if new.iter().map(tls::Certificate::first).eq(shown.iter().map(Some)) {
+        if live.ports.shows(self.sites[0], &new) {
             return Ok(());
         }
         let now = clock::since_1970() / 1000;
-        let kept: Vec<_> = shown.iter().filter_map(|one| Certificate::read(one)).filter(|one| one.until > now).collect();
+        let shown = live.ports.shown(self.sites[0]);
+        let kept: Vec<_> = shown.iter().filter_map(|one| Certificate::read(one)).filter(|one| one.from <= now && one.until > now).collect();
         let kept_names: Vec<_> = kept.iter().flat_map(|one| one.names.clone()).collect();
-        let new_names: Vec<_> = new.iter().filter_map(|one| Certificate::read(one.first()?)).flat_map(|one| one.names).collect();
+        let mut new_names = Vec::new();
         let mut until = u64::MAX;
         for (one, pair) in new.iter().zip(&self.pairs) {
             let path = pair.chain.display();
+            if let Some(leaf) = one.first().and_then(|der| Certificate::read(der)) {
+                if leaf.from > now {
+                    return Err(format!(
+                        "The new certificate in {path} is not valid until {}. Wait until then or put another one there.",
+                        clock::date(leaf.from)
+                    ));
+                }
+                new_names.extend(leaf.names);
+            }
             until = until.min(one.expires().unwrap_or(u64::MAX));
             if let Some(end) = one.expires().filter(|&end| end <= now && !kept.is_empty()) {
                 return Err(format!("The new certificate in {path} ended on {}. Put another one there.", day(end)));

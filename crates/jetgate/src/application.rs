@@ -116,11 +116,39 @@ enum Place {
 pub struct Group {
     members: Vec<Rc<Member>>,
     pick: Pick,
+    /// This worker reuses the same list. Selection never waits for I/O.
+    available: RefCell<Vec<usize>>,
     turn: Cell<u64>,
     /// While all are at their limit, so many requests wait, for so long.
     queue: Option<(Arc<Queue>, usize, Duration)>,
     /// How a visitor stays with one of them.
     sticky: Option<Sticky>,
+}
+
+/// Members that already had this request. The first 64 fit in one word.
+/// Larger groups need more space only on retries that skip later members.
+#[derive(Default, Clone)]
+pub struct Tried {
+    first: u64,
+    more: Vec<u64>,
+}
+
+impl Tried {
+    pub fn insert(&mut self, n: usize) {
+        if n < 64 {
+            self.first |= 1 << n;
+        } else {
+            let word = n / 64 - 1;
+            if word >= self.more.len() {
+                self.more.resize(word + 1, 0);
+            }
+            self.more[word] |= 1 << (n % 64);
+        }
+    }
+
+    fn contains(&self, n: usize) -> bool {
+        if n < 64 { self.first >> n & 1 != 0 } else { self.more.get(n / 64 - 1).is_some_and(|word| word >> (n % 64) & 1 != 0) }
+    }
 }
 
 /// Why nobody gets a request.
@@ -331,6 +359,15 @@ pub fn written(address: &model::Address) -> String {
     }
 }
 
+impl Drop for Member {
+    fn drop(&mut self) {
+        // After a reload an empty pool has no socket left to wake its sweeper.
+        if let Some(sweeper) = self.sweeper.get() {
+            here().wake(sweeper);
+        }
+    }
+}
+
 impl Member {
     fn new(member: &model::Member, group: &model::Group, names: &Names) -> Self {
         let place = match &member.address {
@@ -534,15 +571,26 @@ impl Member {
         found.map(|address| net::link(&address.into(), from)).or_else(|| (place == 0).then(nobody))
     }
 
+    // Reserve just the starting point. Another request may connect while this one waits.
+    fn addresses<'a>(&self, found: &'a [SocketAddr]) -> impl Iterator<Item = SocketAddr> + 'a {
+        let at = if found.is_empty() {
+            0
+        } else {
+            let at = self.turn.get().wrapping_add(1);
+            self.turn.set(at);
+            at % found.len()
+        };
+        let (before, after) = found.split_at(at);
+        after.iter().chain(before).copied()
+    }
+
     async fn reach(&self, from: Option<IpAddr>) -> io::Result<Socket> {
         let found = match &self.place {
             Place::Fixed(address) => return Socket::connect(address, from).await,
             Place::Named(found) => found.read().unwrap_or_else(PoisonError::into_inner).clone(),
         };
         let (mut last, mut tries) = (io::Error::from(io::ErrorKind::HostUnreachable), 0);
-        for _ in 0..found.len() {
-            self.turn.set(self.turn.get().wrapping_add(1));
-            let address = found[self.turn.get() % found.len()];
+        for address in self.addresses(&found) {
             match Socket::connect(&address.into(), from).await {
                 Ok(socket) => return Ok(socket),
                 Err(e) => last = e,
@@ -664,7 +712,7 @@ impl Group {
         let members: Vec<_> = members.collect();
         let queue = group.queue.map(|(most, time)| (Queue::of(&group.name), most, time));
         let sticky = group.sticky.as_ref().map(|(name, time)| Sticky::new(name, *time, &members, key));
-        Self { members, pick: group.pick.clone(), turn: Cell::new(0), queue, sticky }
+        Self { members, pick: group.pick.clone(), available: RefCell::default(), turn: Cell::new(0), queue, sticky }
     }
 
     pub fn members(&self) -> &[Rc<Member>] {
@@ -677,8 +725,8 @@ impl Group {
     }
 
     /// Whether there is somebody who has not been asked yet, and who has room.
-    pub fn has_more(&self, tried: u64) -> bool {
-        self.members.iter().enumerate().any(|(n, member)| member.is_wanted() && (n >= 64 || tried >> n & 1 == 0) && member.has_room())
+    pub fn has_more(&self, tried: &Tried, current: usize) -> bool {
+        self.members.iter().enumerate().any(|(n, member)| n != current && !tried.contains(n) && member.is_wanted() && member.has_room())
     }
 
     /// Whether nobody gets a request because somebody has said so.
@@ -692,7 +740,7 @@ impl Group {
     }
 
     /// Chooses who gets a request. `tried` has one bit for each that has failed with it, and `own` is the one where the visitor stays.
-    pub fn choose(&self, key: &[u8], tried: u64, own: Option<usize>) -> Result<(usize, Busy), Refused> {
+    pub fn choose(&self, key: &[u8], tried: &Tried, own: Option<usize>) -> Result<(usize, Busy), Refused> {
         // Nobody overtakes those who wait.
         let line = self.queue.as_ref().filter(|(queue, ..)| queue.length() > 0);
         if line.is_none() && own.is_none() {
@@ -713,14 +761,18 @@ impl Group {
     }
 
     /// Looks for one that nobody in front waits for.
-    fn look_behind(&self, front: &Front, key: &[u8], tried: u64) -> Result<(usize, Busy), Refused> {
-        let wanted = self.members.iter().take(64).enumerate().filter(|(_, member)| front.wants(member.id()));
-        let wanted = wanted.fold(0, |all, (n, _)| all | 1 << n);
-        self.look(key, tried | wanted).map_err(|why| if wanted > 0 { Refused::Full } else { why })
+    fn look_behind(&self, front: &Front, key: &[u8], tried: &Tried) -> Result<(usize, Busy), Refused> {
+        let mut excluded = None;
+        for (n, member) in self.members.iter().enumerate() {
+            if front.wants(member.id()) {
+                excluded.get_or_insert_with(|| tried.clone()).insert(n);
+            }
+        }
+        self.look(key, excluded.as_ref().unwrap_or(tried)).map_err(|why| if excluded.is_some() { Refused::Full } else { why })
     }
 
-    fn look(&self, key: &[u8], tried: u64) -> Result<(usize, Busy), Refused> {
-        let is_new = |n: usize| n >= 64 || tried >> n & 1 == 0;
+    fn look(&self, key: &[u8], tried: &Tried) -> Result<(usize, Busy), Refused> {
+        let is_new = |n: usize| !tried.contains(n);
         if let [only] = &self.members[..] {
             if !is_new(0) || !only.is_wanted() {
                 return Err(Refused::Nobody);
@@ -730,57 +782,81 @@ impl Group {
             return Ok((0, busy));
         }
         let all = || self.members.iter().enumerate().filter(|(n, member)| is_new(*n) && member.is_wanted());
+        let mut available = self.available.borrow_mut();
         loop {
             let now = clock::now();
             let is_fine = |member: &Member| member.health.is_open(now) && member.has_room();
-            let well = |is_backup: bool| all().filter(move |(_, member)| member.is_backup == is_backup && is_fine(member));
-            // One look, not two: another worker may take the last room between them.
-            let mut well = [false, true].into_iter().map(|is_backup| well(is_backup).collect::<Vec<_>>());
-            let Some(well) = well.find(|well| !well.is_empty()) else { break };
-            let (number, member) = self.pick(well, key).ok_or(Refused::Nobody)?;
+            // Take a single snapshot. Another worker may take the last place before we reserve it.
+            available.clear();
+            for backup in [false, true] {
+                available.extend(all().filter_map(|(n, member)| (member.is_backup == backup && is_fine(member)).then_some(n)));
+                if !available.is_empty() {
+                    break;
+                }
+            }
+            let probing = available.is_empty();
+            if probing {
+                // Wait for room at a healthy member before trying one that failed.
+                if all().any(|(_, member)| member.limit > 0 && member.health.is_open(now)) {
+                    return Err(Refused::Full);
+                }
+                available.extend(all().filter_map(|(n, member)| member.has_room().then_some(n)));
+                if available.is_empty() {
+                    return Err(if all().next().is_some() { Refused::Full } else { Refused::Nobody });
+                }
+            }
+            let number = self.pick(&available, key, now).ok_or(Refused::Nobody)?;
+            let member = &self.members[number];
             // Another worker may have been faster.
             let Some(busy) = Busy::new(member) else { continue };
+            if probing {
+                member.health.try_anyway();
+                return Ok((number, busy));
+            }
             // If it was left out until now, one request finds out whether it is back. The others go elsewhere.
             if member.health.takes(now, member.pause) {
                 return Ok((number, busy));
             }
         }
-        // Room at one that is well is worth more than an answer from one that is not.
-        if all().any(|(_, member)| member.limit > 0 && member.health.is_open(clock::now())) {
-            return Err(Refused::Full);
-        }
-        // All of them have failed lately. One of them may be back.
-        let (number, member) = self.pick(all().collect(), key).ok_or(Refused::Nobody)?;
-        let busy = Busy::new(member).ok_or(Refused::Full)?;
-        member.health.try_anyway();
-        Ok((number, busy))
     }
 
-    fn pick<'a>(&self, all: Vec<(usize, &'a Rc<Member>)>, key: &[u8]) -> Option<(usize, &'a Rc<Member>)> {
-        let now = clock::now();
+    fn pick(&self, all: &[usize], key: &[u8], now: u64) -> Option<usize> {
         let busy = |member: &Member| f64::from(member.busy.load(Relaxed) + 1) / member.share(now) as f64;
-        let hash = |what: &dyn Fn(&mut DefaultHasher)| {
-            let mut hasher = DefaultHasher::new();
-            what(&mut hasher);
-            hasher.finish()
-        };
-        self.turn.set(self.turn.get() + 1);
+        self.turn.set(self.turn.get().wrapping_add(1));
+        match all {
+            [] => return None,
+            [only] => return Some(*only),
+            _ => {}
+        }
         match self.pick {
             Pick::By(_) if !key.is_empty() => {
-                // Whoever leaves or comes changes nothing for the others.
-                let score = |member: &Member| {
-                    let place = hash(&|hasher| (key, &member.name).hash(hasher));
-                    member.share(now) as f64 / -((place as f64 + 1.0) / 2f64.powi(64)).ln()
+                // Hash the common prefix once, keeping the same hash of (key, name).
+                let mut prefix = DefaultHasher::new();
+                key.hash(&mut prefix);
+                let score = |&n: &usize| {
+                    let member = &self.members[n];
+                    let mut hasher = prefix.clone();
+                    member.name.hash(&mut hasher);
+                    let place = hasher.finish();
+                    (n, member.share(now) as f64 / -((place as f64 + 1.0) / 2f64.powi(64)).ln())
                 };
-                all.into_iter().max_by(|a, b| score(a.1).total_cmp(&score(b.1)))
+                all.iter().map(score).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(n, _)| n)
             }
             Pick::Random => {
-                let chosen = |n: u64| all.get(hash(&|hasher| (self.turn.get(), n, now).hash(hasher)) as usize % all.len().max(1)).copied();
-                [chosen(0)?, chosen(1)?].into_iter().min_by(|a, b| busy(a.1).total_cmp(&busy(b.1)))
+                let chosen = |n: u64| {
+                    let mut hasher = DefaultHasher::new();
+                    (self.turn.get(), n, now).hash(&mut hasher);
+                    all[hasher.finish() as usize % all.len()]
+                };
+                [chosen(0), chosen(1)].into_iter().min_by(|&a, &b| busy(&self.members[a]).total_cmp(&busy(&self.members[b])))
             }
             _ => {
                 let usual = |member: &Member| member.usual.as_ref().and_then(|usual| usual.get().now(now));
-                let longest = all.iter().filter_map(|(_, member)| usual(member)).fold(0.0, f64::max);
+                let longest = if matches!(self.pick, Pick::Fastest) {
+                    all.iter().filter_map(|&n| usual(&self.members[n])).fold(0.0, f64::max)
+                } else {
+                    0.0
+                };
                 let cost = |member: &Member| match self.pick {
                     Pick::LeastBusy => busy(member),
                     // One that has not answered yet gets a single request to find out. The others then expect the worst of it.
@@ -790,13 +866,26 @@ impl Group {
                     },
                     _ => 0.0,
                 };
-                // Those that are equal take turns.
-                let least = all.iter().map(|(_, member)| cost(member)).fold(f64::INFINITY, f64::min);
-                let all: Vec<_> = all.into_iter().filter(|(_, member)| cost(member) <= least).collect();
-                let whole: i64 = all.iter().map(|(_, member)| member.share(now)).sum();
-                all.iter().for_each(|(_, member)| member.credit.set(member.credit.get() + member.share(now)));
-                let best = all.into_iter().rev().max_by_key(|(_, member)| member.credit.get())?;
-                best.1.credit.set(best.1.credit.get() - whole);
+                let least = matches!(self.pick, Pick::LeastBusy | Pick::Fastest)
+                    .then(|| all.iter().map(|&n| cost(&self.members[n])).fold(f64::INFINITY, f64::min));
+                // Those that are equal take turns. The first wins a tie in credit.
+                let (mut whole, mut highest, mut best) = (0, i64::MIN, None);
+                for &n in all {
+                    let member = &self.members[n];
+                    if least.is_some_and(|least| cost(member) > least) {
+                        continue;
+                    }
+                    let share = member.share(now);
+                    whole += share;
+                    let credit = member.credit.get() + share;
+                    member.credit.set(credit);
+                    if best.is_none() || credit > highest {
+                        (highest, best) = (credit, Some(n));
+                    }
+                }
+                let best = best?;
+                let credit = &self.members[best].credit;
+                credit.set(credit.get() - whole);
                 Some(best)
             }
         }
@@ -891,10 +980,45 @@ mod tests {
         Group::new(&model::Group { name: name.to_owned(), members, pick, ..model::Group::default() }, &Names::default(), None, None)
     }
 
+    #[test]
+    fn replacing_a_member_retires_its_sweeper() {
+        use crate::runtime::{
+            give_way,
+            tests::{in_both, task_count},
+        };
+        use std::{os::fd::IntoRawFd, os::unix::net::UnixStream};
+
+        async fn replace() -> (usize, usize) {
+            let before = task_count();
+            for _ in 0..32 {
+                let group = single("127.0.0.1:8077", &Names::default()).unwrap();
+                let member = &group.members[0];
+                let (_peer, own) = UnixStream::pair().unwrap();
+                own.set_nonblocking(true).unwrap();
+                let link = Connected {
+                    socket: Socket::accepted(own.into_raw_fd()),
+                    from: None,
+                    is_for_one: Cell::default(),
+                    seat: RefCell::default(),
+                    translated: None,
+                };
+                member.keep(link);
+                give_way().await;
+                let link = member.used(&Contact::default()).unwrap();
+                assert!(!member.look_after());
+                drop(link);
+                drop(group);
+                give_way().await;
+            }
+            (before, task_count())
+        }
+        assert_eq!(in_both(replace), [(1, 1); 2]);
+    }
+
     /// How many of so many requests each gets that end before the next one comes.
     fn shares(group: &Group, count: usize) -> Vec<usize> {
         let mut got = vec![0; group.members.len()];
-        (0..count).for_each(|_| got[group.choose(b"", 0, None).unwrap().0] += 1);
+        (0..count).for_each(|_| got[group.choose(b"", &Tried::default(), None).unwrap().0] += 1);
         got
     }
 
@@ -923,17 +1047,88 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_available_members_preserves_weights_and_key_placement() {
+        let group = group("placement", Pick::By(Default::default()), &[(2, 0), (1, 0), (3, 0)]);
+        assert_eq!(shares(&group, 60), [20, 10, 30]);
+        for key in [b"a".as_slice(), b"longer than one word", &[0xff; 128]] {
+            for tried in [0u64, 1, 2, 3, 4, 6, 7, 0] {
+                let score = |member: &Member| {
+                    let mut hash = DefaultHasher::new();
+                    (key, &member.name).hash(&mut hash);
+                    member.share(0) as f64 / -((hash.finish() as f64 + 1.0) / 2f64.powi(64)).ln()
+                };
+                let expected = group
+                    .members
+                    .iter()
+                    .enumerate()
+                    .filter(|(n, _)| tried >> n & 1 == 0)
+                    .max_by(|a, b| score(a.1).total_cmp(&score(b.1)))
+                    .map(|(n, _)| n);
+                assert_eq!(group.choose(key, &Tried { first: tried, ..Tried::default() }, None).ok().map(|(n, _)| n), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn retries_and_sticky_visitors_can_skip_every_member_of_a_large_group() {
+        let group = group("many", Pick::By(Default::default()), &[(1, 0); 130]);
+        let mut tried = Tried::default();
+        for n in (0..130).rev().filter(|&n| n != 64) {
+            tried.insert(n);
+        }
+        assert!(!group.has_more(&tried, 64));
+        assert!(group.has_more(&tried, 128));
+        assert_eq!(group.choose(b"page", &tried, Some(129)).unwrap().0, 64);
+        let mut front = Front::default();
+        front.add(Some(group.members[64].id()));
+        assert!(matches!(group.look_behind(&front, b"page", &tried), Err(Refused::Full)));
+        tried.insert(64);
+        assert!(matches!(group.choose(b"page", &tried, Some(64)), Err(Refused::Nobody)));
+    }
+
+    #[test]
+    fn concurrent_connections_try_each_address_once() {
+        let group = group("addresses", Pick::Turns, &[(1, 0)]);
+        let member = &group.members[0];
+        let found = [SocketAddr::from(([127, 0, 0, 1], 1001)), SocketAddr::from(([127, 0, 0, 1], 1002))];
+        assert_eq!(member.addresses(&[]).next(), None);
+        let mut a = member.addresses(&found);
+        assert_eq!(a.next(), Some(found[1]));
+        let mut b = member.addresses(&found);
+        assert_eq!(b.next(), Some(found[0]));
+        assert_eq!(a.next(), Some(found[0]));
+        assert_eq!(b.next(), Some(found[1]));
+        assert_eq!((a.next(), b.next()), (None, None));
+    }
+
+    #[test]
+    fn a_probe_after_failures_goes_to_a_member_with_room() {
+        let mut group = group("probing", Pick::Turns, &[(1, 0), (1, 0)]);
+        for member in &mut group.members {
+            Rc::get_mut(member).unwrap().limit = 1;
+        }
+        let _first = Busy::new(&group.members[0]).unwrap();
+        group.members[1].health.leave_out("failed");
+        let choose = || group.choose(b"", &Tried::default(), None);
+        assert!(matches!(choose(), Err(Refused::Full)));
+        group.members[0].health.leave_out("failed");
+        let (n, _second) = choose().unwrap();
+        assert_eq!(n, 1);
+        assert!(matches!(choose(), Err(Refused::Full)));
+    }
+
+    #[test]
     fn the_fastest_gets_most() {
         let group = group("fast", Pick::Fastest, &[(1, 0), (1, 0), (1, 0)]);
         // Everybody gets one request to find out, and nobody a second one before that has been answered.
-        let first: Vec<_> = (0..3).map(|_| group.choose(b"", 0, None).unwrap()).collect();
+        let first: Vec<_> = (0..3).map(|_| group.choose(b"", &Tried::default(), None).unwrap()).collect();
         assert_eq!(first.iter().map(|(n, _)| 1 << n).sum::<i32>(), 7);
-        let known = group.choose(b"", 0, None).unwrap();
+        let known = group.choose(b"", &Tried::default(), None).unwrap();
         drop((first, known));
         [40, 5, 10].iter().zip(&group.members).for_each(|(&time, member)| member.count_answer(200, Duration::from_millis(time), false));
         assert_eq!(shares(&group, 50), [0, 50, 0]);
         // What it is working on counts as well: twice as fast with twice as much to do is the same.
-        let busy: Vec<_> = (0..6).map(|_| group.choose(b"", 0, None).unwrap()).collect();
+        let busy: Vec<_> = (0..6).map(|_| group.choose(b"", &Tried::default(), None).unwrap()).collect();
         let got = [0, 1, 2].map(|n| busy.iter().filter(|(chosen, _)| *chosen == n).count());
         assert_eq!(got, [0, 4, 2]);
         drop(busy);
