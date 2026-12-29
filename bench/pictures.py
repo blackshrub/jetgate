@@ -13,6 +13,7 @@ from pathlib import Path
 from textwrap import shorten, wrap
 
 ROOT = Path(__file__).resolve().parent.parent
+OURS = "jetgate"
 WIDE, PHONE = 1000, 480
 YELLOW, PAPER, PANEL, LINE, QUIET, BAR, RED = "#ffc800", "#0b0c0e", "#16181c", "#33373e", "#a8afba", "#8f98a6", "#ff5a47"
 BASE = f"""text{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;fill:#f5f6f8}}
@@ -101,8 +102,11 @@ def plate(x, y, w, h, words, size):
 
 
 def hero(w, servers):
-    ours = servers[0]
-    rate, second = ours["without"]["rate"], max(one["with"]["rate"] for one in servers[1:] if one["with"])
+    ours = next(one for one in servers if one["name"] == OURS)
+    others = [one for one in servers if one is not ours]
+    rate, second = ours["without"]["rate"], max(one["with"]["rate"] for one in others if one["with"])
+    if rate <= max(one["without"]["rate"] for one in others) or ours["with"]["rate"] <= second:
+        raise SystemExit("The first picture says that jetgate is first with the firewall off and on. These results do not show that.")
     times = int(ours["with"]["rate"] / second)
     facts = (
         ("1st", f"of {len(servers)} web servers", "in throughput"),
@@ -311,7 +315,7 @@ def speed(w, servers):
     style += "@media(prefers-reduced-motion:reduce){.k,.n,.o{animation:none!important}}"
     lines, y = "", 96 if wide else 150
     for i, one in enumerate(servers):
-        name, bare, kept, own = one["name"], one["without"]["rate"], one["with"]["rate"], i == 0
+        name, bare, kept, own = one["name"], one["without"]["rate"], one["with"]["rate"], one["name"] == OURS
         long, high, colour = bare / most * room, (44 if own else 24), YELLOW if own else BAR
         middle = y + high / 2
         # Each bar has its own last step, so each has its own motion.
