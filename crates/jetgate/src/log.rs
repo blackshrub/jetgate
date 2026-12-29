@@ -124,14 +124,19 @@ impl Lines {
     pub fn add(&self, known: &Known, number: usize, log: &Log) {
         self.add_with(number, log, |line| {
             for piece in &log.format.0 {
-                if let Piece::Fixed(text) = piece {
-                    line.extend_from_slice(text.as_bytes());
-                    continue;
-                }
+                let value = match piece {
+                    Piece::Fixed(text) => {
+                        line.extend_from_slice(text.as_bytes());
+                        continue;
+                    }
+                    Piece::Value(value) => value,
+                };
                 let from = line.len();
-                known.fill(&Text(vec![piece.clone()]), line);
+                known.value(value, line);
                 if line.len() == from {
-                    line.extend_from_slice(if log.is_json { b"" } else { b"-" });
+                    if !log.is_json && !known.present(value) {
+                        line.push(b'-');
+                    }
                 } else if line[from..].iter().any(|&c| is_odd(c)) {
                     let value = line.split_off(from);
                     escape(&value, log.is_json, line);

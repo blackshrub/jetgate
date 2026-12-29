@@ -1010,6 +1010,28 @@ fn what_nginx_never_sends_stays_here() {
 }
 
 #[test]
+fn logs_keep_empty_values_distinct_from_missing_ones() {
+    let config = r#"events {}
+        http {
+            map $arg_mode $label { default ""; full ok; }
+            log_format mine 'seen $uri <$label> <$local> <$arg_q> <$http_x_absent>';
+            access_log empty.log mine;
+            server { listen 127.0.0.1:0; server_name one.test;
+                location / { return 200 "ok"; }
+                location = /set { set $local ""; return 200 "ok"; } }
+        }"#;
+    let server = Server::with(config, &[]);
+    for path in ["/?mode=full", "/set?q="] {
+        let answer = server.send(&format!("GET {path} HTTP/1.1\r\nHost: one.test\r\nConnection: close\r\n\r\n"));
+        assert!(answer.starts_with(b"HTTP/1.1 200"));
+    }
+    server.written("empty.log", "seen / ");
+    let lines = server.written("empty.log", "seen /set ");
+    assert!(lines.lines().any(|line| line == "seen / <ok> <-> <-> <->"), "{lines}");
+    assert!(lines.lines().any(|line| line == "seen /set <> <> <> <->"), "{lines}");
+}
+
+#[test]
 fn a_set_in_one_place_leaves_the_map_to_all_others() {
     let origin = Origin::new(|head, _, stream| {
         let more = if target(head) == "/own" { "X-Policy: a\r\n" } else { "" };
@@ -1030,7 +1052,7 @@ fn a_set_in_one_place_leaves_the_map_to_all_others() {
                 location = /special { set $policy special; return 200 "ok"; }
                 location = /nothing { set $policy ""; set $near ""; return 200 "ok"; }
                 location = /more { set $policy a; set $policy "$policy b"; return 200 "ok"; }
-                location ~ ^/name/(?<policy>.+)$ { return 200 "ok"; }
+                location ~ ^/name/(?<policy>.*)$ { return 200 "ok"; }
                 location /asks { auth_request /ask; auth_request_set $policy $upstream_http_x_policy; proxy_pass http://ADDRESS; }
                 location = /ask { proxy_pass http://ADDRESS/own; }
                 location = /if { if ($arg_a) { set $policy asked; } return 200 "ok"; } }
@@ -1053,6 +1075,7 @@ fn a_set_in_one_place_leaves_the_map_to_all_others() {
         ("one.test", "/nothing", "<>", "other"),
         ("one.test", "/more", "<a b>", "other"),
         ("one.test", "/name/of-it", "<of-it>", "other"),
+        ("one.test", "/name/", "<>", "other"),
         ("one.test", "/asks", "<a>", "other"),
         ("one.test", "/if", "<usual>", "again usual"),
         ("one.test", "/if?a=1", "<asked>", "other"),

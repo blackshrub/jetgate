@@ -202,6 +202,10 @@ and log formats, also inside of quotation marks. `jetgate values` lists all of t
 `1` for a browser on a phone: `map {mobile} from {header.user-agent} { ~*phone 1 }`. A name of your own has no dot, because names with a dot
 are kept for the values of jetgate.
 
+`{defined.name}` is `yes` once a `set` line or a named group has assigned a value to `{name}` for this request, even if the
+value is empty. It is `no` before that. For example, after `set {name} ""`, a plain text access log writes an empty field for
+`{name}`. It writes a dash if the request never reached the line.
+
 ## Several servers for one application
 
 `group shop { 10.0.0.5:8080; 10.0.0.6:8080 }`, outside of sites, gives two servers of an application one name, and `app shop` uses it.

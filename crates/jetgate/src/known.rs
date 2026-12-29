@@ -166,7 +166,7 @@ pub struct Known<'s> {
     pub front_tls: Option<bool>,
     /// What the last pattern has found.
     groups: RefCell<Groups>,
-    slots: Vec<Slot>,
+    slots: Vec<Option<Slot>>,
     /// The same for names that only a table knows, which is asked while a text is written.
     by_maps: RefCell<Vec<(usize, Slot)>>,
     pub user: Vec<u8>,
@@ -362,7 +362,7 @@ pub struct Carried {
     site_case: usize,
     began: u64,
     id: u128,
-    slots: Vec<Slot>,
+    slots: Vec<Option<Slot>>,
     user: Vec<u8>,
     signed_in: Option<::signin::Session>,
     path: Option<Vec<u8>>,
@@ -438,7 +438,7 @@ impl<'s> Known<'s> {
             front_tls: None,
             groups: RefCell::default(),
             by_maps: RefCell::default(),
-            slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![Slot::default(); setup.config().slots.len()] },
+            slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![None; setup.config().slots.len()] },
             user: Vec::new(),
             signed_in: None,
             id: Cell::new(0),
@@ -627,7 +627,7 @@ impl<'s> Known<'s> {
 
     fn put(&mut self, slot: usize, new: Slot) {
         if let Some(place) = self.slots.get_mut(slot) {
-            *place = new;
+            *place = Some(new);
         }
     }
 
@@ -641,7 +641,7 @@ impl<'s> Known<'s> {
             Value::Path => true,
             Value::Group(_) => self.groups.borrow().is_of_path,
             Value::Slot(number) => match self.slots.get(*number) {
-                Some(slot) if !slot.text.is_empty() => slot.is_of_path,
+                Some(Some(slot)) => slot.is_of_path,
                 _ => self.by_maps.borrow().iter().any(|(slot, found)| slot == number && found.is_of_path),
             },
             _ => false,
@@ -1011,8 +1011,27 @@ impl<'s> Known<'s> {
         self.secure(|secure| secure.identity.as_deref().map_or("", |identity| what(identity)))
     }
 
+    fn defined(&self, number: usize) -> bool {
+        self.slots.get(number).is_some_and(Option::is_some) || self.by_maps.borrow().iter().any(|(slot, _)| *slot == number)
+    }
+
+    /// The log uses a dash for a missing value, but preserves an explicitly empty one.
+    pub fn present(&self, value: &Value) -> bool {
+        match value {
+            Value::Map(_) => true,
+            Value::Slot(number) => self.defined(*number),
+            Value::Group(number) => self.groups.borrow().get(*number).is_some(),
+            Value::Field(name) => self.field(name).is_some(),
+            Value::Cookie(name) => self.cookie(name).is_some(),
+            Value::Header(name) => self.header(name.as_bytes()).next().is_some(),
+            Value::Answer(name) => values(&self.answer_lines, name.as_bytes()).next().is_some(),
+            Value::AppHeader(name) => values(&self.reply.lines, name.as_bytes()).next().is_some(),
+            _ => false,
+        }
+    }
+
     pub fn value(&self, value: &Value, out: &mut Vec<u8>) {
-        let part = match value {
+        let part: &[u8] = match value {
             // As with `$http_api_key` in nginx, which takes only these two by their exact names.
             Value::Header(name) if name.eq_ignore_ascii_case("cookie") && signin::has_own(self.lines()) => {
                 let all: Vec<_> = self.header(b"cookie").map(signin::others).filter(|one| !one.is_empty()).collect();
@@ -1099,13 +1118,20 @@ impl<'s> Known<'s> {
             Value::Field(name) => self.field(name).unwrap_or_default(),
             Value::Group(number) => return out.extend_from_slice(self.groups.borrow().get(*number).unwrap_or_default()),
             Value::Slot(number) => match self.slots.get(*number) {
-                Some(slot) if !slot.text.is_empty() => &slot.text,
+                Some(Some(slot)) => &slot.text,
                 _ => {
                     let found = self.by_maps.borrow();
                     let text = found.iter().find(|(slot, _)| slot == number).map_or(&b""[..], |(_, found)| &found.text);
                     return out.extend_from_slice(text);
                 }
             },
+            Value::Defined(number) => {
+                if self.defined(*number) {
+                    b"yes"
+                } else {
+                    b"no"
+                }
+            }
             Value::Map(number) => return self.map(*number, out, Self::fill),
             Value::Answer(name) => return join(values(&self.answer_lines, name.as_bytes()), between(name), out),
             Value::AppHeader(name) => return join(values(&self.reply.lines, name.as_bytes()), between(name), out),

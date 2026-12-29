@@ -916,8 +916,6 @@ struct Translator<'a> {
     of_maps: HashSet<String>,
     /// Those of them that a `set` gives another value somewhere, and the names of their tables here.
     changed: HashMap<String, String>,
-    /// Those that a pattern gives another value.
-    found: HashSet<String>,
     /// Somebody takes pages out of a cache and has to know their keys.
     has_purge: bool,
     /// The `match` blocks by their names, and for each upstream the `health_check` that asks it, with the lines around that.
@@ -1326,7 +1324,6 @@ impl<'a> Translator<'a> {
     fn http(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
         let level = Level { up: None, lines };
         let found = names_that_are_set(lines, true);
-        self.found.extend(found.iter().filter(|name| self.of_maps.contains(**name)).map(|name| (*name).to_owned()));
         for name in names_that_are_set(lines, false).into_iter().chain(found).filter(|name| self.of_maps.contains(*name)) {
             if self.changed.contains_key(name) {
                 continue;
@@ -1581,7 +1578,7 @@ impl<'a> Translator<'a> {
 
     /// A name for the table of a value that is changed, so that nobody has the names made of it already.
     fn free_table(&self, name: &str) -> String {
-        const ENDS: [&str; 5] = ["", "_here", "_set", "_is_set", "_found"];
+        const ENDS: [&str; 3] = ["", "_here", "_set"];
         let own = &self.own[name];
         let is_free = |table: &str| {
             ENDS.iter().map(|end| format!("{table}{end}")).filter(|made| made != own).all(|made| {
@@ -1597,18 +1594,9 @@ impl<'a> Translator<'a> {
     fn or_set(&self, line: &Line) -> Vec<Line> {
         let Some((name, plain)) = line.words.last().and_then(|name| Some((name, name.text.strip_prefix('$')?))) else { return Vec::new() };
         let Some(own) = self.changed.get(plain) else { return Vec::new() };
-        let map = |to: &str, from: &str, [(key, value), (other, or)]: [(&str, &str); 2]| {
-            let one =
-                |key: &str, end: &str| Line { words: vec![word(name, key), word(name, format!("{{{own}{end}}}"))], ..Line::default() };
-            let words = [format!("{{{own}{to}}}"), "from".to_owned(), format!("{{{own}{from}}}")].map(|text| word(name, text));
-            Line { block: Some(vec![one(key, value), one(other, or)]), ..make(line, "map", words.to_vec()) }
-        };
-        if self.found.contains(plain) {
-            // A pattern fills in the value and nothing beside it.
-            let found = map("_found", "_set", [("", ""), ("else", "_set")]);
-            return vec![found, map("_here", "_is_set", [("yes", "_set"), ("else", "_found")])];
-        }
-        vec![map("_here", "_is_set", [("yes", "_set"), ("else", "")])]
+        let one = |key: &str, end: &str| Line { words: vec![word(name, key), word(name, format!("{{{own}{end}}}"))], ..Line::default() };
+        let words = [format!("{{{own}_here}}"), "from".to_owned(), format!("{{defined.{own}_set}}")].map(|text| word(name, text));
+        vec![Line { block: Some(vec![one("yes", "_set"), one("else", "")]), ..make(line, "map", words.to_vec()) }]
     }
 
     fn map(&mut self, line: &Line, out: &mut Vec<Line>) {
@@ -2856,11 +2844,8 @@ impl Translator<'_> {
         let plain = name.text.trim_start_matches('$');
         let Some(own) = self.own.get(plain).cloned() else { return Vec::new() };
         let value = self.fill(value);
-        let set = |own: &str, value| make(line, "set", vec![word(name, format!("{{{own}}}")), value]);
-        match self.changed.get(plain) {
-            Some(own) => vec![set(&format!("{own}_set"), value), set(&format!("{own}_is_set"), word(name, "yes"))],
-            None => vec![set(&own, value)],
-        }
+        let target = self.changed.get(plain).map_or(own, |name| format!("{name}_set"));
+        vec![make(line, "set", vec![word(name, format!("{{{target}}}")), value])]
     }
 
     fn steps(&mut self, level: &Level, out: &mut Vec<Line>) {

@@ -33,6 +33,8 @@ macro_rules! values {
             Group(usize),
             /// Something that `set` or a named group has filled.
             Slot(usize),
+            /// Whether a set or a named group has supplied a value, even an empty one.
+            Defined(usize),
             Map(usize),
         }
 
@@ -168,6 +170,7 @@ pub const NAMED_VALUES: &[(&str, &str)] = &[
     ("login.email", "What the provider of a login says about the visitor, by the name of the claim."),
     ("token.sub", "A claim of the JSON Web Token. A dot leads into an object, as in {token.realm_access.roles}."),
     ("token-header.kid", "A parameter of the header of the JSON Web Token, such as the name of its key."),
+    ("defined.mine", "yes if set or a named group has given {mine} a value, even an empty one. Otherwise no."),
     ("1", "What the first group of the last pattern with groups has matched, and so on up to {9}."),
 ];
 
@@ -204,6 +207,12 @@ pub fn value(name: &str, known: &dyn Fn(&str) -> Option<Value>) -> Option<Value>
                 small(rest)
             }));
         }
+    }
+    if let Some(slot) = name.strip_prefix("defined.") {
+        return match known(slot)? {
+            Value::Slot(number) => Some(Value::Defined(number)),
+            _ => None,
+        };
     }
     known(name)
 }
@@ -365,7 +374,7 @@ mod tests {
     #[test]
     fn examples_are_values() {
         for (name, _) in NAMED_VALUES {
-            assert!(value(name, &|_| None).is_some(), "{name}");
+            assert!(value(name, &|name| (name == "mine").then_some(Value::Slot(0))).is_some(), "{name}");
         }
     }
 
