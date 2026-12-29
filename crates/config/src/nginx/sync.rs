@@ -34,7 +34,8 @@ impl Translator<'_> {
         let mut members: Vec<Word> = Vec::new();
         let mut port = None;
         for to in named.iter().filter_map(|line| line.words.get(1)) {
-            let Ok(member) = to.text.parse::<SocketAddr>() else {
+            // The line "cluster" has no place for the interface in fe80::1%3.
+            let Some(member) = to.text.parse::<SocketAddr>().ok().filter(|_| !to.text.contains('%')) else {
                 let text = format!("\"{}\" is no address with a port, and servers know each other here only by address", to.text);
                 let fix = Fix::Do("Write one line for each server, this one included: zone_sync_server 10.0.0.2:12345;".to_owned());
                 return self.wrong(to.at, text, fix);
@@ -110,6 +111,7 @@ mod tests {
             (" sync", "zone_sync; zone_sync_server [fd00::1:7000;", "is no address with a port"),
             (" sync", "zone_sync; zone_sync_server 10.0.0.1]:7000;", "is no address with a port"),
             (" sync", "zone_sync; zone_sync_server [[fd00::1]]:7000;", "is no address with a port"),
+            (" sync", "zone_sync; zone_sync_server [fe80::1%3]:7000;", "is no address with a port"),
             (" sync", "zone_sync; zone_sync_server fd00::1:7000;", "is no address with a port"),
             (" sync", "zone_sync; zone_sync_server 10.0.0.1;", "is no address with a port"),
             (" sync", "zone_sync; listen 7000;", "nobody knows the other servers"),
