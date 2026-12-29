@@ -29,6 +29,7 @@ const ORDER: &[&str] = &[
     "rewrite",
     "uri",
     "try_files",
+    "basic_auth",
     "request_header",
     "handle",
     "route",
@@ -195,6 +196,12 @@ impl Plan {
     /// Whether our line for this counts at once in a condition, before the blocks inside are looked at.
     fn is_early(&self, found: &Found) -> bool {
         is_moved(&self.changes, found) || found.answer.is_some_and(|number| matches!(self.answers[number], Answer::Respond(_)))
+    }
+
+    /// The logins on the way to an answer.
+    fn logins(&self, found: &Found) -> Vec<usize> {
+        let is_login = |number: &usize| self.changes[*number].lines.iter().any(|line| line.name() == "login");
+        found.changes.iter().map(|(number, _)| *number).filter(is_login).collect()
     }
 
     fn refuses(&self, found: &Found) -> bool {
@@ -400,7 +407,13 @@ impl Parts {
     fn is_closed(&self, path: usize, plan: &Plan) -> bool {
         let (own, around) = (self.found[path][0].leaves(), self.found[self.around(path)][0].leaves());
         let is_own = |found: &&Found| found.cut == 0 && !around.iter().any(|around| around.answer == found.answer);
-        own.iter().all(|found| plan.refuses(found)) || own.iter().any(|found| plan.refuses(found) && is_own(found))
+        // The same letters in another size do not lead around a login.
+        let whole = self.found[0][0].leaves();
+        let has_login = |found: &&Found| {
+            let logins = plan.logins(found);
+            found.cut == 0 && !logins.is_empty() && whole.iter().any(|whole| plan.logins(whole) != logins)
+        };
+        own.iter().all(|found| plan.refuses(found)) || own.iter().any(|found| plan.refuses(found) && is_own(found) || has_login(found))
     }
 
     /// The ends that get something else than the rest of a path.
@@ -486,7 +499,16 @@ fn is_same_field(one: &Line, other: &Line) -> bool {
 
 /// Lines that may stand around a condition and around blocks, because these can take them back.
 fn is_shared(line: &Line) -> bool {
-    matches!(line.name(), "header" | "log")
+    matches!(line.name(), "header" | "log" | "login")
+}
+
+/// Takes back a login from around these lines if Caddy has none here.
+fn open_again<'l>(mut around: impl DoubleEndedIterator<Item = &'l Line>, lines: &mut Vec<Line>) {
+    let is_login = |line: &&Line| line.name() == "login";
+    let has_one = around.rfind(is_login).is_some_and(|line| line.block.is_some());
+    if has_one && !lines.is_empty() && !lines.iter().any(|line| line.name() == "login") {
+        lines.insert(0, Line::new(lines[0].at(), ["login", "off"]));
+    }
 }
 
 /// The part of a folder that a block stands for.
@@ -550,6 +572,8 @@ impl Sites<'_> {
     /// What visitors get.
     pub(super) fn answers(&mut self, site: &Line, lines: &[Line], out: &mut Vec<Line>) {
         let before = self.said.problems.len();
+        let (errors, pages) = self.errors(lines);
+        out.extend(errors);
         let mut plan = Plan::default();
         let mut routes = self.routes(lines, &Named::new(), None, &mut plan);
         sort(&mut routes);
@@ -606,6 +630,32 @@ impl Sites<'_> {
             let text = format!("Caddy takes {} in large and small letters, and jetgate only as it is written here", parts.paths[path].0);
             self.said.notes.push(Problem::note(from(&parts.found[path][0]), text));
         }
+        // An answer in a condition comes before the login of its block, so everybody would get it.
+        let mut open_answers: Vec<usize> = Vec::new();
+        for way in parts.found.iter().flatten().filter(|way| matches!(way, Way::If { .. })) {
+            let is_open = |found: &&Found| plan.is_early(found) && !plan.refuses(found) && !plan.logins(found).is_empty();
+            open_answers.extend(way.leaves().into_iter().filter(is_open).filter_map(|found| found.answer));
+        }
+        open_answers.sort_unstable();
+        open_answers.dedup();
+        for number in open_answers {
+            let text = "jetgate would send this answer before it asks for the password, because a matcher for more than paths stands here";
+            self.wrong(plan.answers[number].at(), text, "Give it a path only, such as respond /admin/door, or let an application answer");
+        }
+        // With "handle_path" the block has to stay a path. So nobody comes around its login by the same path in other letters.
+        let has_letters = |path: &&usize| parts.paths[**path].0.contains(char::is_alphabetic);
+        let guards: Vec<Line> = open
+            .iter()
+            .filter(has_letters)
+            .filter(|&&path| parts.found[path].iter().flat_map(Way::leaves).any(|found| found.cut > 0 && !plan.logins(found).is_empty()))
+            .map(|&path| {
+                let (text, is_exact) = &parts.paths[path];
+                let pattern = format!("^{}{}", escape(text), if *is_exact { "$" } else { "" });
+                let at = from(&parts.found[path][0]);
+                let refusal = Line::new(at, ["respond", "404"]);
+                Line::new(at, ["if", "{path}", "~*", &pattern, "and", "{path}", "!~", &pattern]).with_block(vec![refusal])
+            })
+            .collect();
         let mut blocks: Vec<(usize, Line)> = Vec::new();
         let mut order = open.clone();
         order.sort_by_key(|&path| (parts.paths[path].0.len(), parts.paths[path].1));
@@ -653,7 +703,12 @@ impl Sites<'_> {
                 add(&["~*", &format!("{start}{}", if *is_exact { "$" } else { "" })], &parts.found[inner][0]);
             }
             for end in ends {
-                add(&[&format!("*{}", parts.ends[end])], &parts.found[path][end + 1]);
+                let way = &parts.found[path][end + 1];
+                if way.leaves().iter().any(|found| !plan.logins(found).is_empty()) {
+                    add(&["~*", &format!("{}$", escape(&parts.ends[end]))], way);
+                } else {
+                    add(&[&format!("*{}", parts.ends[end])], way);
+                }
             }
             if is_rest {
                 block.push(Line::new(from(way), ["~", "^/"]).with_block(rest));
@@ -668,7 +723,9 @@ impl Sites<'_> {
             }
         }
         blocks.sort_by_key(|(path, _)| open.iter().position(|other| other == path));
+        out.extend(guards);
         out.extend(blocks.into_iter().map(|(_, block)| block));
+        out.extend(pages);
     }
 
     /// What is not the same as in Caddy where paths change and scripts run.
@@ -749,9 +806,11 @@ impl Sites<'_> {
             first.take_while(is_same).map(|(_, line)| line.clone()).collect()
         };
         begin_anew(around.iter(), &mut out);
+        open_again(around.iter(), &mut out);
         usual_try(around.iter(), &mut out);
         for lines in &mut all {
             begin_anew(around.iter().chain(&out), lines);
+            open_again(around.iter().chain(&out), lines);
             usual_try(around.iter().chain(&out), lines);
         }
         if !all.is_empty() {
@@ -889,6 +948,7 @@ impl Sites<'_> {
             let known = match name {
                 "handle_path" => "handle",
                 "skip_log" => "log_skip",
+                "basicauth" => "basic_auth",
                 _ => name,
             };
             let Some(&place) = ORDER.iter().find(|place| **place == known) else {
@@ -931,6 +991,13 @@ impl Sites<'_> {
             };
             let change = match place {
                 "header" | "request_header" => Some(self.fields(line, words, cut.is_some_and(|cut| !cut.is_empty()))),
+                "basic_auth" if asks.is_some() => {
+                    let fix =
+                        "Give it paths, as in basic_auth /admin/*. Who comes in without a password says our \"need any\" with \"allow\"";
+                    self.wrong(line.at(), "jetgate asks for a password by the path only", fix);
+                    None
+                }
+                "basic_auth" => self.login(line, words),
                 "log_skip" => self.log_skip(line, cut.is_some()),
                 "try_files" => {
                     let own = self.tries(line, words, cut.unwrap_or_default());
@@ -1036,7 +1103,7 @@ impl Sites<'_> {
     /// A line that does not say who answers.
     fn unknown(&mut self, line: &Line, is_inside: bool) {
         let name = line.name();
-        if WHOLE.contains(&name) {
+        if WHOLE.contains(&name) || name == "handle_errors" {
             if is_inside {
                 self.misplaced(line);
             }
@@ -1053,7 +1120,7 @@ impl Sites<'_> {
         }
     }
 
-    fn respond(&mut self, line: &Line, words: &[Word]) -> Option<Line> {
+    pub(super) fn respond(&mut self, line: &Line, words: &[Word]) -> Option<Line> {
         let is_status = |word: &Word| word.text.len() == 3 && word.text.parse::<u16>().is_ok_and(|status| status > 0);
         let (mut status, mut body) = match words {
             [] => (None, None),

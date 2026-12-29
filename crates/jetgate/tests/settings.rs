@@ -1387,3 +1387,52 @@ fn matchers_of_caddy_pick_the_requests() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}\n{lines}");
 }
+
+#[test]
+fn logins_and_pages_for_errors_of_caddy() {
+    let folder = format!("{}/caddy-logins", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(format!("{folder}/pages/admin")).unwrap();
+    for (name, text) in [("lost.html", "Nothing here"), ("a.txt", "for everybody"), ("admin/a.txt", "for alice")] {
+        fs::write(format!("{folder}/pages/{name}"), text).unwrap();
+    }
+    let text = ":8080 {
+        root * FOLDER/pages
+        basic_auth /admin/* {
+            alice $2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW
+        }
+        handle_errors 404 {
+            rewrite * /lost.html
+            file_server
+        }
+        handle_errors 5xx {
+            respond \"The shop rests: {err.status_code}\"
+        }
+        respond /admin/door \"open for alice\"
+        reverse_proxy /app/* 127.0.0.1:1
+        file_server
+    }";
+    fs::write(format!("{folder}/Caddyfile"), text.replace("FOLDER", &folder)).unwrap();
+    let checked = config::report::check(folder.as_ref());
+    assert!(checked.problems.is_empty(), "{:#?}", checked.problems);
+    let lines = config::tree::write(checked.lines.last().unwrap().block.as_ref().unwrap());
+    let server = site(&lines);
+    let mut wrong = Vec::new();
+    for (target, password, status, body) in [
+        ("/a.txt", "", "200", "for everybody"),
+        ("/admin/a.txt", "", "401", ""),
+        ("/admin/a.txt", "YWxpY2U6bm8=", "401", ""),
+        ("/admin/a.txt", "YWxpY2U6VSpV", "200", "for alice"),
+        ("/admin/door", "", "401", ""),
+        ("/ADMIN/door", "", "401", ""),
+        ("/admin/door", "YWxpY2U6VSpV", "200", "open for alice"),
+        ("/none", "", "404", "Nothing here"),
+        ("/app/a", "", "502", "The shop rests: 502"),
+    ] {
+        let login = if password.is_empty() { String::new() } else { format!("Authorization: Basic {password}\r\n") };
+        let answer = String::from_utf8_lossy(&server.send(&request(target, &format!("{login}Connection: close\r\n")))).into_owned();
+        if answer.split(' ').nth(1) != Some(status) || !answer.contains(body) {
+            wrong.push(format!("{target} {password} is not {status}: {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\n{lines}");
+}

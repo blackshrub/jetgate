@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     fmt,
     net::{IpAddr, SocketAddr},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -1311,9 +1311,26 @@ pub fn usual_app_headers() -> Vec<(String, Option<Text>)> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Login {
     pub realm: Text,
-    pub file: PathBuf,
+    pub users: Users,
     /// The only names that get in, each with its own password. Without any it is everybody in the file.
     pub names: Vec<String>,
+}
+
+/// Where the names and the hashes of their passwords stand, one `name:hash` in a line.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Users {
+    File(PathBuf),
+    /// The configuration itself has them.
+    Here(String),
+}
+
+impl Login {
+    pub fn file(&self) -> Option<&Path> {
+        match &self.users {
+            Users::File(file) => Some(file),
+            Users::Here(_) => None,
+        }
+    }
 }
 
 /// A login with a provider that speaks OpenID Connect.

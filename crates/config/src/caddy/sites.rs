@@ -11,7 +11,9 @@ use std::{
 };
 
 mod answers;
+mod errors;
 mod fields;
+mod logins;
 mod matchers;
 mod options;
 mod paths;
@@ -20,8 +22,7 @@ mod smaller;
 
 /// Directives that are not read yet, and a line of ours that does the same.
 pub const LATER: &[(&[&str], &str)] = &[
-    (&["handle_errors", "intercept"], "errors 404 /404.html"),
-    (&["basic_auth", "basicauth"], "login /etc/jetgate/users"),
+    (&["intercept"], "errors-from-app on"),
     (&["forward_auth"], "ask 127.0.0.1:9091/verify { pass Remote-User }"),
     (&["log_append", "log_name"], "log /var/log/jetgate/shop.log \"{client} {status}\""),
     (&["vars"], "set {name} {header.x-name}"),
@@ -56,6 +57,9 @@ const DONE: &[&str] = &[
     "rewrite",
     "uri",
     "php_fastcgi",
+    "basic_auth",
+    "basicauth",
+    "handle_errors",
 ];
 
 /// Settings that change nothing for visitors.

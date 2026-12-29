@@ -9,6 +9,7 @@ use crate::{
     setup::{self, Live},
 };
 use aws_lc_rs::{hmac, rand::SystemRandom};
+use config::model::Users;
 use config::{model::Login, tree::At};
 use passwords::{Mistake, Passwords, credentials};
 use std::{
@@ -45,7 +46,7 @@ pub type Outcome = Result<Vec<u8>, u16>;
 /// What a check has found, and for which login.
 pub type Found<'s> = Option<(&'s Login, Outcome)>;
 /// The files with passwords of a configuration.
-pub type Books = HashMap<PathBuf, Arc<Book>>;
+pub type Books = HashMap<Users, Arc<Book>>;
 
 /// The passwords that were right in the last minutes. Of each there is only a sum, which nobody can make without the key.
 struct Right {
@@ -56,7 +57,7 @@ struct Right {
 
 /// A file with passwords.
 pub struct Book {
-    path: PathBuf,
+    path: Option<PathBuf>,
     seen: RwLock<Seen>,
 }
 
@@ -83,21 +84,35 @@ struct Question {
 
 /// The files of these logins. What is known about one from before stays known.
 pub fn books<'a>(logins: impl Iterator<Item = &'a Login>, base: &Path, before: Option<&Books>) -> Books {
-    let book = |file: &PathBuf| {
-        let path = base.join(file);
-        let known = before.and_then(|before| before.get(file)).filter(|book| book.path == path);
-        known.cloned().unwrap_or_else(|| Arc::new(Book { path, seen: RwLock::default() }))
+    let book = |users: &Users| {
+        let (path, passwords) = match users {
+            Users::File(file) => (Some(base.join(file)), None),
+            Users::Here(text) => (None, Some(text)),
+        };
+        let known = before.and_then(|before| before.get(users)).filter(|book| book.path == path);
+        known.cloned().unwrap_or_else(|| {
+            let passwords = passwords.map(|text| Arc::new(Passwords::read(text.as_bytes()).0));
+            Arc::new(Book { path, seen: RwLock::new(Seen { passwords, ..Seen::default() }) })
+        })
     };
-    logins.map(|login| (login.file.clone(), book(&login.file))).collect()
+    logins.map(|login| (login.users.clone(), book(&login.users))).collect()
 }
 
 /// What somebody should know about the files with passwords before the server uses them.
 pub fn notes(live: &Live, base: &Path) -> Vec<(At, String)> {
     let (mut all, mut seen) = (Vec::new(), HashSet::new());
     for (_, area) in setup::blocks(&live.config) {
-        let Some(login) = area.settings.login.as_ref().filter(|login| seen.insert(&login.file)) else { continue };
-        let path = base.join(&login.file);
-        let texts = fs::read(&path).map_or_else(|e| vec![trouble(&path, &e)], |text| complain(&path, &Passwords::read(&text).1));
+        let Some(login) = area.settings.login.as_ref().filter(|login| seen.insert(&login.users)) else { continue };
+        let texts = match &login.users {
+            Users::File(file) => {
+                let path = base.join(file);
+                fs::read(&path).map_or_else(|e| vec![trouble(&path, &e)], |text| complain(&path, &Passwords::read(&text).1))
+            }
+            Users::Here(text) => {
+                let said = |mistake: Mistake| format!("\"login\" does not let {} in: {}", mistake.name, mistake.why);
+                Passwords::read(text.as_bytes()).1.into_iter().map(said).collect()
+            }
+        };
         all.extend(texts.into_iter().map(|text| (area.at, text)));
     }
     all
@@ -153,7 +168,7 @@ impl Question {
             return Err(400);
         }
         let (name, password) = header.and_then(credentials).ok_or(401u16)?;
-        let passwords = known.setup.live.books.get(&login.file).and_then(|book| book.passwords()).ok_or(403u16)?;
+        let passwords = known.setup.live.books.get(&login.users).and_then(|book| book.passwords()).ok_or(403u16)?;
         let is_listed = login.names.is_empty() || login.names.iter().any(|own| own.as_bytes() == name);
         let sum = passwords.line(&name).filter(|_| is_listed).map(|line| RIGHT.sum(line, &password));
         Ok(Self { passwords, name, password, is_listed, sum })
@@ -215,6 +230,7 @@ impl Book {
     fn passwords(&self) -> Option<Arc<Passwords>> {
         let now = Some(clock::now() / 1000);
         let seen = self.seen.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(path) = &self.path else { return seen.passwords.clone() };
         if seen.second == now {
             return seen.passwords.clone();
         }
@@ -222,7 +238,7 @@ impl Book {
         let mut seen = self.seen.write().unwrap_or_else(PoisonError::into_inner);
         if seen.second != now {
             seen.second = now;
-            seen.look(&self.path);
+            seen.look(path);
         }
         seen.passwords.clone()
     }

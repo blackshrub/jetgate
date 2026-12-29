@@ -428,7 +428,9 @@ impl Loader {
     /// A word that is left out without a sound would be a trap.
     fn has_too_many(&mut self, line: &Line) -> bool {
         // A login has a file and a title, and after `for` as many names as there are. One with a provider counts its words itself.
-        if line.name() == "login" && (is_sign_in(line) || line.words.iter().skip(2).take(2).any(|word| word.text == "for")) {
+        if line.name() == "login"
+            && (is_sign_in(line) || has_users(line) || line.words.iter().skip(2).take(2).any(|word| word.text == "for"))
+        {
             return false;
         }
         // For a key that is locked, "password" and a file may follow, and for client certificates "revoked" and a file.
@@ -457,8 +459,8 @@ impl Loader {
     /// Whether a line has a block that nobody would ever read. `title` is the line of the site or block it stands in.
     fn has_lost_block(&mut self, line: &Line, title: &Line) -> bool {
         let known = examples(line.name());
-        // Of the two kinds of a login, only the one with a provider has a block.
-        let has_own = known.contains(" { ") && (line.name() != "login" || is_sign_in(line));
+        // A login with a file has no block.
+        let has_own = known.contains(" { ") && (line.name() != "login" || is_sign_in(line) || has_users(line));
         if line.block.is_none() || known.is_empty() || has_own {
             return false;
         }
@@ -751,7 +753,7 @@ impl Loader {
     fn is_site(&self, line: &Line) -> bool {
         let is_line = match line.name() {
             "cluster" | "group" | "map" | "except" | "app" | "fastcgi" | "uwsgi" | "scgi" | "if" | "else" => true,
-            "login" => is_sign_in(line),
+            "login" => is_sign_in(line) || has_users(line),
             // With nothing between the name and the block it is a site.
             "php" | "token" | "ask" => line.words.len() > 1,
             _ => false,
@@ -2915,6 +2917,11 @@ impl Loader {
                     (settings.login, settings.sign_in) = (None, Some(sign_in));
                 }
             }
+            "login" if has_users(line) => {
+                if let Some(login) = self.users(line) {
+                    (settings.login, settings.sign_in) = (Some(login), None);
+                }
+            }
             "login" => match first {
                 Some(file) => {
                     let at = words.iter().skip(1).take(2).position(|word| word.text == "for").map(|at| at + 1);
@@ -2926,7 +2933,7 @@ impl Loader {
                     }
                     let title = words.get(1).filter(|_| at != Some(1));
                     let realm = title.map_or_else(|| Text::fixed("Login"), |word| self.text(word));
-                    settings.login = Some(Login { realm, file: self.file(file), names });
+                    settings.login = Some(Login { realm, users: Users::File(self.file(file)), names });
                     settings.sign_in = None;
                 }
                 None => self.needs(line, None, "a file with names and passwords").unwrap_or_default(),
@@ -3321,7 +3328,7 @@ impl Loader {
             } else if area.settings.root.as_ref().is_some_and(|root| root.root.reads_path()) {
                 let text = "programs could move files into the wrong folder, because the folder here depends on the path of the request";
                 (text, Fix::Do("Give each folder a block of its own. {user} is fine: every login then has a folder of its own.".to_owned()))
-            } else if let Some(file) = area.settings.login.as_ref().map(|login| &login.file).filter(|file| lies_in(file, area)) {
+            } else if let Some(file) = area.settings.login.as_ref().and_then(Login::file).filter(|file| lies_in(file, area)) {
                 let text = format!("whoever may change files here could change who gets in, because {} is one of them", file.display());
                 self.wrong(drive.at, text, Fix::Do("Move that file to another folder, such as /etc/jetgate/users.".to_owned()));
                 continue;
@@ -3977,6 +3984,48 @@ impl Loader {
                 None
             }
         }
+    }
+
+    /// A login with its names in the configuration.
+    fn users(&mut self, line: &Line) -> Option<Login> {
+        const USER: &str = "user alice $2y$10$...";
+        let words = &line.words[1..];
+        let at = words.iter().position(|word| word.text == "for" && !word.quoted);
+        let (title, names) = words.split_at(at.unwrap_or(words.len()));
+        if let Some(word) = title.iter().find(|word| word.text.starts_with('/')).or(title.get(1)) {
+            let fix = "Write only a title in front of the block: login \"Members only\" { user alice $2y$10$... }. For a file, leave out the block.";
+            self.wrong(word.at, "a login has its names in a file or in its own block, not in both", Fix::Do(fix.to_owned()));
+            return None;
+        }
+        // Without a name it would be everybody.
+        if let [word] = names {
+            self.wrong(word.at, "\"login\" needs a name after \"for\"", Fix::Do("Write the names of those who may come in after \"for\", as in: for alice bob. Without \"for\", everybody in the block may.".to_owned()));
+            return None;
+        }
+        let mut text = String::new();
+        for line in line.block.iter().flatten() {
+            let is_name = |name: &str| !name.is_empty() && !name.starts_with('#') && !name.contains(|c: char| c == ':' || c.is_control());
+            match &line.words[..] {
+                [user, name, hash] if user.text == "user" && is_name(&name.text) => {
+                    if !hash.text.starts_with(['$', '{']) || hash.text.contains([':', '\n']) {
+                        let fix = format!("Write the hash that this command prints after the colon: htpasswd -nB {}", name.text);
+                        self.wrong(hash.at, "this is not the hash of a password", Fix::Do(fix));
+                        return None;
+                    }
+                    text += &format!("{}:{}\n", name.text, hash.text);
+                }
+                _ => {
+                    self.wrong(
+                        line.at(),
+                        "a line in this block has \"user\", a name and the hash of a password",
+                        Fix::Line(USER.to_owned()),
+                    );
+                    return None;
+                }
+            }
+        }
+        let realm = title.first().map_or_else(|| Text::fixed("Login"), |word| self.text(word));
+        Some(Login { realm, users: Users::Here(text), names: names.iter().skip(1).map(|word| word.text.clone()).collect() })
     }
 
     /// Reads which provider asks the visitor, and what it has to say.
@@ -4637,6 +4686,11 @@ fn statuses_of_grpc(text: &str) -> Option<(u16, u16)> {
 /// Whether a provider asks for the login. A file with the name "with" stands in quotation marks.
 fn is_sign_in(line: &Line) -> bool {
     line.words.get(1).is_some_and(|word| word.text == "with" && !word.quoted)
+}
+
+/// Whether the names of a login stand in its own block.
+fn has_users(line: &Line) -> bool {
+    !is_sign_in(line) && line.block.iter().flatten().any(|line| line.name() == "user")
 }
 
 /// Whether only this machine itself can mean this name.
@@ -5363,7 +5417,7 @@ mod tests {
             (1, "/public/a", None, None),
         ] {
             let settings = &config.sites[site].find(path.as_bytes()).settings;
-            assert_eq!(settings.login.as_ref().map(|login| &*login.file), file.map(Path::new), "{site} {path}");
+            assert_eq!(settings.login.as_ref().and_then(Login::file), file.map(Path::new), "{site} {path}");
             assert_eq!(settings.sign_in.as_ref().map(|sign_in| &*sign_in.client), client, "{site} {path}");
         }
     }

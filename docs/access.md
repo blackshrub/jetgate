@@ -184,7 +184,7 @@ To show a page of the site instead of the response of the authentication service
 
 ## Names and passwords
 
-`login` admits only clients that send a name and a password from a file (HTTP Basic authentication,
+`login` admits only clients that send a valid name and password (HTTP Basic authentication,
 [RFC 7617](https://www.rfc-editor.org/rfc/rfc7617)). The browser asks for them in a dialog of its own, which shows the title:
 
 ```jetgate
@@ -197,6 +197,20 @@ example.com {
   /health login off
 }
 ```
+
+The names can also be in the configuration itself, which suits a site with a few users. `user` states a name and the hash of the password:
+
+```jetgate
+example.com {
+  files /var/www/example
+  /admin/* login "Members only" {
+    user alice $2y$10$5/hQQKJsL3Gkz1BfJ8lH6eJqzB1o2dW3k9uT7cXvY0aZrE4sNmPiW
+  }
+}
+```
+
+A login has its names either in a file or in its block. `for` applies to both forms. `htpasswd -nB alice` prints the name and the hash. A
+change in the block takes effect with the next reload.
 
 The file has one line `name:hash` for each person. `htpasswd` creates the file and adds names. It belongs to the package `apache2-utils`
 on Debian and Ubuntu, and to `httpd-tools` on Fedora and Red Hat:

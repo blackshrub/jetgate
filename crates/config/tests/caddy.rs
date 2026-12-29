@@ -988,3 +988,73 @@ fn what_is_not_read_of_matchers() {
     assert_eq!(problems("matcher-cut", cut), [path]);
     assert!(others.is_empty(), "{others:#?}");
 }
+
+#[test]
+fn a_login_has_its_names_in_the_block() {
+    let hash = "$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW";
+    let names = format!("{{\n\talice {hash}\n}}");
+    let own = format!("{{ user alice {hash} }}");
+    let all = [
+        (format!("basic_auth {names}\nrespond ok"), format!("login {own} respond ok")),
+        (format!("basicauth bcrypt \"Members only\" {names}\nrespond ok"), format!("login \"Members only\" {own} respond ok")),
+        // The same path in other letters asks as well.
+        (format!("basic_auth /admin/* {names}\nrespond ok"), format!("respond ok ~* ^/admin/ {{ login {own} respond ok }}")),
+        (
+            format!("@most not path /health\nbasic_auth @most {names}\nrespond ok"),
+            format!("login {own} respond ok /health {{ login off respond ok }}"),
+        ),
+    ];
+    for (caddy, ours) in all {
+        assert_eq!(row("login", &caddy), ours.replace("respond ok", "respond 200 \"ok\""), "{caddy}");
+    }
+}
+
+/// Compared with Caddy 2.11: nobody gets a page here without the password.
+#[test]
+fn nothing_leads_around_a_login() {
+    let names = "{\n\t\t\talice $2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW\n\t\t}";
+    // The same path in other letters does not reach the block, so nobody else may answer it.
+    let text = row(
+        "login-cut",
+        &format!("handle_path /admin/* {{\n\t\tbasic_auth {names}\n\t\trespond in\n\t}}\n\thandle {{\n\t\trespond out\n\t}}"),
+    );
+    let guard = "if {path} ~* ^/admin/ and {path} !~ ^/admin/ { respond 404 } /admin/* { login ";
+    assert!(text.contains(guard), "{text}");
+    // An answer in a condition would come before the question for the password.
+    let site = |line: &str| {
+        format!(":8080 {{\n\t@get method GET\n\t{line}\n\tbasic_auth /admin/* {names}\n\tfile_server\n\troot * /var/www\n}}\n")
+    };
+    let found = problems("login-early", &site("respond @get got"));
+    assert!(found.len() == 1 && found[0].starts_with("3 jetgate would send this answer before it asks for the password"), "{found:?}");
+    // Caddy does not ask here either: "redir" comes first, and a refusal shows nothing.
+    for line in ["redir @get /a.txt", "respond @get 403"] {
+        let found = problems("login-early-too", &site(line));
+        assert!(!found.iter().any(|one| one.contains("password")), "{line}: {found:?}");
+    }
+}
+
+#[test]
+fn errors_have_pages_and_texts() {
+    let files = "root * /var/www/shop\nfile_server\n";
+    for (caddy, ours) in [
+        ("handle_errors 404 410 {\nrewrite * /lost.html\nfile_server\n}", "errors 404 410 /lost.html files /var/www/shop"),
+        (
+            "handle_errors 404 5xx {\nroot * /var/www/errors\nrewrite * /{err.status_code}.html\nfile_server\n}",
+            "errors 404 /404.html errors 500 /500.html errors 502 /502.html errors 503 /503.html errors 504 /504.html files /var/www/shop \
+             /404.html { files /var/www/errors } /500.html { files /var/www/errors } /502.html { files /var/www/errors } \
+             /503.html { files /var/www/errors } /504.html { files /var/www/errors }",
+        ),
+        ("handle_errors {\nrespond \"{err.status_code} {err.status_text}\"\n}", "files /var/www/shop"),
+        (
+            "handle_errors 502 {\nrespond \"Sorry: {http.error.status_text}\"\n}",
+            "errors 502 @error-502 files /var/www/shop @error-502 { respond 502 \"Sorry: Bad Gateway\" }",
+        ),
+        (
+            "handle_errors {\n@lost expression {err.status_code} in [404, 410]\nhandle @lost {\nrewrite * /lost.html\nfile_server\n}\n}",
+            "errors 404 410 /lost.html files /var/www/shop",
+        ),
+    ] {
+        let ours = ours.replace("files /var/www/shop", "files /var/www/shop index index.html index.txt");
+        assert_eq!(row("errors", &format!("{files}{caddy}")), ours, "{caddy}");
+    }
+}
