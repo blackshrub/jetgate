@@ -220,6 +220,11 @@ pub(crate) fn bounded(pattern: &str, limits: Limits) -> Result<pcre2::bytes::Reg
     pcre2::bytes::RegexBuilder::new().dotall(true).build(&pattern).map_err(|e| e.to_string())
 }
 
+/// The pattern that matches exactly this text.
+pub fn literal(text: &str) -> String {
+    regex_syntax::escape(text)
+}
+
 fn syntax() -> syntax::Config {
     syntax::Config::new().unicode(false).utf8(false).dot_matches_new_line(true)
 }

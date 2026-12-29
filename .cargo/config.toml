@@ -1,3 +1,5 @@
 [env]
 # Use the same bundled matcher on build hosts with and without libpcre2.
 PCRE2_SYS_STATIC = "1"
+# Random numbers come from the kernel, mixed with those of the processor. A third source would keep 128 KB of memory in every server.
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

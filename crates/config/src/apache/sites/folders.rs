@@ -221,7 +221,7 @@ impl Folders {
             }
             let one = match from_anywhere(&way) {
                 Some(rest) if known.contains(&way) => rest.to_owned(),
-                _ => format!("^{}{way}", fancy_regex::escape(url)),
+                _ => format!("^{}{way}", firewall::pattern::literal(url)),
             };
             narrow.push(if one.ends_with('/') { one.clone() } else { format!("{one}.*/") });
             wide.push(one);

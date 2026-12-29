@@ -6,6 +6,6 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-fancy-regex = "0.17"
 firewall = { path = "../firewall" }
+pcre2 = "0.2.11"
 tokens = { path = "../tokens" }

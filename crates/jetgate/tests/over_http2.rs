@@ -544,6 +544,11 @@ fn an_answer_goes_through_all_that_others_go_through() {
         assert_eq!(server.get("/page"), (200, b"<html>hello and more".to_vec()));
         assert_eq!(server.get("/secret").0, 403);
     }
+    // Each worker begins with another one, so nobody knows whose turn it is.
+    let mut more = 0..200;
+    while one.count("/busy") == 0 && more.next().is_some() {
+        assert_eq!(server.get("/busy"), (200, b"not busy".to_vec()));
+    }
     assert!(one.count("/busy") > 0);
     // A name says which one it is.
     for path in ["/chosen/one", "/chosen/two", "/chosen/two"] {

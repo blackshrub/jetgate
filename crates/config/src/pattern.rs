@@ -1,4 +1,5 @@
 //! Patterns for paths, names and values, as nginx and its users write them.
+use pcre2::bytes::RegexBuilder;
 use std::{fmt, sync::Arc};
 
 /// A regular expression. The names of its groups are kept, because what they match gets that name.
@@ -16,16 +17,19 @@ struct Inner {
 enum Engine {
     Fast(firewall::pattern::Pattern),
     /// Looks around itself or repeats what it found, which costs more.
-    Full(Box<fancy_regex::Regex>),
+    Full(pcre2::bytes::Regex),
 }
+
+/// How far a pattern that looks around itself may go for one value: so many steps, and so many KB of memory. Then it matches nothing.
+const LIMITS: &str = "(*LIMIT_MATCH=1000000)(*LIMIT_HEAP=4096)";
 
 impl Pattern {
     pub fn new(text: &str, any_case: bool) -> Result<Self, String> {
         let whole = if any_case { format!("(?i){text}") } else { text.to_owned() };
         let engine = match firewall::pattern::Pattern::new(&whole) {
             Ok(fast) => Engine::Fast(fast),
-            Err(why) => match fancy_regex::Regex::new(&whole) {
-                Ok(full) => Engine::Full(Box::new(full)),
+            Err(why) => match RegexBuilder::new().caseless(any_case).dotall(true).build(&format!("{LIMITS}{text}")) {
+                Ok(full) => Engine::Full(full),
                 Err(_) => return Err(why),
             },
         };
@@ -49,8 +53,7 @@ impl Pattern {
     pub fn is_match(&self, value: &[u8]) -> bool {
         match &self.0.engine {
             Engine::Fast(fast) => fast.is_match(value),
-            // A pattern that takes too long matches nothing.
-            Engine::Full(full) => full.is_match(&String::from_utf8_lossy(value)).unwrap_or(false),
+            Engine::Full(full) => full.is_match(value).unwrap_or(false),
         }
     }
 
@@ -65,11 +68,10 @@ impl Pattern {
                 is_match
             }
             Engine::Full(full) => {
-                let value = String::from_utf8_lossy(value);
-                let Ok(Some(found)) = full.captures(&value) else { return false };
+                let Ok(Some(found)) = full.captures(value) else { return false };
                 for number in 0..found.len() {
                     if let Some(group) = found.get(number) {
-                        each(number, group.as_str().as_bytes());
+                        each(number, group.as_bytes());
                     }
                 }
                 true
@@ -137,6 +139,14 @@ mod tests {
         // Looks ahead, which the fast engine does not do.
         assert_eq!(groups("^/(?!api/)(.+)/$", "/shop/"), Some(vec![own(0, "/shop/"), own(1, "shop")]));
         assert_eq!(groups("^/(?!api/)(.+)/$", "/api/x/"), None);
+        assert_eq!(groups(r"^/(\w+)/\1$", "/a/a"), Some(vec![own(0, "/a/a"), own(1, "a")]));
+        assert!(Pattern::new("^/(?!API/)shop$", true).unwrap().is_match(b"/SHOP"));
+        // Bytes, unless the pattern asks for letters of all languages.
+        assert_eq!(groups("^/(?=.)(.)", "/ä"), Some(vec![own(0, "/\u{fffd}"), own(1, "\u{fffd}")]));
+        assert_eq!(groups("(*UTF8)^/(?=.)(.)", "/ä"), Some(vec![own(0, "/ä"), own(1, "ä")]));
+        assert!(!Pattern::new("(*UTF8)^/(?=.)(.)", false).unwrap().is_match(b"/\xff"));
+        // One that would take forever gives up.
+        assert!(!Pattern::new("^(?=a)(a+)+$", false).unwrap().is_match(&[&[b'a'; 60][..], b"!"].concat()));
         assert!(Pattern::new("\\.PNG$", true).unwrap().is_match(b"/a.png"));
         assert!(Pattern::new("(", false).is_err());
         assert_eq!(names("^(www\\.)?(?P<host>[(a]+)\\((?<b>.)(?:x)(?=y)"), (vec![(2, "host".to_owned()), (3, "b".to_owned())], 3));
