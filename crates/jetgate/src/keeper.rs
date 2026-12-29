@@ -348,7 +348,6 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
         // Whoever has waited for less than this has nothing to miss.
         let _ = caller.say("ready");
     }
-    net::forget_code();
     keeper.keep()
 }
 
@@ -408,34 +407,43 @@ pub fn how_long(time: Duration) -> String {
 }
 
 impl Keeper {
+    /// Looks after the server until it ends. While nobody wants anything, only this small part of the program has to be in memory: what
+    /// has started the server is given back, and what comes after the waiting is loaded when it is needed.
+    #[inline(never)]
     fn keep(mut self) -> ! {
+        net::forget_start();
         loop {
             self.wait();
-            while let Some(heard) = self.signals.next() {
-                self.hear(&heard);
-            }
-            self.hear_heir();
-            // Those from before belong to the next server when it has taken over.
-            if self.ending.as_ref().is_none_or(|ending| !ending.is_leaving) {
-                self.hear_older();
-            }
-            while let Some(call) = self.control.as_ref().and_then(Control::next) {
-                self.obey(call);
-            }
-            if self.has_rest {
-                self.tidy();
-            }
-            self.look_at_trial();
-            if self.files.time().is_some_and(|time| time.is_zero()) {
-                self.look_at_files();
-            }
-            if self.is_done() {
-                self.finish();
-            }
-            if self.pulse.is_some_and(|pulse| self.pulsed.elapsed() >= pulse) && self.shared.tell_all(|_| Box::new(|| {})) {
-                self.pulsed = Instant::now();
-                self.notify("WATCHDOG=1");
-            }
+            self.look();
+        }
+    }
+
+    #[inline(never)]
+    fn look(&mut self) {
+        while let Some(heard) = self.signals.next() {
+            self.hear(&heard);
+        }
+        self.hear_heir();
+        // Those from before belong to the next server when it has taken over.
+        if self.ending.as_ref().is_none_or(|ending| !ending.is_leaving) {
+            self.hear_older();
+        }
+        while let Some(call) = self.control.as_ref().and_then(Control::next) {
+            self.obey(call);
+        }
+        if self.has_rest {
+            self.tidy();
+        }
+        self.look_at_trial();
+        if self.files.time().is_some_and(|time| time.is_zero()) {
+            self.look_at_files();
+        }
+        if self.is_done() {
+            self.finish();
+        }
+        if self.pulse.is_some_and(|pulse| self.pulsed.elapsed() >= pulse) && self.shared.tell_all(|_| Box::new(|| {})) {
+            self.pulsed = Instant::now();
+            self.notify("WATCHDOG=1");
         }
     }
 

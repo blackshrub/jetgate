@@ -443,6 +443,26 @@ pub fn stay_on(cores: &[usize]) {
     }
 }
 
+/// Gives back what the start has needed of the program and of the stack of its first thread.
+pub fn forget_start() {
+    /// More than the start ever needs. The kernel keeps far more than that free below the stack of the first thread.
+    const DEEPEST: usize = 256 * 1024;
+    forget_code();
+    let here = 0_u8;
+    // SAFETY: the calls take no pointers.
+    let (is_first, page) = unsafe { (libc::gettid() == libc::getpid(), libc::sysconf(libc::_SC_PAGESIZE)) };
+    // The stacks of the others may have something else right below them.
+    if let Ok(page @ 1..) = usize::try_from(page)
+        && is_first
+    {
+        // One page stays, for the call itself.
+        let end = (&raw const here).map_addr(|address| (address & !(page - 1)) - page);
+        // SAFETY: everything that is in use on this stack lies above. What was never used there makes the call fail in the end, but the
+        // rest is given back.
+        unsafe { libc::madvise(end.map_addr(|address| address - DEEPEST).cast_mut().cast(), DEEPEST, libc::MADV_DONTNEED) };
+    }
+}
+
 /// Gives back the memory of the code that has run so far. Most of it is not needed again, and the kernel loads what is.
 pub fn forget_code() {
     unsafe extern "C" {
