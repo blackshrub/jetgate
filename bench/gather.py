@@ -182,6 +182,16 @@ def wait(running, port, folder):
         time.sleep(0.1)
 
 
+def rest(pid):
+    """Until the server has done nothing for a second. On a busy machine it takes longer to start, and all of that would count as used."""
+    until, before = time.monotonic() + 60, None
+    while (now := Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[11:13]) != before:
+        if time.monotonic() > until:
+            raise RuntimeError("The server does not come to rest after its start.")
+        before = now
+        time.sleep(1)
+
+
 def ask(line, pages, fields, until, answers):
     """Asks for these pages, one after the other."""
     while time.monotonic() < until:
@@ -200,7 +210,7 @@ def look(job):
     try:
         wait(running, secure, own)
         # What only the start needs goes away once nobody visits.
-        time.sleep(3)
+        rest(running.pid)
         Path(f"/proc/{running.pid}/clear_refs").write_text("1")
         if kind in ("forward", "files", "secure"):
             anybody = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
