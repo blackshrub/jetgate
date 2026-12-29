@@ -37,11 +37,12 @@ const PAUSE: Duration = Duration::from_secs(10 * 60);
 const LONGEST: Duration = Duration::from_secs(60);
 
 type Answer = Result<String, String>;
+type Replies = Vec<(Sender<Answer>, Answer)>;
 
 /// What commands want from the thread, because nobody else writes to its folder.
 static WISHES: Mutex<Vec<(Wish, Sender<Answer>)>> = Mutex::new(Vec::new());
 /// The answers to them. They speak of rules that the server may have to load first.
-static DONE: Mutex<Vec<(Sender<Answer>, Answer)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Replies> = Mutex::new(Vec::new());
 
 fn all<T>(list: &Mutex<Vec<T>>) -> MutexGuard<'_, Vec<T>> {
     list.lock().unwrap_or_else(PoisonError::into_inner)
@@ -77,16 +78,18 @@ pub fn start(live: &Live, before: Option<Running>) -> Option<Running> {
                 let now = Now { since_1970: clock::since_1970() / 1000, since_start: started.elapsed().as_secs() };
                 // The list is free while the thread works, so that the server never waits for it.
                 let wishes = mem::take(&mut *all(&WISHES));
+                let mut replies = Vec::new();
                 for (wish, sender) in wishes {
-                    let answer = updates.obey(wish, now, &mut |text| say::info!("{text}"));
-                    all(&DONE).push((sender, answer.map(|text| text + "\n").map_err(|text| text + "\n")));
+                    let answer = updates.obey(wish, now, &mut |_| ());
+                    replies.push((sender, answer));
                 }
                 let is_new = updates.look(now, DISAGREED.swap(0, Ordering::Relaxed), &mut |text| say::info!("{text}"));
                 if is_new {
+                    all(&PENDING).extend(replies);
                     // SAFETY: the server waits for this signal, and whoever does not know it ignores it.
                     unsafe { libc::kill(libc::getpid(), NEWS) };
                 } else {
-                    answer();
+                    reply(replies, Ok(()));
                 }
                 // It is still this thread after an hour only if something was in the way.
                 pause = if is_new { 6 * PAUSE } else { PAUSE };
@@ -108,10 +111,33 @@ pub fn wish(running: &Running, wish: Wish, call: Call) {
     });
 }
 
-/// Gives the answers that are ready, once the server has the rules that they speak of.
-pub fn answer() {
-    let done = mem::take(&mut *all(&DONE));
-    done.into_iter().for_each(|(sender, answer)| _ = sender.send(answer));
+/// Take only this batch before starting the next updater. Its first check can finish before the workers change rules.
+pub fn apply(change: impl FnOnce() -> Result<(), String>) {
+    let pending = mem::take(&mut *all(&PENDING));
+    reply(pending, change());
+}
+
+fn reply(replies: Replies, changed: Result<(), String>) {
+    for (sender, answer) in replies {
+        if changed.is_ok() {
+            let (Ok(text) | Err(text)) = &answer;
+            say::info!("{text}");
+        }
+        let answer = answer.and_then(|text| changed.clone().map(|()| text));
+        let _ = sender.send(answer.map(|text| text + "\n").map_err(|text| text + "\n"));
+    }
+}
+
+#[test]
+fn a_second_check_cannot_answer_for_a_change_in_progress() {
+    let (sender, answer) = mpsc::channel();
+    all(&PENDING).push((sender, Ok("back".to_owned())));
+    apply(|| {
+        apply(|| Ok(()));
+        assert_eq!(answer.try_recv(), Err(mpsc::TryRecvError::Empty));
+        Ok(())
+    });
+    assert_eq!(answer.try_recv().unwrap().unwrap(), "back\n");
 }
 
 /// What there is to say about the OWASP rules of a server.
@@ -128,11 +154,13 @@ pub struct Told {
 impl Told {
     /// How it is now, if a site uses these rules.
     pub fn now(live: &Live) -> Option<Result<Self, String>> {
-        let state = live.owasp.as_ref()?.known(&state().join("rules"));
-        Some(state.map(|state| {
-            let trial = state.used.zip(state.trial_until());
+        let loaded = live.owasp.as_ref()?;
+        // A command can have changed the files without the workers being able to use them.
+        let active = &loaded.state;
+        Some(loaded.known(&state().join("rules")).map(|state| {
+            let trial = active.used.zip(active.trial_until());
             // On trial, the rules before have the last word.
-            let used = if trial.is_some() { state.before } else { state.used };
+            let used = if trial.is_some() { active.before } else { active.used };
             let alone = if trial.is_some() { state.disagreements + DISAGREED.load(Ordering::Relaxed) } else { 0 };
             Self { state, used, trial, alone }
         }))

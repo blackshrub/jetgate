@@ -200,3 +200,21 @@ fn the_configuration_turns_the_updates_off() {
     }
     assert_eq!(server.say("rules --json"), (true, "null\n".to_owned()));
 }
+
+#[test]
+fn a_failed_rollback_does_not_report_success() {
+    let application = Application::start();
+    let server = newer_rules(application.address, "used 4.99.0\n");
+    let file = server.folder.join("own.conf");
+    let own = fs::read(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    let (ok, said) = server.say("rules back");
+    assert!(!ok && said.contains("own.conf") && said.contains("jetgate reload"), "{said}");
+    has(&server.say("rules").1, &["In use:     4.99.0, from github.com\n"]);
+    has(&server.say("rules --json").1, &[r#""used":"4.99.0""#]);
+    check(&server, [403, 403, 503]);
+
+    fs::write(file, own).unwrap();
+    assert!(server.change(&guarded(application.address)).0);
+    check(&server, [200, 200, 500]);
+}

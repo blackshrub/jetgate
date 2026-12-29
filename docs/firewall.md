@@ -121,6 +121,10 @@ jetgate rules back    # returns to the previous version and never installs the c
 jetgate rules off     # ends the daily query, "jetgate rules on" resumes it
 ```
 
+`jetgate rules back` waits for the workers to confirm the change. If a required file is missing, the command reports
+the error and the server keeps its active rules. Restore the file, run `jetgate reload` and check the version with
+`jetgate rules`.
+
 The configuration can also end the query. The line belongs above the sites:
 
 ```jetgate

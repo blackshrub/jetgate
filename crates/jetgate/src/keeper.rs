@@ -488,10 +488,7 @@ impl Keeper {
             libc::SIGHUP => _ = self.reload(),
             libc::SIGUSR1 => _ = self.reopen(),
             libc::SIGUSR2 => self.restart(None),
-            rules::NEWS => {
-                self.change_rules();
-                rules::answer();
-            }
+            rules::NEWS => rules::apply(|| self.change_rules()),
             // Whoever got it before this one has got it only once.
             _ if heard.is_passed_on && self.ending.as_ref().is_some_and(|ending| !ending.is_leaving) => {}
             libc::SIGQUIT => self.end(self.live.config.finish, false, &because),
@@ -626,18 +623,26 @@ impl Keeper {
     }
 
     /// Other OWASP rules are to be used.
-    fn change_rules(&mut self) {
-        if let Some(Err(why)) = self.take_again() {
-            let text = format!("The server cannot change to other OWASP rules, and goes on with those it has: {why}");
-            text.lines().filter(|line| !line.is_empty()).for_each(|line| say::warning!("{line}"));
-        }
+    fn change_rules(&mut self) -> Result<(), String> {
+        let text = match self.take_again() {
+            Some(Ok(true)) => return Ok(()),
+            Some(Ok(false)) => "Some workers have not confirmed the new OWASP rules. Check the server with: jetgate status".to_owned(),
+            Some(Err(why)) => format!(
+                "The server cannot change to other OWASP rules, and goes on with those it has: {}\nAfter correcting this, run: jetgate reload",
+                why.trim_end()
+            ),
+            None => "The server is ending or changing over. Check the rules on the running server with: jetgate rules".to_owned(),
+        };
+        text.lines().filter(|line| !line.is_empty()).for_each(|line| say::warning!("{line}"));
+        Err(text)
     }
 
     /// Has visitors and applications get what is new in the files with certificates.
     fn look_at_files(&mut self) {
         let Some(new) = self.files.look(&self.live) else { return };
         match self.take_again() {
-            Some(Ok(())) => say::info!("What is new in {new} is in use."),
+            Some(Ok(true)) => say::info!("What is new in {new} is in use."),
+            Some(Ok(false)) => say::warning!("Some workers have not confirmed the change to {new}. Check the server with: jetgate status"),
             Some(Err(why)) => self.files.failed(&new, why),
             None => {}
         }
@@ -645,7 +650,7 @@ impl Keeper {
 
     /// Takes over the same configuration again, because something that it names is new. Its text counts as it was when somebody last had it
     /// taken over: the files may be half written now. Nothing happens while this server ends or another one starts.
-    fn take_again(&mut self) -> Option<Result<(), String>> {
+    fn take_again(&mut self) -> Option<Result<bool, String>> {
         if self.ending.is_some() || self.heir.is_some() {
             return None;
         }
@@ -654,7 +659,10 @@ impl Keeper {
         let known: Vec<String> = self.live.notes().flat_map(|note| note.lines()).map(str::to_owned).collect();
         let live = Live::new(self.live.config.clone(), &base, &|_| path.clone(), Some(&self.live), false);
         let mut said = String::new();
-        let result = live.and_then(|live| self.take_over(live, base, &mut said)).map(|_| self.forget_paused(&mut said));
+        let result = live.and_then(|live| self.take_over(live, base, &mut said)).map(|(_, heard)| {
+            self.forget_paused(&mut said);
+            heard
+        });
         // The log has the rest since the time before.
         let new = said.lines().filter(|line| !line.is_empty() && !known.iter().any(|known| known == line));
         new.for_each(|line| say::warning!("{line}"));
