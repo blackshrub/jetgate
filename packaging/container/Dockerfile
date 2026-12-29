@@ -23,7 +23,7 @@ COPY <<END /etc/jetgate/sites/log.conf
 log /dev/stdout
 END
 COPY packaging/welcome/index.html /usr/share/jetgate/welcome/
-COPY LICENSE /usr/share/doc/jetgate/
+COPY LICENSE licenses/GPL-3.0.txt /usr/share/doc/jetgate/
 COPY crates/firewall/src/injection/LICENSE /usr/share/doc/jetgate/LICENSE.libinjection
 COPY crates/firewall/crs/LICENSE /usr/share/doc/jetgate/LICENSE.coreruleset
 COPY packaging/files/LICENSE.dependencies /usr/share/doc/jetgate/

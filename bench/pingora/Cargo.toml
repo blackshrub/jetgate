@@ -3,7 +3,7 @@
 name = "pingora-proxy-bench"
 version = "0.0.0"
 edition = "2021"
-license = "Elastic-2.0"
+license = "LGPL-3.0-only"
 publish = false
 
 [[bin]]

@@ -53,13 +53,13 @@ case ${1:-} in
       for one in deb:gnu rpm:gnu archlinux:gnu apk:musl; do
         export PROGRAM="$out/programs/$cpu-${one#*:}/jetgate"
         [ -f "$PROGRAM" ] || { echo "Left out, because $PROGRAM is not there: ${one%:*} for $cpu" >&2; continue; }
-        nfpm package --config packaging/nfpm.yaml --packager "${one%:*}" --target "$out/files/" | tail -n 1
+        nfpm package --config packaging/nfpm.yaml --packager "${one%:*}" --target "$out/files/"
       done
       for one in gnu:linux musl:linux-static; do
         name="jetgate-$VERSION-${one#*:}-$cpu"
         [ -f "$out/programs/$cpu-${one%:*}/jetgate" ] || continue
         rm -rf "${out:?}/$name" && mkdir "$out/$name"
-        cp "$out/programs/$cpu-${one%:*}/jetgate" LICENSE README.md CHANGELOG.md packaging/files/jetgate.service "$out/$name/"
+        cp "$out/programs/$cpu-${one%:*}/jetgate" LICENSE licenses/GPL-3.0.txt README.md CHANGELOG.md packaging/files/jetgate.service "$out/$name/"
         cp crates/firewall/src/injection/LICENSE "$out/$name/LICENSE.libinjection"
         cp crates/firewall/crs/LICENSE "$out/$name/LICENSE.coreruleset"
         cp packaging/files/LICENSE.dependencies "$out/$name/"

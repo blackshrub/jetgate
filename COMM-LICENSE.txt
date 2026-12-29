@@ -1,0 +1,10 @@
+Commercial licensing of jetgate
+
+You may use jetgate in a business, including in production, under the
+GNU Lesser General Public License version 3. See LICENSE and the
+incorporated terms in licenses/GPL-3.0.txt.
+
+A separate commercial license for the core applies only to the software
+and organization named in a written agreement with the rights holder.
+This notice grants no additional rights and imposes no conditions on
+the public license. Third-party components retain their own licenses.

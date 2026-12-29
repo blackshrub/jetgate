@@ -8,7 +8,7 @@
 # jetgate
 
 jetgate is web server, load balancer, cache, firewall and certificate manager in one program for Linux. It is the fastest of the 15 web
-servers in our benchmark, with the firewall off and with it on, and includes every feature at no charge.
+servers in our benchmark, with the firewall off and with it on, and its open source core is free for commercial use.
 
 [Website](https://jetgate.io) | [Documentation](https://jetgate.io/docs/) | [Test results](docs/numbers.md) | [Getting started](#getting-started)
 
@@ -106,10 +106,10 @@ Before the change on 27 December 2026, the same pages were requested in turns fr
 from jetgate, over a line with a round trip of 40 ms. The median went from 54 to 45 ms. In 261 comparisons over HTTP/1.1, HTTP/2 and HTTP/3,
 jetgate was faster in 192, without a significant difference in 69 and significantly slower in none.
 
-## One edition includes the functions that others sell
+## What the open source core includes
 
 Other vendors sell a web application firewall, active health checks, a request queue, JSON Web Tokens, cache purging and protection against
-password guessing with their commercial editions. jetgate includes all these features under the [Elastic License 2.0](LICENSE).
+password guessing with their commercial editions. The [open source core](#license) includes all these features at no charge.
 There are no limits on sites, processor cores or memory. Security fixes reach every user on the same day.
 [Who sells which function](https://jetgate.io/#editions)
 
@@ -147,7 +147,7 @@ and [Configuration language](docs/configuration.md) explains how a configuration
 
 ## Functions
 
-All functions are part of the one program and need no additional module.
+All functions listed here run in one program and need no additional module.
 
 | Area | Functions |
 | --- | --- |
@@ -244,13 +244,20 @@ In development:
 
 - Stable release with binary packages
 
-Every function will be part of the same edition. [`PRODUCT.md`](PRODUCT.md) has the plan and the decisions behind it.
+[`PRODUCT.md`](PRODUCT.md) has the plan and the decisions behind it.
 
 ## License
 
-jetgate is available under the [Elastic License 2.0 (ELv2)](LICENSE). You can run it for your business, including in front of a paid
-application. You can also modify and redistribute it under the terms of the license. You may not offer jetgate as a hosted or
-managed service that gives customers access to a substantial set of its features.
+The code in this repository is available under the [GNU Lesser General Public License, version 3 only](LICENSE)
+([incorporated GPLv3 terms](licenses/GPL-3.0.txt)), except where a separate license is identified. You can run it for a business,
+including in front of a paid application, without publishing that application's source. Private changes can stay private.
+You may redistribute or sell copies under the license. If you distribute binaries, provide the corresponding source as the license
+requires, including your changes to jetgate.
 
-The [OWASP Core Rule Set](crates/firewall/crs/LICENSE) and the [libinjection tables](crates/firewall/src/injection/LICENSE)
-retain their own licenses. Copies previously distributed under Apache 2.0 retain that license.
+Building and running jetgate requires no subscription, private repository or license key.
+[Separate commercial agreements](COMM-LICENSE.txt) leave your rights under the public license intact.
+
+The [OWASP Core Rule Set](crates/firewall/crs/LICENSE), [libinjection tables](crates/firewall/src/injection/LICENSE) and
+[dependencies](packaging/files/LICENSE.dependencies) retain their own licenses. Copies previously distributed under
+[Apache 2.0](https://github.com/blackshrub/jetgate/blob/a9409697ec9a6ef6d98573a1d9952d723bb6c9cb/LICENSE) or the
+[Elastic License 2.0](https://github.com/blackshrub/jetgate/blob/0233fdbbaa381f3589bf07e5e268e9bd6a4e9cdc/LICENSE) retain those terms.

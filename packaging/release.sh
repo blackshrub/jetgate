@@ -3,7 +3,7 @@
 # from.
 #   packaging/release.sh            builds everything and tries it, publishes nothing
 #   packaging/release.sh publish    then puts it online and tries it again from there
-# Needs what packaging/build.sh needs, and Docker, gpg and trivy. For publishing also gh and rsync.
+# Needs what packaging/build.sh needs, and Docker, gpg, zstd and trivy. For publishing also gh and rsync.
 #   KEYS     the folder of packaging/key.sh
 #   PROFILE  counts.profdata of bench/learn.py, for programs that answer sooner
 #   OUT      the folder for the results
@@ -41,6 +41,7 @@ together "packaging/build.sh programs x86_64-gnu" "packaging/build.sh programs a
 
 say "The packages, and what is in them"
 packaging/build.sh packages
+packaging/source.sh
 trivy fs --quiet --format cyclonedx --output "$OUT/files/jetgate-$version-parts.json" Cargo.lock
 (cd "$OUT/files" && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)
 GNUPGHOME="$KEYS/openpgp" gpg --batch --yes --quiet --digest-algo SHA256 --local-user 'jetgate packages' --armor --detach-sign "$OUT/files/SHA256SUMS"
@@ -50,6 +51,8 @@ folder=$OUT/repository
 mkdir -p "$folder"
 [ -z "${WEB:-}" ] || cp -a "$WEB/." "$folder/"
 packaging/repository.sh "$folder"
+mkdir -p "$folder/source"
+cp "$OUT/files/jetgate-$version-source.tar.zst" "$folder/source/"
 cp packaging/install.sh "$folder/install.sh"
 
 say "Every distribution, and the image"

@@ -97,7 +97,19 @@ GitHub runs no automatic checks for this project. A maintainer reads your change
 with the official test suites of the OWASP Core Rule Set and of ModSecurity.
 [Running the tests](docs/firewall.md#running-the-tests) explains how to run these suites yourself.
 
-## License
+## Contribution terms
 
-By submitting a contribution, you confirm that you have the right to license it under the
-[Elastic License 2.0 (ELv2)](LICENSE) and agree to do so. Identify any third-party material and include its license and notices.
+Contribute only code and documentation you have the right to license, including any approval required by your employer.
+Identify third-party material and its terms separately. You keep your copyright.
+
+By intentionally submitting your own work for inclusion in jetgate, you license it to the public under
+[LGPL-3.0-only](LICENSE). You also grant the maintainer, [blackshrub](https://github.com/blackshrub), a worldwide, perpetual,
+irrevocable, nonexclusive, royalty-free right to use, reproduce, modify, distribute, sell and sublicense your contribution as
+part of jetgate and its derivatives, including under a [separate commercial license](COMM-LICENSE.txt). This includes a patent license for
+claims you control that are necessarily infringed by your contribution alone or in combination with the project as submitted.
+
+Please include this statement in the pull request so the maintainer can record your consent before merging.
+
+> I have the right to submit this work and agree to the jetgate contribution terms.
+
+Questions, bug reports and benchmark results do not require this statement.
