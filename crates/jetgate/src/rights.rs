@@ -22,6 +22,21 @@ pub struct Rights {
     groups: Vec<u32>,
 }
 
+/// Users come from the files of this machine, and addresses from its files and name servers.
+///
+/// Only for the program with the C library of GNU inside. For anything else that library would load parts of the one that the machine has,
+/// and two versions of it in one program do not work together.
+pub fn settle_names() {
+    #[cfg(all(target_env = "gnu", target_feature = "crt-static"))]
+    for (what, from) in [(c"passwd", c"files"), (c"group", c"files"), (c"initgroups", c"files"), (c"hosts", c"files dns")] {
+        unsafe extern "C" {
+            fn __nss_configure_lookup(what: *const libc::c_char, from: *const libc::c_char) -> libc::c_int;
+        }
+        // SAFETY: both texts end with a zero, the library copies what it keeps, and no other thread runs yet.
+        unsafe { __nss_configure_lookup(what.as_ptr(), from.as_ptr()) };
+    }
+}
+
 fn checked(result: libc::c_long) -> io::Result<()> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
