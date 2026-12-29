@@ -12,7 +12,8 @@ tar -xf "$work/source.tar" -C "$work"
 (
   cd "$work/$name"
   mkdir -p .cargo
-  cargo vendor --locked --versioned-dirs vendor > .cargo/config.toml
+  # Keep the build settings from the source tree, including the bundled regular expression library.
+  cargo vendor --locked --versioned-dirs vendor >> .cargo/config.toml
   CARGO_HOME="$work/check" cargo metadata --frozen --format-version 1 >/dev/null
 )
 mkdir -p "$out/files"
