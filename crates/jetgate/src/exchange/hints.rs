@@ -11,13 +11,14 @@ use crate::{
 };
 use cache::{Forms, Room, Stored};
 use compress::Unzip;
+use config::quick::Mixer;
 use std::{
     collections::HashMap,
-    hash::{BuildHasher, RandomState},
+    hash::{BuildHasher, Hasher, RandomState},
     mem,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering::Relaxed},
+        atomic::{AtomicU64, Ordering::Relaxed},
     },
 };
 
@@ -39,8 +40,7 @@ type Name = Arc<str>;
 #[derive(Default)]
 pub struct Hints {
     hasher: RandomState,
-    /// Whether any page is known. Without one, no worker waits for the others because of an answer that is no page.
-    has_pages: AtomicBool,
+    seen: Seen,
     lists: Mutex<Lists>,
 }
 
@@ -63,6 +63,39 @@ struct Host {
     last: u64,
     named: Vec<Name>,
     common: Vec<Name>,
+}
+
+/// Which paths may have a page: a bit for each. An answer that is no page asks here first, so that because of it no worker waits for the
+/// others. Two paths may share a bit, which costs no more than a look at the lists.
+struct Seen([AtomicU64; 256]);
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self([const { AtomicU64::new(0) }; 256])
+    }
+}
+
+impl Seen {
+    fn bit(&self, path: &[u8]) -> (&AtomicU64, u64) {
+        let mut mixer = Mixer::default();
+        mixer.write(path);
+        let hash = mixer.finish();
+        (&self.0[(hash >> 6) as usize % self.0.len()], 1 << (hash % 64))
+    }
+
+    fn add(&self, path: &[u8]) {
+        let (word, bit) = self.bit(path);
+        word.fetch_or(bit, Relaxed);
+    }
+
+    fn may_have(&self, path: &[u8]) -> bool {
+        let (word, bit) = self.bit(path);
+        word.load(Relaxed) & bit != 0
+    }
+
+    fn clear(&self) {
+        self.0.iter().for_each(|word| word.store(0, Relaxed));
+    }
 }
 
 impl Hints {
@@ -91,6 +124,7 @@ impl Hints {
         let Lists { pages, hosts } = &mut *lists;
         if pages.len() >= PAGES {
             pages.clear();
+            self.seen.clear();
         }
         if hosts.len() >= PAGES {
             hosts.clear();
@@ -111,7 +145,7 @@ impl Hints {
             (is_open || is_sure).then(|| Named { name: same.unwrap_or(name), is_sure })
         });
         pages.insert(page, named.collect());
-        self.has_pages.store(true, Relaxed);
+        self.seen.add(path);
     }
 
     /// There is no page any more, or one that cannot be read.
@@ -292,7 +326,7 @@ impl Learner {
         let hints = &known.setup.live.hints;
         let is_page = r.status == 200 && is_html(r.header(b"content-type"));
         let Some(is_zipped) = is_page.then(|| is_zipped(r.header(b"content-encoding"))).flatten() else {
-            if hints.has_pages.load(Relaxed) {
+            if hints.seen.may_have(known.asked_path()) {
                 hints.forget(&host(known), known.asked_path());
             }
             return None;
@@ -604,8 +638,12 @@ mod tests {
         learn("/x", &["</y>", "</a>", "<c>"]);
         assert_eq!((&*line("a", "/x"), &*line("a", "/new"), &*line("b", "/new")), ("link: </a>", "link: </a>", ""));
         // A page that needs nothing is told nothing.
+        assert!(!hints.seen.may_have(b"/plain"));
         learn("/plain", &[]);
         assert_eq!(line("a", "/plain"), "");
+        // Only what may be a page is looked for when an answer is none.
+        assert!([&b"/"[..], b"/x", b"/plain"].iter().all(|path| hints.seen.may_have(path)));
+        assert!((0..100).filter(|n| hints.seen.may_have(format!("/style{n}.css").as_bytes())).count() < 5);
         // A new version of the site.
         learn("/", &["</n>"]);
         assert_eq!((&*line("a", "/"), &*line("a", "/new")), ("", ""));
