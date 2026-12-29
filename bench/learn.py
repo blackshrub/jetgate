@@ -134,7 +134,9 @@ def do(*command, **more):
 
 def build(target, flags):
     before = os.environ.get("RUSTFLAGS", "")
-    more = {"RUSTFLAGS": f"{before} {flags}".strip(), "CARGO_TARGET_DIR": str(target)}
+    # With it the counts also fit the programs that packaging/build.sh builds from them.
+    names = {"RUSTC_WRAPPER": str(ROOT / "bench/same-names.sh")}
+    more = {"RUSTFLAGS": f"{before} {flags}".strip(), "CARGO_TARGET_DIR": str(target), **names}
     do("cargo", "build", "--release", "-p", "jetgate", cwd=ROOT, env={**os.environ, **more})
     return target / KIND / "release/jetgate"
 

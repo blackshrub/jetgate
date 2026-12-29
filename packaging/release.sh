@@ -5,7 +5,8 @@
 #   packaging/release.sh publish    then puts it online and tries it again from there
 # Needs what packaging/build.sh needs, and Docker, gpg, zstd and trivy. For publishing also gh and rsync.
 #   KEYS     the folder of packaging/key.sh
-#   PROFILE  counts.profdata of bench/learn.py, for programs that answer sooner
+#   LEARNED  the folder that bench/learn.py left, for the fastest programs. packaging/build.sh says what that needs.
+#   PROFILE  only counts.profdata of it, if the programs are to use the C library of the system
 #   OUT      the folder for the results
 #   WEB      the folder behind https://jetgate.io/packages/. The versions in it stay.
 set -eu
