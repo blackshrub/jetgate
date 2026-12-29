@@ -453,11 +453,14 @@ pub fn forget_start() {
     forget_code();
 }
 
-/// Gives back what this thread has needed of its stack for calls that are over. Only for the first thread and for those that begin with a
-/// stack of the usual size: the others may have something else right below it.
+/// The stack of a worker. Said here, because a variable of the environment changes the usual size.
+pub const STACK: usize = 2 << 20;
+
+/// Gives back what this thread has needed of its stack for calls that are over. Only for the first thread and for the workers with their
+/// `STACK`: the others may have something else right below it.
 #[inline(never)]
 pub fn forget_stack() {
-    /// More than anything here ever needs. The usual stack has 2 MB, and the kernel keeps far more free below that of the first thread.
+    /// More than anything here ever needs, and far less than `STACK`. The kernel keeps far more free below that of the first thread.
     const DEEPEST: usize = 256 * 1024;
     let here = 0_u8;
     // SAFETY: the call takes no pointers.

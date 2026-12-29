@@ -62,6 +62,9 @@ const STEPS: usize = 96;
 /// So many new requests may begin before the kernel is called again. With fewer at a time, the application falls asleep between them,
 /// and to wake it costs more than the wait saves.
 const NEW: u32 = 128;
+/// While no more than so many handshakes wait, one begins in each round. With more, one for each so many of them, up to `MOST_HEAVY`.
+const FEW_HEAVY: usize = 64;
+const MOST_HEAVY: usize = 16;
 /// How many rounds may pass without a free buffer.
 const PATIENCE: u8 = 2;
 /// How exact time limits are, in milliseconds.
@@ -580,15 +583,18 @@ impl Runtime {
         self.newcomers.borrow_mut().pop_front()
     }
 
-    /// Has one of those begin that take long. Returns whether there was one. What was asked of the kernel should be on its way by then, and
-    /// afterwards the kernel has to be asked what has come meanwhile: a handshake takes as long as ten requests, so a request must never
-    /// wait for more than one.
+    /// Has those begin that take long. Returns whether there was one. What was asked of the kernel should be on its way by then, and
+    /// afterwards the kernel has to be asked what has come meanwhile: a handshake takes as long as ten requests, so a request must not
+    /// wait for more than one. Only when many have come at once do several begin, or the last of them would wait for thousands of rounds.
     fn begin_heavy(&self) -> bool {
-        let Some(task) = self.heavies.borrow_mut().pop_front() else { return false };
-        self.called.set(task);
-        self.poll(task);
-        self.called.set(NOBODY);
-        true
+        let many = self.heavies.borrow().len().div_ceil(FEW_HEAVY).min(MOST_HEAVY);
+        for _ in 0..many {
+            let Some(task) = self.heavies.borrow_mut().pop_front() else { break };
+            self.called.set(task);
+            self.poll(task);
+            self.called.set(NOBODY);
+        }
+        many > 0
     }
 
     /// Lets those go on that have waited for a call of the kernel.
@@ -1277,6 +1283,30 @@ pub mod tests {
             here().buffers.borrow().made(Kind::Short) == before
         }
         assert_eq!(in_both(answer_all), [true; 2]);
+    }
+
+    #[test]
+    fn many_handshakes_at_once_do_not_wait_for_a_round_each() {
+        const MANY: usize = 10 * FEW_HEAVY;
+        async fn begin_all() -> (bool, usize, usize) {
+            let (begun, is_in_order) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(true)));
+            for number in 0..MANY {
+                let (begun, is_in_order) = (begun.clone(), is_in_order.clone());
+                here().spawn(async move {
+                    Turn::to_begin_heavy().await;
+                    is_in_order.set(is_in_order.get() && begun.replace(number + 1) == number);
+                });
+            }
+            let (mut before, mut most, mut most_of_few) = (0, 0, 0);
+            while before < MANY {
+                give_way().await;
+                let most = if MANY - before > FEW_HEAVY { &mut most } else { &mut most_of_few };
+                *most = (*most).max(begun.get() - before);
+                before = begun.get();
+            }
+            (is_in_order.get(), most, most_of_few)
+        }
+        assert_eq!(in_both(begin_all), [(true, 10, 1); 2]);
     }
 
     #[test]

@@ -629,8 +629,14 @@ fn complain(visitor: &Visitor) {
 /// has failed.
 pub async fn encrypt(socket: &mut Socket, visitor: &mut Visitor, port: &Port, came: Part) -> Option<Part> {
     Turn::to_begin_heavy().await;
-    let connection = port.tls.connection(Some(visitor.reached().ip()));
-    let Ok(first) = socket.encrypt(connection, came).await else {
+    // Nobody waits for the keys of somebody whose time was up before the turn came.
+    let first = if here().is_late() {
+        None
+    } else {
+        let connection = port.tls.connection(Some(visitor.reached().ip()));
+        socket.encrypt(connection, came).await.ok()
+    };
+    let Some(first) = first else {
         with_worker(|worker| worker.handshakes.borrow_mut().failed += 1);
         return None;
     };

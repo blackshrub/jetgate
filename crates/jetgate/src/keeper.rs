@@ -238,7 +238,8 @@ pub fn run(start: Start, line: Option<Line>) -> ! {
                 None => fail("a worker cannot go on after this fault"),
             }
         };
-        if let Err(e) = thread::Builder::new().name(format!("worker {number}")).spawn(work) {
+        let worker = thread::Builder::new().name(format!("worker {number}")).stack_size(net::STACK);
+        if let Err(e) = worker.spawn(work) {
             fail(format_args!("the system has no room for {workers} workers: {e}\nSay how many it should be, for example: workers 2"));
         }
     }
