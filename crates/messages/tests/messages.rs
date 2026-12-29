@@ -480,7 +480,6 @@ fn a_bomb_takes_neither_memory_nor_time() {
 }
 
 #[test]
-#[ignore = "it measures and checks nothing"]
 fn speed_of_masked_frames() {
     for (name, first) in [("text", 0x81), ("binary", 0x82)] {
         let mut bytes = Vec::new();
@@ -488,6 +487,19 @@ fn speed_of_masked_frames() {
             frame(&mut bytes, first, &[b'a'; 16 * 1024], Some(MASK));
         }
         let mut messages = Messages::of_client(None, 128 * 1024);
+        for _ in 0..100 {
+            let mut count = 0;
+            let next = messages.read(&bytes, &mut |message| {
+                count += 1;
+                assert!(!message.is_cut);
+                assert_eq!(message.content, &[b'a'; 16 * 1024]);
+                true
+            });
+            assert_eq!((count, next.may_go, next.wrong), (4, bytes.len(), None));
+        }
+        if std::env::var_os("JETGATE_MEASURE").is_none() {
+            continue;
+        }
         let (begin, mut read) = (Instant::now(), 0);
         while begin.elapsed() < Duration::from_secs(1) {
             for _ in 0..100 {

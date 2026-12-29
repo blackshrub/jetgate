@@ -408,7 +408,8 @@ impl Lab {
             if http { plain } else { nobody }
         );
         fs::write(folder.join("pebble.json"), settings).unwrap();
-        let listen = format!("listen {HOME}:{plain}\n listen {HOME}:{tls} tls\n rules off");
+        // The renewal test can wait 100 seconds on an open connection, longer than the usual idle minute.
+        let listen = format!("listen {HOME}:{plain}\n listen {HOME}:{tls} tls\n timeout idle 120s\n rules off");
         let config = format!("certificates https://{HOME}:{issuer}/dir\na.example.com {{\n {listen}\n files www\n}}\n");
         let mut lab = Self { folder, running: Vec::new(), root: root.clone(), config, at: HOME, plain, tls };
         let (questions, dns) = (format!("{HOME}:{questions}"), format!("{HOME}:{dns}"));
@@ -495,9 +496,10 @@ fn a_certificate_comes_stays_over_a_restart_and_is_renewed() {
     let server = lab.server();
     let (mut stream, second) = lab.visit().expect("the stored certificate is used at once");
     assert!(second == first && !server.log.lock().unwrap().contains("the certificate is here"));
+    assert_eq!(ask(&mut stream, "a.example.com"), (200, b"home".to_vec()));
     // It is renewed after two thirds of its time, and who is there already does not notice.
     let (mut new, _) = lab.wait(Some(&first), 100);
-    assert_eq!(ask(&mut new, "a.example.com").0, 200);
+    assert_eq!(ask(&mut new, "a.example.com"), (200, b"home".to_vec()));
     assert_eq!(ask(&mut stream, "a.example.com"), (200, b"home".to_vec()));
 }
 

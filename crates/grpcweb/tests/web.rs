@@ -275,11 +275,25 @@ fn an_answer_ends_with_a_frame_of_trailers() {
 }
 
 #[test]
-#[ignore = "a measurement, for --ignored --nocapture"]
 fn speed() {
     let body = Dice(4).bytes(768 << 10);
     let text = encoded(&body);
     let mut out = Vec::new();
+    let mut answer = Answer::new(Form::Text);
+    for piece in body.chunks(12 << 10) {
+        answer.write(piece, &mut out);
+    }
+    assert_eq!(out, text);
+    out.clear();
+    let mut request = Request::new(Form::Text);
+    for piece in text.chunks(16 << 10) {
+        request.read(piece, &mut out).unwrap();
+    }
+    request.end().unwrap();
+    assert_eq!(out, body);
+    if std::env::var_os("JETGATE_MEASURE").is_none() {
+        return;
+    }
     let into = best(body.len(), || {
         let mut answer = Answer::new(Form::Text);
         for piece in body.chunks(12 << 10) {

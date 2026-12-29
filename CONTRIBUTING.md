@@ -36,8 +36,17 @@ cargo test --profile quick -p config
 cargo test --profile quick -p jetgate --test cache
 ```
 
-A few tests are marked as ignored, because they need something else or take minutes. The mark states the reason, for example
-[Pebble](https://github.com/letsencrypt/pebble), the test server for certificates of Let's Encrypt.
+The full check before merge and release requires every test to pass. A plain `cargo test` runs the local subset.
+The remaining tests need an isolated Linux environment. Run the [Pebble](https://github.com/letsencrypt/pebble)
+tests with the setup in [pebble.rs](crates/certificates/tests/pebble.rs). Allow at least three minutes for the idle
+gRPC connection. The UDP test needs its own network namespace and a limit of 100,000 file descriptors.
+The [disk tests](crates/disk/tests/disk.rs) need a private 2 MiB filesystem for the full-disk case and more than
+4 GB of shared memory for the large store.
+
+The [upstream rules test](crates/rules/tests/newest.rs) fetches the latest signed release. For an offline run, set
+`CRS_RELEASE` to a directory containing `version` (for example, `4.32.0`), the matching
+`coreruleset-4.32.0-minimal.tar.gz` and its `.asc` signature. Both paths use the project's public key.
+Set `JETGATE_MEASURE=1` only on a quiet machine dedicated to timing the workloads.
 
 To try your change by hand, write a configuration, check it, and start the server with it:
 

@@ -521,18 +521,22 @@ fn a_full_disk_costs_only_the_new_records() {
     assert!(told.iter().all(|(place, label)| comes(&disk, place.unwrap(), label)));
 }
 
-/// By hand: `cargo test --release -p disk -- --ignored --nocapture speed`
+/// On a dedicated machine: `JETGATE_MEASURE=1 cargo test --release -p disk -- --ignored --nocapture speed`
 #[test]
-#[ignore = "measures"]
+#[ignore = "needs more than 4 GB of shared memory"]
 fn speed() {
     const RECORDS: u32 = 200_000;
+    let measure = std::env::var_os("JETGATE_MEASURE").is_some();
     for length in [500, 19_500] {
         let folder = Folder::new("speed");
         let (label, mut body) = ([7; 500], Dice(9).bytes(length));
         let count = |what: &str| {
             let (start, mut count) = (Instant::now(), 0);
             let disk = Disk::open(&folder.0, 8 << 30, &mut |_| count += 1).unwrap();
-            println!("{what}: {count} records in {:?}, {} files", start.elapsed(), folder.files().len());
+            assert_eq!(count, if what == "empty" { 0 } else { RECORDS }, "{what}");
+            if measure {
+                println!("{what}: {count} records in {:?}, {} files", start.elapsed(), folder.files().len());
+            }
             disk
         };
         let disk = count("empty");
@@ -545,16 +549,26 @@ fn speed() {
             })
             .collect();
         let time = start.elapsed();
-        println!("bodies of {length}: written in {:?} each, {:.0} MB/s", time / RECORDS, mega(time));
+        if measure {
+            println!("bodies of {length}: written in {:?} each, {:.0} MB/s", time / RECORDS, mega(time));
+        }
         let mut dice = Dice(10);
         (1..places.len()).for_each(|at| places.swap(at, dice.below(at as u64 + 1) as usize));
         let start = Instant::now();
-        assert!(places.iter().all(|place| disk.read(*place).unwrap().is_some()));
+        for place in &places {
+            let record = disk.read(*place).unwrap().unwrap();
+            assert_eq!(record.len(), body.len());
+            assert_eq!(&record[4..], &body[4..]);
+        }
         let time = start.elapsed();
-        println!("read in {:?} each, {:.0} MB/s", time / RECORDS, mega(time));
+        if measure {
+            println!("read in {:?} each, {:.0} MB/s", time / RECORDS, mega(time));
+        }
         let start = Instant::now();
         assert!(places.iter().all(|place| disk.is_there(*place)));
-        println!("is_there in {:?}", start.elapsed() / RECORDS);
+        if measure {
+            println!("is_there in {:?}", start.elapsed() / RECORDS);
+        }
         drop(count("with a last segment that has no table"));
         drop(disk);
         drop(count("with all tables"));

@@ -1,4 +1,4 @@
-//! A server of the test has the releases, and a key of the test signs them. Only the last test needs the net.
+//! A server of the test has the releases, and a key of the test signs them. The upstream release can also be fetched before the tests run.
 use aws_lc_rs::{
     rand::SystemRandom,
     rsa::KeySize,
@@ -395,9 +395,23 @@ fn it_is_said_once_a_week_that_nobody_answers() {
 }
 
 #[test]
-#[ignore = "asks github.com for the newest release"]
+#[ignore = "needs the current signed release in CRS_RELEASE or access to github.com"]
 fn the_newest_release_is_as_the_project_has_signed_it() {
-    let (client, project) = (Client::new(&[], Arc::default()).unwrap(), Source::default());
+    let mut project = Source::default();
+    let client = if let Some(folder) = std::env::var_os("CRS_RELEASE") {
+        // Keep the test offline. Only the source of the bytes changes, never the project's key.
+        let folder = PathBuf::from(folder);
+        let newest = version(fs::read_to_string(folder.join("version")).unwrap().trim());
+        let files = ["", ".asc"].map(|suffix| {
+            let name = format!("coreruleset-{newest}-minimal.tar.gz{suffix}");
+            (format!("/{newest}/download/v{newest}/{name}"), fs::read(folder.join(name)).unwrap())
+        });
+        let (address, client) = serve(files.into());
+        project.releases = format!("{address}/{newest}");
+        client
+    } else {
+        Client::new(&[], Arc::default()).unwrap()
+    };
     let newest = project.newest(&client, version("4.0.0")).unwrap().unwrap();
     let start = project.fetch(&client, newest).unwrap().store(&folder("real")).unwrap();
     assert_eq!(Version::of(&start), Some(newest));

@@ -366,12 +366,15 @@ fn claims_are_found_by_name_and_through_dots() {
 }
 
 #[test]
-#[ignore = "prints how long a check takes"]
 fn speed() {
     for algorithm in ["ES256", "RS256", "EdDSA", "HS256"] {
         let (key, sign) = pair(algorithm);
         let keys = set(&[&key]).unwrap();
         let token = token(&sign, &format!(r#"{{"alg":"{algorithm}"}}"#), CONTENT);
+        if std::env::var_os("JETGATE_MEASURE").is_none() {
+            (0..20_000).for_each(|_| check(&keys, &token).unwrap());
+            continue;
+        }
         let round = |_| {
             let start = Instant::now();
             (0..1000).for_each(|_| check(&keys, &token).unwrap());

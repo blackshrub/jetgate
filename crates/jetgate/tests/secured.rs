@@ -341,13 +341,21 @@ fn a_group_that_only_gets_https_is_checked_with_it() {
 }
 
 #[test]
-#[ignore = "only says how long a request takes"]
 fn time_of_a_request() {
     let (plain, secured) = (application(None), application(Some(&self_made("self.test"))));
     let server =
         Server::answering(&format!("/plain/* app http://{plain}/\n/secured/* {{ app https://{secured}/; app-certificate any }}"), None);
     let mut visitor = visitor(&server);
     for target in ["/plain/", "/secured/", "/plain/", "/secured/"] {
+        if std::env::var_os("JETGATE_MEASURE").is_none() {
+            for _ in 0..5000 {
+                let (status, body) = ask(&mut visitor, target);
+                assert_eq!(status, 200);
+                assert!(body.starts_with("connection "), "{body}");
+                assert_eq!(body.contains(" for "), target == "/secured/", "{body}");
+            }
+            continue;
+        }
         let mut times: Vec<Duration> = (0..5000)
             .map(|_| {
                 let start = Instant::now();
