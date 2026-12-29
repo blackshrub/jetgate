@@ -793,6 +793,13 @@ impl Runtime {
         self.push(entry.flags(squeue::Flags::SKIP_SUCCESS));
     }
 
+    /// Something was sent to this connection without asking for it here. Epoll has to know, so that whoever has waited longest comes first.
+    pub fn note_sent(&self, to: RawFd) {
+        if let Some(jobs) = self.jobs {
+            jobs.borrow_mut().push(Job::Sent(to));
+        }
+    }
+
     /// The number under which other workers can tell this one something.
     pub fn ring(&self) -> RawFd {
         self.ring

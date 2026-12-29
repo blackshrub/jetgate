@@ -645,6 +645,7 @@ pub async fn pump(
             give_way().await;
         }
     }
+    here().note_sent(to.descriptor);
     // Nothing is left in it that could come out in another body.
     debug_assert_eq!(inside, 0);
     PIPES.with_borrow_mut(|pipes| {
@@ -675,6 +676,7 @@ pub async fn send_file(file: &File, range: Range<u64>, to: &Socket, silence: Dur
             give_way().await;
         }
     }
+    here().note_sent(to.descriptor);
     Ok(())
 }
 

@@ -57,6 +57,8 @@ pub enum Job {
     Start(u64, Ask),
     Cancel(u64),
     Close(RawFd),
+    /// Something was sent to it without asking here.
+    Sent(RawFd),
     /// Calls with this tag after so many milliseconds.
     Call(u64, u64),
     /// Gives another worker a result with the first tag. If that fails, the second one comes back.
@@ -485,10 +487,7 @@ impl Epoll {
                     self.works.push(None);
                 }
                 match ask {
-                    Ask::Send { to, .. } => {
-                        self.sends += 1;
-                        self.watch(to).sent = self.sends;
-                    }
+                    Ask::Send { to, .. } => self.note_sent(to),
                     Ask::Connect { socket, .. } => self.watch(socket).is_made = true,
                     _ => {}
                 }
@@ -528,6 +527,7 @@ impl Epoll {
                 // SAFETY: whoever asked for this has given it up.
                 unsafe { libc::close(descriptor) };
             }
+            Job::Sent(to) => self.note_sent(to),
             Job::Call(tag, time) => _ = self.call_at(now() + time * MILLISECOND, tag),
             Job::Tell(worker, heard, unheard) => {
                 let mailbox = MAILBOXES.read().unwrap_or_else(PoisonError::into_inner).get(worker as usize).copied();
@@ -537,6 +537,11 @@ impl Epoll {
                 }
             }
         }
+    }
+
+    fn note_sent(&mut self, to: RawFd) {
+        self.sends += 1;
+        self.watch(to).sent = self.sends;
     }
 
     /// Has this tag called at this time or right after it. Returns when, which no other call has.
@@ -658,8 +663,12 @@ fn whoever_has_waited_longest_comes_first() {
     let (mut epoll, mut buffers) = (Epoll::new().unwrap(), Buffers::new(None).unwrap());
     let mut pairs: Vec<_> = (0..40).map(|_| UnixStream::pair().unwrap()).collect();
     let own: Vec<_> = pairs.iter().map(|(own, _)| own.as_raw_fd()).collect();
-    // They get their answers from the last to the first, and ask again from the first to the last.
-    let sends = own.iter().rev().map(|&to| Job::Start(100, Ask::Send { to, bytes: b"One".as_ptr(), length: 3, more: false }));
+    // They get their answers from the last to the first, and ask again from the first to the last. Every other answer is a file, which
+    // goes out in another way.
+    let sends = own.iter().rev().enumerate().map(|(place, &to)| match place % 2 {
+        0 => Job::Start(100, Ask::Send { to, bytes: b"One".as_ptr(), length: 3, more: false }),
+        _ => Job::Sent(to),
+    });
     let receive = |&from| Ask::Receive { from, kind: Kind::Short, always: false, later: true };
     let mut jobs: Vec<_> = sends.chain((0..).zip(own.iter().map(receive)).map(|(tag, ask)| Job::Start(tag, ask))).collect();
     let mut done = Vec::new();
