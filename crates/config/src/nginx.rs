@@ -912,8 +912,12 @@ struct Translator<'a> {
     own: HashMap<String, String>,
     /// Which of `$request_port` and `$is_request_port` stand somewhere. Each becomes a table.
     ports: [bool; 2],
-    /// Those that a table makes. A `set` in a server may give them another value there.
+    /// Those that a table makes.
     of_maps: HashSet<String>,
+    /// Those of them that a `set` gives another value somewhere, and the names of their tables here.
+    changed: HashMap<String, String>,
+    /// Those that a pattern gives another value.
+    found: HashSet<String>,
     /// Somebody takes pages out of a cache and has to know their keys.
     has_purge: bool,
     /// The `match` blocks by their names, and for each upstream the `health_check` that asks it, with the lines around that.
@@ -1152,17 +1156,10 @@ impl<'a> Translator<'a> {
                 _ => None,
             };
             let made = made.map(|word| word.text.trim_start_matches('$').to_owned());
-            if line.name() != "set" {
+            if !matches!(line.name(), "set" | "auth_request_set") {
                 self.of_maps.extend(made.clone());
             }
-            let in_patterns = line.words.iter().flat_map(|word| {
-                let parts = word.text.split("(?").skip(1);
-                parts.filter_map(|part| {
-                    let part = part.strip_prefix('P').unwrap_or(part).strip_prefix('<')?;
-                    part.split_once('>').map(|(name, _)| name.to_owned()).filter(|name| !name.starts_with(['=', '!']))
-                })
-            });
-            for name in made.into_iter().chain(in_patterns) {
+            for name in made.into_iter().chain(in_patterns(line).map(str::to_owned)) {
                 let is_taken = VALUES.iter().any(|(known, ..)| *known == name);
                 let new = if is_taken { format!("{name}_") } else { name.clone() };
                 self.own.insert(name, new);
@@ -1252,6 +1249,7 @@ impl<'a> Translator<'a> {
     fn regex(&self, from: &Word) -> Word {
         let mut text = from.text.clone();
         for (name, new) in self.own.iter().filter(|(name, new)| name != new) {
+            let new = self.changed.get(name).map_or(new.clone(), |own| format!("{own}_set"));
             for start in ["(?<", "(?P<"] {
                 text = text.replace(&format!("{start}{name}>"), &format!("{start}{new}>"));
             }
@@ -1327,6 +1325,16 @@ impl<'a> Translator<'a> {
 
     fn http(&mut self, lines: &'a [Line], out: &mut Vec<Line>) {
         let level = Level { up: None, lines };
+        let found = names_that_are_set(lines, true);
+        self.found.extend(found.iter().filter(|name| self.of_maps.contains(**name)).map(|name| (*name).to_owned()));
+        for name in names_that_are_set(lines, false).into_iter().chain(found).filter(|name| self.of_maps.contains(*name)) {
+            if self.changed.contains_key(name) {
+                continue;
+            }
+            let table = self.free_table(name);
+            self.own.insert(name.to_owned(), format!("{table}_here"));
+            self.changed.insert(name.to_owned(), table);
+        }
         for line in lines {
             let before = out.len();
             match line.name() {
@@ -1564,10 +1572,43 @@ impl<'a> Translator<'a> {
 
     /// `map {name} from VALUE {`
     fn map_head(&mut self, line: &Line, name: &Word, from: Word, more: &[&str], lines: Vec<Line>) -> Line {
-        let own = self.own.get(name.text.trim_start_matches('$')).cloned().unwrap_or_default();
+        let plain = name.text.trim_start_matches('$');
+        let own = self.changed.get(plain).or_else(|| self.own.get(plain)).cloned().unwrap_or_default();
         let mut words = vec![word(name, format!("{{{own}}}")), word(name, "from"), from];
         words.extend(more.iter().map(|text| word(name, *text)));
         Line { block: Some(lines), ..make(line, "map", words) }
+    }
+
+    /// A name for the table of a value that is changed, so that nobody has the names made of it already.
+    fn free_table(&self, name: &str) -> String {
+        const ENDS: [&str; 5] = ["", "_here", "_set", "_is_set", "_found"];
+        let own = &self.own[name];
+        let is_free = |table: &str| {
+            ENDS.iter().map(|end| format!("{table}{end}")).filter(|made| made != own).all(|made| {
+                let is_made = self.changed.values().any(|other| made.strip_prefix(&**other).is_some_and(|end| ENDS.contains(&end)));
+                !is_made && !self.own.iter().any(|(theirs, new)| *theirs == made || *new == made)
+            })
+        };
+        let more = (2..).map(|number| format!("{own}_{number}"));
+        std::iter::once(own.clone()).chain(more).find(|table| is_free(table)).unwrap_or_default()
+    }
+
+    /// A `set` counts only for requests that come past it. All others get the value of the table.
+    fn or_set(&self, line: &Line) -> Vec<Line> {
+        let Some((name, plain)) = line.words.last().and_then(|name| Some((name, name.text.strip_prefix('$')?))) else { return Vec::new() };
+        let Some(own) = self.changed.get(plain) else { return Vec::new() };
+        let map = |to: &str, from: &str, [(key, value), (other, or)]: [(&str, &str); 2]| {
+            let one =
+                |key: &str, end: &str| Line { words: vec![word(name, key), word(name, format!("{{{own}{end}}}"))], ..Line::default() };
+            let words = [format!("{{{own}{to}}}"), "from".to_owned(), format!("{{{own}{from}}}")].map(|text| word(name, text));
+            Line { block: Some(vec![one(key, value), one(other, or)]), ..make(line, "map", words.to_vec()) }
+        };
+        if self.found.contains(plain) {
+            // A pattern fills in the value and nothing beside it.
+            let found = map("_found", "_set", [("", ""), ("else", "_set")]);
+            return vec![found, map("_here", "_is_set", [("yes", "_set"), ("else", "_found")])];
+        }
+        vec![map("_here", "_is_set", [("yes", "_set"), ("else", "")])]
     }
 
     fn map(&mut self, line: &Line, out: &mut Vec<Line>) {
@@ -1597,6 +1638,7 @@ impl<'a> Translator<'a> {
         }
         let new = self.map_head(line, name, from, &[], lines);
         out.push(new);
+        out.extend(self.or_set(line));
     }
 
     fn geo(&mut self, line: &Line, out: &mut Vec<Line>) {
@@ -1617,6 +1659,7 @@ impl<'a> Translator<'a> {
         }
         let new = self.map_head(line, name, from, &["by", "address"], lines);
         out.push(new);
+        out.extend(self.or_set(line));
     }
 
     fn shares(&mut self, line: &Line, out: &mut Vec<Line>) {
@@ -1629,13 +1672,32 @@ impl<'a> Translator<'a> {
         let lines = lines.collect();
         let new = self.map_head(line, name, from, &["by", "share"], lines);
         out.push(new);
+        out.extend(self.or_set(line));
     }
 }
 
-fn names_that_are_set(lines: &[Line]) -> Vec<&str> {
-    let mut names: Vec<&str> =
-        lines.iter().filter(|line| line.name() == "set").filter_map(|line| line.words.get(1)?.text.strip_prefix('$')).collect();
-    names.extend(lines.iter().flat_map(|line| names_that_are_set(line.block.as_deref().unwrap_or_default())));
+/// The groups with a name in the patterns of a line.
+fn in_patterns(line: &Line) -> impl Iterator<Item = &str> {
+    line.words.iter().flat_map(|word| {
+        let parts = word.text.split("(?").skip(1);
+        parts.filter_map(|part| {
+            let part = part.strip_prefix('P').unwrap_or(part).strip_prefix('<')?;
+            part.split_once('>').map(|(name, _)| name).filter(|name| !name.starts_with(['=', '!']))
+        })
+    })
+}
+
+/// What `set` and the others fill in for a request, and with `by_patterns` what a pattern finds.
+fn names_that_are_set(lines: &[Line], by_patterns: bool) -> Vec<&str> {
+    let mut names = Vec::new();
+    for line in lines {
+        if by_patterns {
+            names.extend(in_patterns(line));
+        } else if matches!(line.name(), "set" | "auth_request_set") {
+            names.extend(line.words.get(1).and_then(|word| word.text.strip_prefix('$')));
+        }
+        names.extend(names_that_are_set(line.block.as_deref().unwrap_or_default(), by_patterns));
+    }
     names
 }
 
@@ -2782,18 +2844,23 @@ impl Translator<'_> {
         Some(address)
     }
 
-    fn set(&mut self, line: &Line) -> Option<Line> {
-        let (name, value) = (line.words.get(1)?, line.words.get(2)?);
+    fn set(&mut self, line: &Line) -> Vec<Line> {
+        let [_, name, value, ..] = &line.words[..] else { return Vec::new() };
         if name.text == "$limit_rate" {
-            return Some(make(line, "speed", vec![word(value, size(&value.text))]));
+            return vec![make(line, "speed", vec![word(value, size(&value.text))])];
         }
         // Debian keeps it from `try_files`. Here it stays by itself.
         if value.text == "$fastcgi_path_info" {
-            return None;
+            return Vec::new();
         }
-        let own = self.own.get(name.text.trim_start_matches('$'))?.clone();
+        let plain = name.text.trim_start_matches('$');
+        let Some(own) = self.own.get(plain).cloned() else { return Vec::new() };
         let value = self.fill(value);
-        Some(make(line, "set", vec![word(name, format!("{{{own}}}")), value]))
+        let set = |own: &str, value| make(line, "set", vec![word(name, format!("{{{own}}}")), value]);
+        match self.changed.get(plain) {
+            Some(own) => vec![set(&format!("{own}_set"), value), set(&format!("{own}_is_set"), word(name, "yes"))],
+            None => vec![set(&own, value)],
+        }
     }
 
     fn steps(&mut self, level: &Level, out: &mut Vec<Line>) {
@@ -3301,11 +3368,8 @@ impl Translator<'_> {
             }
             self.websites.extend(server.listens.iter().map(|listen| (listen.clone(), server.line.at())));
             let usual = self.own.clone();
-            for name in names_that_are_set(server.lines) {
-                if self.of_maps.contains(name) {
-                    self.own.insert(name.to_owned(), format!("{name}_here"));
-                }
-            }
+            let is_set = [names_that_are_set(server.lines, false), names_that_are_set(server.lines, true)].concat();
+            self.own.extend(self.changed.clone().into_iter().filter(|(name, _)| !is_set.contains(&&**name)));
             self.server(server, http, out);
             self.own = usual;
         }

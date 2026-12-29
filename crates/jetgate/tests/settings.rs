@@ -978,6 +978,79 @@ fn what_nginx_never_sends_stays_here() {
 }
 
 #[test]
+fn a_set_in_one_place_leaves_the_map_to_all_others() {
+    let origin = Origin::new(|head, _, stream| {
+        let more = if target(head) == "/own" { "X-Policy: a\r\n" } else { "" };
+        reply(stream, 200, more, b"app");
+    });
+    let config = r#"events {}
+        http {
+            map $upstream_http_x_policy $policy { "" usual; default "from the app"; }
+            map $policy $twice { usual "again usual"; default "other"; }
+            geo $near { default far; 127.0.0.0/8 near; }
+            map $arg_b $kind { default plain; 1 one; }
+            map $arg_c $kind_set { default first; 1 second; }
+            log_format mine 'seen $host$uri <$policy>';
+            access_log LOG mine;
+            server { listen 127.0.0.1:0; server_name one.test; add_header X-Is "<$policy>" always; add_header X-Twice $twice always;
+                add_header X-Near "<$near>" always;
+                location / { proxy_pass http://ADDRESS; }
+                location = /special { set $policy special; return 200 "ok"; }
+                location = /nothing { set $policy ""; set $near ""; return 200 "ok"; }
+                location = /more { set $policy a; set $policy "$policy b"; return 200 "ok"; }
+                location ~ ^/name/(?<policy>.+)$ { return 200 "ok"; }
+                location /asks { auth_request /ask; auth_request_set $policy $upstream_http_x_policy; proxy_pass http://ADDRESS; }
+                location = /ask { proxy_pass http://ADDRESS/own; }
+                location = /if { if ($arg_a) { set $policy asked; } return 200 "ok"; } }
+            server { listen 127.0.0.1:0; server_name two.test; add_header X-Is "<$policy>" always; location / { return 200 "ok"; } }
+            server { listen 127.0.0.1:0; server_name three.test; set $policy all; add_header X-Is "<$policy>" always;
+                location / { return 200 "ok"; } }
+            server { listen 127.0.0.1:0; server_name four.test; set $kind_here mine; add_header X-Is "<$kind $kind_set $kind_here>" always;
+                location / { return 200 "ok"; }
+                location = /kind { set $kind changed; return 200 "ok"; }
+                location = /both { set $kind changed; set $kind_set too; return 200 "ok"; } }
+        }"#;
+    let log = std::env::temp_dir().join(format!("jetgate-map-and-set-{}.log", std::process::id()));
+    let _ = fs::remove_file(&log);
+    let config = config.replace("ADDRESS", &origin.address.to_string()).replace("LOG", log.to_str().unwrap());
+    let server = Server::with(&config, &[]);
+    for (host, path, is, twice) in [
+        ("one.test", "/", "<usual>", "again usual"),
+        ("one.test", "/own", "<from the app>", "other"),
+        ("one.test", "/special", "<special>", "other"),
+        ("one.test", "/nothing", "<>", "other"),
+        ("one.test", "/more", "<a b>", "other"),
+        ("one.test", "/name/of-it", "<of-it>", "other"),
+        ("one.test", "/asks", "<a>", "other"),
+        ("one.test", "/if", "<usual>", "again usual"),
+        ("one.test", "/if?a=1", "<asked>", "other"),
+        ("two.test", "/special", "<usual>", ""),
+        ("three.test", "/", "<all>", ""),
+        ("four.test", "/", "<plain first mine>", ""),
+        ("four.test", "/?b=1&c=1", "<one second mine>", ""),
+        ("four.test", "/kind", "<changed first mine>", ""),
+        ("four.test", "/both", "<changed too mine>", ""),
+    ] {
+        let answer = server.send(&format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"));
+        let answer = String::from_utf8_lossy(&answer);
+        let field = |name: &str| answer.lines().find_map(|line| line.strip_prefix(name)).unwrap_or_default().trim().to_owned();
+        assert_eq!((&*field("X-Is:"), &*field("X-Twice:")), (is, twice), "{host}{path}\n{answer}");
+        if host == "one.test" {
+            assert_eq!(field("X-Near:"), if path == "/nothing" { "<>" } else { "<near>" }, "{path}");
+        }
+    }
+    // The log knows as well what a location changed.
+    let wanted = ["one.test/ <usual>", "one.test/special <special>", "one.test/name/of-it <of-it>", "two.test/special <usual>"];
+    let has_all = || fs::read_to_string(&log).is_ok_and(|text| wanted.iter().all(|line| text.contains(&format!("seen {line}\n"))));
+    let start = std::time::Instant::now();
+    while !has_all() && start.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(has_all(), "{}", fs::read_to_string(&log).unwrap_or_default());
+    let _ = fs::remove_file(log);
+}
+
+#[test]
 fn paths_and_folders_lead_where_nginx_leads() {
     let origin = Origin::new(|head, _, stream| reply(stream, 200, "", format!("app {}", target(head)).as_bytes()));
     let config = r#"events {}
