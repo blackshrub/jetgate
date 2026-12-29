@@ -160,11 +160,20 @@ fn with_worker_mut(what: impl FnOnce(&mut Worker)) {
 }
 
 /// Closes the connections to an application that nobody uses, in all workers.
-pub fn let_go(name: &str) {
+pub fn let_go(name: &str, waiting: &std::sync::Weak<()>) {
     let Some(shared) = with_worker(|worker| worker.shared) else { return };
     for load in &shared.loads {
         let name = name.to_owned();
-        load.mail.put(move || let_go_here(&name));
+        load.mail.put(while_waiting(waiting.clone(), move || let_go_here(&name)));
+    }
+}
+
+// A worker can read this after the request has finished and its connection is back in the pool.
+fn while_waiting(waiting: std::sync::Weak<()>, release: impl FnOnce()) -> impl FnOnce() {
+    move || {
+        if waiting.strong_count() > 0 {
+            release();
+        }
     }
 }
 
@@ -633,4 +642,18 @@ async fn greet(mut socket: Socket, mut visitor: Visitor, port: Arc<Port>, mut ca
     } else {
         here().spawn(http1::serve(socket, visitor, came, counted));
     }
+}
+
+#[test]
+fn a_late_message_does_not_close_a_returned_connection() {
+    let request = Arc::new(());
+    let closed = Cell::new(0);
+    let message = || while_waiting(Arc::downgrade(&request), || closed.set(closed.get() + 1));
+    let early = message();
+    let late = message();
+    early();
+    assert_eq!(closed.get(), 1);
+    drop(request);
+    late();
+    assert_eq!(closed.get(), 1);
 }

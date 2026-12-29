@@ -341,7 +341,7 @@ impl Secured {
 /// A request on a new connection, which may have to wait for a process.
 pub struct Wait {
     waiting: Arc<AtomicU32>,
-    _still: Rc<()>,
+    _still: Arc<()>,
 }
 
 impl Drop for Wait {
@@ -471,12 +471,12 @@ impl Member {
         };
         let waiting = self.waiting.get_or_init(find).clone();
         waiting.fetch_add(1, Relaxed);
-        let still = Rc::new(());
-        let (name, is_waiting) = (self.name.clone(), Rc::downgrade(&still));
+        let still = Arc::new(());
+        let (name, is_waiting) = (self.name.clone(), Arc::downgrade(&still));
         here().spawn(async move {
             sleep(LET_GO).await;
             if is_waiting.strong_count() > 0 {
-                server::let_go(&name);
+                server::let_go(&name, &is_waiting);
             }
         });
         Wait { waiting, _still: still }
