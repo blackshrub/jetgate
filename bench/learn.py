@@ -307,7 +307,10 @@ def main():
     order = sorting(folder, dict.fromkeys(names + used(tool, folder / "counts.profdata")))
     # What no visitor has needed lies elsewhere. Without the second option that would also hold for what each connection needs only once.
     apart = " -Cllvm-args=-enable-split-machine-functions -Cllvm-args=-mfs-psi-cutoff=0" if platform.machine() == "x86_64" else ""
-    program = build(folder / "build", f"-Cprofile-use={folder}/counts.profdata{apart} {order}")
+    # A task that goes on enters its loops in the middle. There the compiler loses count, and takes what every request needs for something
+    # that nobody does. The first of these has it count again. With the second one it does not trade speed for size by its own guess.
+    sure = " -Cllvm-args=-use-iterative-bfi-inference=true -Cllvm-args=-pgso=false"
+    program = build(folder / "build", f"-Cprofile-use={folder}/counts.profdata{apart}{sure} {order}")
     shutil.copy2(program, folder / "jetgate")
     print(f"Ready: {folder / 'jetgate'}")
 

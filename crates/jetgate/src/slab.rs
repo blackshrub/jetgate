@@ -22,6 +22,14 @@ impl<T> Slab<T> {
         Some(item)
     }
 
+    /// Drops one where it lies. Moving it out first would cost more than all the rest of an operation that is finished.
+    pub fn clear(&mut self, i: u32) {
+        if let Some(item @ Some(_)) = self.items.get_mut(i as usize) {
+            *item = None;
+            self.free.push(i);
+        }
+    }
+
     /// The numbers of all that is there.
     pub fn numbers(&self) -> impl Iterator<Item = u32> {
         self.items.iter().zip(0..).filter_map(|(item, i)| item.is_some().then_some(i))

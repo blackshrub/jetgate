@@ -940,15 +940,18 @@ impl Drop for Asked {
         let operation = &mut operations[self.number];
         let (accepts, first) = (operation.accepts, operation.result.take());
         let more = mem::take(&mut operation.more_results);
-        let done = if operation.finished {
-            operations.remove(self.number)
+        // What it has kept may need the runtime when it goes.
+        let kept = if operation.finished {
+            let kept = mem::replace(&mut operation.keep, Keep::Nothing);
+            operations.clear(self.number);
+            kept
         } else {
             operation.forgotten = true;
             runtime.cancel(self.number);
-            None
+            Keep::Nothing
         };
         drop(operations);
-        drop(done);
+        drop(kept);
         first.into_iter().chain(more).for_each(|(result, flags)| runtime.waste(accepts, result, flags));
     }
 }

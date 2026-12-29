@@ -26,7 +26,7 @@ LIST
 build() {
   name=$1 kind=$2 oldest=${3:-}
   flags=${RUSTFLAGS:-}
-  [ -z "${PROFILE:-}" ] || flags="$flags -Cprofile-use=$PROFILE"
+  [ -z "${PROFILE:-}" ] || flags="$flags -Cprofile-use=$PROFILE -Cllvm-args=-use-iterative-bfi-inference=true -Cllvm-args=-pgso=false"
   # What was never needed goes to a place of its own. Only the compiler for x86_64 can do that.
   case ${PROFILE:-}$kind in ?*x86_64-*) [ -z "${PROFILE:-}" ] || flags="$flags -Cllvm-args=-enable-split-machine-functions -Cllvm-args=-mfs-psi-cutoff=0" ;; esac
   RUSTFLAGS=$flags CARGO_TARGET_DIR="$target/$name" cargo zigbuild --release --locked -p jetgate --target "$kind$oldest"
