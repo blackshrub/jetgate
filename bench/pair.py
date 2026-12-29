@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -91,7 +92,10 @@ def main():
     www = content(CASES)
     (www / "error.html").write_text("<p>You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version</p>")
     listen = "".join(f"listen 127.0.0.1:{port}\n" for port in BACKENDS)
-    backend = server(builds[0], "application", 8, f"rules off\n* {{\n{listen}files {www}\n}}")
+    # A separate inode prevents the application and only one frontend from sharing executable pages in PSS.
+    application = FOLDER / "origin"
+    shutil.copy(builds[0], application)
+    backend = server(application, "application", 8, f"rules off\n* {{\n{listen}files {www}\n}}")
     for guarded in (False, True):
         commands = {BACKENDS.start: (cores[2:10], backend)}
         for (port, name), binary in zip(BUILDS.items(), builds):
