@@ -411,6 +411,8 @@ impl Keeper {
     /// has started the server is given back, and what comes after the waiting is loaded when it is needed.
     #[inline(never)]
     fn keep(mut self) -> ! {
+        // The workers have only just begun to listen, and what that needs belongs to the start too.
+        self.shared.tell_all(|_| Box::new(|| {}));
         net::forget_start();
         loop {
             self.wait();
