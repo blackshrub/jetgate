@@ -16,6 +16,8 @@ The commands find the running server without further options. Each one returns w
 with code 0 only if it was successful. `jetgate help` lists all commands, and
 [Configuration language](configuration.md) explains how a configuration is written.
 
+[When something is wrong](help.md) leads from what visitors see to the cause.
+
 ## Fail-Safe Configuration
 
 `jetgate reload` reads the configuration files again. Existing connections continue with the new configuration, including those over HTTP/2,

@@ -28,6 +28,7 @@ The `Accept` header of the request determines the format:
 - **All other clients**, such as `curl`, receive one line of text: `404 Not Found`.
 
 An error response of the application itself is passed on unchanged.
+[When something is wrong](help.md) explains for each status where to look for the cause.
 
 ## Custom error pages
 
