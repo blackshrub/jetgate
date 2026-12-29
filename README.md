@@ -1,7 +1,7 @@
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
-  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 88,197 requests per second on two processor cores with the firewall off, the highest rate of 15 web servers. 12 times the throughput of the second fastest with the firewall on. No request lost during upgrades. Free, with the functions that others sell.">
+  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 88,197 requests per second on two processor cores with the firewall off, the highest rate of 15 web servers. 12 times the throughput of the second fastest with the firewall on. No requests lost in our planned upgrade test. Free, with the functions that others sell.">
 </picture>
 </p>
 
@@ -12,8 +12,12 @@ servers in our benchmark, with the firewall off and with it on, and its open sou
 
 [Website](https://jetgate.io) | [Documentation](https://jetgate.io/docs/) | [Test results](docs/numbers.md) | [Getting started](#getting-started)
 
-**Status:** version 0.0.1 of December 2026, in production on 87 websites. Version 1.0.0 is in preparation, and there is no independent
-audit yet ([details](#project-status)).
+**Battle-tested under controlled load.** We verified all 325,636 HTTP/1.1 responses across 1,000 planned upgrades and 1,000 rollbacks.
+In 1,000 simulated application failures, all 4,000 requests returned the expected response.
+[How we tested](docs/security-testing.md#reliability-under-load) · [Run log](bench/results/reliability.txt) · [Repeat the tests](docs/security-testing.md#reproduce-the-reliability-tests)
+
+jetgate serves 87 hostnames on one production server. Version 1.0.0 is in preparation.
+We ran the tests internally. There has been no [independent security audit](#project-status).
 
 ## Fourteen technologies, ten of them active from the first start
 
@@ -93,18 +97,21 @@ A new version takes over the connections and the cache while requests run. If it
 itself. The clients of this test set the pace, so the height of the band is no measure of speed. The test is
 [`bench/changes.py`](bench/changes.py).
 
-## 87 production websites run on jetgate, and their pages arrive sooner
+## Median HTTP/3 response time fell from 53.7 to 44.5 ms across 87 hostnames
 
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/sites-phone.svg">
-  <img src="docs/pictures/sites.svg" width="100%" alt="Response times of 87 production websites before and after the change to jetgate, one column for each. The points of jetgate lie below those of the previous web servers or level with them.">
+  <img src="docs/pictures/sites.svg" width="100%" alt="HTTP/3 response times for 87 hostnames. Rounded to tenths of a millisecond, 74 medians fell, four were unchanged and nine rose.">
 </picture>
 </p>
 
-Before the change on 27 December 2026, the same pages were requested in turns from the previous web servers (H2O in front of Angie) and
-from jetgate, over a line with a round trip of 40 ms. The median went from 54 to 45 ms. In 261 comparisons over HTTP/1.1, HTTP/2 and HTTP/3,
-jetgate was faster in 192, without a significant difference in 69 and significantly slower in none.
+On 27 December 2026 we compared jetgate and the previous servers (H2O in front of Angie) on 322 URLs on one production server.
+The [HTTP/3 chart](bench/results/sites.json) shows the median time to receive a full response on an existing connection.
+Both servers used a simulated 20 Mbit/s link with a 40 ms round trip.
+
+Of [261 comparisons](bench/results/next-page.csv) across HTTP/1.1, HTTP/2 and HTTP/3, 192 met the
+[comparison threshold](docs/security-testing.md#production-deployment) for faster responses with jetgate. The other 69 were inconclusive.
 
 ## What the open source core includes
 
@@ -231,7 +238,7 @@ and nothing on the server changes.
 
 | | |
 | --- | --- |
-| Version | 0.0.1, built from source |
+| Version | Available from source. Version 1.0.0 is in preparation. |
 | Tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,000 tests of its own |
 | Security testing | [What is tested, how, and with which result](docs/security-testing.md) |
 | Independent audit | Not carried out yet |

@@ -1,0 +1,46 @@
+jetgate reliability tests, 29 December 2026
+One dedicated phoenixNAP d2.c4.medium server in Phoenix, Arizona
+Private network namespace for each run, loopback only
+Server builds: x86_64-unknown-linux-musl, rustc 1.97.1, release profile
+Linux 6.8.0-139-generic #139-Ubuntu SMP PREEMPT_DYNAMIC Sat Aug  1 03:52:05 UTC 2026 x86_64 GNU/Linux
+Python 3.12.3
+Ubuntu 24.04.5 LTS
+Architecture:                            x86_64
+CPU(s):                                  96
+Model name:                              Intel(R) Xeon(R) Gold 6336Y CPU @ 2.40GHz
+Thread(s) per core:                      2
+Core(s) per socket:                      24
+Socket(s):                               2
+CPU(s) scaling MHz:                      27%
+MemTotal:       131614164 kB
+
+Source revisions
+fe04f01ae20c66c6b4979d58983f9f36bc5c60f1  baseline
+3ff65532d0b850670801020eafb30a241a4c1569  candidate
+
+SHA-256
+643abfcca4a41ce8511dc661e115d1f593010b3e0488672b0fcecf0703b6c1c7  baseline
+0d58f7b963e296e12b200c5957c91f2d81a0c12ef82774f6fbf2ed1c4ba2e2e4  candidate
+aeea55c8216eb99c829d26362114b6bdef2b9586817887ad3124c831b3478432  upgrades.py
+ae774769cda2395084d757f5573c7947d4b3f185c17689c378b9162842fa5083  recovery.py
+
+2026-12-29T04:45:13Z begin recovery
+{"cycles": 1000, "pause_ms": 100, "primary_503": 1000, "backup_200": 2000, "recovered": 1000, "verified": 4000}
+2026-12-29T04:47:01Z complete recovery
+
+2026-12-29T04:47:07Z begin upgrades
+{"previous": "643abfcca4a41ce8511dc661e115d1f593010b3e0488672b0fcecf0703b6c1c7", "candidate": "0d58f7b963e296e12b200c5957c91f2d81a0c12ef82774f6fbf2ed1c4ba2e2e4", "initial": "candidate", "forced_epoll": false}
+{"revision": 0, "workers": "Workers        2, as the user www-data, with epoll"}
+{"revision": 1, "workers": "Workers        2, as the user www-data, with epoll"}
+{"transitions": 200, "background": 31828, "seconds": 73.685}
+{"transitions": 400, "background": 64022, "seconds": 147.01}
+{"transitions": 600, "background": 95868, "seconds": 220.362}
+{"transitions": 800, "background": 127978, "seconds": 293.769}
+{"transitions": 1000, "background": 159962, "seconds": 367.077}
+{"transitions": 1200, "background": 191802, "seconds": 440.338}
+{"transitions": 1400, "background": 223486, "seconds": 513.644}
+{"transitions": 1600, "background": 255614, "seconds": 586.962}
+{"transitions": 1800, "background": 287459, "seconds": 660.267}
+{"transitions": 2000, "background": 319636, "seconds": 733.578}
+{"upgrades": 1000, "rollbacks": 1000, "background": 319636, "probes": 6000, "checked": 325636, "failed": 0, "seconds": 733.61}
+2026-12-29T04:59:20Z complete upgrades
