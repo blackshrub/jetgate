@@ -32,7 +32,8 @@ OLD = {"JETGATE_WITHOUT_IO_URING": "1"}
 WAYS = [("rules off", {}), ("rules off", OLD), ("rules update off", {}), ("rules update off", OLD)]
 # A browser asks for more than others do, such as a smaller certificate and keys that a quantum computer cannot find.
 KINDS = ["rest", "forward", "files", "secure", "browser", "http2", "http3"]
-SECONDS, CONNECTIONS = 2, 64
+# The server tidies up every five seconds, and that has to be seen too.
+SECONDS, CONNECTIONS = 7, 64
 SITE = """
 workers 2
 log off
@@ -192,12 +193,46 @@ def rest(pid):
         time.sleep(1)
 
 
+def forget(pid):
+    """Has the system forget which pages were used. The processor remembers where the busiest ones lie, and as long as it does, the system
+    does not hear of them again. So the most important functions would be missing. Only the second line empties that memory too."""
+    for what in ("1", "4"):
+        Path(f"/proc/{pid}/clear_refs").write_text(what)
+
+
+def hold_up(running, done):
+    """Stops the server for a moment again and again, so that many visitors wait for it at once, as they do on a busy day."""
+    while not done.wait(0.1):
+        running.send_signal(signal.SIGSTOP)
+        done.wait(0.04)
+        running.send_signal(signal.SIGCONT)
+
+
+class Returning(http.client.HTTPSConnection):
+    """A visitor who shows, with each new connection, the ticket that the server gave with the last one."""
+
+    ticket = None
+
+    def connect(self):
+        http.client.HTTPConnection.connect(self)
+        self.sock = self._context.wrap_socket(self.sock, server_hostname="localhost", session=self.ticket)
+
+    def close(self):
+        if self.sock:
+            self.ticket = self.sock.session
+        super().close()
+
+
 def ask(line, pages, fields, until, answers):
     """Asks for these pages, one after the other."""
     while time.monotonic() < until:
         for page in pages:
             line.request("GET", page, headers=fields)
             answers.append(len(line.getresponse().read()))
+    # Some leave before the answer has come.
+    line.close()
+    line.request("GET", pages[0], headers=fields)
+    line.close()
 
 
 def look(job):
@@ -207,11 +242,15 @@ def look(job):
     site = SITE.format(rules=rules, plain=plain, secure=secure, folder=folder, application=APPLICATION)
     own = folder / f"look-{number}"
     running = start(folder / "apart/jetgate", own, site, more, True)
+    done = threading.Event()
     try:
         wait(running, secure, own)
         # What only the start needs goes away once nobody visits.
         rest(running.pid)
-        Path(f"/proc/{running.pid}/clear_refs").write_text("1")
+        forget(running.pid)
+        crowd = threading.Thread(target=hold_up, args=(running, done))
+        if kind != "rest":
+            crowd.start()
         if kind in ("forward", "files", "secure"):
             anybody = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             anybody.check_hostname, anybody.verify_mode = False, ssl.CERT_NONE
@@ -219,20 +258,29 @@ def look(job):
             for number in range(CONNECTIONS):
                 line = http.client.HTTPConnection("127.0.0.1", plain, timeout=20)
                 if kind == "secure":
-                    line = http.client.HTTPSConnection("127.0.0.1", secure, timeout=20, context=anybody)
+                    line = (Returning if number % 8 < 4 else http.client.HTTPSConnection)("127.0.0.1", secure, timeout=20, context=anybody)
                 pages = [f"{front}/small", f"{front}/large"][: 1 + (number % 8 == 0)]
                 # Some of them come with a new connection each time.
-                fields = {"Connection": "close"} if kind == "secure" and number % 8 == 1 else {}
+                fields = {"Connection": "close"} if kind == "secure" and number % 4 == 1 else {}
                 visitors.append(threading.Thread(target=ask, args=(line, pages, fields, until, answers)))
             [one.start() for one in visitors]
             [one.join() for one in visitors]
             if set(answers) != {1024, 65536}:
                 raise RuntimeError("The server has not answered as it should.")
-        elif kind != "rest":
+        elif kind == "rest":
+            ask(http.client.HTTPConnection("127.0.0.1", plain, timeout=20), ["/small"], {}, time.monotonic() + 0.1, [])
+            # By then it has also closed the connection to the application.
+            time.sleep(SECONDS + 3)
+        else:
             here, protocol = f"127.0.0.1:{secure}", {"browser": "1", "http2": "2", "http3": "3"}[kind]
             for exchange in ("new", "usual"):
                 command = [compare, here, here, folder / "gather.txt", "--roots", folder / "own.pem", "--protocols", protocol]
                 subprocess.run([*command, "--at-once", "16", "--rounds", "20", "--exchange", exchange], check=True, capture_output=True)
+        done.set()
+        if kind != "rest":
+            crowd.join()
+            # The server still sees them off.
+            time.sleep(0.2)
         places, place = set(), None
         for line in Path(f"/proc/{running.pid}/smaps").read_text().splitlines():
             if re.match(r"[0-9a-f]+-[0-9a-f]+ ", line):
@@ -243,6 +291,8 @@ def look(job):
                 places.update(place)
         return places
     finally:
+        done.set()
+        running.send_signal(signal.SIGCONT)
         running.send_signal(signal.SIGTERM)
         running.wait(60)
 
@@ -266,10 +316,10 @@ def rank(needed):
     if not plain:
         return 0
     if "files" in plain:
-        return 2 if "forward" in plain else 1
+        return 2 if plain & {"forward", "rest"} else 1
     if "http2" in plain and not plain & {"forward", "secure", "browser"}:
         return 5
-    return next((place for place, kind in ((3, "forward"), (4, "secure"), (6, "browser"), (6, "http2")) if kind in plain), 7)
+    return next((place for place, kind in ((3, "forward"), (3, "rest"), (4, "secure"), (6, "browser"), (6, "http2")) if kind in plain), 7)
 
 
 def visit(folder, kept, compare, tool, before):
