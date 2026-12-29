@@ -27,11 +27,11 @@ const MOST: usize = 20_000;
 const KINDS: [(&str, &str); 5] = [
     (
         "AuthConfig",
-        " authtype authname authuserfile authgroupfile authbasicprovider authbasicauthoritative authbasicfake authmerging \
+        " authtype authname authuserfile authgroupfile authbasicprovider authbasicauthoritative authbasicfake authmerging cgipassauth \
          require requireall requireany requirenone satisfy sslrequire ",
     ),
     ("Limit", " order allow deny "),
-    ("Options", " options xbithack ssloptions "),
+    ("Options", " options xbithack ssloptions php_value php_flag "),
     (
         "Indexes",
         " directoryindex directoryindexredirect expiresactive expiresdefault expiresbytype fallbackresource indexoptions indexignore \

@@ -16,6 +16,7 @@ mod logs;
 mod marks;
 mod parts;
 mod paths;
+mod php;
 mod proxy;
 mod rewrite;
 mod sections;
@@ -53,11 +54,6 @@ const LATER: &[(&str, &[&str])] = &[
             "ScriptAlias",
             "ScriptAliasMatch",
             "RewriteMap",
-            "FallbackResource",
-            "php_value",
-            "php_flag",
-            "php_admin_value",
-            "php_admin_flag",
         ],
     ),
 ];
@@ -74,7 +70,7 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote \
     deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
     brotlicompressionwindow brotlicompressionmaxinputblock brotlialteretag brotlifilternote ssietag ssilastmodified ssiaccessenable \
-    davlockdb davgenericlockdb davmintimeout davdepthinfinity davlockdiscovery davbasepath ";
+    davlockdb davgenericlockdb davmintimeout davdepthinfinity davlockdiscovery davbasepath cgipassauth proxyfcgibackendtype ";
 
 /// What `translate` looks at in its own places.
 pub(super) const DONE: &str = " rewriteengine rewritebase rewritecond rewriterule rewriteoptions secruleengine accessfilename customlog transferlog logformat directoryindex redirect redirectmatch redirectpermanent redirecttemp alias aliasmatch errordocument \
@@ -419,8 +415,11 @@ impl<'a> Sites<'a> {
         if is_in(DONE, name) || name.contains(' ') || proxy::is_open(line) || groups::is_about_one(line) {
             return;
         }
-        if parts::about(line).is_some() {
+        if parts::about(line).is_some() || php::is_about(line) {
             return;
+        }
+        if php::is_worker(line) {
+            return self.worker(line);
         }
         if name == "xbithack" {
             if !values(line).eq_ignore_ascii_case("off") {
@@ -581,7 +580,8 @@ impl<'a> Sites<'a> {
                 // Apache leads away with `Redirect` before it looks into a folder.
                 let steps = self.rewrites(&all, folder.as_deref(), &blocks);
                 lines.splice(behind_ways..behind_ways, steps);
-                self.merge(&all, folder, blocks, host.line, &mut lines);
+                self.merge(&all, folder.clone(), blocks, host.line, &mut lines);
+                self.no_source(host.line, folder.as_deref(), &top, &mut lines);
                 self.unused(&own);
             }
             lines.splice(start..start, first);

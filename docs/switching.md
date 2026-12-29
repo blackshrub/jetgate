@@ -120,12 +120,16 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
 - **Applications with HTTPS:** Apache does not verify their certificates by default. jetgate keeps this and recommends `checked` instead.
 - **Pages with includes:** `AddOutputFilter INCLUDES .shtml` applies in the folders that allow it with `Options +Includes`, as before. A page
   cannot start programs with `exec`, and `XBitHack` is not supported.
+- **PHP:** `SetHandler "proxy:unix:/run/php/php-fpm.sock|fcgi://localhost"` in `<FilesMatch "\.php$">`, `ProxyPassMatch` with `fcgi://`,
+  `FallbackResource`, `php_value` and `php_flag` are read. The WordPress rules in `.htaccess` work without changes. If PHP runs inside
+  Apache (`mod_php`), install PHP-FPM first. In folders with `php_flag engine off` or `RemoveHandler .php`, and in sites without a line for
+  PHP, scripts are refused with status 403, so that nobody sees their source.
 - **Files that can be changed:** `Dav On` opens the folder as a [Shared Drive](drive.md#migrating-from-apache).
 
 Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. Rewrite rules (`RewriteRule`, `RewriteCond`) become steps
 at the beginning of the site, whether they stand in a `.htaccess` file, in `<Directory>` or in `<VirtualHost>`. `RewriteMap`, rules that hand
-a request to another server (`[P]`) and the handlers for PHP are not translated yet. `jetgate check` reports each of them with file and line. In the language of jetgate, a site with an
-application and PHP needs four lines:
+a request to another server (`[P]`), CGI programs and values from `SetEnv` for PHP are not translated yet. `jetgate check` reports each of
+them with file and line. In the language of jetgate, a site with an application and PHP needs four lines:
 
 ```jetgate
 shop.example.com {

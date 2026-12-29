@@ -220,7 +220,8 @@ impl<'a> Sites<'a> {
                     self.once(word.at, "jetgate says by itself what an answer depends on, so dont-vary has no use here".to_owned(), None);
                 } else if is_read(self.main, name) && !OWN.contains(&&**name) {
                     // The line that goes by it says what there is to say.
-                } else if line.name() == "unsetenv" {
+                } else if line.name() == "unsetenv" || name.eq_ignore_ascii_case("http_authorization") {
+                    // PHP gets every header of a request anyway.
                     self.by_itself.push(line.at());
                 } else {
                     let shown = word.text.trim_start_matches('!').split('=').next().unwrap_or_default();

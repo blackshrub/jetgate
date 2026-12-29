@@ -68,7 +68,7 @@ fn a_debian_folder_is_read_as_a_whole() {
     assert_eq!(checked.kind, Kind::Apache);
     let read: Vec<_> = checked.sources.paths().map(|path| path.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(read, ["apache2.conf", "ports.conf", "shop.conf"]);
-    assert!(!checked.is_fine(), "nobody may believe that the sites work already");
+    assert!(checked.is_fine(), "what Debian writes about PHP is translated");
 }
 
 #[test]
@@ -530,9 +530,9 @@ fn headers_that_cannot_be_translated_say_what_to_write() {
          httpd.conf:10:5: jetgate goes by the ending of a file here, and it does not know one for application/x-thing\n  \
          10 |     ExpiresByType application/x-thing A60\n     |     ^^^^^^^^^^^^^\n  \
          Say which one it is in a line of its own, such as: AddType application/x-thing .thing\n\n\
-         httpd.conf:11:5: \"AddType application/x-httpd-php .php\" makes programs of these files, and PHP comes with a later step\n  \
+         httpd.conf:11:5: \"AddType application/x-httpd-php .php\" makes programs of these files, and jetgate hands scripts to PHP-FPM\n  \
          11 |     AddType application/x-httpd-php .php\n     |     ^^^^^^^\n  \
-         Take the line out, and write the way to PHP into the site in our own language: php /run/php/php-fpm.sock\n\n\
+         Install PHP-FPM, and write into <FilesMatch \"\\.php$\">: SetHandler \"proxy:unix:/run/php/php-fpm.sock|fcgi://localhost\"\n\n\
          6 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
          Change the lines above, then look again with: jetgate check FOLDER\n"
     );
@@ -1349,11 +1349,6 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          |              ^^^^\n  \
          If nothing needs it, write \"# jetgate: skip\" above this line. Otherwise write the site in our own language for now, with: php /run/php/php-fpm.sock { param LANG \"...\" }\n\
          \n\
-         httpd.conf:7:31: HTTP_AUTHORIZATION is for PHP or an application, and this version cannot hand it on yet\n  \
-         7 | SetEnvIf Authorization \"(.*)\" HTTP_AUTHORIZATION=$1\n    \
-         |                               ^^^^^^^^^^^^^^^^^^^^^\n  \
-         If nothing needs it, write \"# jetgate: skip\" above this line. Otherwise write the site in our own language for now, with: php /run/php/php-fpm.sock { param HTTP_AUTHORIZATION \"...\" }\n\
-         \n\
          httpd.conf:8:34: HTTPS is for PHP or an application, and this version cannot hand it on yet\n  \
          8 | SetEnvIf X-Forwarded-Proto https HTTPS=on\n    \
          |                                  ^^^^^^^^\n  \
@@ -1414,11 +1409,12 @@ fn variables_that_cannot_be_followed_say_what_to_write() {
          | ^^^^^^\n  \
          Write a fixed text, or take the line out. Our own language has {host}, {client}, {tls}, {time} and {header.x-y}.\n\
          \n\
-         16 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
+         15 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.\n\
          Change the lines above, then look again with: jetgate check FOLDER\n\
          \n\
          Notes:\n  \
-         httpd.conf:9: env=HTTPS never holds in this site, so X-Tls is left out\n\
+         httpd.conf:9: env=HTTPS never holds in this site, so X-Tls is left out\n  \
+         httpd.conf:7: jetgate does this by itself or has no use for it: SetEnvIf\n\
          "
     );
 }

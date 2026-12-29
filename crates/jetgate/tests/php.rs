@@ -614,3 +614,64 @@ fn a_visitor_stays_with_one_php_and_no_script_sees_the_cookie() {
         }
     }
 }
+
+/// WordPress behind Apache, with the file that it writes itself and a folder for uploads where nothing may run.
+#[test]
+fn files_of_apache_with_wordpress() {
+    let scripts = Scripts::start(|_| page("ran"));
+    let folder = format!("{}/apache-wordpress", env!("CARGO_TARGET_TMPDIR"));
+    let source = "<?php echo 1;";
+    let rules = "RewriteEngine On\nRewriteRule .* - [E=HTTP_AUTHORIZATION:%{HTTP:Authorization}]\nRewriteBase /\nRewriteRule ^index\\.php$ - [L]\n\
+                 RewriteCond %{REQUEST_FILENAME} !-f\nRewriteCond %{REQUEST_FILENAME} !-d\nRewriteRule . /index.php [L]\n";
+    for (name, text) in [
+        ("www/index.php", source),
+        ("www/wp-login.php", source),
+        ("www/old.phtml", source),
+        ("www/picture.png", "picture"),
+        ("www/.htaccess", rules),
+        ("www/wp-content/uploads/x.php", source),
+        ("www/wp-content/uploads/x.phtml", source),
+        ("www/wp-content/uploads/.htaccess", "php_flag engine off\n"),
+        ("static/index.php", source),
+    ] {
+        let path = std::path::Path::new(&folder).join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let start = |lines: &str| {
+        let path = format!("{folder}/httpd.conf");
+        let head = format!("Listen 127.0.0.1:0\n<Directory {folder}>\nAllowOverride All\nRequire all granted\n</Directory>\n");
+        fs::write(&path, format!("{head}<VirtualHost *:0>\nServerName example.org\n{lines}\n</VirtualHost>\n")).unwrap();
+        let mut sources = config::tree::Sources::default();
+        let Ok(lines) = config::apache::read(&mut sources, std::path::Path::new(&path)) else { panic!("{path} cannot be read") };
+        Server::with(&config::tree::write(&config::apache::translate(&sources, &lines).lines), &[])
+    };
+    let handler = format!("SetHandler \"proxy:fcgi://{}\"", scripts.address);
+    let server = start(&format!(
+        "DocumentRoot {folder}/www\nDirectoryIndex index.php index.html\n<FilesMatch \"\\.ph(ar|p|tml)$\">\n{handler}\n</FilesMatch>"
+    ));
+    for (target, status, runs) in [
+        ("/", 200, true),
+        ("/a/page/", 200, true),
+        ("/wp-login.php", 200, true),
+        ("/index.php/a/page", 200, true),
+        ("/old.phtml", 200, true),
+        ("/picture.png", 200, false),
+        ("/wp-content/uploads/x.php", 403, false),
+        ("/wp-content/uploads/x.php/more", 403, false),
+        ("/wp-content/uploads/x.phtml", 403, false),
+        ("/none.php", 404, false),
+    ] {
+        let before = scripts.count();
+        let answer = ask(&server, target, "");
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status} ")), "{target}: {answer}");
+        assert_eq!(scripts.count() > before, runs, "{target}: {answer}");
+        assert!(!answer.contains("<?php"), "{target}: {answer}");
+    }
+    // Without a line for PHP nobody sees a source either.
+    let server = start(&format!("DocumentRoot {folder}/static"));
+    for target in ["/index.php", "/index.php/a"] {
+        let answer = ask(&server, target, "");
+        assert!(answer.starts_with("HTTP/1.1 403 "), "{target}: {answer}");
+    }
+}

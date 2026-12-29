@@ -203,8 +203,8 @@ impl<'a> Sites<'a> {
         if kind.text.to_ascii_lowercase().contains("httpd") {
             self.wrong(
                 line.at(),
-                format!("\"{}\" makes programs of these files, and PHP comes with a later step", self.shown(line)),
-                "Take the line out, and write the way to PHP into the site in our own language: php /run/php/php-fpm.sock",
+                format!("\"{}\" makes programs of these files, and jetgate hands scripts to PHP-FPM", self.shown(line)),
+                "Install PHP-FPM, and write into <FilesMatch \"\\.php$\">: SetHandler \"proxy:unix:/run/php/php-fpm.sock|fcgi://localhost\"",
             );
             return;
         }

@@ -10,6 +10,7 @@ use super::{
     marks::{Asker, When, goes_by, is_set},
     parts::{self, About},
     paths::block,
+    php::{self, Says},
     word,
 };
 use crate::apache::htaccess;
@@ -262,7 +263,7 @@ struct Node {
 }
 
 fn kind(line: &Line) -> String {
-    let many = is_in(" header app-header errors type ", line.name());
+    let many = is_in(" header app-header errors type php-value php-admin ", line.name());
     line.words.iter().take(if many { 2 } else { 1 }).map(|word| word.text.to_ascii_lowercase()).collect::<Vec<_>>().join(" ")
 }
 
@@ -586,6 +587,12 @@ impl<'a> Sites<'a> {
                 let [list, may_fill] = self.options(line);
                 all.push(Section { list, may_fill, ..Section::new(line, place, (0, 0)) });
             }
+            if within.is_none() && php::is_about(line) {
+                let mut section = Section::new(line, Place::Address(String::new()), (0, 0));
+                section.is_used.set(true);
+                self.scripts(line, site, &mut section, (None, (0, 0)), all);
+                all.push(section);
+            }
             // Each site has its own start pages, so names that stand above the sites come again with every one.
             let is_for_each = std::ptr::eq(site, self.main) && matches!(parts::about(line), Some(About::Endings(_)));
             if within.is_none()
@@ -658,7 +665,16 @@ impl<'a> Sites<'a> {
             let asker = Asker { what: "who gets in", site, around: &around, is_early: true };
             let mut new = None;
             let mut old = Vec::new();
+            // A line in a section for names says who runs the scripts of the folder around it.
+            let wide = match within {
+                Some(folder) if is_file => (0, depth(folder, php::is_inside(&around[..around.len() - 1]))),
+                _ if is_file || is_pattern => (0, 0),
+                _ => rank,
+            };
             for line in inner {
+                if self.scripts(line, site, &mut section, (within, wide), all) {
+                    continue;
+                }
                 match line.name() {
                     "require" | "requireall" | "requireany" | "requirenone" => {
                         let Some(one) = self.require(line, false, false, asker) else { continue };
@@ -743,6 +759,68 @@ impl<'a> Sites<'a> {
                 self.sections(inner, (site, &around), Some(&folder), all);
             }
         }
+    }
+
+    /// Reads a line about PHP, and says whether it is one. What it says about a folder becomes a section of its own.
+    fn scripts(
+        &mut self,
+        line: &'a Line,
+        site: &'a [Line],
+        section: &mut Section<'a>,
+        (within, rank): (Option<&str>, (u8, usize)),
+        all: &mut Vec<Section<'a>>,
+    ) -> bool {
+        let is_names = section.line.name().starts_with("files");
+        if is_names && php::is_there(line) {
+            for line in line.block.iter().flatten() {
+                if !self.scripts(line, site, section, (within, rank), all) {
+                    self.other(line);
+                }
+            }
+            return true;
+        }
+        let head = if let Place::Pattern(head, _) = &section.place { Some(&head[..]) } else { None };
+        let Some(says) = self.php(line, head, site) else { return false };
+        let folder = match &section.place {
+            Place::Folder(folder) => Some(folder.clone()),
+            _ => within.map(str::to_owned),
+        };
+        let mut add = |place, rank, line_of: Line| {
+            let new = Section { lines: vec![line_of], ..Section::new(line, place, rank) };
+            new.is_used.set(true);
+            all.push(new);
+        };
+        let of_names = (2, if rank.0 == 0 { rank.1 } else { 0 });
+        let about = &line.words[0];
+        match (says, &section.place) {
+            (Says::Nothing, _) => {}
+            (Says::Here(line), _) => section.lines.push(line),
+            (_, Place::Folders(_)) => self.unclear(section.line),
+            (Says::Shut, Place::Pattern(..)) if !is_names => self.unclear(section.line),
+            (Says::Shut, place) => {
+                let (head, refusal) = php::shut(about, if let Place::Address(url) = place { url } else { "" });
+                add(Place::Pattern(head, folder), of_names, refusal);
+                if self.is_new("scripts are shut") {
+                    self.note(
+                        line.at(),
+                        "scripts in this folder do not run, and jetgate refuses them with status 403 instead of showing them",
+                    );
+                }
+            }
+            (Says::Runs(php, has_more), place) => {
+                let place = match (&folder, place) {
+                    (Some(folder), _) => Place::Folder(folder.clone()),
+                    (None, Place::Address(url)) => Place::Address(url.clone()),
+                    _ => Place::Address(String::new()),
+                };
+                add(place, rank, php);
+                if has_more {
+                    let (head, too) = php::too(about);
+                    add(Place::Pattern(head, folder), of_names, too);
+                }
+            }
+        }
+        true
     }
 
     fn unclear(&mut self, line: &Line) {
@@ -906,6 +984,12 @@ impl<'a> Sites<'a> {
             }
             parts.push(part);
         }
+        let without_php = |state: &State<'a>| {
+            let mut state = state.clone();
+            state.lines.retain(|line| line.name() != "php");
+            state
+        };
+        let without = without_php(outer);
         let mut state = State::default();
         held.iter().for_each(|(_, section)| state.add(section));
         // Apache looks at no file for what an application answers.
@@ -913,8 +997,15 @@ impl<'a> Sites<'a> {
         if has_no_files {
             state.list = outer.list;
         }
+        // The files that this place shows: its own, or those of the block around it.
+        let near =
+            nodes.iter().skip(1).filter(|one| !is_app(&one.lines) && php::has_own(&one.lines) && below(&node.url, &one.url).is_some());
+        let near = near.max_by_key(|one| one.url.len()).unwrap_or(&nodes[0]);
+        let base = near.folder.as_deref().filter(|_| node.folder.is_some()).map(|folder| (&*near.url, folder));
+        self.settled(&mut state.lines, base);
         let mut out = node.lines.clone();
-        out.extend(self.difference(&state, outer, false, from));
+        let is_own = at > 0 && php::has_own(&node.lines);
+        out.extend(self.difference(&state, if is_own { &without } else { outer }, false, from));
         // Of the blocks for names the first one counts. Those with a rule for visitors come first, the last word of Apache before.
         let mut patterns = Vec::new();
         for (number, section) in all.iter().enumerate() {
@@ -959,7 +1050,15 @@ impl<'a> Sites<'a> {
                     self.unclear(section.line);
                 }
             }
-            let lines = self.difference(&inner, &state, has_rule, section.line);
+            let runs_too = inner.lines.iter().any(|line| line.name() == php::TOO);
+            // What keeps scripts closed comes before a rule that lets people in.
+            is_first |= section.lines.iter().any(|line| line.name() == "respond");
+            self.settled(&mut inner.lines, base);
+            let lines = if runs_too {
+                self.difference(&inner, &without_php(&state), has_rule, section.line)
+            } else {
+                self.difference(&inner, &state, has_rule, section.line)
+            };
             if !lines.is_empty() {
                 patterns.push(((!is_first, !has_rule, usize::MAX - number), block(head, lines)));
             }
