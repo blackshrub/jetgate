@@ -711,6 +711,8 @@ the response. `jetgate check` reports the lines that require more.
 | `http-response replace-header Set-Cookie (.*) "\1; Secure"` | `app-cookie flags * secure` |
 | `tcp-request connection reject if { src 10.0.0.9 }` | `deny 10.0.0.9` |
 | `stick-table type ip size 100k expire 30s store http_req_rate(10s)`, `http-request track-sc0 src`, `http-request deny deny_status 429 if { sc_http_req_rate(0) gt 100 }` | `limit 10/s per client burst 99` |
+| `userlist team`, `user alice password $6$...`, `http-request auth realm Team unless { http_auth(team) }` | `login "Team" { user alice $6$... }` |
+| `stick-table type ip size 200k expire 30m`, `stick on src` | `pick by {client}` |
 | `set server shop/a state maint` | `jetgate pause 10.0.0.5:8080` |
 | `set server shop/a state ready` | `jetgate resume 10.0.0.5:8080` |
 | `show stat` | `jetgate apps --json` and the [metrics](metrics.md) |

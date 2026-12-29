@@ -1234,3 +1234,112 @@ fn headers_after_the_response_stand_in_every_answer() {
     let (said, site) = front("after-alone", "http-after-response set-header X-A 2\nhttp-request redirect scheme https\n");
     assert!(site.contains(&"header X-A 2".to_owned()) && said.notes.iter().all(|note| !note.contains("X-A")), "{site:?}");
 }
+
+/// A list of names, and a site in front of a group. FRONT and BACK are lines of these parts.
+fn with_names(name: &str, front: &str, back: &str) -> Said {
+    let text = format!(
+        "defaults\nmode http\nuserlist team\ngroup boss users alice\ngroup staff\nuser alice password HASH\n\
+         user bob insecure-password \"open sesame\" groups staff\nuserlist old\nuser eve password $y$j9T$abc$def\n\
+         frontend web\nbind :80\n{front}\ndefault_backend shop\nbackend shop\n{back}\nserver a 10.0.0.5:80\n"
+    );
+    file(name, &text.replace("HASH", HASH))
+}
+
+const HASH: &str = "$6$h2cSalt9$uQqqzyuU92AmSuUt5HHAHabHyK2mje/IxG9hTwaYVJRhdD3YhL2sAAlbPY6M00fsCu592BHvLx7FHnwYxpSxH.";
+
+#[test]
+fn a_list_of_names_becomes_a_login() {
+    let (alice, bob) = (format!("user alice {HASH}"), "user bob \"{PLAIN}open sesame\"");
+    let cases = [
+        ("http-request auth unless { http_auth(team) }", "", format!("login web {{ {alice} {bob} }}")),
+        ("", "http-request auth if !{ http_auth(team) }", format!("login shop {{ {alice} {bob} }}")),
+        (
+            "acl known http_auth_group(team) boss\nhttp-request auth realm \"Members only\" if { path_beg /admin } !known",
+            "",
+            format!("if {{path}} ~ ^/admin {{ login \"Members only\" {{ {alice} }} }}"),
+        ),
+        (
+            "http-request auth realm Staff unless { path_beg /open } || { http_auth_group(team) staff }",
+            "",
+            format!("if {{path}} !~ ^/open {{ login Staff {{ {bob} }} }}"),
+        ),
+        // What stands above it, and what is never asked for the same requests, can be there as well.
+        (
+            "http-request redirect scheme https if !{ ssl_fc }\nhttp-request auth if { path_beg /admin } !{ http_auth(team) }\n\
+             http-request deny if { path_beg /hidden }",
+            "",
+            format!("if {{path}} ~ ^/admin {{ login web {{ {alice} {bob} }} }} if {{path}} ~ ^/hidden {{ respond 403 }}"),
+        ),
+        // Only what stands above a login for all requests goes to everybody.
+        (
+            "http-request return status 200 if { path /up }\nhttp-request auth unless { http_auth(team) }\n\
+             http-request deny if { path /x }",
+            "",
+            "if {path} ~ ^/up$ { respond 200 login off } if {path} ~ ^/x$ { respond 403 }".to_owned(),
+        ),
+        (
+            "http-request deny if { path /x }",
+            "http-request auth unless { http_auth(team) }",
+            "if {path} ~ ^/x$ { respond 403 login off }".to_owned(),
+        ),
+    ];
+    for (number, (front, back, lines)) in cases.iter().enumerate() {
+        let said = with_names(&format!("names-{number}"), front, back);
+        assert!(said.problems.is_empty(), "{front}{back}: {:?}", said.problems);
+        let all = said.lines.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(all.contains(lines), "{lines}\n{}", said.lines);
+        assert!(said.notes.iter().any(|note| note.ends_with("No line asks for the names in these lists: userlist old")));
+        assert!(said.notes.iter().any(|note| note.contains("sees these passwords")), "{:?}", said.notes);
+    }
+}
+
+#[test]
+fn a_login_without_a_certain_place_is_a_problem() {
+    let auth = "http-request auth unless { http_auth(team) }";
+    let twice = "another line asks for a password for the same requests";
+    let cases = [
+        (format!("{auth}\n{auth}"), "", twice),
+        (auth.to_owned(), auth, twice),
+        ("http-request auth if { path_beg /admin }".to_owned(), "", "which names this line lets in"),
+        ("http-request auth if { http_auth(team) }".to_owned(), "", "which names this line lets in"),
+        ("http-request auth unless { http_auth(team) } { path_beg /a }".to_owned(), "", "which names this line lets in"),
+        ("http-request auth unless { http_auth(others) }".to_owned(), "", "there is no userlist \"others\""),
+        ("http-request auth unless { http_auth_group(team) chiefs }".to_owned(), "", "there is no group \"chiefs\""),
+        ("http-request auth unless { http_auth(old) }".to_owned(), "", "does not know this kind of hash"),
+        ("http-request deny if !{ http_auth(team) }".to_owned(), "", "\"http_auth\" stands only behind \"http-request auth\""),
+        (String::new(), "http-request auth if { path_beg /admin } !{ http_auth(team) }", "for all requests or for none"),
+        (
+            "http-request replace-path ^/v1/(.*)$ /\\1\nhttp-request auth if { path_beg /admin } !{ http_auth(team) }".to_owned(),
+            "",
+            "a line before this one changes the path",
+        ),
+    ];
+    for (number, (front, back, text)) in cases.iter().enumerate() {
+        let said = with_names(&format!("no-names-{number}"), front, back);
+        assert!(matches!(&said.problems[..], [one] if one.contains(text)), "{front} {back}: {:?}", said.problems);
+    }
+}
+
+#[test]
+fn a_table_of_addresses_keeps_visitors_with_one_server() {
+    let text = |mode: &str, lines: &str| {
+        format!(
+            "defaults\nmode {mode}\nfrontend web\nbind :80\ndefault_backend shop\nbackend shop\nbalance roundrobin\n{lines}\n\
+             server a 10.0.0.5:80\nserver b 10.0.0.6:80\n"
+        )
+    };
+    for (mode, kind) in [("http", "ip"), ("tcp", "ipv6")] {
+        let said = file(&format!("kept-{mode}"), &text(mode, &format!("stick-table type {kind} size 200k expire 30m\nstick on src")));
+        assert!(said.problems.is_empty(), "{:?}", said.problems);
+        assert!(said.lines.contains("pick by {client}"), "{}", said.lines);
+        assert!(said.notes.iter().any(|note| note.ends_with("and not from a table: stick on src")), "{:?}", said.notes);
+    }
+    for (number, lines) in
+        ["stick-table type string len 32 size 1m\nstick on src", "stick-table type ip size 1m\nstick on hdr(X-User)", "stick on src"]
+            .iter()
+            .enumerate()
+    {
+        let said = file(&format!("not-kept-{number}"), &text("http", lines));
+        assert!(said.problems.iter().any(|one| one.contains("\"stick\"")), "{lines}: {:?}", said.problems);
+    }
+}

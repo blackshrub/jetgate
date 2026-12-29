@@ -1,4 +1,4 @@
-# Switching from nginx or Apache
+# Switching from another web server
 
 jetgate reads the configuration files of nginx, Angie, OpenResty, Apache, HAProxy and Caddy. Nothing has to be converted first, and the
 previous server can return at any time, because its files stay as they are.
@@ -31,6 +31,8 @@ follow is reported as a mistake and is never skipped, so a site cannot lose a ru
 | OpenResty | `jetgate check /usr/local/openresty/nginx/conf/nginx.conf` |
 | Apache on Debian and Ubuntu | `jetgate check /etc/apache2/apache2.conf` |
 | Apache on Red Hat, Rocky Linux and AlmaLinux | `jetgate check /etc/httpd/conf/httpd.conf` |
+| HAProxy | `jetgate check /etc/haproxy/haproxy.cfg` |
+| Caddy | `jetgate check /etc/caddy/Caddyfile` |
 
 ## Change over
 
@@ -74,6 +76,9 @@ SecRuleEngine On
 
 If ModSecurity is already part of the Apache configuration, jetgate uses the same rule files and the same `SecRuleEngine`. Rules have to be
 in files of their own, which `Include` names, as on Debian and Red Hat.
+
+With a file of HAProxy or Caddy, the firewall starts in detection mode as well. These files have no line for it, so
+[convert the file](#convert-the-files) first. The result contains `rules watch` with a comment: remove that line to switch the firewall on.
 
 ## Directives of nginx
 
@@ -124,6 +129,8 @@ jetgate reads virtual hosts, folders, access rules, logins, redirects, headers, 
   `FallbackResource`, `php_value` and `php_flag` are read. The WordPress rules in `.htaccess` work without changes. If PHP runs inside
   Apache (`mod_php`), install PHP-FPM first. In folders with `php_flag engine off` or `RemoveHandler .php`, and in sites with an `index.php`
   but no line for PHP, scripts are refused with status 403, so that nobody sees their source.
+- **Rules for some methods:** `<Limit>`, `<LimitExcept>`, `AllowMethods` and `SSLRequireSSL` are read, also in `.htaccess` files. If a
+  `<Limit>` keeps nobody out because a line beside it admits everybody, a note says how to change it.
 - **Files that can be changed:** `Dav On` opens the folder as a [Shared Drive](drive.md#migrating-from-apache).
 
 Balancers (`balancer://`) are translated if the site has `ProxyPreserveHost On`. Rewrite rules (`RewriteRule`, `RewriteCond`) become steps
@@ -139,19 +146,49 @@ shop.example.com {
 }
 ```
 
-## HAProxy and Caddy
+## HAProxy
 
-jetgate also starts from `haproxy.cfg` or from a `Caddyfile`, and `jetgate check` names every line that needs attention:
+jetgate reads `frontend`, `backend`, `listen` and `defaults`, with `mode http` and with `mode tcp`: servers with their checks and weights,
+conditions (`acl`), redirects, headers, access by address, logins from a `userlist`, limits from a `stick-table`, and cookies that keep a
+visitor with one server. [Migrating from HAProxy](applications.md#migrating-from-haproxy) lists its lines beside those of jetgate.
 
-```sh
-jetgate check /etc/haproxy/haproxy.cfg
-jetgate check /etc/caddy/Caddyfile
-```
+- **Limits:** `http_req_rate(10s)` above 100 becomes a limit of 10 requests per second that lets 100 pass at once. Nobody is refused who was
+  let in before.
+- **Logins:** `http-request auth` with a `userlist` becomes `login` with the same names. A line above it still answers everybody, and a line
+  below it only those who have signed in.
+- **Same server for a visitor:** `stick on src` becomes `pick by {client}`. The server follows from the address, and no table is needed.
+- **Choice of a server:** `use-server` is reported as a mistake. A backend with only this server and a `use_backend` line do the same.
+- **Changes to an answer:** `http-response set-status` and `http-response deny` are reported as mistakes. The application itself has to send
+  the status.
+- **Runtime socket:** `jetgate pause`, `jetgate resume` and `jetgate apps` take the place of `set server` and `show stat`.
 
-Matchers of a `Caddyfile` become blocks for paths and conditions. `@post method POST` with `respond @post 405`, for example, is
-`if {method} is POST { respond 405 }`.
+## Caddy
 
-[Migrating from HAProxy](applications.md#migrating-from-haproxy) lists its directives beside those of jetgate.
+jetgate reads the `Caddyfile` with its snippets, imports and global options. Caddy sorts the directives in an order of its own, and in jetgate
+the longest path decides. The translation gives each path the answer that it has with Caddy:
+
+| Caddyfile | jetgate |
+| --- | --- |
+| `root * /var/www` with `file_server` | `files /var/www` |
+| `reverse_proxy /api/* 127.0.0.1:3000` | `/api/* app 127.0.0.1:3000` |
+| `reverse_proxy a:80 b:80 { lb_policy least_conn; health_uri /health }` | a [server group](applications.md#server-groups) with `pick least-busy` and `check /health` |
+| `php_fastcgi unix//run/php/php-fpm.sock` | `php /run/php/php-fpm.sock` |
+| `redir /old /new permanent` | `/old redirect 301 /new` |
+| `header X-Frame-Options DENY` | `header X-Frame-Options DENY` |
+| `@post method POST` with `respond @post 405` | `if {method} is POST { respond 405 }` |
+| `basic_auth /admin/* { alice HASH }` | `/admin/* { login { user alice HASH } }` |
+| `forward_auth 127.0.0.1:9091 { uri /verify; copy_headers Remote-User }` | `ask 127.0.0.1:9091/verify { pass Remote-User }` |
+| `handle_errors 404 { rewrite * /404.html; file_server }` | `errors 404 /404.html` |
+| `tls /etc/ssl/shop.pem /etc/ssl/shop.key` | `certificate /etc/ssl/shop.pem /etc/ssl/shop.key` |
+
+- **Certificates:** jetgate obtains new ones for the same names. It does not read the storage of Caddy.
+- **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. A path with a login keeps this, so that nobody gets around
+  it. Other paths apply as they are written, and a note names them.
+- **Two logins for one path:** where two `basic_auth` or two `forward_auth` apply to the same path, Caddy requires both. `jetgate check`
+  reports this as a mistake, because one block has one login.
+- **Compression:** jetgate compresses text without `encode`. `compress off` turns this off.
+
+Modules that are not part of Caddy itself, and the JSON configuration, are not read.
 
 ## Convert the files
 

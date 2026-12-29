@@ -220,4 +220,4 @@ and log formats, also inside of quotation marks. `jetgate values` lists all of t
 | In a site or in a block | `files`, `file`, `app`, `php`, `fastcgi`, `uwsgi`, `scgi`, `memcached`, `redirect`, `respond`, `metrics`, `purge`, `set`, `rewrite`, `if`, `else`, `break` |
 | Everywhere | All others, for example `header`, `compress` and `log`. Outside of sites they apply to all sites |
 
-jetgate also reads configurations of nginx and Apache: [Switching](switching.md) describes this and the line `match`.
+jetgate also reads the configurations of nginx, Apache, HAProxy and Caddy: [Switching](switching.md) describes this and the line `match`.

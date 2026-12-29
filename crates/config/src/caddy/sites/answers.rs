@@ -514,6 +514,22 @@ fn open_again<'l>(around: impl DoubleEndedIterator<Item = &'l Line> + Clone, lin
     }
 }
 
+/// Takes back where another question leads those who are not let in. The pages for errors of the whole site stay: they stand before it.
+fn refuse_again<'l>(around: impl Iterator<Item = &'l Line>, lines: &mut Vec<Line>) {
+    let texts = |line: &Line| line.words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
+    let around: Vec<_> = around.filter(|line| matches!(line.name(), "ask" | "errors")).collect();
+    let start = around.iter().rposition(|line| line.name() == "errors" && line.words[1].text == "none").map_or(0, |at| at + 1);
+    let mut held = around[start..].iter().copied();
+    let mut wanted: Vec<_> = held.by_ref().take_while(|line| line.name() == "errors").cloned().collect();
+    let others: Vec<_> = held.filter(|line| line.name() == "errors").map(texts).collect();
+    let own: Vec<_> = lines.iter().filter(|line| line.name() == "errors").map(texts).collect();
+    let Some(at) = lines.first().filter(|line| line.name() != "rewrite").map(Line::at) else { return };
+    if !others.is_empty() && others != own {
+        wanted.insert(0, Line::new(at, ["errors", "none"]));
+        lines.splice(0..0, wanted);
+    }
+}
+
 /// The part of a folder that a block stands for.
 fn below(rest: &str, is_exact: bool) -> &str {
     if is_exact { &rest[..rest.rfind('/').unwrap_or(0)] } else { rest.trim_end_matches('/') }
@@ -632,18 +648,6 @@ impl Sites<'_> {
         if let Some(&path) = open.iter().find(|&&path| parts.paths[path].0.contains(char::is_alphabetic)) {
             let text = format!("Caddy takes {} in large and small letters, and jetgate only as it is written here", parts.paths[path].0);
             self.said.notes.push(Problem::note(from(&parts.found[path][0]), text));
-        }
-        // An answer in a condition comes before the login of its block, so everybody would get it.
-        let mut open_answers: Vec<usize> = Vec::new();
-        for way in parts.found.iter().flatten().filter(|way| matches!(way, Way::If { .. })) {
-            let is_open = |found: &&Found| plan.is_early(found) && !plan.refuses(found) && !plan.logins(found).is_empty();
-            open_answers.extend(way.leaves().into_iter().filter(is_open).filter_map(|found| found.answer));
-        }
-        open_answers.sort_unstable();
-        open_answers.dedup();
-        for number in open_answers {
-            let text = "jetgate would send this answer before the visitor has shown who they are, because a matcher for more than paths stands here";
-            self.wrong(plan.answers[number].at(), text, "Give it a path only, such as respond /admin/door, or let an application answer");
         }
         // With "handle_path" the block has to stay a path. So nobody comes around its login by the same path in other letters.
         let has_letters = |path: &&usize| parts.paths[**path].0.contains(char::is_alphabetic);
@@ -810,10 +814,12 @@ impl Sites<'_> {
         };
         begin_anew(around.iter(), &mut out);
         open_again(around.iter(), &mut out);
+        refuse_again(around.iter(), &mut out);
         usual_try(around.iter(), &mut out);
         for lines in &mut all {
             begin_anew(around.iter().chain(&out), lines);
             open_again(around.iter().chain(&out), lines);
+            refuse_again(around.iter().chain(&out), lines);
             usual_try(around.iter().chain(&out), lines);
         }
         if !all.is_empty() {

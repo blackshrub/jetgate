@@ -4,9 +4,10 @@ use super::{
     binds::{Bind, Certificate},
     headers::{self, is_change},
     is_in, lists,
+    logins::{ONCE, TWICE, is_login},
     paths::{Moves, is_move},
     replies::{cookie_flags, is_reply},
-    servers::Group,
+    servers::{Group, is_kept, is_of_addresses, is_on_address},
     tables::is_table,
 };
 use crate::{
@@ -74,12 +75,15 @@ pub(super) fn time(from: &Word) -> Option<Word> {
     Some(word(from, text))
 }
 
-fn own(part: &Line) -> &[Line] {
+pub(super) fn own(part: &Line) -> &[Line] {
     part.block.as_deref().unwrap_or_default()
 }
 
 #[derive(Default)]
 pub(super) struct Sites<'a> {
+    /// The parts "userlist", and the names of those that a line asks.
+    pub lists: Vec<&'a Line>,
+    pub asked: Vec<String>,
     pub global: Vec<&'a Line>,
     pub problems: Vec<Problem>,
     /// The networks that conditions ask for.
@@ -90,7 +94,8 @@ pub(super) struct Sites<'a> {
 
 pub(super) fn translate(lines: &[Line]) -> Translated {
     let global = lines.iter().filter(|line| line.name() == "global").flat_map(own).collect();
-    let mut new = Sites { global, ..Sites::default() };
+    let lists = lines.iter().filter(|line| line.name() == "userlist").collect();
+    let mut new = Sites { global, lists, ..Sites::default() };
     let mut parts = Vec::new();
     for (number, head) in lines.iter().enumerate() {
         parts.push(Part { head, own: own(head), defaults: new.defaults(lines, number) });
@@ -118,6 +123,7 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         out.push(Line { words: vec![word(&at, "log"), word(&at, LOG)], ..Line::default() });
     }
     let (mut groups, mut sites, mut behind) = (Vec::<Group>::new(), Vec::new(), Vec::<&Part>::new());
+    let mut logins = Vec::<(&str, Line)>::new();
     'fronts: for part in parts.iter().filter(is_front) {
         if part.is_tcp() {
             sites.extend(new.passes_on(part, &parts, &mut groups, has_log));
@@ -145,13 +151,17 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         // What jetgate answers by itself stands outside of all blocks with an application.
         let own = if last.is_none() { reader.replies(None) } else { Vec::new() };
         let moves = Moves { usual: last.map(|(_, to)| to.name().to_owned()), steps: reader.moves(&ways) };
-        let sets = reader.sets;
+        let (sets, login, has_login) = (reader.sets, reader.login, !reader.logins.is_empty());
         let mut lines = Vec::new();
         for (((from, to), headers), replies) in ways.into_iter().zip(headers).zip(replies) {
             // What a backend answers by itself counts as soon as something leads there.
             if !std::ptr::eq(to, part) && !behind.iter().any(|other| std::ptr::eq(*other, to)) {
                 behind.push(to);
-                to.own.iter().filter(|line| is_answer(line) && !is_change(line) && !is_move(line)).for_each(|line| new.no_answer(line));
+                to.own
+                    .iter()
+                    .filter(|line| is_answer(line) && !is_change(line) && !is_move(line) && !is_login(line))
+                    .for_each(|line| new.no_answer(line));
+                logins.extend(new.login_behind(to).map(|login| (to.name(), login)));
             }
             let at = match groups.iter().position(|group| group.part == to.name()) {
                 Some(at) => at,
@@ -162,7 +172,12 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
                 }
                 None => continue 'fronts,
             };
-            lines.push([headers::with(new.common(part, from, Some((to, &groups[at]))), headers), replies].concat());
+            let mut login = logins.iter().find(|(name, _)| *name == to.name() && !std::ptr::eq(to, part)).map(|(_, login)| login.clone());
+            if let Some(second) = login.take_if(|_| has_login) {
+                new.wrong(second.at(), TWICE, ONCE);
+            }
+            let common = headers::with(new.common(part, from, Some((to, &groups[at]))), headers);
+            lines.push([common, replies, login.into_iter().collect()].concat());
         }
         if lines.is_empty() {
             lines.push(new.common(part, part.head, None));
@@ -174,6 +189,7 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         let is_header = |line: &Line| line.name() == "header";
         let own = if common.iter().any(is_header) { Vec::new() } else { own };
         common.splice(0..0, gates.into_iter().chain(own.into_iter().filter(is_header)));
+        common.extend(login);
         if has_log && !part.has_log() {
             common.push(make(part.head, "log", vec![word(&part.head.words[0], "off")]));
         }
@@ -186,6 +202,12 @@ pub(super) fn translate(lines: &[Line]) -> Translated {
         let is_only_table = !part.own.is_empty() && part.own.iter().all(is_table);
         if !is_only_table && !parts.iter().flat_map(|part| part.own).any(leads) {
             new.note(part.head.at(), "Nothing leads to these parts", &format!("backend {}", part.name()));
+        }
+    }
+    for head in new.lists.clone() {
+        let name = head.words.get(1).map_or("", |word| &*word.text);
+        if !new.asked.iter().any(|asked| asked == name) {
+            new.note(head.at(), "No line asks for the names in these lists", &format!("userlist {name}"));
         }
     }
     out.extend(groups.into_iter().map(|group| group.line));
@@ -253,8 +275,14 @@ impl<'a> Sites<'a> {
         }
         match name {
             "global" => part.own.iter().for_each(|line| self.look_at_global(line)),
+            // It is read with the line that asks for it.
+            "userlist" => {}
             "defaults" | "frontend" | "backend" | "listen" => {
+                let is_kept = matches!(name, "backend" | "listen") && is_kept(part.own);
                 for line in part.own {
+                    if is_kept && (is_on_address(line) || is_of_addresses(line)) {
+                        continue;
+                    }
                     if part.is_tcp() && self.look_at_tcp(line, name == "defaults") {
                         continue;
                     }

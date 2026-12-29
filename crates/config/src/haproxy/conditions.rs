@@ -81,6 +81,30 @@ impl Test {
         has_path(&self.value)
     }
 
+    /// Is it certain that no request passes both of these?
+    pub fn are_apart(one: &[Self], two: &[Self]) -> bool {
+        one.iter().any(|one| two.iter().any(|two| one.excludes(two)))
+    }
+
+    fn excludes(&self, other: &Self) -> bool {
+        if self.value != other.value || self.is_not && other.is_not {
+            return false;
+        }
+        if self.asks == other.asks {
+            return self.is_not != other.is_not;
+        }
+        match (&self.asks, &other.asks) {
+            _ if self.is_not || other.is_not => false,
+            (Asks::Is(one), Asks::Is(two)) => !one.iter().any(|one| two.iter().any(|two| one.eq_ignore_ascii_case(two))),
+            (Asks::Fits(one, _), Asks::Fits(two, _)) => {
+                let starts = |patterns: &[String]| patterns.iter().map(|pattern| start(pattern)).collect::<Option<Vec<_>>>();
+                let (Some(one), Some(two)) = (starts(one), starts(two)) else { return false };
+                !one.iter().any(|one| two.iter().any(|two| one.starts_with(two.as_str()) || two.starts_with(one.as_str())))
+            }
+            _ => false,
+        }
+    }
+
     fn opposite(self) -> Self {
         Self { is_not: !self.is_not, ..self }
     }
@@ -146,6 +170,21 @@ pub(crate) fn escape(text: &str) -> String {
     out
 }
 
+/// The text that every value with this pattern begins with, in small letters. Nothing if the pattern asks for more than a text.
+fn start(pattern: &str) -> Option<String> {
+    let mut signs = pattern.strip_prefix('^')?.chars().peekable();
+    let mut out = String::new();
+    while let Some(sign) = signs.next() {
+        match sign {
+            '\\' => out.push(signs.next().filter(|sign| !sign.is_alphanumeric())?),
+            '$' if signs.peek().is_none() => {}
+            _ if ".+*?()|[]{}^$".contains(sign) => return None,
+            _ => out.extend(sign.to_lowercase()),
+        }
+    }
+    Some(out)
+}
+
 /// A pattern for a text in this place of a value. A header has several values, with commas between them.
 fn pattern(how: &str, text: &str, is_list: bool) -> String {
     let (start, end) = if is_list { ("(^|,)\\s*", "\\s*(,|$)") } else { ("^", "$") };
@@ -199,6 +238,18 @@ pub(super) fn under(from: &Word, tests: &[Test], lines: Vec<Line>) -> Vec<Line> 
         return lines;
     }
     vec![Line { words: Test::all(from, "if", tests), block: Some(lines), ..Line::default() }]
+}
+
+/// Takes the login or the limits away from every answer in these conditions.
+pub(super) fn open(steps: &mut [Line], away: [&str; 2]) {
+    for lines in steps.iter_mut().filter(|step| step.name() == "if").filter_map(|step| step.block.as_mut()) {
+        let answer = lines.iter().find(|line| matches!(line.name(), "redirect" | "respond"));
+        let has_it = lines.iter().any(|line| line.name() == away[0]);
+        if let Some(answer) = answer.filter(|_| !has_it) {
+            let words = away.map(|text| word(&answer.words[0], text)).to_vec();
+            lines.push(Line { words, ..Line::default() });
+        }
+    }
 }
 
 /// The first name of this kind that is still free, with only those signs that our language allows.
@@ -266,6 +317,9 @@ pub(super) struct Reader<'s, 'a> {
     pub tracked: Vec<Tracked<'a>>,
     /// The limits that they became, and the status of those over one.
     pub limits: Vec<Line>,
+    /// The login for all requests, and what must hold for each one that was read.
+    pub login: Option<Line>,
+    pub logins: Vec<Vec<Test>>,
     pub refused_with: Option<&'a str>,
     /// Does a line so far change the path?
     pub is_moved: bool,
@@ -448,6 +502,10 @@ impl Reader<'_, '_> {
             return self.wrong(from.at, "this condition asks for nothing", "Write what it asks for, such as path_beg /api");
         };
         let (fetch, name) = parted(&what.text);
+        if matches!(fetch, "http_auth" | "http_auth_group") {
+            let what = "Write a line that asks for the password: http-request auth unless { http_auth(LIST) }";
+            return self.wrong(from.at, format!("\"{fetch}\" stands only behind \"http-request auth\", and once in its condition"), what);
+        }
         let ways = ["_beg", "_end", "_sub", "_dir", "_dom", "_reg"];
         let way = ways.into_iter().find_map(|way| Some((fetch.strip_suffix(way)?, &way[1..])));
         let (fetch, mut how) = way.unwrap_or((fetch, "str"));
@@ -651,6 +709,8 @@ impl<'a> Sites<'a> {
             tables,
             tracked,
             limits,
+            login: None,
+            logins: Vec::new(),
             refused_with: None,
             is_moved: false,
             is_late: false,
@@ -684,7 +744,7 @@ impl<'a> Sites<'a> {
         let mut lines = lines.into_iter();
         let mut site = if alone.is_none() { lines.next() } else { lines.as_slice().first().cloned() }.unwrap_or_default();
         if let Some(line) = alone {
-            site.retain(|line| !line.name().starts_with("app") && line.name() != "header");
+            site.retain(|line| !line.name().starts_with("app") && !matches!(line.name(), "header" | "login"));
             site.insert(0, line);
         }
         let steps_of =
@@ -706,6 +766,7 @@ impl<'a> Sites<'a> {
             let is_own = |line: &&Line| match line.name() {
                 "header" => ours != others,
                 "app-header" => is_anew || !is_said(line),
+                "login" => true,
                 name => name.starts_with("app") || !is_said(line),
             };
             let mut own: Vec<Line> = lines.iter().filter(is_own).cloned().collect();
@@ -728,6 +789,7 @@ impl<'a> Sites<'a> {
                 ("app-client-certificate", "off"),
                 ("app-from", "off"),
                 ("app-proxy", "off"),
+                ("login", "off"),
             ];
             for (name, usual) in usual {
                 let says = |lines: &[Line]| lines.iter().any(|line| text(line).starts_with(name));
@@ -752,10 +814,15 @@ impl<'a> Sites<'a> {
                 false => ifs.push(Line { words: vec![word(&steps[0].words[0], "else")], block: Some(steps), ..Line::default() }),
             }
         }
+        let (start, has_login) = (site.len(), site.iter().any(|line| line.name() == "login"));
         site.extend(sets);
         // The first answer that holds ends the steps, here as in HAProxy, before a backend is chosen.
         for Answer { tests, line } in answers {
             site.extend(under(&line.words[0].clone(), &tests, vec![line]));
+        }
+        if has_login {
+            // It belongs to the backend, which asks for the password later.
+            open(&mut site[start..], ["login", "off"]);
         }
         site.extend(ifs);
         site

@@ -1077,16 +1077,19 @@ fn nothing_leads_around_a_login() {
     );
     let guard = "if {path} ~* ^/admin/ and {path} !~ ^/admin/ { respond 404 } /admin/* { login ";
     assert!(text.contains(guard), "{text}");
-    // An answer in a condition would come before the question for the password.
+    // An answer in a condition waits for the password, and "redir" comes before it in Caddy too.
     let site = |line: &str| {
-        format!(":8080 {{\n\t@get method GET\n\t{line}\n\tbasic_auth /admin/* {names}\n\tfile_server\n\troot * /var/www\n}}\n")
+        let line = format!("@get method GET\n\t{line}\n\tbasic_auth /admin/* {names}\n\tfile_server\n\troot * /var/www");
+        row(&format!("login-if-{}", line.len()), &line)
     };
-    let found = problems("login-early", &site("respond @get got"));
-    assert!(found.len() == 1 && found[0].starts_with("3 jetgate would send this answer before the visitor has shown"), "{found:?}");
-    // Caddy does not ask here either: "redir" comes first, and a refusal shows nothing.
-    for line in ["redir @get /a.txt", "respond @get 403"] {
-        let found = problems("login-early-too", &site(line));
-        assert!(!found.iter().any(|one| one.contains("has shown who")), "{line}: {found:?}");
+    for (line, inside) in [
+        ("respond @get got", "if {method} is GET { respond 200 got }"),
+        ("respond @get 403", "if {method} is GET { respond 403 }"),
+        ("redir @get /a.txt", "if {method} is GET { redirect 302 /a.txt } else { login {"),
+    ] {
+        let text = site(line);
+        let block = text.split_once("~* ^/admin/ { ").unwrap_or_else(|| panic!("{text}")).1;
+        assert!(block.starts_with("login {") != line.starts_with("redir") && block.contains(inside), "{line}: {text}");
     }
 }
 

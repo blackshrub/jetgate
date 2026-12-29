@@ -1187,6 +1187,67 @@ example.org {{
     has(&ask(&server, "/x", ""), &["X-Size: one x \r\n", "\r\n\r\n<>"]);
 }
 
+/// The answers of a real Apache 2.4 to the same sections. Here a file refuses POST and PUT with 405, so `in` stands for both.
+#[test]
+fn rules_of_apache_for_some_methods_answer_the_same() {
+    let folder = format!("{}/apache-methods", env!("CARGO_TARGET_TMPDIR"));
+    let _ = fs::remove_dir_all(&folder);
+    let login = format!("AuthType Basic\nAuthName a\nAuthUserFile {folder}/users\n");
+    let except = |rule: &str| format!("<LimitExcept GET>\n{rule}\n</LimitExcept>");
+    let (denied, granted, user) = ("Require all denied", "Require all granted", "Require valid-user");
+    let old = "Order deny,allow\nDeny from 192.0.2.7";
+    let mut rules = String::new();
+    // GET, HEAD, POST and PUT without a login, then GET and POST with one.
+    let cases = [
+        ("a", format!("{granted}\n<LimitExcept GET POST>\n{denied}\n</LimitExcept>"), "in in in in in in"),
+        ("b", format!("<Limit POST>\n{denied}\n</Limit>"), "in in 403 in in 403"),
+        ("d", format!("{login}{}", except(user)), "in in 401 401 in in"),
+        ("g", format!("{}\n<Limit GET>\n{granted}\n</Limit>", except(denied)), "in in 403 403 in 403"),
+        ("h", format!("{granted}\nAllowMethods GET POST"), "in in in 405 in in"),
+        ("h2", format!("{granted}\nAllowMethods POST"), "405 405 in 405 405 in"),
+        ("i", format!("{login}{user}\n<Limit GET>\n{granted}\n</Limit>"), "in in 401 401 in in"),
+        // What a folder says stays so in the folders inside, also where these have rules of their own.
+        ("d/in", old.to_owned(), "in in 401 401 in in"),
+        ("d/shut", denied.to_owned(), "403 403 403 403 403 403"),
+        ("g/in", old.to_owned(), "in in 403 403 in 403"),
+        ("g/list", "Options +Indexes".to_owned(), "in in 403 403 in 403"),
+        ("g/names", format!("<Files a.txt>\n{old}\n</Files>"), "in in 403 403 in 403"),
+        ("s/list", "Options +Indexes".to_owned(), "403 403 403 403 403 403"),
+        ("h2/in", old.to_owned(), "405 405 in 405 405 in"),
+        ("n", format!("{login}{user}\n{}", except("Order deny,allow\nDeny from all")), "401 401 403 403 in 403"),
+        ("m", format!("{login}{user}"), "401 401 401 401 in in"),
+        ("m/in", except(user), "in in 401 401 in in"),
+        ("s", format!("{granted}\nSSLRequireSSL"), "403 403 403 403 403 403"),
+        ("s/in", old.to_owned(), "403 403 403 403 403 403"),
+    ];
+    for (name, lines, _) in &cases {
+        fs::create_dir_all(format!("{folder}/www/{name}")).unwrap();
+        fs::write(format!("{folder}/www/{name}/a.txt"), "inside").unwrap();
+        rules += &format!("<Directory {folder}/www/{name}>\n{lines}\n</Directory>\n");
+    }
+    fs::write(format!("{folder}/users"), "anna:$apr1$jetgate1$piw/zx7Fdix8Jjwl2D217/\n").unwrap();
+    let main = format!("Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}/www\n{rules}");
+    let server = Server::with(&main, &[]);
+    let anna = "Authorization: Basic YW5uYTpzZWNyZXQ=\r\n";
+    let mut wrong = String::new();
+    for (name, _, expected) in &cases {
+        let is_allowed = name.starts_with('h');
+        let asked = [("GET", ""), ("HEAD", ""), ("POST", ""), ("PUT", ""), ("GET", anna), ("POST", anna)];
+        let answers = asked.map(|(method, login)| {
+            let head = format!("{method} /{name}/a.txt HTTP/1.1\r\nHost: example.org\r\n{login}");
+            let answer =
+                String::from_utf8_lossy(&server.send(&format!("{head}Content-Length: 0\r\nConnection: close\r\n\r\n"))).into_owned();
+            let status = answer.split(' ').nth(1).unwrap_or_default().to_owned();
+            let is_in = status == "200" || status == "405" && !(is_allowed && method != "POST");
+            if is_in { "in".to_owned() } else { status }
+        });
+        if answers.join(" ") != *expected {
+            wrong += &format!("{name}: {} instead of {expected}\n", answers.join(" "));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
 #[test]
 fn a_file_htaccess_closes_its_folder_and_is_never_sent() {
     let folder = format!("{}/apache-htaccess", env!("CARGO_TARGET_TMPDIR"));
@@ -1313,10 +1374,14 @@ fn a_file_of_haproxy_limits_its_visitors() {
         Server::with(&format!("defaults\nmode http\nfrontend web\nbind 127.0.0.6:{port}\n{lines}{backends}"), &[])
     };
     let server = start(
-        "stick-table type ip size 100k expire 2h store http_req_rate(1h)\nhttp-request track-sc0 src\n\
+        "stick-table type ip size 100k expire 2h store http_req_rate(1h)\n\
+         http-request redirect location /new if { path /early }\nhttp-request track-sc0 src\n\
          http-request deny deny_status 429 if { sc_http_req_rate(0) gt 3 }\nhttp-after-response set-header X-After 1\n\
          http-request redirect location /new if { path /old }\nuse_backend api if { path_beg /api }\ndefault_backend shop\n",
     );
+    // What stands above the line that counts is not counted, and never refused.
+    let early = |server: &Server| (0..5).for_each(|_| has(&ask(server, "/early", ""), &["HTTP/1.1 302 "]));
+    early(&server);
     has(&ask(&server, "/", "").to_ascii_lowercase(), &["http/1.1 200 ", "\r\nx-after: 1\r\n"]);
     has(&ask(&server, "/old", "").to_ascii_lowercase(), &["http/1.1 302 ", "\r\nx-after: 1\r\n"]);
     has(&ask(&server, "/api/1", ""), &["HTTP/1.1 200 "]);
@@ -1324,6 +1389,7 @@ fn a_file_of_haproxy_limits_its_visitors() {
     for path in ["/", "/api/1", "/old"] {
         has(&ask(&server, path, ""), &["HTTP/1.1 429 "]);
     }
+    early(&server);
     drop(server);
     let server = start(
         "http-after-response add-header X-After 1\nhttp-request redirect location /new if { path /old }\n\
@@ -1377,6 +1443,89 @@ fn a_file_of_haproxy_decides_in_its_order() {
     has(&of_shop, &["http/1.1 200 ", "\r\nx-shop: 1\r\n", "\r\nx-front: 1\r\n"]);
     has(&head("/old/a"), &["http/1.1 302 ", "\r\nx-front: 1\r\n"]);
     assert!(!of_api.contains("x-shop") && !of_api.contains("x-front: 0") && !of_shop.contains("x-api") && !of_shop.contains("x-asked"));
+}
+
+#[test]
+fn names_of_haproxy_open_only_what_they_opened_there() {
+    let shop = Application::start();
+    let start = |front: &str, back: &str| {
+        let held = TcpListener::bind("127.0.0.7:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let lines = format!(
+            "defaults\nmode http\nuserlist team\ngroup boss users alice\nuser alice password {hash}\n\
+             user bob insecure-password \"open sesame\"\nfrontend web\nbind 127.0.0.6:{port}\n{front}default_backend shop\n\
+             backend shop\n{back}server a {to}\nbackend closed\nhttp-request auth unless {{ http_auth(team) }}\nserver a {to}\n\
+             backend api\nhttp-request replace-path /admin/api/(.*) /\\1\nserver a {to}\n",
+            hash = "$6$h2cSalt9$uQqqzyuU92AmSuUt5HHAHabHyK2mje/IxG9hTwaYVJRhdD3YhL2sAAlbPY6M00fsCu592BHvLx7FHnwYxpSxH.",
+            to = shop.address
+        );
+        (Server::with(&lines, &[]), held)
+    };
+    // alice:geheim, alice:wrong and "bob:open sesame"
+    let [alice, wrong, bob] =
+        ["YWxpY2U6Z2VoZWlt", "YWxpY2U6d3Jvbmc=", "Ym9iOm9wZW4gc2VzYW1l"].map(|text| format!("Authorization: Basic {text}\r\n"));
+    let is = |server: &Server, path: &str, headers: &str, status: &str| {
+        let said = ask(server, path, headers);
+        assert!(said.starts_with(&format!("HTTP/1.1 {status} ")), "{path} {headers}{status}: {said}");
+        said.to_ascii_lowercase()
+    };
+
+    // For some paths, and only for one group. The path counts that the visitor sent.
+    let (server, _held) = start(
+        "acl known http_auth_group(team) boss\nhttp-request redirect location /new if { path_beg /admin/old }\n\
+         http-request auth realm Office if { path_beg /admin } !known\nhttp-request deny if { path_beg /hidden }\n\
+         http-request redirect location /new if { path_beg /admin/late }\n\
+         http-request replace-path ^/open/(.*)$ /admin/\\1 if { path_beg /open/ }\n",
+        "",
+    );
+    has(&is(&server, "/admin/a", "", "401"), &["\r\nwww-authenticate: basic realm=\"office\""]);
+    is(&server, "/admin/a", &wrong, "401");
+    is(&server, "/admin/a", &bob, "401");
+    is(&server, "/admin/a", &alice, "200");
+    is(&server, "/admin/old", "", "302");
+    is(&server, "/admin/late", "", "401");
+    is(&server, "/admin/late", &alice, "302");
+    is(&server, "/hidden", "", "403");
+    is(&server, "/other", "", "200");
+    is(&server, "/open/b", "", "200");
+    assert!(shop.saw("GET /admin/b "));
+
+    // A backend asks only for its own requests, also if it is the usual one.
+    let front = "use_backend closed if { path_beg /closed }\nuse_backend api if { path_beg /admin/api/ }\n";
+    let (server, _held) = start(front, "");
+    has(&is(&server, "/closed/a", "", "401"), &["realm=\"closed\""]);
+    is(&server, "/closed/a", &bob, "200");
+    is(&server, "/other", "", "200");
+    is(&server, "/admin/api/a", "", "200");
+    let front = format!("http-request redirect location /new if {{ path_beg /old }}\n{front}");
+    let (server, _held) = start(&front, "http-request auth unless { http_auth_group(team) boss }\n");
+    is(&server, "/old", "", "302");
+    is(&server, "/other", "", "401");
+    is(&server, "/other", &bob, "401");
+    is(&server, "/other", &alice, "200");
+    is(&server, "/closed/a", &bob, "200");
+    is(&server, "/admin/api/a", "", "200");
+
+    // For all requests, and a backend that takes parts of the path away.
+    let front = format!(
+        "http-request redirect location /new if {{ path_beg /old }}\nhttp-request auth unless {{ http_auth(team) }}\n\
+                 http-request redirect location /new if {{ path_beg /late }}\n{front}"
+    );
+    let (server, _held) = start(&front.replace("use_backend closed if { path_beg /closed }\n", ""), "");
+    is(&server, "/old", "", "302");
+    is(&server, "/late", "", "401");
+    is(&server, "/late", &wrong, "401");
+    is(&server, "/late", &alice, "302");
+    is(&server, "/", "", "401");
+    is(&server, "/admin/api/a", "", "401");
+    is(&server, "/admin/api/b", &alice, "200");
+    assert!(shop.saw("GET /b "));
+    let front = "http-request auth if { path_beg /admin } !{ http_auth(team) }\nuse_backend api if { path_beg /admin/api/ }\n";
+    let (server, _held) = start(front, "");
+    is(&server, "/admin/api/a", "", "401");
+    is(&server, "/admin/api/c", &alice, "200");
+    assert!(shop.saw("GET /c "));
+    is(&server, "/a", "", "200");
 }
 
 #[test]
@@ -1496,6 +1645,14 @@ fn a_service_of_caddy_says_who_comes_in() {
         handle /in/* {
             respond \"sign in here\"
         }
+        @old query old=1
+        handle /move/* {
+            forward_auth GATE {
+                uri /verify?for=move
+            }
+            respond @old \"old home\"
+            respond \"moved in\"
+        }
         handle {
             forward_auth GATE {
                 uri /verify?for=house
@@ -1531,6 +1688,16 @@ fn a_service_of_caddy_says_who_comes_in() {
     assert!(nobody.starts_with("http/1.1 302 ") && nobody.contains("/in/?to=/head?a=1\r\n"), "{nobody}");
     for target in ["/in/", "/in/x"] {
         assert!(ask(target, "").ends_with("sign in here"), "{target}");
+    }
+    // An answer in a condition waits for the service as well.
+    for (target, key, status, end) in [
+        ("/move/a?old=1", "", 401, ""),
+        ("/move/a", "", 401, ""),
+        ("/move/a?old=1", "alice", 200, "old home"),
+        ("/move/a", "alice", 200, "moved in"),
+    ] {
+        let answer = ask(target, &format!("X-Key: {key}\r\n"));
+        assert!(answer.starts_with(&format!("http/1.1 {status} ")) && answer.ends_with(end), "{target} {key}: {answer}");
     }
     let seen = gate.seen.lock().unwrap().join("\n").to_ascii_lowercase();
     assert!(seen.contains("get /verify?for=house http/1.1") && seen.contains("x-forwarded-uri: /head?a=1"), "{seen}");

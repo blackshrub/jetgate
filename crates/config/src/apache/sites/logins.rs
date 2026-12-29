@@ -1,5 +1,9 @@
 //! Names and passwords: `AuthType` with its lines, and who may log in.
-use super::{At, Line, Sites, last, make, sections::Who, word};
+use super::{
+    At, Line, Sites, last, make,
+    sections::{Ask, Who},
+    word,
+};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
@@ -18,7 +22,7 @@ pub(super) const UNMIXED: &str =
 pub(super) type How<'a> = BTreeMap<&'a str, &'a Line>;
 
 #[derive(Clone, PartialEq)]
-enum Name {
+pub(super) enum Name {
     User(String),
     /// With the place of its line, because the file with the groups may be named in another section.
     Group(String, At),
@@ -28,9 +32,11 @@ enum Name {
 #[derive(Clone, PartialEq)]
 pub(super) struct Login {
     /// The only ones who get in. Without a list it is everybody in the file.
-    names: Option<Vec<Name>>,
+    pub(super) names: Option<Vec<Name>>,
     /// The right address is enough as well.
     is_instead: bool,
+    /// The methods that need it, if there are others.
+    pub(super) methods: Option<Ask>,
     at: At,
 }
 
@@ -38,16 +44,19 @@ impl Login {
     /// `Require valid-user`, `Require user a b` or `Require group g`.
     pub(super) fn new(at: At, what: &str, names: &[&str]) -> Self {
         let name = |name: &&str| if what == "user" { Name::User((*name).to_owned()) } else { Name::Group((*name).to_owned(), at) };
-        Self { names: (what != "valid-user").then(|| names.iter().map(name).collect()), is_instead: false, at }
+        Self { names: (what != "valid-user").then(|| names.iter().map(name).collect()), is_instead: false, methods: None, at }
     }
 
     fn or(self, other: Self) -> Self {
         let names = self.names.zip(other.names).map(|(one, two)| [one, two].concat());
-        Self { names, is_instead: false, at: self.at }
+        Self { names, is_instead: false, methods: None, at: self.at }
     }
 
     /// Two lists have to be the same: who is in a group is only known later.
     fn and(self, other: Self) -> Option<Self> {
+        if self.methods != other.methods {
+            return None;
+        }
         match (&self.names, &other.names) {
             (None, _) => Some(other),
             (_, None) => Some(self),
@@ -84,6 +93,13 @@ impl Who {
 
     /// Those that one of the two lets in, where somebody may log in.
     pub(super) fn or_login(self, other: Self) -> Self {
+        let everybody = Self::default();
+        if self == everybody || other == everybody {
+            return everybody;
+        }
+        if [&self, &other].into_iter().filter_map(|who| who.login.as_ref()).any(|login| login.methods.is_some()) {
+            return Self::mixed();
+        }
         let (Some((one, login)), Some((two, other))) = (self.split(), other.split()) else { return Self::mixed() };
         let who = one.or(two);
         let login = match (login, other) {

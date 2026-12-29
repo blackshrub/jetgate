@@ -713,18 +713,6 @@ fn rules_that_would_leave_a_folder_open_are_refused() {
              Write it outside of all sections, where the address counts as it was typed: SetEnvIf Request_URI %2e bad\n",
         ),
         (
-            "<Directory /var/www/x>\n<Limit POST>\nRequire all denied\n</Limit>\n</Directory>",
-            ":6:2: this version cannot translate \"<Limit POST>\" yet\n  \
-             6 | <Limit POST>\n    |  ^^^^^\n  \
-             It can decide who may see what, so nothing goes on without it. jetgate has a line for that: if {method} is POST { deny all }. Write the sites in our own language for now. See all words with: jetgate words\n",
-        ),
-        (
-            "<Directory /var/www/x>\n<LimitExcept GET>\nRequire all denied\n</LimitExcept>\n</Directory>",
-            ":6:2: this version cannot translate \"<LimitExcept GET>\" yet\n  \
-             6 | <LimitExcept GET>\n    |  ^^^^^^^^^^^\n  \
-             It can decide who may see what, so nothing goes on without it. jetgate has a line for that: except GET { deny all }. Write the sites in our own language for now. See all words with: jetgate words\n",
-        ),
-        (
             "SetEnv bad 1\n<Location /x>\n<RequireAll>\nRequire all granted\nRequire not env bad\n</RequireAll>\n</Location>",
             ":9:1: \"Require not env bad\" should keep somebody out, but Apache fills in SetEnv only after it has decided who gets in, so it keeps out nobody\n  \
              9 | Require not env bad\n    | ^^^^^^^\n  \
@@ -2545,4 +2533,86 @@ fn applications_with_http2_are_asked_over_it() {
     }
     let socket = said("http2-socket", &one_site("ProxyPass / unix:/run/app.sock|h2c://localhost/\n")).0;
     assert!(socket.contains("app h2c://unix:/run/app.sock\n"), "{socket}");
+}
+
+#[test]
+fn rules_for_some_methods_become_conditions() {
+    let (granted, denied) = ("Require all granted", "Require all denied");
+    let write = "if {method} is not GET HEAD POST {; deny all; }";
+    let allow = "<Limit GET POST>\nOrder allow,deny\nAllow from all\n</Limit>\n";
+    let deny = "<LimitExcept GET POST>\nOrder deny,allow\nDeny from all\n</LimitExcept>\n";
+    let idle = "<LimitExcept GET POST> keeps nobody out, because a line beside it lets in everybody, and one line \"Require\" is \
+                enough. To keep them out, delete that line, or write: AllowMethods GET POST";
+    let mut wrong = String::new();
+    for (number, (lines, expected, note)) in [
+        (allow.to_owned(), "", None),
+        (deny.to_owned(), write, None),
+        (format!("{allow}{deny}"), write, None),
+        (format!("<LimitExcept GET POST>\n{denied}\n</LimitExcept>"), write, None),
+        (format!("{granted}\n<LimitExcept GET POST>\n{denied}\n</LimitExcept>"), "", Some(idle)),
+        (format!("<Limit POST>\n{denied}\n</Limit>"), "if {method} is POST {; deny all; }", None),
+        (
+            format!("<LimitExcept GET>\n{denied}\n</LimitExcept>\n<Limit GET>\n{granted}\n</Limit>"),
+            "if {method} is not GET HEAD {; deny all; }",
+            None,
+        ),
+        (
+            "<LimitExcept HEAD>\nRequire ip 10.0.0.0/8\n</LimitExcept>".to_owned(),
+            "if {method} is not GET HEAD {; if not {listed} {; deny all; }; }",
+            None,
+        ),
+        ("<Limit GET POST>\nRequire valid-user\n</Limit>".to_owned(), "if {method} is GET HEAD POST {; LOGIN; }", None),
+        ("<LimitExcept GET>\nRequire valid-user\n</LimitExcept>".to_owned(), "if {method} is not GET HEAD {; LOGIN; }", None),
+        (format!("Require valid-user\n<Limit GET>\n{granted}\n</Limit>"), "if {method} is not GET HEAD {; LOGIN; }", None),
+        (format!("Require valid-user\n{deny}"), "LOGIN; if {method} is not GET HEAD POST {; deny all; }", None),
+        ("AllowMethods GET\nAllowMethods POST".to_owned(), "if {method} is not GET HEAD POST {; respond 405; }", None),
+        ("AllowMethods GET\nAllowMethods reset".to_owned(), "", None),
+        ("SSLRequireSSL".to_owned(), "if {scheme} is http {; deny all; }", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("methods-{number}");
+        let text = rooted(&name, &format!("<Directory /var/www/staff>\n{STAFF}\n{lines}\n</Directory>"));
+        let (text, mut notes) = said_with(&name, &[("httpd.conf", &text), USERS]);
+        notes.retain(|note| !note.contains("asks nobody for a password by itself") && !note.contains("nobody is asked for a password"));
+        let inner = text.split_once("/staff/* {\n").map_or("", |(_, rest)| rest.split("\n    }\n").next().unwrap());
+        let inner = inner.lines().map(str::trim).filter(|line| !line.is_empty()).collect::<Vec<_>>().join("; ");
+        if inner != expected.replace("LOGIN", "login /etc/apache2/users \"Staff only\"") || notes != Vec::from_iter(note.map(str::to_owned))
+        {
+            wrong += &format!("{lines}\n=> {inner}\n{notes:?}\n{}\n\n", if number < 2 { &text } else { "" });
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
+}
+
+/// Whom Apache keeps out never gets in: what cannot be said is a mistake.
+#[test]
+fn rules_for_some_methods_that_cannot_be_said_are_mistakes() {
+    let limit = "<LimitExcept GET>\nRequire all denied\n</LimitExcept>";
+    let login = "<LimitExcept GET>\nRequire valid-user\n</LimitExcept>";
+    let mut wrong = String::new();
+    for (number, (lines, inner, expected)) in [
+        ("<Limit get>\nRequire all denied\n</Limit>", "", "needs the names of methods in capital letters"),
+        ("<Limit GET>\nOptions None\n</Limit>", "", "only reads Require, Order, Allow and Deny there"),
+        ("<Limit GET>\nRequire valid-user\n</Limit>\n<Limit POST>\nRequire user alice\n</Limit>", "", "asks for another login"),
+        (limit, "Require all granted", "lets in whom the rules around it keep out by the method"),
+        (login, "Require all granted", "changes a login that the rules around it ask for with some methods only"),
+        (login, "Require user alice", "changes a login that the rules around it ask for with some methods only"),
+        ("AllowMethods GET", "AllowMethods GET POST", "allows methods that the section around it does not allow"),
+        ("AllowMethods GET", "AllowMethods reset", "allows methods that the section around it does not allow"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("no-methods-{number}");
+        let lines =
+            format!("<Directory /var/www/staff>\n{STAFF}\n{lines}\n</Directory>\n<Directory /var/www/staff/in>\n{inner}\n</Directory>");
+        let (folder, checked) = folder(&name, &[("httpd.conf", &rooted(&name, &lines)), USERS]);
+        let report = checked.report(&folder, true);
+        if checked.is_fine() || !report.contains(expected) {
+            wrong += &format!("{lines}\n=> {report}\n\n");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong}");
 }

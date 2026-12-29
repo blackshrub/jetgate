@@ -1,9 +1,10 @@
 //! What a frontend of HAProxy answers by itself. HAProxy asks for it before it chooses a backend, in this order:
 //! "monitor-uri", all lines "http-request", all lines "redirect".
 use super::{
-    conditions::{Reader, Test, UNREACHED, ours, parted, under},
+    conditions::{Reader, Test, UNREACHED, open, ours, parted, under},
     is_in,
     lists::LINES,
+    logins::{ONCE, TWICE, is_login},
     paths::{FIRST, asks_for_path, is_move},
     sites::Sites,
 };
@@ -76,7 +77,7 @@ impl Sites<'_> {
     }
 }
 
-impl Reader<'_, '_> {
+impl<'a> Reader<'_, 'a> {
     /// The answers of a frontend in the order of HAProxy. One without a condition ends them.
     pub fn answers(&mut self) -> Vec<Answer> {
         let part = self.part;
@@ -87,7 +88,26 @@ impl Reader<'_, '_> {
                 self.sites.note(line.at(), UNREACHED, &text(line));
                 continue;
             }
+            if is_login(line) {
+                let login = self.login(line);
+                if self.login.is_some() {
+                    // What stands above it goes to everybody.
+                    self.settle(&mut out);
+                    open(&mut self.sets, ["login", "off"]);
+                }
+                out.extend(login);
+                continue;
+            }
             if self.is_counted(line) {
+                // What stands above the first one is not counted.
+                self.settle(&mut out);
+                if self.tracked.len() == 1 && self.limits.is_empty() {
+                    open(&mut self.sets, ["limit", "none"]);
+                }
+                if !self.logins.is_empty() {
+                    let text = "jetgate counts requests before it asks for the password";
+                    self.wrong::<()>(line.at(), text, "Write this line above \"http-request auth\".");
+                }
                 continue;
             }
             let start = if line.name() == "redirect" { 0 } else { 1 };
@@ -123,6 +143,32 @@ impl Reader<'_, '_> {
             self.settle(&mut out);
         }
         out
+    }
+
+    /// Reads a line that asks for a password. A login for all requests stands beside the answers, any other one among them.
+    fn login(&mut self, line: &'a Line) -> Option<Answer> {
+        let (login, condition) = self.sites.login(self.part, line)?;
+        let Some(tests) = self.when(&condition, "auth")? else {
+            self.sites.note(line.at(), UNREACHED, &text(line));
+            return None;
+        };
+        if self.is_moved && tests.iter().any(Test::is_on_path) {
+            return self.moved(line.at(), FIRST);
+        }
+        if !self.is_apart(&tests) {
+            return self.wrong(line.at(), TWICE, ONCE);
+        }
+        self.logins.push(tests.clone());
+        if tests.is_empty() {
+            self.login = Some(login);
+            return None;
+        }
+        Some(Answer { tests, line: login })
+    }
+
+    /// Is it certain that no request with this condition has to say a password first?
+    fn is_apart(&self, tests: &[Test]) -> bool {
+        self.logins.iter().all(|login| !self.is_moved && Test::are_apart(login, tests))
     }
 
     /// Puts these answers among the steps that change the path, each where the path is the one that it asks for. The first one

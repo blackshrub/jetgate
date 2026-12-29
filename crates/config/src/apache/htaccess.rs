@@ -28,7 +28,7 @@ const KINDS: [(&str, &str); 5] = [
     (
         "AuthConfig",
         " authtype authname authuserfile authgroupfile authbasicprovider authbasicauthoritative authbasicfake authmerging cgipassauth \
-         require requireall requireany requirenone satisfy sslrequire ",
+         require requireall requireany requirenone satisfy sslrequire sslrequiressl ",
     ),
     ("Limit", " order allow deny "),
     ("Options", " options xbithack ssloptions php_value php_flag "),

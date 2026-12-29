@@ -11,6 +11,7 @@ mod folders;
 mod groups;
 mod headers;
 mod https;
+mod limits;
 mod logins;
 mod logs;
 mod marks;
@@ -27,18 +28,7 @@ use marks::Asker;
 /// What this version cannot translate yet, and what each group decides.
 /// Whoever translates one of these names takes it out of here.
 const LATER: &[(&str, &[&str])] = &[
-    (
-        "It can decide who may see what, so nothing goes on without it. jetgate has a line for that: if {method} is POST { deny all }",
-        &["Limit"],
-    ),
-    (
-        "It can decide who may see what, so nothing goes on without it. jetgate has a line for that: except GET { deny all }",
-        &["LimitExcept"],
-    ),
-    (
-        "It can decide who may see what, so nothing goes on without it",
-        &["If", "ElseIf", "Else", "AllowMethods", "SSLRequireSSL", "SSLRequire", "SSLOptions"],
-    ),
+    ("It can decide who may see what, so nothing goes on without it", &["If", "ElseIf", "Else", "SSLRequire", "SSLOptions"]),
     (
         "It decides who answers, so nothing goes on without it",
         &[
@@ -81,7 +71,7 @@ pub(super) const DONE: &str = " rewriteengine rewritebase rewritecond rewriterul
     directory directorymatch files filesmatch location locationmatch require requireall requireany requirenone \
     order allow deny allowoverride allowoverridelist options \
     addoutputfilterbytype addoutputfilter setoutputfilter setenv setenvif setenvifnocase browsermatch browsermatchnocase \
-    unsetenv passenv satisfy authtype authname authuserfile authgroupfile authbasicprovider \
+    limit limitexcept allowmethods sslrequiressl unsetenv passenv satisfy authtype authname authuserfile authgroupfile authbasicprovider \
     proxypass proxypassreverse proxypassreversecookiedomain proxypassreversecookiepath proxypreservehost \
     proxyrequests proxysourceaddress proxytimeout proxyerroroverride proxyvia proxyaddheaders sslproxyengine sslproxyverify \
     sslproxycacertificatefile sslproxycacertificatepath sslproxymachinecertificatefile sslproxycheckpeername \
@@ -407,7 +397,7 @@ impl<'a> Sites<'a> {
     /// Says why a line stays out: it has no meaning here, it comes later, or nobody knows it.
     fn other(&mut self, line: &'a Line) {
         let name = line.name();
-        if is_in(logins::NAMES, name) || name == "satisfy" {
+        if is_in(logins::NAMES, name) || matches!(name, "satisfy" | "limit" | "limitexcept" | "allowmethods" | "sslrequiressl") {
             let text = format!("\"{}\" stands outside of a section, where Apache does not know it", self.shown(line));
             return self.wrong(line.at(), text, "Write it into the <Directory> or <Location> that it is about");
         }

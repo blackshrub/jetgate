@@ -4,7 +4,7 @@
 //! addresses, and the blocks for file names stand in each of them: no file gets past a rule because another block won.
 use super::folders::{Folders, Reach};
 use super::{
-    Line, Sites, Word, is_in,
+    Line, Sites, Word, is_in, limits,
     logins::{self, How, Login},
     make,
     marks::{Asker, When, goes_by, is_set},
@@ -26,11 +26,25 @@ const SETTINGS: &str = " header requestheader expiresactive expiresdefault expir
 
 /// What a rule asks about a visitor. The flag turns it around.
 #[derive(Clone, PartialEq)]
-enum Ask {
+pub(super) enum Ask {
     /// Whether one of our values is there.
     Value(String, bool),
     /// Whether the address is one of these.
     Address(Vec<String>, bool),
+    /// Whether one of our values, such as the method, is one of these.
+    Is(String, Vec<String>, bool),
+}
+
+impl Ask {
+    /// Whether this is so each time when all of `asks` is so.
+    fn follows(&self, asks: &[Self]) -> bool {
+        let has_all = |some: &[String], all: &[String]| some.iter().all(|one| all.contains(one));
+        asks.iter().any(|ask| match (ask, self) {
+            (Self::Is(one, few, false), Self::Is(two, many, false)) => one == two && has_all(few, many),
+            (Self::Is(one, many, true), Self::Is(two, few, true)) => one == two && has_all(few, many),
+            _ => ask == self,
+        })
+    }
 }
 
 /// Who gets in: nobody of `not`, if there is a list only those of `only`, and nobody for whom all of one list in `out` is so.
@@ -60,7 +74,7 @@ impl Who {
     }
 
     /// Everything that keeps somebody out, each time a list of what has to be so together.
-    fn reasons(self) -> Vec<Vec<Ask>> {
+    pub(super) fn reasons(self) -> Vec<Vec<Ask>> {
         let mut out = self.out;
         out.extend((!self.not.is_empty()).then(|| vec![Ask::Address(self.not, false)]));
         out.extend(self.only.map(|only| vec![Ask::Address(only, true)]));
@@ -68,7 +82,7 @@ impl Who {
     }
 
     /// The way back. A list that only asks for an address is a line `deny` or `allow`.
-    fn of(reasons: Vec<Vec<Ask>>) -> Self {
+    pub(super) fn of(reasons: Vec<Vec<Ask>>) -> Self {
         let mut who = Self::default();
         for reason in reasons {
             match &reason[..] {
@@ -121,6 +135,7 @@ impl Who {
         let turn = |ask| match ask {
             Ask::Value(value, is_not) => vec![Ask::Value(value, !is_not)],
             Ask::Address(nets, is_not) => vec![Ask::Address(nets, !is_not)],
+            Ask::Is(value, all, is_not) => vec![Ask::Is(value, all, !is_not)],
         };
         let one = |reason: Vec<Ask>| Self::of(reason.into_iter().map(turn).collect());
         self.reasons().into_iter().map(one).fold(Self::nobody(), Self::or)
@@ -203,6 +218,10 @@ pub(super) struct Section<'a> {
     any: bool,
     /// How somebody logs in.
     how: Vec<&'a Line>,
+    /// `AllowMethods`. An empty list allows all.
+    methods: Option<Vec<String>>,
+    /// `SSLRequireSSL`, which no inner section can lift.
+    needs_tls: bool,
     list: Option<bool>,
     /// Whether pages may have parts, and whether these pages have them. Both have to be so.
     may_fill: Option<bool>,
@@ -218,6 +237,8 @@ struct State<'a> {
     old: Option<Who>,
     any: bool,
     how: How<'a>,
+    methods: Vec<String>,
+    needs_tls: bool,
     list: bool,
     may_fill: bool,
     fills: bool,
@@ -234,6 +255,8 @@ impl<'a> State<'a> {
         self.any = if section.old.is_some() { section.any } else { self.any };
         self.how.extend(section.how.iter().map(|&line| (line.name(), line)));
         self.old = section.old.clone().or(self.old.take());
+        self.methods = section.methods.clone().unwrap_or(std::mem::take(&mut self.methods));
+        self.needs_tls |= section.needs_tls;
         self.list = section.list.unwrap_or(self.list);
         self.may_fill = section.may_fill.unwrap_or(self.may_fill);
         self.fills = section.fills.unwrap_or(self.fills);
@@ -242,7 +265,12 @@ impl<'a> State<'a> {
     }
 
     fn who(&self) -> Who {
-        match (self.new.clone(), self.old.clone()) {
+        let mut old = self.old.clone();
+        if self.needs_tls {
+            let plain = Ask::Is("{scheme}".to_owned(), vec!["http".to_owned()], false);
+            old = Some(old.unwrap_or_default().and(Who { out: vec![vec![plain]], ..Who::default() }));
+        }
+        match (self.new.clone(), old) {
             (Some(new), Some(old)) if self.any => old.or(new),
             (new, old) => new.unwrap_or_default().and(old.unwrap_or_default()),
         }
@@ -663,7 +691,7 @@ impl<'a> Sites<'a> {
             let inner = line.block.as_deref().unwrap_or_default();
             let around: Vec<_> = around.iter().copied().chain([line]).collect();
             let asker = Asker { what: "who gets in", site, around: &around, is_early: true };
-            let mut new = None;
+            let mut new = Vec::new();
             let mut old = Vec::new();
             // A line in a section for names says who runs the scripts of the folder around it.
             let wide = match within {
@@ -678,9 +706,36 @@ impl<'a> Sites<'a> {
                 match line.name() {
                     "require" | "requireall" | "requireany" | "requirenone" => {
                         let Some(one) = self.require(line, false, false, asker) else { continue };
-                        new = Some(self.one_more(line, new.take().unwrap_or_else(Who::nobody), one));
+                        new.push((None, line, one));
                     }
-                    "order" | "allow" | "deny" | "satisfy" => old.push(line),
+                    "order" | "allow" | "deny" | "satisfy" => old.push((None, line, ())),
+                    "limit" | "limitexcept" => {
+                        let Some(limit) = self.limit(line) else { continue };
+                        for line in line.block.iter().flatten() {
+                            match line.name() {
+                                "require" | "requireall" | "requireany" | "requirenone" => {
+                                    let Some(one) = self.require(line, false, false, asker) else { continue };
+                                    new.push((Some(limit.clone()), line, one));
+                                }
+                                "order" | "allow" | "deny" => old.push((Some(limit.clone()), line, ())),
+                                // These count for all methods, also in here.
+                                name if is_in(logins::NAMES, name) => section.how.push(line),
+                                htaccess::REFUSED => {
+                                    let (text, fix) = htaccess::refusal(&self.spelled(line.at()).to_ascii_lowercase());
+                                    self.once(line.at(), format!("\"{}\" {text}", self.shown(line).trim_end()), Some(&fix));
+                                }
+                                _ => {
+                                    let text = format!(
+                                        "\"{}\" stands in a <Limit>, and this version only reads Require, Order, Allow and Deny there",
+                                        self.shown(line).trim_end()
+                                    );
+                                    self.once(line.at(), text, Some("Write it next to the <Limit>, where it counts for all methods"));
+                                }
+                            }
+                        }
+                    }
+                    "allowmethods" => self.allow_methods(line, &mut section.methods),
+                    "sslrequiressl" => section.needs_tls = true,
                     name if is_in(logins::NAMES, name) => section.how.push(line),
                     "options" => {
                         let [list, may_fill] = self.options(line);
@@ -716,17 +771,38 @@ impl<'a> Sites<'a> {
                     _ => self.other(line),
                 }
             }
-            section.new = new;
+            if !new.is_empty() {
+                let mut all = Vec::new();
+                for method in limits::methods(&new) {
+                    let who = limits::of(&new, method.as_deref()).fold(None, |who: Option<Who>, (_, line, one)| {
+                        Some(self.one_more(line, who.unwrap_or_else(Who::nobody), one.clone()))
+                    });
+                    // Apache asks nobody whose method stands in no rule of the section.
+                    all.push((method, who.unwrap_or_default()));
+                }
+                section.new = Some(self.with_methods(line, all));
+                self.limits_without_use(&new);
+            }
             if !old.is_empty() {
-                section.old = self.order(&old, asker);
+                let whos: Option<Vec<_>> = limits::methods(&old)
+                    .into_iter()
+                    .map(|method| {
+                        let lines: Vec<_> = limits::of(&old, method.as_deref()).map(|(_, line, ())| *line).collect();
+                        Some((method, self.order(&lines, asker)?))
+                    })
+                    .collect();
+                section.old = whos.map(|all| self.with_methods(line, all));
+                let old: Vec<_> = old.iter().map(|(_, line, ())| *line).collect();
                 section.any = old.iter().rfind(|line| line.name() == "satisfy").is_some_and(|line| logins::is(line, "any"));
                 if section.any && old.iter().all(|line| line.name() == "satisfy") {
                     let text = "\"Satisfy Any\" lets in everybody, because no line like \"Deny from all\" goes with it".to_owned();
                     self.once(old[0].at(), text, Some("Write \"Allow from all\" beside it if that is right, or take it out"));
                 }
             }
+            let limited = inner.iter().filter(|line| line.name().starts_with("limit")).flat_map(|line| line.block.iter().flatten());
+            let asks = inner.iter().chain(limited).any(|line| line.name().starts_with("require"));
             let kind = section.how.iter().rfind(|line| line.name() == "authtype" && !logins::is(line, "none"));
-            if let Some(kind) = kind.filter(|_| !inner.iter().any(|line| line.name().starts_with("require"))) {
+            if let Some(kind) = kind.filter(|_| !asks) {
                 let text =
                     format!("\"{}\" asks nobody for a password by itself. Only a line like \"Require valid-user\" does", self.shown(kind));
                 self.once(kind.at(), text, None);
@@ -821,6 +897,18 @@ impl<'a> Sites<'a> {
             }
         }
         true
+    }
+
+    /// Who gets in with each method, as one rule.
+    fn with_methods(&mut self, line: &Line, all: Vec<(Option<String>, Who)>) -> Who {
+        let who = Who::by_method(all);
+        if !who.is_mixed {
+            return who;
+        }
+        let text = format!("<{}> asks for another login, or for a login or an address, depending on the method", self.shown(line));
+        let fix = "Ask for the same login in each <Limit>, or write one rule for all methods";
+        self.once(line.at(), text, Some(fix));
+        Who::nobody()
     }
 
     fn unclear(&mut self, line: &Line) {
@@ -1101,31 +1189,53 @@ impl<'a> Sites<'a> {
             let line = state.rule.unwrap_or(from);
             self.once(line.at(), format!("<{}> {}", self.shown(line), logins::MIXED), Some(logins::UNMIXED));
         }
-        if has_rule || (&who.not, &who.only, who.is_either()) != (&around.not, &around.only, around.is_either()) {
+        self.allowed(state, outer, from, &mut out);
+        let has_lines = has_rule || (&who.not, &who.only, who.is_either()) != (&around.not, &around.only, around.is_either());
+        if has_lines {
             out.extend(who.lines(from));
         }
+        let place = &from.words[0];
         let mut login = |state: &State<'a>, who: &Who| who.login.as_ref().map(|login| self.login(login, &state.how, from));
         let (login, above) = (login(state, &who), login(outer, &around));
         let shown = |line: Option<&Line>| line.map(|line| text(std::slice::from_ref(line)));
-        if shown(login.as_ref()) != shown(above.as_ref()) {
-            out.push(login.unwrap_or_else(|| make(from, "login", vec![word(&from.words[0], "off")])));
+        let is_same = shown(login.as_ref()) == shown(above.as_ref());
+        let when = |who: &Who| who.login.as_ref().and_then(|login| login.methods.clone());
+        let (here, there) = (when(&who), when(&around));
+        if there.is_some() && !(is_same && (here.is_none() || here == there)) && !who.is_nobody() {
+            let line = state.rule.unwrap_or(from);
+            let text = format!("<{}> changes a login that the rules around it ask for with some methods only", self.shown(line));
+            self.once(line.at(), text, Some("Write the same rule here, or ask for the login with all methods"));
+        } else if (!is_same || here != there) && !(there.is_some() && who.is_nobody()) {
+            if login.is_none() || here.is_some() && above.is_some() {
+                out.push(make(from, "login", vec![word(place, "off")]));
+            }
+            out.extend(login.map(|login| match &here {
+                Some(ask) => self.only_if(ask, login, from),
+                None => login,
+            }));
         }
         if who.is_either() != around.is_either() {
             out.push(make(from, "need", vec![word(&from.words[0], if who.is_either() { "any" } else { "all" })]));
         }
-        for reason in who.out.iter().filter(|reason| !around.out.contains(reason)) {
+        // A line `allow` or `deny` of this block takes the place of a `deny` in an `if` of the block around it.
+        let is_lost = |reason: &[Ask]| has_lines && reason.iter().any(|ask| matches!(ask, Ask::Is(..)));
+        for reason in who.out.iter().filter(|reason| !around.out.contains(reason) || is_lost(reason)) {
             out.push(self.refusal(reason, from));
         }
         // An `if` of the block around this one counts here too, so whom it keeps out has to stay out.
         let (is_nobody, reasons) = (who.is_nobody(), if who.is_either() { Vec::new() } else { who.reasons() });
-        let stays = |one: &Vec<Ask>| reasons.iter().any(|reason| reason.iter().all(|ask| one.contains(ask)));
+        let stays = |one: &Vec<Ask>| reasons.iter().any(|reason| reason.iter().all(|ask| ask.follows(one)));
         if !is_nobody && !around.out.iter().all(stays) {
             let line = state.rule.unwrap_or(from);
-            let text = format!(
-                "<{}> lets in whom the rules around it keep out by a variable, and a block inside cannot do that",
-                self.shown(line)
-            );
-            let fix = "Take the rule out of this section, and let the variable go by the address, such as: SetEnvIf Request_URI ^/public/ !bad_bot";
+            let is_by_value = around.out.iter().flatten().any(|ask| matches!(ask, Ask::Is(..)));
+            let by = if is_by_value { "the method or the scheme of a request" } else { "a variable" };
+            let text =
+                format!("<{}> lets in whom the rules around it keep out by {by}, and a block inside cannot do that", self.shown(line));
+            let fix = if is_by_value {
+                "Write the same <Limit> here, or take it out of the section around this one"
+            } else {
+                "Take the rule out of this section, and let the variable go by the address, such as: SetEnvIf Request_URI ^/public/ !bad_bot"
+            };
             self.once(line.at(), text, Some(fix));
         }
         if state.list != outer.list {
@@ -1148,22 +1258,49 @@ impl<'a> Sites<'a> {
         out
     }
 
+    /// `AllowMethods`. A block inside can take methods away, and give none back.
+    fn allowed(&mut self, state: &State<'a>, outer: &State<'a>, from: &Line, out: &mut Vec<Line>) {
+        let (own, around) = (&state.methods, &outer.methods);
+        if !own.is_empty() && state.any {
+            let text = "\"AllowMethods\" stands with \"Satisfy Any\", where a login makes up for a method that is not allowed";
+            self.once(from.at(), text.to_owned(), Some("Take out \"Satisfy Any\", or write a <LimitExcept> instead"));
+        }
+        if own == around {
+            return;
+        }
+        if !around.is_empty() && (own.is_empty() || !own.iter().all(|name| around.contains(name))) {
+            let text = format!("<{}> allows methods that the section around it does not allow", self.shown(from));
+            self.once(from.at(), text, Some("Write \"AllowMethods\" only into the sections inside, one for each folder"));
+            return;
+        }
+        let line = make(from, "respond", vec![word(&from.words[0], "405")]);
+        out.push(self.only_if(&Ask::Is("{method}".to_owned(), own.clone(), true), line, from));
+    }
+
+    /// A line for those of whom this is so.
+    fn only_if(&mut self, ask: &Ask, line: Line, from: &Line) -> Line {
+        let place = &from.words[0];
+        let words: Vec<String> = match ask {
+            Ask::Value(value, is_not) => is_not.then(|| "not".to_owned()).into_iter().chain([value.clone()]).collect(),
+            Ask::Address(nets, is_not) => {
+                let one = |net: &String| Line { words: vec![word(place, net), word(place, "1")], ..Line::default() };
+                let listed = self.map("listed", 1, "{client} by address", nets.iter().map(one).collect(), "");
+                is_not.then(|| "not".to_owned()).into_iter().chain([listed]).collect()
+            }
+            Ask::Is(value, all, is_not) => {
+                let is = ["is"].into_iter().chain(is_not.then_some("not")).map(str::to_owned);
+                [value.clone()].into_iter().chain(is).chain(all.iter().cloned()).collect()
+            }
+        };
+        block([word(place, "if")].into_iter().chain(words.into_iter().map(|text| word(place, text))).collect(), vec![line])
+    }
+
     /// `if` around `if`: all of it has to be so.
     fn refusal(&mut self, reason: &[Ask], from: &Line) -> Line {
-        let place = &from.words[0];
-        let mut line = make(from, "respond", vec![word(place, "403")]);
-        for ask in reason.iter().rev() {
-            let (value, is_not) = match ask {
-                Ask::Value(value, is_not) => (value.clone(), *is_not),
-                Ask::Address(nets, is_not) => {
-                    let one = |net: &String| Line { words: vec![word(place, net), word(place, "1")], ..Line::default() };
-                    (self.map("listed", 1, "{client} by address", nets.iter().map(one).collect(), ""), *is_not)
-                }
-            };
-            let words = ["if"].into_iter().chain(is_not.then_some("not")).chain([&*value]);
-            line = block(words.map(|text| word(place, text)).collect(), vec![line]);
-        }
-        line
+        let by_value = reason.iter().any(|ask| matches!(ask, Ask::Is(..)));
+        let (name, about) = if by_value { ("deny", "all") } else { ("respond", "403") };
+        let line = make(from, name, vec![word(&from.words[0], about)]);
+        reason.iter().rev().fold(line, |line, ask| self.only_if(ask, line, from))
     }
 
     /// Says which sections no address leads to.
@@ -1184,6 +1321,8 @@ impl<'a> Section<'a> {
             old: None,
             any: false,
             how: Vec::new(),
+            methods: None,
+            needs_tls: false,
             list: None,
             may_fill: None,
             fills: None,

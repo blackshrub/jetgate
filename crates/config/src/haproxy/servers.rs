@@ -11,6 +11,7 @@ use crate::{
 };
 
 /// Words of a line "server" that have no value behind them.
+const KEPT: &str = "The server follows from the visitor's address here, and not from a table";
 const ALONE: &str = " agent-check allow-0rtt backup check check-reuse-pool check-send-proxy check-ssl check-via-socks4 disabled enabled \
                      force-sslv3 force-tlsv10 force-tlsv11 force-tlsv12 force-tlsv13 no-agent-check no-backup no-check no-check-reuse-pool \
                      no-check-send-proxy no-check-ssl no-send-proxy no-send-proxy-v2 no-send-proxy-v2-ssl no-send-proxy-v2-ssl-cn no-ssl \
@@ -68,6 +69,22 @@ struct Server<'a> {
     revoked: Option<&'a Word>,
     sni: Option<&'a Word>,
     host: Option<&'a Word>,
+}
+
+/// The line that keeps a visitor with the same server.
+pub(super) fn is_on_address(line: &Line) -> bool {
+    line.words.iter().map(|word| &*word.text).eq(["stick", "on", "src"])
+}
+
+/// Is this a table with one row for each address?
+pub(super) fn is_of_addresses(line: &Line) -> bool {
+    let is_type = |pair: &[Word]| pair[0].text == "type" && matches!(&*pair[1].text, "ip" | "ipv6");
+    line.name() == "stick-table" && line.words.windows(2).any(is_type)
+}
+
+/// Does a part with these lines keep each address with one server?
+pub(super) fn is_kept(own: &[Line]) -> bool {
+    own.iter().any(is_on_address) && own.iter().any(is_of_addresses)
 }
 
 fn said(lines: &[Line]) -> Vec<&str> {
@@ -231,6 +248,10 @@ impl<'a> Sites<'a> {
 
     /// Who gets the next request.
     fn pick(&mut self, part: &Part<'a>) -> Option<Line> {
+        if let Some(line) = part.own.iter().find(|line| is_on_address(line)).filter(|_| is_kept(part.own)) {
+            self.note(line.at(), KEPT, "stick on src");
+            return Some(make(line, "pick", ["by", "{client}"].map(|text| word(&line.words[0], text)).to_vec()));
+        }
         let line = part.last("balance")?;
         let how = line.words.get(1)?;
         let (name, inner) = how.text.split_once('(').map_or((&*how.text, ""), |(name, rest)| (name, rest.trim_end_matches(')')));
