@@ -232,18 +232,24 @@ def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, chec
     """Loads one server, whose answers have to be at least `size` bytes. Returns requests per second, the time 99% stayed within in ms, and the number of requests."""
     threads = min(len(cores), connections)
     command = ["taskset", "-c", ",".join(cores), "wrk", f"-t{threads}", f"-c{connections}", f"-d{seconds}s", "--timeout", "20s", "--latency", *more]
-    out = subprocess.run([*command, f"http://127.0.0.1:{port}{path}"], capture_output=True, text=True).stdout
-    if "Non-2xx" in out or "Socket errors" in out or "Requests/sec" not in out:
-        sys.exit(f"port {port} did not answer every request:\n{out}")
-    # A server that answers with something else is fast for nothing. wrk rounds the amount.
-    count, amount, unit = re.search(r"(\d+) requests in \S+, ([\d.]+)([KMG]?)B read", out).groups()
-    if checked and (not int(count) or f"Checked responses: {count}" not in out.splitlines()):
+    run = subprocess.run([*command, f"http://127.0.0.1:{port}{path}"], capture_output=True, text=True)
+    out = run.stdout
+    if run.returncode:
+        sys.exit(f"load test on port {port} failed with exit status {run.returncode}. Check the client output below.\n{out}{run.stderr}")
+    if "Non-2xx" in out or "Socket errors" in out:
+        sys.exit(f"port {port} did not answer every request. Check the load and the server log.\n{out}{run.stderr}")
+    # Under heavy load the run can end before the first answer.
+    totals = re.search(r"(\d+) requests in \S+, (\d+(?:\.\d+)?)([KMG]?)B read", out)
+    slowest = re.search(r"^\s*99(?:\.0+)?%\s+(\d+(?:\.\d+)?)(us|ms|s)", out, re.M)
+    rate = re.search(r"Requests/sec:\s+(\d+(?:\.\d+)?)(?:\s|$)", out)
+    if not totals or not slowest or not rate or not int(totals[1]) or not float(rate[1]) or not float(slowest[1]):
+        sys.exit(f"port {port} has no usable measurement. Check the request count, rate and 99th percentile below.\n{out}")
+    count, amount, unit = totals.groups()
+    if checked and f"Checked responses: {count}" not in out.splitlines():
         sys.exit(f"port {port} did not return the expected status and body for every request:\n{out}")
     if float(amount) * 1024 ** " KMG".index(unit or " ") < 0.98 * size * int(count):
         sys.exit(f"port {port} sent less than {size} bytes for each request:\n{out}")
-    slowest = re.search(r"99%\s+([\d.]+)(us|ms|s)", out)
-    rate = float(re.search(r"Requests/sec:\s+([\d.]+)", out)[1])
-    return rate, float(slowest[1]) * UNITS[slowest[2]], int(count)
+    return float(rate[1]), float(slowest[1]) * UNITS[slowest[2]], int(count)
 
 
 @contextlib.contextmanager
