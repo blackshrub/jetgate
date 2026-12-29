@@ -11,10 +11,15 @@ use std::{
 /// The most there can be of any kind. They are used in turn, so all of them should fit into the cache of the processor. If more
 /// connections than this have something at once, the kernel keeps it until it is their turn.
 const MOST: usize = 128;
+/// The numbers that each kind has for its buffers.
+const PLACES: usize = 512;
 /// How many there are of each kind at first.
 const FIRST: usize = 8;
 /// Bytes left free before those that arrive. The new head of an answer is written there.
 const ROOM: usize = 512;
+/// Without io_uring it is known how much has come before the next buffer is chosen. So the short ones begin at any of these units, and
+/// take no more of them than they fill. Most requests need one, and with a page for each, a worker would hold four times as much.
+const UNIT: usize = 1024;
 
 /// The kinds of buffers. Each is a group of its own for the kernel.
 #[derive(Clone, Copy, PartialEq)]
@@ -72,6 +77,46 @@ struct Registered {
 
 const REGISTER_BUFFERS: u32 = 22;
 
+/// Which units of the short buffers are free, and how many each one has taken.
+struct Units {
+    free: [u64; PLACES / 64],
+    taken: [u8; PLACES],
+}
+
+impl Units {
+    /// So many of them are as long as a buffer can be.
+    const WHOLE: usize = Kind::Short.size() / UNIT;
+
+    /// The first ones of these units from which on there is room for a whole buffer.
+    fn runs(units: u64) -> u64 {
+        (1..Self::WHOLE).fold(units, |runs, n| runs & units >> n)
+    }
+
+    fn first(&self) -> Option<usize> {
+        let (place, units) = self.free.iter().enumerate().find(|(_, units)| Self::runs(**units) != 0)?;
+        Some(place * 64 + Self::runs(*units).trailing_zeros() as usize)
+    }
+
+    /// How many whole buffers have room side by side.
+    fn whole(&self) -> usize {
+        let count = |mut units: u64| {
+            let mut found = 0;
+            while Self::runs(units) != 0 {
+                units &= !(((1 << Self::WHOLE) - 1) << Self::runs(units).trailing_zeros());
+                found += 1;
+            }
+            found
+        };
+        self.free.iter().map(|units| count(*units)).sum()
+    }
+
+    fn set(&mut self, first: usize, count: usize, is_free: bool) {
+        let these = ((1 << count) - 1) << (first % 64);
+        let units = &mut self.free[first / 64];
+        *units = if is_free { *units | these } else { *units & !these };
+    }
+}
+
 struct Pool {
     /// Where the kernel finds the free ones. Without io_uring they are taken from its end.
     ring: *mut BufRingEntry,
@@ -82,6 +127,8 @@ struct Pool {
     count: usize,
     in_use: usize,
     most: usize,
+    /// For the short ones without io_uring, which have no list then.
+    units: Option<Box<Units>>,
 }
 
 pub struct Buffers {
@@ -117,6 +164,9 @@ impl Buffers {
         let pool = &mut self.pools[kind as usize];
         if pool.most == 0 {
             *pool = Pool::new(self.ring, kind)?;
+            if self.ring.is_none() && kind == Kind::Short {
+                pool.units = Some(Box::new(Units { free: [0; _], taken: [0; _] }));
+            }
             pool.add(kind, FIRST);
         }
         Ok(())
@@ -143,7 +193,7 @@ impl Buffers {
     /// How many are free for those that found none. Each time there are a few more of them, up to the most there can be.
     pub fn find(&mut self, kind: Kind, wanted: usize) -> usize {
         let pool = &mut self.pools[kind as usize];
-        let free = pool.count - pool.in_use;
+        let free = pool.units.as_ref().map_or_else(|| pool.count - pool.in_use, |units| units.whole());
         let more = wanted.saturating_sub(free).clamp(1, pool.count).min(pool.most - pool.count);
         pool.add(kind, more);
         free + more
@@ -151,7 +201,7 @@ impl Buffers {
 
     /// Notes that the kernel has filled this one.
     pub fn count(&mut self, id: u16) {
-        self.pools[usize::from(id) / MOST].in_use += 1;
+        self.pools[usize::from(id) / PLACES].in_use += 1;
     }
 
     /// Takes over a buffer that the kernel has filled with this much.
@@ -159,21 +209,34 @@ impl Buffers {
     /// # Safety
     /// The kernel must have said so in a completion, and each completion counts once.
     pub unsafe fn lent(&self, id: u16, length: usize) -> Lent {
-        Lent { id, room: ROOM, start: self.pools[usize::from(id) / MOST].start(usize::from(id)), length }
+        let pool = &self.pools[usize::from(id) / PLACES];
+        let size = pool.units.as_ref().map_or(pool.size, |units| usize::from(units.taken[usize::from(id) % PLACES]) * UNIT);
+        Lent { id, size: size as u32, room: ROOM as u32, start: pool.start(usize::from(id)), length }
     }
 
-    /// The free buffer that came back last: its number, its start and how much it takes.
+    /// The free buffer that came back last, or the first one of the short ones: its number, its start and how much it takes.
     pub fn next(&self, kind: Kind) -> Option<(u16, *mut u8, usize)> {
         let pool = &self.pools[kind as usize];
+        if let Some(units) = &pool.units {
+            let id = kind as usize * PLACES + units.first()?;
+            return Some((id as u16, pool.start(id), pool.size - ROOM));
+        }
         let last = pool.tail.checked_sub(1)?;
         // SAFETY: there is an entry for each free buffer, and there are never more than the ring has places.
         let id = unsafe { (*pool.ring.add(usize::from(last))).bid() };
         Some((id, pool.start(usize::from(id)), pool.size - ROOM))
     }
 
-    /// Takes the buffer that `next` has shown.
-    pub fn take(&mut self, kind: Kind) {
-        self.pools[kind as usize].tail -= 1;
+    /// Takes the buffer that `next` has shown, with this much in it.
+    pub fn take(&mut self, id: u16, length: usize) {
+        let (pool, place) = (&mut self.pools[usize::from(id) / PLACES], usize::from(id) % PLACES);
+        let Some(units) = &mut pool.units else {
+            pool.tail -= 1;
+            return;
+        };
+        let count = (ROOM + length).div_ceil(UNIT);
+        units.set(place, count, false);
+        units.taken[place] = count as u8;
     }
 
     /// Gives back the pages of the buffers, where nobody has one. They come back empty when they are needed. Without a call of the
@@ -187,14 +250,17 @@ impl Buffers {
 
     /// Lets the kernel use a buffer again.
     pub fn give_back(&mut self, id: u16) {
-        let pool = &mut self.pools[usize::from(id) / MOST];
+        let pool = &mut self.pools[usize::from(id) / PLACES];
         pool.in_use -= 1;
-        pool.offer(usize::from(id));
+        match &mut pool.units {
+            Some(units) => units.set(usize::from(id) % PLACES, units.taken[usize::from(id) % PLACES].into(), true),
+            None => pool.offer(usize::from(id)),
+        }
     }
 }
 
 impl Pool {
-    const NONE: Self = Self { ring: ptr::null_mut(), tail: 0, memory: ptr::null_mut(), size: 0, count: 0, in_use: 0, most: 0 };
+    const NONE: Self = Self { ring: ptr::null_mut(), tail: 0, memory: ptr::null_mut(), size: 0, count: 0, in_use: 0, most: 0, units: None };
 
     fn new(ring: Option<RawFd>, kind: Kind) -> io::Result<Self> {
         let (size, most) = (kind.size(), kind.most());
@@ -219,18 +285,23 @@ impl Pool {
                     return Err(error);
                 }
             }
-            Ok(Self { ring: list, tail: 0, memory, size, count: 0, in_use: 0, most })
+            Ok(Self { ring: list, tail: 0, memory, size, count: 0, in_use: 0, most, units: None })
         }
     }
 
     fn start(&self, id: usize) -> *mut u8 {
+        let size = if self.units.is_some() { UNIT } else { self.size };
         // SAFETY: inside the mapping.
-        unsafe { self.memory.add(id % MOST * self.size + ROOM) }
+        unsafe { self.memory.add(id % PLACES * size + ROOM) }
     }
 
     fn add(&mut self, kind: Kind, more: usize) {
-        (self.count..self.count + more).for_each(|n| self.offer(kind as usize * MOST + n));
-        self.count += more;
+        let new = self.count..self.count + more;
+        self.count = new.end;
+        match &mut self.units {
+            Some(units) => new.for_each(|n| units.set(n * Units::WHOLE, Units::WHOLE, true)),
+            None => new.for_each(|n| self.offer(kind as usize * PLACES + n)),
+        }
     }
 
     fn offer(&mut self, id: usize) {
@@ -250,8 +321,9 @@ impl Pool {
 /// A buffer that the kernel has filled. It goes back when it is dropped.
 pub struct Lent {
     id: u16,
-    /// Free bytes before the start.
-    room: usize,
+    /// How long all of it is, and the free bytes before the start.
+    size: u32,
+    room: u32,
     start: *mut u8,
     length: usize,
 }
@@ -270,12 +342,12 @@ impl Lent {
     /// Writes right before the byte at this place, if there is room. Returns by how much the bytes start earlier now.
     pub fn write_before(&mut self, at: usize, bytes: &[u8]) -> Option<usize> {
         let earlier = bytes.len().saturating_sub(at);
-        if earlier > self.room || at > self.length {
+        if earlier > self.room() || at > self.length {
             return None;
         }
         // SAFETY: the room lies in the same buffer. It was written to or is still zero, so all of it can be read.
         self.start = unsafe { self.start.sub(earlier) };
-        (self.room, self.length) = (self.room - earlier, self.length + earlier);
+        (self.room, self.length) = (self.room - earlier as u32, self.length + earlier);
         let end = at + earlier;
         self.bytes_mut()[end - bytes.len()..end].copy_from_slice(bytes);
         Some(earlier)
@@ -284,13 +356,13 @@ impl Lent {
 
 impl Lent {
     pub fn room(&self) -> usize {
-        self.room
+        self.room as usize
     }
 
     /// Writes from this place on, if the buffer is long enough.
     pub fn write_after(&mut self, at: usize, bytes: &[u8]) -> bool {
         // The room before the start and what follows it fill the buffer together, whatever was moved.
-        let whole = Kind::ALL[usize::from(self.id) / MOST].size() - self.room;
+        let whole = (self.size - self.room) as usize;
         if at > self.length || at + bytes.len() > whole {
             return false;
         }
@@ -305,4 +377,41 @@ impl Drop for Lent {
     fn drop(&mut self) {
         here().give_back(self.id);
     }
+}
+
+#[test]
+fn short_requests_share_their_pages() {
+    let mut buffers = Buffers::new(None).unwrap();
+    let mut take = |length: usize| {
+        let (id, start, room) = buffers.next(Kind::Short)?;
+        assert!(length <= room);
+        // SAFETY: the buffer is free and has this much room.
+        unsafe { ptr::write_bytes(start, id as u8, length) };
+        buffers.take(id, length);
+        buffers.count(id);
+        // SAFETY: it was taken a moment ago, and counts once.
+        Some(unsafe { buffers.lent(id, length) })
+    };
+    // One that is as long as it can be, and then short ones until there is no room for a long one any more.
+    let whole = Kind::Short.size() - ROOM;
+    let mut all: Vec<_> = std::iter::once(whole).chain(std::iter::repeat(100)).map_while(&mut take).collect();
+    assert_eq!(all.len(), 1 + (FIRST - 1) * Units::WHOLE - (Units::WHOLE - 1));
+    // More of them are in use than there were long ones, and whoever found none gets some all the same.
+    assert_eq!(buffers.find(Kind::Short, 3), 3);
+    for lent in &mut all {
+        let (id, length) = (lent.id as u8, lent.length);
+        assert!(lent.bytes_mut().iter().all(|byte| *byte == id));
+        // Nobody writes into what belongs to the next one.
+        let rest = (ROOM + length).next_multiple_of(UNIT) - ROOM - length;
+        assert!(!lent.write_after(length, &vec![id; rest + 1]) && lent.write_after(length, &vec![id; rest]));
+        assert_eq!(lent.write_before(0, &[id; ROOM]), Some(ROOM));
+    }
+    for lent in &mut all {
+        let id = lent.id as u8;
+        assert!(lent.bytes_mut().iter().all(|byte| *byte == id));
+    }
+    let ids: Vec<_> = all.into_iter().map(|lent| std::mem::ManuallyDrop::new(lent).id).collect();
+    ids.iter().for_each(|&id| buffers.give_back(id));
+    let units = buffers.pools[Kind::Short as usize].units.as_ref().unwrap();
+    assert_eq!((units.whole(), units.first()), (FIRST + 3, Some(0)));
 }

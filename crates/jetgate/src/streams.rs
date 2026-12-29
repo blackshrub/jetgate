@@ -127,29 +127,33 @@ pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, reque
     stream
 }
 
-async fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) {
-    Turn::to_begin(1).await;
-    let Some(setup) = server::current() else { return };
-    let plan = {
-        visitor.requests.set(visitor.requests.get() + 1);
-        let body = match request.length {
-            _ if request.is_whole => Body::NONE,
-            Some(length) => Body::Length(length),
-            None => Body::Chunked,
-        };
-        let (key, mut room) = (LazyCell::new(websocket_key), http::Fields::new());
-        match http::request_of(request.fields.iter(), request.fields.has_odd, request.version, body, || &*key, &mut room) {
-            Ok(r) => {
-                client.expects.set(r.expects);
-                exchange::prepare(&setup, &visitor, &r)
+/// What it is given lies in it once. In an `async fn` there would be two places for each of these.
+#[expect(clippy::manual_async_fn, reason = "see above")]
+fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) -> impl Future<Output = ()> {
+    async move {
+        Turn::to_begin(1).await;
+        let Some(setup) = server::current() else { return };
+        let plan = {
+            visitor.requests.set(visitor.requests.get() + 1);
+            let body = match request.length {
+                _ if request.is_whole => Body::NONE,
+                Some(length) => Body::Length(length),
+                None => Body::Chunked,
+            };
+            let (key, mut room) = (LazyCell::new(websocket_key), http::Fields::new());
+            match http::request_of(request.fields.iter(), request.fields.has_odd, request.version, body, || &*key, &mut room) {
+                Ok(r) => {
+                    client.expects.set(r.expects);
+                    exchange::prepare(&setup, &visitor, &r)
+                }
+                Err(status) => Plan::refuse(&setup, &visitor, status),
             }
-            Err(status) => Plan::refuse(&setup, &visitor, status),
-        }
-    };
-    drop(request);
-    client.patience.set(plan.settings().times.send);
-    // After an error the client learns from the end of the stream that this was not the whole answer.
-    let _ = exchange::run(&setup, &mut exchange::Client::Many(&client), plan).await;
+        };
+        drop(request);
+        client.patience.set(plan.settings().times.send);
+        // After an error the client learns from the end of the stream that this was not the whole answer.
+        let _ = exchange::run(&setup, &mut exchange::Client::Many(&client), plan).await;
+    }
 }
 
 /// WebSocket needs no key in these protocols, but applications that speak HTTP/1.1 want one. Any 16 bytes do.

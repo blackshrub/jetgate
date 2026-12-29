@@ -45,6 +45,13 @@ const AHEAD: usize = 8;
 /// How many pieces of memory for texts are kept for later, and how large they may be.
 const KEPT: usize = 64;
 const KEPT_SIZE: usize = 32 * 1024;
+/// So much all of these texts may hold together.
+const KEPT_TOGETHER: usize = 256 * 1024;
+/// So much of new memory may wait to be sent, over epoll. The kernel copies it, so the next answers can have the same memory, which is
+/// still in the cache of the processor. With a limit for their number alone, all long answers of a round would be there at the same time.
+const MUCH: usize = 64 * 1024;
+/// So many results at most come early because of that, before the others get their turn.
+const EARLY: usize = 64;
 /// The same for all other memory. Its sizes are rounded up to the next step, so that few of them are enough for everything.
 const STEP: usize = 64;
 const STEPS: usize = 96;
@@ -80,7 +87,10 @@ pub fn here() -> &'static Runtime {
 
 /// Memory for a text, used if there is some.
 pub fn spare_text() -> Vec<u8> {
-    HERE.get().and_then(|runtime| runtime.texts.borrow_mut().pop()).unwrap_or_default()
+    let Some(runtime) = HERE.get() else { return Vec::new() };
+    let Some(text) = runtime.texts.borrow_mut().pop() else { return Vec::new() };
+    runtime.kept.set(runtime.kept.get() - text.capacity());
+    text
 }
 
 pub fn keep_text(mut text: Vec<u8>) {
@@ -88,9 +98,11 @@ pub fn keep_text(mut text: Vec<u8>) {
         && (1..=KEPT_SIZE).contains(&text.capacity())
     {
         let mut texts = runtime.texts.borrow_mut();
-        if texts.len() < KEPT {
+        let together = runtime.kept.get() + text.capacity();
+        if texts.len() < KEPT && together <= KEPT_TOGETHER {
             text.clear();
             texts.push(text);
+            runtime.kept.set(together);
         }
     }
 }
@@ -102,6 +114,32 @@ fn rounded(layout: Layout) -> (Layout, Option<usize>) {
     let size = if place.is_some() { steps * STEP } else { layout.size() };
     // It only fails for sizes that no value can have.
     (Layout::from_size_align(size.max(1), layout.align().max(16)).unwrap_or(layout), place.filter(|_| layout.align() <= 16))
+}
+
+/// Pieces of memory of one size that nobody uses. Each says where the next one is, so a list of them costs nothing.
+struct Rooms {
+    first: Option<NonNull<u8>>,
+    count: u8,
+}
+
+impl Rooms {
+    const NONE: Self = Self { first: None, count: 0 };
+
+    /// # Safety
+    /// Nobody may use this piece, and a pointer has to fit into it.
+    unsafe fn push(&mut self, room: NonNull<u8>) {
+        // SAFETY: as above. Every piece is aligned to 16 bytes.
+        unsafe { room.cast::<Option<NonNull<u8>>>().write(self.first) };
+        (self.first, self.count) = (Some(room), self.count + 1);
+    }
+
+    fn pop(&mut self) -> Option<NonNull<u8>> {
+        let room = self.first?;
+        // SAFETY: `push` has written this, and nobody had the piece since then.
+        self.first = unsafe { room.cast::<Option<NonNull<u8>>>().read() };
+        self.count -= 1;
+        Some(room)
+    }
 }
 
 /// Memory for anything else, used if there is some.
@@ -119,9 +157,10 @@ pub fn spare_room(layout: Layout) -> NonNull<u8> {
 pub unsafe fn keep_room(room: NonNull<u8>, layout: Layout) {
     let (layout, place) = rounded(layout);
     if let Some((runtime, place)) = HERE.get().zip(place) {
-        let mut rooms = runtime.rooms.borrow_mut();
-        if rooms[place].len() < KEPT {
-            return rooms[place].push(room);
+        let rooms = &mut runtime.rooms.borrow_mut()[place];
+        if usize::from(rooms.count) < KEPT {
+            // SAFETY: the piece has at least the size of a step, and nobody uses it.
+            return unsafe { rooms.push(room) };
         }
     }
     // SAFETY: it was allocated with this layout.
@@ -182,7 +221,7 @@ pub enum Ask {
 pub enum Keep {
     Nothing,
     /// Gone as soon as it was sent. The connection may wait for a long time then, and must not hold a buffer that others need.
-    Part(#[expect(dead_code, reason = "only kept")] Part),
+    Part(Part),
     /// Whoever sends it may want it back: see `take_back`.
     Request(Part),
     /// The same for what goes into a file. Without the file, its number could belong to another one before the kernel has looked at it.
@@ -201,8 +240,10 @@ struct Task {
     future: Option<Reused<dyn Future<Output = ()>>>,
     /// The tick at which its time is up.
     due: u64,
-    /// The tick at which the wheel looks at it.
+    /// The tick at which the wheel looks at it, and those before and after it that are looked at then too.
     looked: u64,
+    before: u32,
+    after: u32,
     expired: bool,
     /// Whether it is called then in any case.
     is_reminded: bool,
@@ -224,11 +265,37 @@ struct Operation {
 
 /// Remembers when to look at which task.
 struct Wheel {
-    slots: Vec<Vec<u32>>,
+    /// The first task for each of the next ticks.
+    slots: [u32; SLOTS as usize],
     /// The last tick that was dealt with.
     seen: u64,
     /// The ticks at which the kernel calls, the next one last.
     calls: Vec<u64>,
+}
+
+impl Wheel {
+    /// Puts a task that is in no chain into the one of this tick.
+    fn enter(&mut self, tasks: &mut Slab<Task>, number: u32, tick: u64) {
+        let first = mem::replace(&mut self.slots[(tick % SLOTS) as usize], number);
+        if let Some(task) = tasks.get_mut(first) {
+            task.before = number;
+        }
+        let task = &mut tasks[number];
+        (task.looked, task.before, task.after) = (tick, NOBODY, first);
+    }
+
+    /// Takes a task out of the chain that it is in, if it is in one.
+    fn leave(&mut self, tasks: &mut Slab<Task>, number: u32) {
+        let Some(task) = tasks.get_mut(number).filter(|task| task.looked != NEVER) else { return };
+        let (tick, before, after) = (mem::replace(&mut task.looked, NEVER), task.before, task.after);
+        if let Some(task) = tasks.get_mut(after) {
+            task.before = before;
+        }
+        match tasks.get_mut(before) {
+            Some(task) => task.after = after,
+            None => self.slots[(tick % SLOTS) as usize] = after,
+        }
+    }
 }
 
 pub struct Runtime {
@@ -255,8 +322,12 @@ pub struct Runtime {
     hungry: [Cell<u8>; Kind::ALL.len()],
     has_no_buffers: Cell<bool>,
     texts: RefCell<Vec<Vec<u8>>>,
+    /// The size of all of them together.
+    kept: Cell<usize>,
+    /// So much waits to be sent.
+    heavy: Cell<usize>,
     /// The first ones have one step, the next ones two, and so on.
-    rooms: RefCell<[Vec<NonNull<u8>>; STEPS]>,
+    rooms: RefCell<[Rooms; STEPS]>,
     /// How often bytes have come in, and whether what is kept for the next ones can go.
     received: Cell<u64>,
     has_to_rest: Cell<bool>,
@@ -298,12 +369,14 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         hungry: Default::default(),
         has_no_buffers: Cell::new(false),
         texts: RefCell::default(),
-        rooms: RefCell::new([const { Vec::new() }; STEPS]),
+        kept: Cell::new(0),
+        heavy: Cell::new(0),
+        rooms: RefCell::new([Rooms::NONE; STEPS]),
         received: Cell::new(0),
         has_to_rest: Cell::new(false),
         now: Cell::new(0),
         time: Cell::new(0),
-        wheel: RefCell::new(Wheel { slots: (0..SLOTS).map(|_| Vec::new()).collect(), seen: 0, calls: Vec::new() }),
+        wheel: RefCell::new(Wheel { slots: [NOBODY; SLOTS as usize], seen: 0, calls: Vec::new() }),
         pause: Cell::new(types::Timespec::new()),
         listen,
         ring,
@@ -328,7 +401,7 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
     let runtime = begin(Buffers::new(Some(descriptor))?, None, listen, descriptor);
     start()?;
     loop {
-        let is_idle = runtime.go_round();
+        let is_idle = runtime.go_round(|| ());
         let wanted = {
             let mut queue = runtime.queue.borrow_mut();
             let now = queue.len().min(submissions.capacity() - submissions.len());
@@ -361,23 +434,28 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
     let mut done = Vec::new();
     start()?;
     loop {
-        let is_idle = runtime.go_round();
-        epoll.work(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), &mut done);
+        let is_idle = runtime.go_round(|| {
+            if runtime.heavy.get() >= MUCH {
+                runtime.do_jobs(&mut epoll, jobs, &mut done);
+                runtime.deal_with(&mut epoll, jobs, &mut done);
+            }
+        });
+        runtime.do_jobs(&mut epoll, jobs, &mut done);
         epoll.look(is_idle && done.is_empty())?;
         runtime.resume();
         runtime.look_at_clocks();
         while epoll.hear(&mut runtime.buffers.borrow_mut(), &mut done) {
             // First what has come, then what became of the answers, which frees their buffers.
             for _ in 0..2 {
-                done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
+                runtime.deal_with(&mut epoll, jobs, &mut done);
                 if !epoll.is_urgent(&jobs.borrow()) {
                     break;
                 }
-                epoll.work(&mut jobs.borrow_mut(), &mut runtime.buffers.borrow_mut(), &mut done);
+                runtime.do_jobs(&mut epoll, jobs, &mut done);
             }
         }
         epoll.call(&mut runtime.buffers.borrow_mut(), &mut done);
-        done.drain(..).for_each(|(tag, result, flags)| runtime.complete(tag, result, flags));
+        runtime.deal_with(&mut epoll, jobs, &mut done);
         runtime.rest();
     }
 }
@@ -433,11 +511,14 @@ impl Runtime {
             return;
         }
         self.texts.take();
-        for (place, rooms) in self.rooms.replace([const { Vec::new() }; STEPS]).into_iter().enumerate() {
+        self.kept.set(0);
+        for (place, mut rooms) in self.rooms.replace([Rooms::NONE; STEPS]).into_iter().enumerate() {
             // It never fails, as in `rounded`.
             let Ok(layout) = Layout::from_size_align((place + 1) * STEP, 16) else { continue };
-            // SAFETY: each was allocated with this layout, and nobody has it now.
-            rooms.into_iter().for_each(|room| unsafe { alloc::dealloc(room.as_ptr(), layout) });
+            while let Some(room) = rooms.pop() {
+                // SAFETY: each was allocated with this layout, and nobody has it now.
+                unsafe { alloc::dealloc(room.as_ptr(), layout) };
+            }
         }
         self.buffers.borrow_mut().rest();
         own::rest();
@@ -446,13 +527,16 @@ impl Runtime {
 
     // Tasks.
 
-    /// Runs the tasks that can go on, and those that they wake. Returns whether none is left that could.
-    fn go_round(&self) -> bool {
+    /// Runs the tasks that can go on, and those that they wake, and does this after each of them. Returns whether none is left that could.
+    fn go_round(&self, mut after: impl FnMut()) -> bool {
         // Each call of the kernel costs as much as some of them. But what they have asked for should not wait too long either.
         for _ in 0..ROUNDS {
             let mut round = self.ready.replace(self.spare.take());
             let is_over = round.is_empty();
-            round.drain(..).for_each(|task| self.poll(task));
+            round.drain(..).for_each(|task| {
+                self.poll(task);
+                after();
+            });
             self.spare.set(round);
             if is_over {
                 break;
@@ -463,6 +547,7 @@ impl Runtime {
         {
             self.called.set(task);
             self.poll(task);
+            after();
         }
         self.called.set(NOBODY);
         self.places.set(NEW);
@@ -482,7 +567,7 @@ impl Runtime {
     /// Starts a task. It runs for the first time when the present one waits.
     pub fn spawn(&self, future: impl Future<Output = ()> + 'static) -> u32 {
         let future = Some(Reused::room().fill(future).into_task());
-        let task = Task { future, due: NEVER, looked: NEVER, expired: false, is_reminded: false };
+        let task = Task { future, due: NEVER, looked: NEVER, before: NOBODY, after: NOBODY, expired: false, is_reminded: false };
         let number = self.tasks.borrow_mut().insert(task);
         self.ready.borrow_mut().push(number);
         number
@@ -497,7 +582,9 @@ impl Runtime {
         } else {
             // What it held may still ask the kernel for something.
             let _ = catch_unwind(AssertUnwindSafe(|| drop(future)));
-            self.tasks.borrow_mut().remove(number);
+            let mut tasks = self.tasks.borrow_mut();
+            self.wheel.borrow_mut().leave(&mut tasks, number);
+            tasks.remove(number);
         }
         self.current.set(outer);
     }
@@ -529,7 +616,7 @@ impl Runtime {
         let Some(task) = tasks.get_mut(number) else { return };
         (task.due, task.expired) = (due, false);
         if due < task.looked {
-            self.look_later(number, task, due);
+            self.look_later(&mut tasks, number, due);
         }
     }
 
@@ -541,7 +628,7 @@ impl Runtime {
         let Some(task) = tasks.get_mut(number) else { return };
         task.is_reminded = true;
         if next < task.looked {
-            self.look_later(number, task, next);
+            self.look_later(&mut tasks, number, next);
         }
     }
 
@@ -557,11 +644,12 @@ impl Runtime {
         self.tasks.borrow_mut().get_mut(self.current.get()).is_some_and(|task| mem::take(&mut task.expired))
     }
 
-    fn look_later(&self, number: u32, task: &mut Task, tick: u64) {
+    fn look_later(&self, tasks: &mut Slab<Task>, number: u32, tick: u64) {
         let mut wheel = self.wheel.borrow_mut();
-        task.looked = tick.clamp(wheel.seen + 1, wheel.seen + SLOTS - 1);
-        wheel.slots[(task.looked % SLOTS) as usize].push(number);
-        self.arm(&mut wheel, task.looked);
+        wheel.leave(tasks, number);
+        let tick = tick.clamp(wheel.seen + 1, wheel.seen + SLOTS - 1);
+        wheel.enter(tasks, number, tick);
+        self.arm(&mut wheel, tick);
     }
 
     fn arm(&self, wheel: &mut Wheel, tick: u64) {
@@ -582,37 +670,40 @@ impl Runtime {
     fn turn(&self) {
         let now = self.now.get() / TICK;
         loop {
-            let (tick, looked_at) = {
-                let mut wheel = self.wheel.borrow_mut();
+            let mut tasks = self.tasks.borrow_mut();
+            let mut wheel = self.wheel.borrow_mut();
+            // Nothing new comes to a tick that is looked at already.
+            let number = wheel.slots[(wheel.seen % SLOTS) as usize];
+            if number == NOBODY {
                 if wheel.seen >= now {
                     break;
                 }
                 // After a long sleep, one turn sees every slot.
                 wheel.seen = (wheel.seen + 1).max(now.saturating_sub(SLOTS - 1));
-                let tick = wheel.seen;
-                (tick, mem::take(&mut wheel.slots[(tick % SLOTS) as usize]))
-            };
-            for number in looked_at {
-                let mut tasks = self.tasks.borrow_mut();
-                // Another task may have its number now, which is looked at in a slot of its own.
-                let Some(task) = tasks.get_mut(number).filter(|task| task.looked <= tick) else { continue };
-                task.looked = NEVER;
-                let is_late = task.due <= tick;
-                if is_late {
-                    (task.due, task.expired) = (NEVER, true);
-                } else if task.due != NEVER {
-                    self.look_later(number, task, task.due);
-                }
-                if mem::take(&mut task.is_reminded) || is_late {
-                    drop(tasks);
-                    self.poll(number);
-                }
+                continue;
+            }
+            let tick = wheel.seen;
+            wheel.leave(&mut tasks, number);
+            drop(wheel);
+            let task = &mut tasks[number];
+            let due = task.due;
+            let is_late = due <= tick;
+            if is_late {
+                (task.due, task.expired) = (NEVER, true);
+            }
+            let is_called = mem::take(&mut task.is_reminded) || is_late;
+            if !is_late && due != NEVER {
+                self.look_later(&mut tasks, number, due);
+            }
+            drop(tasks);
+            if is_called {
+                self.poll(number);
             }
         }
         let mut wheel = self.wheel.borrow_mut();
         wheel.calls.pop();
         let seen = wheel.seen;
-        if let Some(next) = (seen + 1..seen + SLOTS).find(|tick| !wheel.slots[(tick % SLOTS) as usize].is_empty()) {
+        if let Some(next) = (seen + 1..seen + SLOTS).find(|tick| wheel.slots[(tick % SLOTS) as usize] != NOBODY) {
             self.arm(&mut wheel, next);
         }
     }
@@ -645,6 +736,11 @@ impl Runtime {
             Ask::Ready { descriptor, events } => opcode::PollAdd::new(types::Fd(descriptor), events as u32).build(),
             Ask::Pass(time) => opcode::Timeout::new(time).build(),
         };
+        if let Keep::Part(part) | Keep::Request(part) = &keep
+            && !part.is_shared()
+        {
+            self.heavy.set(self.heavy.get() + part.len());
+        }
         let number = self.operations.borrow_mut().insert(Operation {
             waiting: NOBODY,
             result: None,
@@ -735,6 +831,25 @@ impl Runtime {
         if waiting != NOBODY {
             self.poll(waiting);
         }
+    }
+
+    /// Has epoll do what was asked for.
+    fn do_jobs(&self, epoll: &mut Epoll, jobs: &RefCell<Vec<Job>>, done: &mut Vec<epoll::Done>) {
+        self.heavy.set(0);
+        epoll.work(&mut jobs.borrow_mut(), &mut self.buffers.borrow_mut(), done);
+    }
+
+    /// Goes on with all of these results. When much waits to be sent, it leaves at once, and what became of it is dealt with too.
+    fn deal_with(&self, epoll: &mut Epoll, jobs: &RefCell<Vec<Job>>, done: &mut Vec<epoll::Done>) {
+        let (mut next, most) = (0, done.len() + EARLY);
+        while let Some(&(tag, result, flags)) = done.get(next) {
+            next += 1;
+            self.complete(tag, result, flags);
+            if self.heavy.get() >= MUCH && done.len() < most {
+                self.do_jobs(epoll, jobs, done);
+            }
+        }
+        done.clear();
     }
 
     /// Gives back what came with a result that nobody wants.
@@ -1117,6 +1232,50 @@ pub mod tests {
             here().buffers.borrow().made(Kind::Short) == before
         }
         assert_eq!(in_both(answer_all), [true; 2]);
+    }
+
+    #[test]
+    fn many_can_wait_for_the_same_moment() {
+        const MANY: u32 = 60;
+        async fn wait() -> (Vec<u32>, bool) {
+            let said = Rc::new(RefCell::new(Vec::new()));
+            let mut others = Vec::new();
+            for n in 0..MANY {
+                let ((mut other, own), said) = (pair(), said.clone());
+                here().spawn(async move {
+                    // First a time that is far away, then one that comes soon, so each of them changes its place. Every third one hears
+                    // something before that, and leaves from the middle of the others.
+                    here().limit(Duration::from_secs(20));
+                    here().limit(Duration::from_millis(u64::from(n % 4) * TICK));
+                    if own.receive().await.is_err() {
+                        here().limit(Duration::from_millis(u64::from(n % 2) * TICK));
+                        assert!(own.receive().await.is_err());
+                        said.borrow_mut().push(n);
+                    }
+                });
+                if n % 3 == 0 {
+                    other.write_all(b"Here").unwrap();
+                }
+                others.push(other);
+            }
+            sleep(Duration::from_millis(8 * TICK)).await;
+            let mut said = said.take();
+            said.sort_unstable();
+            let (wheel, mut tasks) = (here().wheel.borrow(), here().tasks.borrow_mut());
+            let is_whole = wheel.slots.iter().all(|&first| {
+                let (mut before, mut number) = (NOBODY, first);
+                while let Some(task) = tasks.get_mut(number) {
+                    if task.before != before || task.looked == NEVER {
+                        return false;
+                    }
+                    (before, number) = (number, task.after);
+                }
+                number == NOBODY
+            });
+            (said, is_whole)
+        }
+        let late: Vec<u32> = (0..MANY).filter(|n| n % 3 != 0).collect();
+        assert_eq!(in_both(wait), [(late.clone(), true), (late, true)]);
     }
 
     #[test]

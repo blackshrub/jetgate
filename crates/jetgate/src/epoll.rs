@@ -4,8 +4,9 @@ use crate::{
     buffers::{Buffers, Kind},
     datagram, net,
     runtime::{self, Ask},
-    say,
+    say, slab,
 };
+use config::quick::Quick;
 use io_uring::{IoUring, Probe, opcode};
 use std::{
     collections::BTreeSet,
@@ -31,6 +32,8 @@ const AT_ONCE: usize = 8;
 const TURNS: u32 = 4;
 /// How many descriptors epoll names at once.
 const NAMED: usize = 256;
+/// So many at first. A list that is full gets twice as long, and the rest comes into it at once.
+const NAMED_FIRST: usize = 32;
 /// With so many of them the worker goes on before it looks at the next ones. All at once would hold a buffer for each.
 const TOGETHER: usize = 16;
 /// So many jobs may wait until nothing more has come. Sending answers in a row wakes the clients less often.
@@ -44,6 +47,7 @@ const MAIL: u64 = u64::MAX;
 /// The same for a descriptor that was closed after epoll had named it.
 const GONE: u64 = u64::MAX - 1;
 const MILLISECOND: u64 = 1_000_000;
+const NOTHING: libc::epoll_event = libc::epoll_event { events: 0, u64: 0 };
 
 /// The tag of an operation, its result, and flags.
 pub type Done = (u64, i32, u32);
@@ -77,12 +81,47 @@ struct Work {
     due: Option<u64>,
 }
 
+/// The operations that wait for one descriptor. There are hardly ever more than two, and those take no memory of their own.
+struct Waiting {
+    first: [u32; 2],
+    more: Vec<u32>,
+}
+
+impl Waiting {
+    const NONE: u32 = u32::MAX;
+
+    fn push(&mut self, tag: u64) {
+        match self.first.iter_mut().find(|place| **place == Self::NONE) {
+            Some(place) => *place = tag as u32,
+            None => self.more.push(tag as u32),
+        }
+    }
+
+    fn retain(&mut self, mut stays: impl FnMut(u64) -> bool) {
+        self.first.iter_mut().filter(|place| **place != Self::NONE).for_each(|place| {
+            if !stays((*place).into()) {
+                *place = Self::NONE;
+            }
+        });
+        self.more.retain(|&tag| stays(tag.into()));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.first == [Self::NONE; 2] && self.more.is_empty()
+    }
+}
+
+impl Default for Waiting {
+    fn default() -> Self {
+        Self { first: [Self::NONE; 2], more: Vec::new() }
+    }
+}
+
 #[derive(Default)]
 struct Watch {
     /// What epoll looks for. With nothing, it does not know the descriptor.
     events: u32,
-    /// The operations that wait.
-    waiting: Vec<u64>,
+    waiting: Waiting,
     /// When something was sent to it last, counted in sends.
     sent: u64,
     /// Whether it leads to an application.
@@ -95,8 +134,9 @@ pub struct Epoll {
     number: RawFd,
     /// By the numbers of the operations.
     works: Vec<Option<Work>>,
-    /// By the numbers of the descriptors.
-    watches: Vec<Watch>,
+    /// Those of the descriptors that this worker has to do with. They have their numbers for the whole process, so a list with a place for
+    /// each number would be as long as all workers together have connections.
+    watches: Quick<RawFd, Watch>,
     /// When to call, in nanoseconds, and with which tag.
     calls: BTreeSet<(u64, u64)>,
     events: Vec<libc::epoll_event>,
@@ -232,7 +272,7 @@ impl Work {
                         came @ 1.. => came,
                         last => return Some((last, 0)),
                     };
-                    buffers.take(kind);
+                    buffers.take(id, result as usize);
                     let is_full = result as usize == room;
                     let flags = BUFFER | u32::from(id) << 16 | if is_full { NOT_EMPTY } else { 0 };
                     if !always {
@@ -255,7 +295,7 @@ impl Work {
                         came @ 0.. => came,
                         error => return Some((error, 0)),
                     };
-                    buffers.take(Kind::Wide);
+                    buffers.take(id, result as usize);
                     done.push((tag, result, BUFFER | u32::from(id) << 16 | MORE));
                 }
                 None
@@ -338,10 +378,10 @@ impl Epoll {
             mailbox,
             number: mailboxes.len() as RawFd - 1,
             works: Vec::new(),
-            watches: Vec::new(),
+            watches: Quick::default(),
             calls: BTreeSet::new(),
-            events: vec![libc::epoll_event { events: 0, u64: 0 }; NAMED],
-            order: Vec::with_capacity(NAMED),
+            events: vec![NOTHING; NAMED_FIRST],
+            order: Vec::new(),
             named: 0..0,
             sends: 0,
             turns: 0,
@@ -360,7 +400,7 @@ impl Epoll {
 
     /// Whether these jobs should not wait for the ones that come next: an application can work on a request while others are read.
     pub fn is_urgent(&self, jobs: &[Job]) -> bool {
-        let is_made = |to: RawFd| self.watches.get(to as usize).is_some_and(|watch| watch.is_made);
+        let is_made = |to: RawFd| self.watches.get(&to).is_some_and(|watch| watch.is_made);
         jobs.len() >= JOBS || jobs.iter().any(|job| matches!(job, Job::Start(_, Ask::Send { to, .. }) if is_made(*to)))
     }
 
@@ -381,14 +421,19 @@ impl Epoll {
             let error = io::Error::last_os_error();
             return if error.kind() == ErrorKind::Interrupted { Ok(()) } else { Err(error) };
         }
+        let mut named = named as usize;
+        while named == self.events.len() && named < NAMED {
+            self.events.resize(named * 2, NOTHING);
+            named += net::events(self.epoll.as_raw_fd(), &mut self.events[named..], 0).max(0) as usize;
+        }
         // Epoll names a descriptor at its old place as long as something comes from it, so some would wait much longer than others. First
         // comes whoever has waited longest since something was sent to it.
         self.order.clear();
-        for (place, event) in self.events[..named as usize].iter().enumerate() {
-            self.order.push(self.watches.get(event.u64 as usize).map_or(0, |watch| watch.sent) * NAMED as u64 + place as u64);
+        for (place, event) in self.events[..named].iter().enumerate() {
+            self.order.push(self.watches.get(&(event.u64 as RawFd)).map_or(0, |watch| watch.sent) * NAMED as u64 + place as u64);
         }
         self.order.sort_unstable();
-        self.named = 0..named as usize;
+        self.named = 0..named;
         Ok(())
     }
 
@@ -404,7 +449,7 @@ impl Epoll {
                     done.extend(letters.into_iter().map(|tag| (tag, 0, 0)));
                 }
                 GONE => {}
-                descriptor => self.fire(descriptor as usize, event.events, buffers, done),
+                descriptor => self.fire(descriptor as RawFd, event.events, buffers, done),
             }
         }
         !self.named.is_empty()
@@ -435,8 +480,9 @@ impl Epoll {
                 // Nothing can be there yet, or it has just been tried in vain.
                 let waits_first = matches!(ask, Ask::Receive { later: true, .. } | Ask::Ready { .. });
                 let number = tag as usize;
-                if self.works.len() <= number {
-                    self.works.resize_with(number + 1, || None);
+                while self.works.len() <= number {
+                    slab::grow(&mut self.works);
+                    self.works.push(None);
                 }
                 match ask {
                     Ask::Send { to, .. } => {
@@ -454,8 +500,8 @@ impl Epoll {
                 let Some(work) = self.works.get_mut(tag as usize).and_then(Option::take) else { return };
                 if let Some(due) = work.due {
                     self.calls.remove(&(due, tag));
-                } else if let Some(watch) = self.watches.get_mut(work.wanted().0 as usize) {
-                    watch.waiting.retain(|&other| other != tag);
+                } else if let Some(watch) = self.watches.get_mut(&work.wanted().0) {
+                    watch.waiting.retain(|other| other != tag);
                     if work.is_shared() {
                         self.leave(work.wanted().0);
                     }
@@ -464,12 +510,12 @@ impl Epoll {
             }
             Job::Close(descriptor) => {
                 // The next descriptor may get the same number, and must not inherit anything.
-                if let Some(watch) = self.watches.get_mut(descriptor as usize) {
-                    (watch.sent, watch.is_made) = (0, false);
-                    for tag in watch.waiting.drain(..) {
+                if let Some(watch) = self.watches.get_mut(&descriptor) {
+                    watch.waiting.retain(|tag| {
                         self.works[tag as usize] = None;
                         done.push((tag, -libc::ECANCELED, 0));
-                    }
+                        false
+                    });
                 }
                 // Closing it is not enough: a program that is being started has it too for a moment, and so long epoll would go on.
                 self.leave(descriptor);
@@ -534,16 +580,12 @@ impl Epoll {
     }
 
     fn watch(&mut self, descriptor: RawFd) -> &mut Watch {
-        let number = descriptor as usize;
-        if self.watches.len() <= number {
-            self.watches.resize_with(number + 1, Watch::default);
-        }
-        &mut self.watches[number]
+        self.watches.entry(descriptor).or_default()
     }
 
     /// Has epoll look for these from now on, or forget the descriptor if there are none.
     fn look_for(&mut self, descriptor: RawFd, events: u32) -> io::Result<()> {
-        let watch = &mut self.watches[descriptor as usize];
+        let watch = self.watches.entry(descriptor).or_default();
         let how = match (watch.events, events) {
             (0, 0) => return Ok(()),
             (0, _) => libc::EPOLL_CTL_ADD,
@@ -562,18 +604,19 @@ impl Epoll {
     /// Has epoll forget a descriptor when nobody waits for it. Once it is closed, the next one with this number must not inherit
     /// anything.
     fn leave(&mut self, descriptor: RawFd) {
-        if self.watches.get(descriptor as usize).is_some_and(|watch| watch.events != 0 && watch.waiting.is_empty()) {
+        if self.watches.get(&descriptor).is_some_and(|watch| watch.waiting.is_empty()) {
             let _ = self.look_for(descriptor, 0);
-            self.watches[descriptor as usize].events = 0;
+            self.watches.remove(&descriptor);
         }
     }
 
     /// Goes on with what waits for a descriptor.
-    fn fire(&mut self, descriptor: usize, fired: u32, buffers: &mut Buffers, done: &mut Vec<Done>) {
-        let mut waiting = mem::take(&mut self.watches[descriptor].waiting);
+    fn fire(&mut self, descriptor: RawFd, fired: u32, buffers: &mut Buffers, done: &mut Vec<Done>) {
+        let Some(watch) = self.watches.get_mut(&descriptor) else { return };
         let (mut is_wanted, mut is_shared, mut wanted) = (false, false, 0);
-        waiting.retain(|&tag| {
-            let Some(work) = &mut self.works[tag as usize] else { return false };
+        watch.waiting.retain(|tag| {
+            let place = &mut self.works[tag as usize];
+            let Some(work) = place else { return false };
             let events = work.wanted().1;
             wanted |= events;
             if fired & (events | BROKEN) == 0 {
@@ -583,17 +626,17 @@ impl Epoll {
             is_shared |= work.is_shared();
             let last = work.go_on(tag, fired, buffers, done);
             if let Some((result, flags)) = last {
-                self.finish(tag, result, flags, done);
+                *place = None;
+                done.push((tag, result, flags));
             }
             last.is_none()
         });
-        self.watches[descriptor].waiting = waiting;
         if !is_wanted {
             // Nobody waits for this any more, and epoll would say it again and again. Until then it costs nothing to leave it,
             // and mostly somebody waits for it again soon.
-            let _ = self.look_for(descriptor as RawFd, wanted);
+            let _ = self.look_for(descriptor, wanted);
         } else if is_shared {
-            self.leave(descriptor as RawFd);
+            self.leave(descriptor);
         }
     }
 }

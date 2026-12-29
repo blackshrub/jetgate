@@ -27,6 +27,10 @@ impl Hasher for Mixer {
         self.mix(byte.into());
     }
 
+    fn write_i32(&mut self, number: i32) {
+        self.mix(number as u64);
+    }
+
     fn write_usize(&mut self, number: usize) {
         self.mix(number as u64);
     }

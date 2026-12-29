@@ -1,6 +1,13 @@
 //! Things that keep their number until they are removed.
 use std::ops::{Index, IndexMut};
 
+/// Makes room for a few more in a list that is full. It would get twice as long by itself, and there is one for each worker.
+pub fn grow<T>(list: &mut Vec<T>) {
+    if list.len() == list.capacity() {
+        list.reserve_exact(list.len() / 4 + 8);
+    }
+}
+
 pub struct Slab<T> {
     items: Vec<Option<T>>,
     free: Vec<u32>,
@@ -12,6 +19,7 @@ impl<T> Slab<T> {
             self.items[i as usize] = Some(item);
             return i;
         }
+        grow(&mut self.items);
         self.items.push(Some(item));
         self.items.len() as u32 - 1
     }

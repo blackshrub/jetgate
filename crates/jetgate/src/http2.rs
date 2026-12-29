@@ -5,7 +5,7 @@ use crate::{
     known::Visitor,
     net,
     part::Part,
-    runtime::{Bell, here, keep_text},
+    runtime::{Bell, here, keep_text, spare_text},
     server::{self, Counted},
     socket::{MUCH, Socket},
     streams::{self, Carrier, Incoming, Stream},
@@ -118,15 +118,13 @@ impl Shared {
                 if http.is_finished() {
                     return Poll::Ready(Ok(Part::EMPTY));
                 }
-                if is_idle {
-                    // Whoever only waits should not hold memory.
-                    keep_text(mem::take(http.output()));
-                }
                 drop(http);
                 self.call();
                 break;
             }
             socket.send_all(http.output())?;
+            // Whoever has said everything holds no memory, and the next one finds it in the cache of the processor.
+            keep_text(mem::take(http.output()));
         }
         if is_idle != self.is_idle.replace(is_idle) || has_to_leave {
             // The requests have limits of their own.
@@ -243,6 +241,9 @@ impl Carrier for Shared {
     fn begin(&self, number: u128, status: u16, head: &[u8], is_last: bool) -> usize {
         self.bell.ring();
         let (mut http, number) = (self.http.borrow_mut(), number as u32);
+        if http.output().capacity() == 0 {
+            *http.output() = spare_text();
+        }
         let before = http.output().len();
         if status < 200 {
             http.informational(number, status, http::lines(head));
