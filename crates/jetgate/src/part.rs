@@ -1,10 +1,12 @@
 //! Bytes on their way, wherever they lie.
-use crate::{buffers::Lent, runtime};
+use crate::{buffers::Lent, own, runtime};
 use std::{
     collections::VecDeque,
+    fs::File,
     mem,
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
     rc::Rc,
+    sync::Arc,
 };
 
 /// Memory to write into. It is used again after it is dropped.
@@ -53,7 +55,23 @@ enum Place {
     Text(Text),
     Lent(Lent),
     Fixed(&'static [u8]),
-    Shared(Rc<dyn AsRef<[u8]>>),
+    Shared(Rc<dyn Shared>),
+}
+
+/// Bytes that others use too.
+pub trait Shared {
+    fn bytes(&self) -> &[u8];
+
+    /// A file with all of them, if it is better to send that.
+    fn file(&self) -> Option<Arc<File>> {
+        None
+    }
+}
+
+impl<T: AsRef<[u8]>> Shared for T {
+    fn bytes(&self) -> &[u8] {
+        self.as_ref()
+    }
 }
 
 /// Some bytes, and what keeps them where they are.
@@ -75,8 +93,8 @@ impl Part {
     }
 
     /// A part of something that others use too.
-    pub fn shared(bytes: Rc<dyn AsRef<[u8]>>, from: usize, to: usize) -> Self {
-        let to = to.min((*bytes).as_ref().len());
+    pub fn shared(bytes: Rc<dyn Shared>, from: usize, to: usize) -> Self {
+        let to = to.min(bytes.bytes().len());
         Self { from: from.min(to), to, place: Place::Shared(bytes) }
     }
 
@@ -111,6 +129,13 @@ impl Part {
     /// Whether it lies somewhere else in any case, so that it costs no memory of its own.
     pub fn is_shared(&self) -> bool {
         matches!(self.place, Place::Shared(_) | Place::Fixed(_))
+    }
+
+    /// A file that holds these bytes at this place, if it is better to send that.
+    pub fn file(&self) -> Option<(Arc<File>, Range<u64>)> {
+        let Place::Shared(bytes) = &self.place else { return None };
+        let file = if self.len() < own::MUCH { None } else { bytes.file() }?;
+        Some((file, self.from as u64..self.to as u64))
     }
 
     /// Whether it lies in a buffer that all connections of the worker share.
@@ -184,7 +209,7 @@ impl Deref for Part {
             Place::Text(text) => &text[..],
             Place::Lent(lent) => lent.bytes(),
             Place::Fixed(bytes) => bytes,
-            Place::Shared(bytes) => (**bytes).as_ref(),
+            Place::Shared(bytes) => bytes.bytes(),
         };
         &all[self.from..self.to]
     }

@@ -1000,8 +1000,7 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
             return Reused::room().fill(send_smaller(client, known, Whole::File(file), sender)).await;
         }
     };
-    let is_open = matches!(client, Client::One(one) if !one.is_secure()) && file.is_better_open(&range);
-    if !is_open && let Some(part) = file.part(&range) {
+    if let Some(part) = file.part(&range) {
         return client.answer(head, length, part, true).await;
     }
     match client {

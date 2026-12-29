@@ -42,6 +42,7 @@ mod mates;
 mod memory;
 mod net;
 mod numbers;
+mod own;
 mod pace;
 mod part;
 mod records;

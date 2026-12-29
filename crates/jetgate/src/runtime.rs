@@ -6,7 +6,7 @@ use crate::{
     buffers::{Buffers, Kind, Lent},
     datagram::Message,
     epoll::{self, Epoll, Job},
-    memory,
+    memory, own,
     part::{Part, Text},
     reuse::Reused,
     slab::Slab,
@@ -440,6 +440,7 @@ impl Runtime {
             rooms.into_iter().for_each(|room| unsafe { alloc::dealloc(room.as_ptr(), layout) });
         }
         self.buffers.borrow_mut().rest();
+        own::rest();
         memory::rest();
     }
 

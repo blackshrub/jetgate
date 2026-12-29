@@ -3,7 +3,7 @@ use super::{Client, Sender, includes};
 use crate::{
     http::{self, Body, Headers, write_field},
     known::Known,
-    part::{Part, Text},
+    part::{Part, Shared, Text},
     runtime::{self, here},
     setup::Ready,
     smaller::{LONGEST, Press, Whole, smallest},
@@ -107,7 +107,7 @@ pub async fn send_smaller(client: &mut Client<'_>, known: &mut Known<'_>, whole:
     if length <= LONGEST && sender.changes.is_none() {
         let mut head = sender.head.take().unwrap_or_default();
         if let Some((coding, form)) = form_of(known, &whole, sender.codings).await? {
-            let size = (*form).as_ref().len();
+            let size = form.bytes().len();
             sender.tell(known, &mut head, Some(coding), Some(size as u64));
             return client.answer(head, sender.body, Part::shared(form, 0, size), true).await;
         }
@@ -126,14 +126,14 @@ pub async fn send_smaller(client: &mut Client<'_>, known: &mut Known<'_>, whole:
 }
 
 /// The smallest form for this visitor, and how it is coded. Nothing if the text is better sent as it is.
-async fn form_of(known: &Known<'_>, whole: &Whole, codings: Codings) -> io::Result<Option<(Coding, Rc<dyn AsRef<[u8]>>)>> {
+async fn form_of(known: &Known<'_>, whole: &Whole, codings: Codings) -> io::Result<Option<(Coding, Rc<dyn Shared>)>> {
     let Some(coding) = codings.quickest() else { return Ok(None) };
     let mut has_waited = false;
     loop {
         let forms = whole.forms();
         if let Some(which) = smallest(forms, codings) {
             let form = whole.form(which);
-            return Ok(if (*form).as_ref().is_empty() { None } else { Some((Coding::ALL[which.kind], form)) });
+            return Ok(if form.bytes().is_empty() { None } else { Some((Coding::ALL[which.kind], form)) });
         }
         let (call, make) = runtime::call();
         let making = forms.begin(coding as usize, make);

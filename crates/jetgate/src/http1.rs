@@ -247,6 +247,12 @@ impl Client {
                 self.keep_alive = false;
             }
         }
+        if self.takes_a_pipe()
+            && matches!(body, Body::Length(_))
+            && let Some((file, range)) = first.file()
+        {
+            return self.send_file(head, &file, range).await;
+        }
         self.end_head(&mut head);
         let length = head.len() as u64;
         self.frame(&mut head, &mut first, last);
@@ -287,6 +293,11 @@ impl Client {
             }
         }
         self.sent.0 += part.len() as u64;
+        if self.takes_a_pipe()
+            && let Some((file, range)) = part.file()
+        {
+            return socket::send_file(&file, range, &self.socket, self.patience()).await;
+        }
         self.push(part).await
     }
 

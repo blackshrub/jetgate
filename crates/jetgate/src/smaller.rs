@@ -6,7 +6,8 @@ use crate::{
     known::Known,
     later::{Job, Later},
     learned::{Learned, Learner, Sample},
-    part::{Part, Text},
+    own::Own,
+    part::{Part, Shared, Text},
     runtime::{give_way, here},
     socket,
 };
@@ -15,6 +16,7 @@ use compress::{Coding, Codings, Encoder, LEAST_PADDING, Then};
 use config::{model::Compress, types};
 use std::{
     cell::{Cell, RefCell},
+    fs,
     hash::{BuildHasher, RandomState},
     io,
     rc::Rc,
@@ -316,16 +318,20 @@ pub enum Whole {
 }
 
 /// One of the forms of a page.
-struct FormOfPage(Arc<Stored>, Which);
+struct FormOfPage(Arc<Stored>, Which, Own);
 
-impl AsRef<[u8]> for FormOfPage {
-    fn as_ref(&self) -> &[u8] {
+impl Shared for FormOfPage {
+    fn bytes(&self) -> &[u8] {
         self.0.forms().bytes(self.1)
+    }
+
+    fn file(&self) -> Option<Arc<fs::File>> {
+        self.2.file(self.bytes())
     }
 }
 
-pub fn form_of_page(page: &Arc<Stored>, which: Which) -> Rc<dyn AsRef<[u8]>> {
-    Rc::new(FormOfPage(page.clone(), which))
+pub fn form_of_page(page: &Arc<Stored>, which: Which) -> Rc<dyn Shared> {
+    Rc::new(FormOfPage(page.clone(), which, Own::default()))
 }
 
 /// The smallest form that is there already.
@@ -354,7 +360,7 @@ impl Whole {
         }
     }
 
-    pub fn form(&self, which: Which) -> Rc<dyn AsRef<[u8]>> {
+    pub fn form(&self, which: Which) -> Rc<dyn Shared> {
         match self {
             Self::Page(page, _) => form_of_page(page, which),
             Self::File(file) => file.form(which),

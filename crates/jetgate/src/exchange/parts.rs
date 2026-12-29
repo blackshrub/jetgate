@@ -375,7 +375,7 @@ pub async fn send<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App
 /// Sends a part that is here. Returns whether the visitor has everything now.
 async fn send_page(client: &mut Client<'_>, plan: &mut Plan<'_>, page: &Arc<Stored>, sender: &mut Sender) -> io::Result<Option<bool>> {
     for piece in &*pieces_of(page) {
-        let length = (**piece).as_ref().len();
+        let length = piece.bytes().len();
         if sender.send(client, &mut plan.known, Part::shared(piece.clone(), 0, length), Then::More).await? {
             return Ok(Some(true));
         }

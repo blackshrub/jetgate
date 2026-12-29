@@ -443,7 +443,8 @@ fn files_have_no_names_and_are_gone_with_their_visitors() {
     }
 }
 
-/// A long file leaves straight out of the kernel, a short one out of memory, and a visitor who does not read makes both of them wait.
+/// A long file leaves straight out of the kernel, after some time from pages that only one worker has, and a short one out of memory. A
+/// visitor who does not read makes all of them wait.
 #[test]
 fn files_arrive_whole_at_a_slow_visitor() {
     let sizes = [100, 32_767, 32_768, 65_536, 262_144, 262_145, 3_000_000];
@@ -451,7 +452,7 @@ fn files_arrive_whole_at_a_slow_visitor() {
     let files: Vec<_> = texts.iter().map(|(name, text)| (&name[..], &text[..])).collect();
     let server = Server::with("* {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n", &files);
     let (mut asked, mut wanted) = (String::new(), Vec::new());
-    for _ in 0..3 {
+    for _ in 0..12 {
         for (size, (_, text)) in sizes.iter().zip(&texts) {
             asked += &request(&format!("/{size}"), "");
             wanted.push((200, text.as_bytes().to_vec()));

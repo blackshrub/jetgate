@@ -1,7 +1,7 @@
 //! What the server asks the kernel for without a ring.
 use crate::datagram;
 use std::{
-    fs::Permissions,
+    fs::{File, Permissions},
     io::{self, PipeReader, PipeWriter, Read},
     net::{IpAddr, SocketAddr, TcpStream},
     os::{
@@ -471,6 +471,12 @@ pub fn send_file(to: RawFd, file: RawFd, at: u64, most: usize) -> io::Result<usi
     let mut at = at as libc::off_t;
     // SAFETY: the place lives until the call has returned.
     moved(unsafe { libc::sendfile(to, file, &raw mut at, most) })
+}
+
+/// A file without a place, whose pages lie in memory.
+pub fn memory_file() -> io::Result<File> {
+    // SAFETY: the name ends with a zero, and nobody else has the number that comes back.
+    unsafe { checked(libc::memfd_create(c"page".as_ptr(), libc::MFD_CLOEXEC)).map(|descriptor| File::from_raw_fd(descriptor)) }
 }
 
 /// Tells the other side that nothing more comes from here, or, with `both`, that nothing is read any more either.

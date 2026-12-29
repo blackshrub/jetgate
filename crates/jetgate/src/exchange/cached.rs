@@ -7,7 +7,8 @@ use super::{
 use crate::{
     http::{self, Body, Head, write_field},
     known::{Known, bare},
-    part::{Part, Text},
+    own::Own,
+    part::{Part, Shared, Text},
     records,
     reuse::Reused,
     route::Next,
@@ -22,6 +23,7 @@ use config::{
 };
 use std::{
     cell::{Cell, OnceCell},
+    fs::File,
     future::{Future, ready},
     io::{self, ErrorKind, Write},
     rc::Rc,
@@ -33,19 +35,23 @@ use std::{
 const VAIN: u32 = 2;
 
 /// A piece of a page. The page counts as used until all of it has left.
-struct Piece(Arc<Stored>, usize);
+struct Piece(Arc<Stored>, usize, Own);
 
-impl AsRef<[u8]> for Piece {
-    fn as_ref(&self) -> &[u8] {
+impl Shared for Piece {
+    fn bytes(&self) -> &[u8] {
         &self.0.pieces()[self.1]
+    }
+
+    fn file(&self) -> Option<Arc<File>> {
+        self.2.file(self.bytes())
     }
 }
 
-type Bytes = Rc<dyn AsRef<[u8]>>;
+type Bytes = Rc<dyn Shared>;
 type Pieces = Rc<[Bytes]>;
 
 pub fn pieces_of(page: &Arc<Stored>) -> Pieces {
-    (0..page.pieces().len()).map(|number| Rc::new(Piece(page.clone(), number)) as Bytes).collect()
+    (0..page.pieces().len()).map(|number| Rc::new(Piece(page.clone(), number, Own::default())) as Bytes).collect()
 }
 
 /// What this worker has made of a page, for the next one who asks for it.
@@ -213,7 +219,7 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
             return Way::Made(Whole::Page(page.clone(), store(known).cloned()), sender);
         };
         let form = made.map_or_else(|| form_of_page(page, which), |made| made.form(page, which));
-        let (length, mut head) = ((*form).as_ref().len(), sender.head.take().unwrap_or_else(Text::new));
+        let (length, mut head) = (form.bytes().len(), sender.head.take().unwrap_or_else(Text::new));
         if length > 0 {
             if let Some(store) = store(known).filter(|_| !which.is_better) {
                 known.setup.live.improver.look_at_page(made.map(|made| &made.uses), sender.codings, page, store, known);
@@ -228,7 +234,7 @@ pub fn at_hand(plan: &mut Plan, app: &App, page: &Arc<Stored>, made: Option<&Mad
     let pieces = made.map_or_else(|| pieces_of(page), |made| made.pieces.get_or_init(|| pieces_of(page)).clone());
     let mut start = 0;
     for piece in &*pieces {
-        let end = start + (**piece).as_ref().len() as u64;
+        let end = start + piece.bytes().len() as u64;
         if range.start < end {
             if range.end > end {
                 break;
@@ -320,7 +326,7 @@ pub async fn go<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
 
 async fn send_all(client: &mut Client<'_>, known: &mut Known<'_>, pieces: Pieces, mut sender: Sender) -> io::Result<()> {
     for piece in &*pieces {
-        let length = (**piece).as_ref().len();
+        let length = piece.bytes().len();
         if sender.at + length as u64 <= sender.range.start {
             sender.at += length as u64;
         } else if sender.send(client, known, Part::shared(piece.clone(), 0, length), Then::More).await? {

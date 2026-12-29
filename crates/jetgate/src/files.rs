@@ -5,7 +5,8 @@ use crate::{
     http::{reason, values, write_field},
     known::Known,
     links::{self, Rule},
-    part::Part,
+    own::Own,
+    part::{Part, Shared},
     route,
     runtime::here,
     smaller,
@@ -94,7 +95,7 @@ pub struct File {
     pub date: String,
     etag: String,
     content: Content,
-    shared: Arc<Shared>,
+    shared: Arc<Common>,
     /// Its smaller forms as this worker sends them, and how often it did.
     forms: [[OnceCell<Rc<Form>>; 2]; KINDS],
     uses: Cell<u32>,
@@ -107,7 +108,7 @@ enum Content {
 
 /// What all workers have together of a file: its bytes if it is small, and its smaller forms. Each of them counts for itself who uses
 /// it, so that they do not have to wait for each other.
-struct Shared {
+struct Common {
     bytes: Option<(Vec<u8>, Room)>,
     /// The file itself, if it is worth more to send it out of the kernel than to copy it.
     open: Option<Arc<fs::File>>,
@@ -115,26 +116,34 @@ struct Shared {
     budget: Arc<Budget>,
 }
 
-struct Held(Arc<Shared>);
+struct Held(Arc<Common>, Own);
 
-impl AsRef<[u8]> for Held {
-    fn as_ref(&self) -> &[u8] {
+impl Shared for Held {
+    fn bytes(&self) -> &[u8] {
         self.0.bytes.as_ref().map_or(&[], |(bytes, _)| bytes)
+    }
+
+    fn file(&self) -> Option<Arc<fs::File>> {
+        self.1.file(self.bytes()).or_else(|| self.0.open.clone())
     }
 }
 
 /// A smaller form of a file.
-struct Form(Arc<Shared>, Which);
+struct Form(Arc<Common>, Which, Own);
 
-impl AsRef<[u8]> for Form {
-    fn as_ref(&self) -> &[u8] {
+impl Shared for Form {
+    fn bytes(&self) -> &[u8] {
         self.0.forms.bytes(self.1)
+    }
+
+    fn file(&self) -> Option<Arc<fs::File>> {
+        self.2.file(self.bytes())
     }
 }
 
 /// The files that some worker knows.
 pub struct Shelf {
-    known: Mutex<HashMap<Id, Weak<Shared>>>,
+    known: Mutex<HashMap<Id, Weak<Common>>>,
     budget: Arc<Budget>,
 }
 
@@ -146,14 +155,14 @@ impl Default for Shelf {
 
 impl Shelf {
     /// What there is of a file. Reads it if it is small, unless another worker has done that.
-    fn share(&self, id: Id, file: &fs::File) -> Arc<Shared> {
+    fn share(&self, id: Id, file: &fs::File) -> Arc<Common> {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(shared) = known.get(&id).and_then(Weak::upgrade) {
             return shared;
         }
         let bytes = self.read(id.size, file);
         let open = if bytes.is_some() && id.size >= MUCH { file.try_clone().ok().map(Arc::new) } else { None };
-        let shared = Arc::new(Shared { bytes, open, forms: Forms::default(), budget: self.budget.clone() });
+        let shared = Arc::new(Common { bytes, open, forms: Forms::default(), budget: self.budget.clone() });
         if known.len() > MANY {
             known.retain(|_, shared| shared.strong_count() > 0);
         }
@@ -196,7 +205,7 @@ impl File {
             modified,
             date: clock::date(modified),
             etag: if is_drive { etag(&about) } else { format!("\"{modified:x}-{:x}\"", id.size) },
-            content: if is_held { Content::Held(Rc::new(Held(shared.clone()))) } else { Content::Open(Arc::new(file)) },
+            content: if is_held { Content::Held(Rc::new(Held(shared.clone(), Own::default()))) } else { Content::Open(Arc::new(file)) },
             shared,
             forms: Default::default(),
             uses: Cell::default(),
@@ -212,8 +221,10 @@ impl File {
         self.shared.bytes.as_ref().map(|(bytes, _)| &bytes[..])
     }
 
-    pub fn form(&self, which: Which) -> Rc<dyn AsRef<[u8]>> {
-        self.forms[which.kind][usize::from(which.is_better)].get_or_init(|| Rc::new(Form(self.shared.clone(), which))).clone()
+    pub fn form(&self, which: Which) -> Rc<dyn Shared> {
+        self.forms[which.kind][usize::from(which.is_better)]
+            .get_or_init(|| Rc::new(Form(self.shared.clone(), which, Own::default())))
+            .clone()
     }
 
     /// Room for a form.
@@ -255,12 +266,7 @@ impl File {
 
     /// A file that is not in memory.
     pub fn on_disk(&self) -> io::Result<&Arc<fs::File>> {
-        if let Content::Open(file) = &self.content { Ok(file) } else { self.shared.open.as_ref().ok_or(ErrorKind::NotFound.into()) }
-    }
-
-    /// Whether this much of it leaves faster out of the kernel, although it is in memory too.
-    pub fn is_better_open(&self, range: &Range<u64>) -> bool {
-        self.shared.open.is_some() && range.end - range.start >= MUCH
+        if let Content::Open(file) = &self.content { Ok(file) } else { Err(ErrorKind::NotFound.into()) }
     }
 }
 
@@ -444,7 +450,7 @@ pub enum Sent {
     /// The file, or one that lies next to it.
     File(Rc<File>),
     /// A smaller form that is in memory.
-    Form(Rc<dyn AsRef<[u8]>>),
+    Form(Rc<dyn Shared>),
     /// All of it in a smaller form that has to be made first, or with other texts in it.
     Made(Rc<File>, Codings),
 }
@@ -478,7 +484,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
     // What this server has made of the file, or will make of it.
     let own = own.filter(|_| lies.is_none() && !codings.is_empty() && status != 206);
     let form = own.filter(|_| !is_changed).and_then(|_| smaller::smallest(plain.forms(), codings)).map(|which| (which, plain.form(which)));
-    let is_as_it_is = form.as_ref().is_some_and(|(_, bytes)| (**bytes).as_ref().is_empty());
+    let is_as_it_is = form.as_ref().is_some_and(|(_, bytes)| bytes.bytes().is_empty());
     let own = own.filter(|_| !is_as_it_is);
     let (mut length, mut coding, mut what) = (Some(all.end - all.start), lies.map(|(coding, _)| *coding), Sent::File(file.clone()));
     match (own, form) {
@@ -487,7 +493,7 @@ pub fn choose(known: &mut Known, entry: &Entry, head: &mut Vec<u8>) -> Result<Ch
             if !which.is_better {
                 plain.improve(known, codings);
             }
-            let size = (*bytes).as_ref().len() as u64;
+            let size = bytes.bytes().len() as u64;
             (length, coding, all, what) = (Some(size), Some(Coding::ALL[which.kind]), 0..size, Sent::Form(bytes));
         }
         (Some(_), None) if known.is_head() => (length, coding) = (None, codings.quickest()),

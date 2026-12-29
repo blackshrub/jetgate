@@ -93,6 +93,39 @@ fn a_page_is_asked_for_once() {
     assert_eq!(origin.count("/page?2"), 1);
 }
 
+/// A long page that is sent often leaves out of the kernel, whole or in part, also if it is kept in several pieces, and so does its
+/// smaller form.
+#[test]
+fn a_long_page_arrives_whole_each_time() {
+    let text = |target: &str| {
+        let length = target.rsplit('/').next().unwrap().parse().unwrap();
+        (0..length).map(|n: usize| b'a' + (n / 7 % 23 + n / 40_000) as u8 % 26).collect::<Vec<u8>>()
+    };
+    let origin = Origin::new(move |head, _, stream| {
+        reply(stream, 200, &format!("{LONG}Content-Type: application/octet-stream\r\n"), &text(target(head)));
+    });
+    for has_ring in [true, false] {
+        let site = format!("listen 127.0.0.1:0\nrules off\ncache 16m\napp {}", origin.address);
+        let server = Server::begin(&format!("example.org {{\n{site}\n}}\n"), &[], has_ring);
+        let mut stream = server.connect();
+        for _ in 0..24 {
+            for length in [1_000, 32_768, 65_536, 400_000] {
+                let page = format!("/{length}");
+                let whole = text(&page);
+                for (more, range) in [("", 0..length), (&*format!("Range: bytes=5-{}\r\n", length - 9), 5..length - 8)] {
+                    stream.write_all(request(&page, more).as_bytes()).unwrap();
+                    let (status, came) = next_answer(&mut std::io::BufReader::new(&stream));
+                    assert!(
+                        status == if more.is_empty() { 200 } else { 206 } && came == whole[range],
+                        "{page} {more}: {status}, {}",
+                        came.len()
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn many_at_once_ask_the_application_once() {
     for has_ring in [true, false] {
