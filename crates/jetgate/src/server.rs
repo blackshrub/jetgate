@@ -37,8 +37,6 @@ use std::{
 
 /// A worker keeps a new client as long as it has at most this part more of them than another one. Whoever has more answers more slowly.
 const EVEN: usize = 32;
-/// How many requests take as long as a handshake.
-const HANDSHAKE: u32 = 16;
 /// More workers than this cannot tell each other about connections, nor can they do so for more doors.
 pub const WORKERS: u32 = 10;
 pub const MOST_WORKERS: usize = 1 << WORKERS;
@@ -618,7 +616,7 @@ fn complain(visitor: &Visitor) {
 /// Goes through the handshake with somebody of whom these bytes have come already. Returns what has come behind it, or nothing if it
 /// has failed.
 pub async fn encrypt(socket: &mut Socket, visitor: &mut Visitor, port: &Port, came: Part) -> Option<Part> {
-    Turn::to_begin(HANDSHAKE).await;
+    Turn::to_begin_heavy().await;
     let connection = port.tls.connection(Some(visitor.reached().ip()));
     let Ok(first) = socket.encrypt(connection, came).await else {
         with_worker(|worker| worker.handshakes.borrow_mut().failed += 1);

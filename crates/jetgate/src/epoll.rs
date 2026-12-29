@@ -404,10 +404,10 @@ impl Epoll {
         jobs.len() >= JOBS || jobs.iter().any(|job| matches!(job, Job::Start(_, Ask::Send { to, .. }) if is_made(*to)))
     }
 
-    /// Asks epoll where something has happened. If the worker `is_idle`, waits until it does.
-    pub fn look(&mut self, is_idle: bool) -> io::Result<()> {
+    /// Asks epoll where something has happened. If the worker `is_idle`, waits until it does. If it `is_late`, asks in any case.
+    pub fn look(&mut self, is_idle: bool, is_late: bool) -> io::Result<()> {
         self.turns += 1;
-        if !is_idle && self.turns < TURNS {
+        if !is_idle && !is_late && self.turns < TURNS {
             return Ok(());
         }
         self.turns = 0;
@@ -666,7 +666,7 @@ fn whoever_has_waited_longest_comes_first() {
     epoll.work(&mut jobs, &mut buffers, &mut done);
     pairs.iter_mut().for_each(|(_, other)| other.write_all(b"Two").unwrap());
     done.clear();
-    epoll.look(true).unwrap();
+    epoll.look(true, false).unwrap();
     while epoll.hear(&mut buffers, &mut done) {}
     assert!(done.iter().map(|&(tag, ..)| tag).eq((0..40).rev()), "{done:?}");
 }

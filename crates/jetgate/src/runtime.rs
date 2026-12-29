@@ -55,8 +55,8 @@ const EARLY: usize = 64;
 /// The same for all other memory. Its sizes are rounded up to the next step, so that few of them are enough for everything.
 const STEP: usize = 64;
 const STEPS: usize = 96;
-/// So much that is new may begin before the kernel is called again. An answer costs one, a handshake much more. With fewer at a
-/// time, the application falls asleep between them, and to wake it costs more than the wait saves.
+/// So many new requests may begin before the kernel is called again. With fewer at a time, the application falls asleep between them,
+/// and to wake it costs more than the wait saves.
 const NEW: u32 = 128;
 /// How many rounds may pass without a free buffer.
 const PATIENCE: u8 = 2;
@@ -309,6 +309,8 @@ pub struct Runtime {
     current: Cell<u32>,
     /// Those who wait for their turn to begin something new, the one whose turn it is, and what may still begin now.
     newcomers: RefCell<VecDeque<u32>>,
+    /// Those whose beginning takes long, such as a handshake.
+    heavies: RefCell<VecDeque<u32>>,
     called: Cell<u32>,
     places: Cell<u32>,
     operations: RefCell<Slab<Operation>>,
@@ -359,6 +361,7 @@ fn begin(buffers: Buffers, jobs: Option<&'static RefCell<Vec<Job>>>, listen: Lis
         spare: Cell::default(),
         current: Cell::new(NOBODY),
         newcomers: RefCell::default(),
+        heavies: RefCell::default(),
         called: Cell::new(NOBODY),
         places: Cell::new(NEW),
         operations: RefCell::default(),
@@ -415,6 +418,7 @@ pub fn run(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io::Result
             Err(e) if ![libc::EINTR, libc::EBUSY, libc::EAGAIN].contains(&e.raw_os_error().unwrap_or(0)) => return Err(e),
             _ => {}
         }
+        runtime.begin_heavy();
         submissions.sync();
         completions.sync();
         runtime.resume();
@@ -441,7 +445,11 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
             }
         });
         runtime.do_jobs(&mut epoll, jobs, &mut done);
-        epoll.look(is_idle && done.is_empty())?;
+        let is_late = runtime.begin_heavy();
+        if is_late {
+            runtime.do_jobs(&mut epoll, jobs, &mut done);
+        }
+        epoll.look(is_idle && done.is_empty(), is_late)?;
         runtime.resume();
         runtime.look_at_clocks();
         while epoll.hear(&mut runtime.buffers.borrow_mut(), &mut done) {
@@ -551,12 +559,23 @@ impl Runtime {
         }
         self.called.set(NOBODY);
         self.places.set(NEW);
-        let is_done = self.feed() && self.newcomers.borrow().is_empty();
+        let is_done = self.feed() && self.newcomers.borrow().is_empty() && self.heavies.borrow().is_empty();
         is_done && self.ready.borrow().is_empty() && self.later.borrow().is_empty()
     }
 
     fn pop_newcomer(&self) -> Option<u32> {
         self.newcomers.borrow_mut().pop_front()
+    }
+
+    /// Has one of those begin that take long. Returns whether there was one. What was asked of the kernel should be on its way by then, and
+    /// afterwards the kernel has to be asked what has come meanwhile: a handshake takes as long as ten requests, so a request must never
+    /// wait for more than one.
+    fn begin_heavy(&self) -> bool {
+        let Some(task) = self.heavies.borrow_mut().pop_front() else { return false };
+        self.called.set(task);
+        self.poll(task);
+        self.called.set(NOBODY);
+        true
     }
 
     /// Lets those go on that have waited for a call of the kernel.
@@ -909,16 +928,22 @@ impl Runtime {
     }
 }
 
-/// Waits for the turn to begin something new that costs so much. What has begun before goes first: it is over sooner then, and
-/// others can have its memory and its connection to the application. However many come at once, only a few are under way.
+/// Waits for the turn to begin something new. What has begun before goes first: it is over sooner then, and others can have its memory
+/// and its connection to the application. However many come at once, only a few are under way.
 pub struct Turn {
-    cost: u32,
+    is_heavy: bool,
     is_waiting: bool,
 }
 
 impl Turn {
-    pub fn to_begin(cost: u32) -> Self {
-        Self { cost, is_waiting: false }
+    /// For a request.
+    pub fn to_begin() -> Self {
+        Self { is_heavy: false, is_waiting: false }
+    }
+
+    /// For what takes as long as many requests. All of them go first.
+    pub fn to_begin_heavy() -> Self {
+        Self { is_heavy: true, is_waiting: false }
     }
 }
 
@@ -928,15 +953,15 @@ impl Future for Turn {
     fn poll(mut self: Pin<&mut Self>, _: &mut Context) -> Poll<()> {
         let runtime = here();
         let current = runtime.current.get();
-        let mut newcomers = runtime.newcomers.borrow_mut();
-        let is_free = !self.is_waiting && runtime.places.get() > 0 && newcomers.is_empty();
+        let mut waiting = if self.is_heavy { &runtime.heavies } else { &runtime.newcomers }.borrow_mut();
+        let is_free = !self.is_heavy && !self.is_waiting && runtime.places.get() > 0 && waiting.is_empty();
         if is_free || runtime.called.get() == current {
             runtime.called.set(NOBODY);
-            runtime.places.set(runtime.places.get().saturating_sub(self.cost));
+            runtime.places.set(runtime.places.get().saturating_sub(1));
             return Poll::Ready(());
         }
         if !mem::replace(&mut self.is_waiting, true) {
-            newcomers.push_back(current);
+            waiting.push_back(current);
         }
         Poll::Pending
     }

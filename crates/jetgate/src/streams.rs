@@ -131,7 +131,7 @@ pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, reque
 #[expect(clippy::manual_async_fn, reason = "see above")]
 fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) -> impl Future<Output = ()> {
     async move {
-        Turn::to_begin(1).await;
+        Turn::to_begin().await;
         let Some(setup) = server::current() else { return };
         let plan = {
             visitor.requests.set(visitor.requests.get() + 1);

@@ -125,7 +125,7 @@ pub fn serve(socket: Socket, visitor: Visitor, held: Part, counted: Counted) -> 
                     Err(_) => break,
                 }
             }
-            Turn::to_begin(1).await;
+            Turn::to_begin().await;
             if client.held.starts_with(PREFACE) && visitor.requests.get() == 0 {
                 // It speaks HTTP/2 without having asked.
                 here().spawn(http2::serve(client.socket, visitor, client.held, counted));
