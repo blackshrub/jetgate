@@ -520,13 +520,6 @@ pub async fn read(file: &Arc<File>, range: Range<u64>) -> io::Result<Part> {
     }
 }
 
-/// Where a long body comes from.
-pub enum Source<'a> {
-    Socket(&'a Socket),
-    /// An open file, and the place where it goes on.
-    File(RawFd, u64),
-}
-
 /// An error on the side that something comes from.
 #[derive(Debug)]
 struct OfSource(io::Error);
@@ -596,7 +589,7 @@ async fn wait_for(to: impl Future<Output = io::Result<()>>, patience: &mut Optio
 /// Moves this much to a connection without taking it out of the kernel. Each side may be silent for so long. If somebody else loses
 /// patience, this returns what was on its way.
 pub async fn pump(
-    mut from: Source<'_>,
+    from: &Socket,
     to: &Socket,
     left: &mut u64,
     times: (Duration, Duration),
@@ -612,17 +605,10 @@ pub async fn pump(
     while inside > 0 || *left > 0 {
         if inside == 0 {
             let most = (*left).min(TURN as u64) as usize;
-            let filled = match &from {
-                Source::Socket(socket) => pipe.fill(socket.descriptor, None, most),
-                Source::File(file, at) => pipe.fill(*file, Some(*at as i64), most),
-            };
-            match filled {
+            match pipe.fill(from.descriptor, most) {
                 Ok(0) => return Err(of_source(ErrorKind::UnexpectedEof.into())),
                 Ok(came) => {
                     inside = came;
-                    if let Source::File(_, at) = &mut from {
-                        *at += came as u64;
-                    }
                     *left -= came as u64;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -630,10 +616,7 @@ pub async fn pump(
                         net::uncork(to.descriptor);
                     }
                     here().limit(times.0);
-                    match &from {
-                        Source::Socket(socket) => socket.ready(libc::POLLIN | libc::POLLRDHUP).await.map_err(of_source)?,
-                        Source::File(..) => return Err(of_source(e)),
-                    }
+                    from.ready(libc::POLLIN | libc::POLLRDHUP).await.map_err(of_source)?;
                     continue;
                 }
                 Err(e) => return Err(of_source(e)),
@@ -667,6 +650,29 @@ pub async fn pump(
         }
     });
     Ok(rest)
+}
+
+/// Sends a part of a file, once everything before it has left. The client may be silent for so long.
+pub async fn send_file(file: &File, range: Range<u64>, to: &Socket, silence: Duration) -> io::Result<()> {
+    here().limit(silence);
+    to.flush().await?;
+    let (mut at, mut moved) = (range.start, 0);
+    while at < range.end {
+        match net::send_file(to.descriptor, file.as_raw_fd(), at, (range.end - at).min(TURN as u64) as usize) {
+            Ok(0) => return Err(ErrorKind::UnexpectedEof.into()),
+            Ok(went) => (at, moved) = (at + went as u64, moved + went),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                here().limit(silence);
+                to.ready(libc::POLLOUT).await?;
+            }
+            Err(e) => return Err(e),
+        }
+        if moved >= TURN {
+            moved = 0;
+            give_way().await;
+        }
+    }
+    Ok(())
 }
 
 pub enum Either<A, B> {

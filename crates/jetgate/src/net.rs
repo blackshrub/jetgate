@@ -466,6 +466,13 @@ pub fn send_start(to: RawFd, bytes: &[u8]) -> io::Result<usize> {
     moved(unsafe { libc::send(to, bytes.as_ptr().cast(), bytes.len(), flags) })
 }
 
+/// Sends a part of a file without taking it out of the kernel. Returns how much has left.
+pub fn send_file(to: RawFd, file: RawFd, at: u64, most: usize) -> io::Result<usize> {
+    let mut at = at as libc::off_t;
+    // SAFETY: the place lives until the call has returned.
+    moved(unsafe { libc::sendfile(to, file, &raw mut at, most) })
+}
+
 /// Tells the other side that nothing more comes from here, or, with `both`, that nothing is read any more either.
 pub fn shut(socket: RawFd, both: bool) {
     // SAFETY: the call takes no pointer.
@@ -515,13 +522,13 @@ impl Pipe {
         io::pipe().map(|(exit, entry)| Self { entry, exit })
     }
 
-    /// Takes something out of a connection, or out of a file at this place.
-    pub fn fill(&self, from: RawFd, at: Option<i64>, most: usize) -> io::Result<usize> {
-        splice(from, at, self.entry.as_raw_fd(), most, 0)
+    /// Takes something out of a connection.
+    pub fn fill(&self, from: RawFd, most: usize) -> io::Result<usize> {
+        splice(from, self.entry.as_raw_fd(), most, 0)
     }
 
     pub fn drain(&self, to: RawFd, length: usize, more_follows: bool) -> io::Result<usize> {
-        splice(self.exit.as_raw_fd(), None, to, length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
+        splice(self.exit.as_raw_fd(), to, length, if more_follows { libc::SPLICE_F_MORE } else { 0 })
     }
 
     /// Takes this much out of it into memory. All of it has to be in there already.
@@ -530,10 +537,9 @@ impl Pipe {
     }
 }
 
-fn splice(from: RawFd, mut at: Option<i64>, to: RawFd, most: usize, flags: u32) -> io::Result<usize> {
-    let at = at.as_mut().map_or(ptr::null_mut(), |at| &raw mut *at);
-    // SAFETY: the place lives until the call has returned, and the other pointer is empty.
-    moved(unsafe { libc::splice(from, at, to, ptr::null_mut(), most, flags | libc::SPLICE_F_NONBLOCK) })
+fn splice(from: RawFd, to: RawFd, most: usize, flags: u32) -> io::Result<usize> {
+    // SAFETY: both pointers are empty.
+    moved(unsafe { libc::splice(from, ptr::null_mut(), to, ptr::null_mut(), most, flags | libc::SPLICE_F_NONBLOCK) })
 }
 
 #[cfg(test)]

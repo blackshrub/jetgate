@@ -442,3 +442,32 @@ fn files_have_no_names_and_are_gone_with_their_visitors() {
         thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// A long file leaves straight out of the kernel, a short one out of memory, and a visitor who does not read makes both of them wait.
+#[test]
+fn files_arrive_whole_at_a_slow_visitor() {
+    let sizes = [100, 32_767, 32_768, 65_536, 262_144, 262_145, 3_000_000];
+    let texts = sizes.map(|size| (format!("www/{size}"), "0123456789abcde\n".repeat(size / 16 + 1)[..size].to_owned()));
+    let files: Vec<_> = texts.iter().map(|(name, text)| (&name[..], &text[..])).collect();
+    let server = Server::with("* {\nlisten 127.0.0.1:0\nrules off\nfiles www\n}\n", &files);
+    let (mut asked, mut wanted) = (String::new(), Vec::new());
+    for _ in 0..3 {
+        for (size, (_, text)) in sizes.iter().zip(&texts) {
+            asked += &request(&format!("/{size}"), "");
+            wanted.push((200, text.as_bytes().to_vec()));
+            // Parts that begin and end somewhere, shorter and longer than what leaves out of the kernel.
+            for (from, to) in [(1, size / 2), (size / 3, size - 1)] {
+                asked += &request(&format!("/{size}"), &format!("Range: bytes={from}-{to}\r\n"));
+                wanted.push((206, text.as_bytes()[from..=to].to_vec()));
+            }
+        }
+    }
+    let mut stream = server.connect();
+    stream.write_all(asked.as_bytes()).unwrap();
+    wait();
+    let mut reader = BufReader::new(stream);
+    for (number, wanted) in wanted.iter().enumerate() {
+        let came = next_answer(&mut reader);
+        assert!(came == *wanted, "answer {number}: {} with {} bytes instead of {} with {}", came.0, came.1.len(), wanted.0, wanted.1.len());
+    }
+}

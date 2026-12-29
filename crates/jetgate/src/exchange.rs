@@ -1000,7 +1000,8 @@ async fn send_file(client: &mut Client<'_>, known: &mut Known<'_>, mut head: Tex
             return Reused::new(send_smaller(client, known, Whole::File(file), sender)).await;
         }
     };
-    if let Some(part) = file.part(&range) {
+    let is_open = matches!(client, Client::One(one) if !one.is_secure()) && file.is_better_open(&range);
+    if !is_open && let Some(part) = file.part(&range) {
         return client.answer(head, length, part, true).await;
     }
     match client {
@@ -2190,8 +2191,10 @@ async fn deliver<'s>(
         (None, Body::Chunked) => Rest::Chunks(Chunks::default()),
         (None, Body::UntilClose) => Rest::UntilClose,
     };
-    // The start of a large answer is short, so that the rest does not have to be copied.
-    let length = if let Body::Length(length) = body { Some(length + 512).filter(|&whole| whole <= LARGE) } else { Some(0) };
+    // What is encrypted has to be copied anyway, and does not stay in its buffer. So as much as possible comes and goes at once.
+    let is_sealed = matches!(client, Client::One(one) if one.is_secure());
+    // Otherwise the start of a large answer is short, so that the rest does not have to be copied.
+    let length = if let Body::Length(length) = body { Some(length + 512).filter(|&whole| is_sealed || whole <= LARGE) } else { Some(0) };
     // An answer that came before the whole request did ends the connection it came on.
     let reusable = reusable && plan.is_sent && !link.is_sending();
     let mut source = Source { busy, link, rest, reusable, length, time, learner };
@@ -2311,7 +2314,7 @@ async fn deliver<'s>(
         (part, last) = (rest, *left == 0);
         Feed::Ahead(ahead::begin(source, None, room(), finishes))
     } else {
-        source.link.kind.set(Kind::Long);
+        source.link.kind.set(if is_sealed { widest() } else { Kind::Long });
         Feed::App(source)
     };
     loop {
@@ -2413,10 +2416,19 @@ async fn inspect_answer<'s>(
     Ok(next.map_or(Ok(last), Err))
 }
 
+/// The largest buffers there are.
+fn widest() -> Kind {
+    if here().make_buffers(Kind::Wide).is_ok() { Kind::Wide } else { Kind::Long }
+}
+
 /// Keeps a connection for the next request. The next answer will probably be as long as this one.
 fn give_back(member: &Rc<Member>, link: Connected, reusable: bool, length: Option<u64>) {
     if reusable {
-        link.kind.set(length.map_or(Kind::Short, |length| Kind::fitting(Some(length))));
+        link.kind.set(match length {
+            Some(length) if length > LARGE => widest(),
+            Some(length) => Kind::fitting(Some(length)),
+            None => Kind::Short,
+        });
         member.keep(link);
     }
 }

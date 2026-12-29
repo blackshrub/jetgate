@@ -10,7 +10,7 @@ use crate::{
     runtime::{Turn, here, sleep},
     server::{self, Counted},
     setup::Setup,
-    socket::{self, MUCH, Patience, Socket, Source},
+    socket::{self, MUCH, Patience, Socket},
 };
 use config::model::{self, REQUEST_HEAD};
 use std::{
@@ -19,7 +19,6 @@ use std::{
     io::{self, Write},
     mem,
     ops::Range,
-    os::fd::AsRawFd,
     rc::Rc,
     sync::Arc,
     task::Poll,
@@ -333,6 +332,10 @@ impl Client {
         Ok(mem::replace(&mut self.held, Part::EMPTY))
     }
 
+    pub fn is_secure(&self) -> bool {
+        self.socket.is_secure()
+    }
+
     /// Whether the rest of the body can come straight from another connection.
     pub fn takes_a_pipe(&self) -> bool {
         self.chunked.is_none() && !self.socket.is_secure() && self.pace.is_none()
@@ -353,7 +356,9 @@ impl Client {
         self.sent = ((head.len() + start.len()) as u64 + *left, head.len() as u64);
         start.prepend(&head);
         drop(head);
-        let rest = self.pour(start, Source::Socket(from), left, silence, patience).await?;
+        self.socket.flush().await?;
+        self.socket.send_now(start);
+        let rest = socket::pump(from, &self.socket, left, (silence, self.patience()), patience).await?;
         if let Some(rest) = &rest {
             self.sent.0 -= *left + rest.len() as u64;
         }
@@ -369,10 +374,9 @@ impl Client {
         let left = range.end - range.start;
         self.sent = (head.len() as u64 + left, head.len() as u64);
         if !self.socket.is_secure() {
-            return self
-                .pour(head.into(), Source::File(file.as_raw_fd(), range.start), &mut { left }, Duration::ZERO, None)
-                .await
-                .map(|_| ());
+            self.socket.flush().await?;
+            self.socket.send_now(head.into());
+            return socket::send_file(file, range, &self.socket, self.patience()).await;
         }
         let (mut at, mut head) = (range.start, Some(head));
         while at < range.end {
@@ -402,18 +406,9 @@ impl Client {
         Ok(())
     }
 
-    async fn pour(
-        &mut self,
-        start: Part,
-        from: Source<'_>,
-        left: &mut u64,
-        silence: Duration,
-        patience: Option<&mut Patience>,
-    ) -> io::Result<Option<Text>> {
-        self.socket.flush().await?;
-        self.socket.send_now(start);
-        let times = (silence, Duration::from_millis(self.times.send.into()));
-        socket::pump(from, &self.socket, left, times, patience).await
+    /// So long the client may take nothing.
+    fn patience(&self) -> Duration {
+        Duration::from_millis(self.times.send.into())
     }
 
     /// Writes what the client has to know about the connection, and the empty line.

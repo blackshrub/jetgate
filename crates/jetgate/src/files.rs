@@ -34,6 +34,8 @@ use std::{
 const FRESH: u64 = 1000;
 /// Files up to this size stay in memory,
 const SMALL: u64 = 256 * 1024;
+/// and from this size on also open,
+const MUCH: u64 = 32 * 1024;
 /// unless all of them together would need more than this, with their smaller forms.
 const TOGETHER: u64 = 64 << 20;
 /// So many places a worker remembers.
@@ -107,6 +109,8 @@ enum Content {
 /// it, so that they do not have to wait for each other.
 struct Shared {
     bytes: Option<(Vec<u8>, Room)>,
+    /// The file itself, if it is worth more to send it out of the kernel than to copy it.
+    open: Option<Arc<fs::File>>,
     forms: Forms,
     budget: Arc<Budget>,
 }
@@ -147,7 +151,9 @@ impl Shelf {
         if let Some(shared) = known.get(&id).and_then(Weak::upgrade) {
             return shared;
         }
-        let shared = Arc::new(Shared { bytes: self.read(id.size, file), forms: Forms::default(), budget: self.budget.clone() });
+        let bytes = self.read(id.size, file);
+        let open = if bytes.is_some() && id.size >= MUCH { file.try_clone().ok().map(Arc::new) } else { None };
+        let shared = Arc::new(Shared { bytes, open, forms: Forms::default(), budget: self.budget.clone() });
         if known.len() > MANY {
             known.retain(|_, shared| shared.strong_count() > 0);
         }
@@ -249,7 +255,12 @@ impl File {
 
     /// A file that is not in memory.
     pub fn on_disk(&self) -> io::Result<&Arc<fs::File>> {
-        if let Content::Open(file) = &self.content { Ok(file) } else { Err(ErrorKind::NotFound.into()) }
+        if let Content::Open(file) = &self.content { Ok(file) } else { self.shared.open.as_ref().ok_or(ErrorKind::NotFound.into()) }
+    }
+
+    /// Whether this much of it leaves faster out of the kernel, although it is in memory too.
+    pub fn is_better_open(&self, range: &Range<u64>) -> bool {
+        self.shared.open.is_some() && range.end - range.start >= MUCH
     }
 }
 

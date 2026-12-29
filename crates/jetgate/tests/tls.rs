@@ -3,7 +3,7 @@ mod common;
 
 use common::{
     authority::*,
-    origin::{check_stays, shop},
+    origin::{Origin, check_stays, reply, shop, target},
     *,
 };
 use rustls::{ClientConfig, ClientConnection, StreamOwned, crypto::aws_lc_rs::kx_group, pki_types::ServerName};
@@ -95,6 +95,26 @@ fn a_visitor_hears_something_right_after_the_handshake() {
 
     let mut stream = BufReader::new(StreamOwned::new(visitor, socket));
     assert_eq!(ask(&mut stream, "/", "").0, 200);
+}
+
+/// A long answer is taken from the application in one large piece, a short one in a small piece, and one connection has all of them.
+#[test]
+fn answers_of_every_length_arrive_whole() {
+    let size = |target: &str| target.rsplit('/').next().unwrap().parse().unwrap();
+    let origin = Origin::new(move |head, _, stream| reply(stream, 200, "", &body(size(target(head)))));
+    let sizes = [1, 70_000, 3_000, 19_968, 20_481, 65_536, 65_537, 69_000, 69_120, 500, 300_000, 1_000_000, 32_768];
+    let texts = sizes.map(|size| (format!("www/{size}"), "0123456789abcde\n".repeat(size / 16 + 1)[..size].to_owned()));
+    let files: Vec<_> = texts.iter().map(|(name, text)| (&name[..], &text[..])).collect();
+    let server = start(&format!("/file/* files www\n /* app http://{}/", origin.address), "respond 200", &files);
+    let mut stream = visit(&server, "site.test", &client(false, false));
+    for _ in 0..3 {
+        for (size, (_, text)) in sizes.iter().zip(&texts) {
+            let (status, _, came) = ask(&mut stream, &format!("/app/{size}"), "");
+            assert!(status == 200 && came == body(*size), "{size} from the application: {status}, {} bytes", came.len());
+            let (status, _, came) = ask(&mut stream, &format!("/file/{size}"), "");
+            assert!(status == 200 && came == text.as_bytes(), "{size} from a file: {status}, {} bytes", came.len());
+        }
+    }
 }
 
 #[test]
