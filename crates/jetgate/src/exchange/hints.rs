@@ -15,7 +15,10 @@ use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
     mem,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
 };
 
 /// Files that are told for one page.
@@ -36,6 +39,8 @@ type Name = Arc<str>;
 #[derive(Default)]
 pub struct Hints {
     hasher: RandomState,
+    /// Whether any page is known. Without one, no worker waits for the others because of an answer that is no page.
+    has_pages: AtomicBool,
     lists: Mutex<Lists>,
 }
 
@@ -106,6 +111,7 @@ impl Hints {
             (is_open || is_sure).then(|| Named { name: same.unwrap_or(name), is_sure })
         });
         pages.insert(page, named.collect());
+        self.has_pages.store(true, Relaxed);
     }
 
     /// There is no page any more, or one that cannot be read.
@@ -283,12 +289,15 @@ impl Learner {
         if !may_open(known) || known.is_page || known.target().contains(&b'?') || matches!(r.status, 304 | 500..) {
             return None;
         }
-        let (hints, host, path) = (&known.setup.live.hints, host(known), known.asked_path().to_vec());
-        let coding = is_zipped(r.header(b"content-encoding"));
-        let Some(is_zipped) = coding.filter(|_| r.status == 200 && is_html(r.header(b"content-type"))) else {
-            hints.forget(&host, &path);
+        let hints = &known.setup.live.hints;
+        let is_page = r.status == 200 && is_html(r.header(b"content-type"));
+        let Some(is_zipped) = is_page.then(|| is_zipped(r.header(b"content-encoding"))).flatten() else {
+            if hints.has_pages.load(Relaxed) {
+                hints.forget(&host(known), known.asked_path());
+            }
             return None;
         };
+        let (host, path) = (host(known), known.asked_path().to_vec());
         let mut head = Head::new(&host, is_zipped);
         r.all(b"link").for_each(|value| head.header(value));
         Some(Box::new(Self { hints: hints.clone(), host, path, is_open: is_open(known), head }))
