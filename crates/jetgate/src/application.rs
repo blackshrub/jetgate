@@ -53,6 +53,10 @@ const LOOKED_UP_AGAIN: Duration = Duration::from_secs(10);
 /// PHP-FPM and its like keep a process busy with each connection, also with one that nobody uses. A request that has waited this long may
 /// be waiting for such a process.
 const LET_GO: Duration = Duration::from_millis(5);
+/// How many milliseconds a connection may wait for the next request when there are already as many as should be kept.
+const MOMENT: u64 = 1000;
+/// With no more idle connections than this, the first one that is closed has all of them looked at.
+const ALWAYS: usize = 64;
 /// How many requests wait for each of these applications, in all workers together.
 static WAITING: LazyLock<Mutex<HashMap<String, Arc<AtomicU32>>>> = LazyLock::new(Mutex::default);
 
@@ -192,6 +196,8 @@ pub struct Member {
     keep_time: u64,
     /// The task that removes those which the application has closed.
     sweeper: Cell<Option<u32>>,
+    /// Whether it has to look at all of them.
+    is_swept: Cell<bool>,
     /// Known once a request had to wait for a process.
     waiting: OnceCell<Arc<AtomicU32>>,
     numbers: Rc<RefCell<OfMember>>,
@@ -399,6 +405,7 @@ impl Member {
             keep: group.keep,
             keep_time: group.keep_time.as_millis() as u64,
             sweeper: Cell::new(None),
+            is_swept: Cell::new(false),
             waiting: OnceCell::new(),
             numbers: Rc::default(),
         }
@@ -464,12 +471,7 @@ impl Member {
 
     /// Sees to it that a request gets a process, until what this returns is dropped: connections that nobody uses give way.
     pub fn wait(&self) -> Wait {
-        let find = || {
-            let mut all = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
-            all.retain(|_, waiting| Arc::strong_count(waiting) > 1);
-            all.entry(self.name.clone()).or_default().clone()
-        };
-        let waiting = self.waiting.get_or_init(find).clone();
+        let waiting = self.all_waiting().clone();
         waiting.fetch_add(1, Relaxed);
         let still = Arc::new(());
         let (name, is_waiting) = (self.name.clone(), Arc::downgrade(&still));
@@ -482,9 +484,20 @@ impl Member {
         Wait { waiting, _still: still }
     }
 
-    /// Closes the connections that nobody uses.
+    /// How many requests wait for a process, in all workers together.
+    fn all_waiting(&self) -> &Arc<AtomicU32> {
+        self.waiting.get_or_init(|| {
+            let mut all = WAITING.lock().unwrap_or_else(PoisonError::into_inner);
+            all.retain(|_, waiting| Arc::strong_count(waiting) > 1);
+            all.entry(self.name.clone()).or_default().clone()
+        })
+    }
+
+    /// Closes the connections that nobody uses, if somebody still waits for a process.
     pub fn let_go(&self) {
-        self.idle.take();
+        if self.all_waiting().load(Relaxed) > 0 {
+            self.idle.take();
+        }
     }
 
     /// Whether the configuration says the same about both.
@@ -616,7 +629,7 @@ impl Member {
         }
         let is_wanted = self.waiting.get().is_some_and(|waiting| waiting.load(Relaxed) > 0);
         // One that is paused may be about to end, and would wait for them.
-        if is_wanted || link.is_cut() || self.health.is_paused() || self.idle.borrow().len() >= self.keep {
+        if is_wanted || link.is_cut() || self.health.is_paused() || self.keep == 0 {
             return;
         }
         // Shows at once if the application closes it.
@@ -624,10 +637,16 @@ impl Member {
         let sweeper = self.sweeper.get().unwrap_or_else(|| {
             let member = Rc::downgrade(self);
             let sweeper = here().spawn(async move {
+                let mut calls = 0;
                 poll_fn::<(), _>(|_| {
                     let Some(member) = member.upgrade() else { return Poll::Ready(()) };
-                    let now = clock::now();
-                    member.idle.borrow_mut().retain(|(link, since)| !link.is_disturbed() && now < since + member.keep_time);
+                    calls += 1;
+                    // Each closed one calls. With very many, looking at all of them each time would take too long, and once in a second
+                    // somebody looks anyway.
+                    if member.is_swept.take() || calls * ALWAYS >= member.idle.borrow().len() {
+                        calls = 0;
+                        member.sweep();
+                    }
                     Poll::Pending
                 })
                 .await;
@@ -637,11 +656,30 @@ impl Member {
         });
         link.call(sweeper);
         self.idle.borrow_mut().push((link, clock::now()));
+        // Nobody else sees to it that they are closed in time where no log is written.
+        if let Some(setup) = server::current() {
+            setup.tidy();
+        }
+    }
+
+    /// Closes those that the application has closed, and those that nobody has needed for too long. The last one that came back is the
+    /// first one to be used again, so the first ones here have waited longest. While there are more than should be kept, they only stay
+    /// for a moment: under a high load they are needed again at once, and to make new ones all the time would cost more than the requests.
+    fn sweep(&self) {
+        let mut idle = self.idle.borrow_mut();
+        let (now, mut surplus) = (clock::now(), idle.len().saturating_sub(self.keep));
+        idle.retain(|(link, since)| {
+            let time = if surplus > 0 { self.keep_time.min(MOMENT) } else { self.keep_time };
+            let stays = !link.is_disturbed() && now < since + time;
+            surplus -= usize::from(surplus > 0 && !stays);
+            stays
+        });
     }
 
     /// Has connections closed that have waited too long. Returns whether there are any that wait.
     pub fn look_after(&self) -> bool {
         let waits = !self.idle.borrow().is_empty();
+        self.is_swept.set(waits);
         if let Some(sweeper) = self.sweeper.get().filter(|_| waits) {
             here().wake(sweeper);
         }

@@ -634,7 +634,7 @@ For a group:
 | `queue 50 10s` | Number of requests that wait when all servers have reached their limit, and the maximum waiting time. | no request waits |
 | `sticky shop-server 1h` | Name and lifetime of the cookie for [sticky sessions](#sticky-sessions). | no cookie; without a time, the cookie ends with the browser session |
 | `pick least-busy` | [Load balancing method](#load-balancing-methods). Also `fastest`, `turns`, `random`, and `by` with a value. | `turns` |
-| `keep 64 60s` | Number of idle connections that each worker keeps open, and for how long. Responses that arrive in small parts are acknowledged immediately, so that reusing a connection does not delay them. | `keep 64 60s` |
+| `keep 64 60s` | Number of idle connections that each worker keeps open, and for how long. More than that stay open for one second, so that many concurrent requests can use them again. Responses that arrive in small parts are acknowledged immediately, so that reusing a connection does not delay them. | `keep 64 60s` |
 | `check /health every 2s` | Path and interval of the [health checks](#self-healing-load-balancing). `check grpc` asks a [gRPC application](#grpc). | only client requests detect failures |
 
 ## Migrating from nginx

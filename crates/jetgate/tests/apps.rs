@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     process::{self, Command},
     sync::{
-        Arc, Mutex,
+        Arc, Barrier, Mutex,
         atomic::{AtomicU32, Ordering::SeqCst},
     },
     thread,
@@ -605,4 +605,30 @@ fn messages_may_be_json() {
     let log = server.log.lock().unwrap();
     let is_json = |line: &str| line.starts_with("{\"time\":\"20") && line.ends_with("\"}");
     assert!(log.lines().all(is_json) && !log.contains("secret"), "{log}");
+}
+
+#[test]
+fn many_requests_at_a_time_do_not_need_new_connections_again_and_again() {
+    const VISITORS: usize = 100;
+    for has_ring in [true, false] {
+        let (all_are_here, used) = (Barrier::new(VISITORS), Arc::new(Mutex::new(HashSet::new())));
+        let connections = used.clone();
+        let origin = Origin::new(move |_, _, stream| {
+            connections.lock().unwrap().insert(stream.peer_addr().unwrap().port());
+            // Nobody gets an answer before each of them has a connection.
+            all_are_here.wait();
+            reply(stream, 200, "", b"Yes");
+        });
+        let server = Server::begin(&format!("workers 1\nrules off\n* {{\n app {}\n}}\n", origin.address), &[], has_ring);
+        let mut visitors: Vec<_> = (0..VISITORS).map(|_| BufReader::new(server.connect())).collect();
+        let mut ask = || {
+            visitors.iter_mut().for_each(|visitor| visitor.get_mut().write_all(request("/", "").as_bytes()).unwrap());
+            visitors.iter_mut().for_each(|visitor| assert_eq!(next_answer(visitor), (200, b"Yes".to_vec())));
+            used.lock().unwrap().len()
+        };
+        assert_eq!([(); 5].map(|()| ask()), [VISITORS; 5]);
+        // Then only as many stay as should be kept.
+        thread::sleep(Duration::from_millis(3500));
+        assert_eq!(ask(), VISITORS + VISITORS - 64);
+    }
 }
