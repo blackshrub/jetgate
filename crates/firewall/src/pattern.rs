@@ -33,6 +33,7 @@ struct Inner {
     text: String,
     number: u32,
     regex: OnceLock<Regex>,
+    extended: Option<pcre2::bytes::Regex>,
 }
 
 /// The automata that the searches of a thread build as they go, by the number of the pattern.
@@ -56,11 +57,30 @@ thread_local! {
 impl Pattern {
     /// Reads a pattern the way ModSecurity 2 does: bytes, `.` matches newlines, `$` only at the very end.
     pub fn new(pattern: &str) -> Result<Self, String> {
+        Self::parse(pattern, false)
+    }
+
+    /// Only rule selectors and audit settings may opt into the bounded engine.
+    pub(crate) fn selector(pattern: &str) -> Result<Self, String> {
+        Self::parse(pattern, true)
+    }
+
+    fn parse(pattern: &str, allow_extended: bool) -> Result<Self, String> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let text = translate(pattern.as_bytes());
         // Whatever is wrong with it shows now, not in the middle of a request.
-        compile(&text)?;
-        Ok(Self(Arc::new(Inner { text, number: COUNT.fetch_add(1, Relaxed), regex: OnceLock::new() })))
+        let extended = match compile(&text) {
+            Ok(_) => None,
+            Err(e) if allow_extended && (pattern.contains("(?") || pattern.contains("(*")) => {
+                Some(bounded(pattern, Limits::default()).map_err(|_| e)?)
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(Self(Arc::new(Inner { text, number: COUNT.fetch_add(1, Relaxed), regex: OnceLock::new(), extended })))
+    }
+
+    pub(crate) fn extended(&self) -> bool {
+        self.0.extended.is_some()
     }
 
     fn regex(&self) -> &Regex {
@@ -69,6 +89,9 @@ impl Pattern {
 
     /// Works out what every value has that this pattern matches.
     pub fn need(&self) -> Need {
+        if self.extended() {
+            return Need::default();
+        }
         let parsed = ParserBuilder::new().unicode(false).utf8(false).dot_matches_new_line(true).build().parse(&self.0.text);
         let Ok(hir) = parsed else { return Need::default() };
         let f = facts(&hir);
@@ -91,6 +114,9 @@ impl Pattern {
 
     /// Whether this can match a text that begins with `start`.
     pub fn fits_after(&self, start: &[u8]) -> bool {
+        if self.extended() {
+            return true;
+        }
         let Ok(dfa) = DFA::builder().syntax(syntax()).build(&self.0.text) else { return true };
         let mut cache = dfa.create_cache();
         let Ok(mut state) = dfa.start_state_forward(&mut cache, &Input::new(start)) else { return true };
@@ -124,6 +150,9 @@ impl Pattern {
     }
 
     pub fn is_match(&self, text: &[u8]) -> bool {
+        if let Some(rx) = &self.0.extended {
+            return rx.is_match(text).unwrap_or(false);
+        }
         let input = Input::new(text).earliest(true);
         self.search(|cache| self.regex().search_half_with(cache, &input)).is_some()
     }
@@ -131,6 +160,27 @@ impl Pattern {
     pub fn find_at(&self, text: &[u8], start: usize) -> Option<Range<usize>> {
         let input = Input::new(text).range(start..);
         self.search(|cache| self.regex().search_with(cache, &input)).map(|m| m.range())
+    }
+
+    /// Checks each candidate from its last group to the whole match. Keep the original input for anchors.
+    pub(crate) fn verified<'a>(&self, text: &'a [u8], check: fn(&[u8]) -> bool) -> Option<&'a [u8]> {
+        let mut groups = self.regex().create_captures();
+        let mut start = 0;
+        while start < text.len() {
+            let input = Input::new(text).range(start..);
+            self.search(|cache| self.regex().search_captures_with(cache, &input, &mut groups));
+            let found = groups.get_match()?;
+            for n in (0..groups.group_len()).rev() {
+                if let Some(span) = groups.get_group(n)
+                    && check(&text[span.range()])
+                {
+                    return Some(&text[span.range()]);
+                }
+            }
+            // Numbers can overlap. Bound the overlap so that a long run matched by \d+ costs linear time.
+            start = (found.start() + 1).max(found.end().saturating_sub(64));
+        }
+        None
     }
 
     /// The groups that a rule can keep: `TX:0` for the whole match, and up to `TX:9`.
@@ -156,6 +206,20 @@ impl Pattern {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Limits {
+    pub steps: Option<u32>,
+    pub depth: Option<u32>,
+}
+
+/// Only for expressions from the configuration. A request cannot supply a backtracking pattern.
+pub(crate) fn bounded(pattern: &str, limits: Limits) -> Result<pcre2::bytes::Regex, String> {
+    let steps = limits.steps.unwrap_or(10_000).min(100_000);
+    let depth = limits.depth.unwrap_or(256).min(512);
+    let pattern = format!("(*LIMIT_MATCH={steps})(*LIMIT_DEPTH={depth})(*LIMIT_HEAP=1024){pattern}");
+    pcre2::bytes::RegexBuilder::new().dotall(true).build(&pattern).map_err(|e| e.to_string())
+}
+
 fn syntax() -> syntax::Config {
     syntax::Config::new().unicode(false).utf8(false).dot_matches_new_line(true)
 }
@@ -168,8 +232,31 @@ impl Small {
 
     /// Nothing if it cannot be read or is too large.
     pub fn new(pattern: &[u8]) -> Option<Self> {
+        if pattern.len() > 4096 {
+            return None;
+        }
         let config = Config::new().utf8_empty(false).nfa_size_limit(Some(Self::MOST)).hybrid_cache_capacity(Self::MOST);
         Regex::builder().configure(config).syntax(syntax()).build(&translate(pattern)).ok().map(Self)
+    }
+
+    pub(crate) fn matches(&self, value: &[u8], global: bool, mut capture: Option<&mut crate::operator::Capture>) -> bool {
+        let mut found = false;
+        let mut n = 0;
+        for groups in self.0.captures_iter(value) {
+            found = true;
+            let Some(capture) = &mut capture else { break };
+            for span in groups.iter().flatten() {
+                capture(n, &value[span.range()]);
+                n += 1;
+                if n == Pattern::GROUPS {
+                    return true;
+                }
+            }
+            if !global {
+                break;
+            }
+        }
+        found
     }
 
     /// What the pattern and each of its groups have found, if it fits.

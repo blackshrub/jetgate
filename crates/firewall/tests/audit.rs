@@ -60,9 +60,11 @@ fn a_record_is_for_findings_and_for_some_answers() {
 
 #[test]
 fn a_pattern_for_the_status_may_look_ahead() {
-    for (pattern, yes, no) in
-        [("^(?:5|4(?!04))", [500, 504, 403], [404, 200, 304]), ("^(?:4(?!0[14]|29)|5(?!03))", [403, 400, 502], [401, 429, 503])]
-    {
+    for (pattern, yes, no) in [
+        ("^4(?!04)..$", [400, 405, 403], [404, 500, 304]),
+        ("^(?:5|4(?!04))", [500, 504, 403], [404, 200, 304]),
+        ("^(?:4(?!0[14]|29)|5(?!03))", [403, 400, 502], [401, 429, 503]),
+    ] {
         let f = load(&format!("SecAuditEngine RelevantOnly\nSecAuditLogRelevantStatus \"{pattern}\"")).unwrap();
         let mut has = |status: u16| text(&f, &mut Inspection::default(), "/", status).is_some();
         assert_eq!((yes.map(&mut has), no.map(&mut has)), ([true; 3], [false; 3]), "{pattern}");
@@ -242,7 +244,7 @@ fn mistakes_say_what_to_write() {
         ("SecAuditEngine Maybe", "\"Maybe\" is not On, Off or RelevantOnly"),
         ("SecAuditLogParts ABX", "\"ABX\" is not a list of parts, such as ABCFHZ, +E or -C"),
         ("SecAuditLogParts ABC", "\"ABC\" leaves out A or Z, which every record needs, as in ABCFHZ"),
-        ("SecAuditLogRelevantStatus \"^4(?!04)..$\"", "look-around, including look-ahead and look-behind, is not supported"),
+        ("SecAuditLogRelevantStatus \"^4(?!04\"", "regex parse error"),
         ("SecAuditLogType Tape", "\"Tape\" is not Serial or Concurrent"),
         ("SecAuditLogFormat XML", "\"XML\" is not JSON or Native"),
         ("SecAuditLogFileMode 0888", "\"0888\" is not a set of permissions, such as 0640"),

@@ -9,11 +9,19 @@ pub struct Names {
     index: HashMap<(Var, Box<[u8]>), u16>,
     /// The variables that templates read.
     pub used: VarSet,
+    pub(crate) limits: crate::pattern::Limits,
+    pub(crate) selectors: HashMap<Box<[u8]>, crate::pattern::Pattern>,
 }
 
 impl Default for Names {
     fn default() -> Self {
-        let mut names = Self { list: Vec::new(), index: HashMap::new(), used: VarSet::default() };
+        let mut names = Self {
+            list: Vec::new(),
+            index: HashMap::new(),
+            limits: Default::default(),
+            selectors: HashMap::new(),
+            used: VarSet::default(),
+        };
         for n in b'0'..=b'9' {
             names.slot(Var::Tx, &[n]);
         }
@@ -80,10 +88,14 @@ impl Template {
             let (name, key) = body.split_once(['.', ':']).map_or((body, None), |(n, k)| (n, Some(k)));
             let (name, key) = key_of(name).map_or((name, key), |store| (store, Some("key")));
             let var = Var::parse(name).ok_or_else(|| format!("%{{{body}}} is not a known variable"))?;
-            if key.is_some_and(|k| k.starts_with('/')) {
-                return Err(format!("%{{{body}}} has to name one value, not a pattern"));
-            }
             names.used = names.used.with(var);
+            if let Some(key) = key.filter(|k| k.starts_with('/')) {
+                let selector = key[1..].strip_suffix('/').ok_or_else(|| format!("close the pattern in %{{{body}}} with /"))?;
+                let pattern = crate::pattern::Pattern::selector(&format!("(?i){selector}"))?;
+                names.selectors.insert(key.as_bytes().into(), pattern);
+                pieces.push(Piece::Var(var, Some(key.as_bytes().into())));
+                continue;
+            }
             pieces.push(match key {
                 Some(key) if var.is_store() => Piece::Slot(names.slot(var, key.as_bytes())),
                 _ => Piece::Var(var, key.map(|k| k.as_bytes().into())),

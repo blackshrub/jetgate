@@ -41,7 +41,7 @@ impl<T: ?Sized> Deref for Reused<T> {
     }
 }
 
-impl<T: ?Sized> DerefMut for Reused<T> {
+impl<T: Unpin + ?Sized> DerefMut for Reused<T> {
     fn deref_mut(&mut self) -> &mut T {
         // SAFETY: as above, and nobody else has it.
         unsafe { self.0.as_mut() }
@@ -56,7 +56,7 @@ impl<F: Future + ?Sized> Future for Reused<F> {
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: it stays where it is until it is dropped.
-        unsafe { Pin::new_unchecked(&mut **self) }.poll(context)
+        unsafe { Pin::new_unchecked(self.0.as_mut()) }.poll(context)
     }
 }
 

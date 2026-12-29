@@ -39,24 +39,24 @@ impl fmt::Display for Error {
 
 /// Reads one file and everything it includes, in order.
 pub fn read(path: &Path, out: &mut Vec<Directive>, errors: &mut Vec<Error>) {
-    read_at_depth(path, 0, out, errors);
+    read_at_depth(path, path, 0, out, errors);
 }
 
-fn read_at_depth(path: &Path, depth: u32, out: &mut Vec<Directive>, errors: &mut Vec<Error>) {
+fn read_at_depth(path: &Path, root: &Path, depth: u32, out: &mut Vec<Directive>, errors: &mut Vec<Error>) {
     let file: Arc<Path> = path.into();
     match source::read(path).and_then(|text| String::from_utf8(text).map_err(io::Error::other)) {
-        Ok(text) => parse_at_depth(&text, &file, depth, out, errors),
+        Ok(text) => parse_at_depth(&text, &file, root, depth, out, errors),
         Err(e) => errors.push(Error { place: Place { file, line: 0 }, message: e.to_string() }),
     }
 }
 
 /// Reads directives from text. `file` names it in messages and anchors relative paths.
 pub fn parse(text: &str, file: &Arc<Path>, out: &mut Vec<Directive>, errors: &mut Vec<Error>) {
-    parse_at_depth(text, file, 0, out, errors);
+    parse_at_depth(text, file, file, 0, out, errors);
 }
 
-fn parse_at_depth(text: &str, file: &Arc<Path>, depth: u32, out: &mut Vec<Directive>, errors: &mut Vec<Error>) {
-    let mut lines = text.lines().zip(1..);
+fn parse_at_depth(text: &str, file: &Arc<Path>, root: &Path, depth: u32, out: &mut Vec<Directive>, errors: &mut Vec<Error>) {
+    let mut lines = text.split_terminator('\n').zip(1..).peekable();
     while let Some((first, line)) = lines.next() {
         let place = Place { file: file.clone(), line };
         let mut whole = first.trim().to_owned();
@@ -70,6 +70,16 @@ fn parse_at_depth(text: &str, file: &Arc<Path>, depth: u32, out: &mut Vec<Direct
                 None => break,
             }
         }
+        // A quoted literal can contain a CRLF. Never consume the next directive on a missing quote.
+        if first.ends_with('\r')
+            && split_args(&whole).is_err()
+            && let Some((next, _)) = lines.peek()
+            && !next.trim_start().starts_with(|c: char| c.is_ascii_alphabetic() || c == '#')
+        {
+            whole.push_str("\r\n");
+            whole.push_str(next.trim_end());
+            lines.next();
+        }
         match split_args(&whole) {
             Ok(mut args) if !args.is_empty() => {
                 let name = args.remove(0);
@@ -78,8 +88,14 @@ fn parse_at_depth(text: &str, file: &Arc<Path>, depth: u32, out: &mut Vec<Direct
                         errors.push(Error { place, message: "includes are nested too deep".into() });
                         continue;
                     }
-                    match args.first().map(|p| expand(file, p)) {
-                        Some(Ok(paths)) => paths.iter().for_each(|p| read_at_depth(p, depth + 1, out, errors)),
+                    match args.first().map(|p| {
+                        if depth > 0 && !p.contains('*') && !resolve(file, p).exists() && resolve(root, p).is_file() {
+                            expand(root, p)
+                        } else {
+                            expand(file, p)
+                        }
+                    }) {
+                        Some(Ok(paths)) => paths.iter().for_each(|p| read_at_depth(p, root, depth + 1, out, errors)),
                         Some(Err(e)) => errors.push(Error { place, message: e.to_string() }),
                         None => errors.push(Error { place, message: "Include needs a path".into() }),
                     }
@@ -122,11 +138,21 @@ fn split_args(line: &str) -> Result<Vec<String>, String> {
             return Ok(args);
         }
         let mut arg = String::new();
+        let mut inner = false;
         if let Some(quote) = chars.next_if(|c| matches!(c, '"' | '\'')) {
             loop {
                 match chars.next() {
+                    Some(c) if c == quote && (inner || arg.ends_with(':') && chars.peek().is_some_and(|ch| !ch.is_whitespace())) => {
+                        inner = !inner;
+                        arg.push(c);
+                    }
                     Some(c) if c == quote => break,
-                    Some('\\') if chars.peek() == Some(&quote) => arg.extend(chars.next()),
+                    Some('\\') if chars.peek() == Some(&quote) => {
+                        if inner {
+                            arg.push('\\');
+                        }
+                        arg.extend(chars.next());
+                    }
                     Some('\\') => {
                         arg.push('\\');
                         arg.extend(chars.next());
@@ -154,7 +180,7 @@ pub struct Action {
 pub fn actions(list: &str) -> Result<Vec<Action>, String> {
     let mut out = Vec::new();
     let mut item = String::new();
-    let mut quoted = false;
+    let mut quoted = None;
     let mut chars = list.chars();
     let mut push = |item: &mut String| {
         let text = std::mem::take(item);
@@ -167,16 +193,18 @@ pub fn actions(list: &str) -> Result<Vec<Action>, String> {
         match c {
             '\\' => match chars.next() {
                 Some('\'') => item.push('\''),
+                Some('"') if quoted == Some('"') => item.push('"'),
                 Some(next) => item.extend(['\\', next]),
                 None => item.push('\\'),
             },
-            '\'' => quoted = !quoted,
-            ',' if !quoted => push(&mut item),
+            '\'' | '"' if quoted == Some(c) => quoted = None,
+            '\'' | '"' if quoted.is_none() && (item.is_empty() || item.trim_end().ends_with([':', '='])) => quoted = Some(c),
+            ',' if quoted.is_none() => push(&mut item),
             _ => item.push(c),
         }
     }
     push(&mut item);
-    if quoted { Err("a single quote in the actions is not closed".into()) } else { Ok(out) }
+    if quoted.is_some() { Err("a single quote in the actions is not closed".into()) } else { Ok(out) }
 }
 
 /// One entry of a target list: `ARGS`, `!ARGS:foo`, `&REQUEST_HEADERS:Host`, `ARGS:/^x/`.
@@ -201,14 +229,14 @@ pub fn selectors(list: &str) -> Result<Vec<Selector>, String> {
         let exclude = rest.starts_with('!');
         let count = rest.starts_with('&');
         rest = rest.trim_start_matches(['!', '&']);
-        let end = rest.find(['|', ':', ',']).unwrap_or(rest.len());
+        let end = rest.find(['|', ':', ',', '.']).unwrap_or(rest.len());
         let name = rest[..end].trim().to_ascii_uppercase();
         if name.is_empty() {
             return Err(format!("empty target in {list:?}"));
         }
         rest = &rest[end..];
         let mut key = None;
-        if let Some(text) = rest.strip_prefix(':') {
+        if let Some(text) = rest.strip_prefix([':', '.']) {
             let (found, after) = split_key(text, name == "XML").ok_or_else(|| format!("a key is empty or not closed in {list:?}"))?;
             (key, rest) = (Some(found), after);
         }

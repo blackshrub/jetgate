@@ -2,6 +2,7 @@
 use crate::{
     audit::{self, Audit, Parts},
     bits::Bits,
+    body::xml,
     operator::Operator,
     pattern::Pattern,
     seclang::{self, Action, Directive, Error, Key, Place, Selector},
@@ -57,6 +58,15 @@ pub struct Settings {
     pub refuse_long_response: bool,
     pub response_types: Vec<String>,
     pub json_depth: usize,
+    pub(crate) geo: Option<crate::geo::Geo>,
+    limits: crate::pattern::Limits,
+    pub(crate) paths: Vec<crate::body::path::Path>,
+    pub xml_arguments: xml::Mode,
+    pub upload_limit: Option<usize>,
+    pub save_uploads: bool,
+    pub keep_uploads: bool,
+    pub upload_dir: std::path::PathBuf,
+    pub upload_mode: u32,
     pub arguments: usize,
     pub separator: u8,
     pub unicode: Option<UnicodeMap>,
@@ -83,6 +93,15 @@ impl Default for Settings {
             refuse_long_response: true,
             response_types: vec!["text/plain".into(), "text/html".into()],
             json_depth: 512,
+            geo: None,
+            limits: Default::default(),
+            paths: Vec::new(),
+            xml_arguments: xml::Mode::Off,
+            upload_limit: None,
+            save_uploads: false,
+            keep_uploads: false,
+            upload_dir: std::env::temp_dir(),
+            upload_mode: 0o600,
             arguments: 1000,
             separator: b'&',
             unicode: None,
@@ -154,6 +173,7 @@ impl Remember {
 pub enum Control {
     Mode(Mode),
     Processor(Processor),
+    XmlArguments(xml::Mode),
     ForceRequestBody,
     RequestBody(bool),
     ResponseBody(bool),
@@ -180,6 +200,7 @@ pub struct Link {
     /// Each with the number of `sets` that come before it.
     pub remembers: Vec<(usize, Remember)>,
     pub controls: Vec<Control>,
+    pub(crate) exec: Vec<crate::script::Script>,
     /// The operator and its parameter for the audit log, if there is one.
     pub said: Option<(String, Template)>,
 }
@@ -207,6 +228,7 @@ pub struct Rule {
     pub data: Template,
     pub tags: Vec<String>,
     pub version: String,
+    pub revision: String,
     pub place: Place,
     /// The rule to go on with after a match.
     pub next: usize,
@@ -257,6 +279,7 @@ struct RawLink {
     /// Targets and operator. A `SecAction` has none.
     test: Option<(Vec<Selector>, String)>,
     actions: Vec<Action>,
+    script: Option<String>,
 }
 
 impl RawLink {
@@ -340,6 +363,17 @@ struct Reader {
     notes: Vec<String>,
     /// The last rule ends with `chain` and waits for its next link.
     open: bool,
+    warn_remote: bool,
+    remote_depth: usize,
+}
+
+fn xml_arguments(value: &str) -> Result<xml::Mode, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" => Ok(xml::Mode::On),
+        "off" => Ok(xml::Mode::Off),
+        "onlyargs" => Ok(xml::Mode::OnlyArgs),
+        _ => Err(format!("{value:?} is not On, Off or OnlyArgs")),
+    }
 }
 
 fn on_off(value: &str) -> Result<bool, String> {
@@ -388,7 +422,7 @@ impl Reader {
         let name = d.name.to_ascii_lowercase();
         let most = match &name[..] {
             "secrule" | "secruleupdatetargetbyid" | "secruleupdatetargetbytag" | "secruleupdatetargetbymsg" => 3,
-            "secunicodemapfile" | "secruleupdateactionbyid" => 2,
+            "secremoterules" | "secrulescript" | "secunicodemapfile" | "secruleupdateactionbyid" => 2,
             "secruleremovebyid" | "secresponsebodymimetype" => usize::MAX,
             _ => 1,
         };
@@ -414,9 +448,53 @@ impl Reader {
         let update = match name {
             "secrule" => {
                 let actions = seclang::actions(d.args.get(2).map_or("", |a| a))?;
-                return self.rule(Some((seclang::selectors(arg(0)?)?, arg(1)?.to_owned())), actions, d.place);
+                return self.rule(Some((seclang::selectors(arg(0)?)?, arg(1)?.to_owned())), actions, d.place, None);
             }
-            "secaction" => return self.rule(None, seclang::actions(arg(0)?)?, d.place),
+            "secaction" => return self.rule(None, seclang::actions(arg(0)?)?, d.place, None),
+            "secrulescript" => {
+                let script = arg(0)?.to_owned();
+                return self.rule(None, seclang::actions(arg(1)?)?, d.place, Some(script));
+            }
+            "secremoterulesfailaction" => {
+                self.warn_remote = match &arg(0)?.to_ascii_lowercase()[..] {
+                    "warn" => true,
+                    "abort" => false,
+                    _ => return Err("use SecRemoteRulesFailAction Abort or Warn".into()),
+                };
+                return Ok(());
+            }
+            "secremoterules" => {
+                if self.remote_depth >= 16 {
+                    return Err("remote rules are nested too deep".into());
+                }
+                let path = source::mirror(&d.place.file, arg(1)?)?;
+                let data = match source::read(&path) {
+                    Ok(data) => data,
+                    Err(e) => {
+                        let error = format!("{}: {e}. Place a reviewed copy at this path before loading remote rules", path.display());
+                        if !self.warn_remote {
+                            return Err(error);
+                        }
+                        self.notes.push(error);
+                        return Ok(());
+                    }
+                };
+                let mut rules = Vec::new();
+                let mut errors = Vec::new();
+                seclang::parse(
+                    std::str::from_utf8(&data).map_err(|_| "store remote rules as UTF-8")?,
+                    &path.into(),
+                    &mut rules,
+                    &mut errors,
+                );
+                if let Some(e) = errors.first() {
+                    return Err(e.to_string());
+                }
+                self.remote_depth += 1;
+                let result = rules.into_iter().try_for_each(|d| self.directive(d));
+                self.remote_depth -= 1;
+                return result;
+            }
             "secmarker" => {
                 self.items.push(Item::Marker(arg(0)?.trim_matches('\'').to_owned()));
                 return Ok(());
@@ -429,6 +507,9 @@ impl Reader {
                 }
                 if !actions.iter().any(|a| matches!(&a.name[..], "pass" | "deny" | "drop" | "redirect" | "allow")) {
                     return Err("SecDefaultAction needs pass, deny, drop, redirect or allow".into());
+                }
+                if !self.defaults[p - 1].is_empty() {
+                    return Err(format!("SecDefaultAction already sets phase {p}. Combine its actions on one line"));
                 }
                 self.defaults[p - 1] = Arc::new(actions);
                 return Ok(());
@@ -460,11 +541,24 @@ impl Reader {
                     "secresponsebodymimetype" => s.response_types = d.args.iter().map(|t| t.to_ascii_lowercase()).collect(),
                     "secresponsebodymimetypesclear" => s.response_types.clear(),
                     "secrequestbodyjsondepthlimit" => s.json_depth = size(arg(0)?)?,
+                    "secparsexmlintoargs" => s.xml_arguments = xml_arguments(arg(0)?)?,
+                    "secxmlexternalentity" => {
+                        if on_off(arg(0)?)? {
+                            self.notes.push(
+                                "SecXMLExternalEntity On: external entities stay disabled. Use a local schema or DTD for validation".into(),
+                            );
+                        }
+                    }
                     "secargumentslimit" => s.arguments = size(arg(0)?)?,
                     "secargumentseparator" => match arg(0)?.as_bytes() {
                         [b] => s.separator = *b,
                         _ => return Err("SecArgumentSeparator needs one character".into()),
                     },
+                    "secgeolookupdb" => {
+                        let path = seclang::resolve(&d.place.file, arg(0)?);
+                        let data = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                        s.geo = Some(crate::geo::Geo::new(data)?);
+                    }
                     "secwebappid" => s.web_app_id = arg(0)?.to_owned(),
                     "secunicodemapfile" => {
                         let path = seclang::resolve(&d.place.file, arg(0)?);
@@ -475,7 +569,12 @@ impl Reader {
                     "seccookieformat" if arg(0)? != "0" => return Err("only SecCookieFormat 0 is supported".into()),
                     "seccookieformat" => {}
                     "secpcrematchlimit" | "secpcrematchlimitrecursion" => {
-                        self.notes.push(format!("{}: patterns always run in linear time, so there is no limit to set", d.name));
+                        let n = arg(0)?.parse::<u32>().map_err(|_| format!("{} needs a number, such as 10000", d.name))?;
+                        if name == "secpcrematchlimit" {
+                            s.limits.steps = Some(n);
+                        } else {
+                            s.limits.depth = Some(n);
+                        }
                     }
                     "seccollectiontimeout" => {
                         let seconds = arg(0)?.parse().map_err(|_| "SecCollectionTimeout needs a number of seconds, such as 3600")?;
@@ -483,7 +582,7 @@ impl Reader {
                     }
                     "secauditengine" => s.audit.engine = audit::Engine::parse(arg(0)?)?,
                     "secauditlogparts" => s.audit.parts = s.audit.parts.edited(Parts::edit(arg(0)?)?),
-                    "secauditlogrelevantstatus" => s.audit.relevant = Some(audit::statuses(arg(0)?)?),
+                    "secauditlogrelevantstatus" => s.audit.relevant = Some(Pattern::selector(arg(0)?)?),
                     "secauditlogtype" => {
                         s.audit.kind = audit::Kind::parse(arg(0)?)?;
                         if s.audit.kind == audit::Kind::Https {
@@ -503,16 +602,23 @@ impl Reader {
                     "secauditlogfilemode" => s.audit.file_mode = permissions(arg(0)?)?.unwrap_or(Audit::default().file_mode),
                     "secauditlogdirmode" => s.audit.folder_mode = permissions(arg(0)?)?.unwrap_or(Audit::default().folder_mode),
                     "seccomponentsignature" => s.audit.components.push(arg(0)?.to_owned()),
+                    "secuploadfilelimit" => s.upload_limit = Some(size(arg(0)?)?),
+                    "secuploaddir" => s.upload_dir = arg(0)?.into(),
+                    "secuploadkeepfiles" => s.keep_uploads = on_off(arg(0)?)?,
+                    "sectmpsaveuploadedfiles" => s.save_uploads = on_off(arg(0)?)?,
+                    "secuploadfilemode" => {
+                        let mode = permissions(arg(0)?)?.unwrap_or(0o600);
+                        if mode & !0o660 != 0 {
+                            return Err("Use 0600 or 0640 for uploads. Only the owner and group may read or write them".into());
+                        }
+                        s.upload_mode = mode;
+                    }
                     "secstatusengine"
                     | "sectmpdir"
                     | "secdatadir"
                     | "secrequestbodyinmemorylimit"
-                    | "secuploaddir"
-                    | "secuploadkeepfiles"
-                    | "secuploadfilemode"
                     | "secserversignature"
                     | "secsensorid"
-                    | "sectmpsaveuploadedfiles"
                     | "secdebuglog"
                     | "secdebugloglevel"
                     | "secauditlogprefix" => {
@@ -527,8 +633,14 @@ impl Reader {
         Ok(())
     }
 
-    fn rule(&mut self, test: Option<(Vec<Selector>, String)>, actions: Vec<Action>, place: Place) -> Result<(), String> {
-        let link = RawLink { place, test, actions };
+    fn rule(
+        &mut self,
+        test: Option<(Vec<Selector>, String)>,
+        actions: Vec<Action>,
+        place: Place,
+        script: Option<String>,
+    ) -> Result<(), String> {
+        let link = RawLink { place, test, actions, script };
         let continues = std::mem::replace(&mut self.open, link.action("chain").is_some());
         if continues && let Some(Item::Rule(r)) = self.items.last_mut() {
             for a in &link.actions {
@@ -550,8 +662,11 @@ impl Reader {
             return Ok(());
         }
         let phase = link.action("phase").map_or(Ok(2), phase)?;
-        let id = link.action("id").ok_or("a rule needs an id")?;
-        let id = id.trim_matches('\'').parse().map_err(|_| format!("{id:?} is not a rule id"))?;
+        let id = match link.action("id") {
+            Some(id) => id.parse().map_err(|_| format!("{id:?} is not a rule id"))?,
+            None if link.test.is_none() => u32::MAX - self.items.len() as u32,
+            None => return Err("a rule needs an id".into()),
+        };
         self.items.push(Item::Rule(RawRule { links: vec![link], phase, id, defaults: self.defaults[phase - 1].clone() }));
         Ok(())
     }
@@ -629,9 +744,12 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
         sets: Vec::new(),
         known: HashMap::new(),
         patterns: HashMap::new(),
+        paths: Vec::new(),
+        namespaces: Vec::new(),
         secrets: Secrets::default(),
         notes,
     };
+    b.names.limits = settings.limits;
     let mut starts = [0; PHASES + 1];
     let mut order = Vec::new();
     for (p, start) in starts.iter_mut().enumerate() {
@@ -664,6 +782,7 @@ pub fn compile(directives: Vec<Directive>, errors: &mut Vec<Error>) -> Program {
             slots.extend(b.names.iter().filter(|(_, store, name)| *store == t.var && regex.is_match(name)).map(|n| n.0));
         }
     }
+    settings.paths = b.paths;
     settings.secrets = b.secrets;
     let mut notes = b.notes;
     notes.sort();
@@ -679,6 +798,8 @@ struct Builder {
     known: HashMap<Which, usize>,
     /// The patterns that pick names, by their text.
     patterns: HashMap<String, Pattern>,
+    paths: Vec<crate::body::path::Path>,
+    namespaces: Vec<(String, String)>,
     /// The audit log is on, or a rule can turn it on.
     has_audit: bool,
     secrets: Secrets,
@@ -710,6 +831,7 @@ impl Builder {
             data: Template::default(),
             tags: raw.tags().map(str::to_owned).collect(),
             version: String::new(),
+            revision: String::new(),
             place: first.place.clone(),
             next: index + 1,
             looks_back,
@@ -741,6 +863,7 @@ impl Builder {
                 "msg" => rule.message = Template::parse(value, &mut self.names)?,
                 "logdata" => rule.data = Template::parse(value, &mut self.names)?,
                 "severity" => rule.severity = Some(severity(value)?),
+                "rev" => rule.revision = value.to_owned(),
                 "ver" => rule.version = value.to_owned(),
                 "skip" => rule.next = end.min(index + 1 + size(value)?),
                 "skipafter" => rule.next = after(value),
@@ -780,8 +903,24 @@ impl Builder {
             sets: Vec::new(),
             remembers: Vec::new(),
             controls: Vec::new(),
+            exec: Vec::new(),
             said: None,
         };
+        let load_script = |name: &str| {
+            let path = seclang::resolve(&raw.place.file, name);
+            let bytes = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            crate::script::Script::new(&bytes)
+        };
+        if let Some(script) = &raw.script {
+            link.operator = Operator::Script(load_script(script)?);
+        }
+        self.namespaces.clear();
+        for a in raw.actions.iter().filter(|a| a.name == "xmlns") {
+            let Some((key, uri)) = a.value.split_once('=').filter(|(key, uri)| !key.is_empty() && uri.contains(':')) else {
+                return Err("declare a namespace as xmlns:prefix='urn:example'".into());
+            };
+            self.namespaces.push((key.into(), uri.into()));
+        }
         if let Some((selectors, operator)) = &raw.test {
             for s in selectors {
                 let target = self.target(s)?;
@@ -801,6 +940,9 @@ impl Builder {
             };
             link.negated = negated;
             link.operator = Operator::parse(name, param, &raw.place.file, &mut self.names)?;
+            if let Operator::Validate(Err(e)) = &link.operator {
+                self.notes.push(format!("{param}: {e}. Every XML document fails validation. Replace this definition and reload"));
+            }
             if self.has_audit {
                 link.said = Some((name.to_owned(), Template::parse(param, &mut self.names).unwrap_or_default()));
             }
@@ -813,15 +955,28 @@ impl Builder {
             match &a.name[..] {
                 "t" if value.eq_ignore_ascii_case("none") => link.pipeline.clear(),
                 "t" => link.pipeline.push(Transform::parse(value).ok_or_else(|| format!("the transformation {value} is not supported"))?),
+                "exec" => link.exec.push(load_script(value)?),
+                "xmlns" => {}
                 "multimatch" => link.every_step = true,
                 "capture" => link.capture = true,
                 "setvar" => link.sets.push(self.set_var(value)?),
+                "setenv" => {
+                    let (name, value) = value.split_once('=').unwrap_or((value, "1"));
+                    let unset = name.starts_with('!');
+                    let key = name.trim_start_matches('!');
+                    if key.is_empty() {
+                        return Err("setenv needs a name".into());
+                    }
+                    let name = Name::Slot(self.names.slot(Var::Env, key.as_bytes()));
+                    let change = if unset { Change::Unset } else { Change::Set(Template::parse(value, &mut self.names)?) };
+                    link.sets.push(SetVar { store: Var::Env, name, change });
+                }
                 "ctl" => link.controls.extend(self.control(value, all)?),
                 "initcol" => {
                     let (var, key) =
                         value.split_once('=').ok_or_else(|| format!("initcol {value:?} needs a key, as in ip=%{{REMOTE_ADDR}}"))?;
                     let var = Var::parse(var.trim())
-                        .filter(|v| v.is_store() && *v != Var::Tx)
+                        .filter(|v| v.is_persistent())
                         .ok_or_else(|| format!("initcol opens the collections ip, global, session, user and resource, not {var:?}"))?;
                     let key = Template::parse(key.trim(), &mut self.names)?;
                     link.remembers.push((link.sets.len(), Remember::Open(var, key)));
@@ -861,17 +1016,38 @@ impl Builder {
                 other => return Err(format!("the action {other} is not supported")),
             }
         }
+        if !link.exec.is_empty() || matches!(link.operator, Operator::Script(_)) {
+            // Variable names in a script need not occur in the rule text.
+            self.used = self.used.union(VarSet::of(Var::ALL));
+        }
         Ok(link)
     }
 
     fn target(&mut self, s: &Selector) -> Result<Target, String> {
         let unknown = || format!("the variable {} is not supported", s.name);
+        if s.name == "RULE"
+            && let Some(Key::Exact(k)) = &s.key
+            && !matches!(&k.to_ascii_lowercase()[..], "id" | "ver" | "rev" | "severity" | "msg" | "logdata")
+        {
+            return Err(format!("RULE:{k} is unknown. Use id, ver, rev, severity, msg or logdata"));
+        }
         if s.name == "XML" {
             let path = s.key.as_ref().and_then(|k| if let Key::Exact(k) = k { Some(&k[..]) } else { None });
             let var = match path {
+                None if s.key.is_none() => Var::Xml,
                 Some("/*") => Var::XmlText,
                 Some("//@*") => Var::XmlAttributes,
-                _ => return Err("only XML:/* and XML://@* are supported".into()),
+                Some(path) => {
+                    let path = crate::body::path::Path::new(path, &self.namespaces)?;
+                    let i = self.paths.iter().position(|p| p == &path).unwrap_or_else(|| {
+                        let i = self.paths.len();
+                        self.paths.push(path);
+                        i
+                    });
+                    self.used = self.used.with(Var::XmlPath);
+                    return Ok(Target { var: Var::XmlPath, count: s.count, pick: Some(Pick::Exact(i.to_string().into_bytes().into())) });
+                }
+                None => return Err("write the full path after XML:".into()),
             };
             self.used = self.used.with(var);
             return Ok(Target { var, count: s.count, pick: None });
@@ -879,7 +1055,7 @@ impl Builder {
         if let Some(store) = key_of(&s.name) {
             return self.target(&Selector { name: store.into(), key: Some(Key::Exact("key".into())), ..s.clone() });
         }
-        let var = Var::parse(&s.name).filter(|v| *v != Var::Rule).ok_or_else(unknown)?;
+        let var = Var::parse(&s.name).ok_or_else(unknown)?;
         self.used = self.used.with(var);
         let pick = match &s.key {
             None => None,
@@ -890,7 +1066,7 @@ impl Builder {
                 // The same few appear in most rules.
                 let pattern = match self.patterns.get(p) {
                     Some(known) => known.clone(),
-                    None => self.patterns.entry(p.clone()).or_insert(Pattern::new(&format!("(?i){p}"))?).clone(),
+                    None => self.patterns.entry(p.clone()).or_insert(Pattern::selector(&format!("(?i){p}"))?).clone(),
                 };
                 Some(if var.is_store() { Pick::Slots(pattern, Vec::new()) } else { Pick::Pattern(pattern) })
             }
@@ -914,8 +1090,8 @@ impl Builder {
     fn fade(&mut self, action: &str, text: &str) -> Result<Option<Remember>, String> {
         let (name, value) = text.split_once('=').map_or((text, ""), |(n, v)| (n, v.trim()));
         let (var, name) = self.variable(action, text, name)?;
-        if var == Var::Tx {
-            self.notes.push(format!("{action}: TX lives as long as the request"));
+        if !var.is_persistent() {
+            self.notes.push(format!("{action}: {} lives as long as the request", var.name()));
             return Ok(None);
         }
         if action == "expirevar" {
@@ -963,6 +1139,7 @@ impl Builder {
             Ok::<_, String>(Control::RemoveTargets(set, list?))
         };
         Ok(Some(match &name[..] {
+            "parsexmlintoargs" => Control::XmlArguments(xml_arguments(value)?),
             "ruleengine" => Control::Mode(mode(value)?),
             "requestbodyprocessor" => Control::Processor(match &value.to_ascii_uppercase()[..] {
                 "URLENCODED" => Processor::UrlEncoded,
@@ -1015,6 +1192,22 @@ mod tests {
     }
 
     #[test]
+    fn default_rules_use_only_the_linear_engine() {
+        let p = super::load(&source::built_in()).unwrap();
+        assert!(!p.rules.is_empty());
+        for rule in &p.rules {
+            for link in &rule.links {
+                assert!(!matches!(link.operator, Operator::Bounded(_) | Operator::Script(_) | Operator::Inspect(_)), "rule {}", rule.id);
+                for target in link.targets.iter().chain(&link.hidden) {
+                    if let Some(Pick::Pattern(rx) | Pick::Slots(rx, _)) = &target.pick {
+                        assert!(!rx.extended(), "selector of rule {}", rule.id);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn orders_rules_by_phase_and_resolves_jumps() {
         let p = load(
             "SecDefaultAction \"phase:2,log,deny,status:409\"\n\
@@ -1063,15 +1256,15 @@ mod tests {
             "SecRule ARGS \"a\" \"id:1,nope\"",
             "SecRule ARGS \"a\" \"id:1,t:nope\"",
             "SecRule ARGS \"a\" \"phase:1\"",
-            "SecRule ARGS \"a(?!b)\" \"id:1\"",
-            "SecRule XML:/a/b \"a\" \"id:1\"",
+            "SecRule ARGS \"a(?!b\" \"id:1\"",
+            "SecRule XML:/a/b[ \"a\" \"id:1\"",
             "SecRule ARGS a \"id:1\"\nSecRule ARGS a \"id:1\"",
             "SecRule ARGS a \"id:1,chain\"\nSecAction \"id:2\"",
             "SecRule ARGS a \"id:1,chain\"",
             "SecRule ARGS a \"id:1,chain\"\nSecRule ARGS b \"deny\"",
             "SecRule ARGS a \"id:1,chain\"\nSecRule ARGS b \"phase:4\"",
-            "SecRule ARGS a \"id:1,msg:'%{TX:/a/}'\"",
-            "SecRule RULE:id 1 \"id:1\"",
+            "SecRule ARGS a \"id:1,msg:'%{TX:/a}'\"",
+            "SecRule RULE:unknown 1 \"id:1\"",
             "SecRule ARGS ! \"id:1\"",
             "SecDefaultAction \"phase:1,log\"",
             "SecRuleEngine On Off",

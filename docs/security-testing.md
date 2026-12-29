@@ -3,6 +3,10 @@
 On 29 December 2026, jetgate completed 300 configuration reloads across five runs with six clients per run.
 Every response had the expected status and an accepted body. The number of access log entries matched the number of responses in each run.
 
+In a separate run with the default firewall, the server answered a request with HTTP 200 after each of 5,000 reloads.
+At all 20 samples, 250 reloads apart, the process had five threads and 16 open file descriptors.
+Anonymous resident memory ranged from 13,668 to 13,696 KiB. These reload measurements used revision `18ca4d0`.
+
 These are internal regression tests on Linux. Server tests used local applications in isolated networks.
 The results cover the cases below. They do not establish long-term availability or replace an independent security audit.
 
@@ -17,16 +21,30 @@ requests with and without optimizations. Both versions share test cases.
 | 4.30.0 | 5,193 | 5,199 | 10 | 41,328 |
 
 The table counts test inputs, including requests that should pass. The [test code](../crates/firewall/tests/crs.rs) lists
-the expected differences. Of 1,736 ModSecurity 3.0.19 cases, 1,340 agreed, 31 had documented differences and 365 required
-unsupported functions. The [firewall reference](firewall.md#conformance-tests) covers the operator, transformation and detection tests.
+the expected differences.
+
+The [ModSecurity 3.0.19 runner](../crates/firewall/tests/modsecurity.rs) checks all 1,736 cases. All 365 previously excluded cases run. Eight require syntax corrections and three return a different HTTP status.
+The checks cover configuration loading, HTTP status, 29 operator results and captures, and audit records. They do not compare every debug message.
+
+| Check | Result |
+| --- | --- |
+| Invalid configurations | All 45 expected parser errors were rejected. |
+| Incomplete rule chains | 23 cases were rejected. The runner then removes the unfinished last rule, which the reference engine leaves inactive. |
+| Other syntax corrections | The parser rejected seven unclosed quotes and one malformed pattern. The runner also checks the corrected rules in memory. |
+| Differences from the reference | 25 HTTP statuses and five audit records differ. The runner lists the cases and reasons. |
+
+The [firewall reference](firewall.md#conformance-tests) covers the operator, transformation and detection tests.
+Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an existing rule file.
 
 ## Access and recovery
 
 | Scenario | Observed result |
 | --- | --- |
+| Static x86-64 executable in an isolated root without system libraries | An unprivileged process served a file with the default firewall. A reload changed the response header and preserved the file contents, with both io_uring and epoll. |
 | A conditional response requires a login | HTTP/1.1, HTTP/2 and HTTP/3 returned 401 without credentials and 204 with valid credentials. |
 | One request per hour with no burst | The first authenticated request counted toward the limit. The second returned 429 with either the client address or the account as the key. |
 | A restricted path has a custom error page | The page kept status 403. An explicit `as page` used the page's own status. |
+| 128 application responses over HTTP/1.1 | Status, order, length and content matched for 64 responses each under default settings and with io_uring disabled. |
 | 800 ordinary and 800 malformed clients in the protocol test | Ordinary clients received the expected replies. The server reported no internal faults. This test ran with firewall rules off. |
 | A primary application closed after receiving a POST | The client received 502. The backup received the next status request and no copy of the order. |
 | A replacement process failed at startup or crashed after takeover | The previous process served the original response. A subsequent upgrade succeeded. |
@@ -42,7 +60,7 @@ Without the checkouts, tests that need them can return without running the cases
 
 ```sh
 RUST_TEST_NOCAPTURE=1 cargo test --locked --profile quick -p firewall --test crs --test language --test modsecurity --test injection
-cargo test --locked --profile quick -p jetgate --test login --test conditions --test beside --test http2 --test http3 --test apps --test life --test anybody
+cargo test --locked --profile quick -p jetgate --test login --test conditions --test beside --test http2 --test http3 --test apps --test life --test anybody --test app_answers
 ```
 
 For the second row of the table, set `CRS_DIR` to the 4.30.0 checkout and `MODSECURITY_DIR` to the 2.9.17 checkout.

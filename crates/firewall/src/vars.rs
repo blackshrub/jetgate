@@ -30,7 +30,11 @@ variables! {
     ArgsPostNames "ARGS_POST_NAMES",
     AuthType "AUTH_TYPE",
     Duration "DURATION",
+    Env "ENV",
+    Geo "GEO",
     Files "FILES",
+    FilesTmpContent "FILES_TMP_CONTENT",
+    FilesTmpNames "FILES_TMPNAMES",
     FilesCombinedSize "FILES_COMBINED_SIZE",
     FilesNames "FILES_NAMES",
     FilesSizes "FILES_SIZES",
@@ -53,6 +57,9 @@ variables! {
     MultipartDataBefore "MULTIPART_DATA_BEFORE",
     MultipartDuplicatePartHeader "MULTIPART_DUPLICATE_PART_HEADER",
     MultipartFileLimitExceeded "MULTIPART_FILE_LIMIT_EXCEEDED",
+    MultipartCrlfLfLines "MULTIPART_CRLF_LF_LINES",
+    MultipartFilenameCharset "MULTIPART_FILENAME_CHARSET",
+    MultipartFilenameLanguage "MULTIPART_FILENAME_LANGUAGE",
     MultipartFilename "MULTIPART_FILENAME",
     MultipartHeaderFolding "MULTIPART_HEADER_FOLDING",
     MultipartInvalidHeaderFolding "MULTIPART_INVALID_HEADER_FOLDING",
@@ -118,12 +125,18 @@ variables! {
     WebAppId "WEBAPPID",
     XmlAttributes "XML://@*",
     XmlText "XML:/*",
+    Xml "XML",
+    XmlPath "XML_PATH",
 }
 
 impl Var {
-    /// Collections a rule writes to with `setvar`. `TX` lives as long as the request, the others stay in a `Memory` if there is one.
+    pub fn is_persistent(self) -> bool {
+        matches!(self, Self::Ip | Self::Global | Self::Session | Self::User | Self::Resource)
+    }
+
+    /// TX, ENV and GEO last for one request. Persistent stores can use shared memory.
     pub fn is_store(self) -> bool {
-        matches!(self, Self::Tx | Self::Ip | Self::Global | Self::Session | Self::User | Self::Resource)
+        self.is_persistent() || matches!(self, Self::Tx | Self::Env | Self::Geo)
     }
 
     /// Variables that are worked out when a rule asks for them, because they change while rules run.
@@ -148,6 +161,7 @@ impl Var {
                     | MultipartDataAfter
                     | MultipartDataBefore
                     | MultipartDuplicatePartHeader
+                    | MultipartCrlfLfLines
                     | MultipartFileLimitExceeded
                     | MultipartHeaderFolding
                     | MultipartInvalidHeaderFolding

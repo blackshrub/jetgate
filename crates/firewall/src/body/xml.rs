@@ -2,12 +2,72 @@
 //!
 //! A document that declares entities or default values itself is refused. Those hide text from whoever does not expand
 //! them, and expanding them can take any amount of memory.
-use super::Result;
+use super::{Emit, Result};
+use crate::vars::Var;
 use memchr::memmem;
+use std::borrow::Cow;
 
 struct Reader<'a> {
     s: &'a [u8],
     i: usize,
+    unresolved: Option<&'a [u8]>,
+    external: bool,
+}
+
+/// Which views of the document the rules see.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Off,
+    On,
+    OnlyArgs,
+}
+
+/// Direct text belongs to its element even across child elements. Each child borrows the ends of the two buffers, then
+/// gives them back on closing. No element copies the text of all its descendants into ARGS.
+struct Arguments {
+    path: Vec<u8>,
+    own: Vec<u8>,
+    stack: Vec<(usize, usize, bool)>,
+    left: usize,
+}
+
+impl Arguments {
+    fn begin(&mut self, tag: &[u8]) {
+        if let Some((_, _, has_child)) = self.stack.last_mut() {
+            *has_child = true;
+        }
+        self.stack.push((self.path.len(), self.own.len(), false));
+        self.path.push(b'.');
+        let local = tag.rsplit(|b| *b == b':').next().unwrap_or(tag);
+        self.path.extend_from_slice(local);
+    }
+
+    fn attribute(&mut self, name: &[u8], value: &[u8], emit: &mut Emit) -> Result {
+        let end = self.path.len();
+        self.path.extend_from_slice(b".@");
+        self.path.extend_from_slice(name);
+        argument(&mut self.left, &self.path, value, emit)?;
+        self.path.truncate(end);
+        Ok(())
+    }
+
+    fn end(&mut self, emit: &mut Emit) -> Result {
+        let (path, from, has_child) = self.stack.pop().unwrap();
+        let value = &self.own[from..];
+        if !has_child || !value.iter().all(|b| is_space(*b)) {
+            argument(&mut self.left, &self.path, value, emit)?;
+        }
+        self.path.truncate(path);
+        self.own.truncate(from);
+        Ok(())
+    }
+}
+
+/// Repeating a long parent name for many short children must stay within the same budget as for JSON.
+fn argument(left: &mut usize, path: &[u8], value: &[u8], emit: &mut Emit) -> Result {
+    *left = left.checked_sub(path.len() + value.len()).ok_or("XML: the names are too long for a body of this size")?;
+    emit(Var::ArgsPost, path, value)
 }
 
 /// Receives the name and the value of an attribute.
@@ -15,10 +75,32 @@ pub type Each<'a> = dyn FnMut(&[u8], &[u8]) -> Result + 'a;
 
 /// Appends the text of the document to `text` and calls `attribute` for every attribute that is not a namespace.
 pub fn parse(s: &[u8], depth: usize, text: &mut Vec<u8>, attribute: &mut Each) -> Result {
-    match from_utf16(s)? {
-        Some(converted) => document(converted.as_bytes(), true, depth, text, attribute),
-        None => document(s.strip_prefix(b"\xef\xbb\xbf").unwrap_or(s), false, depth, text, attribute),
+    parse_with(s, depth, text, Mode::Off, &mut |_, name, value| attribute(name, value)).map_err(|error| match error {
+        Cow::Borrowed(message) => message,
+        Cow::Owned(_) => "XML: unknown entity",
+    })
+}
+
+/// With arguments enabled, emit each attribute and each element's own text under its dotted path.
+pub fn parse_with(s: &[u8], depth: usize, text: &mut Vec<u8>, mode: Mode, emit: &mut Emit) -> std::result::Result<(), Cow<'static, str>> {
+    let converted = from_utf16(s)?;
+    let data = converted.as_deref().map(str::as_bytes).unwrap_or_else(|| s.strip_prefix(b"\xef\xbb\xbf").unwrap_or(s));
+    let mut r = Reader { s: data, i: 0, unresolved: None, external: false };
+    let mut args = (mode != Mode::Off).then(|| Arguments {
+        path: b"xml".to_vec(),
+        own: Vec::new(),
+        stack: Vec::new(),
+        left: s.len().saturating_mul(8).max(65536),
+    });
+    let result = document(&mut r, converted.is_some(), depth, text, &mut args, mode, emit);
+    if let Some(name) = r.unresolved {
+        if result.is_err() {
+            return Err("XML: Failed to parse document for ARGS.".into());
+        }
+        let name = String::from_utf8_lossy(&name[..name.len().min(128)]);
+        return Err(format!("XML: Unresolved entity reference '{name}' in document for ARGS.").into());
     }
+    result.map_err(Cow::Borrowed)
 }
 
 fn from_utf16(s: &[u8]) -> Result<Option<String>> {
@@ -41,8 +123,16 @@ fn is_space(b: u8) -> bool {
 }
 
 /// Reads a document in UTF-8 or another encoding that keeps ASCII where it is. `converted` says that it was in UTF-16.
-fn document(s: &[u8], converted: bool, depth: usize, text: &mut Vec<u8>, attribute: &mut Each) -> Result {
-    let mut r = Reader { s, i: 0 };
+fn document(
+    r: &mut Reader,
+    converted: bool,
+    depth: usize,
+    text: &mut Vec<u8>,
+    args: &mut Option<Arguments>,
+    mode: Mode,
+    emit: &mut Emit,
+) -> Result {
+    let s = r.s;
     let mut open: Vec<&[u8]> = Vec::new();
     let mut seen_root = false;
     let is_utf8 = if s.starts_with(b"<?xml") && s.get(5).is_some_and(|b| is_space(*b)) { r.declaration(converted)? } else { true };
@@ -58,7 +148,11 @@ fn document(s: &[u8], converted: bool, depth: usize, text: &mut Vec<u8>, attribu
                 return Err("XML: text outside the root element");
             }
         } else {
-            decode(run, text)?;
+            let start = text.len();
+            decode(run, text, &mut r.unresolved, r.external)?;
+            if let Some(args) = args {
+                args.own.extend_from_slice(&text[start..]);
+            }
         }
         let rest = &s[end..];
         if rest.is_empty() {
@@ -66,7 +160,11 @@ fn document(s: &[u8], converted: bool, depth: usize, text: &mut Vec<u8>, attribu
         } else if rest.starts_with(b"<!--") {
             r.skip_past(4, b"-->")?;
         } else if rest.starts_with(b"<![CDATA[") && !open.is_empty() {
-            text.extend_from_slice(r.skip_past(9, b"]]>")?);
+            let data = r.skip_past(9, b"]]>")?;
+            text.extend_from_slice(data);
+            if let Some(args) = args {
+                args.own.extend_from_slice(data);
+            }
         } else if rest.starts_with(b"<?") {
             r.i += 2;
             if r.name()?.eq_ignore_ascii_case(b"xml") {
@@ -74,13 +172,16 @@ fn document(s: &[u8], converted: bool, depth: usize, text: &mut Vec<u8>, attribu
             }
             r.skip_past(0, b"?>")?;
         } else if rest.starts_with(b"<!DOCTYPE") && !seen_root {
-            r.doctype()?;
+            r.external = r.doctype()? && mode != Mode::Off;
         } else if rest.starts_with(b"</") {
             r.i += 2;
             let name = r.name()?;
             r.space();
             if open.pop() != Some(name) || !r.eat(b'>') {
                 return Err("XML: a closing tag does not match");
+            }
+            if let Some(args) = args {
+                args.end(emit)?;
             }
         } else {
             if open.is_empty() && seen_root {
@@ -89,11 +190,25 @@ fn document(s: &[u8], converted: bool, depth: usize, text: &mut Vec<u8>, attribu
             seen_root = true;
             r.i += 1;
             let name = r.name()?;
-            if !r.attributes(attribute)? {
-                open.push(name);
-                if open.len() > depth {
-                    return Err("XML: nested too deep");
+            if open.len() >= depth {
+                return Err("XML: nested too deep");
+            }
+            if let Some(args) = args {
+                args.begin(name);
+            }
+            let empty = r.attributes(&mut |name, value| {
+                if mode != Mode::OnlyArgs && name != b"xmlns" && !name.starts_with(b"xmlns:") {
+                    emit(Var::XmlAttributes, name, value)?;
                 }
+                if let Some(args) = args {
+                    args.attribute(name, value, emit)?;
+                }
+                Ok(())
+            })?;
+            if !empty {
+                open.push(name);
+            } else if let Some(args) = args {
+                args.end(emit)?;
             }
         }
     }
@@ -113,7 +228,7 @@ fn keeps_ascii(encoding: &str) -> bool {
 }
 
 /// Appends `run` with its references resolved.
-fn decode(run: &[u8], out: &mut Vec<u8>) -> Result {
+fn decode<'a>(run: &'a [u8], out: &mut Vec<u8>, unresolved: &mut Option<&'a [u8]>, external: bool) -> Result {
     const BAD: &str = "XML: invalid reference";
     let mut rest = run;
     while let Some(at) = memchr::memchr(b'&', rest) {
@@ -133,6 +248,10 @@ fn decode(run: &[u8], out: &mut Vec<u8>) -> Result {
                 let code = u32::from_str_radix(digits, base).ok().and_then(char::from_u32);
                 let c = code.filter(|c| !matches!(c, '\0'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\u{fffe}' | '\u{ffff}'));
                 out.extend_from_slice(c.ok_or(BAD)?.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            // An external declaration is never fetched. Keep inspecting later arguments and report the first missing name.
+            _ if external && !name.is_empty() && name.iter().all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(b)) => {
+                unresolved.get_or_insert(name);
             }
             _ => return Err("XML: unknown entity"),
         }
@@ -241,25 +360,27 @@ impl<'a> Reader<'a> {
                 return Err("XML: < in an attribute");
             }
             value.clear();
-            decode(raw, &mut value)?;
-            if name != b"xmlns" && !name.starts_with(b"xmlns:") {
-                each(name, &value)?;
-            }
+            decode(raw, &mut value, &mut self.unresolved, self.external)?;
+            each(name, &value)?;
         }
     }
 
-    /// Reads `<!DOCTYPE a SYSTEM "b">`.
-    fn doctype(&mut self) -> Result {
+    /// Reads the document type and reports whether there is an external identifier. Never opens it.
+    fn doctype(&mut self) -> Result<bool> {
         self.i += 9;
+        let mut external = false;
         while !self.eat(b'>') {
             match self.s.get(self.i).ok_or("XML: the document type is not closed")? {
-                b'"' | b'\'' => _ = self.quoted()?,
+                b'"' | b'\'' => {
+                    self.quoted()?;
+                    external = true;
+                }
                 b'[' => return Err("XML: DTD internal subset is not allowed."),
                 b'<' => return Err("XML: the document type is not closed"),
                 _ => self.i += 1,
             }
         }
-        Ok(())
+        Ok(external)
     }
 }
 
@@ -289,6 +410,57 @@ mod tests {
             assert_eq!(text, b"hi");
             assert!(parse(&wide[..wide.len() - 1], 8, &mut text, &mut |_, _| Ok(())).is_err());
         }
+    }
+
+    #[test]
+    fn arguments_keep_the_text_around_children_and_include_namespaces() {
+        let source = br#"<p:r xmlns:p="urn:q" p:k="one&amp;two">before<a>inside</a><![CDATA[after]]><b/></p:r>"#;
+        let (mut text, mut args) = (Vec::new(), Vec::new());
+        parse_with(source, 8, &mut text, Mode::On, &mut |var, name, value| {
+            args.push((var, String::from_utf8_lossy(name).into_owned(), String::from_utf8_lossy(value).into_owned()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(text, b"beforeinsideafter");
+        let view = args.iter().map(|(var, name, value)| (*var, name.as_str(), value.as_str())).collect::<Vec<_>>();
+        assert_eq!(
+            view,
+            [
+                (Var::ArgsPost, "xml.r.@xmlns:p", "urn:q"),
+                (Var::XmlAttributes, "p:k", "one&two"),
+                (Var::ArgsPost, "xml.r.@p:k", "one&two"),
+                (Var::ArgsPost, "xml.r.a", "inside"),
+                (Var::ArgsPost, "xml.r.b", ""),
+                (Var::ArgsPost, "xml.r", "beforeafter"),
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_paths_consume_the_argument_budget() {
+        let name = "a".repeat(1024);
+        let xml = format!("<{name}>{}</{name}>", "<item/>".repeat(100));
+        let mut bytes = 0;
+        let result = parse_with(xml.as_bytes(), 8, &mut Vec::new(), Mode::OnlyArgs, &mut |var, name, value| {
+            assert_eq!(var, Var::ArgsPost);
+            bytes += name.len() + value.len();
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!((64000..=65536).contains(&bytes));
+    }
+
+    #[test]
+    fn unresolved_entities_are_reported_and_later_values_are_still_inspected() {
+        let xml = br#"<!DOCTYPE r SYSTEM "x.dtd"><r>&missing;<a>seen</a></r>"#;
+        let mut found = false;
+        let result = parse_with(xml, 8, &mut Vec::new(), Mode::OnlyArgs, &mut |_, name, value| {
+            found |= name == b"xml.r.a" && value == b"seen";
+            Ok(())
+        });
+        assert!(found);
+        assert!(result.unwrap_err().contains("Unresolved entity reference 'missing'"));
+        assert!(parse(xml, 8, &mut Vec::new(), &mut |_, _| Ok(())).is_err());
     }
 
     #[test]

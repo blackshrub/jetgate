@@ -238,6 +238,7 @@ pub struct Inspection {
     arguments_left: usize,
     arguments_size: usize,
     processor: Option<Processor>,
+    xml_arguments: xml::Mode,
     force_body: bool,
     request_body: bool,
     response_body: bool,
@@ -246,7 +247,13 @@ pub struct Inspection {
     /// Why the request was refused without a rule.
     refused: Option<&'static str>,
     body_length: usize,
-    body_error: Option<&'static str>,
+    uploads: Vec<tempfile::NamedTempFile>,
+    inspections: crate::inspect::Budget,
+    script_calls: u8,
+    script_error: bool,
+    regex_error: bool,
+    regex_limit: bool,
+    body_error: Option<Cow<'static, str>>,
     multipart: multipart::Report,
     bad_url_encoding: bool,
     highest_severity: u8,
@@ -308,12 +315,19 @@ impl Default for Inspection {
             arguments_left: 0,
             arguments_size: 0,
             processor: None,
+            xml_arguments: xml::Mode::Off,
             force_body: false,
             request_body: false,
             response_body: false,
             response_fits: false,
             refused: None,
             body_length: 0,
+            uploads: Vec::new(),
+            inspections: Default::default(),
+            script_calls: 0,
+            script_error: false,
+            regex_error: false,
+            regex_limit: false,
             body_error: None,
             multipart: multipart::Report::default(),
             bad_url_encoding: false,
@@ -545,6 +559,7 @@ impl Firewall {
     /// Runs phase 5, after the response was sent.
     pub fn finish(&self, w: &mut Worker, t: &mut Inspection) {
         self.phase(w, t, 5);
+        t.uploads.clear();
     }
 
     /// The filter for the phase a rule belongs to.
@@ -609,6 +624,9 @@ impl Firewall {
                 continue;
             }
             let matched = self.run(t, i, rule, rule.links.len(), by_filter);
+            if t.script_error && t.mode == Mode::On {
+                return t.refuse(500, "Check the rule script and its resource limits");
+            }
             if t.upset || matched && !matches!(rule.outcome, Outcome::Pass) && t.ends(&rule.outcome, phase) {
                 t.upset = false;
                 self.unfold(t, at);
@@ -802,13 +820,52 @@ impl Firewall {
         let mut captured: Vec<(usize, Vec<u8>)> = Vec::new();
         let matched = match (&link.operator, item.data) {
             (Operator::Always, _) => true,
+            (Operator::Script(script), data) => t.run_script(self, script, data),
+            (Operator::Inspect(helper), data) => {
+                if t.trial {
+                    return false;
+                }
+                let mut budget = std::mem::take(&mut t.inspections);
+                let outcome = helper.rejects(t.bytes(data, &mut [0; 20]), &mut budget);
+                t.inspections = budget;
+                outcome
+            }
+            (Operator::GeoLookup, data) => {
+                let Some(db) = &program.settings.geo else { return false };
+                let ip = std::str::from_utf8(t.bytes(data, &mut [0; 20])).ok().and_then(|s| s.parse().ok());
+                let values = ip.map(|ip| db.lookup(ip)).unwrap_or_default();
+                for (slot, v, _) in program.names.iter().filter(|n| n.1 == Var::Geo) {
+                    t.assign(v, Ok(slot), Data::None);
+                }
+                t.extra.retain(|(v, _, _)| *v != Var::Geo);
+                let matched = !values.is_empty();
+                for (key, value) in values {
+                    let key = key.as_bytes().to_ascii_lowercase();
+                    let slot = program.names.find(Var::Geo, &key).ok_or(key);
+                    let value = store(&mut t.arena, value.as_bytes());
+                    t.assign(Var::Geo, slot, Data::Text(value));
+                }
+                t.stale = true;
+                matched
+            }
             (Operator::Number(order, param), Data::Number(n)) => order.holds(n, t.param(program, param)),
             (operator, data) => {
                 let mut digits = [0u8; 20];
                 let value = t.bytes(data, &mut digits);
                 let mut keep = |n: usize, s: &[u8]| captured.push((n, s.to_vec()));
                 let capture: Option<&mut crate::operator::Capture> = if link.capture { Some(&mut keep) } else { None };
-                operator.matches(value, &|template, out| t.expand(program, template, out), capture)
+                match operator.checked(value, &|template, out| t.expand(program, template, out), capture) {
+                    Ok(matched) => matched,
+                    Err(limit) => {
+                        t.regex_error = true;
+                        t.regex_limit |= limit;
+                        for key in [b"msc_pcre_error".as_slice(), b"msc_pcre_limits_exceeded"].into_iter().take(1 + usize::from(limit)) {
+                            t.assign(Var::Tx, program.names.find(Var::Tx, key).ok_or_else(|| key.to_vec()), Data::Number(1));
+                        }
+                        t.stale = true;
+                        return false;
+                    }
+                }
             }
         };
         if matched == link.negated {
@@ -836,6 +893,9 @@ impl Firewall {
         }
         for (_, r) in others {
             t.stale |= t.remember(self, r);
+        }
+        for script in &link.exec {
+            t.run_script(self, script, Data::None);
         }
         for (n, c) in link.controls.iter().enumerate() {
             t.control(program, link, n, c);
@@ -905,7 +965,7 @@ impl Inspection {
     pub(crate) fn reset(&mut self, f: &Firewall, folded: bool) {
         let p = &f.program;
         if self.arena.capacity() > KEPT {
-            *self = Self { use_filter: self.use_filter, ..Self::default() };
+            *self = Self { use_filter: self.use_filter, trial: self.trial, ..Self::default() };
         }
         (self.folded, self.upset, self.at, self.answered) = (folded, false, 0, false);
         self.values.clear();
@@ -932,6 +992,7 @@ impl Inspection {
         (self.content_type, self.head) = (Span::default(), Span::default());
         (self.arguments_left, self.arguments_size) = (p.settings.arguments, 0);
         self.processor = None;
+        self.xml_arguments = p.settings.xml_arguments;
         self.force_body = false;
         self.request_body = p.settings.request_body;
         self.response_body = p.settings.response_body;
@@ -940,6 +1001,12 @@ impl Inspection {
         self.loose = false;
         self.refused = None;
         self.body_length = 0;
+        self.uploads.clear();
+        self.inspections = Default::default();
+        self.script_calls = 0;
+        self.script_error = false;
+        self.regex_error = false;
+        self.regex_limit = false;
         self.body_error = None;
         self.multipart = multipart::Report::default();
         self.bad_url_encoding = false;
@@ -1054,7 +1121,7 @@ impl Inspection {
 
     /// Notes why something cannot be inspected. The first reason counts.
     fn complain(&mut self, reason: &'static str) {
-        self.body_error.get_or_insert(reason);
+        self.body_error.get_or_insert(Cow::Borrowed(reason));
     }
 
     fn read_head(&mut self, p: &Program, r: &Request) {
@@ -1182,16 +1249,52 @@ impl Inspection {
             }
             Some(Processor::Xml) => {
                 let mut text = Vec::new();
-                let result = xml::parse(body, 512, &mut text, &mut |name, value| {
-                    self.add(p, XmlAttributes, name, value);
+                let mode = self.xml_arguments;
+                let result = xml::parse_with(body, 512, &mut text, mode, &mut |var, name, value| {
+                    if var == ArgsPost {
+                        return self.add_argument(p, Source::BODY, name, Some(value));
+                    }
+                    self.add(p, var, name, value);
                     Ok(())
                 });
-                self.add(p, XmlText, b"", &text);
-                result.err()
+                if mode != xml::Mode::OnlyArgs {
+                    self.add(p, Xml, b"", body);
+                }
+                if let Err(reason) = result {
+                    self.body_error.get_or_insert(reason);
+                } else if mode != xml::Mode::OnlyArgs {
+                    self.add(p, XmlText, b"", &text);
+                    if let Err(e) = crate::body::path::select(&p.settings.paths, body, |key, v| self.add(p, XmlPath, key, v)) {
+                        self.complain(e);
+                    }
+                }
+                None
             }
             Some(Processor::Multipart) => {
                 let kind = self.arena[self.content_type.range()].to_vec();
-                self.multipart = multipart::parse(&kind, whole, limit, &mut |var, name, value| {
+                let s = &p.settings;
+                self.multipart = multipart::parse_with(&kind, whole, limit, s.upload_limit, &mut |var, name, value| {
+                    if var == FilesTmpContent {
+                        if !s.save_uploads && !s.keep_uploads {
+                            return Ok(());
+                        }
+                        if p.used.has(FilesTmpNames) || s.keep_uploads {
+                            use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+                            let mut file = tempfile::Builder::new()
+                                .prefix("jetgate-")
+                                .tempfile_in(&s.upload_dir)
+                                .map_err(|_| "Cannot create an upload. Check SecUploadDir and its permissions")?;
+                            file.write_all(value)
+                                .and_then(|()| file.as_file().set_permissions(std::fs::Permissions::from_mode(s.upload_mode)))
+                                .map_err(|_| "Cannot save an upload. Check free space and SecUploadFileMode")?;
+                            self.add(p, FilesTmpNames, name, file.path().as_os_str().as_bytes());
+                            if s.keep_uploads {
+                                file.keep().map_err(|_| "Cannot keep an upload. Check SecUploadDir")?;
+                            } else {
+                                self.uploads.push(file);
+                            }
+                        }
+                    }
                     if var == ArgsPost {
                         return self.add_argument(p, Source::BODY, name, Some(value));
                     }
@@ -1317,6 +1420,17 @@ impl Inspection {
                     out.push(Item { var, name: Label::Text(*name), data: *data });
                 }
             }
+        } else if var == Var::Rule {
+            for key in ["id", "rev", "ver", "severity", "msg", "logdata"] {
+                if picks(target, key.as_bytes()) {
+                    let mut value = Vec::new();
+                    self.rule_value(p, key.as_bytes(), &mut value);
+                    if !value.is_empty() {
+                        let name = Label::Text(store(&mut self.arena, key.as_bytes()));
+                        out.push(Item { var, name, data: Data::Text(store(&mut self.arena, &value)) });
+                    }
+                }
+            }
         } else if matches!(var, Var::MatchedVars | Var::MatchedVarsNames) {
             for i in 0..self.matches.len() {
                 let m = self.matches[i];
@@ -1378,7 +1492,8 @@ impl Inspection {
             RequestBodyLength => self.body_length as i64,
             UrlencodedError => i64::from(self.bad_url_encoding),
             // Patterns run in linear time and have no limit to hit.
-            MscPcreError | MscPcreLimitsExceeded => 0,
+            MscPcreError => i64::from(self.regex_error),
+            MscPcreLimitsExceeded => i64::from(self.regex_limit),
             MultipartStrictError => i64::from(self.multipart.is_strict_error()),
             MultipartUnmatchedBoundary => i64::from(self.multipart.unmatched_boundary),
             v if v.name().starts_with("MULTIPART_") => i64::from(self.multipart.flags.has(v)),
@@ -1396,7 +1511,7 @@ impl Inspection {
             }
             Var::ModsecBuild => out.extend_from_slice(BUILD),
             Var::ReqbodyErrorMsg | Var::ReqbodyProcessorErrorMsg => {
-                let error = self.body_error.unwrap_or_default();
+                let error = self.body_error.as_deref().unwrap_or_default();
                 // Rules written for ModSecurity 3 look for the reader twice: `JSON parsing error: JSON: ...`.
                 if let Some((reader, _)) = error.split_once(": ") {
                     out.extend_from_slice(reader.as_bytes());
@@ -1414,6 +1529,76 @@ impl Inspection {
             Var::WebAppId => out.extend_from_slice(p.settings.web_app_id.as_bytes()),
             _ => {}
         }
+    }
+
+    fn run_script(&mut self, f: &Firewall, script: &crate::script::Script, data: Data) -> bool {
+        if self.script_error {
+            return false;
+        }
+        self.script_error = true;
+        if self.script_calls >= 32 {
+            return false;
+        }
+        self.script_calls += 1;
+        let p = &f.program;
+        let mut vars = Vec::new();
+        let mut budget = 4 << 20;
+        let mut add = |v: Var, key: &[u8], data: Data| {
+            if data == Data::None {
+                return true;
+            }
+            let mut digits = [0; 20];
+            let value = self.bytes(data, &mut digits);
+            let cost = key.len() + value.len() + 64;
+            if cost > budget {
+                return false;
+            }
+            budget -= cost;
+            let mut name = v.name().to_owned();
+            if !key.is_empty() {
+                name.push('.');
+                name.push_str(&String::from_utf8_lossy(key));
+            }
+            vars.push((name, value.to_vec()));
+            true
+        };
+        for v in &self.values {
+            for i in v.source.vars().indices() {
+                if !add(Var::ALL[i], self.bytes_of(v.name), Data::Text(v.data)) {
+                    return false;
+                }
+            }
+        }
+        for (i, v, key) in p.names.iter() {
+            if !add(v, key, self.slots[usize::from(i)]) {
+                return false;
+            }
+        }
+        for (v, key, data) in &self.extra {
+            if !add(*v, self.bytes_of(*key), *data) {
+                return false;
+            }
+        }
+        let mut digits = [0; 20];
+        let arg = self.bytes(data, &mut digits);
+        let file = self
+            .values
+            .iter()
+            .filter(|v| v.source.is(Var::FilesTmpNames))
+            .position(|v| self.bytes_of(v.data) == arg)
+            .and_then(|n| self.values.iter().filter(|v| v.source.is(Var::FilesTmpContent)).nth(n))
+            .map(|v| self.bytes_of(v.data));
+        let Ok((matched, changes)) = script.run(arg, file, vars) else { return false };
+        self.script_error = false;
+        for (name, value) in changes {
+            let Some((collection, key)) = name.split_once('.') else { continue };
+            let Some(store) = Var::parse(collection) else { continue };
+            let literal = |v: Vec<u8>| Template(vec![Piece::Text(v.into())]);
+            let set = SetVar { store, name: Name::Template(literal(key.as_bytes().to_vec())), change: Change::Set(literal(value)) };
+            self.set(f, &set);
+            self.stale = true;
+        }
+        matched
     }
 
     /// Changes a variable. Returns its slot if it has one.
@@ -1483,7 +1668,7 @@ impl Inspection {
             },
         };
         match shared {
-            None => self.loose |= s.store != Var::Tx,
+            None => self.loose |= s.store.is_persistent(),
             // The sum is there already.
             Some(_) if matches!(s.change, Change::Add(_) | Change::Subtract(_)) => {}
             Some(((memory, _), i)) => {
@@ -1575,6 +1760,7 @@ impl Inspection {
     fn control(&mut self, p: &Program, link: &Link, n: usize, c: &Control) {
         match c {
             Control::Mode(m) => self.mode = *m,
+            Control::XmlArguments(mode) => self.xml_arguments = *mode,
             Control::Processor(k) => self.processor = Some(*k),
             Control::ForceRequestBody => self.force_body = true,
             Control::RequestBody(on) => self.request_body = *on,
@@ -1641,7 +1827,7 @@ impl Inspection {
 
     fn write_name(&self, p: &Program, item: Item, out: &mut Vec<u8>) {
         let var = match item.var {
-            Var::XmlText | Var::XmlAttributes => "XML",
+            Var::XmlText | Var::XmlAttributes | Var::XmlPath => "XML",
             v => v.name(),
         };
         out.extend_from_slice(var.as_bytes());
@@ -1649,6 +1835,15 @@ impl Inspection {
             Label::None => return,
             Label::Text(s) => &self.arena[s.range()],
             Label::Slot(i) => p.names.name(i),
+        };
+        let key = if item.var == Var::XmlPath {
+            std::str::from_utf8(key)
+                .ok()
+                .and_then(|id| id.parse::<usize>().ok())
+                .and_then(|i| p.settings.paths.get(i))
+                .map_or(key, |path| path.key.as_bytes())
+        } else {
+            key
         };
         if !key.is_empty() {
             out.push(b':');
@@ -1694,7 +1889,7 @@ impl Inspection {
                     let item = self.matched;
                     item.iter().for_each(|item| out.extend_from_slice(&self.shown(p, *item, &mut [0; 20])));
                 }
-                Piece::Var(v, key) if !v.is_live() && *v != Var::Rule => {
+                Piece::Var(v, key) if !v.is_live() && *v != Var::Rule && !key.as_deref().is_some_and(|k| k.starts_with(b"/")) => {
                     if let Some(s) = self.find(*v, key.as_deref()) {
                         let (name, value) = (key.as_deref().unwrap_or_default(), &self.arena[s.range()]);
                         out.extend_from_slice(&secrets.shown(*v, name, value, self.has_form(), p.settings.separator));
@@ -1723,19 +1918,49 @@ impl Inspection {
         t.0.iter().for_each(|piece| self.expand_piece(p, piece, out));
     }
 
+    fn rule_value(&self, p: &Program, key: &[u8], out: &mut Vec<u8>) {
+        let rule = &p.rules[self.rule];
+        match key.to_ascii_lowercase().as_slice() {
+            b"id" => out.extend_from_slice(rule.id.to_string().as_bytes()),
+            b"ver" => out.extend_from_slice(rule.version.as_bytes()),
+            b"rev" => out.extend_from_slice(rule.revision.as_bytes()),
+            b"severity" => out.extend_from_slice(rule.severity.map(|s| s.to_string()).unwrap_or_default().as_bytes()),
+            b"msg" | b"logdata" => {
+                let template = if key.eq_ignore_ascii_case(b"msg") { &rule.message } else { &rule.data };
+                for piece in &template.0 {
+                    // No recursive expansion through a reference to the rule itself.
+                    if !matches!(piece, Piece::Var(Var::Rule, _)) {
+                        self.expand_piece(p, piece, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn expand_piece(&self, p: &Program, piece: &Piece, out: &mut Vec<u8>) {
         let mut digits = [0; 20];
         match piece {
             Piece::Text(s) => out.extend_from_slice(s),
             Piece::Slot(i) => out.extend_from_slice(self.bytes(self.slots[usize::from(*i)], &mut digits)),
-            Piece::Var(Var::Rule, key) => {
-                let rule = &p.rules[self.rule];
-                match key.as_deref().unwrap_or_default() {
-                    b"id" => out.extend_from_slice(rule.id.to_string().as_bytes()),
-                    b"ver" => out.extend_from_slice(rule.version.as_bytes()),
-                    b"severity" => out.extend_from_slice(rule.severity.map(|s| s.to_string()).unwrap_or_default().as_bytes()),
-                    _ => {}
+            Piece::Var(v, Some(key)) if key.starts_with(b"/") => {
+                let Some(pattern) = p.names.selectors.get(key) else { return };
+                let found = if v.is_store() {
+                    let known = p.names.iter().filter(|(_, s, _)| s == v).map(|(i, _, name)| (name, self.slots[usize::from(i)]));
+                    let more = self.extra.iter().filter(|(s, _, _)| s == v).map(|(_, k, d)| (&self.arena[k.range()], *d));
+                    known.chain(more).find(|(name, d)| *d != Data::None && pattern.is_match(name)).map(|(_, d)| d)
+                } else {
+                    self.values
+                        .iter()
+                        .find(|a| a.source.is(*v) && pattern.is_match(&self.arena[a.name.range()]))
+                        .map(|a| Data::Text(a.data))
+                };
+                if let Some(d) = found {
+                    out.extend_from_slice(self.bytes(d, &mut digits));
                 }
+            }
+            Piece::Var(Var::Rule, key) => {
+                self.rule_value(p, key.as_deref().unwrap_or_default(), out);
             }
             Piece::Var(v, _) if v.is_live() => match self.live_number(*v) {
                 Some(n) => out.extend_from_slice(self.bytes(Data::Number(n), &mut digits)),
@@ -1997,6 +2222,80 @@ mod tests {
     }
 
     #[test]
+    fn custom_rules_have_one_request_of_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rule.lua");
+        std::fs::write(
+            &path,
+            r#"function main()
+            if m.getvar("ARGS.x") then m.setvar("tx.seen","one") end
+        end"#,
+        )
+        .unwrap();
+        let f = Firewall::new(program(&format!(
+            r#"
+            SecRule ARGS:x "@streq yes" "id:1,phase:1,pass,setenv:flag=ready"
+            SecRuleScript "{}" "id:2,phase:1,pass"
+            SecRule ENV:flag "@streq ready" "id:3,phase:1,pass"
+            SecRule TX:seen "@streq one" "id:4,phase:1,pass"
+            SecRule RULE:id "@eq 5" "id:5,phase:1,pass"
+        "#,
+            path.display()
+        )));
+        let (mut w, mut t) = (f.worker(), Inspection::default());
+        for (target, expected) in [("/?x=yes", vec![1, 3, 4, 5]), ("/", vec![5])] {
+            let req = Request {
+                method: b"GET",
+                target: target.as_bytes(),
+                protocol: b"HTTP/1.1",
+                headers: &[],
+                client: NOWHERE,
+                server: NOWHERE,
+                watch: false,
+                purpose: Purpose::Page,
+                is_counted: false,
+            };
+            assert_eq!(f.request_head(&mut w, &mut t, &req), Verdict::Pass);
+            assert_eq!(t.events().iter().map(|e| f.program.rules[e.rule].id).collect::<Vec<_>>(), expected);
+            f.finish(&mut w, &mut t);
+        }
+    }
+
+    #[test]
+    fn a_temporary_upload_lasts_only_until_finish() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = Firewall::new(program(&format!(
+            r#"SecRequestBodyAccess On
+            SecTmpSaveUploadedFiles On
+            SecUploadDir "{}"
+            SecRule FILES_TMPNAMES "@contains jetgate-" "id:1,phase:2,pass""#,
+            dir.path().display()
+        )));
+        let (mut w, mut t) = (f.worker(), Inspection::default());
+        let req = Request {
+            method: b"POST",
+            target: b"/",
+            protocol: b"HTTP/1.1",
+            headers: &[(b"Content-Type", b"multipart/form-data; boundary=part")],
+            client: NOWHERE,
+            server: NOWHERE,
+            watch: false,
+            purpose: Purpose::Page,
+            is_counted: false,
+        };
+        let bytes = b"--part\r\nContent-Disposition: form-data; name=\"upload\"; filename=\"a.bin\"\r\n\r\nx\0y\r\n--part--\r\n";
+        assert_eq!(f.request_head(&mut w, &mut t, &req), Verdict::Pass);
+        assert_eq!(f.request_body(&mut w, &mut t, bytes), Verdict::Pass);
+        assert_eq!(t.events().len(), 1);
+        assert_eq!(t.uploads.len(), 1);
+        let path = t.uploads[0].path().to_owned();
+        assert_eq!(path.parent(), Some(dir.path()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"x\0y");
+        f.finish(&mut w, &mut t);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn knows_the_visitor_and_the_path() {
         let nobody = [
             (1, "&AUTH_TYPE", "0"),
@@ -2177,7 +2476,7 @@ mod tests {
                      SecRule TX:a \"@eq 0\" \"id:3,phase:2,pass,nolog,skipAfter:END\"\n\
                      SecRule ARGS:x \"@ge 0\" \"id:4,phase:2,pass\"\nSecMarker END";
         assert_eq!(send(rules, "/?x=1", b"", b"").1, [4]);
-        assert_eq!(send(rules, "/?x=2", b"", b"").1, []);
+        assert!(send(rules, "/?x=2", b"", b"").1.is_empty());
     }
 
     #[test]

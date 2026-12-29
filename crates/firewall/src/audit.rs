@@ -97,40 +97,6 @@ impl Parts {
     }
 }
 
-/// Reads a pattern for the status of an answer. The usual one, `^(?:5|4(?!04))`, looks ahead, and patterns cannot do that
-/// here. A status is short, so a list of everything that may follow instead says the same.
-pub(crate) fn statuses(pattern: &str) -> Result<Pattern, String> {
-    let mut depth = 1;
-    let mut closes = |c| {
-        depth += i32::from(c == '(') - i32::from(c == ')');
-        depth == 0
-    };
-    let ahead = pattern.split_once("(?!").and_then(|(before, rest)| {
-        let end = rest.find(&mut closes)?;
-        Some((before, &rest[..end], &rest[end + 1..]))
-    });
-    let Some((before, never, rest)) = ahead.filter(|a| is_last(a.2)) else { return Pattern::new(pattern) };
-    let never = Pattern::new(&format!("^(?:{never})"))?;
-    let numbers = (1..=3).flat_map(|n| (0..10_u32.pow(n)).map(move |i| format!("{i:0>width$}", width = n as usize)));
-    let ends = std::iter::once(String::new()).chain(numbers).filter(|e| !never.is_match(e.as_bytes()));
-    statuses(&format!("{before}(?:{})${rest}", ends.collect::<Vec<_>>().join("|")))
-}
-
-/// Whether a pattern may end before `rest`: there are only other choices and the ends of groups in it.
-fn is_last(rest: &str) -> bool {
-    let (mut depth, mut is_other) = (0, false);
-    rest.chars().all(|c| {
-        match c {
-            '|' if depth == 0 => is_other = true,
-            ')' if depth == 0 => is_other = false,
-            '(' if is_other => depth += 1,
-            ')' => depth -= 1,
-            _ => return is_other,
-        }
-        true
-    })
-}
-
 /// What the rule files say about the audit log.
 pub struct Audit {
     pub engine: Engine,
@@ -530,6 +496,14 @@ pub(crate) fn finding(operator: &str, param: &[u8], name: &[u8], value: &[u8]) -
         "ValidateUrlEncoding",
         "ValidateUtf8Encoding",
         "VerifyCC",
+        "FuzzyHash",
+        "GeoLookup",
+        "InspectFile",
+        "ValidateDTD",
+        "ValidateSchema",
+        "VerifyCPF",
+        "VerifySSN",
+        "VerifySVNR",
         "Within",
     ];
     let is_quote = |b| b == b'"';

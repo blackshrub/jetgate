@@ -2,6 +2,8 @@
 pub mod json;
 pub mod message;
 pub mod multipart;
+pub(crate) mod path;
+pub mod schema;
 pub mod xml;
 
 use crate::transform::url_decode;

@@ -46,9 +46,97 @@ pub enum Param {
     Template(Template),
 }
 
+type Check = fn(&[u8]) -> bool;
+
+/// Expressions which use lookaround, UTF or an explicit limit are kept separate from the linear engine.
+pub struct Bounded {
+    first: pcre2::bytes::Regex,
+    retry: Option<pcre2::bytes::Regex>,
+    check: Option<Check>,
+    step: bool,
+    utf: bool,
+}
+
+impl Bounded {
+    fn compile(pattern: &str, limits: pattern::Limits, check: Option<Check>, global: bool) -> Result<Operator, String> {
+        let first = pattern::bounded(pattern, limits)?;
+        let retry = global.then(|| pattern::bounded(&format!("(*NOTEMPTY_ATSTART){pattern}"), limits)).transpose()?;
+        // These patterns can skip valid candidates, or reset the reported start.
+        let step = check.is_some() && [r"\K", r"\G", "(*SKIP", "(*COMMIT", "(*PRUNE"].iter().any(|s| pattern.contains(s));
+        let utf = pattern.starts_with("(*UTF");
+        Ok(Operator::Bounded(Box::new(Self { first, retry, check, step, utf })))
+    }
+
+    fn matches(&self, value: &[u8], mut capture: Option<&mut Capture>) -> Result<bool, bool> {
+        if value.len() > 1 << 20 {
+            return Err(true);
+        }
+        let mut loc = self.first.capture_locations();
+        let (mut at, mut n, mut retry) = (0, 0, false);
+        for _ in 0..1024 {
+            if self.utf && value.get(at).is_some_and(|b| b & 0xc0 == 0x80) {
+                at += 1;
+                continue;
+            }
+            let rx = if retry { self.retry.as_ref().unwrap_or(&self.first) } else { &self.first };
+            let m = rx.captures_read_at(&mut loc, value, at).map_err(|e| matches!(e.code(), -47 | -53 | -63))?;
+            let Some(m) = m else {
+                if self.step && at < value.len() {
+                    at += 1;
+                    continue;
+                }
+                return Ok(n > 0);
+            };
+            // Resetting the start inside a lookbehind can point before the requested offset.
+            if m.start() < at || m.end() < m.start() || m.end() > value.len() {
+                return Err(false);
+            }
+            let group = |i| loc.get(i).and_then(|(a, b)| value.get(a..b));
+            if let Some(check) = self.check {
+                if let Some(found) = (0..loc.len()).rev().filter_map(group).find(|s| check(s)) {
+                    if let Some(capture) = capture {
+                        capture(0, found);
+                    }
+                    return Ok(true);
+                }
+                at = if self.step { at + 1 } else { m.start() + 1 };
+                if at > value.len() {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let Some(capture) = &mut capture else { return Ok(true) };
+            for bytes in (0..loc.len()).filter_map(group) {
+                capture(n, bytes);
+                n += 1;
+                if n == Pattern::GROUPS {
+                    return Ok(true);
+                }
+            }
+            if self.retry.is_none() || m.end() == value.len() {
+                return Ok(true);
+            }
+            // Retry a zero-width match at the same offset once, excluding that empty alternative.
+            if retry && m.end() == at {
+                return Err(false);
+            }
+            retry = m.start() == m.end();
+            at = m.end();
+        }
+        Err(true)
+    }
+}
+
 pub enum Operator {
     Always,
+    GeoLookup,
+    Fuzzy(crate::fuzzy::List),
+    Validate(Result<Box<crate::body::schema::Schema>, String>),
+    Script(crate::script::Script),
+    Inspect(crate::inspect::Helper),
     Never,
+    Dynamic(Template, bool),
+    Bounded(Box<Bounded>),
     Rx {
         pattern: Pattern,
         /// Keep the groups of every match, not only of the first.
@@ -72,6 +160,7 @@ pub enum Operator {
     SqlInjection,
     Xss,
     CardNumber(Pattern),
+    Identifier(Pattern, fn(&[u8]) -> bool),
 }
 
 /// Receives the number and the text of each captured group.
@@ -81,6 +170,7 @@ impl Operator {
     /// Whether nothing but the value decides the result.
     pub fn is_fixed(&self) -> bool {
         match self {
+            Self::Script(_) | Self::Inspect(_) | Self::GeoLookup | Self::Dynamic(..) | Self::Bounded(..) => false,
             Self::Text(_, t) => t.fixed().is_some(),
             Self::Number(_, param) => matches!(param, Param::Fixed(_)),
             _ => true,
@@ -91,7 +181,7 @@ impl Operator {
     /// rules log what `@contains` found, and would show what an earlier rule kept.
     pub fn captures(&self) -> bool {
         use Operator::*;
-        matches!(self, Rx { .. } | Pm { .. } | Text(..) | SqlInjection | Xss | CardNumber(_))
+        matches!(self, Dynamic(..) | Bounded(..) | Rx { .. } | Pm { .. } | Text(..) | SqlInjection | Xss | CardNumber(_) | Identifier(..))
     }
 
     /// `name` comes without `@`. Files are looked up next to the rule file `place`.
@@ -102,9 +192,41 @@ impl Operator {
             Ok(Self::Number(order, t.fixed().map(|s| Param::Fixed(number(s))).unwrap_or(Param::Template(t))))
         };
         match &name.to_ascii_lowercase()[..] {
-            "rx" | "rxglobal" if param.contains("%{") => Err("a pattern cannot contain %{...}".into()),
-            "rx" => Ok(Self::Rx { pattern: Pattern::new(param)?, global: false }),
-            "rxglobal" => Ok(Self::Rx { pattern: Pattern::new(param)?, global: true }),
+            kind @ ("rx" | "rxglobal") if param.contains("%{") => Ok(Self::Dynamic(Template::parse(param, names)?, kind == "rxglobal")),
+            kind @ ("rx" | "rxglobal" | "verifycc" | "verifycpf" | "verifyssn" | "verifysvnr") => {
+                let global = kind == "rxglobal";
+                let check: Option<Check> = match kind {
+                    "verifycc" => Some(card),
+                    "verifycpf" => Some(cpf),
+                    "verifyssn" => Some(ssn),
+                    "verifysvnr" => Some(svnr),
+                    _ => None,
+                };
+                let limits = names.limits;
+                // A regular @rx never needs backtracking, even when the enclosing
+                // configuration sets limits for other operators.
+                let rescan = (check.is_some() || global) && (limits.steps.is_some() || limits.depth.is_some());
+                if rescan || param.starts_with("(*UTF") || param.contains(r"\K") || param.contains(r"\G") {
+                    return Bounded::compile(param, limits, check, global);
+                }
+                let linear = if check.is_some() && kind != "verifycc" { identifier_pattern(param) } else { Pattern::new(param) };
+                let pattern = match linear {
+                    Ok(p) => p,
+                    Err(e)
+                        if param.contains("(?")
+                            || param.contains("(*")
+                            || param.as_bytes().windows(2).any(|p| p[0] == b'\\' && p[1].is_ascii_digit()) =>
+                    {
+                        return Bounded::compile(param, limits, check, global).map_err(|_| e);
+                    }
+                    Err(e) => return Err(e),
+                };
+                Ok(match check {
+                    Some(_) if kind == "verifycc" => Self::CardNumber(pattern),
+                    Some(f) => Self::Identifier(pattern, f),
+                    None => Self::Rx { pattern, global },
+                })
+            }
             "pm" => {
                 let list = snort_content(param).unwrap_or_else(|| param.into());
                 phrases(list.split(u8::is_ascii_whitespace).map(<[u8]>::to_vec).collect())
@@ -127,6 +249,26 @@ impl Operator {
             "gt" => compare(Order::Gt, names),
             "le" => compare(Order::Le, names),
             "lt" => compare(Order::Lt, names),
+            kind @ ("validatedtd" | "validateschema") => {
+                let path = seclang::resolve(place, param);
+                let bytes = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                Ok(Self::Validate(crate::body::schema::Schema::new(&bytes, kind == "validatedtd").map(Box::new)))
+            }
+            "inspectfile" => {
+                let path = seclang::resolve(place, param);
+                if path.extension().is_some_and(|e| e == "lua") {
+                    let bytes = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    return crate::script::Script::new(&bytes).map(Self::Script);
+                }
+                crate::inspect::Helper::new(&path).map(Self::Inspect)
+            }
+            "fuzzyhash" => {
+                let (file, score) = param.rsplit_once(char::is_whitespace).ok_or("use @fuzzyHash file minimum-score")?;
+                let path = seclang::resolve(place, file.trim_end());
+                let data = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                crate::fuzzy::List::new(&data, score.parse().map_err(|_| "use a fuzzy hash score from 0 to 100")?).map(Self::Fuzzy)
+            }
+            "geolookup" => Ok(Self::GeoLookup),
             "ipmatch" => networks(param.split(',')),
             "ipmatchf" | "ipmatchfromfile" => {
                 let list = lines(place, param)?;
@@ -137,7 +279,6 @@ impl Operator {
             "validateutf8encoding" => Ok(Self::Utf8Encoding),
             "detectsqli" => Ok(Self::SqlInjection),
             "detectxss" => Ok(Self::Xss),
-            "verifycc" => Ok(Self::CardNumber(Pattern::new(param)?)),
             "unconditionalmatch" => Ok(Self::Always),
             "nomatch" => Ok(Self::Never),
             _ => Err(format!("the operator @{name} is not supported")),
@@ -159,16 +300,37 @@ impl Operator {
             Self::UrlEncoding => sets(&[ByteSet::of(b"%")]),
             Self::Utf8Encoding => sets(&[ByteSet::EMPTY.with(0x80, 0xff)]),
             Self::Xss => sets(&[ByteSet::of(b"<=")]),
-            Self::CardNumber(_) => sets(&[ByteSet::EMPTY.with(b'0', b'9')]),
+            Self::CardNumber(_) | Self::Identifier(..) => sets(&[ByteSet::EMPTY.with(b'0', b'9')]),
             _ => Need::default(),
         }
     }
 
     /// Whether `value` matches. `expand` writes out a template, `capture` is there when the rule keeps what matched.
+    pub(crate) fn checked(
+        &self,
+        value: &[u8],
+        expand: &dyn Fn(&Template, &mut Vec<u8>),
+        capture: Option<&mut Capture>,
+    ) -> Result<bool, bool> {
+        match self {
+            Self::Dynamic(template, global) => {
+                let mut text = Vec::new();
+                expand(template, &mut text);
+                Ok(pattern::Small::new(&text).ok_or(false)?.matches(value, *global, capture))
+            }
+            Self::Bounded(rx) => rx.matches(value, capture),
+            _ => Ok(self.matches(value, expand, capture)),
+        }
+    }
+
     pub fn matches(&self, value: &[u8], expand: &dyn Fn(&Template, &mut Vec<u8>), capture: Option<&mut Capture>) -> bool {
         match self {
+            Self::Bounded(..) | Self::Dynamic(..) => self.checked(value, expand, capture).unwrap_or(false),
             Self::Always => true,
-            Self::Never => false,
+            Self::Validate(schema) => !schema.as_ref().is_ok_and(|s| s.valid(value)),
+            Self::Fuzzy(list) => list.matches(value),
+            Self::Inspect(helper) => helper.rejects(value, &mut crate::inspect::Budget::default()),
+            Self::Script(_) | Self::GeoLookup | Self::Never => false,
             Self::Rx { pattern, global } => {
                 let found = pattern.is_match(value);
                 if let (true, Some(capture)) = (found, capture) {
@@ -232,6 +394,13 @@ impl Operator {
                 }
                 found
             }
+            Self::Identifier(pattern, check) => {
+                let Some(found) = pattern.verified(value, *check) else { return false };
+                if let Some(capture) = capture {
+                    capture(0, found);
+                }
+                true
+            }
             Self::CardNumber(regex) => {
                 let mut at = 0;
                 while let Some(m) = (at <= value.len()).then(|| regex.find_at(value, at)).flatten() {
@@ -279,7 +448,7 @@ fn phrases(mut list: Vec<Vec<u8>>) -> Result<Operator, String> {
 
 /// The lines of a data file without comments and empty lines.
 fn lines(place: &Path, path: &str) -> Result<Vec<Vec<u8>>, String> {
-    let path = seclang::resolve(place, path);
+    let path = if path.starts_with("https://") { source::mirror(place, path)? } else { seclang::resolve(place, path) };
     let text = source::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(text.split(|b| *b == b'\n').map(|l| l.trim_ascii().to_vec()).filter(|l| !l.is_empty() && l[0] != b'#').collect())
 }
@@ -338,7 +507,54 @@ pub fn valid_url_encoding(s: &[u8]) -> bool {
     memchr::memchr_iter(b'%', s).all(|i| s.get(i + 1..i + 3).is_some_and(|d| d.iter().all(u8::is_ascii_hexdigit)))
 }
 
+/// The number checks follow the line anchors of ModSecurity 3, including on a rescan.
+fn identifier_pattern(param: &str) -> Result<Pattern, String> {
+    if param.contains(['^', '$']) { Pattern::new(&format!("(?m){param}")) } else { Pattern::new(param) }
+}
+
+/// CPF and SVNR use the first digits up to a NUL. The SSN check counts every digit in the match.
+fn digits<const N: usize>(text: &[u8], exact: bool) -> Option<[u16; N]> {
+    let mut values = text.iter().take_while(|b| exact || **b != 0).filter(|b| b.is_ascii_digit()).map(|b| u16::from(b - b'0'));
+    let mut number = [0; N];
+    for digit in &mut number {
+        *digit = values.next()?;
+    }
+    if exact && values.next().is_some() || number.iter().all(|d| *d == number[0]) {
+        return None;
+    }
+    Some(number)
+}
+
+/// Brazil. Each of the last two digits checks all those before it.
+fn cpf(text: &[u8]) -> bool {
+    let Some(d) = digits::<11>(text, false) else { return false };
+    let check = |n: usize| {
+        let sum = d[..n].iter().rev().zip(2..).map(|(d, w)| d * w).sum::<u16>();
+        (11 - sum % 11) % 11 % 10 == d[n]
+    };
+    d != [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0] && check(9) && check(10)
+}
+
+/// United States. The ranges are those that the ModSecurity operator recognizes.
+fn ssn(text: &[u8]) -> bool {
+    let Some(d) = digits::<9>(text, true) else { return false };
+    let area = d[0] * 100 + d[1] * 10 + d[2];
+    (1..740).contains(&area) && area != 666 && d[3..5] != [0, 0] && d[5..] != [0; 4] && !d.windows(2).all(|pair| pair[0] + 1 == pair[1])
+}
+
+/// Austria. The fourth digit checks the serial number and date.
+fn svnr(text: &[u8]) -> bool {
+    let Some(d) = digits::<10>(text, false) else { return false };
+    let sum = d.iter().zip([3, 7, 9, 0, 5, 8, 4, 2, 1, 6]).map(|(d, w)| d * w).sum::<u16>();
+    !matches!(d, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] | [1, 2, 3, 4, 5, 6, 7, 8, 9, 0]) && sum % 11 % 10 == d[3]
+}
+
 /// Checks a card number, given its digits from the last to the first.
+fn card(value: &[u8]) -> bool {
+    let digits: Vec<_> = value.iter().rev().filter(|b| b.is_ascii_digit()).take(20).map(|b| b - b'0').collect();
+    digits.len() < 20 && luhn(digits.into_iter())
+}
+
 fn luhn(digits: impl ExactSizeIterator<Item = u8>) -> bool {
     let has_digits = digits.len() > 0;
     let doubled = |d: u8| if d > 4 { d * 2 - 9 } else { d * 2 };
@@ -353,6 +569,25 @@ mod tests {
     fn matches(name: &str, param: &str, value: &[u8]) -> bool {
         let operator = Operator::parse(name, param, Path::new(""), &mut Names::default()).unwrap();
         operator.matches(value, &|_, _| (), None)
+    }
+
+    #[test]
+    fn verifies_the_captured_identifier_and_rescans_overlaps() {
+        for (name, pattern, input, expected) in [
+            ("verifyCPF", r"x(\d{11})", "x01081751460", "01081751460"),
+            ("verifySSN", r"\d{9}", "9574578065", "574578065"),
+            ("verifySVNR", r"\d{4} ?\d{6}", "1234 567890 1237 010180", "1237 010180"),
+        ] {
+            let op = Operator::parse(name, pattern, Path::new(""), &mut Names::default()).unwrap();
+            let mut groups = Vec::new();
+            assert!(op.matches(input.as_bytes(), &|_, _| (), Some(&mut |n, text| groups.push((n, text.to_vec())))));
+            assert_eq!(groups, [(0, expected.as_bytes().to_vec())]);
+        }
+        assert!(!matches("verifyCPF", r"\A\d{11}", b"901081751460"));
+        assert!(!matches("verifyCPF", r"\d{11}", b"01081751461"));
+        assert!(!matches("verifySSN", r"\A\d+", b"5745780650"));
+        assert!(!matches("verifySVNR", r"\d{10}", b"1237010181"));
+        assert!(!matches("verifyCPF", r"\d*", &vec![b'0'; 100_000]));
     }
 
     #[test]

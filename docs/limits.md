@@ -12,7 +12,7 @@ Linux container or in a virtual machine.
 
 | Not available | Reason | Alternative |
 | --- | --- | --- |
-| Programs in Lua, JavaScript or Perl, and modules that are loaded at the start | A fault in one of them would stop every site. | An application behind jetgate. With [`ask`](access.md#external-authentication) it can also decide about each request. |
+| General-purpose programs in Lua, JavaScript or Perl, and modules that are loaded at the start | A fault in one of them would stop every site. | An application behind jetgate. With [`ask`](access.md#external-authentication) it can also decide about each request. |
 | Conversion of images, XSLT for XML documents | Image files from strangers are a frequent way to attack the program that opens them. This belongs in a process of its own. | A service for this purpose behind jetgate, with the [cache](cache.md) in front of it |
 
 ## Protocols
@@ -37,7 +37,7 @@ Linux container or in a virtual machine.
 - The rules check requests. They check [responses](firewall.md#responses) and [WebSocket messages](firewall.md#websocket-messages) only where
   a line enables this.
 - The content of gRPC messages, and of TCP and UDP services, is not checked. Only the service itself knows what their fields mean.
-- [Limitations](firewall.md#limitations) lists the differences from ModSecurity.
+- [Custom rule limits](firewall.md#limitations) describes the supported subset of Lua and the differences from ModSecurity.
 
 ## Assurance
 

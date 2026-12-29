@@ -53,16 +53,28 @@ struct Names {
     filename: Option<Vec<u8>>,
     /// `filename*`, decoded.
     star: Option<Vec<u8>>,
+    charset: Vec<u8>,
+    language: Vec<u8>,
 }
 
 /// Reports every part to `emit`. Headers and fields may take `limit` bytes.
 pub fn parse(content_type: &[u8], body: &[u8], limit: usize, emit: &mut Emit) -> Report {
+    parse_with(content_type, body, limit, None, emit)
+}
+
+/// Beyond the file limit rules still see the sizes and names of the remaining files.
+pub fn parse_with(content_type: &[u8], body: &[u8], limit: usize, file_limit: Option<usize>, emit: &mut Emit) -> Report {
     let mut r = Report::default();
-    r.error = read(content_type, body, limit, &mut r, emit).err();
+    let mut crlf = false;
+    let remaining = file_limit.filter(|n| *n > 0).unwrap_or(usize::MAX);
+    r.error = read(content_type, body, limit, remaining, &mut crlf, &mut r, emit).err();
+    if crlf && r.flags.has(Var::MultipartLfLine) {
+        r.flag(Var::MultipartCrlfLfLines);
+    }
     r
 }
 
-fn read(content_type: &[u8], body: &[u8], limit: usize, r: &mut Report, emit: &mut Emit) -> Result {
+fn read(content_type: &[u8], body: &[u8], limit: usize, mut remaining: usize, crlf: &mut bool, r: &mut Report, emit: &mut Emit) -> Result {
     let delimiter = [b"--", boundary(content_type, r)?].concat();
     let find = memmem::Finder::new(&delimiter);
     let mut part: Option<Part> = None;
@@ -78,11 +90,14 @@ fn read(content_type: &[u8], body: &[u8], limit: usize, r: &mut Report, emit: &m
             if !matches!(end, b"\r\n" | b"\n") && !(last && end.is_empty()) {
                 return Err("Multipart: Invalid boundary.");
             }
+            *crlf |= end == b"\r\n";
             if end == b"\n" {
                 r.flag(Var::MultipartLfLine);
             }
             if let Some(p) = part.take() {
-                finish(p, &body[..start], limit, r, emit)?;
+                // Only count the break before the boundary, never line breaks inside uploaded bytes.
+                *crlf |= body[..start].ends_with(b"\r\n");
+                finish(p, &body[..start], limit, &mut remaining, r, emit)?;
             }
             if r.unmatched_boundary == 1 && !early {
                 r.unmatched_boundary = 2;
@@ -111,6 +126,7 @@ fn read(content_type: &[u8], body: &[u8], limit: usize, r: &mut Report, emit: &m
         match &mut part {
             None => r.flag(Var::MultipartDataBefore),
             Some(p) if p.content.is_none() => {
+                *crlf |= line.ends_with(b"\r\n");
                 r.count(line.len(), limit)?;
                 let read = header_line(p, line, r).and_then(|ended| {
                     if ended {
@@ -128,7 +144,7 @@ fn read(content_type: &[u8], body: &[u8], limit: usize, r: &mut Report, emit: &m
         }
     }
     if let Some(p) = part {
-        finish(p, body, limit, r, emit)?;
+        finish(p, body, limit, &mut remaining, r, emit)?;
     }
     Err("Multipart: Final boundary missing.")
 }
@@ -259,6 +275,12 @@ fn read_headers(p: &mut Part, r: &mut Report, emit: &mut Emit) -> Result {
     for filename in names.both() {
         emit(Var::MultipartFilename, name, filename)?;
     }
+    if names.star.as_ref().is_some_and(|f| !f.is_empty()) {
+        emit(Var::MultipartFilenameCharset, name, &names.charset)?;
+        if !names.language.is_empty() {
+            emit(Var::MultipartFilenameLanguage, name, &names.language)?;
+        }
+    }
     p.names = names;
     Ok(())
 }
@@ -302,7 +324,7 @@ fn disposition(value: &[u8], r: &mut Report, emit: &mut Emit) -> Result<Names> {
         let is_quoted = matches!(text.first().ok_or(NO_VALUE)?, b'"' | b'\'');
         let value;
         (value, s) = if key == b"filename*" {
-            extended(text, r)?
+            extended(text, &mut names, r)?
         } else if is_quoted {
             quoted(text, key == b"name", r)?
         } else {
@@ -387,7 +409,7 @@ fn quoted<'a>(s: &'a [u8], is_name: bool, r: &mut Report) -> Result<(Vec<u8>, &'
 }
 
 /// Reads `charset'language'percent-encoded` of RFC 8187. Returns the value and what follows it.
-fn extended<'a>(s: &'a [u8], r: &mut Report) -> Result<(Vec<u8>, &'a [u8])> {
+fn extended<'a>(s: &'a [u8], names: &mut Names, r: &mut Report) -> Result<(Vec<u8>, &'a [u8])> {
     let rest = skip(s, |b| b.is_ascii_alphanumeric() || b"!#$%&+-^_`{}~".contains(&b));
     let charset = &s[..s.len() - rest.len()];
     let Some(rest) = rest.strip_prefix(b"'").filter(|_| !charset.is_empty()) else {
@@ -400,6 +422,8 @@ fn extended<'a>(s: &'a [u8], r: &mut Report) -> Result<(Vec<u8>, &'a [u8])> {
         r.flag(Var::MultipartInvalidQuoting);
         return Err("Multipart: Invalid Content-Disposition header (-17): filename* has no valid language");
     };
+    names.charset = charset.to_vec();
+    names.language = rest[..rest.len() - text.len() - 1].to_vec();
     let (text, rest) = text.split_at(memchr::memchr(b';', text).unwrap_or(text.len()));
     if let Some(bad) = text.iter().find(|b| !b.is_ascii_alphanumeric() && !b"!#$%&+-.^_`|~".contains(b)) {
         if matches!(bad, b'"' | b'\'') {
@@ -435,7 +459,7 @@ fn has_encoded_word(s: &[u8]) -> bool {
 }
 
 /// Reports a part whose content ends where `before` does.
-fn finish(p: Part, before: &[u8], limit: usize, r: &mut Report, emit: &mut Emit) -> Result {
+fn finish(p: Part, before: &[u8], limit: usize, remaining: &mut usize, r: &mut Report, emit: &mut Emit) -> Result {
     let Some(start) = p.content else {
         r.flag(Var::MultipartInvalidPart);
         return Err("Multipart: Part headers are not complete");
@@ -471,6 +495,12 @@ fn finish(p: Part, before: &[u8], limit: usize, r: &mut Report, emit: &mut Emit)
     }
     emit(Var::FilesNames, name, name)?;
     emit(Var::FilesSizes, name, content.len().to_string().as_bytes())?;
+    if *remaining == 0 {
+        r.flag(Var::MultipartFileLimitExceeded);
+    } else {
+        *remaining -= 1;
+        emit(Var::FilesTmpContent, name, content)?;
+    }
     Ok(())
 }
 
@@ -499,6 +529,41 @@ mod tests {
         assert!(got.contains(&"ARGS_POST:a=one\\r\\ntwo".to_owned()));
         assert!(got.contains(&"FILES:f=b.php".to_owned()));
         assert!(got.contains(&"MULTIPART_PART_HEADERS:f=Content-Type: text/plain".to_owned()));
+    }
+
+    #[test]
+    fn exposes_file_bytes_once_per_saved_part_and_counts_every_upload() {
+        let body = b"--x1\r\nContent-Disposition: form-data; name=f; filename=a; filename*=UTF-8'de-CH'b\r\n\r\n\
+                      \0\xff\r\n1\n2\r\n--x1\r\nContent-Disposition: form-data; name=g; filename=c\r\n\r\n3\r\n--x1--\r\n";
+        for cap in [None, Some(0), Some(1), Some(2)] {
+            let mut got = Vec::new();
+            let r = parse_with(TYPE, body, 1000, cap, &mut |v, n, d| {
+                got.push((v, n.to_vec(), d.to_vec()));
+                Ok(())
+            });
+            let capped = cap == Some(1);
+            assert_eq!(r.error, None);
+            assert_eq!(r.files_size, 8);
+            assert_eq!(r.flags.has(Var::MultipartFileLimitExceeded), capped);
+            assert_eq!(r.is_strict_error(), capped);
+            let has = |v, n: &[u8], d: &[u8]| got.contains(&(v, n.to_vec(), d.to_vec()));
+            assert!(has(Var::MultipartFilenameCharset, b"f", b"UTF-8"));
+            assert!(has(Var::MultipartFilenameLanguage, b"f", b"de-CH"));
+            assert!(has(Var::FilesTmpContent, b"f", b"\0\xff\r\n1\n2"));
+            assert!(has(Var::FilesSizes, b"g", b"1"));
+            assert_eq!(has(Var::FilesTmpContent, b"g", b"3"), !capped);
+            assert_eq!(got.iter().filter(|(v, _, _)| *v == Var::FilesTmpContent).count(), if capped { 1 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn flags_mixed_line_endings_in_the_envelope() {
+        let part = "--x1\nContent-Disposition: form-data; name=a\n\n1\n--x1--\n";
+        let mixed = |s: &str| parse(TYPE, s.as_bytes(), 1000, &mut |_, _, _| Ok(())).flags.has(Var::MultipartCrlfLfLines);
+        assert!(!mixed(part));
+        assert!(!mixed(&part.replace('\n', "\r\n")));
+        assert!(mixed(&part.replacen('\n', "\r\n", 1)));
+        assert!(mixed(&part.replace("1\n--", "1\r\n--")));
     }
 
     #[test]

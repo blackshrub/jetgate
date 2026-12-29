@@ -489,7 +489,7 @@ fn a_variable_of_apache_decides_who_gets_in() {
     let old = |order: &str, allow: &str, deny: &str| format!("Order {order}\nAllow from {allow}\nDeny from {deny}");
     let both_of = format!("{bad}{key}");
     let (club, mut wrong) = (format!("Directory {folder}/club"), Vec::new());
-    for (section, rule, requests) in [
+    let cases = [
         ("Location /", not("bad"), &[("/a.txt", bad, "403"), ("/a.txt", "", "200"), ("/club/a.pdf", bad, "403")][..]),
         ("Location /", not("inside"), &[("/club/a.txt", "", "403"), ("/a.txt", "", "200")]),
         (
@@ -550,7 +550,10 @@ fn a_variable_of_apache_decides_who_gets_in() {
             old("allow,deny", "env=good", "env=bad"),
             &[("/club/a.txt", key, "200"), ("/club/a.txt", &both_of, "403"), ("/club/a.txt", "", "403")],
         ),
-    ] {
+    ];
+    // Each rule has its own site. All sites can share one listener and one copy of the default firewall.
+    let mut config = "Listen 127.0.0.1:0\n".to_owned();
+    for (n, (section, rule, _)) in cases.iter().enumerate() {
         let sets = [
             ("bad", "BrowserMatch BadBot bad\n"),
             ("other", "SetEnvIf X-Other . other\n"),
@@ -559,17 +562,17 @@ fn a_variable_of_apache_decides_who_gets_in() {
             ("late", "SetEnv late 1\n"),
         ];
         let sets: String = sets.iter().filter(|(name, _)| rule.contains(name)).map(|(_, line)| *line).collect();
-        let server = Server::with(
-            &format!(
-                "Listen 127.0.0.1:0\nServerName example.org\nDocumentRoot {folder}\nAlias /also {folder}/club\n{sets}\
-                 <FilesMatch \"\\.pdf$\">\nHeader set X-Kind pdf\n</FilesMatch>\n<{section}>\n{rule}\n</{}>\n",
-                section.split(' ').next().unwrap()
-            ),
-            &[],
-        );
+        config.push_str(&format!(
+            "<VirtualHost *:0>\nServerName case{n}.example.org\nDocumentRoot {folder}\nAlias /also {folder}/club\n{sets}\
+             <FilesMatch \"\\.pdf$\">\nHeader set X-Kind pdf\n</FilesMatch>\n<{section}>\n{rule}\n</{}>\n</VirtualHost>\n",
+            section.split(' ').next().unwrap()
+        ));
+    }
+    let server = Server::with(&config, &[]);
+    for (n, (section, rule, requests)) in cases.into_iter().enumerate() {
         for (target, header, status) in requests {
-            let answer = ask(&server, target, header);
-            if answer.split(' ').nth(1) != Some(*status) {
+            let answer = server.send(&format!("GET {target} HTTP/1.1\r\nHost: case{n}.example.org\r\n{header}Connection: close\r\n\r\n"));
+            if parts(&answer).0 != status.parse::<u16>().unwrap() {
                 wrong.push(format!("{section} {rule}: {target} {header} is not {status}"));
             }
         }

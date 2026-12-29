@@ -95,7 +95,9 @@ impl Line {
             if libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, both.as_mut_ptr()) < 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok((Self::new(OwnedFd::from_raw_fd(both[0]))?, Self::new(OwnedFd::from_raw_fd(both[1]))?))
+            // Own both ends before either timeout setting can fail.
+            let [one, other] = both.map(|fd| OwnedFd::from_raw_fd(fd));
+            Ok((Self::new(one)?, Self::new(other)?))
         }
     }
 
@@ -108,8 +110,11 @@ impl Line {
             if copy < 0 {
                 return None;
             }
-            libc::dup2(nothing.as_raw_fd(), libc::STDIN_FILENO);
-            OwnedFd::from_raw_fd(copy)
+            let copy = OwnedFd::from_raw_fd(copy);
+            if libc::dup2(nothing.as_raw_fd(), libc::STDIN_FILENO) < 0 {
+                return None;
+            }
+            copy
         };
         // It fails for whatever is no socket, and then somebody has set the variable by hand.
         Self::new(line).ok()

@@ -46,6 +46,23 @@ fn note(path: &Path, what: &impl Hash) {
     NOTED.with_borrow_mut(|noted| noted.iter_mut().for_each(|noted| noted.push((path.to_owned(), sum(what)))));
 }
 
+/// The administrator stages a reviewed copy under remote/HOST/PATH. No URL from a
+/// rule file can start a download, send an access key or change a running rule set.
+pub(crate) fn mirror(file: &Path, url: &str) -> Result<PathBuf, String> {
+    let path = url.strip_prefix("https://").ok_or("use an HTTPS address with a local copy in remote/HOST/PATH")?;
+    if !path.contains('/')
+        || path
+            .split('/')
+            .any(|s| s.is_empty() || s == "." || s == ".." || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b)))
+    {
+        return Err("use an HTTPS host and a plain path without dot segments or a query string".into());
+    }
+    let folder = file.parent().unwrap_or(Path::new(""));
+    let dir =
+        folder.ancestors().find(|f| f.file_name().is_some_and(|n| n == "remote")).map_or_else(|| folder.join("remote"), Path::to_owned);
+    Ok(dir.join(path))
+}
+
 /// The rules that come with the program.
 pub fn built_in() -> PathBuf {
     Path::new(FOLDER).join("jetgate.conf")
@@ -77,6 +94,17 @@ pub fn list(folder: &Path) -> io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_files_stay_in_the_reviewed_tree() {
+        let file = Path::new("/rules/jetgate.conf");
+        let path = mirror(file, "https://example.org/rules/one.conf").unwrap();
+        assert_eq!(path, Path::new("/rules/remote/example.org/rules/one.conf"));
+        assert_eq!(mirror(&path, "https://example.org/ip").unwrap(), Path::new("/rules/remote/example.org/ip"));
+        for url in ["http://example.org/file", "https://example.org/../file", "https://example.org//a", "https://example.org/a?key"] {
+            assert!(mirror(file, url).is_err());
+        }
+    }
 
     #[test]
     fn notices_a_change() {

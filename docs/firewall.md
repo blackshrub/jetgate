@@ -240,28 +240,34 @@ identical.
 - **Modified requests:** about 43,000 modified copies of these requests produce the same log with and without the optimizations.
 - **Random rule sets:** random rules and requests search for an optimization that changes a result. `cargo test` runs 6,000 rule sets.
   `SETS` and `SEED` select others.
-- **Operators and transformations** return the correct result for the 4,482 test vectors of ModSecurity 2 and 3, except for those listed in
-  [`crates/firewall/tests/language.rs`](../crates/firewall/tests/language.rs).
-- **ModSecurity 3.0.19:** 1,371 of its 1,736 regression tests run in jetgate. Of these, 1,340 have the same result, and 31 differ
-  intentionally, as explained in [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs). The other 365 require
-  functions that this firewall does not support.
+- **Operators and transformations.** The [language tests](../crates/firewall/tests/language.rs) run 4,037 operator cases, check
+  rejection of six invalid parameters and run 520 transformations. Three transformation results have documented exceptions.
+  Two upstream tests simulate a fault inside a different detector and are excluded.
+- **ModSecurity 3.0.19.** The [regression tests](../crates/firewall/tests/modsecurity.rs) cover all 1,736 cases, including the 365
+  that previously required missing functions. See the [test report](security-testing.md#firewall) for parser checks, adjustments to
+  invalid inputs and the 30 expected differences in HTTP status or audit records.
 - **SQL and script injection:** the detectors use the method and the tables of [libinjection](https://github.com/libinjection/libinjection),
   which ModSecurity also uses, in an implementation of our own. The results for 167,656 sample texts from version 4.0.3 fall within
   the [error limits for each category](../crates/firewall/tests/injection.rs).
-- **Processing time** grows linearly with the size of a request, also for input that is designed to be slow. The slowest of 182 kinds of
-  such input takes less than 40 ms for 128 KB. To list them all, run `cargo run --release -p firewall --example hostile RULES`.
+- **Processing time.** The built-in rules use the linear expression engine. Run
+  `cargo run --release -p firewall --example hostile crates/firewall/crs/jetgate.conf` to compare inspection times at 32 and 128 KiB.
 
 ## Limitations
 
-A rule file that requires one of the following functions is not loaded, and the message names the line:
+### Custom rule limits
 
-- Lua scripts, external programs, `@inspectFile`, GeoIP and remote rules.
-- Look-around and backreferences in regular expressions. All other expressions run in linear time, so `SecPcreMatchLimit` has no effect and
-  `MSC_PCRE_LIMITS_EXCEEDED` is always 0.
-- XML paths other than `XML:/*` and `XML://@*`, the two that the Core Rule Set uses.
-- Some variables, operators and settings, such as `ENV`, `@verifyCPF` and `SecUploadFileLimit`. The Core Rule Set requires none of them, and
-  365 of the 1,736 tests of ModSecurity require a function from this list. `NOT_SUPPORTED` in
-  [`crates/firewall/tests/modsecurity.rs`](../crates/firewall/tests/modsecurity.rs) lists all that these tests use.
+These options apply to a rule file that you supply. Review its contents, scripts and local data files before loading it.
+
+| Function | Behaviour |
+| --- | --- |
+| Regular expressions | Ordinary expressions use the linear engine. Fixed expressions that need look-around, backreferences or UTF matching use PCRE2 with limits. `SecPcreMatchLimit` and `SecPcreMatchLimitRecursion` can lower its ceilings of 100,000 steps and 512 levels per match. Check `MSC_PCRE_ERROR` and `MSC_PCRE_LIMITS_EXCEEDED` in your rules. Expressions built from request values use only the linear engine. |
+| Variables and identifiers | `RULE` exposes rule metadata. `setenv` and `ENV` share values within one request. Rules have no access to the service environment. `@verifyCC`, `@verifyCPF`, `@verifySSN` and `@verifySVNR` check candidate numbers and support captures. |
+| XML | `SecParseXmlIntoArgs` accepts `On`, `Off` or `OnlyArgs`. Paths support child and descendant elements, namespaces, text tests and equality tests for attributes and local names. `@validateDTD` and `@validateSchema` read local definitions and support a subset of element sequences, attributes and scalar types. An unsupported definition produces a warning and validation fails. External entities stay disabled. |
+| Uploads | `SecUploadFileLimit` limits the files collected. Use `SecTmpSaveUploadedFiles On` and `FILES_TMPNAMES` for temporary files, or `SecUploadKeepFiles On` to retain them. Choose a private `SecUploadDir` outside the document root. Files default to mode 0600. Arrange deletion of retained files. |
+| File inspection | `@inspectFile` takes a local Lua script or a trusted executable. The executable receives the value as a single argument with an empty environment. Use `FILES_TMPNAMES` to pass the upload path. The first output byte must be `1` for approval. Errors, silence and exhausted budgets count as matches, so use a deny rule to refuse the request. Up to eight calls share a 250 ms wait budget per request. |
+| Lua | `SecRuleScript`, `exec` and Lua inspection use fresh interpreters with 4 MiB of Lua memory and an instruction limit of 50,000 per call. Each request permits 32 calls. Scripts can read variables, set collection values and read the supplied upload. String searches are literal. System commands, arbitrary files, network access and script debug output are disabled. |
+| Local data | `SecGeoLookupDb` and `@geoLookup` use GeoIP City or MMDB data. Legacy region names outside the US and Canada remain codes. `@fuzzyHash` compares a value with a local list of signatures. |
+| Remote references | For `SecRemoteRules` and HTTPS lists, place a reviewed copy of `https://example.org/lists/one` at `remote/example.org/lists/one` beside the rule file. No key is sent and no download takes place. A missing rule file stops loading unless `SecRemoteRulesFailAction Warn` is set. |
 
 Settings without effect are reported by `jetgate check` and at the start. The same applies to a rule file without `SecRuleEngine On`, whose
 rules would not run. The audit log is written to files only, not to another server (`SecAuditLogType HTTPS`) or to a program.

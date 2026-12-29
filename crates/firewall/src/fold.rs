@@ -62,6 +62,13 @@ impl Fold {
     pub fn new(f: &Firewall) -> Self {
         let p = &f.program;
         let mut fold = Self::none(p);
+        if p.rules
+            .iter()
+            .flat_map(|r| &r.links)
+            .any(|l| !l.exec.is_empty() || matches!(l.operator, Operator::Script(_) | Operator::Inspect(_)))
+        {
+            return fold;
+        }
         let mut t = Inspection::default();
         t.reset(f, false);
         let no = vec![false; p.names.len()];
@@ -78,6 +85,11 @@ impl Fold {
         for list in [&mut slots.open, &mut slots.touched, &mut slots.written] {
             // Set by the form reader, not by a rule.
             list[usize::from(Names::MISMATCH)] = true;
+            for (slot, var, name) in p.names.iter() {
+                if var == Var::Geo || var == Var::Tx && name.starts_with(b"msc_pcre_") {
+                    list[usize::from(slot)] = true;
+                }
+            }
         }
         // Rules that changed something here, and jumps with the rules they skip.
         let (mut active, mut jumps) = (Bits::new(p.rules.len()), Vec::new());
@@ -211,7 +223,9 @@ impl Slots {
             }
             _ => false,
         };
-        link.targets.iter().all(target) && parameter(&link.operator).is_none_or(|t| self.knows_text(t))
+        !matches!(link.operator, Operator::GeoLookup | Operator::Dynamic(..) | Operator::Bounded(..))
+            && link.targets.iter().all(target)
+            && parameter(&link.operator).is_none_or(|t| self.knows_text(t))
     }
 
     /// Whether the actions of a link do the same in every request.

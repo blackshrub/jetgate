@@ -54,10 +54,7 @@ fn transformations() {
     let (mut run, mut wrong) = (0, Vec::new());
     for (_, case) in vectors("tfn") {
         let name = case["name"].as_str().unwrap();
-        let Some(t) = Transform::parse(name) else {
-            println!("skipped: {name}");
-            continue;
-        };
+        let t = Transform::parse(name).unwrap_or_else(|| panic!("unknown transformation {name}"));
         let (input, want) = (bytes(&case["input"]), bytes(&case["output"]));
         let mut got = Vec::new();
         t.apply(&input, &mut got, None);
@@ -86,17 +83,21 @@ fn transformations() {
 #[test]
 fn operators() {
     let (mut run, mut wrong) = (0, Vec::new());
+    let mut rejected = 0;
     // The override makes the detector of ModSecurity fail, which ours cannot.
     for (folder, case) in vectors("op").into_iter().filter(|(_, c)| c.get("libinjection_override").is_none()) {
         let name = case["name"].as_str().unwrap();
         let param = case["param"].as_str().unwrap_or_default().replace("test-cases/secrules-language-tests/operators/", "");
-        let op = match Operator::parse(name, &param, &folder.join("x.conf"), &mut Names::default()) {
-            Ok(op) => op,
-            Err(e) => {
-                println!("skipped: {name} {param:?}: {e}");
-                continue;
-            }
-        };
+        let result = Operator::parse(name, &param, &folder.join("x.conf"), &mut Names::default());
+        if matches!(
+            (name, param.as_str()),
+            ("validateByteRange", "xxx") | ("ipMatch", "10.0.0.0/100") | ("verifycpf" | "verifyssn" | "verifysvnr", "(")
+        ) {
+            assert!(result.is_err(), "accepted invalid {name} {param:?}");
+            rejected += 1;
+            continue;
+        }
+        let op = result.unwrap_or_else(|e| panic!("{name} {param:?}: {e}"));
         let mut value = bytes(&case["input"]);
         if name == "containsWord" {
             // The vectors mean a NUL here, and their runner reads a backslash and a zero.
@@ -122,6 +123,6 @@ fn operators() {
             && (need.literals.is_empty() || need.literals.iter().any(|l| lower.windows(l.len()).any(|w| w == &l[..])));
         assert!(met || !got, "{name} {param:?} matched a value that does not meet its need");
     }
-    println!("{run} operator vectors, {} wrong", wrong.len());
+    println!("{run} operator vectors, {rejected} invalid parameters rejected, {} wrong", wrong.len());
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

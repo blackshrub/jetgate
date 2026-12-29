@@ -452,7 +452,10 @@ pub fn forget_code() {
     // SAFETY: nothing in this range was ever written to, so it can be read from the file again.
     unsafe {
         let (start, end) = (&raw const __executable_start, &raw const etext);
-        libc::madvise(start.cast_mut().cast(), end.offset_from_unsigned(start), libc::MADV_DONTNEED);
+        // Linker symbols bound a range of addresses, not a single allocation.
+        if let Some(length) = end.addr().checked_sub(start.addr()).filter(|n| *n > 0) {
+            libc::madvise(start.cast_mut().cast(), length, libc::MADV_DONTNEED);
+        }
     }
 }
 

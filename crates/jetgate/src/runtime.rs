@@ -843,8 +843,11 @@ impl Asked {
     /// The memory that a finished operation has written this much into.
     pub fn take_text(self, length: usize) -> Text {
         let operation = &mut here().operations.borrow_mut()[self.number];
+        if !operation.finished {
+            return Text::new();
+        }
         let Keep::Room(mut text) = mem::replace(&mut operation.keep, Keep::Nothing) else { return Text::new() };
-        if operation.finished && length <= text.capacity() {
+        if length <= text.capacity() {
             // SAFETY: the kernel has written these bytes.
             unsafe { text.set_len(length) };
         }

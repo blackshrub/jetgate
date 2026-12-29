@@ -166,7 +166,10 @@ impl Pool {
             if let Some(ring) = ring {
                 let about = Registered { list: list as u64, count: most as u32, group: kind as u16, flags: 0, rest: [0; 3] };
                 if libc::syscall(libc::SYS_io_uring_register, ring, REGISTER_BUFFERS, &raw const about, 1) < 0 {
-                    return Err(io::Error::last_os_error());
+                    let error = io::Error::last_os_error();
+                    // Registration failed, so the kernel has no claim on this mapping.
+                    libc::munmap(memory.cast(), length);
+                    return Err(error);
                 }
             }
             Ok(Self { ring: list, tail: 0, memory, size, count: 0, in_use: 0, most })

@@ -23,7 +23,8 @@ transforms! {
     Base64Decode "base64Decode",
     Base64DecodeExt "base64DecodeExt",
     Base64Encode "base64Encode",
-    CmdLine "cmdLine",
+    CmdLine "cmdLine" | "cmd_line",
+    PhpArgsNames "phpArgsNames",
     CompressWhitespace "compressWhitespace",
     CssDecode "cssDecode",
     EscapeSeqDecode "escapeSeqDecode",
@@ -67,14 +68,17 @@ impl UnicodeMap {
         let mut inside = false;
         let mut any = false;
         for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
-            if !line.contains(':') {
-                inside = line.split_whitespace().next() == Some(code_page);
-                continue;
+            let mut words = line.split_whitespace().peekable();
+            if words.peek().is_some_and(|w| !w.contains(':')) {
+                inside = words.next() == Some(code_page);
+                if !words.peek().is_some_and(|w| w.contains(':')) {
+                    continue;
+                }
             }
             if !inside {
                 continue;
             }
-            for pair in line.split_whitespace() {
+            for pair in words {
                 let (code, byte) = pair.split_once(':')?;
                 map[usize::from(u16::from_str_radix(code, 16).ok()?)] = i16::from(u8::from_str_radix(byte, 16).ok()?);
                 any = true;
@@ -130,6 +134,7 @@ impl Transform {
             RemoveCommentsChar | RemoveComments => ByteSet::of(b"*-#"),
             NormalizePath => ByteSet::of(b"/."),
             NormalizePathWin => ByteSet::of(b"/.\\"),
+            PhpArgsNames => ByteSet::of(b". ["),
             CmdLine => ByteSet::of(b"\"'\\^ ,;\t\r\n/(").with(b'A', b'Z'),
             ParityZero7bit => ByteSet::EMPTY.with(0x80, 0xff),
             Utf8ToUnicode => ByteSet::of(b"\0").with(0x80, 0xff),
@@ -146,6 +151,7 @@ impl Transform {
             Base64Decode => base64_decode(s, false, out),
             Base64DecodeExt => base64_decode(s, true, out),
             Base64Encode => base64_encode(s, out),
+            PhpArgsNames => php_args_names(s, out),
             CmdLine => cmd_line(s, out),
             CompressWhitespace => {
                 let mut inside = false;
@@ -464,6 +470,31 @@ fn escape_seq_decode(s: &[u8], out: &mut Vec<u8>) {
         };
         out.push(b);
         i += n;
+    }
+}
+
+fn php_args_names(mut s: &[u8], out: &mut Vec<u8>) {
+    while let Some(rest) = s.strip_prefix(b" ") {
+        s = rest;
+    }
+    let end = s.iter().position(|b| *b == b'[').unwrap_or(s.len());
+    if end == 0 {
+        return;
+    }
+    out.extend(s[..end].iter().map(|&b| if matches!(b, b' ' | b'.') { b'_' } else { b }));
+    s = &s[end..];
+    while let Some(rest) = s.strip_prefix(b"[") {
+        let Some(close) = rest.iter().position(|b| *b == b']') else {
+            out.push(b'_');
+            out.extend_from_slice(rest);
+            break;
+        };
+        out.push(b'[');
+        if &rest[..close] != b" " {
+            out.extend_from_slice(&rest[..close]);
+        }
+        out.push(b']');
+        s = &rest[close + 1..];
     }
 }
 

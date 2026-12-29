@@ -195,10 +195,10 @@ has the details and a source for every entry. Please report errors in the [issue
   firewall does not cover.
 - **One parser.** Firewall, cache and proxy work on the same parsed request, and ambiguous requests are rejected. This prevents
   [request smuggling](https://portswigger.net/web-security/request-smuggling) between them.
-- **Memory safety.** The compiler rules out buffer overflows and the use of freed memory in ten of the eleven components, among them
-  those that parse requests, inspect them and keep the cache.
-- **Bounded inspection time.** The time grows in proportion to the size of a request. The slowest request of 128 KB found in testing takes
-  less than 40 ms.
+- **Memory safety.** The request parser, firewall and cache forbid unsafe code in their own source. Optional custom rules can use
+  native libraries for Lua scripts and extended regular expressions.
+- **Bounded inspection time.** Inspection time with the built-in rules grows in proportion to the size of a request.
+  See the [test results](docs/security-testing.md) and [limits for custom rules](docs/firewall.md#custom-rule-limits).
 - **Encryption.** The hybrid post-quantum key exchange X25519MLKEM768 is active by default and does not depend on the OpenSSL version of
   the operating system.
 - **Data protection.** Requests are inspected on your own server. jetgate sends no usage data and needs no licence server.
