@@ -1,4 +1,5 @@
 //! The `stream` block of nginx: connections that are sent on without looking into them. Its servers become sites with `tcp://` and `tls://`.
+use super::sync::is_sync;
 use super::{Level, Listen, Server, TRANSLATED, Translator, access, make, option, share_ports, word};
 use crate::tree::{At, Fix, Line, Problem, Word, nearest};
 
@@ -172,13 +173,14 @@ impl Translator<'_> {
                     let is_address = |word: &&Word| !word.text.contains('=') && word.text != "off";
                     out.push(make(line, "dns", line.words[1..].iter().filter(is_address).cloned().collect()));
                 }
+                "server" if is_sync(line) => self.zone_sync(line, out),
                 "server" => {}
                 _ => self.stream_line(line),
             }
             Self::keep_remarks(line, before, out);
         }
         let mut servers: Vec<Server> = Vec::new();
-        for line in around.level.here(&["server"]) {
+        for line in around.level.here(&["server"]).into_iter().filter(|line| !is_sync(line)) {
             let lines = line.block.as_deref().unwrap_or_default();
             servers.push(Server {
                 line,
@@ -218,6 +220,8 @@ impl Translator<'_> {
             } else {
                 self.wrong(line.at(), format!("jetgate cannot do \"{name}\" in \"stream\" yet: {why}"), Fix::Skip);
             }
+        } else if name.starts_with("zone_sync_") {
+            self.note(line.at(), format!("\"{name}\" is not needed: jetgate decides itself how the servers of a cluster reach each other"));
         } else if name.starts_with("proxy_ssl_") {
             self.note(line.at(), format!("\"{name}\" is not needed without \"proxy_ssl on\""));
         } else if TRANSLATED.contains(&name) {

@@ -105,3 +105,21 @@ exchange messages. Replacing the key also assigns the clients of [sticky session
 
 jetgate finds its own address among the addresses of the machine. If several servers of a cluster run on one machine, or if
 `net.ipv4.ip_nonlocal_bind` is set, `listen` with the address of the server determines which one it is.
+
+## Migrating from nginx
+
+jetgate reads `zone_sync` of the commercial edition of nginx. The servers named with `zone_sync_server` become the line `cluster`, with the
+same addresses and the same port. Three steps remain:
+
+1. Create the key and copy it to all servers, as described under [Setup](#setup). jetgate expects it in `/etc/jetgate/cluster.key`.
+2. Open the port for UDP between the servers. nginx uses TCP.
+3. Migrate all servers of the cluster. Servers with nginx and servers with jetgate do not exchange messages.
+
+| nginx | jetgate |
+| --- | --- |
+| `zone_sync_server 10.0.0.2:12345` | A server of the line `cluster`. A host name is reported as a mistake: write one line with an address for each server. |
+| `limit_req_zone … sync` | Every rate limit applies to the whole cluster. A zone without `sync` is reported as a mistake, because it would count differently. |
+| `sticky learn … sync` | Sticky sessions apply to the whole cluster. |
+| `zone_sync_ssl`, `zone_sync_ssl_…` | Not required: every message is encrypted and authenticated with the key. |
+| `zone_sync_buffers`, `zone_sync_interval`, `zone_sync_timeout` and others | Not required. |
+| `keyval_zone … sync` | Not available. |

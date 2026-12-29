@@ -14,6 +14,7 @@ use std::{
 };
 
 mod stream;
+mod sync;
 
 /// What came out.
 #[derive(Default)]

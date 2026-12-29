@@ -181,7 +181,7 @@ limit_rate_after 1
 limit_req 3 0 burst= delay= nodelay zone=
 limit_req_dry_run 1 0 off on
 limit_req_status 1
-limit_req_zone 3 1 rate= zone=
+limit_req_zone 4 1 rate= sync zone=
 listen * 1 accept_filter= backlog= bind default default_server deferred fastopen= ff http2 ipv6only= multipath n off on proxy_protocol quic rcvbuf= reuseport setfib= sndbuf= so_keepalive= ssl udp
 map 2
 memcached_bind 2

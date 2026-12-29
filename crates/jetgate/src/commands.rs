@@ -37,7 +37,7 @@ const COMMANDS: &[(&str, &str, &str, Run)] = &[
         "[PATH] [--all] [--json]",
         "Says whether a configuration is right, and what to change if it is not.
 It does all that a start does, except opening ports, and changes nothing. The answer 0 means that jetgate starts with it.
-PATH is a file or a folder, in the language of jetgate, nginx, Angie, OpenResty or Apache.
+PATH is a file or a folder, in the language of jetgate, nginx, Angie, OpenResty, Apache, HAProxy or Caddy.
 --all shortens nothing, and --json is for editors and scripts.",
         check,
     ),
@@ -123,7 +123,7 @@ The answer is 0 if it runs, and 3 if it does not.",
         "PATH",
         "Writes a configuration of another server in the words of jetgate.
 For example: jetgate convert /etc/nginx/nginx.conf > jetgate.conf
-PATH is a file or a folder of nginx, Angie, OpenResty or Apache. Nothing in it changes, and jetgate also starts with it as it is.
+PATH is a file or a folder of nginx, Angie, OpenResty, Apache, HAProxy or Caddy. Nothing in it changes, and jetgate also starts with it as it is.
 The result is one file with everything that PATH includes. Paths begin with / in it, so it may lie in any folder.",
         convert,
     ),
@@ -843,7 +843,7 @@ fn help(asked: &mut Asked) -> bool {
 }
 
 const START: &str = "jetgate [FILE|FOLDER]
-  Starts the server with this configuration. It may be one of nginx, Angie, OpenResty or Apache.
+  Starts the server with this configuration. It may be one of nginx, Angie, OpenResty, Apache, HAProxy or Caddy.
   Without a name it is the one in /etc/jetgate, and a folder without a configuration is shown on http://localhost:8080.
 
 jetgate COMMAND";
