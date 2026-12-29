@@ -258,6 +258,19 @@ def ask(line, pages, fields, until, answers):
     line.close()
 
 
+def keep_busy(port):
+    """One visitor whose next requests always wait already. So the connection to the application is never free when a worker looks after
+    those that are, once a second, and it stops looking."""
+    wanted, seen, until = b"GET /small HTTP/1.1\r\nHost: files.test\r\n\r\n" * 50, 0, time.monotonic() + 2.5
+    with socket.create_connection(("127.0.0.1", port), timeout=20) as line:
+        line.sendall(wanted * 2)
+        while time.monotonic() < until:
+            seen += line.recv(1 << 16).count(b"HTTP/1.1 200")
+            if seen >= 50:
+                line.sendall(wanted)
+                seen -= 50
+
+
 def in_memory(pid, program, how):
     """The places in the program that are in memory ("Rss"), or that were used since the last forget() ("Referenced")."""
     places, place = set(), None
@@ -302,6 +315,7 @@ def look(job):
             # It leaves without a word, and the answer finds nobody.
             line.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             line.close()
+            keep_busy(plain)
             time.sleep(0.2)
             return places | in_memory(running.pid, program, "Rss")
         # What only the start needs goes away once nobody visits.
@@ -369,6 +383,9 @@ BETWEEN, BEHIND = 2.5, 4.5
 
 def rank(needed):
     """Who needs a thing decides where it lies: what everybody needs lies between what only some of them need."""
+    if {kind for kind, *_ in needed} == {"rest"}:
+        # It depends on the moment who was seen to need this. It has nothing to do with the firewall.
+        return BETWEEN
     if all(guarded for _, guarded, _ in needed):
         # Only the firewall.
         return 9
@@ -378,8 +395,8 @@ def rank(needed):
     is_new = all(ring for *_, ring in needed)
     if "files" in kinds:
         return 0 if is_new else 2 if kinds & common else 1
-    if kinds & always and not is_new:
-        # Every server does this, whatever it is for.
+    if (kinds & always or kinds == {"first"}) and not is_new:
+        # Every server does this, whatever it is for, or only while it has few visitors.
         return BETWEEN
     if "http2" in kinds and not kinds & {*common, "secure", "browser"}:
         return 6
@@ -423,6 +440,24 @@ def called(data, parts, functions, busy):
     return found
 
 
+def thrown_away(data, headers, parts, functions, busy):
+    """The small functions that throw away what busy ones work on. They stand in the same table, four places before the first of these,
+    and the system fills the tables in at the start. Whether a visit sees one depends on when the work ends."""
+    names, table = {address: (name, size) for address, size, name in functions if size}, {}
+    dynamic = next(header for header in headers if header[0] == 2)
+    entries = dict(struct.iter_unpack("<QQ", data[dynamic[2] : dynamic[2] + dynamic[5]]))
+    at = next(entries[7] - start + offset for offset, start, length in parts if start <= entries[7] < start + length)
+    for place, _, address in struct.iter_unpack("<QQq", data[at : at + entries[8]]):
+        table[place] = address
+    found = {}
+    for place, address in table.items():
+        first, _ = names.get(table.get(place + 24), ("", 0))
+        name, size = names.get(address, ("", 0))
+        if first in busy and "drop_glue" in name and name not in busy and size <= SMALLER:
+            found[name] = size
+    return found
+
+
 def visit(folder, kept, compare, tool, before):
     """Finds out what is used, and writes the order of the functions and the place of the constants."""
     apart = folder / "apart"
@@ -451,8 +486,8 @@ def visit(folder, kept, compare, tool, before):
         application.wait(60)
     data = (apart / "jetgate").read_bytes()
     first, size, number = struct.unpack_from("<Q", data, 0x20)[0], *struct.unpack_from("<HH", data, 0x36)
-    parts = [struct.unpack_from("<IIQQQQQQ", data, first + index * size) for index in range(number)]
-    parts = [(part[2], part[3], part[5]) for part in parts if part[0] == 1]
+    headers = [struct.unpack_from("<IIQQQQQQ", data, first + index * size) for index in range(number)]
+    parts = [(part[2], part[3], part[5]) for part in headers if part[0] == 1]
     found = []
     for things in contents(apart, tool):
         starts, needed, sizes = [one[0] for one in things], collections.defaultdict(set), {}
@@ -481,9 +516,10 @@ def visit(folder, kept, compare, tool, before):
     rare = {name: size for _, size, name in everything if is_rare(name, size, functions)}
     places = {**{name: rank(functions[name]) for name in functions}, **dict.fromkeys(rare, BETWEEN)}
     busy = {name for name, place in places.items() if place < BEHIND}
-    for name, size in called(data, parts, everything, busy).items():
-        if places.get(name, 9) == 9:
-            places[name], rare[name] = BEHIND, size
+    for beside, place in ((thrown_away(data, headers, parts, everything, busy), BETWEEN), (called(data, parts, everything, busy), BEHIND)):
+        for name, size in beside.items():
+            if places.get(name, 9) == 9:
+                places[name], rare[name] = place, size
     front = sorted(places, key=lambda name: (places[name], known.get(name, len(known)), rare.get(name) or sizes[name]))
     (folder / "order.txt").write_text("\n".join([*front, *(name for name in before if name not in places)]) + "\n")
     lines = []
