@@ -228,9 +228,21 @@ def running(commands, names):
                     process.wait(3)
 
 
+def split(cores, connections):
+    """Threads and connections for wrk, which gives every thread the same number of connections and leaves out the rest.
+
+    So there must be no rest. If that takes more than a tenth of the cores away, a few connections are left out instead.
+    """
+    most = min(cores, connections)
+    threads = next(n for n in range(most, 0, -1) if connections % n == 0)
+    if threads >= 0.9 * most or connections < 16 * most:
+        return threads, connections
+    return most, connections // most * most
+
+
 def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, checked=False):
     """Loads one server, whose answers have to be at least `size` bytes. Returns requests per second, the time 99% stayed within in ms, and the number of requests."""
-    threads = min(len(cores), connections)
+    threads, connections = split(len(cores), connections)
     command = ["taskset", "-c", ",".join(cores), "wrk", f"-t{threads}", f"-c{connections}", f"-d{seconds}s", "--timeout", "20s", "--latency", *more]
     run = subprocess.run([*command, f"http://127.0.0.1:{port}{path}"], capture_output=True, text=True)
     out = run.stdout

@@ -17,6 +17,7 @@ from pathlib import Path
 from statistics import median
 
 import pictures
+from common import split
 from servers import FIREWALLS, SERVERS
 
 HERE = Path(__file__).resolve().parent
@@ -26,6 +27,31 @@ OURS = "jetgate"
 FEWER = "Traefik"
 #: Why a server has no number with a firewall.
 WITHOUT_ONE = {"H2O": "no free firewall found", "lighttpd": "no free firewall found", "Varnish": "not tested", "Pingora": "a library"}
+
+
+def check_load(row, cores, field, available):
+    """Verify the load against the requested case, including wrk's rounding across threads."""
+    case, name = row["case"], row["server"]
+    if field in ("curve", "guardedcurve"):
+        requested = int(case.split(" ", 1)[0])
+        if requested < 1:
+            raise ValueError(f"check the requested connections for {case}")
+    elif case.endswith(" connections"):
+        requested = 4 * cores
+        if not case.endswith(f", {requested} connections"):
+            raise ValueError(f"check the case name {case}. Expected {requested} connections.")
+    elif field == "with" and name == FEWER:
+        requested = 4 * cores
+    else:
+        requested = 32 * cores
+    if not available:
+        raise ValueError("check the CPU list for the load generator")
+    threads, connections = split(available, requested)
+    if (row["threads"], row["connections"]) != (threads, connections):
+        raise ValueError(f'{name} used {row["threads"]} threads and {row["connections"]} connections for {case}. '
+                         f'Rerun with {threads} threads and {connections} connections.')
+    if field in ("http2", "http3") and row["streams"] != 10:
+        raise ValueError(f'{name} reported a stream count of {row["streams"]} for {case}. Rerun with 10 streams per connection.')
 
 
 def rounds(path, kind, summaries):
@@ -43,6 +69,9 @@ def rounds(path, kind, summaries):
                     raise ValueError(f"unexpected measurement for {key}")
                 if row.get("disturbed"):
                     continue
+                if "connections" in row or "threads" in row:
+                    load = head["cpus"]["wrk"] if isinstance(head["cpus"], dict) else head["cpus"][10:]
+                    check_load(row, 2, kind, len(load))
                 if "others" in row and not 0 <= row["others"] <= 1:
                     raise ValueError(f"other processes used too much CPU during {key}")
                 sample = tuple(row[k] for k in ("requests_s", "p99_ms", "cpu_us", "pss_mb"))
@@ -204,9 +233,9 @@ def field_round(path, cores, field, clock, topology, reserved):
                 continue
             pending.discard(key)
             counts = (row["requests"], row["connections"], row["threads"], row.get("streams", 1))
-            if (not all(type(n) is int and n > 0 for n in counts) or row["threads"] > len(cpus["wrk"])
-                    or row["connections"] % row["threads"]):
+            if not all(type(n) is int and n > 0 for n in counts):
                 raise ValueError(f"invalid count for {key}")
+            check_load(row, cores, field, len(cpus["wrk"]))
             metrics = [row[k] for k in ("requests_s", "p99_ms", "cpu_us", "pss_mb", "mhz")]
             if field in ("http2", "http3") or "p999_ms" in row:
                 metrics.append(row["p999_ms"])
