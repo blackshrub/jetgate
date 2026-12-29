@@ -904,7 +904,9 @@ async fn refuse(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> 
         return say(client, known, status, None, ("", Vec::new())).await;
     }
     let (kind, text) = errors::text(known, status);
-    known.extra.extend_from_slice(b"vary: accept\r\n");
+    // Only the page for people has a language. A cache between here and the visitor has to know that.
+    let vary: &[u8] = if kind.starts_with("text/html") { b"vary: accept, accept-language\r\n" } else { b"vary: accept\r\n" };
+    known.extra.extend_from_slice(vary);
     let mut head = Text::new();
     http::write_start(status, text.len(), &mut head);
     if !known.setup.ready(known.area).dropped.takes(b"content-type", b"", false) {

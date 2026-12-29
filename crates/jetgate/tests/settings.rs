@@ -97,7 +97,8 @@ fn an_error_page_speaks_the_language_the_browser_asks_for() {
             "<html lang=\"de\" dir=\"ltr\">",
             "<title>An dieser Adresse gibt es keine Seite</title>",
             "<a href=\"/\">Zur Startseite</a>",
-            ">Error 404<",
+            ">Fehler 404<",
+            "vary: accept, accept-language\r\n",
         ],
     );
     has(&page("fr;q=1, de;q=0.8"), &["<html lang=\"de\" dir=\"ltr\">", "An dieser Adresse gibt es keine Seite"]);
@@ -107,9 +108,12 @@ fn an_error_page_speaks_the_language_the_browser_asks_for() {
     // Programs get the same answer in every language.
     has(
         &ask(&server, "/as/404", "Accept: application/json\r\nAccept-Language: de\r\n"),
-        &["content-type: application/problem+json", "{\"title\":\"Not Found\",\"status\":404}\n"],
+        &["content-type: application/problem+json", "vary: accept\r\n", "{\"title\":\"Not Found\",\"status\":404}\n"],
     );
-    has(&ask(&server, "/as/404", "Accept: */*\r\nAccept-Language: de\r\n"), &["content-type: text/plain", "404 Not Found\n"]);
+    has(
+        &ask(&server, "/as/404", "Accept: */*\r\nAccept-Language: de\r\n"),
+        &["content-type: text/plain", "vary: accept\r\n", "404 Not Found\n"],
+    );
 }
 
 #[test]

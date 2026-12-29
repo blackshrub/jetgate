@@ -17,7 +17,8 @@ The `Accept` header of the request determines the format:
 
 - **Browsers** receive a small page. It states what has happened and what to do next, and offers one way to continue. After a form has been
   sent, the page explains whether the data may have arrived and what to check before sending it again, so that no order is placed twice. The
-  page follows the light or dark colours of the device, works without scripts and does not name the server software.
+  page follows the light or dark colours of the device, works without scripts and does not name the server software. It is available in
+  English and German. The `Accept-Language` header of the request determines the language, and all other visitors receive English.
 - **Programs that request JSON** receive the format of [RFC 9457](https://www.rfc-editor.org/rfc/rfc9457) with the content type
   `application/problem+json`:
 

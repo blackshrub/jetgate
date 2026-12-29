@@ -45,6 +45,8 @@ struct Words {
     elsewhere: &'static str,
     refused: &'static str,
     soon: &'static str,
+    /// Stands before the number of the status.
+    error: &'static str,
 }
 
 const ENGLISH: Words = Words {
@@ -54,6 +56,7 @@ const ENGLISH: Words = Words {
     elsewhere: "Go back and try again, or go on from the home page.",
     refused: "The site did not accept what you sent.",
     soon: "Try again in a few minutes.",
+    error: "Error",
 };
 
 const GERMAN: Words = Words {
@@ -63,6 +66,7 @@ const GERMAN: Words = Words {
     elsewhere: "Gehen Sie zurück und versuchen Sie es erneut, oder gehen Sie über die Startseite weiter.",
     refused: "Die Website hat nicht angenommen, was Sie gesendet haben.",
     soon: "Versuchen Sie es in ein paar Minuten erneut.",
+    error: "Fehler",
 };
 
 const fn words(lang: Lang) -> &'static Words {
@@ -83,11 +87,12 @@ pub fn signed_out(status: u16, what: &str, now: &str, link: &str, to: &str) -> V
         ("{title}", what),
         ("{what}", what),
         ("{now}", now),
+        ("{error}", ENGLISH.error),
         ("{number}", number.as_str()),
         ("{link}", link.as_str()),
     ];
     // Where nothing went wrong, the page names no error.
-    let page = if status == 200 { PAGE.replace("<footer>Error {number}</footer>", "") } else { PAGE.to_owned() };
+    let page = if status == 200 { PAGE.replace("<footer>{error} {number}</footer>", "") } else { PAGE.to_owned() };
     parts.iter().fold(page, |page, (mark, text)| page.replace(mark, text)).into_bytes()
 }
 
@@ -214,7 +219,7 @@ fn opened_german(status: u16, asks: bool) -> (&'static str, &'static str, &'stat
         502 => ("Die Website hat nicht geantwortet.", w.later, w.again),
         503 => (
             "Die Website kann gerade nicht antworten.",
-            "Das ist nicht Ihr Fehler. Sie ist möglicherweise sehr beschäftigt oder wegen Wartung geschlossen. Versuchen Sie es in ein \
+            "Das ist nicht Ihr Fehler. Sie ist möglicherweise stark ausgelastet oder wegen Wartung geschlossen. Versuchen Sie es in ein \
              paar Minuten erneut.",
             w.again,
         ),
@@ -388,6 +393,7 @@ fn page(known: &Known, status: u16) -> String {
         ("{what}", what),
         ("{now}", now),
         ("{link}", link),
+        ("{error}", w.error),
         ("{number}", &number),
     ];
     parts.iter().fold(PAGE.to_owned(), |page, (name, text)| page.replacen(name, text, 1))
@@ -418,7 +424,7 @@ mod tests {
         let statuses = [400u16, 401, 403, 404, 405, 408, 410, 413, 414, 418, 429, 431, 451, 500, 502, 503, 504, 599];
         for lang in Lang::ALL {
             let w = words(lang);
-            for text in [w.home, w.again, w.later, w.elsewhere, w.refused, w.soon] {
+            for text in [w.home, w.again, w.later, w.elsewhere, w.refused, w.soon, w.error] {
                 assert!(!text.is_empty(), "{lang:?} has an empty text");
             }
             for status in statuses {
