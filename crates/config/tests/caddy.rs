@@ -160,7 +160,7 @@ fn nothing_is_left_out_in_silence() {
     assert_eq!(mistakes, Vec::<String>::new());
     let all = problems(
         "others",
-        ":80 {\n\t@api method POST\n\trespond @api 404\n\trespond @other 404\n\tcrowdsec\n\ttemplates\n\tfile_server {\n\t\thide .git\n\t}\n}\n",
+        ":80 {\n\t@api tls early_data\n\trespond @api 404\n\trespond @other 404\n\tcrowdsec\n\ttemplates\n\tfile_server {\n\t\thide .git\n\t}\n}\n",
     );
     assert_eq!(all.len(), 5, "{all:#?}");
     assert_eq!(problems("setting", "{\n\tacme_dns cloudflare\n}\n:80 {\n}\n").len(), 1);
@@ -792,4 +792,199 @@ fn other_paths() {
     }
 }"
     );
+}
+
+/// The lines of a site, all in one row.
+fn row(name: &str, lines: &str) -> String {
+    let all = sites(name, &format!(":8080 {{\n\t{}\n}}\n", lines.replace('\n', "\n\t")));
+    let all = all.split_whitespace().collect::<Vec<_>>().join(" ");
+    all.strip_prefix(":8080 { ").unwrap().strip_suffix(" }").unwrap().to_owned()
+}
+
+#[test]
+fn a_matcher_becomes_a_condition() {
+    let all = [
+        ("method GET POST", "{method} is GET POST"),
+        ("host A.org *.b.org", "{host} is a.org or {host} ~ ^[^.]+\\.b\\.org$"),
+        ("protocol https", "{scheme} is https"),
+        ("protocol grpc", "{header.content-type} ~ ^application/grpc"),
+        ("remote_ip 10.0.0.0/8 private_ranges", "{peer} is 10.0.0.0/8 private 127.0.0.0/8 ::1"),
+        ("client_ip 192.0.2.7", "{client} is 192.0.2.7"),
+        ("header X-Kind a", "{header.x-kind} is a"),
+        ("header X-Kind {host}", "{header.x-kind} is {host}"),
+        ("header X-Kind a.b*", "{header.x-kind} ~ ^a\\.b"),
+        ("header X-Kind *a", "{header.x-kind} ~ a$"),
+        ("header X-Kind *", "{header.x-kind}"),
+        ("header !X-Kind", "not {header.x-kind}"),
+        (
+            "{\n\theader X-Kind a\n\theader X-Kind *b*\n\theader X-One 1\n}",
+            "{header.x-kind} is a and {header.x-one} is 1 or {header.x-kind} ~ b and {header.x-one} is 1",
+        ),
+        ("query a=1 a=2 b=*", "{query.a} is 1 2 and {query.b} ~ ."),
+        ("query \"\"", "not {query}"),
+        ("header_regexp X-Kind ^a+$", "{header.x-kind} ~ ^a+$"),
+        ("path_regexp ^/[a-z]{2}/old$", "{path} ~ ^/[a-z]{2}/old$"),
+        ("not method GET", "{method} is not GET"),
+        ("not {\n\tmethod GET\n\theader X-Kind a\n}", "{method} is not GET or {header.x-kind} is not a"),
+        ("{\n\tnot method GET\n\tnot header X-Kind a*\n}", "{method} is not GET and {header.x-kind} !~ ^a"),
+        ("not {\n\tpath /a/* *.css\n\tmethod GET\n}", "{path} !~* ^/a/|\\.css$ or {method} is not GET"),
+        ("file /down.html", "file /var/www/down.html"),
+        ("file", "file /var/www{path} or {path} ~ /$ and folder /var/www{path}"),
+        ("file {\n\ttry_files {path}.html {path}/\n\troot /srv\n}", "file /srv{path}.html or folder /srv{path}"),
+        ("`{method} == \"POST\" && !path('/a/*')`", "{method} is POST and {path} !~* ^/a/"),
+        ("expression {host} in ['a.org', 'b.org'] || {path}.startsWith(\"/a\")", "{host} is a.org b.org or {path} ~ ^/a"),
+        ("expression `!({method} != 'GET' || header({'X-Kind': '*a*'}))`", "{method} is GET and {header.x-kind} !~ a"),
+        ("expression `{path}.matches(r'\\.php$')`", "{path} ~ \\.php$"),
+    ];
+    let mut others = Vec::new();
+    for (number, (matcher, condition)) in all.iter().enumerate() {
+        let is = row(&format!("matcher-{number}"), &format!("root * /var/www\n@a {matcher}\nrespond @a 201\nrespond 204"));
+        if is.replace('"', "") != format!("if {condition} {{ respond 201 }} else {{ respond 204 }}") {
+            others.push(is);
+        }
+    }
+    assert!(others.is_empty(), "{others:#?}");
+}
+
+#[test]
+fn a_matcher_decides_who_answers() {
+    let post = "@a method POST\n";
+    let all = [
+        (
+            "two",
+            "@b header X-B *\nrespond @a 201\nrespond @b 202\nrespond 204",
+            "if {method} is POST { respond 201 } else if {header.x-b} { respond 202 } else { respond 204 }",
+        ),
+        (
+            "path",
+            "@b {\n\tpath /api/*\n\tmethod POST\n}\nrespond @b 201\nrespond 204",
+            "respond 204 /api/* { if {method} is POST { respond 201 } else { respond 204 } }",
+        ),
+        ("not-path", "@b not path /api/*\nrespond @b 403\nrespond 204", "respond 403 /api/* { respond 204 }"),
+        // Nobody gets around it with /ADMIN/.
+        (
+            "out",
+            "@out {\n\tpath /admin/*\n\tnot client_ip private_ranges\n}\nrespond @out 403\nrespond 204",
+            "respond 204 ~* ^/admin/ { if {client} is not private 127.0.0.0/8 ::1 { respond 403 } else { respond 204 } }",
+        ),
+        (
+            "inside",
+            "handle_path /admin/* {\n\t@out not client_ip private_ranges\n\trespond @out 403\n\trespond 201\n}\nrespond 204",
+            "respond 204 /admin/* { if {client} is not private 127.0.0.0/8 ::1 { respond 403 } else { respond 201 } }",
+        ),
+        (
+            "handle",
+            "handle @a {\n\trespond /b 201\n\trespond 202\n}\nhandle /x/* {\n\trespond 203\n}\nhandle {\n\trespond 204\n}",
+            "~ ^/ { if {method} is POST { respond 202 } else { respond 204 } } /b { if {method} is POST { respond 201 } else { respond 204 } } \
+             /x/* { if {method} is POST { respond 202 } else { respond 203 } }",
+        ),
+        ("header", "header @a X-A b\nheader X-B c\nrespond 204", "header X-B c if {method} is POST { header X-A b } respond 204"),
+        // Caddy goes on, and the line for everybody comes last.
+        ("same-header", "header @a X-A b\nheader X-A c\nrespond 204", "header X-A c respond 204"),
+        (
+            "added",
+            "header @a X-A b\nheader +X-A c\nrespond 204",
+            "header +X-A c if {method} is POST { header X-A b header +X-A c } respond 204",
+        ),
+        (
+            "shared",
+            "header X-A a\nrespond @a 201\nrespond /b 202\nrespond 204",
+            "header X-A a ~ ^/ { if {method} is POST { respond 201 } else { respond 204 } } /b { if {method} is POST { respond 201 } else { respond 202 } }",
+        ),
+        ("no-log", "log_skip @a\nrespond 204", "if {method} is POST { log off } respond 204"),
+        (
+            "redir",
+            "@old path_regexp ^/old/(.*)$\nredir @old /new/{re.1} 301\nrespond 204",
+            "if {path} ~ ^/old/(.*)$ { redirect 301 /new/{1} } else { respond 204 }",
+        ),
+        (
+            "redir-name",
+            "@old path_regexp was ^/old/(.*)$\nredir @old /new/{re.was.1} 301\nrespond 204",
+            "if {path} ~ ^/old/(.*)$ { redirect 301 /new/{1} } else { respond 204 }",
+        ),
+        (
+            "rewrite",
+            "@phone header User-Agent *Mobile*\nrewrite @phone /m.html\nrespond /m.html 201\nrespond 204",
+            "~ ^/ { if {header.user-agent} ~ Mobile { rewrite ^ /m.html } else { respond 204 } } /m.html { respond 201 }",
+        ),
+        (
+            "files",
+            "root * /var/www\nfile_server\nrespond @a 405",
+            "if {method} is POST { respond 405 } else { files /var/www index index.html index.txt }",
+        ),
+        // All of these answer in the same way on every path, or not at once.
+        (
+            "doors",
+            "handle_path /in/* {\n\trespond @a 403\n\trespond /b 201\n\tfile_server {\n\t\troot /srv\n\t}\n}\nrespond 204",
+            "respond 204 /in/* { if {method} is POST { respond 403 } else { files /srv index index.html index.txt } } \
+             /in/b { if {method} is POST { respond 403 } else { respond 201 } }",
+        ),
+        (
+            "moved",
+            "rewrite /r/d/* /other\nrewrite /r/* /new\nrespond 204",
+            "respond 204 /r/d/* { rewrite ^ /other } /r/* { ~ ^/ { rewrite ^ /new } }",
+        ),
+        (
+            "inside-header",
+            "header @a X-A b\nrespond /b 201\nrespond 204",
+            "~ ^/ { if {method} is POST { header X-A b } respond 204 } /b { if {method} is POST { header X-A b } respond 201 }",
+        ),
+        // A block for a longer path would have the headers of the one around it.
+        (
+            "wider",
+            "handle /p/* {\n\theader X-P p\n\trespond 201\n}\nhandle /p/d/* {\n\trespond 202\n}\nrespond 204",
+            "respond 204 /p/d/* { header none respond 202 } /p/* { header X-P p respond 201 }",
+        ),
+        ("nobody", "@b geo ID\nrespond 204", "respond 204"),
+    ];
+    let mut others = Vec::new();
+    for (name, lines, should) in all {
+        let is = row(&format!("answer-{name}"), &format!("{post}{lines}"));
+        if is.replace('"', "") != should {
+            others.push(format!("{name}: {is}"));
+        }
+    }
+    assert!(others.is_empty(), "{others:#?}");
+    let all = row(
+        "websocket",
+        "@ws {\n\theader Connection *Upgrade*\n\theader Upgrade websocket\n}\nreverse_proxy @ws :3001\nreverse_proxy :3000",
+    );
+    assert!(all.contains("if {header.connection} ~ Upgrade and {header.upgrade} is websocket { app 127.0.0.1:3001"), "{all}");
+    assert!(all.contains("else { app 127.0.0.1:3000"), "{all}");
+}
+
+#[test]
+fn what_is_not_read_of_matchers() {
+    let odd = |name: &str| format!("2 jetgate does not read this form of the matcher \"{name}\"");
+    let fixed = "2 jetgate needs a fixed text here, and *{host} is another one for each request";
+    let expression = "2 jetgate does not read this expression of Caddy";
+    let all = [
+        ("vars a b", "2 jetgate does not read the matcher \"vars\" of Caddy".to_owned()),
+        ("geo ID", "2 Caddy itself has no matcher \"geo\", so it belongs to a plugin".to_owned()),
+        ("remote_ip forwarded 10.0.0.0/8", "2 jetgate believes X-Forwarded-For only if it comes from a server that it knows".to_owned()),
+        ("protocol http/2", odd("protocol")),
+        ("header X-A a b", odd("header")),
+        ("method", odd("method")),
+        ("query a", odd("query")),
+        ("query \"a=b c\"", "2 jetgate compares the query as it is sent, and \"b c\" looks different there".to_owned()),
+        ("header X-A *{host}", fixed.to_owned()),
+        ("`{method} > 1`", expression.to_owned()),
+        ("`remote_ip('10.0.0.0/8')`", expression.to_owned()),
+        ("file", "2 this matcher looks for files, and no line says in which folder".to_owned()),
+        ("", "2 @a says nothing about the requests that it is for".to_owned()),
+    ];
+    let mut others = Vec::new();
+    for (number, (matcher, should)) in all.iter().enumerate() {
+        let is = problems(&format!("no-matcher-{number}"), &format!(":8080 {{\n\t@a {matcher}\n\trespond @a 201\n\trespond 204\n}}\n"));
+        if is != [should.clone()] {
+            others.push((matcher, is));
+        }
+    }
+    let other = ":8080 {\n\t@a path_regexp ^/a/(.*)$\n\t@b header_regexp X-B (.*)\n\troot @a /srv\n\tredir @b /{re.b.1}\n\tredir @a /{re.a.1}\n\trespond 204\n}\n";
+    let between = "6 another matcher comes between this line and the pattern that finds its values";
+    assert_eq!(problems("other-groups", other), [between]);
+    let cut = ":8080 {\n\thandle_path /a/* {\n\t\t@b path_regexp ^/b\n\t\trespond @b 201\n\t\trespond 204\n\t}\n\trespond 204\n}\n";
+    let path = "4 in \"handle_path\" Caddy leaves out the start of the path here, and jetgate asks for the whole path";
+    assert_eq!(problems("matcher-cut", cut), [path]);
+    assert!(others.is_empty(), "{others:#?}");
 }

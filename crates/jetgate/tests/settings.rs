@@ -1337,3 +1337,53 @@ fn a_file_of_haproxy_decides_in_its_order() {
     has(&head("/old/a"), &["http/1.1 302 ", "\r\nx-front: 1\r\n"]);
     assert!(!of_api.contains("x-shop") && !of_api.contains("x-front: 0") && !of_shop.contains("x-api") && !of_shop.contains("x-asked"));
 }
+
+#[test]
+fn matchers_of_caddy_pick_the_requests() {
+    let folder = format!("{}/caddy-matchers", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&folder).unwrap();
+    let text = ":8080 {
+        @post method POST
+        @outside not client_ip private_ranges
+        @inside client_ip private_ranges
+        @rest not path /api/*
+        @old path_regexp ^/old/([a-z]{2})/(.*)$
+        header @inside X-Inside yes
+        redir @old /{re.1}?page={re.2} 301
+        handle /doors/* {
+            respond @outside 403
+            respond 201
+        }
+        respond @post posted 202
+        respond @rest page 200
+        respond api 203
+    }";
+    fs::write(format!("{folder}/Caddyfile"), text).unwrap();
+    let checked = config::report::check(folder.as_ref());
+    assert!(checked.problems.is_empty(), "{:#?}", checked.problems);
+    let lines = config::tree::write(checked.lines.last().unwrap().block.as_ref().unwrap());
+    // Without this line nobody could come from somewhere else.
+    let server = site(&format!("trust 127.0.0.0/8 from X-Forwarded-For\n{lines}"));
+    let mut wrong = Vec::new();
+    for (method, target, from, status, is_inside) in [
+        ("GET", "/a", "127.0.0.1", "200", true),
+        ("GET", "/a", "192.0.2.7", "200", false),
+        ("POST", "/a", "10.0.0.7", "202", true),
+        ("GET", "/api/a", "192.0.2.7", "203", false),
+        ("POST", "/api/a", "192.0.2.7", "202", false),
+        ("GET", "/old/de/a", "192.0.2.7", "301", false),
+        ("GET", "/old/deu/a", "192.0.2.7", "200", false),
+        ("GET", "/doors/a", "10.0.0.7", "201", true),
+        ("GET", "/DOORS/a", "192.0.2.7", "403", false),
+        ("POST", "/doors/a", "192.0.2.7", "403", false),
+    ] {
+        let raw =
+            request(target, &format!("X-Forwarded-For: {from}\r\nContent-Length: 0\r\nConnection: close\r\n")).replacen("GET", method, 1);
+        let answer = String::from_utf8_lossy(&server.send(&raw)).into_owned();
+        let has_place = status != "301" || answer.contains("/de?page=a\r\n");
+        if answer.split(' ').nth(1) != Some(status) || answer.contains("X-Inside: yes") != is_inside || !has_place {
+            wrong.push(format!("{method} {target} from {from} is not {status}: {answer}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}\n{lines}");
+}

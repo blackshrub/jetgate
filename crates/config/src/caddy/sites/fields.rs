@@ -12,10 +12,13 @@ pub(super) struct Change {
     pub is_late: bool,
 }
 
-/// The lines of some changes. Those that wait for the answer come behind the others, and the last of them is the first one then.
-pub(super) fn lines(changes: &[Change], numbers: &[usize]) -> Vec<Line> {
-    let (late, now): (Vec<_>, Vec<_>) = numbers.iter().map(|&number| &changes[number]).partition(|change| change.is_late);
-    now.into_iter().chain(late.into_iter().rev()).flat_map(|change| change.lines.iter().cloned()).collect()
+/// The lines of some changes, each with the number of its condition. Those that wait for the answer come behind the others, and the last of
+/// them is the first one then.
+pub(super) fn lines(changes: &[Change], numbers: &[(usize, Option<usize>)]) -> Vec<(Line, Option<usize>)> {
+    let all = numbers.iter().map(|&(number, asks)| (&changes[number], asks));
+    let (late, now): (Vec<_>, Vec<_>) = all.partition(|(change, _)| change.is_late);
+    let each = |(change, asks): (&Change, Option<usize>)| change.lines.iter().map(|line| (line.clone(), asks)).collect::<Vec<_>>();
+    now.into_iter().chain(late.into_iter().rev()).flat_map(each).collect()
 }
 
 impl Sites<'_> {

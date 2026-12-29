@@ -12,6 +12,7 @@ use std::{
 
 mod answers;
 mod fields;
+mod matchers;
 mod options;
 mod paths;
 mod proxy;

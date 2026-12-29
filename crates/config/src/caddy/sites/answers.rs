@@ -4,6 +4,7 @@ use super::{
     LATER, Sites, WITHOUT,
     fields::{self, Change},
     has_placeholder,
+    matchers::{Asks, Condition, Fit, Matcher, always, is_on_path, with_groups},
     options::begin_anew,
     paths::{Php, SCRIPT, strips, usual_try},
     proxy::App,
@@ -39,16 +40,11 @@ const ORDER: &[&str] = &[
     "file_server",
 ];
 
-/// Paths as Caddy writes them. It makes no difference between large and small letters.
-#[derive(Clone)]
-enum Fit {
-    Exact(String),
-    Start(String),
-    End(String),
-}
+/// More conditions than this on the ways to one address make a file that nobody can read.
+const MOST_FORKS: usize = 200;
 
-/// Matchers with a name. One that is not read has no paths, and a problem tells about it.
-type Named = HashMap<String, Option<Vec<Fit>>>;
+/// Matchers with a name. One that is not read is none, and a problem tells about it.
+type Named = HashMap<String, Option<Matcher>>;
 
 /// A line that has a say in who answers.
 struct Route {
@@ -56,8 +52,14 @@ struct Route {
     at: At,
     /// The paths as they are written. Caddy sorts by them.
     written: Vec<String>,
-    /// The same for a request that still has its whole path. Without any the line is for everybody.
+    /// Without a matcher a line comes behind the others.
+    is_for_all: bool,
+    /// The same for a request that still has its whole path. Without any the line is for all paths.
     fits: Vec<Fit>,
+    /// The line is not for these.
+    never: Vec<Fit>,
+    /// The number of a condition that has to be met as well.
+    asks: Option<usize>,
     does: Does,
 }
 
@@ -78,6 +80,16 @@ enum Answer {
     Php(Php),
 }
 
+/// What the lines of a site say.
+#[derive(Default)]
+struct Plan {
+    answers: Vec<Answer>,
+    changes: Vec<Change>,
+    conditions: Vec<Condition>,
+    /// Lines with a value such as `{1}`, and the condition with the pattern that finds it.
+    groups: Vec<(At, usize)>,
+}
+
 /// Some paths of a site: exactly one, or all that begin and end in the same way.
 #[derive(Clone, Copy)]
 struct Part<'p> {
@@ -90,9 +102,11 @@ struct Part<'p> {
 #[derive(Clone, Default)]
 struct Found {
     answer: Option<usize>,
-    /// What changes on the way to it, in the order of Caddy.
-    changes: Vec<usize>,
+    /// What changes on the way to it, in the order of Caddy, and the condition for that.
+    changes: Vec<(usize, Option<usize>)>,
     root: Option<Word>,
+    /// Where the conditions of these changes look for files.
+    folder: Option<Word>,
     /// So much of the start of the path is gone.
     cut: usize,
     /// A "handle_path" that fits and does not answer.
@@ -102,6 +116,18 @@ struct Found {
     files: Option<usize>,
 }
 
+/// The way to an answer. A condition on it has two sides.
+enum Way {
+    Found(Found),
+    If {
+        number: usize,
+        /// Where the condition looks for files.
+        folder: Option<Word>,
+        met: Box<Self>,
+        not: Box<Self>,
+    },
+}
+
 /// All parts of a site that may have an answer of their own.
 struct Parts {
     /// Paths, and whether they are exactly that or only the start. The first one is the site itself.
@@ -109,28 +135,8 @@ struct Parts {
     /// How paths end, the longest first.
     ends: Vec<String>,
     /// For each path what is found there, and then the same with each of the ends.
-    found: Vec<Vec<Found>>,
-}
-
-impl Fit {
-    fn written(&self) -> String {
-        match self {
-            Self::Exact(path) => path.clone(),
-            Self::Start(path) => format!("{path}*"),
-            Self::End(path) => format!("*{path}"),
-        }
-    }
-
-    /// The same paths for somebody who also sees the start that a block has left out.
-    fn whole(self, cut: &str) -> Vec<Self> {
-        match self {
-            Self::Exact(path) if path == "/" && !cut.is_empty() => vec![Self::Exact(cut.to_owned()), Self::Exact(format!("{cut}/"))],
-            Self::Exact(path) => vec![Self::Exact(format!("{cut}{path}"))],
-            Self::Start(path) if path == "/" => vec![Self::Start(cut.to_owned())],
-            Self::Start(path) => vec![Self::Start(format!("{cut}{path}"))],
-            end @ Self::End(_) => vec![end],
-        }
-    }
+    found: Vec<Vec<Way>>,
+    has_too_many: bool,
 }
 
 impl Answer {
@@ -158,17 +164,172 @@ impl Part<'_> {
     }
 }
 
+impl Plan {
+    /// The number of a condition. The same questions have the same one.
+    fn number(&mut self, from: Option<Word>, asks: Asks) -> Option<usize> {
+        let from = from.filter(|_| asks != always())?;
+        let known = self.conditions.iter().position(|known| known.asks == asks);
+        Some(known.unwrap_or_else(|| {
+            self.conditions.push(Condition { from, asks });
+            self.conditions.len() - 1
+        }))
+    }
+
+    /// Gives an answer what it needs of all that was found. `closed` is the one for a script that would go out as a text.
+    fn settle(&self, found: &mut Found, closed: Option<usize>) {
+        let needs_folder = found.changes.iter().filter_map(|(_, asks)| *asks).any(|number| self.conditions[number].needs_folder());
+        found.folder = found.root.clone().filter(|_| needs_folder);
+        match found.answer.map(|number| &self.answers[number]) {
+            Some(Answer::Files { .. }) if closed.is_some() => (found.answer, found.root) = (closed, None),
+            Some(Answer::Files { root: Some(own), .. }) => found.root = Some(own.clone()),
+            Some(Answer::Files { .. } | Answer::Php(_)) => {}
+            _ => found.root = None,
+        }
+    }
+
+    /// Whether files or scripts go out from a folder.
+    fn is_files(&self, found: &Found) -> bool {
+        found.answer.is_some_and(|number| matches!(self.answers[number], Answer::Files { .. } | Answer::Php(_)))
+    }
+
+    /// Whether our line for this counts at once in a condition, before the blocks inside are looked at.
+    fn is_early(&self, found: &Found) -> bool {
+        is_moved(&self.changes, found) || found.answer.is_some_and(|number| matches!(self.answers[number], Answer::Respond(_)))
+    }
+
+    fn refuses(&self, found: &Found) -> bool {
+        found.answer.is_some_and(|number| self.answers[number].refuses())
+    }
+}
+
+fn is_same_folder(one: Option<&Word>, other: Option<&Word>) -> bool {
+    one.map(|folder| &folder.text) == other.map(|folder| &folder.text)
+}
+
 impl Found {
     fn is_like(&self, other: &Self) -> bool {
-        let has_same_root = self.root.as_ref().map(|root| &*root.text) == other.root.as_ref().map(|root| &*root.text);
-        has_same_root && (self.answer, self.cut, &self.changes) == (other.answer, other.cut, &other.changes)
+        let has_same =
+            is_same_folder(self.root.as_ref(), other.root.as_ref()) && is_same_folder(self.folder.as_ref(), other.folder.as_ref());
+        has_same && (self.answer, self.cut, &self.changes) == (other.answer, other.cut, &other.changes)
+    }
+}
+
+impl Way {
+    /// Goes through the lines, and both ways where a condition decides.
+    fn new(routes: &[Route], part: Part, plan: &Plan, closed: Option<usize>, assumed: &mut Vec<(usize, bool)>, forks: &mut usize) -> Self {
+        let mut found = Found::default();
+        let asked = find(routes, part, assumed, &mut found).err();
+        *forks += usize::from(asked.is_some());
+        let Some(number) = asked.filter(|_| *forks <= MOST_FORKS) else {
+            plan.settle(&mut found, closed);
+            return Self::Found(found);
+        };
+        let mut side = |is_met| {
+            assumed.push((number, is_met));
+            let way = Self::new(routes, part, plan, closed, assumed, forks);
+            assumed.pop();
+            way
+        };
+        let (met, not) = (side(true), side(false));
+        if met.is_like(&not) {
+            return met;
+        }
+        let folder = found.root.filter(|_| plan.conditions[number].needs_folder());
+        Self::If { number, folder, met: Box::new(met), not: Box::new(not) }
+    }
+
+    /// All ends of the way, first those where a condition is met.
+    fn leaves(&self) -> Vec<&Found> {
+        match self {
+            Self::Found(found) => vec![found],
+            Self::If { met, not, .. } => [met.leaves(), not.leaves()].concat(),
+        }
+    }
+
+    fn each(&mut self, change: &mut dyn FnMut(&mut Found)) {
+        match self {
+            Self::Found(found) => change(found),
+            Self::If { met, not, .. } => {
+                met.each(change);
+                not.each(change);
+            }
+        }
+    }
+
+    fn is_like(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Found(one), Self::Found(other)) => one.is_like(other),
+            (Self::If { number, folder, met, not }, Self::If { number: other, folder: other_folder, met: other_met, not: other_not }) => {
+                number == other
+                    && is_same_folder(folder.as_ref(), other_folder.as_ref())
+                    && met.is_like(other_met)
+                    && not.is_like(other_not)
+            }
+            _ => false,
+        }
+    }
+
+    /// The ends that are left when this is known about some conditions.
+    fn under(&self, assumed: &[(usize, bool)]) -> Vec<&Found> {
+        match self {
+            Self::Found(found) => vec![found],
+            Self::If { number, met, not, .. } => match assumed.iter().find(|(known, _)| known == number) {
+                Some((_, true)) => met.under(assumed),
+                Some(_) => not.under(assumed),
+                None => [met.under(assumed), not.under(assumed)].concat(),
+            },
+        }
+    }
+
+    /// How many changes come first at all ends of the way. They stand in front of its conditions.
+    fn shared(&self, plan: &Plan) -> usize {
+        let leaves = self.leaves();
+        let is_same = |&(at, (number, asks)): &(usize, &(usize, Option<usize>))| {
+            let change = &plan.changes[*number];
+            let is_first = asks.is_none() && !change.is_late && change.lines.iter().all(is_shared);
+            is_first && leaves.iter().all(|found| found.changes.get(at) == Some(&(*number, None)))
+        };
+        leaves[0].changes.iter().enumerate().take_while(is_same).count()
+    }
+
+    /// Whether the lines of this way may also count for another one that lies inside of it, and before the lines of that one.
+    fn agrees(&self, inner: &Self, plan: &Plan) -> bool {
+        self.is_like(inner) || self.is_fine_for(inner, plan, self.shared(plan), &mut Vec::new())
+    }
+
+    fn is_fine_for(&self, inner: &Self, plan: &Plan, shared: usize, assumed: &mut Vec<(usize, bool)>) -> bool {
+        let found = match self {
+            Self::If { number, met, not, .. } => {
+                return [(met, true), (not, false)].into_iter().all(|(side, is_met)| {
+                    assumed.push((*number, is_met));
+                    let is_fine = side.is_fine_for(inner, plan, shared, assumed);
+                    assumed.pop();
+                    is_fine
+                });
+            }
+            Self::Found(found) => found,
+        };
+        let is_early = if assumed.is_empty() { is_moved(&plan.changes, found) } else { plan.is_early(found) };
+        if is_early {
+            return inner.under(assumed).iter().all(|inner| inner.is_like(found));
+        }
+        // Files and applications are only for the block itself, and what changes in a condition is for the blocks inside as well.
+        !(self.has_ifs() || !assumed.is_empty()) || found.changes.len() == shared
+    }
+
+    /// Whether some of its lines stand in a condition.
+    fn has_ifs(&self) -> bool {
+        match self {
+            Self::Found(found) => found.changes.iter().any(|(_, asks)| asks.is_some()),
+            Self::If { .. } => true,
+        }
     }
 }
 
 impl Parts {
     /// `closed` is the answer for a script that would go out as a text.
-    fn new(routes: &[Route], answers: &[Answer], closed: Option<usize>) -> Self {
-        let mut parts = Self { paths: vec![("/".to_owned(), false)], ends: Vec::new(), found: Vec::new() };
+    fn new(routes: &[Route], plan: &Plan, closed: Option<usize>) -> Self {
+        let mut parts = Self { paths: vec![("/".to_owned(), false)], ends: Vec::new(), found: Vec::new(), has_too_many: false };
         parts.collect(routes);
         if closed.is_some() && !parts.ends.iter().any(|end| end.eq_ignore_ascii_case(".php")) {
             parts.ends.push(".php".to_owned());
@@ -177,17 +338,10 @@ impl Parts {
         for (path, is_exact) in &parts.paths {
             let ends = std::iter::once("").chain(parts.ends.iter().map(|end| &**end));
             let found = ends.map(|end| {
-                let mut found = Found::default();
-                find(routes, Part { path, is_exact: *is_exact, end }, &mut found);
-                match found.answer.map(|number| &answers[number]) {
-                    Some(Answer::Files { .. }) if closed.is_some() && finishes(if *is_exact { path.as_str() } else { end }, ".php") => {
-                        (found.answer, found.root) = (closed, None);
-                    }
-                    Some(Answer::Files { root: Some(own), .. }) => found.root = Some(own.clone()),
-                    Some(Answer::Files { .. } | Answer::Php(_)) => {}
-                    _ => found.root = None,
-                }
-                found
+                let (closed, mut forks) = (closed.filter(|_| finishes(if *is_exact { path } else { end }, ".php")), 0);
+                let way = Way::new(routes, Part { path, is_exact: *is_exact, end }, plan, closed, &mut Vec::new(), &mut forks);
+                parts.has_too_many |= forks > MOST_FORKS;
+                way
             });
             parts.found.push(found.collect());
         }
@@ -196,7 +350,7 @@ impl Parts {
 
     fn collect(&mut self, routes: &[Route]) {
         for route in routes {
-            for fit in &route.fits {
+            for fit in route.fits.iter().chain(&route.never) {
                 let path = match fit {
                     Fit::End(end) => {
                         if !self.ends.iter().any(|known| known.eq_ignore_ascii_case(end)) {
@@ -220,17 +374,33 @@ impl Parts {
         }
     }
 
+    fn leaves(&self) -> impl Iterator<Item = &Found> {
+        self.found.iter().flatten().flat_map(Way::leaves)
+    }
+
     /// Whether a path lies below another one.
     fn holds(&self, around: usize, path: usize) -> bool {
         let ((start, is_exact), (path, is_one)) = (&self.paths[around], &self.paths[path]);
         !is_exact && begins(path, start) && (*is_one || path.len() > start.len())
     }
 
+    /// The longest path around another one, or the site itself.
+    fn around(&self, path: usize) -> usize {
+        let around = (0..self.paths.len()).filter(|&around| self.holds(around, path)).max_by_key(|&around| self.paths[around].0.len());
+        around.unwrap_or(0)
+    }
+
     /// Whether a path gets something else than the longest one around it.
     fn is_new(&self, path: usize) -> bool {
-        let around = (0..self.paths.len()).filter(|&around| self.holds(around, path)).max_by_key(|&around| self.paths[around].0.len());
-        let around = &self.found[around.unwrap_or(0)];
+        let around = &self.found[self.around(path)];
         !self.found[path].iter().zip(around).all(|(found, around)| found.is_like(around))
+    }
+
+    /// Whether a path keeps out visitors whom the paths around it let in.
+    fn is_closed(&self, path: usize, plan: &Plan) -> bool {
+        let (own, around) = (self.found[path][0].leaves(), self.found[self.around(path)][0].leaves());
+        let is_own = |found: &&Found| found.cut == 0 && !around.iter().any(|around| around.answer == found.answer);
+        own.iter().all(|found| plan.refuses(found)) || own.iter().any(|found| plan.refuses(found) && is_own(found))
     }
 
     /// The ends that get something else than the rest of a path.
@@ -252,13 +422,22 @@ fn finishes(path: &str, end: &str) -> bool {
     path.len().checked_sub(end.len()).is_some_and(|from| path.as_bytes()[from..].eq_ignore_ascii_case(end.as_bytes()))
 }
 
-/// Goes through the lines as Caddy does it. Of "root" and "handle" only the first one that fits counts.
-fn find<'p>(routes: &'p [Route], mut part: Part<'p>, found: &mut Found) {
+/// Goes through the lines as Caddy does it. Of "root" and "handle" only the first one that fits counts. `assumed` says which conditions
+/// are met. The number of another one comes back if somebody has to know it.
+fn find<'p>(routes: &'p [Route], mut part: Part<'p>, assumed: &[(usize, bool)], found: &mut Found) -> Result<(), usize> {
     let mut had = HashSet::new();
     for route in routes {
         let is_fit = route.fits.is_empty() || route.fits.iter().any(|fit| part.fits(fit));
-        if !is_fit || (found.is_php && route.name != "file_server") {
+        if !is_fit || route.never.iter().any(|fit| part.fits(fit)) || (found.is_php && route.name != "file_server") {
             continue;
+        }
+        let is_met = |number| assumed.iter().find(|(known, _)| *known == number).map(|(_, is_met)| *is_met);
+        let open = route.asks.filter(|&number| is_met(number) != Some(true));
+        match open {
+            Some(number) if is_met(number).is_some() => continue,
+            // The answer is the same with this change and without it.
+            Some(number) if !matches!(route.does, Does::Change(_)) => return Err(number),
+            _ => {}
         }
         if matches!(route.name, "root" | "handle" | "rewrite") && !had.insert(route.name) {
             continue;
@@ -270,32 +449,44 @@ fn find<'p>(routes: &'p [Route], mut part: Part<'p>, found: &mut Found) {
                 found.answer = Some(*number);
                 found.is_php = route.name == "php_fastcgi";
             }
-            Does::Change(number) => found.changes.push(*number),
+            Does::Change(number) => found.changes.push((*number, open)),
             Does::Path(number, to) => {
                 // A path that stays what it is needs no line, and would come here again and again.
                 if !part.is_exact || part.path != to {
-                    found.changes.push(*number);
+                    found.changes.push((*number, None));
                 }
                 part = Part { path: to, is_exact: true, end: "" };
             }
             Does::Block(inner, cut) => {
                 found.cut = cut.len();
-                find(inner, part, found);
+                find(inner, part, assumed, found)?;
                 if found.answer.is_none() && !cut.is_empty() {
                     found.open = Some(route.at);
-                    return;
+                    return Ok(());
                 }
             }
         }
         if found.answer.is_some() && !(found.is_php && found.files.is_none()) {
-            return;
+            return Ok(());
         }
     }
+    Ok(())
 }
 
 /// Whether the path changes on the way to the answer.
 fn is_moved(changes: &[Change], found: &Found) -> bool {
-    found.changes.iter().any(|&number| changes[number].lines.iter().any(|line| line.name() == "rewrite"))
+    found.changes.iter().any(|&(number, _)| changes[number].lines.iter().any(|line| line.name() == "rewrite"))
+}
+
+/// Whether two lines are about the same header.
+fn is_same_field(one: &Line, other: &Line) -> bool {
+    let field = |line: &Line| line.words.get(1).map(|word| word.text.trim_start_matches(['-', '+']).to_lowercase());
+    one.name() == other.name() && field(one) == field(other)
+}
+
+/// Lines that may stand around a condition and around blocks, because these can take them back.
+fn is_shared(line: &Line) -> bool {
+    matches!(line.name(), "header" | "log")
 }
 
 /// The part of a folder that a block stands for.
@@ -333,7 +524,7 @@ fn is_before(one: &Route, other: &Route) -> bool {
     match (&*one.written, &*other.written) {
         ([one], [other]) if one.trim_end_matches('*') == other.trim_end_matches('*') => one.len() < other.len(),
         ([one], [other]) => one.len() > other.len(),
-        (one, other) => !one.is_empty() && other.is_empty(),
+        _ => !one.is_for_all && other.is_for_all,
     }
 }
 
@@ -350,33 +541,41 @@ fn sort(routes: &mut [Route]) {
     }
 }
 
+/// Whether a line, or one in its block, has this matcher.
+fn is_user(line: &Line, matcher: &str) -> bool {
+    line.words.get(1).is_some_and(|word| word.text == matcher) || line.block.iter().flatten().any(|line| is_user(line, matcher))
+}
+
 impl Sites<'_> {
     /// What visitors get.
     pub(super) fn answers(&mut self, site: &Line, lines: &[Line], out: &mut Vec<Line>) {
         let before = self.said.problems.len();
-        let (mut answers, mut changes) = (Vec::new(), Vec::new());
-        let mut routes = self.routes(lines, &Named::new(), None, &mut answers, &mut changes);
+        let mut plan = Plan::default();
+        let mut routes = self.routes(lines, &Named::new(), None, &mut plan);
         sort(&mut routes);
-        let has_php = answers.iter().any(|answer| matches!(answer, Answer::Php(_)));
-        let closed = has_php.then_some(answers.len());
-        answers.extend(closed.map(|_| Answer::Respond(Line::new(site.at(), ["respond", "404"]))));
-        let mut parts = Parts::new(&routes, &answers, closed);
-        let found = || parts.found.iter().flatten();
-        for (number, answer) in answers.iter().enumerate() {
-            if Some(number) != closed && !found().any(|found| [found.answer, found.files].contains(&Some(number))) {
+        let has_php = plan.answers.iter().any(|answer| matches!(answer, Answer::Php(_)));
+        let closed = has_php.then_some(plan.answers.len());
+        plan.answers.extend(closed.map(|_| Answer::Respond(Line::new(site.at(), ["respond", "404"]))));
+        let mut parts = Parts::new(&routes, &plan, closed);
+        if parts.has_too_many {
+            let text = format!("this site has more than {MOST_FORKS} conditions on the ways to one address");
+            self.wrong(site.at(), text, "Split the site into several, or give more of its lines a path instead of a condition");
+            return;
+        }
+        for (number, answer) in plan.answers.iter().enumerate() {
+            if Some(number) != closed && !parts.leaves().any(|found| [found.answer, found.files].contains(&Some(number))) {
                 let text = "nobody gets to this line, because the lines before it answer every request";
                 self.said.notes.push(Problem::note(answer.at(), text));
             }
         }
-        self.check_paths(&routes, &parts, &answers, &changes, closed);
-        if let Some(at) = found().find_map(|found| found.open) {
+        self.check_paths(&routes, &parts, &plan, closed);
+        if let Some(at) = parts.leaves().find_map(|found| found.open) {
             let fix =
                 "Write a line that answers into the block, such as respond 404. jetgate does not go on behind it with the shorter path";
             self.wrong(at, "the lines in this \"handle_path\" do not answer every request", fix);
         }
-        let is_bare = |answer: &&Answer| matches!(answer, Answer::Files { .. } | Answer::Php(_));
-        let bare = found().filter(|found| found.root.is_none()).filter_map(|found| Some(&answers[found.answer?])).find(is_bare);
-        if let Some(files) = bare
+        let bare = parts.leaves().filter(|found| found.root.is_none() && plan.is_files(found)).find_map(|found| found.answer);
+        if let Some(files) = bare.map(|number| &plan.answers[number])
             && self.said.problems.len() == before
         {
             let text = match files {
@@ -385,51 +584,67 @@ impl Sites<'_> {
             };
             self.wrong(files.at(), text, "Write root * /var/www in the line above");
         }
-        let empty: Vec<_> = parts.found.iter_mut().flatten().filter(|found| found.answer.is_none()).collect();
-        if !empty.is_empty() && self.said.problems.len() == before {
+        if parts.leaves().any(|found| found.answer.is_none()) && self.said.problems.len() == before {
             self.note(
                 site.at(),
-                match answers.len() {
+                match plan.answers.len() {
                     0 => "this site has no line that answers, so everybody gets an empty page, as from Caddy",
                     _ => "no line of this site answers for the other paths, so visitors get an empty page there, as from Caddy",
                 },
             );
-            empty.into_iter().for_each(|found| found.answer = Some(answers.len()));
-            answers.push(Answer::Respond(Line::new(site.at(), ["respond", "200"])));
+            let number = plan.answers.len();
+            parts.found.iter_mut().flatten().for_each(|way| way.each(&mut |found| _ = found.answer.get_or_insert(number)));
+            plan.answers.push(Answer::Respond(Line::new(site.at(), ["respond", "200"])));
         }
 
-        let from = |found: &Found| found.answer.map_or(site.at(), |number| answers[number].at());
-        let refuses = |path: &usize| parts.found[*path][0].answer.is_some_and(|number| answers[number].refuses());
+        let from = |way: &Way| way.leaves()[0].answer.map_or(site.at(), |number| plan.answers[number].at());
         // Our paths are only for the letters that stand there. What keeps visitors out becomes a pattern for all of them.
-        let (mut closed, open): (Vec<_>, Vec<_>) = (1..parts.paths.len()).filter(|&path| parts.is_new(path)).partition(refuses);
+        let is_closed = |path: &usize| parts.is_closed(*path, &plan);
+        let (mut closed, open): (Vec<_>, Vec<_>) = (1..parts.paths.len()).filter(|&path| parts.is_new(path)).partition(is_closed);
         closed.sort_by_key(|&path| Reverse((parts.paths[path].0.len(), parts.paths[path].1)));
         if let Some(&path) = open.iter().find(|&&path| parts.paths[path].0.contains(char::is_alphabetic)) {
             let text = format!("Caddy takes {} in large and small letters, and jetgate only as it is written here", parts.paths[path].0);
             self.said.notes.push(Problem::note(from(&parts.found[path][0]), text));
         }
-        let mut blocks = Vec::new();
-        for path in std::iter::once(0).chain(open) {
+        let mut blocks: Vec<(usize, Line)> = Vec::new();
+        let mut order = open.clone();
+        order.sort_by_key(|&path| (parts.paths[path].0.len(), parts.paths[path].1));
+        for path in std::iter::once(0).chain(order) {
             let (text, is_exact) = &parts.paths[path];
+            let way = &parts.found[path][0];
+            let inside: Vec<_> = closed.iter().copied().filter(|&inner| parts.holds(path, inner)).collect();
+            let ends = parts.own_ends(path);
             // Our folder ends with a slash, so in a block for `/img*` it does not fit. A pattern gets the whole path.
-            let here = &parts.found[path][0];
-            let is_files = here.answer.is_some_and(|number| matches!(answers[number], Answer::Files { .. } | Answer::Php(_)));
-            let is_loose = is_files && !is_exact && !text.ends_with('/') && !is_moved(&changes, here);
+            let has_files = way.leaves().iter().any(|found| plan.is_files(found) && !is_moved(&plan.changes, found));
+            // What a condition or a "rewrite" says also counts for the blocks inside, and before theirs. So it may need a pattern of its own.
+            let is_target = |other: usize| {
+                let is_there = |line: &Line| line.name() == "rewrite" && line.words[2].text == parts.paths[other].0;
+                matches!(way, Way::Found(found) if found.changes.iter().any(|(number, _)| plan.changes[*number].lines.iter().any(is_there)))
+            };
+            let below = (1..parts.paths.len()).filter(|&other| parts.holds(path, other) && !is_target(other));
+            let mut others = below.flat_map(|other| &parts.found[other]).chain(ends.iter().map(|end| &parts.found[path][end + 1]));
+            let is_apart = !others.all(|other| way.agrees(other, &plan));
+            let is_loose = has_files && !is_exact && !text.ends_with('/') || path > 0 && is_apart;
+            let is_rest = path == 0 && is_apart && way.has_ifs();
+            // The lines of a block also hold in those for longer paths.
+            let wider = blocks.iter().filter(|(other, _)| parts.holds(*other, path)).flat_map(|(_, block)| block.block.iter().flatten());
+            let around: Vec<_> = out.iter().chain(wider).cloned().collect();
             let own = (path > 0).then_some((text, *is_exact));
-            let mut block = if is_loose { Vec::new() } else { self.lines(&answers, &changes, &parts.found[path][0], own) };
-            if path > 0 {
-                begin_anew(out.iter(), &mut block);
-                usual_try(out.iter(), &mut block);
+            let mut block =
+                if is_loose && !is_rest { Vec::new() } else { self.part(&plan, way, own, if path > 0 { &around[..] } else { &[] }) };
+            let mut rest = Vec::new();
+            if is_rest {
+                rest = block.split_off(block.iter().position(|line| !is_shared(line)).unwrap_or(block.len()));
             }
-            let mut add = |words: &[&str], found: &Found| {
-                let mut inner = self.lines(&answers, &changes, found, None);
+            let mut add = |words: &[&str], way: &Way| {
+                let around: Vec<_> = around.iter().chain(&block).cloned().collect();
+                let inner = self.part(&plan, way, None, &around);
                 if !inner.is_empty() {
-                    begin_anew(out.iter().chain(&block), &mut inner);
-                    usual_try(out.iter().chain(&block), &mut inner);
-                    block.push(Line::new(from(found), words.iter().copied()).with_block(inner));
+                    block.push(Line::new(from(way), words.iter().copied()).with_block(inner));
                 }
             };
             // The first pattern that fits wins, so the narrow ones come first.
-            for &inner in closed.iter().filter(|&&inner| parts.holds(path, inner)) {
+            for inner in inside {
                 let (start, is_exact) = &parts.paths[inner];
                 let start = format!("^{}", escape(start));
                 for end in parts.own_ends(inner) {
@@ -437,29 +652,32 @@ impl Sites<'_> {
                 }
                 add(&["~*", &format!("{start}{}", if *is_exact { "$" } else { "" })], &parts.found[inner][0]);
             }
-            for end in parts.own_ends(path) {
+            for end in ends {
                 add(&[&format!("*{}", parts.ends[end])], &parts.found[path][end + 1]);
             }
-            if is_loose {
-                add(&["~", "^/"], &parts.found[path][0]);
+            if is_rest {
+                block.push(Line::new(from(way), ["~", "^/"]).with_block(rest));
+            } else if is_loose {
+                add(&["~", "^/"], way);
             }
             if path == 0 {
                 out.append(&mut block);
             } else if !block.is_empty() {
                 let head = format!("{text}{}", if *is_exact { "" } else { "*" });
-                blocks.push(Line::new(from(&parts.found[path][0]), [head]).with_block(block));
+                blocks.push((path, Line::new(from(&parts.found[path][0]), [head]).with_block(block)));
             }
         }
-        out.append(&mut blocks);
+        blocks.sort_by_key(|(path, _)| open.iter().position(|other| other == path));
+        out.extend(blocks.into_iter().map(|(_, block)| block));
     }
 
     /// What is not the same as in Caddy where paths change and scripts run.
-    fn check_paths(&mut self, routes: &[Route], parts: &Parts, answers: &[Answer], changes: &[Change], closed: Option<usize>) {
-        let found = || parts.found.iter().flatten();
+    fn check_paths(&mut self, routes: &[Route], parts: &Parts, plan: &Plan, closed: Option<usize>) {
+        let (found, Plan { answers, changes, .. }) = (|| parts.leaves(), plan);
         let is_app = |found: &&Found| found.answer.is_some_and(|number| matches!(answers[number], Answer::App(_)));
         let mut told = HashSet::new();
-        for line in found().filter(is_app).flat_map(|found| &found.changes).filter(|&change| told.insert(change)) {
-            let Some(line) = changes[*line].lines.first().filter(|line| line.name() == "try") else { continue };
+        for &(line, _) in found().filter(is_app).flat_map(|found| &found.changes).filter(|&&(change, _)| told.insert(change)) {
+            let Some(line) = changes[line].lines.first().filter(|line| line.name() == "try") else { continue };
             let text = "\"try_files\" looks for files here, and an application answers these paths";
             let fix = "Give each a block of its own: handle /api/* { reverse_proxy app:3000 } and handle { file_server }, with this line in the second";
             self.wrong(line.at(), text, fix);
@@ -467,11 +685,14 @@ impl Sites<'_> {
         for route in routes {
             let Does::Path(number, to) = &route.does else { continue };
             let Some(new) = parts.paths.iter().position(|(path, is_exact)| *is_exact && path == to) else { continue };
-            let (new, is_for_all) = (&parts.found[new][0], parts.found[0][0].changes.contains(number));
+            let (new, site) = (&parts.found[new][0], &parts.found[0][0]);
+            let has = |found: &Found| found.changes.iter().any(|(change, _)| change == number);
+            // A line in the site itself comes before all of its blocks.
+            let is_for_all = !site.has_ifs() && site.leaves().into_iter().any(has);
             let is_same = |found: &Found| {
                 let mut old = found.clone();
-                old.changes.retain(|change| change != number);
-                old.is_like(new) || !(is_for_all || found.changes.contains(number))
+                old.changes.retain(|(change, _)| change != number);
+                new.leaves().into_iter().any(|new| old.is_like(new)) || !(is_for_all || has(found))
             };
             if !found().all(is_same) {
                 let text = format!("jetgate changes the path first, and then only the lines for {to} count");
@@ -479,20 +700,23 @@ impl Sites<'_> {
             }
         }
         for (path, (text, is_exact)) in parts.paths.iter().enumerate().skip(1) {
-            let here = &parts.found[path][0];
+            let is_php = |found: &&Found| found.answer.is_some_and(|number| matches!(answers[number], Answer::Php(_)));
+            let Some(here) = parts.found[path][0].leaves().into_iter().find(is_php) else { continue };
             let Some(Answer::Php(php)) = here.answer.map(|number| &answers[number]) else { continue };
             if *is_exact || here.cut > 0 || !parts.is_new(path) || is_moved(changes, here) {
                 continue;
             }
-            let mut front = Found::default();
-            find(routes, Part { path: SCRIPT, is_exact: true, end: "" }, &mut front);
+            let front = Way::new(routes, Part { path: SCRIPT, is_exact: true, end: "" }, plan, None, &mut Vec::new(), &mut 0);
             // The script for all that is not there has the lines of its own path.
-            (front.cut, front.changes) = (here.cut, here.changes.clone());
+            let is_here = |front: &Found| {
+                let changes = here.changes.clone();
+                Found { cut: here.cut, changes, folder: here.folder.clone(), ..front.clone() }.is_like(here)
+            };
             if !text.ends_with('/') {
                 let text = text.as_str();
                 let what = format!("jetgate runs PHP below a folder, and {text}* also takes paths such as {text}s");
                 self.wrong(php.line.at(), what, format!("Write {text}/* here, and redir {text} {text}/ for the folder itself"));
-            } else if !front.is_like(here) {
+            } else if !front.leaves().into_iter().any(is_here) {
                 let what = format!("\"php_fastcgi\" gives what is not there to {SCRIPT}, and that path is not below {text}");
                 let fix = "Write php_fastcgi without a path, give PHP a site of its own, or a folder of its own with handle_path";
                 self.wrong(php.line.at(), what, fix);
@@ -510,20 +734,115 @@ impl Sites<'_> {
         }
     }
 
-    /// The lines for an answer, and before them those that change something on the way to it.
-    fn lines(&mut self, answers: &[Answer], changes: &[Change], found: &Found, block: Option<(&String, bool)>) -> Vec<Line> {
-        let mut before = fields::lines(changes, &found.changes);
-        // The block of the new path has all the other lines.
-        if is_moved(changes, found) {
-            before.retain(|line| line.name() == "rewrite");
-            return before;
+    /// The lines for a part of a site, without those that hold there already.
+    fn part(&mut self, plan: &Plan, way: &Way, block: Option<(&String, bool)>, around: &[Line]) -> Vec<Line> {
+        self.check_groups(plan, way, None);
+        let mut all: Vec<_> = way.leaves().into_iter().map(|found| self.lines(plan, found, block)).collect();
+        let texts = |line: &Line| line.words.iter().map(|word| word.text.clone()).collect::<Vec<_>>();
+        // What all of them begin with stands before the conditions.
+        let mut out = if all.len() == 1 {
+            all.remove(0)
+        } else {
+            let is_same =
+                |(at, line): &(usize, &Line)| all.iter().all(|other| other.get(*at).is_some_and(|other| texts(other) == texts(line)));
+            let first = all[0].iter().enumerate().take_while(|(_, line)| is_shared(line));
+            first.take_while(is_same).map(|(_, line)| line.clone()).collect()
+        };
+        begin_anew(around.iter(), &mut out);
+        usual_try(around.iter(), &mut out);
+        for lines in &mut all {
+            begin_anew(around.iter().chain(&out), lines);
+            usual_try(around.iter().chain(&out), lines);
         }
-        let mut lines = self.own_lines(answers, found, block);
-        if !lines.is_empty() {
-            // The first "try" finds something, and Caddy stays with that in the next one.
-            let mut is_first = lines.iter().any(|line| line.name() == "files");
-            lines.splice(0..0, before);
-            lines.retain(|line| line.name() != "try" || std::mem::take(&mut is_first));
+        if !all.is_empty() {
+            out.extend(self.ifs(plan, way, &mut all.into_iter(), "if"));
+        }
+        out
+    }
+
+    /// One condition behind the other, with the lines of its answer in each.
+    fn ifs(&mut self, plan: &Plan, way: &Way, lines: &mut std::vec::IntoIter<Vec<Line>>, first: &str) -> Vec<Line> {
+        let Way::If { number, folder, met, not } = way else { return lines.next().unwrap_or_default() };
+        let words = self.condition(plan, *number, folder.as_ref(), first);
+        let other = vec![word(&words[0], "else")];
+        let mut out = vec![Line { words, block: Some(self.ifs(plan, met, lines, "if")), ..Line::default() }];
+        let rest = self.ifs(plan, not, lines, "else if");
+        match **not {
+            Way::If { .. } => out.extend(rest),
+            Way::Found(_) => out.push(Line { words: other, block: Some(rest), ..Line::default() }),
+        }
+        out
+    }
+
+    fn condition(&mut self, plan: &Plan, number: usize, folder: Option<&Word>, first: &str) -> Vec<Word> {
+        let condition = &plan.conditions[number];
+        let at = condition.from.at;
+        if folder.is_none() && condition.needs_folder() && !self.said.problems.iter().any(|problem| problem.at == at) {
+            self.wrong(at, "this matcher looks for files, and no line says in which folder", "Write root * /var/www in the line above");
+        }
+        condition.words(first, folder.map_or("", |folder| &folder.text))
+    }
+
+    /// `{1}` is what the last pattern has found, so no other one may come between it and a line that needs it.
+    fn check_groups(&mut self, plan: &Plan, way: &Way, last: Option<usize>) {
+        let is_pattern = |number: usize| plan.conditions[number].has_pattern();
+        let found = match way {
+            Way::If { number, met, not, .. } => {
+                self.check_groups(plan, met, if is_pattern(*number) { Some(*number) } else { last });
+                return self.check_groups(plan, not, last.filter(|_| !is_pattern(*number)));
+            }
+            Way::Found(found) => found,
+        };
+        let is_last = !found.changes.iter().any(|(_, asks)| asks.is_some_and(is_pattern));
+        let answer = found.answer.map(|number| (plan.answers[number].at(), last.filter(|_| is_last)));
+        let changes = found.changes.iter().flat_map(|&(number, asks)| {
+            let last = asks.filter(|&number| is_pattern(number)).or(last.filter(|_| is_last));
+            plan.changes[number].lines.iter().map(move |line| (line.at(), last))
+        });
+        for (at, last) in answer.into_iter().chain(changes) {
+            let is_other = plan.groups.iter().any(|(line, number)| *line == at && Some(*number) != last);
+            if is_other && !self.said.problems.iter().any(|problem| problem.at == at) {
+                let text = "another matcher comes between this line and the pattern that finds its values";
+                self.wrong(at, text, "Write the pattern into the last matcher before this line, or into a \"handle\" of its own");
+            }
+        }
+    }
+
+    /// The lines for an answer, and before them those that change something on the way to it.
+    fn lines(&mut self, plan: &Plan, found: &Found, block: Option<(&String, bool)>) -> Vec<Line> {
+        let before = fields::lines(&plan.changes, &found.changes);
+        // The block of the new path has all the other lines.
+        if is_moved(&plan.changes, found) {
+            return before.into_iter().map(|(line, _)| line).filter(|line| line.name() == "rewrite").collect();
+        }
+        let mut lines = self.own_lines(&plan.answers, found, block);
+        if lines.is_empty() {
+            return lines;
+        }
+        let mut ifs: Vec<(usize, Vec<Line>)> = Vec::new();
+        for (at, (line, asks)) in before.iter().enumerate() {
+            let Some(number) = *asks else { continue };
+            // Our conditions come last, so they bring along what Caddy adds to the same header later. What it writes anew counts alone.
+            let later = before[at + 1..].iter().filter(|(_, asks)| asks.is_none()).map(|(line, _)| line).chain(&lines);
+            let later: Vec<_> = later.filter(|later| is_same_field(line, later)).cloned().collect();
+            if later.iter().any(|later| !later.words[1].text.starts_with('+')) {
+                continue;
+            }
+            let own = std::iter::once(line.clone()).chain(later);
+            match ifs.last_mut() {
+                Some((known, lines)) if *known == number => lines.extend(own),
+                _ => ifs.push((number, own.collect())),
+            }
+        }
+        // The first "try" finds something, and Caddy stays with that in the next one.
+        let mut is_first = lines.iter().any(|line| line.name() == "files");
+        lines.splice(0..0, before.into_iter().filter(|(_, asks)| asks.is_none()).map(|(line, _)| line));
+        lines.retain(|line| line.name() != "try" || std::mem::take(&mut is_first));
+        // Inside of a condition nothing comes after these two.
+        let end = lines.iter().position(|line| matches!(line.name(), "respond" | "redirect")).unwrap_or(lines.len());
+        for (at, (number, block)) in ifs.into_iter().enumerate() {
+            let words = self.condition(plan, number, found.folder.as_ref(), "if");
+            lines.insert(end + at, Line { words, block: Some(block), ..Line::default() });
         }
         lines
     }
@@ -558,16 +877,10 @@ impl Sites<'_> {
     }
 
     /// The lines of a site, or of a block inside it. Those in a block do not see `cut` at the start of the path.
-    fn routes(
-        &mut self,
-        lines: &[Line],
-        named: &Named,
-        cut: Option<&str>,
-        answers: &mut Vec<Answer>,
-        changes: &mut Vec<Change>,
-    ) -> Vec<Route> {
+    fn routes(&mut self, lines: &[Line], named: &Named, cut: Option<&str>, plan: &mut Plan) -> Vec<Route> {
         let mut named = named.clone();
-        for line in lines.iter().filter(|line| line.name().starts_with('@')) {
+        // One that nobody uses changes nothing.
+        for line in lines.iter().filter(|line| line.name().starts_with('@') && lines.iter().any(|user| is_user(user, line.name()))) {
             named.insert(line.name().to_owned(), self.matcher(line));
         }
         let mut routes = Vec::new();
@@ -582,12 +895,32 @@ impl Sites<'_> {
                 self.unknown(line, cut.is_some());
                 continue;
             };
+            // What a pattern finds has another name here.
+            let (mut places, mut own) = (Vec::new(), None);
+            if let Some(Some(matcher)) = line.words.get(1).and_then(|word| named.get(&word.text))
+                && !matcher.groups.is_empty()
+            {
+                own = Some(with_groups(line, &matcher.groups, &mut places));
+            }
+            let line = own.as_ref().unwrap_or(line);
             // The only word of "root" is the folder, although it begins with a slash, and "try_files" has no matcher.
             let is_folder = name == "try_files" || (matches!(name, "root" | "rewrite") && line.words.len() == 2);
-            let front = if is_folder { Some((Vec::new(), &line.words[1..])) } else { self.front(line, &named) };
-            let Some((fits, words)) = front else { continue };
+            let front = if is_folder { Some((None, &line.words[1..])) } else { self.front(line, &named) };
+            let Some((matcher, words)) = front else { continue };
+            let is_for_all = matcher.is_none();
+            let Matcher { from, fits, never, asks, .. } = matcher.unwrap_or_default();
+            if cut.is_some_and(|cut| !cut.is_empty()) && is_on_path(&asks) {
+                let text = "in \"handle_path\" Caddy leaves out the start of the path here, and jetgate asks for the whole path";
+                self.wrong(line.at(), text, "Take \"handle\" instead of \"handle_path\", or a matcher that does not ask for the path");
+                continue;
+            }
+            let asks = plan.number(from, asks);
+            if let Some(number) = asks {
+                plan.groups.extend(places.iter().map(|&at| (at, number)));
+            }
             let written = fits.iter().map(Fit::written).collect();
-            let mut fits: Vec<_> = fits.into_iter().flat_map(|fit| fit.whole(cut.unwrap_or_default())).collect();
+            let whole = |fits: Vec<Fit>| fits.into_iter().flat_map(|fit| fit.whole(cut.unwrap_or_default())).collect::<Vec<_>>();
+            let (mut fits, never) = (whole(fits), whole(never));
             let answer = match place {
                 "redir" | "abort" | "error" => self.away(line, words, cut).map(Answer::Respond),
                 "respond" => self.respond(line, words).map(Answer::Respond),
@@ -611,16 +944,16 @@ impl Sites<'_> {
             };
             let does = match (place, words) {
                 _ if answer.is_some() => {
-                    answers.extend(answer);
-                    Some(Does::Answer(answers.len() - 1))
+                    plan.answers.extend(answer);
+                    Some(Does::Answer(plan.answers.len() - 1))
                 }
                 _ if change.is_some() => {
-                    changes.extend(change);
-                    Some(Does::Change(changes.len() - 1))
+                    plan.changes.extend(change);
+                    Some(Does::Change(plan.changes.len() - 1))
                 }
                 ("rewrite", _) => self.rewrite(line, words, cut.is_some()).map(|(own, to)| {
-                    changes.push(Change { lines: vec![own], is_late: false });
-                    Does::Path(changes.len() - 1, to)
+                    plan.changes.push(Change { lines: vec![own], is_late: false });
+                    Does::Path(plan.changes.len() - 1, to)
                 }),
                 ("root", [folder]) => Some(Does::Root(self.path(folder))),
                 ("root", _) => {
@@ -632,24 +965,16 @@ impl Sites<'_> {
                     self.wrong(line.at(), format!("jetgate does not read \"{name}\" inside another block"), fix);
                     None
                 }
-                ("handle" | "route", _) => self.block(line, words, &mut fits, &named, answers, changes),
+                ("handle" | "route", _) => self.block(line, words, &mut fits, &named, plan),
                 _ => None,
             };
-            routes.extend(does.map(|does| Route { name: place, at: line.at(), written, fits, does }));
+            routes.extend(does.map(|does| Route { name: place, at: line.at(), written, is_for_all, fits, never, asks, does }));
         }
         routes
     }
 
     /// "handle", "handle_path" and "route" have lines of their own.
-    fn block(
-        &mut self,
-        line: &Line,
-        words: &[Word],
-        fits: &mut Vec<Fit>,
-        named: &Named,
-        answers: &mut Vec<Answer>,
-        changes: &mut Vec<Change>,
-    ) -> Option<Does> {
+    fn block(&mut self, line: &Line, words: &[Word], fits: &mut Vec<Fit>, named: &Named, plan: &mut Plan) -> Option<Does> {
         let (name, mut cut) = (line.name(), String::new());
         let has_path = line.words.get(1).is_some_and(|path| path.text.starts_with('/'));
         let (Some(block), true) = (&line.block, words.is_empty() && (has_path || name != "handle_path")) else {
@@ -682,63 +1007,30 @@ impl Sites<'_> {
                 }
             };
         }
-        let mut inner = self.routes(&block, named, Some(&cut), answers, changes);
+        let mut inner = self.routes(&block, named, Some(&cut), plan);
         if name != "route" {
             sort(&mut inner);
         }
         Some(Does::Block(inner, cut))
     }
 
-    /// The paths in front of a line, and the words behind them. Without paths the line is for everybody.
-    fn front<'b>(&mut self, line: &'b Line, named: &Named) -> Option<(Vec<Fit>, &'b [Word])> {
+    /// The matcher in front of the other words of a line, and these words. Without one the line is for everybody.
+    fn front<'b>(&mut self, line: &'b Line, named: &Named) -> Option<(Option<Matcher>, &'b [Word])> {
         let words = &line.words[1..];
         match words.split_first() {
-            Some((all, rest)) if all.text == "*" => Some((Vec::new(), rest)),
-            Some((path, rest)) if path.text.starts_with('/') => Some((vec![self.fit(path)?], rest)),
+            Some((all, rest)) if all.text == "*" => Some((None, rest)),
+            Some((path, rest)) if path.text.starts_with('/') => {
+                Some((Some(Matcher { fits: vec![self.fit(path)?], ..Matcher::default() }), rest))
+            }
             Some((name, rest)) if name.text.starts_with('@') => {
-                if let Some(fits) = named.get(&*name.text) {
-                    return Some((fits.clone()?, rest));
+                if let Some(matcher) = named.get(&*name.text) {
+                    return Some((Some(matcher.clone()?), rest));
                 }
                 self.wrong(name.at, format!("there is no matcher {}", name.text), format!("Write one: {} path /api/*", name.text));
                 None
             }
-            _ => Some((Vec::new(), words)),
+            _ => Some((None, words)),
         }
-    }
-
-    /// The paths of a matcher with a name. It may stand in one line, or have a block.
-    fn matcher(&mut self, line: &Line) -> Option<Vec<Fit>> {
-        let tests: Vec<_> = match &line.block {
-            Some(block) if line.words.len() == 1 => block.iter().map(|test| (&test.words[..], test.block.is_none())).collect(),
-            block => vec![(&line.words[1..], block.is_none())],
-        };
-        let is_path = |(words, is_line): &(&[Word], bool)| *is_line && words.len() > 1 && words[0].text == "path";
-        if tests.is_empty() || !tests.iter().all(is_path) {
-            let text = format!("jetgate reads matchers with \"path\" only, and {} has something else", line.name());
-            self.wrong(line.at(), text, "jetgate has a line for that: if {method} is POST { respond 405 }");
-            return None;
-        }
-        let fits: Vec<_> = tests.iter().flat_map(|(words, _)| &words[1..]).map(|path| self.fit(path)).collect();
-        fits.into_iter().collect()
-    }
-
-    /// Reads a path: `/foo` is one address, `/foo/*` all that begin like this, and `*.css` all that end like this.
-    fn fit(&mut self, word: &Word) -> Option<Fit> {
-        let text = &*word.text;
-        let is_odd = text.contains(['%', '?', '[', '\\', '{']) || text.contains("//");
-        let fit = match (text.strip_prefix('*'), text.strip_suffix('*')) {
-            _ if is_odd => None,
-            (Some(""), _) => Some(Fit::Start("/".to_owned())),
-            (Some(end), None) if !end.contains('*') => Some(Fit::End(end.to_owned())),
-            (None, Some(start)) if text.starts_with('/') && !start.contains('*') => Some(Fit::Start(start.to_owned())),
-            (None, None) if text.starts_with('/') && !text.contains('*') => Some(Fit::Exact(text.to_owned())),
-            _ => None,
-        };
-        if fit.is_none() {
-            let text = format!("jetgate does not read this form of a path of Caddy: {text}");
-            self.wrong(word.at, text, "Write one address, how it begins or how it ends: /foo, /foo/* or *.css");
-        }
-        fit
     }
 
     /// A line that does not say who answers.

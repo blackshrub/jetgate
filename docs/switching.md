@@ -144,6 +144,9 @@ jetgate check /etc/haproxy/haproxy.cfg
 jetgate check /etc/caddy/Caddyfile
 ```
 
+Matchers of a `Caddyfile` become blocks for paths and conditions. `@post method POST` with `respond @post 405`, for example, is
+`if {method} is POST { respond 405 }`.
+
 [Migrating from HAProxy](applications.md#migrating-from-haproxy) lists its directives beside those of jetgate.
 
 ## Convert the files
