@@ -100,6 +100,12 @@ For new measurements, save each run’s console output and its individual rounds
 for both `without` and `with`. The report takes the median of the individual rounds for throughput, latency and
 processor time, and reports peak memory. The 26 December archive contains only the summaries of each run.
 
+For a directory of field measurements, run `python3 bench/report.py --field results > field.md`. Keep the machine
+records, logs and numbered passes together under `results/`. Each table groups one workload by server core count,
+firewall mode and actual client load. For example, a request for 512 connections can yield 486 when 27 load threads
+each open 18. Servers without a measurement at that load are listed below the table. This command leaves the
+published tables and charts unchanged.
+
 - **Requests.** In the first column, every request has an address, a cookie, a browser and a referrer that did not occur before. In the
   other columns the same request is repeated, which favours servers that store something about it, as jetgate does. All requests are GET
   requests without a body. The size of every response is verified.
