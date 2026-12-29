@@ -1352,6 +1352,22 @@ fn with_picks(name: &str, lines: &str, servers: &str) -> Said {
 const TWO: &str = "server a 10.0.0.5:80\nserver b 10.0.0.6:80";
 
 #[test]
+fn enabling_a_server_keeps_its_zero_weight() {
+    for options in ["disabled weight 0", "weight 0 disabled"] {
+        let said = with_picks(
+            "enable-zero",
+            &format!("default-server {options}\nuse-server a if {{ path /a }}\nuse-server c if {{ path /c }}"),
+            "server a 10.0.0.5:80 enabled\nserver b 10.0.0.6:80 weight 2 enabled\nserver c 10.0.0.7:80",
+        );
+        assert!(said.problems.is_empty(), "{:?}", said.problems);
+        let flat = said.lines.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("group shop { 10.0.0.5:80 down 10.0.0.6:80 weight 2 10.0.0.7:80 down }"), "{flat}");
+        assert!(flat.contains("group shop-a { 10.0.0.5:80 10.0.0.6:80 weight 2 backup 10.0.0.7:80 down }"), "{flat}");
+        assert!(flat.contains("group shop-c { 10.0.0.7:80 down 10.0.0.5:80 down 10.0.0.6:80 weight 2 backup }"), "{flat}");
+    }
+}
+
+#[test]
 fn a_rule_for_a_server_leads_to_a_group_with_the_others_behind() {
     let of_a = "group shop-a { 10.0.0.5:80 10.0.0.6:80 backup }";
     let of_b = "group shop-b { 10.0.0.6:80 10.0.0.5:80 backup }";

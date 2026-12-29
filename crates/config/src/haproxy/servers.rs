@@ -246,13 +246,12 @@ impl<'a> Sites<'a> {
                 ("inter", Some(value)) => new.every = time(value),
                 ("fall", _) => new.fails = value,
                 ("rise", _) => new.passes = value,
-                ("weight", Some(value)) if value.text == "0" => new.off = new.off.or(Some(value)),
-                ("weight", _) => (new.weight, new.off) = (value, new.off.filter(|off| off.text != "0")),
+                ("weight", _) => new.weight = value,
                 ("maxconn", _) => new.limit = value.filter(|value| value.text != "0"),
                 ("backup", _) => new.backup = Some(option),
                 ("no-backup", _) => new.backup = None,
                 ("disabled", _) => new.off = Some(option),
-                ("enabled", _) => new.off = new.off.filter(|off| off.text == "0"),
+                ("enabled", _) => new.off = None,
                 ("ssl", _) => new.is_tls = true,
                 ("no-ssl", _) => new.is_tls = false,
                 ("verify", _) => new.verify = value,
@@ -293,6 +292,9 @@ impl<'a> Sites<'a> {
                 (name, _) => self.not_read(option.at, name, None),
             }
         }
+        // Only a zero weight can be overridden by "use-server", so "disabled" takes precedence.
+        let zero = new.weight.take_if(|weight| weight.text == "0");
+        new.off = new.off.or(zero);
         if let Some(option) = told_check.filter(|_| new.told.is_none()) {
             let text = "a check goes to a server in the same way as the requests, so both hear the PROXY protocol, or none of them";
             self.wrong(option.at, text, "Write send-proxy as well, or take this word out.");

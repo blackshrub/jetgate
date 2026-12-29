@@ -315,6 +315,38 @@ impl<'a> Level<'a> {
     fn has_above(&self, names: &[&str]) -> bool {
         self.all().skip(1).any(|level| !level.here(names).is_empty())
     }
+
+    /// An internal question has no body. A copy can use the same path and still carry one.
+    fn only_without_body(&self, reach: &Reach) -> bool {
+        let (Reach::Exact(path) | Reach::Start(path)) = reach else { return false };
+        if !self.lines.iter().any(|line| line.name() == "internal") {
+            return false;
+        }
+        // Start at this server, with the settings it inherits from http.
+        let Some(server) = self.all().find(|level| level.up.is_some_and(|up| up.up.is_none())) else { return false };
+        let mut used = false;
+        let mut safe = |level: &Level| {
+            used |= level.word("auth_request").is_some_and(|word| word.text == *path);
+            for target in level.list(&["mirror"]).iter().filter_map(|line| line.words.get(1)) {
+                let to = target.text.split('?').next().unwrap_or_default();
+                let here = to == path || matches!(reach, Reach::Start(_)) && to.starts_with(path);
+                if (here || to.contains('$')) && level.word("mirror_request_body").is_none_or(|word| word.text != "off") {
+                    return false;
+                }
+                used |= here;
+            }
+            true
+        };
+        fn visit(level: &Level, safe: &mut impl FnMut(&Level) -> bool) -> bool {
+            safe(level)
+                && level
+                    .lines
+                    .iter()
+                    .filter(|line| line.name() == "location")
+                    .all(|line| visit(&level.below(line.block.as_deref().unwrap_or_default()), safe))
+        }
+        visit(server, &mut safe) && used
+    }
 }
 
 /// What the variables of nginx are called here.
@@ -876,9 +908,6 @@ struct Translator<'a> {
     own: HashMap<String, String>,
     /// Which of `$request_port` and `$is_request_port` stand somewhere. Each becomes a table.
     ports: [bool; 2],
-    /// The paths behind `auth_request`, and the lines that leave the body out, with the path of their internal location.
-    asked: HashSet<String>,
-    without_body: Vec<(String, At)>,
     /// Those that a table makes. A `set` in a server may give them another value there.
     of_maps: HashSet<String>,
     /// Somebody takes pages out of a cache and has to know their keys.
@@ -1099,18 +1128,6 @@ impl<'a> Translator<'a> {
                     self.own.insert(name, format!("{start}.{}", path.join(".")));
                     None
                 }
-                "auth_request" => {
-                    self.asked.extend(line.words.get(1).map(|path| path.text.clone()));
-                    None
-                }
-                "location" => {
-                    let block = line.block.as_deref().unwrap_or_default();
-                    if let Some(path) = line.words.last().filter(|_| block.iter().any(|line| line.name() == "internal")) {
-                        let lines = block.iter().filter(|line| line.name().ends_with("_pass_request_body"));
-                        self.without_body.extend(lines.map(|line| (path.text.clone(), line.at())));
-                    }
-                    None
-                }
                 "set" | "auth_request_set" => line.words.get(1),
                 "map" | "geo" | "split_clients" if line.block.is_some() => line.words.last(),
                 "upstream" => {
@@ -1276,8 +1293,6 @@ impl<'a> Translator<'a> {
     fn other(&mut self, line: &Line) {
         let name = line.name();
         match fate(name) {
-            // A question about a visitor never has a body.
-            Fate::Missing(_) if self.without_body.iter().any(|(path, at)| *at == line.at() && self.asked.contains(path)) => {}
             // The line `app` says it.
             Fate::NotNeeded if name == "proxy_http_version" && line.words.get(1).is_some_and(asks_http2) => {}
             Fate::NotNeeded => {
@@ -2135,8 +2150,7 @@ impl Translator<'_> {
                         "ignore_headers" => out.push(make(line, "cache-ignore", line.words[1..].to_vec())),
                         // See `php`.
                         "cache_path" | "keep_conn" => {}
-                        // The question to `auth_request` never has the body with it.
-                        "pass_request_body" if first.text == "on" || matches!(reach, Reach::Exact(_)) => {}
+                        "pass_request_body" if first.text == "on" || first.text == "off" && level.only_without_body(reach) => {}
                         "pass_request_headers" if first.text == "on" => {}
                         "ssl_verify" | "ssl_trusted_certificate" | "ssl_name" | "ssl_crl" if once("app-certificate") => {
                             let file = level.word(&key("ssl_trusted_certificate"));
@@ -4474,6 +4488,28 @@ mod tests {
         assert_eq!(site("/auth", "internal;"), Vec::<String>::new());
         // Whoever else comes there may have a body.
         assert_eq!((site("/auth", "").len(), site("/other", "internal;").len()), (1, 1));
+    }
+
+    #[test]
+    fn leaving_out_the_body_depends_on_who_uses_this_location_in_this_site() {
+        let auth = "server { server_name a.test; location / { auth_request /auth; proxy_pass http://127.0.0.1:1; }
+            location /auth { internal; proxy_pass http://127.0.0.1:2; proxy_pass_request_body off; } }";
+        let copy = "server { server_name b.test; location / { mirror /auth; proxy_pass http://127.0.0.1:3; }
+            location /auth { internal; proxy_pass http://127.0.0.1:4; proxy_pass_request_body off; } }";
+        let refused = |text: &str| {
+            let problems = say(text).1;
+            assert!(problems.len() == 1 && problems[0].contains("proxy_pass_request_body"), "{text} {problems:?}");
+        };
+        for site in [copy.to_owned(), copy.replace("location /auth", "location = /auth")] {
+            refused(&format!("http {{ {auth} {site} }}"));
+            refused(&format!("http {{ {site} {auth} }}"));
+            refused(&site.replace("mirror /auth;", "auth_request /auth; mirror /auth;"));
+        }
+        refused(&auth.replace("location /auth { internal;", "location = /auth {"));
+        refused(&auth.replace("auth_request /auth;", "auth_request /auth; mirror /auth/log;"));
+        refused(&format!("http {{ mirror /auth; {auth} }}"));
+        good(&auth.replace("auth_request /auth;", "auth_request /auth; mirror /auth; mirror_request_body off;"));
+        good(&format!("http {{ auth_request /auth; {} }}", auth.replace("auth_request /auth;", "")));
     }
 
     #[test]
