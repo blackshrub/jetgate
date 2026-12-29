@@ -715,6 +715,26 @@ impl Group {
         Self { members, pick: group.pick.clone(), available: RefCell::default(), turn: Cell::new(0), queue, sticky }
     }
 
+    /// Workers take turns independently. Start them at different points in the same sequence so a short burst does not all go to
+    /// the first member. Only a new group needs this. On reload the members keep their credit.
+    pub fn start_at(&self, worker: usize) {
+        if worker == 0 || self.members.len() < 2 || self.pick != Pick::Turns {
+            return;
+        }
+        let mut all = self.available.borrow_mut();
+        all.clear();
+        for backup in [false, true] {
+            all.extend(self.members.iter().enumerate().filter(|(_, m)| m.is_backup == backup && m.is_wanted()).map(|(n, _)| n));
+            if all.len() > 1 {
+                let now = clock::now();
+                for _ in 0..worker {
+                    self.pick(&all, b"", now);
+                }
+            }
+            all.clear();
+        }
+    }
+
     pub fn members(&self) -> &[Rc<Member>] {
         &self.members
     }
@@ -1020,6 +1040,26 @@ mod tests {
         let mut got = vec![0; group.members.len()];
         (0..count).for_each(|_| got[group.choose(b"", &Tried::default(), None).unwrap().0] += 1);
         got
+    }
+
+    #[test]
+    fn a_burst_across_workers_follows_the_weights() {
+        for (name, weights, expected) in [("equal", [1, 1], [8, 8]), ("weighted", [30, 10], [12, 4])] {
+            let workers: Vec<_> = (0..16)
+                .map(|worker| {
+                    let group = group(name, Pick::Turns, &weights.map(|weight| (weight, 0)));
+                    group.start_at(worker);
+                    group
+                })
+                .collect();
+            for _ in 0..8 {
+                let mut got = [0; 2];
+                for group in &workers {
+                    got[group.choose(b"", &Tried::default(), None).unwrap().0] += 1;
+                }
+                assert_eq!(got, expected, "{name}");
+            }
+        }
     }
 
     #[test]

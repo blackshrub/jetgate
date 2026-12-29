@@ -95,7 +95,7 @@ thread_local! {
 
 /// Serves clients until something fails that cannot be mended. Calls `ready` when it has all it needs, and lets nobody in until it is told.
 pub fn run(number: usize, live: Arc<Live>, shared: &'static Shared, rights: Option<&Rights>, ready: impl FnOnce()) -> io::Result<()> {
-    let setup = Rc::new(Setup::new(live, None));
+    let setup = Rc::new(Setup::new(live, None, number));
     let (old, endpoints, visitors, handshakes) = Default::default();
     WORKER.set(Some(Worker { number, shared, setup, old, endpoints, visitors, handshakes }));
     runtime::run(told, || {
@@ -326,8 +326,8 @@ impl Shared {
 const PATIENCE: Duration = Duration::from_secs(10);
 
 fn change(live: Arc<Live>) {
-    let Some(old) = current() else { return };
-    let setup = Rc::new(Setup::new(live, Some(&old)));
+    let Some((old, number)) = with_worker(|worker| (worker.setup.clone(), worker.number)) else { return };
+    let setup = Rc::new(Setup::new(live, Some(&old), number));
     let is_less = old.live.doors.iter().flatten().count()
         > setup.live.doors.iter().zip(&old.live.doors).filter(|(new, old)| new.is_some() && old.is_some()).count();
     with_worker_mut(|worker| {
