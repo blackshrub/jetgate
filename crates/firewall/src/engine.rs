@@ -353,6 +353,26 @@ impl Default for Inspection {
     }
 }
 
+/// Writes an address as text. IPv4 comes with every request, so it goes without the machinery that formats everything.
+fn write_address(address: IpAddr, out: &mut Vec<u8>) {
+    let IpAddr::V4(address) = address else {
+        let _ = write!(out, "{address}");
+        return;
+    };
+    for (i, n) in address.octets().into_iter().enumerate() {
+        if i > 0 {
+            out.push(b'.');
+        }
+        if n >= 100 {
+            out.push(b'0' + n / 100);
+        }
+        if n >= 10 {
+            out.push(b'0' + n / 10 % 10);
+        }
+        out.push(b'0' + n % 10);
+    }
+}
+
 /// Spans cannot reach further. The request is refused when its texts take this much.
 const FULL: usize = if cfg!(test) { 1 << 20 } else { u32::MAX as usize };
 /// What an inspection may hold on to for the next request.
@@ -1128,10 +1148,13 @@ impl Inspection {
         use Var::*;
         (self.client, self.server) = (r.client, r.server);
         if p.used.meets(VarSet::of(&[RemoteAddr, RemoteHost])) {
-            let address = r.client.ip().to_string();
-            self.add(p, RemoteAddr, b"", address.as_bytes());
+            let mut address = std::mem::take(&mut self.buffer);
+            address.clear();
+            write_address(r.client.ip(), &mut address);
+            self.add(p, RemoteAddr, b"", &address);
             // A name would take a question to a DNS server.
-            self.add(p, RemoteHost, b"", address.as_bytes());
+            self.add(p, RemoteHost, b"", &address);
+            self.buffer = address;
         }
         let line = [r.method, b" ", r.target, b" ", r.protocol].concat();
         self.add(p, RequestLine, b"", &line);
@@ -1145,23 +1168,26 @@ impl Inspection {
             None => (uri, &uri[uri.len()..]),
         };
         // Decoded, as the backend will read it.
-        let mut decoded = Vec::new();
+        let mut decoded = std::mem::take(&mut self.buffer);
+        decoded.clear();
         percent_decode(path, &mut decoded);
         let path = &decoded[..];
         self.add(p, RequestFilename, b"", path);
         self.add(p, PathInfo, b"", path);
         let base = path.iter().rposition(|b| matches!(b, b'/' | b'\\')).map_or(0, |n| n + 1);
         self.add(p, RequestBasename, b"", &path[base..]);
+        self.buffer = decoded;
         self.add(p, QueryString, b"", query);
         self.read_arguments(p, query, Source::QUERY);
         let mut typed = false;
         for (name, value) in r.headers {
             let value = trim_blanks(value);
             self.add_pair(p, [RequestHeaders, RequestHeadersNames].map(Source::from), name, Some(value));
-            if name.eq_ignore_ascii_case(b"cookie") {
+            let is = |other: &[u8]| name.len() == other.len() && name.eq_ignore_ascii_case(other);
+            if is(b"cookie") {
                 let to = [RequestCookies, RequestCookiesNames].map(Source::from);
                 body::cookies(value, |name, value| self.add_pair(p, to, name, Some(value)));
-            } else if name.eq_ignore_ascii_case(b"content-type") {
+            } else if is(b"content-type") {
                 // The application may read either of two, so neither hides the other.
                 if typed {
                     self.complain("More than one Content-Type header.");
@@ -1172,12 +1198,14 @@ impl Inspection {
                     self.processor = kind;
                 }
                 typed = true;
-            } else if name.eq_ignore_ascii_case(b"host") {
+            } else if is(b"host") {
                 // As a server compares it to choose a site.
                 let end = if value.starts_with(b"[") { memchr::memchr(b']', value).map(|n| n + 1) } else { memchr::memchr(b':', value) };
-                let mut host = value[..end.unwrap_or(value.len())].to_ascii_lowercase();
-                host.truncate(host.iter().rposition(|b| *b != b'.').map_or(0, |n| n + 1));
-                self.add(p, ServerName, b"", &host);
+                let host = &value[..end.unwrap_or(value.len())];
+                let host = &host[..host.iter().rposition(|b| *b != b'.').map_or(0, |n| n + 1)];
+                let from = self.arena.len();
+                self.add(p, ServerName, b"", host);
+                self.arena[from..].make_ascii_lowercase();
             }
         }
         // Few rules ask for these, so the loop above does not look for them.
@@ -1806,10 +1834,20 @@ impl Inspection {
             Data::None => b"",
             Data::Text(s) => &self.arena[s.range()],
             Data::Number(n) => {
-                let mut rest = &mut digits[..];
-                let _ = write!(rest, "{n}");
-                let left = rest.len();
-                &digits[..20 - left]
+                let (mut start, mut left) = (digits.len(), n.unsigned_abs());
+                loop {
+                    start -= 1;
+                    digits[start] = b'0' + (left % 10) as u8;
+                    left /= 10;
+                    if left == 0 {
+                        break;
+                    }
+                }
+                if n < 0 {
+                    start -= 1;
+                    digits[start] = b'-';
+                }
+                &digits[start..]
             }
         }
     }
@@ -2399,6 +2437,19 @@ mod tests {
             ("*", "OPTIONS", "*"),
         ] {
             assert_eq!(origin_form(target.as_bytes(), method.as_bytes()), uri.as_bytes(), "{target}");
+        }
+    }
+
+    #[test]
+    fn writes_addresses_and_numbers_like_everybody_else() {
+        for text in ["0.0.0.0", "9.10.99.100", "101.200.209.255", "255.255.255.255", "::1", "::ffff:10.0.0.1", "2001:db8::a:0:1"] {
+            let mut out = Vec::new();
+            write_address(text.parse().unwrap(), &mut out);
+            assert_eq!(out, text.as_bytes());
+        }
+        let t = Inspection::default();
+        for n in [0, 7, 10, 99, 100, -1, -10, i64::MAX, i64::MIN] {
+            assert_eq!(t.bytes(Data::Number(n), &mut [0; 20]), n.to_string().as_bytes());
         }
     }
 

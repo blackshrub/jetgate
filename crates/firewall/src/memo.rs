@@ -6,6 +6,8 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 /// another one, and no value is kept.
 pub(crate) struct Memo {
     hasher: SipHasher13,
+    /// The view asked for last, and the hasher that has read its number. Many values in a row belong to one view.
+    view: (u64, SipHasher13),
     lines: Vec<Line>,
     /// The rules that a value matches as it is. Few values match any, and they share a few lists.
     lists: Vec<Box<[u32]>>,
@@ -23,7 +25,7 @@ impl Default for Memo {
     fn default() -> Self {
         let random = || RandomState::new().hash_one(0);
         let hasher = SipHasher13::new_with_keys(random(), random());
-        Self { hasher, lines: vec![Line::default(); LINES], lists: vec![Box::default()] }
+        Self { hasher, view: (0, seeded(hasher, 0)), lines: vec![Line::default(); LINES], lists: vec![Box::default()] }
     }
 }
 
@@ -32,9 +34,11 @@ impl Memo {
     pub const LONGEST: usize = 4096;
 
     /// The key of a value for the rules of one view. `text` is its name and the value itself.
-    pub fn key(&self, view: u64, source: usize, name: usize, text: &[u8]) -> u128 {
-        let mut hasher = self.hasher;
-        hasher.write_u64(view);
+    pub fn key(&mut self, view: u64, source: usize, name: usize, text: &[u8]) -> u128 {
+        if self.view.0 != view {
+            self.view = (view, seeded(self.hasher, view));
+        }
+        let mut hasher = self.view.1;
         hasher.write_u64((name as u64) << 16 | source as u64);
         hasher.write(text);
         hasher.finish128().as_u128() & ((1 << LIST) - 1)
@@ -64,6 +68,11 @@ impl Memo {
     }
 }
 
+fn seeded(mut hasher: SipHasher13, view: u64) -> SipHasher13 {
+    hasher.write_u64(view);
+    hasher
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,20 +80,28 @@ mod tests {
     #[test]
     fn keeps_what_comes_back() {
         let mut memo = Memo::default();
-        let key = |memo: &Memo, view: u64, n: u32| memo.key(view, 5, 0, &n.to_le_bytes());
+        let key = |memo: &mut Memo, view: u64, n: u32| memo.key(view, 5, 0, &n.to_le_bytes());
         for n in 0..200 {
-            let k = key(&memo, 1, n);
+            let k = key(&mut memo, 1, n);
             assert!(memo.get(k).is_none());
             memo.insert(k, &[n % 3; 2][..n as usize % 2]);
             assert!((0..3).all(|_| memo.get(k) == Some(&[n % 3; 2][..n as usize % 2])));
         }
         for n in 1000..100_000 {
-            let k = key(&memo, 1, n);
+            let k = key(&mut memo, 1, n);
             memo.insert(k, &[]);
         }
-        let kept = (0..200).filter(|n| memo.get(key(&memo, 1, *n)).is_some()).count();
+        let kept = (0..200)
+            .filter(|n| {
+                let k = key(&mut memo, 1, *n);
+                memo.get(k).is_some()
+            })
+            .count();
         assert!(kept > 180, "{kept}");
-        assert!((0..200).all(|n| memo.get(key(&memo, 2, n)).is_none()));
+        assert!((0..200).all(|n| {
+            let k = key(&mut memo, 2, n);
+            memo.get(k).is_none()
+        }));
         let keys = [memo.key(1, 5, 1, b"aa"), memo.key(1, 5, 2, b"aa"), memo.key(1, 6, 1, b"aa"), Memo::default().key(1, 5, 1, b"aa")];
         assert!((1..4).all(|n| !keys[..n].contains(&keys[n])));
     }
