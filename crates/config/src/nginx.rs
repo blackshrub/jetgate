@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod oidc;
 mod stream;
 mod sync;
 
@@ -30,6 +31,10 @@ pub struct Translated {
 
 /// Splits a file into the lines that nginx sees.
 pub fn parse(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
+    parse_lines(sources, file).map_err(|problem| oidc::without_secret(sources, problem))
+}
+
+fn parse_lines(sources: &Sources, file: u32) -> Result<Vec<Line>, Problem> {
     let text = sources.text(file).as_bytes();
     let mut open: Vec<(Line, Vec<Line>)> = Vec::new();
     // Lines that the reader can do without: the next one, and the blocks that are open now.
@@ -701,8 +706,6 @@ const MISSING_THERE: &[(&str, &str)] = &[
 
 /// Modules of nginx, by the first letters of their lines.
 const MODULES: &[(&str, &str)] = &[
-    ("auth_oidc", "a login at another service is not there yet: use \"ask\" with a program like oauth2-proxy"),
-    ("oidc_provider", "a login at another service is not there yet: use \"ask\" with a program like oauth2-proxy"),
     ("db_", "databases are not asked"),
     ("f4f", "old formats for videos are not made"),
     ("geoip2", "jetgate reads the file itself: write \"countries FILE\" above the sites, and use values such as {client.country}"),
@@ -916,6 +919,8 @@ struct Translator<'a> {
     /// The `match` blocks by their names, and for each upstream the `health_check` that asks it, with the lines around that.
     matches: HashMap<String, &'a Line>,
     checks: HashMap<String, (&'a Line, &'a [Line])>,
+    /// Those of `oidc_provider`. One that has a mistake is only a name.
+    providers: HashMap<String, Option<oidc::Provider>>,
     /// These lines stand in a file of ours, where an application gets the usual headers without a line.
     is_piece: bool,
     first_by_chance: Vec<At>,
@@ -1212,6 +1217,8 @@ impl<'a> Translator<'a> {
             } else if let Some(or) = or.or(["otel_", "p8s_", "jwt_payload"].iter().any(|start| name.starts_with(start)).then_some("")) {
                 out.push_str(or);
                 self.note(from.at, format!("jetgate has no value for ${name}, \"{or}\" stands there now"));
+            } else if let Some((text, fix)) = oidc::instead(name) {
+                self.wrong(from.at, text, fix);
             } else {
                 let known = VARIABLES.iter().map(|(name, _)| *name).chain(sorted(&self.own));
                 // Within a longer text only the name is marked, not the whole of it.
@@ -1326,6 +1333,7 @@ impl<'a> Translator<'a> {
                 "upstream" => self.upstream(line, out),
                 "map" => self.map(line, out),
                 "charset_map" => self.charset_map(line),
+                "oidc_provider" => self.provider(line),
                 "geo" => self.geo(line, out),
                 "split_clients" => self.shares(line, out),
                 "log_format" => {
@@ -1941,13 +1949,25 @@ impl Translator<'_> {
             "limit_req_dry_run" | "limit_conn_dry_run" => {}
             "valid_referers" => self.referers(line, out),
             "allow" | "deny" if once("access") => out.extend(access(level)),
+            "auth_oidc" if once("sign-in") => {
+                if once("beside") {
+                    self.beside_provider(level, line);
+                }
+                self.sign_in(level, line, out);
+            }
+            "oidc_provider" => {}
             "auth_basic" | "auth_basic_user_file" if once("login") => {
+                if once("beside") {
+                    self.beside_provider(level, line);
+                }
                 match (level.word("auth_basic").filter(|realm| realm.text != "off"), level.word("auth_basic_user_file")) {
                     (Some(realm), Some(file)) => {
                         let words = self.fills(&[file.clone(), realm.clone()]);
                         out.push(make(line, "login", words));
                     }
-                    _ if level.has_above(&["auth_basic"]) => out.push(make(line, "login", vec![own("off")])),
+                    _ if level.has_above(&["auth_basic"]) && !Self::is_signed_in_here(level) => {
+                        out.push(make(line, "login", vec![own("off")]))
+                    }
                     _ => {}
                 }
             }
@@ -1968,7 +1988,12 @@ impl Translator<'_> {
             {
                 self.token(level, line, out);
             }
-            "satisfy" => out.push(make(line, "need", vec![first.clone()])),
+            "satisfy" => {
+                if once("beside") {
+                    self.beside_provider(level, line);
+                }
+                out.push(make(line, "need", vec![first.clone()]));
+            }
             "mirror" | "mirror_request_body" if once("copy") => {
                 if level.has_above(&["mirror"]) {
                     out.push(make(line, "copy", vec![own("off")]));
@@ -2295,7 +2320,7 @@ impl Translator<'_> {
             words.extend(["keep", &kept.to_string()].map(own));
         }
         out.push(make(first, "webdav", words));
-        let is_asked = ["allow", "deny", "auth_basic", "auth_jwt", "auth_request", "secure_link", "internal"].iter();
+        let is_asked = ["allow", "deny", "auth_basic", "auth_jwt", "auth_oidc", "auth_request", "secure_link", "internal"].iter();
         if is_asked.filter_map(|name| level.one(name)).next().is_none() {
             self.note(first.at(), "nobody is asked who they are, so whoever reaches this address can change the files");
         }
@@ -2665,6 +2690,11 @@ impl Translator<'_> {
     /// `auth_jwt`, with the lines around it that say which tokens are good.
     fn token(&mut self, level: &Level, line: &Line, out: &mut Vec<Line>) {
         let here = &line.words[0];
+        let of_provider = |word: &&Word| word.text.contains("$oidc_id_token");
+        if let Some(from) = level.one("auth_jwt").and_then(|line| line.words.iter().find(of_provider)) {
+            self.fill(from);
+            return;
+        }
         let Some(asks) = level.one("auth_jwt").filter(|line| line.words.get(1).is_some_and(|realm| realm.text != "off")) else {
             if level.has_above(&["auth_jwt"]) {
                 out.push(make(line, "token", vec![word(here, "off")]));
@@ -2977,7 +3007,8 @@ fn own_name(name: &str) -> Option<String> {
             return Some(format!("{own}{}", rest.replace('_', "-")));
         }
     }
-    let exact = [("cookie_", "cookie."), ("arg_", "query."), ("jwt_claim_", "token."), ("jwt_header_", "token-header.")];
+    let exact =
+        [("cookie_", "cookie."), ("arg_", "query."), ("jwt_claim_", "token."), ("jwt_header_", "token-header."), ("oidc_claim_", "login.")];
     exact.iter().find_map(|(start, own)| Some(format!("{own}{}", name.strip_prefix(start)?)))
 }
 
@@ -3098,7 +3129,8 @@ fn is_needed(line: &Line, is_renewed: bool) -> bool {
         "add_header",
         "expires",
     ];
-    let of_everybody = ["allow", "satisfy", "auth_basic", "auth_jwt", "auth_request", "modsecurity", "access_log", "log_not_found"];
+    let of_everybody =
+        ["allow", "satisfy", "auth_basic", "auth_jwt", "auth_oidc", "auth_request", "modsecurity", "access_log", "log_not_found"];
     let is_only_a_folder = line.block.iter().flatten().all(|line| match line.name() {
         "try_files" => line.words.last().is_some_and(|last| last.text.starts_with('=')),
         // Nobody is to see the folder itself.
@@ -3335,6 +3367,7 @@ impl Translator<'_> {
         }
         self.settings(&level, &Reach::Site, &mut lines);
         self.steps(&level, &mut lines);
+        self.ways_of_providers(&level, line, &mut lines);
         self.answer(&level, line, &Reach::Site, &mut lines);
         // A server that always answers by itself never looks at its locations.
         if level.here(&["return"]).is_empty() {
@@ -3599,7 +3632,7 @@ impl Translator<'_> {
                 if *reach != Reach::If {
                     let open: [(&[&str], &str, &str); 5] = [
                         (&["allow", "deny"], "allow", "all"),
-                        (&["auth_basic"], "login", "off"),
+                        (&["auth_basic", "auth_oidc"], "login", "off"),
                         (&["auth_jwt"], "token", "off"),
                         (&["auth_request"], "ask", "off"),
                         (&["limit_req", "limit_conn"], "limit", "none"),

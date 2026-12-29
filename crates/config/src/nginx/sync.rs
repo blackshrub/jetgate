@@ -1,7 +1,7 @@
 //! `zone_sync` of nginx: servers that tell each other what they count. They become the line `cluster`.
 use super::{Level, Translator, make, option, word};
 use crate::tree::{Fix, Line, Word};
-use std::net::IpAddr;
+use std::net::SocketAddr;
 
 /// nginx has no key for its servers, and jetgate asks for one. It is at the same place on every server.
 const KEY: &str = "/etc/jetgate/cluster.key";
@@ -9,13 +9,6 @@ const KEY: &str = "/etc/jetgate/cluster.key";
 /// Whether this block of `stream` is for the servers themselves, and not for visitors.
 pub(super) fn is_sync(server: &Line) -> bool {
     server.block.iter().flatten().any(|line| line.name() == "zone_sync")
-}
-
-/// Its address and port, `10.0.0.2:12345` or `[fd00::2]:12345`.
-fn address(text: &str) -> Option<(IpAddr, u16)> {
-    let (address, port) = text.rsplit_once(':')?;
-    let is_right = address.starts_with('[') == address.contains(':');
-    Some((address.trim_matches(['[', ']']).parse().ok().filter(|_| is_right)?, port.parse().ok()?))
 }
 
 impl Translator<'_> {
@@ -41,16 +34,16 @@ impl Translator<'_> {
         let mut members: Vec<Word> = Vec::new();
         let mut port = None;
         for to in named.iter().filter_map(|line| line.words.get(1)) {
-            let Some((member, own)) = address(&to.text) else {
+            let Ok(member) = to.text.parse::<SocketAddr>() else {
                 let text = format!("\"{}\" is no address with a port, and servers know each other here only by address", to.text);
                 let fix = Fix::Do("Write one line for each server, this one included: zone_sync_server 10.0.0.2:12345;".to_owned());
                 return self.wrong(to.at, text, fix);
             };
-            if *port.get_or_insert(own) != own {
+            if *port.get_or_insert(member.port()) != member.port() {
                 let fix = Fix::Do("Give all of them the same port.".to_owned());
                 return self.wrong(to.at, "the servers of a cluster have one port for all of them", fix);
             }
-            members.push(Word { text: member.to_string(), ..to.clone() });
+            members.push(Word { text: member.ip().to_string(), ..to.clone() });
         }
         let Some(port) = port else {
             let fix = Fix::Add("into this server".to_owned(), "        zone_sync_server 10.0.0.2:12345;".to_owned());
@@ -114,6 +107,11 @@ mod tests {
             ("", list, "\"one\" counts on each of them alone in nginx"),
             (" sync", "zone_sync; zone_sync_server cluster.example.com:7000 resolve;", "is no address with a port"),
             (" sync", "zone_sync; zone_sync_server 10.0.0.1:7000; zone_sync_server 10.0.0.2:7001;", "have one port for all of them"),
+            (" sync", "zone_sync; zone_sync_server [fd00::1:7000;", "is no address with a port"),
+            (" sync", "zone_sync; zone_sync_server 10.0.0.1]:7000;", "is no address with a port"),
+            (" sync", "zone_sync; zone_sync_server [[fd00::1]]:7000;", "is no address with a port"),
+            (" sync", "zone_sync; zone_sync_server fd00::1:7000;", "is no address with a port"),
+            (" sync", "zone_sync; zone_sync_server 10.0.0.1;", "is no address with a port"),
             (" sync", "zone_sync; listen 7000;", "nobody knows the other servers"),
             (" sync", &format!("{list} proxy_pass 10.0.0.9:1;"), "\"proxy_pass\" has no place in a server with \"zone_sync\""),
             (" sync", &format!("{list} }} server {{ {list}"), "a server belongs to one cluster only"),

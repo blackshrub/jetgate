@@ -104,9 +104,41 @@ fn status(text: &str) -> Option<String> {
     }
 }
 
+/// Values of Caddy that jetgate writes in another way: the short name, the whole one, and what ours says.
+const OTHER: &[(&str, &str, &str)] = &[
+    ("port", "http.request.port", "{front.port} is the port that the visitor reached, also when the address does not name it"),
+    ("remote", "http.request.remote", "{peer} is the address without its port, and {client.port} is the port"),
+    ("uuid", "http.request.uuid", "{id} is the number of the request, 32 characters without hyphens"),
+    ("file", "http.request.uri.path.file", "{file} is the whole path of the file on the disk, and not its name alone"),
+    ("tls_version", "http.request.tls.version", "{tls} says TLSv1.3, and not tls1.3"),
+    ("tls_cipher", "http.request.tls.cipher_suite", "{tls.cipher} has shorter names for TLS 1.2, such as ECDHE-RSA-AES128-GCM-SHA256"),
+    ("tls_client_subject", "http.request.tls.client.subject", "{tls.client.name} has its parts in the order of the certificate"),
+    ("tls_client_issuer", "http.request.tls.client.issuer", "{tls.client.issuer} has its parts in the order of the certificate"),
+    ("tls_client_serial", "http.request.tls.client.serial", "{tls.client.serial} has hexadecimal digits"),
+    ("tls_client_fingerprint", "http.request.tls.client.fingerprint", "{tls.client.print} is made with SHA-1, and not SHA-256"),
+    ("time.now.unix", "time.now.unix", "{time.unix} has thousandths of a second as well"),
+];
+
+/// What our language has instead of a value that Caddy writes in another way.
+pub(super) fn other(name: &str) -> Option<&'static str> {
+    if name.starts_with("query.") || name.starts_with("http.request.uri.query.") {
+        return Some("{query.page} is the field \"page\" as it stands in the address, such as a%20b");
+    }
+    OTHER.iter().find(|(short, whole, _)| [*short, *whole].contains(&name)).map(|&(.., ours)| ours)
+}
+
+/// Whether our language takes this for a name between braces.
+fn is_name(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"_-.?".contains(&byte))
+}
+
 /// Our name for what Caddy puts in for each request.
 pub(super) fn own_name(name: &str) -> Option<String> {
-    let header = name.strip_prefix("header.").or_else(|| name.strip_prefix("http.request.header."));
+    let short = name.strip_prefix("http.request.").unwrap_or(name);
+    if let Some(cookie) = short.strip_prefix("cookie.").filter(|cookie| is_name(cookie)) {
+        return Some(format!("cookie.{cookie}"));
+    }
+    let header = short.strip_prefix("header.");
     Some(match name {
         "host" | "uri" | "path" | "query" | "method" | "scheme" => name.to_owned(),
         "http.request.host" | "http.request.uri" | "http.request.method" | "http.request.scheme" => {
@@ -115,7 +147,12 @@ pub(super) fn own_name(name: &str) -> Option<String> {
         "http.request.uri.path" => "path".to_owned(),
         "http.request.uri.query" => "query".to_owned(),
         "hostport" | "http.request.hostport" => "header.host".to_owned(),
-        "remote_host" => "peer".to_owned(),
+        "?query" | "http.request.uri.prefixed_query" => "?query".to_owned(),
+        // Ours is always the address that the visitor sent.
+        "orig_uri" | "http.request.orig_uri" => "uri".to_owned(),
+        "remote_host" | "http.request.remote.host" => "peer".to_owned(),
+        "remote_port" | "http.request.remote.port" => "client.port".to_owned(),
+        "system.hostname" => "server.name".to_owned(),
         "client_ip" => "client".to_owned(),
         "http.auth.user.id" => "user".to_owned(),
         _ => format!("header.{}", header?.to_lowercase()),
@@ -363,6 +400,21 @@ impl Sites<'_> {
         all.then.extend(self.one_field(option, option.name(), words));
     }
 
+    /// Caddy leaves `{1}` in a text as it is, and jetgate would put something in.
+    pub(super) fn literal(&self, from: &Word) -> Word {
+        let mut parts = from.text.split('{');
+        let mut text = parts.next().unwrap_or_default().to_owned();
+        for part in parts {
+            let is_read = part.split_once('}').is_some_and(|(name, _)| is_name(name) && self.names.own(name).is_none());
+            let part = format!("{{{part}");
+            if is_read && !has_placeholder(&part) && !text.ends_with('\\') {
+                text.push('\\');
+            }
+            text.push_str(&part);
+        }
+        Word { text, ..from.clone() }
+    }
+
     /// A value with our names for what Caddy puts in for each request.
     pub(super) fn value(&mut self, from: &Word) -> Option<Word> {
         let mut parts = from.text.split('{');
@@ -378,6 +430,11 @@ impl Sites<'_> {
                 }
                 None => text.push_str(&part),
             }
+        }
+        if self.names.has_trust && text.contains("{client.port}") {
+            let said = "this is the port of the connection, and with \"trusted_proxies\" jetgate puts in the one of the visitor";
+            self.wrong(from.at, said, "Take the port out, or write the site in the language of jetgate, where it is {client.port}");
+            return None;
         }
         Some(Word { text, ..from.clone() })
     }

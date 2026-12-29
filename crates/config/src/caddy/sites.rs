@@ -287,7 +287,13 @@ impl<'a> Sites<'a> {
 
     fn placeholder(&mut self, word: &Word) {
         let text = format!("jetgate does not read what Caddy puts in for each request here: {}", word.text);
-        self.wrong(word.at, text, "Write the text itself, or write the site in the language of jetgate");
+        let names = word.text.split('{').skip(1).filter_map(|part| Some(part.split_once('}')?.0));
+        let ours = names.filter(|name| self.names.own(name).is_none()).find_map(options::other);
+        let fix = match ours {
+            Some(ours) => format!("Write the site in the language of jetgate, where {ours}"),
+            None => "Write the text itself, or write the site in the language of jetgate".to_owned(),
+        };
+        self.wrong(word.at, text, fix);
     }
 
     fn site(&mut self, site: &Line, addresses: &[Address], (taken, usual): (&HashSet<&str>, &HashSet<&str>), out: &mut Vec<Line>) {

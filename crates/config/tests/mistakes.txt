@@ -733,6 +733,39 @@ nginx.conf:14:5: nothing says here which keys these tokens are checked with
 5 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check nginx.conf
 
+=== nginx with a login at a provider and its secret
+oidc_provider my_idp {
+    issuer "https://provider.domain";
+    client_id "unique_id";
+    client_secret "unique_secret";
+    userinfo on;
+}
+server {
+    listen 80;
+    server_name example.com;
+    auth_oidc my_ipd;
+    location / { proxy_pass http://127.0.0.1:3000; }
+}
+---
+nginx.conf:1:15: the secret of the client stands in this block, and a configuration is read by many
+  1 | oidc_provider my_idp {
+    |               ^^^^^^
+  Save it in a file of its own, and write in place of client_secret: secret file /etc/jetgate/my_idp.secret;
+
+nginx.conf:5:5: jetgate takes claims only from the ID token
+  5 |     userinfo on;
+    |     ^^^^^^^^
+  Let the provider put the claims into the ID token, and take this line out.
+
+nginx.conf:10:15: no oidc_provider has the name "my_ipd"
+  10 |     auth_oidc my_ipd;
+     |               ^^^^^^
+  Write this instead:
+     |     auth_oidc my_idp;
+
+3 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check nginx.conf
+
 === nginx with tokens of an issuer
 server {
     listen 80;

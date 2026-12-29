@@ -539,7 +539,7 @@ fn smaller_lines_that_are_not_read() {
         ("redir /a /b html", "2 jetgate has no page that sends visitors on, and \"html\" asks for one".to_owned()),
         ("redir /a /b 304", "2 jetgate does not redirect with \"304\"".to_owned()),
         ("redir /a /{re.old.1}", format!("{placeholder} /{{re.old.1}}")),
-        ("redir /a /b{?query}", format!("{placeholder} /b{{?query}}")),
+        ("redir /a /b{%query}", format!("{placeholder} /b{{%query}}")),
         ("handle_path /old/* {\n\t\tredir https://example.org{uri}\n\t}", format!("3 {cut}")),
         ("abort /a now", "2 \"abort\" takes one matcher and nothing else".to_owned()),
         ("error /a 302", "2 \"error\" needs a status from 400 to 599, and 302 is not one".to_owned()),
@@ -1221,4 +1221,67 @@ fn names_that_mean_nothing_are_mistakes() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+#[test]
+fn values_have_our_names() {
+    let text = |value: &str| format!(":80 {{\nheader X-A \"{value}\"\nrespond \"a {value}\"\n}}\n");
+    let mut wrong = Vec::new();
+    for (theirs, ours) in [
+        ("{?query}", "{?query}"),
+        ("{http.request.uri.prefixed_query}", "{?query}"),
+        ("{cookie.Sid}", "{cookie.Sid}"),
+        ("{http.request.cookie.a-b}", "{cookie.a-b}"),
+        ("{http.request.remote.host}", "{peer}"),
+        ("{remote_port}", "{client.port}"),
+        ("{http.request.remote.port}", "{client.port}"),
+        ("{orig_uri}", "{uri}"),
+        ("{http.request.orig_uri}", "{uri}"),
+        ("{system.hostname}", "{server.name}"),
+    ] {
+        let (_, checked) = folder("values", &[("Caddyfile", &text(theirs))]);
+        let lines = config::tree::write(&checked.lines);
+        let is_read = [format!("header X-A {ours}"), format!("respond 200 \"a {ours}\"")].iter().all(|line| lines.contains(line));
+        if !checked.problems.is_empty() || !is_read {
+            wrong.push(format!("{theirs}: {ours}\n{lines}{:#?}", checked.problems));
+        }
+    }
+    for (theirs, ours) in [
+        ("{port}", "{front.port} is the port"),
+        ("{remote}", "{peer} is the address"),
+        ("{uuid}", "{id} is the number"),
+        ("{file}", "{file} is the whole path"),
+        ("{query.page}", "as it stands in the address"),
+        ("{time.now.unix}", "{time.unix} has thousandths"),
+        ("{tls_version}", "{tls} says TLSv1.3"),
+        ("{http.request.tls.version}", "{tls} says TLSv1.3"),
+        ("{tls_cipher}", "{tls.cipher} has shorter names"),
+        ("{tls_client_subject}", "{tls.client.name} has its parts"),
+        ("{tls_client_issuer}", "{tls.client.issuer} has its parts"),
+        ("{tls_client_serial}", "{tls.client.serial} has hexadecimal"),
+        ("{tls_client_fingerprint}", "{tls.client.print} is made with SHA-1"),
+        ("{http.request.body}", "Write the text itself"),
+    ] {
+        let (_, checked) = folder("values", &[("Caddyfile", &text(theirs))]);
+        let is_told = |problem| format!("{problem:?}").contains(ours);
+        if checked.problems.len() != 2 || !checked.problems.iter().all(is_told) {
+            wrong.push(format!("{theirs}: {ours}\n{:#?}", checked.problems));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+#[test]
+fn a_text_has_no_value_that_means_something_else() {
+    let port = "this is the port of the connection, and with \"trusted_proxies\" jetgate puts in the one of the visitor";
+    let uri = "Caddy puts in the address behind \"rewrite\" here, and jetgate the one that the visitor sent";
+    let cut = "in \"handle_path\" Caddy leaves out the start of the path here, and jetgate puts in the whole path";
+    for (text, said) in [
+        ("rewrite /old /new\nrespond {uri}", format!("3 {uri}")),
+        ("handle_path /a/* {\nrespond {path}\n}", format!("3 {cut}")),
+        ("reverse_proxy /a 10.0.0.5:80 {\ntrusted_proxies 10.0.0.0/8\n}\nrespond {remote_port}", format!("5 {port}")),
+    ] {
+        assert_eq!(problems("values-wrong", &format!(":80 {{\n{text}\n}}\n")), [said], "{text}");
+    }
+    assert!(problems("values-right", ":80 {\nrewrite /old /new{?query}\nrespond {orig_uri}\n}\n").is_empty());
 }

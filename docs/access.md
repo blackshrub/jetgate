@@ -702,3 +702,26 @@ The lines of `auth_jwt` are read as well and protect the same paths:
 - **Encrypted tokens:** `auth_jwt_type encrypted` and `auth_jwt_type nested` are reported as errors at startup.
 - **Cache:** nginx delivers a page from `proxy_cache` to every client with a valid token. jetgate stores such a page only if
   `proxy_cache_key` contains a claim, such as `$jwt_claim_sub`.
+
+### OpenID Connect
+
+`auth_oidc` becomes [One-Line Sign-On](#one-line-sign-on) and protects the same paths:
+
+| nginx | jetgate |
+| --- | --- |
+| `auth_oidc my_idp` | `login with` and the address of the provider |
+| `auth_oidc off` | `login off` |
+| `issuer`, `client_id`, `scope` | the address after `login with`, `client`, `scope` |
+| `redirect_uri /oidc_callback` | `back /oidc_callback`, also without the line |
+| `session_timeout 8h` | `keep 8h`, also without the line |
+| `logout_uri /logout` | a redirect from `/logout` to `/.jetgate/logout` |
+| `$oidc_claim_sub` | `{login.sub}` |
+
+- **Client secret:** jetgate does not accept `client_secret` with the secret in the configuration. Save the secret in a file of its own, and
+  write `secret file /etc/jetgate/my_idp.secret;` in its place in `oidc_provider`.
+- **Session:** it ends when the time of `session_timeout` has passed since the login, even if it is in use. `session_store` and
+  `cookie_name` are not needed.
+- **Return address:** `redirect_uri` with a complete address requires that its host is a name of the same server.
+- **Not available:** `$oidc_id_token`, `$oidc_access_token`, `$oidc_userinfo`, `userinfo on`, `pkce off`, `extra_auth_args`,
+  `post_logout_uri`, `frontchannel_logout_uri`, `logout_token_hint on`, `ssl_crl`, `ssl_trusted_certificate`, a different `config_url`, and
+  `auth_oidc` together with `auth_basic` or `satisfy any`. jetgate reports each of them as an error at startup.

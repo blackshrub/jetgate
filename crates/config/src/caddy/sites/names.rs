@@ -19,6 +19,10 @@ pub(super) struct Names {
     taken: Vec<String>,
     /// Those that get their value in a condition.
     late: Vec<String>,
+    /// Whether a line in the file changes the address of a request.
+    pub has_rewrite: bool,
+    /// Whether a line in the file trusts a server in front.
+    pub has_trust: bool,
     /// Values made of other names.
     built: Vec<Word>,
 }
@@ -43,6 +47,8 @@ impl Names {
     pub fn learn(&mut self, lines: &[Line]) {
         for line in lines.iter().filter(|line| !line.name().starts_with('@')) {
             let inner = line.block.as_deref().unwrap_or_default();
+            self.has_rewrite |= matches!(line.name(), "rewrite" | "uri" | "try_files");
+            self.has_trust |= line.name() == "trusted_proxies";
             if line.name() != "vars" {
                 self.learn(inner);
                 continue;

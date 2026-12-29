@@ -235,6 +235,6 @@ impl Sites<'_> {
         if !words.last().is_some_and(is_status) && !line.block.iter().flatten().any(|line| line.name() == "status") {
             words.push(Word { text: code.to_string(), quoted: false, ..line.words[0].clone() });
         }
-        self.respond(&line, &words)
+        self.respond(&line, &words, false)
     }
 }

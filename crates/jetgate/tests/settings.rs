@@ -1685,6 +1685,30 @@ fn names_of_caddy_have_values() {
 }
 
 #[test]
+fn texts_of_caddy_have_values() {
+    let text = ":80 {
+        vars shop blue
+        rewrite /old /new?{query}
+        respond /new \"{path} {query} {vars.shop} {cookie.a} {orig_uri}\" 201
+        respond `{\"method\": \"{method}\", \"one\": {1}, \"two\": {a:b}}`
+    }";
+    let folder = format!("{}/caddy-texts", env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(format!("{folder}/Caddyfile"), text).unwrap();
+    let checked = config::report::check(folder.as_ref());
+    assert!(checked.problems.is_empty(), "{:#?}", checked.problems);
+    let config = config::tree::write(&checked.lines).replace("http://* {", "http://* {\n    listen 127.0.0.1:0");
+    let server = Server::with(&config, &[]);
+    for (target, status, end) in
+        [("/old?x=1&y=%20", "201", "/new x=1&y=%20 blue b /old?x=1&y=%20"), ("/", "200", r#"{"method": "GET", "one": {1}, "two": {a:b}}"#)]
+    {
+        let answer = server.send(&request(target, "Cookie: a=b\r\nConnection: close\r\n"));
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with(&format!("HTTP/1.1 {status}")) && answer.ends_with(end), "{config}\n{answer}");
+    }
+}
+
+#[test]
 fn a_service_of_caddy_says_who_comes_in() {
     let gate = Origin::new(|head, _, stream| {
         let has = |text: &str| head.to_ascii_lowercase().contains(text);

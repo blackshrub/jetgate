@@ -114,7 +114,7 @@ impl Sites<'_> {
             self.wrong(line.at(), "jetgate does not read \"rewrite\" inside another block", fix);
             return None;
         }
-        let path = to.text.strip_suffix("?{query}").unwrap_or(&to.text);
+        let path = ["?{query}", "{?query}"].iter().find_map(|query| to.text.strip_suffix(query)).unwrap_or(&to.text);
         if !path.starts_with('/') || path.contains(['{', '?']) {
             let fix = "Write the whole path, such as /new. jetgate has a line for the rest: rewrite ^/old/(.*)$ /new/{1}";
             self.wrong(to.at, format!("jetgate reads \"rewrite\" with a fixed path, and not {}", to.text), fix);

@@ -177,6 +177,7 @@ the longest path decides. The translation gives each path the answer that it has
 | `redir /old /new permanent` | `/old redirect 301 /new` |
 | `header X-Frame-Options DENY` | `header X-Frame-Options DENY` |
 | `@post method POST` with `respond @post 405` | `if {method} is POST { respond 405 }` |
+| `respond "Hello {remote_host}"` | `respond 200 "Hello {peer}"` |
 | `basic_auth /admin/* { alice HASH }` | `/admin/* { login { user alice HASH } }` |
 | `forward_auth 127.0.0.1:9091 { uri /verify; copy_headers Remote-User }` | `ask 127.0.0.1:9091/verify { pass Remote-User }` |
 | `handle_errors 404 { rewrite * /404.html; file_server }` | `errors 404 /404.html` |
@@ -185,6 +186,11 @@ the longest path decides. The translation gives each path the answer that it has
 - **Certificates:** jetgate obtains new ones for the same names. It does not read the storage of Caddy.
 - **Upper and lower case:** Caddy treats `/Admin` and `/admin` as the same path. A path with a login keeps this, so that nobody gets around
   it. Other paths apply as they are written, and a note names them.
+- **Values that are read:** `{host}`, `{uri}`, `{path}`, `{query}`, `{?query}`, `{method}`, `{scheme}`, `{orig_uri}`, `{remote_host}`,
+  `{remote_port}`, `{client_ip}`, `{system.hostname}`, headers, cookies, and the names of `vars` and `map`.
+  The name of a cookie has to be written with the same capital letters as in the browser.
+- **Values with another form:** `{port}`, `{remote}`, `{uuid}`, `{file}`, `{query.NAME}`, `{time.now.unix}` and the values of TLS differ from
+  those of jetgate. `jetgate check` reports each one as a mistake and says what the value of jetgate contains.
 - **Two logins for one path:** where two `basic_auth` or two `forward_auth` apply to the same path, Caddy requires both. `jetgate check`
   reports this as a mistake, because one block has one login.
 - **Compression:** jetgate compresses text without `encode`. `compress off` turns this off.

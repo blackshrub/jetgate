@@ -392,6 +392,24 @@ fn a_login_for_a_part_of_the_site_has_a_way_back() {
 }
 
 #[test]
+fn a_site_in_the_words_of_nginx_signs_in() {
+    let house = House::new("nginx");
+    let (address, secret) = (house.address(), house.folder.join("secret"));
+    let lines =
+        format!("issuer http://{address}; client_id shop; secret file {}; scope openid email; logout_uri /logout;", secret.display());
+    let place = format!("auth_oidc idp; proxy_set_header username $oidc_claim_sub; proxy_pass http://{address};");
+    let site = format!("server {{\nlisten 127.0.0.1:0;\nserver_name {HOST};\nlocation / {{ {place} }}\n}}");
+    let server = Server::with(&format!("events {{}}\nhttp {{\noidc_provider idp {{ {lines} }}\n{site}\n}}\n"), &[]);
+    let (back, cookie) = house.sign_in(&server, "/page", |claims| claims);
+    let answer = come_back(&server, &back.replace("/.jetgate/login", "/oidc_callback"), &cookie);
+    assert_eq!(line(&answer, "location"), format!("https://{HOST}/page"));
+    let page = ask(&server, "/page", &format!("Cookie: {}\r\nUsername: root\r\n", session_of(&answer))).to_ascii_lowercase();
+    assert!(page.contains("username: 17\r\n") && !page.contains("root"), "{page}");
+    let out = ask(&server, "/logout", BROWSER);
+    assert!(out.starts_with("HTTP/1.1 302 ") && line(&out, "location").ends_with("/.jetgate/logout"), "{out}");
+}
+
+#[test]
 fn a_provider_that_says_nothing_ends_in_a_page() {
     let house = House::new("silent");
     let server = house.server("");

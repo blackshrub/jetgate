@@ -3,7 +3,6 @@
 use super::{
     LATER, Sites, WITHOUT,
     fields::{self, Change},
-    has_placeholder,
     logins::is_guard,
     matchers::{Asks, Condition, Fit, Matcher, always, is_on_path, with_groups},
     options::begin_anew,
@@ -1037,7 +1036,7 @@ impl Sites<'_> {
             let (mut fits, never) = (whole(fits), whole(never));
             let answer = match place {
                 "redir" | "abort" | "error" => self.away(line, words, cut).map(Answer::Respond),
-                "respond" => self.respond(line, words).map(Answer::Respond),
+                "respond" => self.respond(line, words, cut.is_some()).map(Answer::Respond),
                 "metrics" => {
                     line.block.iter().flatten().for_each(|option| self.unread(option, "metrics"));
                     self.note(line.at(), "only this machine may read the numbers of \"metrics\", unless \"allow\" says who else");
@@ -1188,7 +1187,7 @@ impl Sites<'_> {
         }
     }
 
-    pub(super) fn respond(&mut self, line: &Line, words: &[Word]) -> Option<Line> {
+    pub(super) fn respond(&mut self, line: &Line, words: &[Word], is_cut: bool) -> Option<Line> {
         let is_status = |word: &Word| word.text.len() == 3 && word.text.parse::<u16>().is_ok_and(|status| status > 0);
         let (mut status, mut body) = match words {
             [] => (None, None),
@@ -1208,12 +1207,20 @@ impl Sites<'_> {
                 _ => self.unread(option, "\"respond\""),
             }
         }
-        if let Some(body) = body.filter(|body| has_placeholder(&body.text)) {
-            self.placeholder(body);
-        }
+        let body = match body {
+            Some(body) if self.names.has_rewrite && ["{uri}", "{http.request.uri}"].iter().any(|name| body.text.contains(name)) => {
+                let text = "Caddy puts in the address behind \"rewrite\" here, and jetgate the one that the visitor sent";
+                self.wrong(body.at, text, "Write {path} for the new path, or {orig_uri} for what the visitor sent");
+                return None;
+            }
+            Some(body) => Some(self.value(&self.literal(body))?),
+            None => None,
+        };
         let mut words = vec![status.cloned().unwrap_or_else(|| word(&line.words[0], "200"))];
-        words.extend(body.map(|body| Word { quoted: true, ..body.clone() }));
-        Some(make(line, "respond", words))
+        words.extend(body.map(|body| Word { quoted: true, ..body }));
+        let own = make(line, "respond", words);
+        self.whole_path(line, std::slice::from_ref(&own), is_cut);
+        Some(own)
     }
 
     /// The folder may stand in here as well.
