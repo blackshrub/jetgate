@@ -312,7 +312,7 @@ def topology():
     return {f.parent.name[3:]: tuple((f / name).read_text().strip() for name in names) for f in folders}
 
 
-def place(threads, count, heavy=0):
+def place(threads, count, heavy=0, alone=False):
     """Chooses one thread of each core for the server, the application and wrk.
 
     `threads` is what topology() returns, with the preferred ones first. The server stays on one socket. The other two go to the
@@ -320,7 +320,9 @@ def place(threads, count, heavy=0):
     the cores of the server and at least eight. When the machine has fewer, they share what is left. A core of the fastest
     server kept 0.56 cores of the application and 0.73 of wrk busy, measured with four of them. So 0.6 and 0.75 are the least.
     With 32 of the 96 cores of a Xeon 6731E it was 0.84 and 0.79, so the application gets a little more of a small rest. Each sample says how busy both were. When the load is `heavy`, wrk gets that many cores
-    for each one of the server, and the application at least eight.
+    for each one of the server, and the application at least eight. A server that answers `alone` needs the application only to fill its
+    cache, which never took more than six cores. So wrk gets up to three cores for each one of the server: with fewer it was 94% busy, and
+    what it measured was its own queue.
     """
     cores, sockets = {}, {}
     for thread, core in threads.items():
@@ -337,6 +339,9 @@ def place(threads, count, heavy=0):
     if heavy:
         load, least = heavy * count, [heavy * count, 8]
         application = min(2 * count + 8, left - load)
+    if alone:
+        application = 8
+        load, least = min(left - application, max(8, 3 * count)), [max(8, count), application]
     if home is None or load < least[0] or application < least[1]:
         sys.exit(
             f"A test with {count} cores needs {count + sum(least)} physical cores, {count} of them on one socket. "
@@ -363,13 +368,13 @@ def all_of(threads):
     return [str(n) for first, _, last in ends for n in range(int(first), int(last or first) + 1)]
 
 
-def parts(heavy=0):
-    """The cores for the server, the application and wrk. For `heavy` see place()."""
+def parts(heavy=0, alone=False):
+    """The cores for the server, the application and wrk. For `heavy` and `alone` see place()."""
     if not PLACED:
         cores = quiet_cores(18)
         return cores[:2], cores[2:10], cores[10:]
     threads = topology()
-    chosen = place({thread: threads[thread] for thread in quietest() if thread in threads}, CORES, heavy)
+    chosen = place({thread: threads[thread] for thread in quietest() if thread in threads}, CORES, heavy, alone)
     named = dict(zip(("server", "application", "wrk"), chosen, strict=True))
     save_samples([{"cores": CORES, "cpus": named, "sockets": {name: on_sockets(cores) for name, cores in named.items()}}])
     HELPERS.update(application=chosen[1], wrk=chosen[2])
@@ -385,7 +390,8 @@ def spent(cores):
 
 
 def status(port, target, wanted="%{http_code}", scheme="http"):
-    command = ["curl", "-sk", "-m", "5", "-o", "/dev/null", "-w", wanted, "-A", "Mozilla/5.0", "-H", "Host: www.example.org"]
+    # In the version that wrk speaks.
+    command = ["curl", "-sk", "--http1.1", "-m", "5", "-o", "/dev/null", "-w", wanted, "-A", "Mozilla/5.0", "-H", "Host: www.example.org"]
     return subprocess.run([*command, f"{scheme}://127.0.0.1:{port}{target}"], capture_output=True, text=True).stdout
 
 
@@ -434,13 +440,13 @@ def running(commands, names, secure=()):
 def split(cores, connections):
     """Threads and connections for wrk, which gives every thread the same number of connections and leaves out the rest.
 
-    So there must be no rest. If that takes more than a tenth of the cores away, a few connections are left out instead.
+    So there must be no rest. If that takes more than a tenth of the cores away, up to a tenth of the connections are left out instead.
     """
     most = min(cores, connections)
     threads = next(n for n in range(most, 0, -1) if connections % n == 0)
-    if threads >= 0.9 * most or connections < 16 * most:
-        return threads, connections
-    return most, connections // most * most
+    if threads < 0.9 * most:
+        threads = next(n for n in range(most, 0, -1) if connections // n * n >= 0.9 * connections)
+    return threads, connections // threads * threads
 
 
 class NoResponses(SystemExit):
@@ -525,11 +531,19 @@ def watched(pids, cores=(), clocks=None):
         watcher.join()
 
 
+def nearly_all(text):
+    """Whether wrk says that at least 99 of 100 requests got their answer."""
+    done, errors = re.search(r"(\d+) requests in", text), re.search(r"Socket errors: (.*)", text)
+    lost = [*re.findall(r"\d+", errors[1] if errors else ""), *re.findall(r"Non-2xx or 3xx responses: (\d+)", text)]
+    return bool(done) and sum(map(int, lost)) * 100 <= int(done[1])
+
+
 def tried(title, name, port, pids, load, seconds, cores, warm=0):
     """compare() for one server. If it gives no answer or closes connections, it gets a second chance, with four times the time.
 
     If that fails too, the samples say so. A server that has more to do than it can may need longer than others for its first answers.
-    One that carried a smaller load in this test and then refuses requests twice has a result as well: how many it refused. Ours may not.
+    One that carried a smaller load in this test, or answers nearly all of this one, and then refuses requests twice has a result as well:
+    how many it refused. Ours may not.
     Before it is measured, it gets `warm` seconds of the same load.
     """
     if warm:
@@ -545,7 +559,7 @@ def tried(title, name, port, pids, load, seconds, cores, warm=0):
         try:
             return compare(title, {port: name}, pids, functools.partial(load, seconds=given), rounds=1, cores=cores)
         except (NoResponses, Refused) as reason:
-            if isinstance(reason, Refused) and (name == "jetgate" or given > seconds and not carried):
+            if isinstance(reason, Refused) and (name == "jetgate" or given > seconds and not (carried or nearly_all(str(reason)))):
                 raise
             print(f"{name} fails with {title} in {given} seconds: {reason}", flush=True)
             why, silent = str(reason), isinstance(reason, NoResponses)
@@ -590,7 +604,9 @@ def compare(title, names, pids, load, rounds, notes=None, cores=()):
                 with watched(pids[port], cores, clocks) as amounts:
                     rate, slowest, count = load(port)
                 after = cpu(pids[port])
-                helped = {name: (spent(own) - helped[name]) / (count / rate) / len(own) for name, own in HELPERS.items()}
+                # A client with fewer threads than cores is at its limit when all of its threads are.
+                able = {name: min(len(own), OPENED.get("threads", len(own))) if name == "wrk" else len(own) for name, own in HELPERS.items()}
+                helped = {name: (spent(own) - helped[name]) / (count / rate) / able[name] for name, own in HELPERS.items()}
                 cost, peak = (after - before) / count * 1e6, max(amounts)
                 # The time that wrk measured, without its start and its end.
                 busy = (after - before) / (count / rate) / len(cores) if cores else 1

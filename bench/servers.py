@@ -323,8 +323,9 @@ def litespeed(command, s):
         f"virtualhost bench {{\n vhRoot {s.folder}/\n configFile {s.folder}/vhost.conf\n allowSymbolLink 1\n enableScript 0\n restrained 0\n}}\n"
         f"listener web {{\n address 127.0.0.1:{s.port}\n reusePort 1\n {secure}\n map bench *\n}}\n{guard}"
     )
+    # What has the name of a file below its docRoot never gets into its cache, so the files are elsewhere.
     (s.folder / "vhost.conf").write_text(
-        f"docRoot {s.www}/\ncontext /files/ {{\n type static\n location {s.www}/\n allowBrowse 1\n}}\n"
+        f"docRoot {s.folder}/\ncontext /files/ {{\n type static\n location {s.www}/\n allowBrowse 1\n}}\n"
         "context / {\n type proxy\n handler application\n addDefaultCharset off\n}\n"
     )
     return [*command, "-n"]

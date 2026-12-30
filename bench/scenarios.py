@@ -28,6 +28,7 @@ from common import (
     FOLDER,
     HELPERS,
     MANY,
+    NoResponses,
     OPENED,
     SPREAD,
     SAME,
@@ -67,6 +68,11 @@ function request() n = n + 1; return wrk.format("GET", "/1k?page=" .. n % 1000) 
 """
 
 
+def named(port, path):
+    """Has h2load ask for a name, as a browser does. OpenLiteSpeed ends each connection over HTTP/3 that comes without one."""
+    return [f"--connect-to=127.0.0.1:{port}", f"https://www.example.org{path}"]
+
+
 def h2load(cores, port, seconds, connections, more=(), path="/1k", size=1024):
     """Like wrk() in common.py, for HTTP/2 and HTTP/3."""
     threads, connections = split(len(cores), connections)
@@ -75,12 +81,15 @@ def h2load(cores, port, seconds, connections, more=(), path="/1k", size=1024):
     log.unlink(missing_ok=True)
     command = ["taskset", "-c", ",".join(cores), "h2load", f"-t{threads}", f"-c{connections}", f"-m{STREAMS}", f"-D{seconds}"]
     command += [f"--log-file={log}", "--tls13-ciphers=TLS_AES_128_GCM_SHA256", "--groups=X25519", *more]
-    out = subprocess.run([*command, f"https://127.0.0.1:{port}{path}"], capture_output=True, text=True).stdout
+    out = subprocess.run([*command, *named(port, path)], capture_output=True, text=True).stdout
     rate, done = re.search(r"([\d.]+) req/s", out), re.search(r"(\d+) succeeded, (\d+) failed, (\d+) errored, (\d+) timeout", out)
     good, amount = re.search(r"status codes: (\d+) 2xx, 0 3xx, 0 4xx, 0 5xx", out), re.search(r"\((\d+)\) data", out)
     if not (rate and done and good and amount) or done.groups()[1:] != ("0", "0", "0"):
         sys.exit(f"port {port} did not answer every request:\n{out}")
     count = int(done[1])
+    # Under heavy load the run can end before the first answer.
+    if not count:
+        raise NoResponses(f"port {port} completed no requests. Check the load and the server log.\n{out}")
     if int(amount[1]) < 0.98 * size * count:
         sys.exit(f"port {port} sent less than {size} bytes for each request:\n{out}")
     # The third column is the time of a request in microseconds.
@@ -98,7 +107,7 @@ def speaks(port, scheme, version, path):
     return (
         found.split()
         if version is None
-        else subprocess.run(["h2load", "-n1", "-c1", *version, f"https://127.0.0.1:{port}{path}"], capture_output=True, text=True).stdout
+        else subprocess.run(["h2load", "-n1", "-c1", *version, *named(port, path)], capture_output=True, text=True).stdout
     )
 
 
@@ -112,7 +121,7 @@ def main():
     guarded, scene = scene.startswith("guarded"), scene.removeprefix("guarded")
     field = FIREWALLS if guarded else SERVERS
     setups = {base: rules(base) for base in {base for *_, base, _ in FIREWALLS.values()}} if guarded else {}
-    server, backend, load_cores = parts(heavy=8 if scene == "handshakes" else 0)
+    server, backend, load_cores = parts(heavy=8 if scene == "handshakes" else 0, alone=scene in ("files", "cache"))
     www = content({"1k": 1024, "64k": 65536})
     # The same work for every server: TLS 1.3 with the cipher and the key exchange that most browsers use on a server.
     (FOLDER / "openssl.cnf").write_text(
@@ -192,6 +201,8 @@ def main():
         try:
             with running(commands, {PORT: name}, secure=[PORT] if tls else []) as pids:
                 if scene == "cache":
+                    # OpenLiteSpeed keeps nothing in its first second.
+                    time.sleep(1)
                     for page in ["/1k", "/64k", *(f"/1k?page={n}" for n in range(1000))] if not check else ["/1k", "/1k"]:
                         status(PORT, page)
                 if guarded:
