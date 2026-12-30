@@ -59,6 +59,7 @@ mod say;
 mod secure;
 mod server;
 mod setup;
+mod shares;
 mod signature;
 mod signin;
 mod slab;

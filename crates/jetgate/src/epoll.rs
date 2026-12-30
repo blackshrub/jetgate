@@ -719,10 +719,7 @@ fn what_epoll_said_about_a_closed_descriptor_does_not_reach_the_next_one_with_it
     const COUNT: u64 = 40;
     let (mut epoll, mut buffers, mut done) = (Epoll::new().unwrap(), Buffers::new(None).unwrap(), Vec::new());
     let mut pairs: Vec<_> = (0..=COUNT).map(|_| UnixStream::pair().unwrap()).collect();
-    // The kernel gives everybody the lowest free number, so no other test takes this one in between.
-    // SAFETY: this only makes a new descriptor.
-    let high = unsafe { libc::fcntl(pairs[COUNT as usize].0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 900) };
-    assert!(high >= 900);
+    let high = crate::net::far_copy(&pairs[COUNT as usize].0, 2);
     let ready = |tag, descriptor| Job::Start(tag, Ask::Ready { descriptor, events: libc::POLLIN });
     let mut jobs = vec![ready(COUNT, high)];
     jobs.extend((0..COUNT).map(|tag| ready(tag, pairs[tag as usize].0.as_raw_fd())));

@@ -25,6 +25,8 @@ pub struct Job {
     pub regular: bool,
     /// The last answer could not be kept.
     pub alone: bool,
+    /// Only this visitor gets no page that is kept, so the old one stays.
+    pub spares_old: bool,
     pub draft: Option<Draft>,
 }
 
@@ -110,6 +112,7 @@ impl Fill {
         let Some(job) = &mut self.job else { return false };
         job.draft = if is_whole { job.draft(status, lines, now) } else { None };
         if job.draft.is_none() {
+            job.spares_old = job.is_only_for_them(status, lines, now);
             // After an error one tries at a time. All at once would not help an application in trouble.
             self.end(if status < 500 { End::NotKept } else { End::GivenUp });
             return false;
@@ -184,7 +187,13 @@ impl Fill {
         Some(old)
     }
 
-    /// The operator does not want this page in the store. Those who wait fetch it for themselves.
+    /// The operator does not want what this visitor gets in the store. Those who wait fetch it for themselves.
+    pub fn leave_out(mut self) {
+        self.job.iter_mut().for_each(|job| job.spares_old = true);
+        self.end(End::NotKept);
+    }
+
+    /// This page is not for the store. Those who wait fetch it for themselves.
     pub fn refuse(mut self) {
         self.end(End::NotKept);
     }
@@ -203,7 +212,7 @@ impl Fill {
 
     fn end(&mut self, end: End) {
         let Some(job) = self.job.take() else { return };
-        if let Some(behind) = job.errand.store.behind().filter(|_| end == End::NotKept) {
+        if let Some(behind) = job.errand.store.behind().filter(|_| end == End::NotKept && !job.spares_old) {
             behind.outdated(&job.errand.key, &job.errand.head, job.fetching.since);
         }
         job.leave(end);
@@ -217,6 +226,12 @@ impl Drop for Fill {
 }
 
 impl Job {
+    /// Whether only the request stands against keeping this answer, such as a password that came with it.
+    fn is_only_for_them(&self, status: u16, lines: &[u8], now: u64) -> bool {
+        let life = |request| rules::life(status, request, lines, &self.errand.settings, now);
+        life(&self.errand.head).is_none() && life(b"").is_some()
+    }
+
     fn draft(&self, status: u16, lines: &[u8], now: u64) -> Option<Draft> {
         let (errand, store) = (&self.errand, &self.errand.store);
         let (front, keep) = Front::read(status, lines, &errand.head, &errand.settings, now);
@@ -332,7 +347,7 @@ impl Job {
             shard.note(number, self.fetching.since, store.idle()).alone = true;
             // The application has something newer, so the old page has no use any more. One from behind the store may stand under
             // another form than the request, which did not know what the page depends on.
-            gone = self.old.as_ref().and_then(|old| {
+            gone = self.old.as_ref().filter(|_| !self.spares_old).and_then(|old| {
                 let form = store.numbered(old.front.form(&self.errand.head));
                 shard.take_if((number, form.number), |stored| Arc::ptr_eq(stored, old))
             });

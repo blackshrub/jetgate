@@ -120,6 +120,42 @@ fn tempfile(name: &str) -> std::path::PathBuf {
 
 /// `/img*` ends in the middle of a name. What follows there is no way out of its folder, for no answer that the block may give.
 #[test]
+fn a_name_with_underscores_is_judged_like_the_one_with_hyphens() {
+    let rules = "SecRuleEngine On\nSecRule REQUEST_HEADERS:X-Api-Key \"@streq evil\" \"id:1,phase:1,deny,status:403\"\n";
+    for (line, status) in [("app-underscore on", 403), ("", 502)] {
+        let config = format!("example.org {{\nlisten 127.0.0.1:0\nrules ./own.rules\napp 127.0.0.1:1\n{line}\n}}\n");
+        let server = Server::with(&config, &[("own.rules", rules)]);
+        for (name, status) in [("X-Api-Key", 403), ("X_Api_Key", status)] {
+            assert_eq!(parts(ask(&server, "/", &format!("{name}: evil\r\n")).as_bytes()).0, status, "{line} {name}");
+        }
+    }
+}
+
+#[test]
+fn a_location_of_nginx_without_a_slash_finds_the_files_beside_it() {
+    let files =
+        [("www/docs/a", "in it"), ("www/docs.html", "beside it"), ("www/docs2/a", "another"), ("manual/a", "manual"), ("above", "above")];
+    let server = |lines: &str| {
+        let config = format!("events {{}}\nhttp {{\nserver {{\nlisten 127.0.0.1:0;\n{lines}\n}}\n}}\n");
+        Server::with(&config, &files)
+    };
+    let own = server("location /docs { root www; }\nlocation /m { alias manual; }\nlocation /n { alias manual/; }");
+    for (path, text) in [
+        ("/docs/a", "in it"),
+        ("/docs.html", "beside it"),
+        ("/docs2/a", "another"),
+        ("/m/a", "manual"),
+        ("/n/a", "manual"),
+        ("/na", "manual"),
+    ] {
+        assert_eq!(own.get(path), (200, text.into()), "{path}");
+    }
+    for path in ["/docs../above", "/docs/../../above", "/m../above", "/n../above", "/n..%2fabove"] {
+        assert!([400, 404].contains(&own.get(path).0), "{path}");
+    }
+}
+
+#[test]
 fn a_block_for_a_part_of_a_name_stays_in_its_folder() {
     let folder = tempfile("part");
     fs::create_dir_all(folder.join("img/1")).unwrap();

@@ -290,6 +290,13 @@ impl Spot {
         result(unsafe { libc::unlinkat(self.folder.as_raw_fd(), self.name.as_ptr(), if is_folder { libc::AT_REMOVEDIR } else { 0 }) })
     }
 
+    /// Lets this and another one change places in one step.
+    fn change_places(&self, other: &Self) -> io::Result<()> {
+        let (from, to, flags) = (self.folder.as_raw_fd(), other.folder.as_raw_fd(), libc::RENAME_EXCHANGE);
+        // SAFETY: both names end with a zero.
+        result(unsafe { libc::syscall(libc::SYS_renameat2, from, self.name.as_ptr(), to, other.name.as_ptr(), flags) } as i32)
+    }
+
     /// Gives this another place. Without `replaces`, nothing may be there.
     fn go_to(&self, other: &Self, replaces: bool) -> io::Result<()> {
         let go = |flags: libc::c_uint| {
@@ -792,21 +799,22 @@ impl Work {
         Ok((goal, target))
     }
 
-    /// Lets something take the place of what is there, or puts that back if it fails.
-    fn replace(
-        &self,
-        goal: &Spot,
-        target: Option<&Metadata>,
-        is_folder: bool,
-        come: impl FnOnce(bool) -> io::Result<()>,
-    ) -> io::Result<()> {
+    /// Gives something the place of what is there, which goes for good. At every moment one of the two is there.
+    fn put(&self, new: &Spot, goal: &Spot, target: Option<&Metadata>, is_folder: bool) -> io::Result<()> {
         // A file takes the place of another one in one step.
-        let Some(target) = target.filter(|target| is_folder || target.is_dir()) else { return come(target.is_some()) };
+        let Some(target) = target.filter(|target| is_folder || target.is_dir()) else { return new.go_to(goal, target.is_some()) };
         let aside = goal.beside()?;
-        goal.go_to(&aside, false)?;
-        if let Err(e) = come(false) {
-            aside.go_to(goal, false)?;
-            return Err(e);
+        match new.change_places(goal) {
+            Ok(()) => new.go_to(&aside, false)?,
+            // Some file systems cannot do that, and no folder changes places with one that is in it.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
+                goal.go_to(&aside, false)?;
+                if let Err(e) = new.go_to(goal, false) {
+                    aside.go_to(goal, false)?;
+                    return Err(e);
+                }
+            }
+            Err(e) => return Err(e),
         }
         self.remove(&aside, target.is_dir(), None, 0, &mut Left::default());
         Ok(())
@@ -828,7 +836,7 @@ impl Work {
             self.may_go(&spot, &self.here, Some(there))?;
         }
         let mut left = Left::default();
-        let moved = match self.replace(&goal, target.as_ref(), old.is_dir(), |replaces| spot.go_to(&goal, replaces)) {
+        let moved = match self.put(&spot, &goal, target.as_ref(), old.is_dir()) {
             // It lies on another file system.
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) && (old.is_dir() || old.is_file()) => {
                 let copied = self.copy_all(&goal, target.as_ref(), there, &mut left);
@@ -883,37 +891,37 @@ impl Work {
     /// Copies what the request is about.
     fn copy_all(&self, goal: &Spot, target: Option<&Metadata>, there: &Place, left: &mut Left) -> io::Result<()> {
         let (about, source) = self.source()?;
-        if !about.is_dir() {
+        let is_folder = about.is_dir();
+        if !is_folder && !target.is_some_and(Metadata::is_dir) {
             let again = Spot { folder: goal.folder.try_clone()?, name: goal.name.clone() };
-            return self
-                .copy_file(&source, &about, again, |arrival| self.replace(goal, target, false, |replaces| arrival.arrive(replaces)));
+            return self.copy_file(&source, &about, again, target.is_some());
         }
         // Nobody sees a folder that is only half full, and what it replaces stays until then.
         let beside = goal.beside()?;
+        if !is_folder {
+            let again = Spot { folder: beside.folder.try_clone()?, name: beside.name.clone() };
+            self.copy_file(&source, &about, again, false)?;
+            let result = self.put(&beside, goal, target, false);
+            return result.inspect_err(|_| self.remove(&beside, false, None, 0, &mut Left::default()));
+        }
         beside.make_folder(self.drive.mode)?;
         let paths = [&self.here, there].map(|place| place.member(b"", false));
         let filled = if self.depth == Depth::Zero { Ok(()) } else { self.fill(&source, &beside, [&paths[0], &paths[1]], 0, left) };
-        let result = filled.and_then(|()| self.replace(goal, target, true, |replaces| beside.go_to(goal, replaces)));
+        let result = filled.and_then(|()| self.put(&beside, goal, target, true));
         if result.is_err() {
             self.remove(&beside, true, None, 0, &mut Left::default());
         }
         result
     }
 
-    fn copy_file(
-        &self,
-        mut source: &File,
-        about: &Metadata,
-        goal: Spot,
-        arrive: impl FnOnce(&mut Arrival) -> io::Result<()>,
-    ) -> io::Result<()> {
+    fn copy_file(&self, mut source: &File, about: &Metadata, goal: Spot, replaces: bool) -> io::Result<()> {
         let mut arrival = Arrival::new(goal)?;
         arrival.has_room(about.size())?;
         io::copy(&mut source, &mut &*arrival.file)?;
         let mode = self.drive.mode.unwrap_or(about.mode() & 0o777);
         say_again(&arrival, &said_about(source, None));
         write_out(&arrival, Some(mode), about.modified().ok())?;
-        arrive(&mut arrival)
+        arrival.arrive(replaces)
     }
 
     /// Copies all that is in a folder into a new one. The paths are those of both folders.
@@ -947,7 +955,7 @@ impl Work {
             }
             let how = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW;
             let file = links::open_at(Some(source), &name, how)?;
-            self.copy_file(&file, &file.metadata()?, to, |arrival| arrival.arrive(false))?;
+            self.copy_file(&file, &file.metadata()?, to, false)?;
         }
         Ok(())
     }

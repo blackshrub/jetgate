@@ -381,6 +381,22 @@ fn steer(socket: &OwnedFd, count: u32) -> io::Result<()> {
     checked(unsafe { libc::setsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ATTACH_REUSEPORT_CBPF, value, length) }).map(|_| ())
 }
 
+/// A copy with a number that stays free once it is closed. The kernel gives everybody the lowest free one, but some tests hold more than a
+/// thousand, so this one is close to the end. Each test that wants one has a `place` of its own.
+#[cfg(test)]
+pub fn far_copy(of: &impl AsRawFd, place: i32) -> i32 {
+    expect_connections(0);
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: the first call gets a valid struct, the second one only makes a new descriptor.
+    let (first, copy) = unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit), 0);
+        let first = limit.rlim_cur.min(100_000) as i32 - 100 * place;
+        (first, libc::fcntl(of.as_raw_fd(), libc::F_DUPFD_CLOEXEC, first))
+    };
+    assert!((first..first + 100).contains(&copy), "{copy} instead of {first}");
+    copy
+}
+
 /// Allows as many open connections as the system lets this process ask for, and makes room for this many of them. Once there
 /// are several threads, all of them have to wait for up to a tenth of a second whenever the kernel makes more room, just when
 /// many visitors come at once.

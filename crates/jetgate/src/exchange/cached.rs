@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     http::{self, Body, Head, write_field},
-    known::{Known, bare},
+    known::{CONDITIONS, Known, bare},
     own::Own,
     part::{Part, Shared, Text},
     records,
@@ -467,6 +467,14 @@ async fn follow<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, app: &'s App, 
     }
 }
 
+/// Whether the application has seen a header of this visitor that no page for everybody is asked for with.
+fn has_words_of_its_own(known: &Known) -> bool {
+    let (for_all, own) = (known.replaced(true), known.replaced(false));
+    let is_own =
+        |name: &[u8]| for_all.has(name) && !own.has(name) && !CONDITIONS.iter().any(|one| one.as_bytes().eq_ignore_ascii_case(name));
+    http::lines(known.lines()).any(|(name, _)| is_own(name))
+}
+
 /// Asks the store about the head of an answer. Returns what is done if the visitor does not get this answer. `is_start` says that there is
 /// more of the page than this answer has.
 pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[u8], is_whole: bool, is_start: bool) -> Option<Read<'s>> {
@@ -484,10 +492,15 @@ pub fn read<'s>(plan: &mut Plan<'s>, app: &'s App, r: &http::Response, bytes: &[
         return fill.refresh(lines, now).map(|page| Read::Stop(Next::Stored(page, app), is_whole));
     }
     let known = &plan.known;
-    if bound::offer(r).is_some() || known.area.settings.cache.leave_out.iter().any(|text| known.holds(text)) {
+    if bound::offer(r).is_some() {
         fill.refuse();
+    } else if known.area.settings.cache.leave_out.iter().any(|text| known.holds(text)) {
+        fill.leave_out();
     } else if !plan.asks_page && parts::may_come_in_parts(known, app, r) {
         fill.leave_to_next(&parts::but_length(lines), now);
+    } else if !plan.asks_page && has_words_of_its_own(known) {
+        // The application may have answered to them, and nobody else has sent them. The next one is asked for without.
+        fill.leave_to_next(lines, now);
     } else {
         let is_kept = if is_start { fill.head_in_parts(&parts::but_length(lines), now) } else { fill.head(r.status, lines, now) };
         plan.fill = is_kept.then_some(fill);

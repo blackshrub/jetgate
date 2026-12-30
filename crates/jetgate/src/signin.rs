@@ -6,15 +6,16 @@ use crate::{
     http::write_field,
     issuers::{Issuers, Source, place},
     known::{self, Known},
-    learned::network,
     route::{self, Next},
     runtime::{here, sleep},
-    say, token,
+    say,
+    shares::{Share, Shares},
+    token,
 };
 use ::signin::{Attempt, Exchange, Expected, Provider, Purpose, Seal, Session, printable};
 use aws_lc_rs::{
     constant_time::verify_slices_are_equal,
-    digest::{SHA256, digest},
+    digest::{Context, SHA256, digest},
     rand,
 };
 use certificates::Client;
@@ -29,7 +30,7 @@ use std::{
     path::Path,
     process,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, LazyLock, OnceLock, PoisonError, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
         mpsc::{self, TryRecvError},
     },
@@ -58,12 +59,11 @@ const SILENT: &str = "The sign-in service does not answer. Try again in a minute
 static HAS_DOORS: AtomicBool = AtomicBool::new(false);
 /// So many attempts of a browser can be open. With the cookies of more, its requests would be too long.
 const OPEN: usize = 5;
-/// For so many visitors who come back the provider can be asked at the same time, and for so many from one network, so that nobody
-/// takes all the places.
-const MOST: usize = 32;
-const MOST_ALIKE: usize = 8;
-/// The networks of those for whom it is asked now.
-static ASKED: Mutex<Vec<IpAddr>> = Mutex::new(Vec::new());
+/// For so many visitors who come back the provider can be asked at the same time, and for so many from one network.
+static ASKED: Shares = Shares::new(128, 8);
+/// Sessions that were signed out before their time was up, each as a sum with the second in which it ends by itself. So many at most.
+static ENDED: LazyLock<RwLock<HashMap<[u8; 32], u64>>> = LazyLock::new(RwLock::default);
+const MOST_ENDED: usize = 100_000;
 /// So long somebody who comes back waits for the provider, and the time between two looks for its answer.
 const LIMIT: Duration = Duration::from_secs(10);
 const PAUSE: Duration = Duration::from_millis(20);
@@ -301,8 +301,7 @@ pub async fn come_back<'s>(known: &mut Known<'s>) -> Next<'s> {
     }
 }
 
-/// Signs somebody out, here and at the provider. A copy of a cookie that somebody has kept stays valid until its time is up, because no
-/// server keeps a list.
+/// Signs somebody out, here and at the provider. A copy of the cookie ends with it, as long as this server runs.
 pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
     write_field(b"cache-control", b"no-store", &mut known.extra);
     let Some(origin) = origin(known).filter(|_| is_safe(known)) else {
@@ -315,7 +314,9 @@ pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
     }
     let found = rules(known).find_map(|rule| {
         let door = door(known, rule)?;
-        door.session(known, rule).is_some().then_some((rule, door))
+        let (sum, session) = door.open(known, rule)?;
+        end(sum, session.until);
+        Some((rule, door))
     });
     set_cookie(known, SESSION, "", 0);
     let Some((rule, door)) = found else { return page(&OUT, "Sign in again", "/") };
@@ -325,6 +326,17 @@ pub async fn sign_out<'s>(known: &mut Known<'s>) -> Next<'s> {
     match provider.and_then(|provider| provider.way_out(&rule.client, &back, SIGNED_OUT)) {
         Some(address) => Next::Move(303, address.into_bytes()),
         None => page(&OUT_HERE, "Sign in again", "/"),
+    }
+}
+
+/// Notes that a session counts no more, although its time is not up.
+fn end(sum: [u8; 32], until: u64) {
+    let (now, mut ended) = (here().second(), ENDED.write().unwrap_or_else(PoisonError::into_inner));
+    if ended.len() >= MOST_ENDED {
+        ended.retain(|_, until| now < *until);
+    }
+    if ended.len() < MOST_ENDED {
+        ended.insert(sum, until);
     }
 }
 
@@ -420,33 +432,6 @@ fn note(said: &AtomicU64, why: &str) {
     }
 }
 
-/// A place among those for whom the provider is asked. It is free again as soon as this is dropped.
-struct Slot(IpAddr);
-
-impl Slot {
-    fn take(client: IpAddr) -> Option<Self> {
-        let (own, mut asked) = (network(client.to_canonical()), Self::all());
-        let alike = asked.iter().filter(|other| **other == own).count();
-        (asked.len() < MOST && alike < MOST_ALIKE).then(|| {
-            asked.push(own);
-            Self(own)
-        })
-    }
-
-    fn all() -> MutexGuard<'static, Vec<IpAddr>> {
-        ASKED.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let mut asked = Self::all();
-        if let Some(own) = asked.iter().position(|other| *other == self.0) {
-            asked.swap_remove(own);
-        }
-    }
-}
-
 /// What has to be known to ask the provider who has come back.
 struct Question {
     source: Arc<Source>,
@@ -465,7 +450,7 @@ struct Question {
 
 impl Question {
     /// Has a thread ask, and waits for what it finds out. No worker stands still meanwhile.
-    async fn answer(self, slot: Slot) -> Result<Session, Trouble> {
+    async fn answer(self, slot: Share) -> Result<Session, Trouble> {
         let (limit, (send, found)) = (self.limit, mpsc::channel());
         let work = move || {
             let _slot = slot;
@@ -542,8 +527,22 @@ impl Door {
     /// The session in the cookie: whole, made for this place and not over. Whether it is one of those that `for` names
     /// is another question.
     fn session(&self, known: &Known, rule: &SignIn) -> Option<Session> {
+        self.open(known, rule).map(|(_, session)| session)
+    }
+
+    /// The session that came along, and the sum by which it is known when it has ended.
+    fn open(&self, known: &Known, rule: &SignIn) -> Option<([u8; 32], Session)> {
         let (seal, realm, now) = (self.seal.get()?, realm(known, rule), here().second());
-        known.cookies(SESSION).find_map(|sealed| Session::from_text(&seal.open(Purpose::Session, &realm, sealed)?, now))
+        known.cookies(SESSION).find_map(|sealed| {
+            let text = seal.open(Purpose::Session, &realm, sealed)?;
+            let mut sum = Context::new(&SHA256);
+            [realm.as_bytes(), b"\n", text.as_ref()].iter().for_each(|part| sum.update(part));
+            let sum = sum.finish().as_ref().try_into().ok()?;
+            if ENDED.read().unwrap_or_else(PoisonError::into_inner).contains_key(&sum) {
+                return None;
+            }
+            Some((sum, Session::from_text(&text, now)?))
+        })
     }
 
     /// Waits for the first answer of the provider, 10 seconds at most.
@@ -583,8 +582,9 @@ impl Door {
             return Err((what, printable(&format!("The provider says {error}. {about}"))));
         }
         let code = field(known, "code").ok_or_else(|| (FAILED, "The provider sent no code.".to_owned()))?;
-        let slot = Slot::take(known.client.ip()).ok_or_else(|| {
-            let text = format!("At this moment {MOST} others are on their way back, or {MOST_ALIKE} from the network of this one.");
+        let slot = ASKED.take(known.client.ip()).ok_or_else(|| {
+            let text =
+                format!("At this moment {} others are on their way back, or {} from the network of this one.", ASKED.most, ASKED.of_one);
             (BUSY, text)
         })?;
         let (claims, keep) = shared(known, rule);
@@ -729,18 +729,6 @@ pub fn without_own(lines: &[u8]) -> Cow<'_, [u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn nobody_takes_the_places_of_all_others() {
-        let places = |address: &str, count: usize| (0..count).map_while(|_| Slot::take(address.parse().unwrap())).collect::<Vec<_>>();
-        // One household has many addresses of the new kind.
-        let first: Vec<_> = ["2001:db8::1", "2001:db8::2"].into_iter().flat_map(|address| places(address, 5)).collect();
-        assert_eq!(first.len(), MOST_ALIKE);
-        let others: Vec<_> = (1..=5).map(|last| places(&format!("203.0.{last}.1"), 9)).collect();
-        assert_eq!(others.iter().map(Vec::len).sum::<usize>(), MOST - MOST_ALIKE);
-        drop(first);
-        assert_eq!(places("198.51.100.1", 1).len(), 1);
-    }
 
     #[test]
     fn no_application_sees_a_cookie_of_jetgate() {

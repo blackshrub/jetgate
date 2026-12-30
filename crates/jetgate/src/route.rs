@@ -362,9 +362,13 @@ pub fn allowed<'s>(known: &mut Known<'s>) -> Option<Next<'s>> {
             let text = format!("{client} may not take pages out of the cache. This line allows it: cache-purge from {client}\n");
             return Some(Next::Say(403, "text/plain", text.into_bytes()));
         }
-        if is_meant || purge.when.iter().any(|text| known.holds(text)) {
+        if is_meant {
             known.purge = Some(purge);
             return None;
+        }
+        // Anybody can send what this line looks for, so they need the password as well.
+        if purge.when.iter().any(|text| known.holds(text)) {
+            known.purge = Some(purge);
         }
     }
     let mut is_enough = settings.any && said == Some(true);

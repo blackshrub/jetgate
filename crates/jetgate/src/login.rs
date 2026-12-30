@@ -4,9 +4,10 @@ use crate::{
     careless, clock,
     known::Known,
     later::Later,
-    runtime::{self, here},
+    runtime::{self, here, sleep},
     say, server,
     setup::{self, Live},
+    shares::Shares,
 };
 use aws_lc_rs::{hmac, rand::SystemRandom};
 use config::model::Users;
@@ -16,6 +17,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     io::{self, ErrorKind},
+    net::IpAddr,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{
@@ -36,6 +38,8 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const NAMED: usize = 10;
 
 static CHECKS: Later = Later::wide("passwords", 5);
+/// So many passwords wait for their check, and so many of them from one network. The others wait until one of those is done.
+static PLACES: Shares = Shares::new(256, 8);
 static RIGHT: LazyLock<Right> = LazyLock::new(|| Right {
     key: hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).expect("the kernel has random numbers"),
     sums: RwLock::default(),
@@ -156,7 +160,7 @@ pub fn known(known: &Known, login: &Login) -> Option<Outcome> {
 /// Has the password checked. Nobody waits for that but this visitor.
 pub async fn check<'s>(known: &mut Known<'s>, login: &'s Login) {
     let outcome = match Question::of(known, login) {
-        Ok(question) => question.ask().await,
+        Ok(question) => question.ask(known.client.ip()).await,
         Err(status) => Err(status),
     };
     known.login = Some((login, outcome));
@@ -177,13 +181,33 @@ impl Question {
         Ok(Self { passwords, name, password, is_listed, sum })
     }
 
-    async fn ask(self) -> Outcome {
+    async fn ask(self, client: IpAddr) -> Outcome {
+        let (mut left, mut pause) = (PATIENCE, Duration::from_millis(5));
+        let place = loop {
+            if let Some(place) = PLACES.take(client) {
+                break place;
+            }
+            if left.is_zero() {
+                return Err(503);
+            }
+            sleep(pause).await;
+            // Most of the files of a page come with the password that was right a moment ago.
+            if self.sum.is_some_and(|sum| RIGHT.has(&sum)) {
+                return Ok(self.name);
+            }
+            (left, pause) = (left.saturating_sub(pause), (pause * 2).min(Duration::from_millis(200)));
+        };
         let (worker, shared) = server::place().ok_or(503u16)?;
         let (call, make) = runtime::call();
         let (name, is_right) = (self.name.clone(), Arc::new(AtomicBool::new(false)));
-        let answer = is_right.clone();
+        let answer = Arc::downgrade(&is_right);
         let job = move || {
-            answer.store(self.is_right(), Release);
+            // Nobody waits for it any more if the visitor has left.
+            if answer.strong_count() > 0 {
+                let is_right = self.is_right();
+                answer.upgrade().iter().for_each(|answer| answer.store(is_right, Release));
+            }
+            drop(place);
             shared.tell(worker, make);
         };
         here().limit(PATIENCE);

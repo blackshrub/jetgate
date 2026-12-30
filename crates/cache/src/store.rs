@@ -503,7 +503,7 @@ impl Errand {
         let place = (self.number, form, self.store.serial.fetch_add(1, Relaxed));
         let fetching = Fetching::new(self.key.clone(), now);
         shard.fetching.insert(place, fetching.clone());
-        Fill::new(Job { errand: self, place, fetching, old, regular, alone, draft: None })
+        Fill::new(Job { errand: self, place, fetching, old, regular, alone, spares_old: false, draft: None })
     }
 }
 

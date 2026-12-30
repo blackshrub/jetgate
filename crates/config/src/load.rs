@@ -3422,18 +3422,30 @@ impl Loader {
         let is = |word: Option<&&Word>, text: &str| word.is_some_and(|word| word.text == text && !word.quoted);
         let mut words = line.words[1..].iter().peekable();
         let Some(first) = words.next() else { return self.needs(line, None, what).unwrap_or_default() };
-        let mut signature = self.text(first);
+        let (mut signature, mut end) = (self.text(first), None);
         // The time may also stand behind a comma, as nginx writes it.
         if words.next_if(|word| is(Some(word), "until")).is_some() || first.comma {
             let Some(until) = words.next() else { return self.needs(line, None, "a time after until").unwrap_or_default() };
             signature.0.push(fixed(","));
-            signature.0.extend(self.text(until).0);
+            let time = self.text(until);
+            end = Some((until, time.clone()));
+            signature.0.extend(time.0);
         }
         if !is(words.peek(), "of") {
             return self.needs(line, words.next(), what).unwrap_or_default();
         }
         let Some(text) = words.nth(1) else { return self.needs(line, None, what).unwrap_or_default() };
         let mut signed = Signed { signature, of: self.text(text), is_md5: false, lets_pass: false };
+        // Whoever finds the time in the signature signs what stands there.
+        let is_covered = |value: &Value| signed.of.values().any(|own| own == value || *own == Value::SignedUntil);
+        if let Some((until, _)) = end.filter(|(_, time)| !time.values().all(is_covered)) {
+            let why = "the signature says nothing about this time, so anybody can write a later one into the link";
+            let fix = format!(
+                "Sign the time too, as in: of \"{}{{path}} my-secret\". The program that makes the links has to do the same.",
+                until.text
+            );
+            self.careless(until.at, why, Fix::Do(fix));
+        }
         for word in words {
             match &*word.text {
                 "md5" => signed.is_md5 = true,
@@ -4401,12 +4413,13 @@ impl Loader {
                 if !is_file {
                     self.whole_machine(root);
                 }
+                let is_plain = self.alone && !is_file && skip > 0 && !root.text.ends_with('/');
                 let mut root = self.text(root);
                 if !is_file && let Some(crate::value::Piece::Fixed(end)) = root.0.last_mut() {
                     let short = end.trim_end_matches('/').len();
                     end.truncate(short);
                 }
-                settings.root = Some(Folder { root, skip, is_file });
+                settings.root = Some(Folder { root, skip, is_file, is_plain });
                 Some(Answer::Files)
             }
             "app" if words.first().is_some_and(|first| is_grpc(&first.text)) => self.grpc(line, words).map(Answer::App),
@@ -5363,6 +5376,16 @@ mod tests {
         let public = ["example.com", "a.b.example.org", "*.example.com", "8.8.8.8", "[2606:4700::1111]"];
         let others = ["localhost", "nas", "a.local", "10.0.0.1", "192.0.2.1", "[::1]", "[fd00::1]", "100.64.0.1", "~^a", ""];
         assert!(public.iter().all(|name| is_public(name)) && !others.iter().any(|name| is_public(name)));
+    }
+
+    #[test]
+    fn a_link_does_not_say_by_itself_how_long_it_is_good() {
+        let site = |rest: &str| read(&format!("localhost {{\nfiles /var/www\nsigned {{query.s}} until {{query.until}} of {rest}\n}}"));
+        for text in ["\"{query.until}{path} key\"", "\"{path} {signed.until} key\""] {
+            assert!(site(text).is_ok(), "{text}");
+        }
+        let said = site("\"{path} key\"").err().unwrap();
+        assert!(said.contains("anybody can write a later one"), "{said}");
     }
 
     #[test]

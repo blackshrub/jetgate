@@ -47,7 +47,8 @@ regardless of the configuration.
 
 ## Responses that are not stored
 
-- Responses with `Set-Cookie`, with `Cache-Control: private`, `no-store` or `no-cache`, or with `Vary: *`.
+- Responses with `Set-Cookie`, with `Cache-Control: private`, `no-store` or `no-cache`, or with `Vary: *`. An `X-Accel-Expires` of the
+  application server takes precedence over `Cache-Control`.
 - Responses to requests with `Authorization`, unless the application server sends `public`, `s-maxage` or `must-revalidate`.
 - Responses to methods other than `GET` and `HEAD`, partial responses, and responses that were interrupted.
 
@@ -199,7 +200,7 @@ During an upgrade, jetgate transfers cached pages to the new process. At a full 
 | `cache-skip {query.fresh}` | With one of these values, the request is sent to the application server, and the new response is stored for all clients. | |
 | `cache-leave-out {cookie.session}` | With one of these values, the response is not stored. A response that is already stored is still delivered. | |
 | `cache-purge from private` | Addresses that may remove pages with the method `PURGE`. | `PURGE` is forwarded to the application server |
-| `cache-purge if {header.x-gone}` | Removes the page if one of these values is present, for any method. The response is an empty 204. | |
+| `cache-purge if {header.x-gone}` | Removes the page if one of these values is present, for any method. The response is an empty 204. Every client can send such a header: restrict the block with `allow` or `login`, or compare with a secret. | |
 | `purge default {header.x-key}` | In a block: removes the page with this cache key. | |
 | `cache-store pictures 1GB idle 7d` | Above the sites: a separate store, used by `cache 7d in pictures`. A page that nobody requests leaves the memory after the time behind `idle`. | one store of 256 MB for all sites, `idle 1h` |
 | `cache-store pictures 1GB disk /var/cache/pictures 200GB` | The same store, with a folder for up to 200 GB of pages. | in memory only |

@@ -1480,15 +1480,15 @@ pub mod tests {
         async fn use_again() -> usize {
             let (other, held) = UnixStream::pair().unwrap();
             held.set_nonblocking(true).unwrap();
-            // The other tests of this program get the lowest numbers that are free, so none of them gets this one once it is closed.
-            // SAFETY: the connection is open, and the call takes no pointer.
-            let number = unsafe { libc::fcntl(held.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 900) };
-            assert!(number >= 900);
+            let number = crate::net::far_copy(&held, 1);
             let first = Socket::accepted(number);
             let writer = write_soon(other);
             first.receive().await.unwrap();
             drop(first);
-            sleep(Duration::from_millis(5)).await;
+            // SAFETY: the call takes no pointer.
+            while unsafe { libc::fcntl(number, libc::F_GETFD) } >= 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
             // Something comes for the one who is gone, while the next one has the number.
             writer.join().unwrap().write_all(b"Hello?").unwrap();
             let (other, own) = UnixStream::pair().unwrap();

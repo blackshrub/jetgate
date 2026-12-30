@@ -97,6 +97,21 @@ fn answers_for_one_who_logged_in_need_a_permission() {
 }
 
 #[test]
+fn a_visitor_with_a_password_does_not_take_the_old_page_from_the_others() {
+    let site = Site::new(1 << 20, |_| ());
+    assert!(site.put("/", "", "Cache-Control: max-age=1, stale-if-error=60\r\n", b"old", NOW).is_some());
+    let mut fill = site.fetch("/", "authorization: Basic YTpi\r\n", NOW + 2000);
+    assert!(!fill.head(200, b"Cache-Control: max-age=60\r\n", NOW + 2000));
+    assert!(matches!(site.ask("/", "", NOW + 2001), Found::Renew { .. }), "nothing is left");
+    let Found::Renew { fill, .. } = site.ask("/", "", NOW + 2001) else { panic!() };
+    fill.leave_out();
+    let Found::Renew { mut fill, .. } = site.ask("/", "", NOW + 2001) else { panic!() };
+    // The page itself has become private.
+    assert!(!fill.head(200, b"Cache-Control: private\r\n", NOW + 2001));
+    assert!(matches!(site.ask("/", "", NOW + 2002), Found::Fetch(_)));
+}
+
+#[test]
 fn only_get_and_head() {
     let site = Site::new(1 << 20, |_| ());
     let ask = |method| site.store.find(&Ask { method, key: b"/", head: b"", settings: &site.settings }, NOW);

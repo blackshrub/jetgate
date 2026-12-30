@@ -3418,6 +3418,8 @@ impl Translator<'_> {
                     name = "file";
                     to.text
                 }
+                // What follows `/docs` stands behind the slash or, without one, directly behind the name.
+                Reach::Start(path) if !path.ends_with('/') && to.text.ends_with('/') => format!("{before}/"),
                 _ => before,
             };
             if to.text.is_empty() {

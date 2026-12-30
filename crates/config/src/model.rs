@@ -410,6 +410,8 @@ pub struct Folder {
     pub skip: usize,
     /// The root names the file itself.
     pub is_file: bool,
+    /// The rest of the path follows without a slash, as nginx has it: `/docs.html` for a `location /docs`.
+    pub is_plain: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

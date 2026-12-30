@@ -372,15 +372,19 @@ fn who_signs_out_does_so_at_the_provider_too() {
     house.signs_out.store(true, SeqCst);
     let server = house.server("");
     let (back, attempt) = house.sign_in(&server, "/", |claims| claims);
-    let session = format!("Cookie: {}\r\n", session_of(&come_back(&server, &back, &attempt)));
+    let first = format!("Cookie: {}\r\n", session_of(&come_back(&server, &back, &attempt)));
+    let session = house.cookie(&anna(FAR));
     let back = format!("https%3A%2F%2F{HOST}%2F.jetgate%2Flogin");
-    for method in ["GET", "HEAD", "POST"] {
-        let answer = sign_out(&server, method, &session);
+    for (method, own) in [("GET", &first), ("HEAD", &house.cookie(&anna(FAR - 1))), ("POST", &house.cookie(&anna(FAR - 2)))] {
+        has(&ask(&server, "/", own), &["HTTP/1.1 200 "]);
+        let answer = sign_out(&server, method, own);
         has(&answer, &["HTTP/1.1 303 ", "cache-control: no-store\r\n", NO_SESSION]);
         assert!(line(&answer, "location").starts_with(&format!("http://{}/end_session_endpoint?", house.address())), "{answer}");
         for (name, value) in [("client_id", "shop"), ("post_logout_redirect_uri", back.as_str()), ("state", "signed-out")] {
             assert_eq!(field(&answer, name), value, "{name}");
         }
+        // Whoever has kept a copy of the cookie does not come in with it.
+        has(&ask(&server, "/", own), &["HTTP/1.1 401 "]);
     }
     // The provider sends them back. Not every one sends the state along.
     for back in ["/.jetgate/login?state=signed-out", "/.jetgate/login"] {

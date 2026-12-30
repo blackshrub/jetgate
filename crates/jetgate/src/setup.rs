@@ -197,7 +197,7 @@ const QUIET: u32 = 10;
 
 /// What a server in front of an application says: who asks, for what, and who has logged in. An application believes it, so nobody else
 /// brings it along. An answer that everybody gets is never asked for with it.
-pub const OF_PROXIES: [&str; 28] = [
+pub const OF_PROXIES: [&str; 29] = [
     "cf-connecting-ip",
     "fastly-client-ip",
     "forwarded",
@@ -219,6 +219,7 @@ pub const OF_PROXIES: [&str; 28] = [
     "x-forwarded-uri",
     "x-forwarded-user",
     "x-host",
+    "x-http-host-override",
     "x-original-host",
     "x-original-uri",
     "x-original-url",
@@ -752,7 +753,11 @@ impl Live {
             let root = area.settings.root.as_ref()?;
             let Some(Piece::Fixed(start)) = root.root.0.first() else { return None };
             // What a name begins with is no folder yet.
-            let whole = if root.root.0.len() > 1 || root.is_file { &start[..=start.rfind('/')?] } else { &**start };
+            let whole = match () {
+                () if root.is_plain => &start[..start.rfind('/').map_or(0, |end| end + 1)],
+                () if root.root.0.len() > 1 || root.is_file => &start[..=start.rfind('/')?],
+                () => &**start,
+            };
             Some(base.join(whole))
         };
         blocks(&self.config).into_iter().filter_map(|(_, area)| folder(area)).collect()

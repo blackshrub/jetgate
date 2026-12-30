@@ -8,6 +8,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering::SeqCst},
     thread,
     time::{Duration, Instant},
 };
@@ -617,6 +618,34 @@ fn a_drive_for_a_part_of_a_name_stays_in_its_folder() {
     }
     assert_eq!(status(&server, "MOVE /files/a.txt", "Destination: /files/c.txt\r\n", ""), 201);
     assert_eq!(tree(&server.folder.join("www")).len(), 3);
+}
+
+/// A server that ends in the middle would otherwise leave the only copy under a name that nobody sees.
+#[test]
+fn a_folder_is_there_at_every_moment_while_it_is_replaced() {
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\n/files/* {\nfiles www\nallow all\nwebdav on\n}\n}\n";
+    let server = writable(config, &[("www/new/a.txt", "a"), ("www/one.txt", "one"), ("www/goal/b.txt", "b")]);
+    let (goal, is_over) = (server.folder.join("www/goal"), AtomicBool::new(false));
+    let missed = thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let mut missed = 0;
+            while !is_over.load(SeqCst) {
+                missed += usize::from(fs::symlink_metadata(&goal).is_err());
+            }
+            missed
+        });
+        for _ in 0..60 {
+            assert_eq!(status(&server, "COPY /files/new/", "Destination: /files/goal/\r\n", ""), 204);
+            assert_eq!(status(&server, "COPY /files/one.txt", "Destination: /files/goal\r\n", ""), 204);
+            assert_eq!(status(&server, "COPY /files/new/", "Destination: /files/goal/\r\n", ""), 204);
+            assert_eq!(status(&server, "COPY /files/new/", "Destination: /files/other/\r\n", ""), 201);
+            assert_eq!(status(&server, "MOVE /files/other/", "Destination: /files/goal/\r\n", ""), 204);
+        }
+        is_over.store(true, SeqCst);
+        watch.join().unwrap()
+    });
+    assert_eq!(missed, 0, "the folder was gone for a moment");
+    assert_eq!(tree(&server.folder.join("www")).len(), 5, "{:?}", tree(&server.folder.join("www")));
 }
 
 /// Of two who change the same version of a file, only one gets through, and the file keeps its rights.

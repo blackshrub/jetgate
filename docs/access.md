@@ -389,6 +389,9 @@ supports this ([RP-Initiated Logout](https://openid.net/specs/openid-connect-rpi
 <form method="post" action="/.jetgate/logout"><button>Sign out</button></form>
 ```
 
+A copy of the cookie is no longer accepted afterwards either. Each server remembers this for the sessions that end there, until it is
+restarted.
+
 Some providers keep a separate list of permitted addresses for this purpose. Enter the same return address there. If another website links
 to this path, the visitor is asked before the session ends.
 
@@ -465,6 +468,8 @@ example.com {
   downloads and for pages that take long to create.
 - **Several limits:** the limits of a path apply in addition to those of the site. `limit none` removes all limits that were set before it.
 - **Status code:** `limit-status 503` replaces the status 429.
+- **Passwords:** next to `login`, a limit is applied before the password is checked, so a client over the limit cannot test any further
+  passwords. A limit with `per {user}` is applied after the check, because the name is certain only then.
 - **IPv6:** a connection receives a whole network of addresses, and a client could send each request from another one. All addresses of a
   network with 64 bits therefore count as one client. `per {client}` counts each address separately.
 - **Invented values:** a client can send another API key with each request, or none. Next to `per {header.x-api-key}`, therefore add a
@@ -602,7 +607,8 @@ echo "https://example.com$path?until=$until&s=$s"
 
 - **Status codes:** an invalid signature results in status 403, an expired link in status 410. [`errors`](errors.md) can show a page of your
   own for both.
-- **Protected values:** a client cannot change any value that is part of the signed text. `{path}` restricts the link to one file, and
+- **Protected values:** a client cannot change any value that is part of the signed text. The time after `until` has to be one of them, or
+  anybody could extend a link. `jetgate check` refuses a line without it. `{path}` restricts the link to one file, and
   `{client}` restricts it to one address.
 - **Secret:** replace `my-secret` with a long secret of your own, and leave it at the end of the text.
 - **Encoding:** the signature can be written in hexadecimal digits or in either base64 alphabet, with or without `=` at the end.

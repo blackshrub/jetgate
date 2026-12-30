@@ -415,6 +415,65 @@ fn nobody_can_change_a_page_for_all_others() {
     assert_eq!(answer.matches("evil").count(), 1, "{answer}");
 }
 
+/// After an answer that was not kept, the next request goes to the application as its visitor has sent it.
+#[test]
+fn an_answer_to_the_words_of_one_visitor_is_not_kept() {
+    let origin = Origin::new(|head, _, stream| {
+        let head = head.to_ascii_lowercase();
+        let find = |name: &str| head.lines().find_map(|line| line.strip_prefix(name).map(str::to_owned));
+        let said = find("remote-user: ").or_else(|| find("x-original-url: ")).or_else(|| find("x-http-method-override: "));
+        // Without a name there is no page, as behind a server that has everybody sign in.
+        let status = if target(&head).starts_with("/in") && said.is_none() { 401 } else { 200 };
+        reply(stream, status, "", said.unwrap_or_else(|| "nobody".to_owned()).as_bytes());
+    });
+    let site = |lines: &str| {
+        let address = origin.address;
+        let lines = format!("listen 127.0.0.1:0\nrules off\nheader X-Cache {{cache}}\ncache 1m\napp {address}\n{lines}");
+        Server::begin(&format!("example.org {{\n{lines}\n}}\n"), &[], true)
+    };
+    let front = site("trust 127.0.0.0/8 from X-Forwarded-For");
+    for (name, count) in [("alice", 3), ("bob", 3)] {
+        for _ in 0..count {
+            let answer = ask(&front, "/in/page", &format!("X-Forwarded-For: 192.0.2.1\r\nRemote-User: {name}\r\n"));
+            assert!(answer.ends_with(name) || answer.starts_with("HTTP/1.1 401 "), "{name} reads {answer}");
+        }
+    }
+    assert!(!ask(&front, "/in/page", "X-Forwarded-For: 192.0.2.1\r\n").contains("alice"));
+    let plain = site("");
+    let config = format!(
+        "events {{}}\nhttp {{\nproxy_cache_path pages keys_zone=pages:1m;\nserver {{\nlisten 127.0.0.1:0;\nadd_header X-Cache $upstream_cache_status;\n\
+         location / {{ proxy_pass http://{}; proxy_cache pages; proxy_cache_valid 1m; }}\n}}\n}}\n",
+        origin.address
+    );
+    let nginx = Server::with(&config, &[]);
+    for (server, trick) in [(&plain, "X-HTTP-Method-Override: evil\r\n"), (&nginx, "X-Original-URL: evil\r\n")] {
+        // The first one is not kept, because it comes with a password.
+        ask(server, "/page", "Authorization: Basic YTpi\r\n");
+        ask(server, "/page", trick);
+        for _ in 0..2 {
+            let answer = ask(server, "/page", "");
+            assert!(answer.ends_with("nobody"), "{trick} {answer}");
+        }
+        assert_eq!(how(&until(server, "/page", "HIT")), "HIT");
+    }
+}
+
+#[test]
+fn a_condition_that_takes_pages_out_does_not_open_a_login() {
+    let origin = Origin::new(|_, _, stream| fine(stream));
+    let lines =
+        "login ./users\ncache-key {user}{uri}\ncache-purge if {header.x-gone}\n/text respond 200 hidden\n/list { files www; list on }";
+    let address = origin.address;
+    let site = format!("listen 127.0.0.1:0\nrules off\nheader X-Cache {{cache}}\ncache 1m\napp {address}\n{lines}");
+    let server = Server::with(&format!("example.org {{\n{site}\n}}\n"), &[("users", "bob:{PLAIN}bobs\n"), ("www/list/a.txt", "a")]);
+    let bob = "Authorization: Basic Ym9iOmJvYnM=\r\n";
+    for target in ["/text", "/a", "/list/"] {
+        assert!(ask(&server, target, "X-Gone: 1\r\n").starts_with("HTTP/1.1 401 "), "{target}");
+    }
+    has(&ask(&server, "/text", bob), &["HTTP/1.1 200 "]);
+    has(&ask(&server, "/a", &format!("X-Gone: 1\r\n{bob}")), &["HTTP/1.1 204 "]);
+}
+
 #[test]
 fn rules_judge_an_answer_before_it_is_kept() {
     let origin = Origin::new(|head, _, stream| {

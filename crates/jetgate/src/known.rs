@@ -523,6 +523,11 @@ impl<'s> Known<'s> {
         self.stands_for.map_or_else(is_so, |(_, is_secure)| is_secure)
     }
 
+    /// Whether its method takes a page out of the cache, from an address that may do so. No application sees it.
+    pub fn is_purge(&self) -> bool {
+        self.purge.is_some_and(|purge| !purge.from.is_empty()) && self.method() == b"PURGE"
+    }
+
     pub fn method(&self) -> &[u8] {
         if self.gets && !self.is_head() { b"GET" } else { &self.head[..self.method] }
     }
@@ -866,6 +871,11 @@ impl<'s> Known<'s> {
         let mut out = Vec::with_capacity(64 + path.len());
         self.root(folder, &mut out)?;
         if folder.is_file {
+            return Some(out);
+        }
+        let plain = path.get(folder.skip..).filter(|rest| folder.is_plain && !rest.starts_with(b"/"));
+        if let Some(rest) = plain {
+            out.extend_from_slice(rest);
             return Some(out);
         }
         let rest = behind(path, folder.skip)?;

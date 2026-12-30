@@ -25,7 +25,7 @@ use crate::{
 };
 use cache::{Fill, Stale, Stored};
 use compress::{Codings, Packing, Then};
-use config::model::{App, Dialect, Fits, Hosts, IN_MEMORY, NewPath, Settings, Site, Target, To};
+use config::model::{App, Config, Dialect, Fits, Hosts, IN_MEMORY, NewPath, Settings, Site, Target, To};
 use firewall::engine::{self, Inspection, Purpose, Verdict};
 use messages::Frames;
 use std::{
@@ -226,6 +226,11 @@ impl<'s> Plan<'s> {
         plan
     }
 
+    /// Whether others hold all places of a limit, so that nobody knows yet whether this request is over it.
+    fn waits_for_others(&self) -> bool {
+        self.attempts.iter().any(|attempt| attempt.is_deed && !attempt.has_place)
+    }
+
     pub fn settings(&self) -> &'s Settings {
         &self.known.area.settings
     }
@@ -307,7 +312,8 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
         Some(_) if !is_path => Next::Refuse(400),
         Some(target) if is_misplaced(target) => Next::Refuse(421),
         Some(target) => route::begin(&mut plan.known, https(target))
-            .or_else(|| hold_back(&mut plan, r, is_renewal))
+            .map(|next| before_login(&mut plan, r, next))
+            .or_else(|| hold_back(&mut plan, r, if is_renewal { Limits::None } else { Limits::All }))
             .unwrap_or_else(|| choose(&mut plan, r)),
     };
     // If there is a store, it has the answer already or says what to ask for.
@@ -359,19 +365,51 @@ async fn queue(gone: impl Future<Output = ()>, plan: &mut Plan<'_>) -> io::Resul
     Ok(())
 }
 
+/// Which limits judge a request now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limits {
+    All,
+    None,
+    /// Those that need not know who logs in, before the password is checked.
+    BeforeLogin,
+    /// The others, once it is checked.
+    OfLogin,
+}
+
+/// Whoever is over a limit has no password checked, so that nobody can guess faster than it allows.
+fn before_login<'s>(plan: &mut Plan<'s>, r: &http::Request, next: Next<'s>) -> Next<'s> {
+    if matches!(next, Next::Check(_)) { limit(plan, r, Limits::BeforeLogin).unwrap_or(next) } else { next }
+}
+
 /// Says what stands against a request before its body is here.
-fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Option<Next<'s>> {
+fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Option<Next<'s>> {
     let (known, settings) = (&plan.known, plan.settings());
-    let setup = known.setup;
-    if known.purge.is_some() {
+    if known.is_purge() {
         // No application sees it, and the rules forbid its method.
         return None;
     }
     if matches!(r.body, Body::Length(length) if settings.upload > 0 && length > settings.upload) {
         return Some(Next::Refuse(413));
     }
-    for limit in settings.limits.iter().filter(|_| !is_renewal) {
-        let (counter, key) = (&setup.live.counters[limit.counter], known.filled(&setup.config().counters[limit.counter].key));
+    limit(plan, r, limits).or_else(|| inspect_head(plan, r))
+}
+
+/// Refuses a request that is over a limit, or notes how long it has to wait.
+fn limit<'s>(plan: &mut Plan<'s>, r: &http::Request, limits: Limits) -> Option<Next<'s>> {
+    let (known, settings) = (&plan.known, plan.settings());
+    let setup = known.setup;
+    let is_meant = |text| match limits {
+        Limits::All => true,
+        Limits::None => false,
+        Limits::BeforeLogin => !needs_login(text, setup.config()),
+        Limits::OfLogin => needs_login(text, setup.config()),
+    };
+    for limit in &settings.limits {
+        let (counter, text) = (&setup.live.counters[limit.counter], &setup.config().counters[limit.counter].key);
+        if !is_meant(text) {
+            continue;
+        }
+        let key = known.filled(text);
         // Whoever has no key is not meant.
         if key.is_empty() {
             continue;
@@ -400,7 +438,23 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
             limits::Verdict::Refuse => return Some(turn_away(&mut plan.attempts, settings)),
         }
     }
-    inspect_head(plan, r)
+    None
+}
+
+/// Whether a value says who has logged in, or may do so.
+fn needs_login(text: &config::value::Text, config: &Config) -> bool {
+    use config::value::{Text, Value};
+    fn is_one(value: &Value, config: &Config, depth: usize) -> bool {
+        match value {
+            Value::User | Value::Login(_) => true,
+            Value::Map(number) => config.maps.get(*number).filter(|_| depth > 0).is_none_or(|map| {
+                let texts = [&map.from, &map.other].into_iter().chain(&map.values);
+                texts.flat_map(Text::values).any(|value| is_one(value, config, depth - 1))
+            }),
+            _ => false,
+        }
+    }
+    text.values().any(|value| is_one(value, config, 4))
 }
 
 /// Has the rules judge a request, as far as it is here.
@@ -411,11 +465,13 @@ fn inspect_head<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s>> 
     let (firewall, watch) = setup.firewall(number);
     let purpose = purpose(known, r);
     let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
+    let both = with_both_names(known, r.headers);
+    let headers: Vec<_> = both.iter().map(|(name, value)| (&**name, *value)).collect();
     let request = engine::Request {
         method: r.method,
         target: r.target,
         protocol: r.version,
-        headers: r.headers,
+        headers: if both.is_empty() { r.headers } else { &headers },
         client: known.client,
         server: known.visitor.server,
         watch: settings.watch,
@@ -431,6 +487,17 @@ fn inspect_head<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s>> 
     plan.is_call = purpose == Purpose::Call;
     let verdict = plan.second_opinion(verdict, is_whole, |_, _, _, _| Verdict::Pass);
     plan.follow(&verdict)
+}
+
+/// If names with underscores pass, an application may take them for those with hyphens. So the rules read them in both ways. Nothing: there
+/// are none.
+fn with_both_names<'a>(known: &Known, headers: &'a [(&'a [u8], &'a [u8])]) -> Vec<(Cow<'a, [u8]>, &'a [u8])> {
+    if !known.area.settings.underscores || !headers.iter().any(|(name, _)| name.contains(&b'_')) {
+        return Vec::new();
+    }
+    let replaced = known.replaced(false);
+    let others = headers.iter().filter_map(|&(name, value)| Some((Cow::Owned(http::with_hyphens(name, replaced)?), value)));
+    headers.iter().map(|&(name, value)| (Cow::Borrowed(name), value)).chain(others).collect()
 }
 
 fn purpose(known: &Known, r: &http::Request) -> Purpose {
@@ -460,11 +527,13 @@ impl<'s> Plan<'s> {
         let Some((note, before)) = setup.trial(*number) else { return verdict };
         let mut fields = http::Fields::aside();
         let Some(r) = http::request_again(&known.head, &mut fields) else { return verdict };
+        let both = with_both_names(known, r.headers);
+        let headers: Vec<_> = both.iter().map(|(name, value)| (&**name, *value)).collect();
         let request = engine::Request {
             method: r.method,
             target: r.target,
             protocol: r.version,
-            headers: r.headers,
+            headers: if both.is_empty() { r.headers } else { &headers },
             client: known.client,
             server: known.visitor.server,
             watch: false,
@@ -755,6 +824,19 @@ async fn first_words(client: &mut Client<'_>, link: &Socket, time: Duration) -> 
     Ok(from_app(client, link).await?.map_err(|e| Fault::silent(&e, time)))
 }
 
+/// Has the password checked, once the limits allow another try.
+async fn log_in(client: &Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
+    sleep(mem::take(&mut plan.wait)).await;
+    if plan.waits_for_others() {
+        queue(client.gone(), plan).await?;
+    }
+    if let Next::Check(login) = plan.next {
+        login::check(&mut plan.known, login).await;
+        plan.next = after_login(plan);
+    }
+    Ok(())
+}
+
 /// Resume the first pass after a password check. Limits can use the authenticated name.
 fn after_login<'s>(plan: &mut Plan<'s>) -> Next<'s> {
     let denied = route::allowed(&mut plan.known);
@@ -763,26 +845,25 @@ fn after_login<'s>(plan: &mut Plan<'s>) -> Next<'s> {
     let Some(mut r) = http::request_again(&head, &mut fields) else { return Next::Refuse(400) };
     // A stream can have a body without a Content-Length header.
     r.body = plan.body;
-    hold_back(plan, &r, false).or(denied).unwrap_or_else(|| choose(plan, &r))
+    hold_back(plan, &r, Limits::OfLogin).or(denied).unwrap_or_else(|| choose(plan, &r))
 }
 
 /// Finds the answer. If the way there leads from a block without rules to one that has some, they judge the request now.
 fn choose<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Next<'s> {
     let next = route::answer(&mut plan.known);
-    if plan.inspection.is_some() || plan.known.purge.is_some() { next } else { inspect_head(plan, r).unwrap_or(next) }
+    if plan.inspection.is_some() || plan.known.is_purge() { next } else { inspect_head(plan, r).unwrap_or(next) }
 }
 
 /// Answers a request. After an error the connection, or what belongs to this request in it, has to end.
 pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Reused<Plan<'s>>) -> io::Result<()> {
-    if let Next::Check(login) = plan.next {
-        Reused::beside(|| login::check(&mut plan.known, login)).await;
-        plan.next = after_login(&mut plan);
+    let mut result = Ok(());
+    if matches!(plan.next, Next::Check(_)) {
+        result = Reused::beside(|| log_in(client, &mut plan)).await;
     }
     if !plan.wait.is_zero() {
         sleep(plan.wait).await;
     }
-    let mut result = Ok(());
-    if !plan.is_judged && plan.attempts.iter().any(|attempt| attempt.is_deed && !attempt.has_place) {
+    if result.is_ok() && !plan.is_judged && plan.waits_for_others() {
         result = Reused::beside(|| queue(client.gone(), &mut plan)).await;
     }
     if result.is_ok() && plan.body != Body::NONE && !plan.is_judged && plan.inspection.is_some() {
@@ -828,11 +909,12 @@ pub async fn run<'s>(setup: &'s Rc<Setup>, client: &mut Client<'_>, mut plan: Re
 /// Goes from one way to answer to the next until one of them works.
 async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>) -> io::Result<()> {
     let mut next = mem::replace(&mut plan.next, Next::Drop);
-    if let Some(wish) = plan.known.purge.take() {
-        next = purge::purge(&mut plan.known, wish, next);
-        next = purge::once_noted(&plan.known, next).await;
-    }
     loop {
+        let is_open = matches!(next, Next::Ask(_) | Next::Check(_) | Next::Wait(_));
+        if let Some(wish) = plan.known.purge.take_if(|_| !is_open) {
+            next = purge::purge(&mut plan.known, wish, next);
+            next = purge::once_noted(&plan.known, next).await;
+        }
         client.pace(plan.settings().speed, plan.settings().speed_after);
         let is_grpc = matches!(next, Next::Forward(app) if app.is_grpc());
         if !plan.known.copies.is_empty() && !is_grpc {

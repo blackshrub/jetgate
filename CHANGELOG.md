@@ -55,6 +55,11 @@ An examination before this version led to further changes:
   answered with 400.
 - **Blocks for a part of a name:** a block such as `/img*` with `files` or `webdav` no longer leads to the folder above its own. This also
   applies to `location /img` in the configuration of nginx.
+- **Passwords:** a rate limit is applied before a password is checked, and guesses from one network no longer delay the logins of others.
+  `cache-purge if` no longer answers without the login of its block.
+- **Signing out** ends a session on the server too, so a copy of the cookie is no longer accepted.
+- **Cache:** a response to headers that only one visitor has sent, such as `Remote-User` from a trusted proxy, is not stored for others.
+- **Signed links:** a line whose signature does not cover the time after `until` is refused.
 - **Firewall:** forms that applications read in different ways, forms and JSON documents for gRPC applications, and requests that a `rewrite`
   leads from a block without rules to one with rules are inspected.
 - **Files that stay closed:** backups, keys, copies of databases and the source of PHP scripts are not sent, and scripts in upload folders do
@@ -64,7 +69,9 @@ An examination before this version led to further changes:
   in the folder of the site are mistakes.
 - **Limits:** a connection that never takes its answers, a body that hardly moves and a client that ignores the end of its connection are
   ended. One address can hold an eighth of the places for HTTP/3. Bodies that wait for the firewall have a common limit in memory.
-- **WebDAV:** of two uploads for the same version of a file, only one succeeds. A replaced file keeps its permissions.
+- **Configurations of nginx:** a `location /docs` with `root` also sends `/docs.html` and other files whose names begin like it.
+- **WebDAV:** of two uploads for the same version of a file, only one succeeds. A replaced file keeps its permissions, and a
+  folder that is replaced stays in place until the new one is complete.
 
 ### License
 

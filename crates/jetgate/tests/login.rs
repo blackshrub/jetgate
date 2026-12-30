@@ -9,6 +9,7 @@ use common::{
 };
 use std::{
     env, fs,
+    io::Write,
     path::PathBuf,
     process::{self, Command},
     thread,
@@ -94,6 +95,46 @@ fn nobody_waits_for_the_password_of_somebody_else() {
         let others = Instant::now();
         assert!(others < login.join().unwrap(), "the only worker has checked the password itself");
     });
+}
+
+#[test]
+fn nobody_guesses_faster_than_the_limit() {
+    for (limit, first) in [("limit 1/h per client burst 0", 401), ("limit 1/h per client for 401", 401)] {
+        let config = format!("workers 1\nexample.org {{\nlisten 127.0.0.1:0\nrules off\nlogin ./users\n{limit}\nrespond 200 in\n}}\n");
+        let server = Server::with(&config, &[("users", SLOW)]);
+        assert_eq!(get(&server, "/", "alice:wrong").0, first);
+        let start = Instant::now();
+        // The right one tells nothing either.
+        for password in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "secret", "secret"] {
+            for method in ["GET", "POST"] {
+                let who = basic(&format!("alice:{password}"));
+                let head = format!(
+                    "{method} / HTTP/1.1\r\nHost: example.org\r\nAuthorization: {who}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                assert_eq!(parts(&server.send(&head)).0, 429, "{limit}, {method} {password}");
+            }
+        }
+        assert!(start.elapsed() < Duration::from_secs(1), "the passwords were checked all the same: {:?}", start.elapsed());
+    }
+}
+
+#[test]
+fn guesses_from_one_network_do_not_keep_others_out() {
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\ntrust 127.0.0.0/8 from X-Forwarded-For\nlogin ./users\nrespond 200 in\n}\n";
+    let server = Server::with(config, &[("users", &format!("{SLOW}bob:{{PLAIN}}bobs\n"))]);
+    let guess = |number: usize| {
+        let mut stream = server.connect();
+        let who = basic(&format!("alice:{number}"));
+        let head =
+            format!("GET / HTTP/1.1\r\nHost: example.org\r\nX-Forwarded-For: 203.0.113.{}\r\nAuthorization: {who}\r\n\r\n", number % 200);
+        stream.write_all(head.as_bytes()).unwrap();
+        stream
+    };
+    // More than there are places.
+    let guesses: Vec<_> = (0..400).map(guess).collect();
+    let who = format!("X-Forwarded-For: 198.51.100.1\r\nAuthorization: {}\r\n", basic("bob:bobs"));
+    assert_eq!(parts(ask(&server, "/", &who).as_bytes()).0, 200);
+    drop(guesses);
 }
 
 #[test]
