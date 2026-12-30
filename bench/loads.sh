@@ -29,6 +29,10 @@ build ngtcp2 https://github.com/ngtcp2/ngtcp2.git v1.27.1 -DENABLE_LIB_ONLY=ON -
 # With cmake it does not take this TLS library, with its own configure it does.
 if [ ! -x "$folder/built/loads/bin/h2load" ]; then
     curl -sfL https://github.com/nghttp2/nghttp2/releases/download/v1.72.0/nghttp2-1.72.0.tar.gz | tar -xz -C "$folder/parts"
+    # h2load writes the time of every request to its log at once, and all its threads wait for each other there. The faster a server is, the
+    # more that holds it back. With this change each thread keeps its lines and writes them a megabyte at a time.
+    git init -q "$folder/parts/nghttp2-1.72.0"
+    git -C "$folder/parts/nghttp2-1.72.0" apply "$here/h2load.patch"
     (cd "$folder/parts/nghttp2-1.72.0" && ./configure --quiet --prefix="$folder/built/loads" --enable-app --enable-http3 --disable-shared --disable-examples \
         --without-libxml2 --without-jemalloc --with-libngtcp2 --with-libnghttp3 CXX="${CXX:-g++-14}" CXXFLAGS="-O2 -std=c++23" LIBS="-lstdc++ -lpthread" && make -s -j "${JOBS:-8}" && make -s install)
 fi

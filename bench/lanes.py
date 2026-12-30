@@ -61,8 +61,9 @@ def main():
 
     def room(test, cores):
         """How many groups of cores a test takes: for the server, and for the application and the load."""
-        # The client has six times the work of the server when every request needs a new connection.
-        helpers = 6 * cores + 8 if test.endswith("handshakes") else max(16, math.ceil(1.75 * cores))
+        # The application was 88% to 98% busy behind the fastest server when it had less than twice its cores.
+        # The client has more than six times the work of the server when every request needs a new connection.
+        helpers = 8 * cores + 8 if test.endswith("handshakes") else max(16, math.ceil(3.5 * cores))
         server = math.ceil(cores / size)
         return server, min(math.ceil(helpers / size), len(groups) - server)
 

@@ -1,0 +1,71 @@
+diff --git a/src/h2load.cc b/src/h2load.cc
+index decbec1..aebe3c6 100644
+--- a/src/h2load.cc
++++ b/src/h2load.cc
+@@ -1185,9 +1185,10 @@ void Client::on_stream_close(int64_t stream_id, bool success, bool final) {
+       auto nwrite =
+         static_cast<size_t>(std::ranges::distance(std::ranges::begin(buf), p));
+       assert(nwrite <= buf.size());
+-      while (write(worker->config->log_fd, buf.data(), nwrite) == -1 &&
+-             errno == EINTR)
+-        ;
++      worker->log.append(reinterpret_cast<const char *>(buf.data()), nwrite);
++      if (worker->log.size() >= 1024 * 1024) {
++        worker->write_log();
++      }
+     }
+   }
+ 
+@@ -1747,6 +1748,21 @@ Worker::Worker(uint32_t id, SSL_CTX *ssl_ctx, size_t req_todo, size_t nclients,
+   }
+ }
+ 
++void Worker::write_log() {
++  for (size_t done = 0; done < log.size();) {
++    auto n = write(config->log_fd, log.data() + done, log.size() - done);
++    if (n == -1) {
++      if (errno == EINTR) {
++        continue;
++      }
++      std::println(stderr, "--log-file: {}", strerror(errno));
++      exit(EXIT_FAILURE);
++    }
++    done += static_cast<size_t>(n);
++  }
++  log.clear();
++}
++
+ Worker::~Worker() {
+   if (tls_session) {
+     SSL_SESSION_free(tls_session);
+@@ -3991,6 +4007,9 @@ int main(int argc, char **argv) {
+   SSL_CTX_free(ssl_ctx);
+ 
+   if (config.log_fd != -1) {
++    for (auto &w : workers) {
++      w->write_log();
++    }
+     close(config.log_fd);
+   }
+ 
+diff --git a/src/h2load.h b/src/h2load.h
+index 87b4d91..328e40c 100644
+--- a/src/h2load.h
++++ b/src/h2load.h
+@@ -367,6 +367,8 @@ struct Worker {
+   // specified
+   ev_timer duration_watcher;
+   ev_timer warmup_watcher;
++  // Lines for the log file that are not written yet
++  std::string log;
+ 
+   Worker(uint32_t id, SSL_CTX *ssl_ctx, size_t nreq_todo, size_t nclients,
+          size_t rate, size_t max_samples, Config *config);
+@@ -382,6 +384,7 @@ struct Worker {
+   // This function frees a client from the list of clients for this Worker.
+   void free_client(Client *);
+   void write_tls_session(const std::string &path);
++  void write_log();
+ };
+ 
+ struct Stream {

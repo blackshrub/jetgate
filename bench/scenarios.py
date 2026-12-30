@@ -7,7 +7,7 @@ servers. With --check it only looks whether each server does what the scenario a
 curl and openssl, and for the last three the programs that loads.sh builds. IMAGES is the folder that images.sh made. Each server
 starts afresh and runs alone, on two cores or on BENCH_CORES, with 32 and with 4 connections for each core. A sample takes five
 seconds, or BENCH_SECONDS. BENCH_SAMPLES gets one line for each. Run it several times and take the median.
-Handshakes are more work for the client than for the server, so wrk gets six cores for each one of the server.
+Handshakes are more work for the client than for the server, so wrk gets eight cores for each one of the server.
 With the rules every request is different, and a server that lets an attack through is not measured.
 """
 
@@ -112,7 +112,7 @@ def main():
     guarded, scene = scene.startswith("guarded"), scene.removeprefix("guarded")
     field = FIREWALLS if guarded else SERVERS
     setups = {base: rules(base) for base in {base for *_, base, _ in FIREWALLS.values()}} if guarded else {}
-    server, backend, load_cores = parts(heavy=6 if scene == "handshakes" else 0)
+    server, backend, load_cores = parts(heavy=8 if scene == "handshakes" else 0)
     www = content({"1k": 1024, "64k": 65536})
     # The same work for every server: TLS 1.3 with the cipher and the key exchange that most browsers use on a server.
     (FOLDER / "openssl.cnf").write_text(
