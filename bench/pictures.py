@@ -311,8 +311,9 @@ def inspection(w):
 
 
 def speed(w, servers):
-    servers = sorted((one for one in servers if one["with"]), key=lambda one: -one["without"]["rate"])
-    most, wide = servers[0]["without"]["rate"], w == WIDE
+    # In the order of the numbers that the picture shows most of the time.
+    servers = sorted((one for one in servers if one["with"]), key=lambda one: -one["with"]["rate"])
+    most, wide = max(one["without"]["rate"] for one in servers), w == WIDE
     left, room, end = (196, 620, 960) if wide else (24, 432, 456)
     style = ".k{animation:k 9s cubic-bezier(.4,0,.1,1) -5.8s infinite;transform-origin:0 0;transform-box:fill-box}.o{opacity:0;animation:o 9s linear -5.8s infinite}.n{animation:n 9s linear -5.8s infinite}"
     style += "@keyframes o{0%,15%{opacity:1}19%,95%{opacity:0}100%{opacity:1}}@keyframes n{0%,18%{opacity:0}23%,94%{opacity:1}98%,100%{opacity:0}}"
@@ -334,8 +335,6 @@ def speed(w, servers):
         size, tone = (28, "b y") if own else (20, "b")
         base = middle + (4 if own else 7) if wide else y - 9
         lines += text(end, base, f"{bare:,}", size, f"{tone} o", True) + text(end, base, f"{kept:,}", size, f"{tone} n", True)
-        if wide and own:
-            lines += text(end, base + 21, f"{one['with']['left'] * 100:.0f}% remains", 15, "q n", True)
         y += high + ((28 if own else 24) if wide else 50)
     defs = f'<defs><pattern id="h" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="9" height="9" fill="#111317"/><path d="M0 0V9" stroke="{LINE}" stroke-width="3"/></pattern></defs>'
     head = text(24, 44, "Requests per second", 21, "b") + text(24, 68, f"Reverse proxy on {CORES} processor cores", 16, "q")

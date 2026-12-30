@@ -18,6 +18,24 @@ The tests with the firewall off are not complete yet. Still being measured: 1 to
 - "99% within" is the time in which 99% of the requests are answered while the server is fully loaded.
 - The complete tables, one page for each number of cores, are in [`bench/results/field`](../bench/results/field).
 
+## The lead by kind of work
+
+The highest number of requests per second, and the smallest and the largest lead over all loads and all numbers of cores:
+
+<!-- leads -->
+|  | Highest rate of jetgate | Against the best other server | Where the lead is smallest |
+| --- | ---: | ---: | --- |
+| Firewall on | 1,174,531 | 9.9 to 49× | Every request different, 4 cores (Zentinel) |
+| Firewall on, by connections | 529,170 | 7.3 to 44× | 1 connection, 32 cores (Zentinel) |
+| Firewall on, HTTPS | 477,222 | 4.8 to 41× | 64 KB, 4 cores (Zentinel) |
+| Reverse proxy | 1,772,022 | 1.22 to 2.3× | Few connections, 2 cores (Angie) |
+| Files | 4,260,641 | 1.09 to 2.5× | 1 KB, few connections, 2 cores (lighttpd) |
+| Cache | 4,239,014 | 1.71 to 4.6× | 64 KB, 2 cores (OpenResty) |
+| HTTPS | 1,555,102 | 1.08 to 2.0× | 64 KB, 2 cores (H2O) |
+| HTTP/2 | 1,688,128 | 1.32 to 2.0× | 1 KB, few connections, 2 cores (H2O) |
+| HTTP/3 | 1,690,737 | 1.41 to 2.2× | 1 KB, 32 cores (OpenResty) |
+<!-- end -->
+
 ## With a web application firewall
 
 Every server runs on 32 cores and inspects each request with the OWASP Core Rule Set 4.32.0. Before its test, every server had to block the
@@ -36,11 +54,25 @@ same four attacks.
 | Caddy | 7,570 | 10.2% | 20,140 | 941&nbsp;ms | 4,224&nbsp;µs | 472&nbsp;MB | Coraza |
 | Apache | 5,970 | 1.2% | 9,546 | 840&nbsp;ms | 5,497&nbsp;µs | 435&nbsp;MB | ModSecurity 2 |
 | OpenLiteSpeed | 5,589 | 1.2% | 9,493 | 342&nbsp;ms | 2,958&nbsp;µs | 161&nbsp;MB | ModSecurity 3 |
-| Traefik | 3,805 | 1.4%* | 5,324 | 174&nbsp;ms | 8,129&nbsp;µs | 35,485&nbsp;MB | Coraza, as WebAssembly |
+| Traefik | 3,805 | 1.4%* | 5,324 | 174&nbsp;ms | 8,129&nbsp;µs | 35,485&nbsp;MB* | Coraza, as WebAssembly |
+
+\* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at
+the same time, and each copy takes about 0.3 GB. So the memory grows with the connections: 2.1 GB with 8, 4.7 GB with 16, 8.8 GB with 30,
+17.6 GB with 63, 35.5 GB with 116. Traefik was therefore tested with only 4 connections for each core, the others with 32, and the remaining
+throughput is relative to its own result with 4. [Users of the plugin report the
+same](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9), and its developer calls it an early version.
 <!-- end -->
 
-\* The firewall of Traefik needs about 150 MB for each concurrent request. It was therefore tested with 4 connections for each
-core, and the remaining throughput is relative to its own result with as many.
+### Why the gap is this wide
+
+<!-- why -->
+All servers check the same rules. They differ in the processor time that one request takes with them: 0.062 ms in jetgate and 2.6 ms in
+OpenResty with ModSecurity 3. 32 cores have 32 seconds of processor time in every second, which makes about 515,000 requests of the first
+kind or 12,300 of the second. Measured were 522,992 and 12,622.
+<!-- end -->
+
+jetgate reads each value once and finds out in this one pass which rules could match it. It skips the others. Rules that always have the
+same result run once, at the start. [How the firewall works](firewall.md)
 
 When the same request is repeated, jetgate reuses the result of the rules for the same values.
 
@@ -213,6 +245,9 @@ the pictures from its output. To repeat it, rent or free a machine, install the 
 `bench/loads.sh` and their firewalls with `bench/firewalls.sh`, then start `bench/calm.sh bench/field.sh JETGATE`. The configuration of every
 server is in [`bench/servers.py`](../bench/servers.py).
 
+- **The tested program.** jetgate was built with [`bench/learn.py`](../bench/learn.py), which builds it twice and lets the compiler learn from
+  a run of the server in between (profile-guided optimization). A plain `cargo build --release` gives a slower program. The other servers are
+  the official images, or were built by `bench/sources.sh` and `bench/firewalls.sh`, where the options of each build can be read.
 - **Requests.** Where every request is different, each one has an address, a cookie, a browser and a referrer that did not occur before.
   Elsewhere the same request is repeated, which favours servers that store something about it, as jetgate does. All requests are GET requests
   without a body. The size of every response is verified. HTTP/1.1 and HTTPS come from [wrk](https://github.com/wg/wrk), the steady load from
@@ -256,6 +291,15 @@ server is in [`bench/servers.py`](../bench/servers.py).
 - **Traefik.** With 64 connections and the firewall on it used more than 12 GB of memory. It is therefore tested by itself, with 4
   connections for each core, after 6 seconds of requests with 2 cores and up to 36 with 32. The developers of its plugin describe it as
   an early version.
+
+## What these results do not show
+
+- **The project measured its own server.** For this reason the scripts, the configuration of every server and all samples are public.
+- **The application answers immediately,** so that the web server is the limit. If an application needs 50 ms for a page, a visitor hardly
+  notices a faster web server. The difference is in how many visitors one machine can serve, and in what the firewall costs.
+- **Rates from different tests cannot be compared.** The number of cores and their clock, the size of the response, several requests in one
+  packet (pipelining) and a firewall each change a rate severalfold. This test uses no pipelining.
+- **There is no network in between.** Client, server and application run on one machine with one type of processor.
 
 ## Servers that have not been tested
 

@@ -37,7 +37,7 @@ from servers import FEWER, FIREWALLS, SERVERS, WARM, program
 
 APPLICATION, PORT = 38080, 38081
 STEPS = {0: (1, 4, 16, 64, 256), 10240: (1024, 4096, 10240)}
-#: The firewall of Traefik needs about 150 MB for every request that runs at the same time.
+#: The firewall of Traefik needs about 300 MB for every request that runs at the same time.
 MOST = {FEWER: 64}
 
 

@@ -140,6 +140,54 @@ def few_to_many(measured, cores):
     return "\n\n".join(parts)
 
 
+def lines(words):
+    """A paragraph in lines of at most 140 characters, as in the pages around it."""
+    return textwrap.fill(words, 140, break_long_words=False, break_on_hyphens=False)
+
+
+def leads(everything):
+    """The lead in requests per second for each kind of work, from the smallest to the largest over all loads and sizes."""
+    rows = []
+    for group in everything["groups"]:
+        found = [(cell["said"]["rate"], size, load["title"]) for load in group["loads"] for size, cell in load["cells"].items() if "rate" in cell["said"]]
+        if found:
+            (least, size, title), (most, *_) = (some(found, key=lambda one: one[0][1]) for some in (min, max))
+            top = max(median(cell["servers"][OURS][0]) for load in group["loads"] for cell in load["cells"].values() if cell["servers"].get(OURS, [[]])[0])
+            rows.append((group["title"], f"{top:,.0f}", f"{factor(least[1])} to {factor(most[1])}×", f"{title}, {size} cores ({least[0]})"))
+    return table(["", "Highest rate of jetgate", "Against the best other server", ":Where the lead is smallest"], rows)
+
+
+def factor(times):
+    return f"{times:.{0 if times >= 9.95 else 1 if times >= 1.995 else 2}f}"
+
+
+def why(servers, cores):
+    """What explains the distance with the firewall on: the processor time of one request, and the sum that anybody can check."""
+    own = next(one for one in servers if one["name"] == OURS)
+    busy = {one["name"]: one["with"]["rate"] * one["with"]["us"] / 1e6 / cores for one in servers if one["with"]}
+    best = max((one for one in servers if one["with"] and one is not own and busy[one["name"]] > 0.95), key=lambda one: one["with"]["rate"])
+    if any(one["with"] and one["with"]["us"] < own["with"]["us"] for one in servers):
+        sys.exit("The text says that jetgate needs the least processor time with the firewall on, and that is not so here.")
+    sums = [format(float(format(cores * 1e6 / one["with"]["us"], ".3g")), ",.0f") for one in (own, best)]
+    return (f"All servers check the same rules. They differ in the processor time that one request takes with them: {own['with']['us'] / 1000:.3f} ms in jetgate and "
+            f"{best['with']['us'] / 1000:.1f} ms in {best['name']} with {best['firewall']}. {cores} cores have {cores} seconds of processor time in every second, which makes "
+            f"about {sums[0]} requests of the first kind or {sums[1]} of the second. Measured were {own['with']['rate']:,} and {best['with']['rate']:,}.")
+
+
+def plugin(measured, sizes):
+    """The memory of Traefik looks like an error. This note says why it is none."""
+    rows = {n: [row for case in by_case(measured[n, "with"][0]).values() for row in case.get("Traefik", [])] for n in sizes}
+    most = {n: max(some, key=lambda row: row["pss_mb"]) for n, some in rows.items() if some}
+    if not most:
+        return ""
+    grown = ", ".join(f"{row['pss_mb'] / 1000:.1f} GB with {row['connections']}" for row in most.values())
+    return "\n\n" + lines(
+        "\\* The memory of Traefik is no error. Its plugin loads one copy of the firewall, a WebAssembly module, for every request that is checked at the same time, and each "
+        f"copy takes about 0.3 GB. So the memory grows with the connections: {grown}. Traefik was therefore tested with only 4 connections for each core, the others with 32, "
+        "and the remaining throughput is relative to its own result with 4. [Users of the plugin report the same](https://github.com/jcchavezs/coraza-http-wasm-traefik/issues/9), "
+        "and its developer calls it an early version.")
+
+
 def filled(page, marks):
     """Writes everything between the marks of this page anew. Each mark has to be there once."""
     words = page.read_text()
@@ -179,9 +227,10 @@ def front(page, servers, everything, behind, running, cores):
     losses = f"\n\n<details>\n<summary>The {len(behind)} comparisons in which another server leads</summary>\n\n" + table([":Load", ":Measured", "jetgate", "Best", "Difference", ":Server"], behind) + "\n\n</details>"
     filled(page, {
         "speed": table([f":On {cores} processor cores", "jetgate", "Second best"], rows)
-        + f"\n\nMost benchmarks leave security out. This one measures each server with the firewall off and on. With its firewall on, jetgate answers more"
-        f"\nrequests than {passed} of the other servers do without one.",
-        "every": f"jetgate leads in **{ahead:,} of {total:,}** comparisons, on {sizes[0]} to {sizes[-1]} processor cores and with 1 to 10,240 connections{f', and {level} are level' if level else ''}."
+        + "\n\n" + lines(f"Most benchmarks leave security out. This one measures each server with the firewall off and on. With its firewall on, jetgate answers more requests than {passed} of the other servers do without one.")
+        + "\n\n**Why the gap is this wide.** " + lines("." * 32 + why(servers, cores))[32:],
+        "leads": leads(everything),
+        "every": f"jetgate leads in **{ahead:,} of {total:,}** comparisons, on {sizes[0]} to {sizes[-1]} processor cores and{', with the firewall on,' if running else ''} with 1 to 10,240 connections{f', and {level} are level' if level else ''}."
                  + (f"\n{running}" if running else "") + (losses if behind else ""),
     })
     words = page.read_text()
@@ -238,7 +287,7 @@ def main():
     ahead, level, behind = tally(everything)
     guarded_ahead, guarded_level, guarded_behind = tally(everything, True)
     marks = {
-        "without": plain, "with": checked, "sizes": growth(measured, "without"), "sizes-with": growth(measured, "with"),
+        "without": plain, "with": checked.replace(f"{more_memory['Traefik']:,.0f}&nbsp;MB", f"{more_memory['Traefik']:,.0f}&nbsp;MB*") + plugin(measured, sizes) if "Traefik" in more_memory else checked, "sizes": growth(measured, "without"), "sizes-with": growth(measured, "with"),
         "scenes": scenes(measured, large), "scenes-small": scenes(measured, small), "connections": few_to_many(measured, large),
         "places": f"jetgate leads in **{ahead} of {ahead + level + behind}** comparisons{f', {level} are level and another server leads in {behind}' if level or behind else ''}. With the firewall on it leads\n"
                   f"in **{guarded_ahead} of {guarded_ahead + guarded_level + guarded_behind}**. A comparison is one load on {', '.join(map(str, sizes[:-1]))} or {sizes[-1]} cores in one measure, against the best of all other servers\n"
@@ -276,8 +325,9 @@ def main():
     # The website draws its map from this while it is built, and a reader who opens a comparison loads the same file.
     whole = {"passes": passes, "running": running.replace("\n", " "), "repeated": repeated, "mhz": clock, "machine": machine, "places": placed(root, sizes), "measures": [[short, words_of, unit, more] for short, _, words_of, unit, more in MEASURES], **everything}
     (site / "src/all.json").write_text(json.dumps(whole, ensure_ascii=False, separators=(",", ":")) + "\n")
-    filled(HERE.parent / "docs/numbers.md", marks)
     shown = numbers(without, guarded, memory, more_memory)
+    marks |= {"why": lines(why(json.loads(shown), large)), "leads": leads(everything)}
+    filled(HERE.parent / "docs/numbers.md", marks)
     front(HERE.parent / "README.md", json.loads(shown), everything, lost(everything), running, large)
     (site / "src/numbers.json").write_text(shown)
     pictures.main()

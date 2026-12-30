@@ -83,8 +83,9 @@ Messages from the application to the client are not checked. The only extension 
 
 ## Rule set and paranoia level
 
-- **Version:** the Core Rule Set 4.32.0 is a part of the program. [Newer versions](#self-updating-protection) are installed automatically.
-- **Paranoia level:** the rule set runs at its default level, 1. The levels range from 1 to 4, and each level adds stricter rules.
+- **Version:** the complete Core Rule Set 4.32.0, with the rules of all four paranoia levels, is a part of the program. [Newer versions](#self-updating-protection) are installed automatically.
+- **Paranoia level:** the rule set runs at its default level, 1. The levels range from 1 to 4, and each level adds stricter rules. All of them
+  are included, and a line switches them on.
 - **Anomaly threshold:** the default of 5 applies. A request whose anomaly score reaches this value receives status 403.
 
 To raise the paranoia level, create a rule file such as `/etc/jetgate/own.conf`. This example sets level 2:
@@ -240,9 +241,10 @@ identical.
 
 ## Conformance tests
 
-- **Core Rule Set 4.32.0:** its 5,478 regression tests send 5,484 requests, of which 5,471 have the expected result. The other thirteen are
-  listed with the reason in [`crates/firewall/tests/crs.rs`](../crates/firewall/tests/crs.rs). Twelve of them are requests that a strict
-  parser refuses before any rule runs.
+- **Core Rule Set 4.32.0:** its 5,478 regression tests send 5,484 requests. They run at paranoia level 4, so with the rules of all levels.
+  5,471 have the expected result. jetgate refuses twelve of the others before any rule runs, because they are not valid HTTP. In the last
+  one a rule finds two `Content-Type` headers, which Apache joins into one. All thirteen are listed in
+  [`crates/firewall/tests/crs.rs`](../crates/firewall/tests/crs.rs).
 - **Modified requests:** about 43,000 modified copies of these requests produce the same log with and without the optimizations.
 - **Random rule sets:** random rules and requests search for an optimization that changes a result. `cargo test` runs 6,000 rule sets.
   `SETS` and `SEED` select others.

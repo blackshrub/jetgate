@@ -407,7 +407,7 @@ FIREWALLS = {
     "Caddy": ("caddy-coraza", "/usr/bin/caddy", caddy, "Coraza", "coraza", ""),
     "Traefik": ("traefik", "/usr/local/bin/traefik", traefik, "Coraza, as WebAssembly", "coraza-old", ""),
 }
-#: Its firewall needs about 150 MB for every request that runs at the same time, so it gets four connections for each core. It makes
+#: Its firewall needs about 300 MB for every request that runs at the same time, so it gets four connections for each core. It makes
 #: them when they are needed first and drops them when it is idle, so it gets some seconds of each load before that is measured. With 2 cores
 #: it is at its full rate after 2 seconds, with 16 after 12.
 FEWER, WARM = "Traefik", 4 + int(os.getenv("BENCH_CORES", "2"))

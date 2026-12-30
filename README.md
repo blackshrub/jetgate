@@ -53,9 +53,29 @@ servers in our benchmark, with the firewall off and with it on, and its open sou
 
 Most benchmarks leave security out. This one measures each server with the firewall off and on. With its firewall on, jetgate answers more
 requests than 8 of the other servers do without one.
+
+**Why the gap is this wide.** All servers check the same rules. They differ in the processor time that one request takes with them: 0.062
+ms in jetgate and 2.6 ms in OpenResty with ModSecurity 3. 32 cores have 32 seconds of processor time in every second, which makes about
+515,000 requests of the first kind or 12,300 of the second. Measured were 522,992 and 12,622.
 <!-- end -->
 
 ### Every comparison in one picture
+
+Requests per second for each kind of work, over all sizes. The lead is widest with the firewall on:
+
+<!-- leads -->
+|  | Highest rate of jetgate | Against the best other server | Where the lead is smallest |
+| --- | ---: | ---: | --- |
+| Firewall on | 1,174,531 | 9.9 to 49× | Every request different, 4 cores (Zentinel) |
+| Firewall on, by connections | 529,170 | 7.3 to 44× | 1 connection, 32 cores (Zentinel) |
+| Firewall on, HTTPS | 477,222 | 4.8 to 41× | 64 KB, 4 cores (Zentinel) |
+| Reverse proxy | 1,772,022 | 1.22 to 2.3× | Few connections, 2 cores (Angie) |
+| Files | 4,260,641 | 1.09 to 2.5× | 1 KB, few connections, 2 cores (lighttpd) |
+| Cache | 4,239,014 | 1.71 to 4.6× | 64 KB, 2 cores (OpenResty) |
+| HTTPS | 1,555,102 | 1.08 to 2.0× | 64 KB, 2 cores (H2O) |
+| HTTP/2 | 1,688,128 | 1.32 to 2.0× | 1 KB, few connections, 2 cores (H2O) |
+| HTTP/3 | 1,690,737 | 1.41 to 2.2× | 1 KB, 32 cores (OpenResty) |
+<!-- end -->
 
 <p>
 <picture>
@@ -65,7 +85,7 @@ requests than 8 of the other servers do without one.
 </p>
 
 <!-- every -->
-jetgate leads in **827 of 833** comparisons, on 2 to 32 processor cores and with 1 to 10,240 connections, and 6 are level.
+jetgate leads in **827 of 833** comparisons, on 2 to 32 processor cores and, with the firewall on, with 1 to 10,240 connections, and 6 are level.
 The tests with the firewall off are not complete yet. Still being measured: 1 to 10,240 connections. The results follow here.
 <!-- end -->
 
@@ -97,8 +117,9 @@ about where a request ends, and attackers use this to bring a second one past th
 </picture>
 </p>
 
-The OWASP Core Rule Set 4.32.0 is active without any configuration. Of its 5,484 official tests, 5,471 end with the expected result, and
-the [exceptions are listed](docs/firewall.md). The requests above and their results were recorded with the default settings.
+The complete OWASP Core Rule Set 4.32.0 is part of jetgate and active without any configuration. With every rule switched on, 5,471 of its
+5,484 official test requests end as expected. jetgate refuses twelve of the other thirteen earlier, because they are
+[not valid HTTP](docs/firewall.md#conformance-tests). The requests above and their results were recorded with the default settings.
 
 ## Zero-Loss Upgrades: replaced 17 times in a minute, and no request was lost
 
@@ -197,9 +218,9 @@ has the details and a source for every entry. Please report errors in the [issue
 
 ## Security
 
-- **Rule coverage.** The firewall applies the OWASP Core Rule Set at paranoia level 1, the default of the rule set. Of its 5,484 official
-  test requests, 5,471 end with the expected result. The [firewall documentation](docs/firewall.md) lists the exceptions and what the
-  firewall does not cover.
+- **Rule coverage.** jetgate contains every rule of the OWASP Core Rule Set 4.32.0, for all four paranoia levels. Level 1 is active from the
+  start, as the rule set recommends, because higher levels also refuse legitimate requests. [One line](docs/firewall.md#rule-set-and-paranoia-level)
+  raises the level. [What the firewall checks](docs/firewall.md#what-is-checked)
 - **One parser.** Firewall, cache and proxy work on the same parsed request, and ambiguous requests are rejected. This prevents
   [request smuggling](https://portswigger.net/web-security/request-smuggling) between them.
 - **Memory safety.** The request parser, firewall and cache forbid unsafe code in their own source. Optional custom rules can use
