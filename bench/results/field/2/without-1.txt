@@ -178,3 +178,4 @@ Varnish                           13,165      16.65 ms      150.5 us     131.8 M
 
 same request, 64 KB answer    requests/s    99% within   CPU/request       memory
 jetgate                           54,658       1.36 ms       36.6 us       2.0 MB
+

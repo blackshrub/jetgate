@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import tempfile
 from collections import defaultdict
 from datetime import UTC, datetime
@@ -37,10 +38,31 @@ def day_of(root):
     return datetime.fromisoformat(kept.read_text().strip()) if kept.exists() else datetime.fromtimestamp(max(path.stat().st_mtime for path in root.glob("*/*.jsonl")), UTC)
 
 
-#: The firewall comes first. Its results may be published while these tests without one still run.
-LATER = {"curve", "files", "cache", "https", "handshakes", "http2", "http3", "steady"}
-RUNNING = ("The tests with the firewall off are not complete yet. Files, the cache, HTTPS, HTTP/2, HTTP/3, a steady load and 1 to 10,240\n"
-           "connections are still being measured, and their results follow here.")
+#: How a sentence names the tests without a firewall.
+NAMED = {"without": "the reverse proxy", "curve": "1 to 10,240 connections", "steady": "the steady load", "files": "files", "cache": "the cache",
+         "https": "HTTPS", "handshakes": "new HTTPS connections", "http2": "HTTP/2", "http3": "HTTP/3"}
+
+
+def still_running(fields):
+    """The sentences about the tests that are missing. The results with the firewall on may be published while tests without it still run."""
+    if not fields:
+        return ""
+    if not NAMED.keys() - {"without"} >= fields:
+        sys.exit(f"there are no samples of {', '.join(sorted(fields))}")
+    names = ", ".join(words for field, words in NAMED.items() if field in fields)
+    return textwrap.fill(f"The tests with the firewall off are not complete yet. Still being measured: {names}. The results follow here.", 135)
+
+
+def more_passes(measured, passes):
+    """The sentence about the tests that have more passes than the others, or nothing."""
+    counts = {field: max(map(len, samples.values())) for (_, field), (samples, _) in measured.items()}
+    ahead = [field for field, count in counts.items() if count > passes]
+    if not ahead:
+        return ""
+    if len({counts[field] for field in ahead}) > 1 or not NAMED.keys() >= {*ahead}:
+        sys.exit(f"the pages have no words for the extra passes of {', '.join(ahead)}")
+    *most, last = [words for field, words in NAMED.items() if field in ahead]
+    return f"With the firewall off, the values of {', '.join(most) + ' and ' if most else ''}{last} are the median of {counts[ahead[0]]} passes."
 
 
 def the_machine(root):
@@ -202,14 +224,8 @@ def main():
         sys.exit(__doc__)
     root = Path(sys.argv[1])
     passes, clock, measured = field_samples(root)
-    untested = FIELDS.keys() - {field for _, field in measured}
-    if untested and untested != LATER:
-        sys.exit(f"{root} has no samples of {', '.join(sorted(untested))}")
-    running = RUNNING if untested else ""
-    counts = {field: max(map(len, samples.values())) for (_, field), (samples, _) in measured.items()}
-    if ahead_of := [field for field, count in counts.items() if count > passes and field != "without"]:
-        sys.exit(f"the pages have no words for the extra passes of {', '.join(ahead_of)}")
-    repeated = f"With the firewall off, the values of the reverse proxy are the median of {counts['without']} passes." if counts["without"] > passes else ""
+    running = still_running(FIELDS.keys() - {field for _, field in measured})
+    repeated = more_passes(measured, passes)
     machine = the_machine(root)
     sizes = sorted({cores for cores, _ in measured})
     small, large = sizes[0], max((n for n in sizes if n <= 32), default=sizes[-1])

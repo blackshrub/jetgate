@@ -54,7 +54,8 @@ if [ ! -x "$folder/bin/wrk2" ]; then
     git -C "$folder/parts/wrk2" checkout -q FETCH_HEAD
     # wrk2 rounds its pauses up to whole milliseconds. A request leaves up to two of them late because of that, which counts as time the server
     # took, and a faster server gets more such pauses than a slower one. At the turn of a second it can sleep for a whole one. With this
-    # change it is exact to the microsecond, for every server, and still counts all the time a server stands still.
+    # change it is exact to the microsecond, for every server, and still counts all the time a server stands still. Each connection also has
+    # a moment of its own in the pace, at random but the same in every run, and no longer the moment at which it was opened.
     git -C "$folder/parts/wrk2" apply "$here/wrk2.patch"
     make -C "$folder/parts/wrk2" -j "${JOBS:-8}"
     install "$folder/parts/wrk2/wrk" "$folder/bin/wrk2"

@@ -1,0 +1,81 @@
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+Angie                            578,424       0.52 ms       14.0 us      61.7 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+Angie                            527,466       0.09 ms       14.4 us      61.7 MB  not the limit, used 95% of its cores
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+Angie                            246,922       1.21 ms       33.1 us      61.7 MB
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+nginx                            549,765       0.57 ms       14.8 us      65.3 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+nginx                            502,854       0.10 ms       15.2 us      65.3 MB
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+nginx                            242,841       1.54 ms       33.3 us      65.3 MB
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+OpenResty                        606,368       0.56 ms       13.4 us      67.9 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+OpenResty                        474,709       0.15 ms       15.1 us      67.9 MB  not the limit, used 89% of its cores
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+OpenResty                        244,309       1.48 ms       33.1 us      67.9 MB
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+H2O                              483,258      10.17 ms       16.3 us       4.0 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+H2O                              419,854       0.11 ms       19.1 us       4.0 MB
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+H2O                              269,032       1.03 ms       30.2 us       4.0 MB
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+Caddy                             71,775      21.39 ms      110.1 us      72.3 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+Caddy                             74,780       2.54 ms      104.6 us      60.1 MB
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+Caddy                             40,567      65.56 ms      192.8 us      80.0 MB
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+Apache                           150,796       7.12 ms       53.9 us      29.8 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+Apache                           132,776       0.95 ms       59.9 us      36.7 MB
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+Apache                           124,113      17.19 ms       66.1 us      40.7 MB
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+lighttpd                         738,440       0.95 ms       10.9 us       3.2 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+lighttpd                         694,538       0.09 ms       11.5 us       3.2 MB
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+lighttpd                         299,103       1.70 ms       27.1 us       3.3 MB
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                    524,516       0.58 ms       15.4 us      13.7 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                    478,188       0.19 ms       16.7 us      13.7 MB
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                    204,952       1.58 ms       39.8 us      13.8 MB
+
+file, 1 KB                    requests/s    99% within   CPU/request       memory
+jetgate                        1,000,297       0.29 ms        8.2 us       2.1 MB
+
+file, 1 KB, 32 connections    requests/s    99% within   CPU/request       memory
+jetgate                          780,370       0.05 ms       10.3 us       2.1 MB
+
+file, 64 KB                   requests/s    99% within   CPU/request       memory
+jetgate                          422,515       0.62 ms       19.3 us       2.7 MB

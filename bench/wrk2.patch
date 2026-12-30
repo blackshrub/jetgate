@@ -70,7 +70,7 @@ index 4823c28..4752d4f 100644
          int j;
  
 diff --git a/src/wrk.c b/src/wrk.c
-index 1049f0b..f2761f0 100644
+index 1049f0b..8e92d11 100644
 --- a/src/wrk.c
 +++ b/src/wrk.c
 @@ -1,6 +1,7 @@
@@ -81,7 +81,42 @@ index 1049f0b..f2761f0 100644
  #include "script.h"
  #include "main.h"
  #include "hdr_histogram.h"
-@@ -250,6 +251,7 @@ int main(int argc, char **argv) {
+@@ -44,6 +45,17 @@ static struct http_parser_settings parser_settings = {
+ };
+ 
+ static volatile sig_atomic_t stop = 0;
++static uint64_t began;
++
++/* When a connection sends within the pace that all share, from 0 to 1: at random, as clients do that know nothing of each other, but the
++   same in every run. Before, the moment of its connect decided. When the threads stood still for a moment while they opened connections,
++   many of these asked at the same moment until the end of the run, and which server had to bear that was chance. */
++static double turn_of(uint64_t n) {
++    n = (n + 1) * 0x9e3779b97f4a7c15;
++    n = (n ^ n >> 30) * 0xbf58476d1ce4e5b9;
++    n = (n ^ n >> 27) * 0x94d049bb133111eb;
++    return ((n ^ n >> 31) >> 11) / 9007199254740992.0;
++}
+ 
+ static void handler(int sig) {
+     stop = 1;
+@@ -122,13 +134,15 @@ int main(int argc, char **argv) {
+     
+     uint64_t connections = cfg.connections / cfg.threads;
+     double throughput    = (double)cfg.rate / cfg.threads;
+-    uint64_t stop_at     = time_us() + (cfg.duration * 1000000);
++    began                = time_us();
++    uint64_t stop_at     = began + (cfg.duration * 1000000);
+ 
+     for (uint64_t i = 0; i < cfg.threads; i++) {
+         thread *t = &threads[i];
+         t->loop        = aeCreateEventLoop(10 + cfg.connections * 3);
+         t->connections = connections;
+         t->throughput = throughput;
++        t->number      = i;
+         t->stop_at     = stop_at;
+ 
+         t->L = script_create(cfg.script, url, headers);
+@@ -250,6 +264,7 @@ int main(int argc, char **argv) {
  void *thread_main(void *arg) {
      thread *thread = arg;
      aeEventLoop *loop = thread->loop;
@@ -89,7 +124,12 @@ index 1049f0b..f2761f0 100644
  
      thread->cs = zcalloc(thread->connections * sizeof(connection));
      tinymt64_init(&thread->rand, time_us());
-@@ -277,14 +279,14 @@ void *thread_main(void *arg) {
+@@ -273,18 +288,19 @@ void *thread_main(void *arg) {
+         c->request    = request;
+         c->length     = length;
+         c->throughput = throughput;
++        c->turn       = turn_of(thread->number * thread->connections + i);
+         c->catch_up_throughput = throughput * 2;
          c->complete   = 0;
          c->caught_up  = true;
          // Stagger connects 5 msec apart within thread:
@@ -107,7 +147,17 @@ index 1049f0b..f2761f0 100644
  
      thread->start = time_us();
      aeMain(loop);
-@@ -349,7 +351,7 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
+@@ -336,7 +352,8 @@ static int reconnect_socket(thread *thread, connection *c) {
+ 
+ static int delayed_initial_connect(aeEventLoop *loop, long long id, void *data) {
+     connection* c = data;
+-    c->thread_start = time_us();
++    double paces = (time_us() - began) * c->throughput;
++    c->thread_start = began + (uint64_t)((ceil(paces - c->turn) + c->turn) / c->throughput);
+     connect_socket(c->thread, c);
+     return AE_NOMORE;
+ }
+@@ -349,7 +366,7 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
              thread->latency_histogram, 90.0) / 1000.0L;
      long double interval = MAX(latency * 2, 10);
  
@@ -116,7 +166,7 @@ index 1049f0b..f2761f0 100644
  
      thread->mean     = (uint64_t) mean;
      hdr_reset(thread->latency_histogram);
-@@ -363,7 +365,7 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
+@@ -363,7 +380,7 @@ static int calibrate(aeEventLoop *loop, long long id, void *data) {
              (thread->mean)/1000.0,
              thread->interval);
  
@@ -125,7 +175,7 @@ index 1049f0b..f2761f0 100644
  
      return AE_NOMORE;
  }
-@@ -385,7 +387,7 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
+@@ -385,7 +402,7 @@ static int check_timeouts(aeEventLoop *loop, long long id, void *data) {
          aeStop(loop);
      }
  
@@ -134,7 +184,7 @@ index 1049f0b..f2761f0 100644
  }
  
  static int sample_rate(aeEventLoop *loop, long long id, void *data) {
-@@ -401,7 +403,7 @@ static int sample_rate(aeEventLoop *loop, long long id, void *data) {
+@@ -401,7 +418,7 @@ static int sample_rate(aeEventLoop *loop, long long id, void *data) {
      thread->requests = 0;
      thread->start    = time_us();
  
@@ -143,7 +193,7 @@ index 1049f0b..f2761f0 100644
  }
  
  static int header_field(http_parser *parser, const char *at, size_t len) {
-@@ -475,7 +477,7 @@ static int delay_request(aeEventLoop *loop, long long id, void *data) {
+@@ -475,7 +492,7 @@ static int delay_request(aeEventLoop *loop, long long id, void *data) {
      connection* c = data;
      uint64_t time_usec_to_wait = usec_to_next_send(c);
      if (time_usec_to_wait) {
@@ -152,7 +202,7 @@ index 1049f0b..f2761f0 100644
      }
      aeCreateFileEvent(c->thread->loop, c->fd, AE_WRITABLE, socket_writeable, c);
      return AE_NOMORE;
-@@ -601,12 +603,10 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
+@@ -601,12 +618,10 @@ static void socket_writeable(aeEventLoop *loop, int fd, void *data, int mask) {
      if (!c->written) {
          uint64_t time_usec_to_wait = usec_to_next_send(c);
          if (time_usec_to_wait) {
@@ -167,10 +217,10 @@ index 1049f0b..f2761f0 100644
          }
          c->latest_write = time_us();
 diff --git a/src/wrk.h b/src/wrk.h
-index 202a4c3..73395b5 100644
+index 202a4c3..a08615c 100644
 --- a/src/wrk.h
 +++ b/src/wrk.h
-@@ -22,7 +22,7 @@
+@@ -22,13 +22,14 @@
  #define SAMPLES  100000000
  
  #define SOCKET_TIMEOUT_MS   2000
@@ -179,3 +229,18 @@ index 202a4c3..73395b5 100644
  #define TIMEOUT_INTERVAL_MS 2000
  
  typedef struct {
+     pthread_t thread;
+     aeEventLoop *loop;
+     struct addrinfo *addr;
++    uint64_t number;
+     uint64_t connections;
+     int interval;
+     uint64_t stop_at;
+@@ -61,6 +62,7 @@ typedef struct connection {
+     int fd;
+     SSL *ssl;
+     double throughput;
++    double turn;
+     double catch_up_throughput;
+     uint64_t complete;
+     uint64_t complete_at_last_batch_start;

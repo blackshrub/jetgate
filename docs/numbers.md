@@ -6,13 +6,13 @@ one of the servers, or a server that is missing here, please open an [issue](htt
 and the result published here.
 
 <!-- places -->
-jetgate leads in **431 of 434** comparisons, 3 are level and another server leads in 0. With the firewall on it leads
+jetgate leads in **788 of 793** comparisons, 5 are level and another server leads in 0. With the firewall on it leads
 in **334 of 334**. A comparison is one load on 2, 4, 8, 16 or 32 cores in one measure, against the best of all other servers
 in that load. Every value is one sample, and a difference below 3% counts as level.
 With the firewall off, the values of the reverse proxy are the median of 3 passes, and two servers whose passes overlap count as level.
 
-The tests with the firewall off are not complete yet. Files, the cache, HTTPS, HTTP/2, HTTP/3, a steady load and 1 to 10,240
-connections are still being measured, and their results follow here.
+The tests with the firewall off are not complete yet. Still being measured: 1 to 10,240 connections, the steady load. The results
+follow here.
 <!-- end -->
 
 - Columns without a unit are requests per second: higher is better.
@@ -123,13 +123,45 @@ Requests per second without a firewall, every request different, with 32 connect
 Requests per second for 1 KB on two cores. An empty cell means that the server has no such function or no result.
 
 <!-- scenes -->
-These tests are still running.
+|  | File | Cache | HTTPS | New HTTPS connections | HTTP/2 | HTTP/3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **jetgate** | **227,123** | **224,717** | **80,404** | **9,055** | **133,811** | **111,470** |
+| lighttpd | 197,588 |  | 30,598 | 3,930 | 37,342 |  |
+| Angie | 154,475 | 113,691 | 52,615 | 3,645 | 55,352 | 62,050 |
+| nginx | 148,886 | 118,501 | 49,838 | 3,779 | 55,799 | 63,892 |
+| OpenResty | 148,290 | 119,739 | 53,075 | 3,993 | 57,221 | 63,520 |
+| OpenLiteSpeed | 137,155 | 56,334 | 52,161 | 2,728 | 74,655 | 56,411 |
+| H2O | 134,069 |  | 55,645 | 5,842 | 91,813 | 25,176 |
+| HAProxy |  | 107,856 | 46,814 | 3,258 | 50,207 | 36,497 |
+| Varnish |  | 62,564 | 16,613 | 2,842 | 7,595 |  |
+| Apache | 41,352 | 45,271 | 22,044 | 2,900 | 12,306 |  |
+| Pingora |  |  | 26,908 | 3,457 | 28,348 |  |
+| Traefik |  |  | 25,952 | 3,886 | 16,231 | 12,465 |
+| Zentinel |  |  | 24,211 | 2,344 | 21,751 |  |
+| Caddy | 23,877 |  | 14,277 | 3,507 | 10,049 | 8,728 |
+| Envoy |  |  | 20,610 | 2,495 | 20,750 | 10,312 |
 <!-- end -->
 
 On 32 cores:
 
 <!-- scenes-large -->
-These tests are still running.
+|  | File | Cache | HTTPS | HTTP/2 | HTTP/3 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **jetgate** | **4,260,641** | **4,239,014** | **1,555,102** | **1,688,128** | **1,328,140** |
+| lighttpd | 1,761,705 |  | 352,972 | 466,553 |  |
+| Angie | 1,709,531 | 707,686 | 707,698 | 781,131 | 899,634 |
+| OpenResty | 1,700,838 | 915,443 | 766,920 | 848,437 | 939,674 |
+| nginx | 1,646,234 | 882,788 | 772,846 | 836,111 | 935,711 |
+| H2O | 1,062,897 |  | 448,372 | 597,755 | 350,730 |
+| OpenLiteSpeed | 998,253 | 329,623 | 357,738 | 432,534 | 295,056 |
+| HAProxy |  | 720,238 | 404,316 | 493,105 | 287,497 |
+| Apache | 553,867 | 688,007 | 290,188 | 140,927 |  |
+| Varnish |  | 560,228 | 54,391 | 43,228 |  |
+| Pingora |  |  | 240,654 | 258,961 |  |
+| Traefik |  |  | 233,323 | 111,012 | 55,224 |
+| Envoy |  |  | 197,873 | 212,196 | 100,480 |
+| Caddy | 183,963 |  | 67,584 | 53,387 | 43,229 |
+| Zentinel |  |  | 18,564 | 42,602 |  |
 <!-- end -->
 
 ## From 1 to 10,240 connections
@@ -187,8 +219,11 @@ server is in [`bench/servers.py`](../bench/servers.py).
   without a body. The size of every response is verified. HTTP/1.1 and HTTPS come from [wrk](https://github.com/wg/wrk), the steady load from
   wrk2, HTTP/2 and HTTP/3 from h2load, with 10 streams for each connection. [`bench/loads.sh`](../bench/loads.sh) builds all three with small
   patches against limits of their own: the threads of h2load waited for each other to write their log, wrk2 rounded its pauses to whole
-  milliseconds, and the TLS library of wrk made its threads wait. wrk also counted the time while thousands of connections open, which says
-  little about the load itself, so with 1,024 connections or more every server gets three seconds of the same load before its sample.
+  milliseconds, and the TLS library of wrk made its threads wait. When wrk2 paused while it opened its connections, a part of them sent
+  their requests at the same moment for the rest of the sample, which slowed one server or another by chance. Each connection now has a
+  moment of its own, drawn at random once and the same for every server. wrk also counted the time while thousands of connections open,
+  which says little about the load itself, so with 1,024 connections or more every server gets three seconds of the same load before its
+  sample.
 <!-- machine -->
 - **Machine.** Intel Xeon 6731E with 96 cores at 2.4 GHz, Linux 6.8.0, rented for these tests, with nothing else running. The last
   sample is of 30 December 2026.
