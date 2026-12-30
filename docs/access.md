@@ -620,6 +620,43 @@ example.com {
 }
 ```
 
+## Files that stay closed
+
+Backups, keys and copies of a database are often left in the folder of a site. jetgate does not send them, even with the firewall off:
+
+- **Names that begin with a dot**, such as `.git` and `.env`, except `/.well-known/`.
+- **Backups:** `.bak`, `.old`, `.orig`, `.save`, `.swp`, names that end with `~`, and every copy of `wp-config.php`.
+- **Databases:** `.sql` and `.sqlite`, also compressed.
+- **Keys and configurations:** `.key`, `.pem`, `.p12`, `.pfx`, `.ppk`, `.jks`, `.kdbx`, `.conf`, and private keys of SSH such as `id_rsa`.
+- **The source of PHP scripts**, if no `php` line runs them.
+
+A request for such a file is answered with 404, and a [folder listing](#folder-listings) does not contain it. PHP also runs no script in a
+folder named `uploads` or `upload`, where many attacks on WordPress place one.
+
+Blocks that decide who may enter, for example with `login`, `allow` or `signed`, send backups and keys. So do [drives](drive.md). For all
+other blocks, one line permits everything in this list except names that begin with a dot:
+
+```jetgate
+downloads.example.com {
+  files /var/www/downloads
+  guard-files off
+}
+```
+
+| Line | Description |
+| --- | --- |
+| `guard-files on` | Keeps these files closed. This is the default. |
+| `guard-files off` | Sends them, and runs scripts in folders for uploads. |
+
+With the configuration of another server, only the source of PHP scripts stays closed.
+
+`jetgate check` names such files, so that you can move them. It also reports other settings that open more than intended: a firewall that is
+off or only watches, passwords over `http://`, weak password hashes, uploads without a limit, redirects to an address from the request, and
+keys or configuration files that every user of the machine can read or change.
+
+Some lines are mistakes, and jetgate does not start with them: `trust` for every address, `app` with an address from the request, `files` for
+a system folder such as `/etc`, and a password file in the folder of the site. In the configuration of another server, they lead to a note.
+
 ## Symbolic links
 
 A file of a site can be a symbolic link to any other place on the machine. If several users can write to the folder of a site, one of them
@@ -657,7 +694,7 @@ The JSON is an array with one object for each entry: `name`, `type` (`directory`
 
 The rules for the files of a folder also apply to its listing. If the files require authentication, so does the listing. It leaves out:
 
-- names that begin with a dot
+- names that begin with a dot, and [files that stay closed](#files-that-stay-closed)
 - symbolic links that the `links` line excludes
 - entries whose own block denies the address of the client, or requires authentication or a signature that the folder does not require
 

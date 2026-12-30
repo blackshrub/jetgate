@@ -4108,7 +4108,7 @@ mod tests {
             ("http://shop", "h2c://shop"),
             ("https://10.0.0.5", "h2://10.0.0.5"),
             ("http://unix:/run/app.sock:/a/", "h2c://unix:/run/app.sock:/a/"),
-            ("http://$http_x_to", "h2c://{header.x-to}"),
+            ("http://$host", "h2c://{host}"),
         ] {
             let read = |above: &str, site: &str, here: &str| {
                 let text = format!("{above} {group} server {{ listen 80; {site} location / {{ {here} proxy_pass {theirs}; }} }}");

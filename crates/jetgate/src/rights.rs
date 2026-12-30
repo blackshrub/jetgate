@@ -183,10 +183,13 @@ impl Rights {
         let all = || folders.iter().filter_map(|folder| Some((folder.clone(), closed(folder)?))).collect();
         let found: Vec<_> = self.with(all).unwrap_or_default();
         let say = |(folder, part): &(PathBuf, PathBuf)| {
+            // The home of somebody holds more than a site.
+            let is_home = part.starts_with("/root") || part.parent().is_some_and(|above| above == Path::new("/home"));
             let (folder, part) = (folder.display(), part.display());
+            let or = if is_home { String::new() } else { format!(", or let everybody in with: chmod o+x {part}") };
             format!(
                 "Nobody can get the files in {folder}: the server opens them as the user {}, who may not enter {part}. Move them to a place \
-                 like /srv, or let everybody in with: chmod o+x {part}",
+                 like /srv{or}",
                 self.name
             )
         };

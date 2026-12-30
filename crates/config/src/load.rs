@@ -1471,6 +1471,7 @@ impl Loader {
         let patterns = patterns.filter(|pattern| area.keeps_parts || !pattern.names().is_empty()).collect();
         let site = Site { at: line.at(), names, tls: draft.tls, steps, area: Arc::new(area), named: draft.named, patterns };
         self.look_at_drives(&site);
+        self.look_at_logins(&site);
         self.config.sites.push(site);
     }
 
@@ -2494,6 +2495,9 @@ impl Loader {
             number_of(&mut self.config.rules, RuleSet { responses, is_logged, ..self.sets[number].clone() })
         });
         settings.like_nginx = self.alone;
+        if self.is_translated {
+            settings.guard = Guard::Scripts;
+        }
         if settings.drive.is_some() {
             // People put large files on a drive. And a.txt.gz may be another file than a.txt there.
             settings.upload = if settings.is_upload_chosen { settings.upload } else { 0 };
@@ -2878,6 +2882,13 @@ impl Loader {
                     _ => self.needs(line, first, "on, off or json").unwrap_or_default(),
                 }
             }
+            "guard-files" => {
+                settings.guard = match first.map(|word| &*word.text) {
+                    Some("on") => Guard::On,
+                    Some("off") => Guard::Off,
+                    _ => return self.needs(line, first, "on or off").unwrap_or(true),
+                }
+            }
             "links" => {
                 settings.links = match first.map(|word| &*word.text) {
                     Some("on") => Links::Followed,
@@ -3051,9 +3062,16 @@ impl Loader {
                         };
                         header = Some(name.text.to_lowercase());
                     } else {
-                        self.nets(line, word, &mut |net| nets.extend(net));
+                        self.nets(line, word, &mut |net| nets.push(net));
                     }
                 }
+                if nets.iter().any(|net| net.is_none_or(|net| net.bits == 0)) {
+                    let text = "everybody could say here that they are somebody else, because this line believes every address";
+                    let from = header.as_ref().map_or_else(String::new, |name| format!(" from {name}"));
+                    let fix = Fix::Line(format!("trust 10.0.0.0/8{from}"));
+                    self.careless(line.at(), text, fix);
+                }
+                let nets: Vec<_> = nets.into_iter().flatten().collect();
                 if header.as_deref() == Some("proxy") {
                     settings.trust_front = nets;
                 } else {
@@ -3839,6 +3857,13 @@ impl Loader {
         self.same_scheme(words)?;
         let (to, tls, by) = self.target(line, words)?;
         self.ask_for(&to);
+        if let To::Text(text) = &to
+            && let Some(crate::value::Piece::Value(value)) = text.0.first()
+            && matches!(value, Value::Query | Value::MarkedQuery | Value::Header(_) | Value::Cookie(_) | Value::Field(_) | Value::Group(_))
+        {
+            let text = "visitors could reach every address of your network through this line, because they choose where it leads";
+            self.careless(first.at, text, Fix::Do("Write the addresses into a map, and the value of the map here.".to_owned()));
+        }
         let path = match by {
             None => None,
             Some(by) if by.contains('{') => Some(NewPath::Whole(self.text(&Word { text: by, ..first.clone() }))),
@@ -3855,6 +3880,55 @@ impl Loader {
         };
         let speaks = if is_http2(&first.text) { Speaks::Http2 } else { Speaks::Http };
         Some(App { to, tls, path, speaks })
+    }
+
+    /// A line that opens far more than anybody means is a mistake. The files of other servers go on as before, with a note.
+    fn careless(&mut self, at: At, text: &str, fix: Fix) {
+        if !self.is_translated {
+            return self.wrong(at, text, fix);
+        }
+        if !self.trial && self.notes.iter().all(|note| note.at != at) {
+            self.notes.push(Problem::note(at, text));
+        }
+    }
+
+    /// Folders that hold far more than one site.
+    fn whole_machine(&mut self, folder: &Word) {
+        const MANY: [&str; 11] = ["/", "/etc", "/root", "/home", "/var", "/usr", "/proc", "/sys", "/dev", "/run", "/boot"];
+        if folder.text.contains('{') {
+            return;
+        }
+        let mut whole = std::path::PathBuf::new();
+        for part in self.base.join(&folder.text).components() {
+            match part {
+                std::path::Component::ParentDir => _ = whole.pop(),
+                std::path::Component::CurDir => {}
+                part => whole.push(part),
+            }
+        }
+        if MANY.iter().any(|many| whole == std::path::Path::new(many)) {
+            let text = "visitors could read files of the whole machine here, not only those of a site";
+            self.careless(folder.at, text, Fix::Line("files /var/www/example.com".to_owned()));
+        }
+    }
+
+    /// Whoever has the file with the passwords can try them at home, as fast as they like.
+    fn look_at_logins(&mut self, site: &Site) {
+        if self.trial {
+            return;
+        }
+        for area in site.areas() {
+            let file = area.settings.login.as_ref().and_then(Login::file);
+            // A drive has a mistake of its own for this.
+            let is_open = |area: &Area| area.answer == Answer::Files && area.settings.drive.is_none();
+            let shows = |file: &&std::path::Path| site.areas().iter().any(|area| is_open(area) && lies_in(file, area));
+            if let Some(file) = file.filter(shows) {
+                let text =
+                    format!("everybody could get the file with the passwords, because {} lies in the folder of this site", file.display());
+                self.careless(area.at, &text, Fix::Do("Move that file to another folder, such as /etc/jetgate/users.".to_owned()));
+                return;
+            }
+        }
     }
 
     /// All addresses of a list are asked in the same way. One without a scheme is asked like the first.
@@ -4324,6 +4398,9 @@ impl Loader {
                     _ => 0,
                 };
                 self.file(root);
+                if !is_file {
+                    self.whole_machine(root);
+                }
                 let mut root = self.text(root);
                 if !is_file && let Some(crate::value::Piece::Fixed(end)) = root.0.last_mut() {
                     let short = end.trim_end_matches('/').len();

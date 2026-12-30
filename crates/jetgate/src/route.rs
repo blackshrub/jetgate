@@ -1,6 +1,6 @@
 //! Finds out who answers a request.
 use crate::{
-    drive, exchange,
+    careless, drive, exchange,
     files::{Entry, What},
     http::write_field,
     known::{Known, clean, encode},
@@ -8,8 +8,8 @@ use crate::{
 };
 use config::{
     model::{
-        Access, Answer, App, Area, Ask, Beside, Drive, Kind, List, Login, NewPath, NewStatus, Otherwise, Respond, Settings, Step, TakeOut,
-        Test, Then, To,
+        Access, Answer, App, Area, Ask, Beside, Drive, Guard, Kind, List, Login, NewPath, NewStatus, Otherwise, Respond, Settings, Step,
+        TakeOut, Test, Then, To,
     },
     pattern::Pattern,
     types,
@@ -486,8 +486,15 @@ pub fn come_in<'s>(known: &mut Known<'s>) -> Next<'s> {
     allowed(known).unwrap_or_else(|| answer(known))
 }
 
-/// What the block answers.
+/// What the block answers, but no file that somebody has only left there.
 pub fn answer<'s>(known: &mut Known<'s>) -> Next<'s> {
+    match found(known) {
+        Next::File(_) if careless::keeps(&known.area.settings, known.path()) => Next::Refuse(404),
+        next => next,
+    }
+}
+
+fn found<'s>(known: &mut Known<'s>) -> Next<'s> {
     known.copies = &[];
     if let Some(ask) = known.question.take() {
         return Next::Ask(ask);
@@ -587,7 +594,8 @@ fn by<'s>(known: &mut Known<'s>, answer: &'s Answer) -> Next<'s> {
             // Whoever looks for scripts that are not there does not keep the application busy.
             let is_there = |script: &[u8]| lies_at(known, script).is_some_and(|entry| entry.file().is_some());
             let is_checked = app.fcgi().is_some_and(|fcgi| fcgi.is_checked);
-            if is_checked && !is_there(&known.script().0) { Next::Refuse(404) } else { Next::Forward(app) }
+            let is_strange = || known.area.settings.guard == Guard::On && careless::is_uploaded(&known.script().0);
+            if is_checked && (!is_there(&known.script().0) || is_strange()) { Next::Refuse(404) } else { Next::Forward(app) }
         }
         Answer::Respond(respond) => say(known, respond),
         Answer::Purge(what) => Next::Purge(what),

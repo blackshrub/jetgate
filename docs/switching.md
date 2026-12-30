@@ -34,6 +34,10 @@ follow is reported as a mistake and is never skipped, so a site cannot lose a ru
 | HAProxy | `jetgate check /etc/haproxy/haproxy.cfg` |
 | Caddy | `jetgate check /etc/caddy/Caddyfile` |
 
+The check also names what is risky in the existing configuration, for example a database copy in the folder of a site. jetgate sends the
+[source of PHP scripts](access.md#files-that-stay-closed) in no case. After the change to the language of jetgate, backups and keys stay closed
+too.
+
 ## Change over
 
 The guided setup does the change in one step, with your consent. If jetgate does not start, the previous server comes back:

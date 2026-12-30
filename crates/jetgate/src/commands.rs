@@ -1,6 +1,6 @@
 //! What the command line asks for.
 use crate::{
-    USUAL,
+    USUAL, careless,
     control::{self, Server},
     epoll, fail, guide,
     handover::{Line, Program},
@@ -725,8 +725,10 @@ impl Found {
                 let seen = seen.borrow();
                 let certificates = live.ports.notes.iter().map(|note| at_place(note, &seen, &|at| sources.place(at)));
                 let certificates = certificates.map(|(at, text)| (at, text.to_owned()));
+                let read: Vec<_> = self.checked.files().into_iter().map(|(path, _)| path.to_owned()).collect();
                 let notes = login::notes(live, &self.base)
                     .into_iter()
+                    .chain(careless::notes(&live.config, &self.base, &read))
                     .chain(live.rule_notes.clone())
                     .chain(live.atlas.notes.clone())
                     .chain(certificates);

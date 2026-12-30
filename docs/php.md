@@ -21,6 +21,8 @@ responses are [compressed](compression.md) and can be [cached](cache.md), and cl
 
 - **Uploaded files:** a path such as `/uploads/cat.jpg/x.php` does not run the uploaded file `cat.jpg` as a script. A script must exist
   under its own name. Otherwise jetgate responds with status 404, and PHP does not receive the request.
+- **Scripts in upload folders:** a script below a folder named `uploads` or `upload` does not run. [One line](access.md#files-that-stay-closed)
+  permits it.
 - **New releases:** a new release takes effect immediately. If the folder is a symbolic link, as set by Deployer and Capistrano, jetgate
   passes the folder behind the link to PHP. OPcache then sees a new path for each release, and PHP-FPM does not need a restart.
 - **Log entries:** if PHP has no `error_log` of its own, its messages appear in the log of jetgate, preceded by the request. If a request

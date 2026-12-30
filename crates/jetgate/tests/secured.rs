@@ -226,8 +226,8 @@ fn a_certificate_is_checked_as_the_line_says() {
         // Nobody has to ask for the check.
         format!("/unsaid/* app https://{}/\n", made()),
         // An address that comes with the request is checked in the same way.
-        "/asked/* app https://{query.at}/\n".to_owned(),
-        "/asked/any/* { app https://{query.at}/; app-certificate any }\n".to_owned(),
+        "/asked/* { set {to} {query.at}; app https://{to}/ }\n".to_owned(),
+        "/asked/any/* { set {to} {query.at}; app https://{to}/; app-certificate any }\n".to_owned(),
     ];
     let server = Server::answering(&lines.concat(), None);
     let mut visitor = visitor(&server);

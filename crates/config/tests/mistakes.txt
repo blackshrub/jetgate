@@ -3554,6 +3554,89 @@ jetgate.conf:5:5: anybody could change the files here, because nobody is asked w
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
+=== a header that everybody may write is believed
+example.com {
+  trust all from X-Forwarded-For
+  app 127.0.0.1:3000
+}
+---
+jetgate.conf:2:3: everybody could say here that they are somebody else, because this line believes every address
+  2 |   trust all from X-Forwarded-For
+    |   ^^^^^
+  Write this instead:
+    |   trust 10.0.0.0/8 from x-forwarded-for
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a header that everybody may write is believed, as a network
+trust 10.0.0.0/8 0.0.0.0/0 from proxy
+example.com app 127.0.0.1:3000
+---
+jetgate.conf:1:1: everybody could say here that they are somebody else, because this line believes every address
+  1 | trust 10.0.0.0/8 0.0.0.0/0 from proxy
+    | ^^^^^
+  Write this instead:
+    | trust 10.0.0.0/8 from proxy
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== visitors choose the address
+example.com {
+  app {query.to}
+}
+---
+jetgate.conf:2:7: visitors could reach every address of your network through this line, because they choose where it leads
+  2 |   app {query.to}
+    |       ^^^^^^^^^^
+  Write the addresses into a map, and the value of the map here.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== the folder of the whole machine
+example.com {
+  files /etc/
+}
+---
+jetgate.conf:2:9: visitors could read files of the whole machine here, not only those of a site
+  2 |   files /etc/
+    |         ^^^^^
+  Write this instead:
+    |   files /var/www/example.com
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== the folder of the whole machine, in other words
+example.com {
+  files /var/www/../../
+}
+---
+jetgate.conf:2:9: visitors could read files of the whole machine here, not only those of a site
+  2 |   files /var/www/../../
+    |         ^^^^^^^^^^^^^^^
+  Write this instead:
+    |   files /var/www/example.com
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
+=== a file with passwords that everybody can get
+example.com {
+  files /var/www
+  /members/* login /var/www/users
+}
+---
+jetgate.conf:3:3: everybody could get the file with the passwords, because /var/www/users lies in the folder of this site
+  3 |   /members/* login /var/www/users
+    |   ^^^^^^^^^^
+  Move that file to another folder, such as /etc/jetgate/users.
+
+1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+Change the lines above, then look again with: jetgate check jetgate.conf
+
 === a folder where whoever may write could run programs
 example.com {
   files /var/www
@@ -3701,12 +3784,18 @@ example.com {
   }
 }
 ---
+jetgate.conf:3:11: visitors could read files of the whole machine here, not only those of a site
+  3 |     files /etc
+    |           ^^^^
+  Write this instead:
+    |     files /var/www/example.com
+
 jetgate.conf:5:5: whoever may change files here could change who gets in, because /etc/hosts is one of them
   5 |     webdav on
     |     ^^^^^^
   Move that file to another folder, such as /etc/jetgate/users.
 
-1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
+2 mistakes in 1 file. jetgate does not start like this. If it is running, it goes on as before.
 Change the lines above, then look again with: jetgate check jetgate.conf
 
 === a drive that keeps nothing in particular

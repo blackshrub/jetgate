@@ -1,6 +1,6 @@
 //! What somebody gets who opens a folder without an index: a page that shows what is in it, or JSON for a program.
 use crate::{
-    clock,
+    careless, clock,
     exchange::fault,
     known::Known,
     later::Later,
@@ -122,7 +122,10 @@ pub async fn of(known: &Known<'_>, path: Vec<u8>, place: Vec<u8>) -> Result<Made
     let shown = String::from_utf8_lossy(&place).into_owned();
     let work = move || {
         let rule = (links != Links::Followed).then_some(Rule { links, from: &from });
-        let is_open = |name: &[u8], is_folder: bool| reach.sees(&[&path[..], name, if is_folder { b"/" } else { b"" }].concat());
+        let is_open = |name: &[u8], is_folder: bool| {
+            (is_folder || !careless::keeps(&reach.settings, name))
+                && reach.sees(&[&path[..], name, if is_folder { b"/" } else { b"" }].concat())
+        };
         read(&place, rule, is_open).map(|(things, is_cut)| match is_json {
             true => Made { kind: b"application/json", text: json(&things), is_cut },
             false => Made { kind: b"text/html; charset=utf-8", text: page(&path, &things, is_cut), is_cut },

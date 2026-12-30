@@ -77,7 +77,7 @@ fn files_leave_as_utf_8() {
         ("a.html", written("windows-1251", RUSSIAN)),
         ("menu.txt", written("windows-1251", RUSSIAN)),
         ("long.txt", written("windows-1251", &long)),
-        ("own.old", written("koi8-r", RUSSIAN)),
+        ("own.koi", written("koi8-r", RUSSIAN)),
         ("marked.html", [b"\xef\xbb\xbf", RUSSIAN.as_bytes()].concat()),
         ("page.html", written("windows-1251", &format!("<h1>Страница</h1>{calls}"))),
         ("data.json", RUSSIAN.as_bytes().to_vec()),
@@ -88,7 +88,7 @@ fn files_leave_as_utf_8() {
         let paths = ["/silent", "/stated", "/utf-8"].map(|path| format!("{path} app {}\n", origin.address)).concat();
         let server = Server::with(
             &format!(
-                "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles {}\ntype \"text/html; charset=koi8-r\" old\nincludes {includes}\n\
+                "example.org {{\nlisten 127.0.0.1:0\nrules off\nfiles {}\ntype \"text/html; charset=koi8-r\" koi\nincludes {includes}\n\
                  charset utf-8 from windows-1251\n{paths}}}\n",
                 folder.display()
             ),
@@ -96,7 +96,7 @@ fn files_leave_as_utf_8() {
         );
         is_utf_8(&server, "/a.html", "text/html", RUSSIAN);
         is_utf_8(&server, "/marked.html", "text/html", RUSSIAN);
-        is_utf_8(&server, "/own.old", "text/html", RUSSIAN);
+        is_utf_8(&server, "/own.koi", "text/html", RUSSIAN);
         is_utf_8(&server, "/long.txt", "text/plain", &long);
         if includes == "on" {
             // Every part of a page is converted from its own encoding.

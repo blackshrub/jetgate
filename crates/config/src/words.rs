@@ -107,6 +107,12 @@ lines! {
     ),
     ("list", Anywhere, "list on", "Shows what is in a folder without an index."),
     (
+        "guard-files",
+        Anywhere,
+        "guard-files off",
+        "Also sends backups, keys, copies of databases and the source of PHP scripts, and runs scripts that lie in a folder for uploads.",
+    ),
+    (
         "links",
         Anywhere,
         "links off\nlinks same-owner\nlinks off from /var/www",
@@ -481,10 +487,10 @@ pub fn most(name: &str, first: &str) -> usize {
         "links" => 3,
         "app-redirect" if matches!(first, "~" | "~*") => 3,
         _ if matches!(first, "off" | "none" | "unlimited") => 1,
-        "files" | "file" | "metrics" | "list" | "default-type" | "errors-from-app" | "app-underscore" | "expires" | "ready-made"
-        | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "cache-parts" | "workers" | "http3"
-        | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints" | "app-proxy" | "app-from"
-        | "idle" | "answers" => 1,
+        "files" | "file" | "metrics" | "list" | "guard-files" | "default-type" | "errors-from-app" | "app-underscore" | "expires"
+        | "ready-made" | "compress-learn" | "need" | "limit-status" | "upload" | "cache-together" | "cache-uses" | "cache-parts"
+        | "workers" | "http3" | "pid-file" | "temporary-files" | "finish-within" | "messages" | "app-finishes" | "early-hints"
+        | "app-proxy" | "app-from" | "idle" | "answers" => 1,
         "login"
         | "app-redirect"
         | "timeout"

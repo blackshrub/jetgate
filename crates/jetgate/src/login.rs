@@ -1,7 +1,7 @@
 //! Checks the names and passwords of visitors. That takes as long as hundreds of requests with a good hash, so threads of their own do it,
 //! and once for all files of a page.
 use crate::{
-    clock,
+    careless, clock,
     known::Known,
     later::Later,
     runtime::{self, here},
@@ -106,7 +106,10 @@ pub fn notes(live: &Live, base: &Path) -> Vec<(At, String)> {
         let texts = match &login.users {
             Users::File(file) => {
                 let path = base.join(file);
-                fs::read(&path).map_or_else(|e| vec![trouble(&path, &e)], |text| complain(&path, &Passwords::read(&text).1))
+                match fs::read(&path) {
+                    Ok(text) => [complain(&path, &Passwords::read(&text).1), Vec::from_iter(careless::weak(&path, &text))].concat(),
+                    Err(e) => vec![trouble(&path, &e)],
+                }
             }
             Users::Here(text) => {
                 let said = |mistake: Mistake| format!("\"login\" does not let {} in: {}", mistake.name, mistake.why);
