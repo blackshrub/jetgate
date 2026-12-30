@@ -85,7 +85,8 @@ def main():
 
     for name in [*(chosen or field), "jetgate"]:
         for room, steps in STEPS.items():
-            room = int(os.getenv("BENCH_ROOM", room))
+            # On two cores Apache closed connections when it had exactly as many threads as there were.
+            room = int(os.getenv("BENCH_ROOM", room)) or 512 * (name == "Apache")
             if not (start := command(name, room)):
                 continue
             most = MOST.get(name, max(steps)) if guarded else max(steps)

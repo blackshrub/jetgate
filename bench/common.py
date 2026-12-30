@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from socket import create_connection
 from types import SimpleNamespace
 
 from servers import FIREWALLS, IMAGES, SERVERS, TEMPORARY, program
@@ -396,6 +397,15 @@ def status(port, target, wanted="%{http_code}", scheme="http"):
     return subprocess.run([*command, f"{scheme}://127.0.0.1:{port}{target}"], capture_output=True, text=True).stdout
 
 
+def taken(port):
+    """Whether somebody listens there."""
+    try:
+        create_connection(("127.0.0.1", port)).close()
+    except ConnectionRefusedError:
+        return False
+    return True
+
+
 @contextlib.contextmanager
 def running(commands, names, secure=()):
     """Starts `{port: (cores, command)}` and stops them at the end. The ports in `secure` speak HTTPS.
@@ -417,6 +427,12 @@ def running(commands, names, secure=()):
     try:
         for port in sorted(commands, key=lambda port: port in names):
             cores, command = commands[port]
+            # A server under heavy load can leave a process behind that answers a little longer, in place of the next one.
+            deadline = time.time() + 30
+            while taken(port):
+                if time.time() > deadline:
+                    sys.exit(f"port {port} is still taken 30 seconds after the test before")
+                time.sleep(0.1)
             process = processes[port] = subprocess.Popen(
                 ["taskset", "-c", ",".join(cores), *command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
             )
