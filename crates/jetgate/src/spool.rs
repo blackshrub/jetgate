@@ -1,6 +1,7 @@
 //! Files without a name, for what waits until a slow visitor takes or has sent the rest, and does not fit into memory.
 use crate::{
     later::Later,
+    memory,
     part::Part,
     rights,
     runtime::{Ask, Keep, here},
@@ -15,7 +16,10 @@ use std::{
     ops::Range,
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     task::Poll,
 };
 
@@ -28,6 +32,29 @@ pub const LOOK: u64 = 8 << 20;
 const MOST: usize = 64 << 20;
 
 thread_local!(static ALL: Cell<usize> = const { Cell::new(0) });
+
+/// What all workers together hold in memory for bodies that the rules read as a whole, and for lists of drives.
+static TOGETHER: AtomicUsize = AtomicUsize::new(0);
+
+/// A part of that. When it goes, others have the place.
+#[derive(Default)]
+pub struct Share(usize);
+
+impl Share {
+    /// Takes so much more, and says whether that still fits: a quarter of what was free at first, and never less than 256 MB.
+    pub fn grows(&mut self, bytes: usize) -> bool {
+        static MOST: OnceLock<usize> = OnceLock::new();
+        let most = MOST.get_or_init(|| usize::try_from(memory::spare() / 4).unwrap_or(usize::MAX).max(256 << 20));
+        self.0 += bytes;
+        TOGETHER.fetch_add(bytes, Relaxed) + bytes <= *most
+    }
+}
+
+impl Drop for Share {
+    fn drop(&mut self) {
+        TOGETHER.fetch_sub(self.0, Relaxed);
+    }
+}
 
 /// Counts the memory in which something waits for a slow visitor.
 #[derive(Default)]

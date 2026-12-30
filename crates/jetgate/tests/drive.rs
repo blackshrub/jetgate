@@ -602,6 +602,44 @@ fn other_blocks_below_keep_their_own_rules() {
     assert_eq!(status(&server, "MKCOL /files/up/", &bob, ""), 201);
 }
 
+/// A name that begins like the block does not lead out of the drive, neither at the start nor at the end of a way.
+#[test]
+fn a_drive_for_a_part_of_a_name_stays_in_its_folder() {
+    let config = "example.org {\nlisten 127.0.0.1:0\nrules off\n/files* {\nfiles www/in\nallow all\nwebdav on\n}\n}\n";
+    let server = writable(config, &[("www/above.txt", "above"), ("www/in/a.txt", "a")]);
+    for way in ["MOVE", "COPY"] {
+        for goal in ["/files../a.txt", "/files%2e%2e/a.txt"] {
+            assert_eq!(status(&server, &format!("{way} /files/a.txt"), &format!("Destination: {goal}\r\n"), ""), 403, "{way} {goal}");
+        }
+    }
+    for start in ["PUT /files../new.txt", "DELETE /files../above.txt", "GET /files../above.txt", "PROPFIND /files../"] {
+        assert_eq!(status(&server, start, "Depth: 1\r\n", ""), 404, "{start}");
+    }
+    assert_eq!(status(&server, "MOVE /files/a.txt", "Destination: /files/c.txt\r\n", ""), 201);
+    assert_eq!(tree(&server.folder.join("www")).len(), 3);
+}
+
+/// Of two who change the same version of a file, only one gets through, and the file keeps its rights.
+#[test]
+fn two_at_the_same_time_do_not_overwrite_each_other() {
+    let server = drive("", &[("www/a.txt", "a")]);
+    let file = server.folder.join("www/a.txt");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o606)).unwrap();
+    for round in 0..5 {
+        let etag = ask(&server, "GET /files/a.txt", "", "").field("etag").unwrap().to_owned();
+        let text = vec!["x".repeat(300_000 + round); 6];
+        let said: Vec<u16> = std::thread::scope(|scope| {
+            let all: Vec<_> = text
+                .iter()
+                .map(|text| scope.spawn(|| status(&server, "PUT /files/a.txt", &format!("If-Match: {etag}\r\n"), text)))
+                .collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        assert_eq!(said.iter().filter(|&&status| status == 204).count(), 1, "{said:?}");
+    }
+    assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o606);
+}
+
 /// The lines of nginx, with what its module does and what it leaves out.
 #[test]
 fn a_folder_with_the_lines_of_nginx() {

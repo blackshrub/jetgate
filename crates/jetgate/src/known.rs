@@ -279,6 +279,13 @@ pub fn clean(path: &[u8]) -> Option<Option<Vec<u8>>> {
     Some(Some(out))
 }
 
+/// What follows in the path of a file behind the part that its block has named. Nothing after a block like `/img*` whose name goes on with a
+/// dot: `/img../x` would lead out of the folder, and `/img.git` to what is hidden in it.
+pub fn behind(path: &[u8], skip: usize) -> Option<&[u8]> {
+    let rest = path.get(skip..).unwrap_or_default();
+    (!rest.starts_with(b".")).then_some(rest)
+}
+
 /// Writes a path so that it can stand in a request or a header.
 pub fn encode(path: &[u8], out: &mut Vec<u8>) {
     for &c in path {
@@ -861,7 +868,7 @@ impl<'s> Known<'s> {
         if folder.is_file {
             return Some(out);
         }
-        let rest = path.get(folder.skip..).unwrap_or_default();
+        let rest = behind(path, folder.skip)?;
         if !rest.starts_with(b"/") {
             out.push(b'/');
         }

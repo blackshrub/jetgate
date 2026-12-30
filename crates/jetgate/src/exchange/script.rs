@@ -3,7 +3,7 @@ use super::{ANSWER_HEAD, Plan, fault::Fault, memcached};
 use crate::{
     application::sticky,
     http::{self, Field, Names, hop_by_hop, write_field},
-    known::Known,
+    known::{Known, behind},
     numbers::Reason,
     part::{Part, Text as Bytes},
     say::{self, Level},
@@ -96,7 +96,7 @@ fn file(known: &Known, fcgi: &Fcgi, script: &[u8], out: &mut Vec<u8>) {
         return;
     }
     let skip = known.area.settings.root.as_ref().filter(|_| !fcgi.is_whole).map_or(0, |folder| folder.skip);
-    let rest = script.get(skip..).unwrap_or_default();
+    let Some(rest) = behind(script, skip) else { return out.clear() };
     if rest.first() != Some(&b'/') {
         out.push(b'/');
     }

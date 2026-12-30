@@ -7,6 +7,8 @@ use std::ops::Bound;
 
 /// So many locks at most.
 const MOST: usize = 10_000;
+/// So many of them for one user, so that some are left for the others.
+const SHARE: usize = 1_000;
 
 /// Who may change what. A lock that is over does not count any more, and goes with the next one that is taken.
 #[derive(Debug, Default)]
@@ -95,7 +97,8 @@ impl Locks {
         if !is_free || (new.is_deep && !self.below(&new.path).flat_map(|(_, list)| list).all(is_no_hindrance)) {
             return Err(Blocked::Held);
         }
-        if self.held.values().map(Vec::len).sum::<usize>() >= MOST {
+        let has_share = || !new.user.is_empty() && self.held.values().flatten().filter(|held| held.user == new.user).count() >= SHARE;
+        if self.held.values().map(Vec::len).sum::<usize>() >= MOST || has_share() {
             return Err(Blocked::Full);
         }
         let list = self.held.entry(new.path.clone()).or_default();

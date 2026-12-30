@@ -2,7 +2,7 @@
 use crate::{
     clock, files,
     http::write_field,
-    known::{clean, encode},
+    known::{behind, clean, encode},
     later::Later,
     links::{self, Rule},
     list::Reach,
@@ -31,6 +31,8 @@ use std::{
 
 /// For what takes a moment.
 pub static QUICK: Later = Later::wide("jetgate-drive", 0);
+/// For the last step of a file that comes. It waits for the disk, but for nothing else, least of all for copies of large folders.
+pub static FILES: Later = Later::wide("jetgate-files", 0);
 /// A folder may hold many files.
 pub static LONG: Later = Later::wide("jetgate-folders", 5);
 /// Files that are being written have such names, if they need one.
@@ -319,6 +321,10 @@ fn members(folder: &File) -> io::Result<impl Iterator<Item = io::Result<(Vec<u8>
 /// Whoever changes what is said about a file, or puts another one at its place. Two at the same time would lose what one of them says.
 static ONE: Mutex<()> = Mutex::new(());
 
+fn one() -> MutexGuard<'static, ()> {
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// What programs have said about a file, or about something in a folder. A link has nothing of its own.
 fn said_about(file: &File, member: Option<&[u8]>) -> Vec<u8> {
     let own = format!("/proc/self/fd/{}", file.as_raw_fd()).into_bytes();
@@ -440,21 +446,23 @@ impl Drop for Arrival {
     }
 }
 
-/// Gives a file its rights, its time and its place.
-fn settle(arrival: &mut Arrival, mode: Option<u32>, changed: Option<SystemTime>, said: &[u8], replaces: bool) -> io::Result<()> {
+/// Keeps for a file what programs have said about another one. The file is worth more than that, and not all file systems can keep it.
+fn say_again(arrival: &Arrival, said: &[u8]) {
+    if !said.is_empty() {
+        let _ = say_about(&arrival.file, said);
+    }
+}
+
+/// Gives a file its rights and its time, and waits until it is on the disk.
+fn write_out(arrival: &Arrival, mode: Option<u32>, changed: Option<SystemTime>) -> io::Result<()> {
     if let Some(mode) = mode {
         arrival.file.set_permissions(Permissions::from_mode(mode))?;
     }
     if let Some(changed) = changed {
         arrival.file.set_times(FileTimes::new().set_modified(changed))?;
     }
-    if !said.is_empty() {
-        // The file is worth more than what is said about it, which not all file systems can keep.
-        let _ = say_about(&arrival.file, said);
-    }
     // Otherwise a loss of power could leave a file that is there and empty.
-    arrival.file.sync_data()?;
-    arrival.arrive(replaces)
+    arrival.file.sync_data()
 }
 
 /// Files that something could not be done with, and why.
@@ -513,13 +521,13 @@ impl Work {
     }
 
     /// Where the file of a path lies.
-    pub fn on_disk(top: &[u8], skip: usize, path: &[u8]) -> Vec<u8> {
-        let rest = path.get(skip..).unwrap_or_default();
+    pub fn on_disk(top: &[u8], skip: usize, path: &[u8]) -> Option<Vec<u8>> {
+        let rest = behind(path, skip)?;
         let mut place = [top, if rest.starts_with(b"/") { b"" } else { b"/" }, rest].concat();
         while place.len() > 1 && place.ends_with(b"/") {
             place.pop();
         }
-        place
+        Some(place)
     }
 
     /// The file that an address in a header means.
@@ -529,7 +537,7 @@ impl Work {
         if !self.reach.is_own(&path) || route::is_kept_back(&path) {
             return Err(403.into());
         }
-        Ok(Place { on_disk: Self::on_disk(&self.top, self.skip, &path), path })
+        Ok(Place { on_disk: Self::on_disk(&self.top, self.skip, &path).ok_or(403)?, path })
     }
 
     fn is_top(&self, place: &Place) -> bool {
@@ -637,17 +645,21 @@ impl Work {
     pub fn finish(&self, mut coming: Coming, changed: Option<SystemTime>) -> Done {
         let failed = |e: io::Error| self.trouble(&e);
         let mut arrival = coming.0.take().ok_or(500)?;
+        // A large file takes its time, and nobody else has to wait for that.
+        write_out(&arrival, self.drive.mode, changed).map_err(failed)?;
+        // From here on nobody else puts something at this place or locks it, so what holds now also holds at the end.
+        let one = one();
         let old = arrival.goal.about().map_err(failed)?;
         self.judge_goal(&self.here, old.as_ref())?;
         is_replaceable(old.as_ref())?;
-        if old.is_some() {
-            // A large file takes its time, and nobody else has to wait for that.
-            arrival.file.sync_data().map_err(failed)?;
+        if let Some(old) = &old {
+            if self.drive.mode.is_none() {
+                arrival.file.set_permissions(Permissions::from_mode(old.mode() & 0o777)).map_err(failed)?;
+            }
+            // What programs have said about a file also counts for its new content, and so does what they say right now.
+            say_again(&arrival, &said_about(&arrival.goal.folder, Some(arrival.goal.name.as_bytes())));
         }
-        // What programs have said about a file also counts for its new content, and so does what they say right now.
-        let one = old.is_some().then(|| ONE.lock().unwrap_or_else(PoisonError::into_inner));
-        let said = if old.is_some() { said_about(&arrival.goal.folder, Some(arrival.goal.name.as_bytes())) } else { Vec::new() };
-        settle(&mut arrival, self.drive.mode, changed, &said, old.is_some()).map_err(|e| match e.kind() {
+        arrival.arrive(old.is_some()).map_err(|e| match e.kind() {
             ErrorKind::AlreadyExists => 409.into(),
             _ => failed(e),
         })?;
@@ -816,17 +828,17 @@ impl Work {
             self.may_go(&spot, &self.here, Some(there))?;
         }
         let mut left = Left::default();
-        let moved = self.replace(&goal, target.as_ref(), old.is_dir(), |replaces| match spot.go_to(&goal, replaces) {
+        let moved = match self.replace(&goal, target.as_ref(), old.is_dir(), |replaces| spot.go_to(&goal, replaces)) {
             // It lies on another file system.
             Err(e) if e.raw_os_error() == Some(libc::EXDEV) && (old.is_dir() || old.is_file()) => {
-                self.copy_all(&goal, there, &mut left, replaces)?;
-                if left.0.is_empty() {
+                let copied = self.copy_all(&goal, target.as_ref(), there, &mut left);
+                if copied.is_ok() && left.0.is_empty() {
                     self.remove(&spot, old.is_dir(), Some(&self.here.path), 0, &mut left);
                 }
-                Ok(())
+                copied
             }
             result => result,
-        });
+        };
         moved.map_err(|e| self.failed(there, e))?;
         locks().moved(from.0);
         if old.is_dir() || target.as_ref().is_some_and(Metadata::is_dir) {
@@ -844,7 +856,7 @@ impl Work {
         let changing = [(&there.on_disk[..], true), (split(&there.on_disk).0, false)];
         self.judge(Some(&old), &changing[..if target.is_some() { 1 } else { 2 }])?;
         let mut left = Left::default();
-        let copied = self.replace(&goal, target.as_ref(), old.is_dir(), |replaces| self.copy_all(&goal, there, &mut left, replaces));
+        let copied = self.copy_all(&goal, target.as_ref(), there, &mut left);
         copied.map_err(|e| self.failed(there, e))?;
         if old.is_dir() || target.as_ref().is_some_and(Metadata::is_dir) {
             locks().moved(&there.on_disk);
@@ -869,30 +881,39 @@ impl Work {
     }
 
     /// Copies what the request is about.
-    fn copy_all(&self, goal: &Spot, there: &Place, left: &mut Left, replaces: bool) -> io::Result<()> {
+    fn copy_all(&self, goal: &Spot, target: Option<&Metadata>, there: &Place, left: &mut Left) -> io::Result<()> {
         let (about, source) = self.source()?;
-        let goal = Spot { folder: goal.folder.try_clone()?, name: goal.name.clone() };
         if !about.is_dir() {
-            return self.copy_file(&source, &about, goal, replaces);
+            let again = Spot { folder: goal.folder.try_clone()?, name: goal.name.clone() };
+            return self
+                .copy_file(&source, &about, again, |arrival| self.replace(goal, target, false, |replaces| arrival.arrive(replaces)));
         }
-        // Nobody sees a folder that is only half full.
+        // Nobody sees a folder that is only half full, and what it replaces stays until then.
         let beside = goal.beside()?;
         beside.make_folder(self.drive.mode)?;
         let paths = [&self.here, there].map(|place| place.member(b"", false));
         let filled = if self.depth == Depth::Zero { Ok(()) } else { self.fill(&source, &beside, [&paths[0], &paths[1]], 0, left) };
-        let result = filled.and_then(|()| beside.go_to(&goal, replaces));
+        let result = filled.and_then(|()| self.replace(goal, target, true, |replaces| beside.go_to(goal, replaces)));
         if result.is_err() {
             self.remove(&beside, true, None, 0, &mut Left::default());
         }
         result
     }
 
-    fn copy_file(&self, mut source: &File, about: &Metadata, goal: Spot, replaces: bool) -> io::Result<()> {
+    fn copy_file(
+        &self,
+        mut source: &File,
+        about: &Metadata,
+        goal: Spot,
+        arrive: impl FnOnce(&mut Arrival) -> io::Result<()>,
+    ) -> io::Result<()> {
         let mut arrival = Arrival::new(goal)?;
         arrival.has_room(about.size())?;
         io::copy(&mut source, &mut &*arrival.file)?;
         let mode = self.drive.mode.unwrap_or(about.mode() & 0o777);
-        settle(&mut arrival, Some(mode), about.modified().ok(), &said_about(source, None), replaces)
+        say_again(&arrival, &said_about(source, None));
+        write_out(&arrival, Some(mode), about.modified().ok())?;
+        arrive(&mut arrival)
     }
 
     /// Copies all that is in a folder into a new one. The paths are those of both folders.
@@ -926,7 +947,7 @@ impl Work {
             }
             let how = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOCTTY | libc::O_NOFOLLOW;
             let file = links::open_at(Some(source), &name, how)?;
-            self.copy_file(&file, &file.metadata()?, to, false)?;
+            self.copy_file(&file, &file.metadata()?, to, |arrival| arrival.arrive(false))?;
         }
         Ok(())
     }
@@ -968,11 +989,13 @@ impl Work {
             href.push(b'/');
         }
         let mut text = Vec::with_capacity(1024 + 768 * found.len());
-        let (locks, now, length) = (locks(), now(), href.len());
+        let (now, length) = (now(), href.len());
         let is_about_own = asked.is_about_own();
         let tell = |href: &[u8], place: &[u8], member: Option<&[u8]>, about: &Metadata, text: &mut Vec<u8>| {
             let etag = if about.is_file() { files::etag(about) } else { String::new() };
             let own = if is_about_own { Properties::read(&said_about(&folder, member)) } else { Properties::default() };
+            // Only now, because everybody who changes something waits for the locks.
+            let locks = locks();
             let entry = Entry {
                 href,
                 is_folder: about.is_dir(),
@@ -1002,7 +1025,7 @@ impl Work {
 
     /// Keeps what a program says about a file.
     pub fn patch(&self, changes: Vec<Change>) -> Done {
-        let one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let one = one();
         let (about, file) = self.source().map_err(|e| no(&self.here.on_disk, &e))?;
         self.judge(Some(&about), &[(&self.here.on_disk, false)])?;
         let (mut own, is_from_windows) = (Properties::read(&said_about(&file, None)), dav::is_from_windows(&changes));
@@ -1043,6 +1066,7 @@ impl Work {
             false => self.goal(&self.here).map(|(goal, old)| (Some(goal), old))?,
         };
         let folder = [(split(place).0, false)];
+        let _one = one();
         self.judge(old.as_ref(), if old.is_some() { &[] } else { &folder })?;
         if old.is_none() && !self.drive.takes(b"PUT") {
             return Err(404.into());
@@ -1095,16 +1119,20 @@ mod tests {
             io::Write::write_all(&mut &file, text).unwrap();
             Arrival { file: Arc::new(file), beside: Some(beside), goal }
         };
+        let settle = |mut arrival: Arrival, mode, changed, replaces| {
+            write_out(&arrival, mode, changed)?;
+            arrival.arrive(replaces)
+        };
         let all = || fs::read_dir(&folder).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
-        settle(&mut start(b"one"), None, None, b"", false).unwrap();
+        settle(start(b"one"), None, None, false).unwrap();
         assert_eq!((all(), fs::read(folder.join("a.txt")).unwrap()), (vec!["a.txt".to_owned()], b"one".to_vec()));
         // Nothing takes the place of a file that nobody has seen before.
-        let late = settle(&mut start(b"two"), None, None, b"", false).unwrap_err();
+        let late = settle(start(b"two"), None, None, false).unwrap_err();
         assert_eq!(
             (late.kind(), all(), fs::read(folder.join("a.txt")).unwrap()),
             (ErrorKind::AlreadyExists, vec!["a.txt".to_owned()], b"one".to_vec())
         );
-        settle(&mut start(b"three"), Some(0o600), Some(SystemTime::UNIX_EPOCH), b"", true).unwrap();
+        settle(start(b"three"), Some(0o600), Some(SystemTime::UNIX_EPOCH), true).unwrap();
         let about = fs::metadata(folder.join("a.txt")).unwrap();
         assert_eq!((all(), about.mode() & 0o777, about.mtime(), about.size()), (vec!["a.txt".to_owned()], 0o600, 0, 5));
         // Whoever goes away in the middle leaves nothing.

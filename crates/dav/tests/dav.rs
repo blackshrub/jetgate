@@ -610,11 +610,18 @@ fn locks_exclude_each_other() {
     assert_eq!([take("/s", false, false, 160), take("/s/t", false, false, 160), take("/", true, false, 160)], [blocked; 3]);
 
     let mut locks = Locks::new();
+    let of = |user: usize, path: &str, until| Held {
+        user: user.to_string().into_bytes(),
+        ..held(path.as_bytes(), false, wish(false), until, 1)
+    };
     for index in 0..10_000 {
-        locks.take(held(format!("/{index}").as_bytes(), false, wish(false), 160, 1), 100).unwrap();
+        locks.take(of(index / 1_000, &format!("/{index}"), 160), 100).unwrap();
+        if index == 999 {
+            assert_eq!(locks.take(of(0, "/a", 160), 100).err(), Some(Blocked::Full), "one of them has their share");
+        }
     }
-    assert_eq!(locks.take(held(b"/a", false, wish(false), 219, 1), 159), Err(Blocked::Full));
-    assert!(locks.take(held(b"/a", false, wish(false), 220, 1), 160).is_ok());
+    assert_eq!(locks.take(of(10, "/a", 219), 159).err(), Some(Blocked::Full));
+    assert!(locks.take(of(10, "/a", 220), 160).is_ok());
     assert_eq!([Blocked::Held.status(), Blocked::Full.status(), Wrong::Request.status(), Wrong::Elsewhere.status()], [423, 507, 400, 502]);
 }
 

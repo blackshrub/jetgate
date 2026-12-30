@@ -206,6 +206,16 @@ fn the_built_in_rules_let_calls_pass_and_refuse_attacks() {
         caller.send(call, b"\0\0\0\0\x02\x08\x01", true);
         assert_eq!(caller.end(call).status, 403, "{path} {kind} {more:?}");
     }
+    // What is no call is read like the body of any other request.
+    for (kind, body, wanted) in [
+        ("application/json", &br#"{"q":"<script>alert(1)</script>"}"#[..], 403),
+        ("application/json", b"{", 400),
+        ("application/x-www-form-urlencoded", b"q=<script>alert(1)</script>", 403),
+    ] {
+        let call = caller.call_of("/shop.Cart/Get", kind, &[("user-agent", "test"), ("accept", "*/*")]);
+        caller.send(call, body, true);
+        assert_eq!(caller.end(call).status, wanted, "{kind}");
+    }
     assert_eq!(calls.count(":path: "), 6);
 }
 

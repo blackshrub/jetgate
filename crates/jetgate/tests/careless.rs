@@ -117,3 +117,85 @@ fn tempfile(name: &str) -> std::path::PathBuf {
     fs::create_dir_all(&folder).unwrap();
     folder
 }
+
+/// `/img*` ends in the middle of a name. What follows there is no way out of its folder, for no answer that the block may give.
+#[test]
+fn a_block_for_a_part_of_a_name_stays_in_its_folder() {
+    let folder = tempfile("part");
+    fs::create_dir_all(folder.join("img/1")).unwrap();
+    fs::create_dir_all(folder.join("img/.git")).unwrap();
+    for name in ["above.txt", "img/a.txt", "img/1/a.txt", "img/.git/config"] {
+        fs::write(folder.join(name), name).unwrap();
+    }
+    let top = folder.display();
+    let own = Server::answering(&format!("/img* {{\nfiles {top}/img\nlist on\nguard-files off\n}}"), None);
+    let nginx = |lines: &str| {
+        let config =
+            format!("http {{ server {{ listen 127.0.0.1:0; server_name example.org; location /img {{ {lines} autoindex on; }} }} }}");
+        Server::with(&config, &[])
+    };
+    for (server, name) in [(own, "own"), (nginx(&format!("root {top};")), "root"), (nginx(&format!("alias {top}/img;")), "alias")] {
+        for path in ["/img../above.txt", "/img%2e%2e/above.txt", "/img../", "/img..", "/img.git/config", "/img../img/a.txt"] {
+            assert_eq!(status(&server, path), 404, "{name} {path}");
+        }
+        assert_eq!(server.get("/img/a.txt"), (200, b"img/a.txt".to_vec()), "{name}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+    let application = Application::start();
+    let server = Server::answering(&format!("/api* {{\napp http://{}/v1/\n}}", application.address), None);
+    server.get("/api../x");
+    server.get("/api/..x");
+    let seen = application.seen.lock().unwrap().join("\n");
+    assert!(seen.contains("GET /v1../x ") && !seen.contains("/../"), "{seen}");
+}
+
+/// Rules count where a request ends up, also if it began in a block that has none.
+#[test]
+fn a_way_through_a_block_without_rules_leads_to_the_rules() {
+    let folder = tempfile("way");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("index.html"), "x").unwrap();
+    let lines = format!("listen 127.0.0.1:0\nfiles {}\n/open {{\nrules off\nrewrite /.* /\n}}\n/off {{\nrules off\n}}", folder.display());
+    let server = Server::with(&format!("http://example.org {{\n{lines}\n}}\n"), &[]);
+    let attack = "?q=%3Cscript%3Ealert(1)%3C/script%3E";
+    let status = |path: &str| parts(&server.send(&request(path, "User-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n"))).0;
+    assert_eq!([status("/open"), status(&format!("/{attack}")), status(&format!("/open{attack}"))], [200, 403, 403]);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// Applications disagree about such forms, so the rules may have seen another one than they.
+#[test]
+fn a_form_that_can_be_read_in_two_ways_is_refused() {
+    let application = Application::start();
+    let config = format!("http://example.org {{\nlisten 127.0.0.1:0\napp http://{}\n}}\n", application.address);
+    let server = Server::with(&config, &[]);
+    let send = |kind: &str, body: &str| {
+        let more = format!(
+            "User-Agent: Mozilla/5.0\r\nAccept: */*\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close",
+            body.len()
+        );
+        parts(&server.send(&format!("POST /form HTTP/1.1\r\nHost: example.org\r\n{more}\r\n\r\n{body}"))).0
+    };
+    let kind = "multipart/form-data; boundary=----form1";
+    let good = "------form1\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\none\ntwo\r\n------form1\r\n\
+                Content-Disposition: form-data; name=\"b\"; filename=\"b.txt\"\r\nContent-Type: text/plain\r\n\r\none\n--two\r\n------form1--\r\n";
+    // As browsers and curl write it, also with quotes around the boundary, and without the last end of a line.
+    let quoted = "multipart/form-data; boundary=\"----form1\"";
+    assert_eq!([send(kind, good), send(quoted, good), send(kind, good.trim_end())], [200; 3]);
+    let odd = [
+        ("a name in other quotes", good.replace("\"a\"", "'a'")),
+        ("a second name", good.replace("name=\"a\"", "name=\"a\"; name=\"c\"")),
+        ("a head twice", good.replacen("Content-D", "Content-Disposition: form-data; name=\"c\"\r\nContent-D", 1)),
+        ("a head in two lines", good.replace("form-data; name=\"a\"", "form-data;\r\n name=\"a\"")),
+        ("something before the first part", format!("x\r\n{good}")),
+        ("something after the last part", format!("{good}more")),
+        ("ends of lines without a return", good.replace("\r\n", "\n")),
+        ("no end", good.trim_end().trim_end_matches('-').to_owned()),
+    ];
+    for (what, body) in odd {
+        assert_eq!(send(kind, &body), 400, "{what}");
+    }
+    assert_eq!(send("multipart/form-data boundary=----form1", good), 400);
+    // What the rules do not know they read up to the same length as a form.
+    assert!([403, 413].contains(&send("application/unknown", &"x".repeat(2 << 20))));
+}

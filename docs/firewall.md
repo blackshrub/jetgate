@@ -24,11 +24,17 @@ The address, the header fields and the body of every request. In a body, the rul
 and the values of a JSON or XML document.
 
 - **Unreadable bodies:** a body that is not what its `Content-Type` says, such as a broken JSON document, receives status 400.
-- **gRPC calls:** the address and the header fields are inspected. The [messages](applications.md#grpc) are binary and are not.
+- **Ambiguous forms:** applications read some forms with uploads in different ways, for example one with two names for the same field. Such a
+  form receives status 400. Browsers and common libraries do not send any.
+- **gRPC calls:** the address and the header fields are inspected. The [messages](applications.md#grpc) are binary and are not. A form or a
+  JSON document for a gRPC application is inspected as for any other application.
 - **GraphQL:** a query in the field `query` is recognized by its form. Four rules that mistake its brackets and dollar signs for commands or
   code are not applied to it. All other rules check it, and every rule checks its variables.
-- **Long bodies:** up to 1 MB and 10,000 values are checked, without uploaded files. A longer form, JSON or XML document receives status 413,
-  because its rest would reach the application without a check.
+- **Long bodies:** up to 1 MB and 10,000 values are checked, without uploaded files. A longer form, JSON or XML document, and a
+  longer body of any other type, receives status 413, because its rest would reach the application without a check.
+- **Compressed bodies:** a request with `Content-Encoding` is refused and not unpacked. If you switch off rule 920450, such a body reaches the
+  application without a check.
+- **Files for a drive:** the content of files that [WebDAV](drive.md) stores is not inspected.
 
 A rule file raises both limits. This example is for an application that receives JSON documents of up to 10 MB:
 
@@ -261,6 +267,11 @@ identical.
   `cargo run --release -p firewall --example hostile crates/firewall/crs/jetgate.conf` to compare inspection times at 32 and 128 KiB.
 
 ## Limitations
+
+- **Size of a request:** 128 MB is the maximum with rules, also if `upload` permits more. `SecRequestBodyLimit` raises it.
+- **Other protocols:** after an upgrade to a protocol other than WebSocket, nothing is inspected any more.
+- **Rewritten addresses:** the rules see the address that the visitor sent. If a `rewrite` line turns a part of the path into a parameter, the
+  rules have read it as a path.
 
 ### Custom rule limits
 

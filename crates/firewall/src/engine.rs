@@ -1263,7 +1263,7 @@ impl Inspection {
         let limit = p.settings.request_limit_without_files;
         let whole = body;
         let body = &body[..body.len().min(limit)];
-        if whole.len() > limit && !matches!(self.processor, None | Some(Processor::Multipart)) {
+        if whole.len() > limit && if self.processor.is_none() { self.force_body } else { self.processor != Some(Processor::Multipart) } {
             self.complain(body::TOO_BIG);
         }
         let error = match self.processor {
@@ -1336,7 +1336,7 @@ impl Inspection {
                 self.multipart.error
             }
             None if self.force_body => {
-                self.add(p, RequestBody, b"", whole);
+                self.add(p, RequestBody, b"", body);
                 None
             }
             None => None,

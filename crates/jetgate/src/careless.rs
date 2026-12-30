@@ -37,7 +37,9 @@ fn ends(name: &[u8], end: &[u8]) -> bool {
 
 /// Whether the source of a program lies at this path, and no page.
 pub fn is_script(path: &[u8]) -> bool {
-    [&b".php"[..], b".phtml", b".phps", b".pht"].iter().any(|end| ends(path, end))
+    [&b".php"[..], b".phtml", b".phps", b".pht", b".php3", b".php4", b".php5", b".php7", b".php8", b".phar", b".inc"]
+        .iter()
+        .any(|end| ends(path, end))
 }
 
 /// Whether a name looks like something that nobody wants to show: a backup, a key, a copy of a database.

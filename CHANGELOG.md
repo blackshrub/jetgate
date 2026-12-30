@@ -53,13 +53,18 @@ An examination before this version led to further changes:
 - **Headers:** an application receives headers such as `X-Real-IP`, `X-Original-URL` or `Remote-User` only from
   [servers that you trust](docs/behind.md#what-the-application-learns). A request with other characters than a name and a port in `Host` is
   answered with 400.
+- **Blocks for a part of a name:** a block such as `/img*` with `files` or `webdav` no longer leads to the folder above its own. This also
+  applies to `location /img` in the configuration of nginx.
+- **Firewall:** forms that applications read in different ways, forms and JSON documents for gRPC applications, and requests that a `rewrite`
+  leads from a block without rules to one with rules are inspected.
 - **Files that stay closed:** backups, keys, copies of databases and the source of PHP scripts are not sent, and scripts in upload folders do
   not run. [One line](docs/access.md#files-that-stay-closed) permits it.
 - **Risky settings:** `jetgate check` and `jetgate setup` report them, for example a firewall that is off, passwords over `http://` or a key
   that every user can read. `trust` for every address, `app` with an address from the request, `files` for a system folder and a password file
   in the folder of the site are mistakes.
 - **Limits:** a connection that never takes its answers, a body that hardly moves and a client that ignores the end of its connection are
-  ended. One address can hold an eighth of the places for HTTP/3.
+  ended. One address can hold an eighth of the places for HTTP/3. Bodies that wait for the firewall have a common limit in memory.
+- **WebDAV:** of two uploads for the same version of a file, only one succeeds. A replaced file keeps its permissions.
 
 ### License
 

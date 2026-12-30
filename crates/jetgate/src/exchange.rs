@@ -20,7 +20,7 @@ use crate::{
     setup::Setup,
     smaller::{Press, TextKind, Whole},
     socket::{self, Either, Patience, Socket, first_of, pump_both},
-    spool::Weight,
+    spool::{Share, Weight},
     streams, tags,
 };
 use cache::{Fill, Stale, Stored};
@@ -108,6 +108,10 @@ pub struct Plan<'s> {
     more: Pieces,
     filed: Option<Box<Filed>>,
     weight: Weight,
+    /// The memory for a body that the rules read, or for the list of a drive.
+    share: Share,
+    /// Whether this is a call of gRPC for an application that speaks it. The rules know the kind of its messages then.
+    is_call: bool,
     /// How fast the body comes.
     crawl: Crawl,
     /// Some of the body has left, so nobody else can have it.
@@ -189,6 +193,8 @@ impl<'s> Plan<'s> {
             more: Pieces::default(),
             filed: None,
             weight: Weight::default(),
+            share: Share::default(),
+            is_call: false,
             is_spent: false,
             crawl: Crawl::default(),
             is_sent: false,
@@ -302,7 +308,7 @@ fn prepare_as<'s>(setup: &'s Rc<Setup>, visitor: &'s Visitor, r: &http::Request,
         Some(target) if is_misplaced(target) => Next::Refuse(421),
         Some(target) => route::begin(&mut plan.known, https(target))
             .or_else(|| hold_back(&mut plan, r, is_renewal))
-            .unwrap_or_else(|| route::answer(&mut plan.known)),
+            .unwrap_or_else(|| choose(&mut plan, r)),
     };
     // If there is a store, it has the answer already or says what to ask for.
     if let Next::Forward(app) = plan.next
@@ -394,8 +400,16 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
             limits::Verdict::Refuse => return Some(turn_away(&mut plan.attempts, settings)),
         }
     }
+    inspect_head(plan, r)
+}
+
+/// Has the rules judge a request, as far as it is here.
+fn inspect_head<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Option<Next<'s>> {
+    let (known, settings) = (&plan.known, plan.settings());
+    let setup = known.setup;
     let number = settings.rules?;
     let (firewall, watch) = setup.firewall(number);
+    let purpose = purpose(known, r);
     let mut t = setup.inspections.borrow_mut().pop().unwrap_or_default();
     let request = engine::Request {
         method: r.method,
@@ -405,7 +419,7 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
         client: known.client,
         server: known.visitor.server,
         watch: settings.watch,
-        purpose: purpose(known, r),
+        purpose,
         is_counted: false,
     };
     let is_whole = r.body == Body::NONE;
@@ -414,6 +428,7 @@ fn hold_back<'s>(plan: &mut Plan<'s>, r: &http::Request, is_renewal: bool) -> Op
         verdict = firewall.request_body(&mut watch.borrow_mut(), &mut t, b"");
     }
     (plan.inspection, plan.records) = (Some((number, t)), setup.records(number, settings));
+    plan.is_call = purpose == Purpose::Call;
     let verdict = plan.second_opinion(verdict, is_whole, |_, _, _, _| Verdict::Pass);
     plan.follow(&verdict)
 }
@@ -578,8 +593,11 @@ fn write_path(known: &Known, app: &App, out: &mut Vec<u8>) {
             query = None;
         }
         Some(NewPath::Start { skip, by }) if !known.is_final => {
+            let rest = known.path().get(*skip..).unwrap_or_default();
+            // `/api../x` is a name of its own, and no way out of what the address names.
+            let by = Some(by.trim_end_matches('/')).filter(|by| rest.starts_with(b"..") && !by.is_empty()).unwrap_or(by);
             out.extend_from_slice(by.as_bytes());
-            encode(known.path().get(*skip..).unwrap_or_default(), out);
+            encode(rest, out);
         }
         _ if known.is_rewritten => encode(known.path(), out),
         _ => return out.extend_from_slice(known.target()),
@@ -745,7 +763,13 @@ fn after_login<'s>(plan: &mut Plan<'s>) -> Next<'s> {
     let Some(mut r) = http::request_again(&head, &mut fields) else { return Next::Refuse(400) };
     // A stream can have a body without a Content-Length header.
     r.body = plan.body;
-    hold_back(plan, &r, false).or(denied).unwrap_or_else(|| route::answer(&mut plan.known))
+    hold_back(plan, &r, false).or(denied).unwrap_or_else(|| choose(plan, &r))
+}
+
+/// Finds the answer. If the way there leads from a block without rules to one that has some, they judge the request now.
+fn choose<'s>(plan: &mut Plan<'s>, r: &http::Request) -> Next<'s> {
+    let next = route::answer(&mut plan.known);
+    if plan.inspection.is_some() || plan.known.purge.is_some() { next } else { inspect_head(plan, r).unwrap_or(next) }
 }
 
 /// Answers a request. After an error the connection, or what belongs to this request in it, has to end.
@@ -1127,6 +1151,9 @@ fn write_down(setup: &Rc<Setup>, known: &mut Known<'_>) {
     setup.tidy();
 }
 
+/// A body up to this size is held for the rules whatever others hold.
+const SMALL: usize = 256 << 10;
+
 /// Holds a request until its body is here and judged, as far as the rules want to see it.
 async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Result<()> {
     let setup = plan.known.setup;
@@ -1134,9 +1161,8 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
     let Some((number, t)) = &mut plan.inspection else { return Ok(()) };
     let (firewall, watch) = setup.firewall(*number);
     // The messages of gRPC are binary and may never end. And the files that somebody puts on a drive are their own affair.
-    let is_grpc = matches!(plan.next, Next::Forward(app) if app.is_grpc());
     let is_file = plan.known.method() == b"PUT" && drive::is_here(&plan.known);
-    if t.wants_request_body() && !is_grpc && !is_file {
+    if t.wants_request_body() && !plan.is_call && !is_file {
         let limit = firewall.program.settings.request_limit;
         let mut whole = Vec::new();
         while limit == 0 || whole.len() <= limit {
@@ -1155,6 +1181,11 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
             plan.known.body = whole.len() as u64;
             if settings.upload > 0 && plan.known.body > settings.upload {
                 plan.next = Next::Refuse(413);
+                return Ok(());
+            }
+            // Small ones always have a place, so nobody can take it away from them.
+            if whole.len() > SMALL && !plan.share.grows(part.len()) {
+                plan.next = Next::Refuse(503);
                 return Ok(());
             }
         }

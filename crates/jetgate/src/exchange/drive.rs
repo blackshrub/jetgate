@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     clock,
-    drive::{Done, LONG, LONGEST, No, Place, QUICK, Said, Wishes, Work},
+    drive::{Done, FILES, LONG, LONGEST, No, Place, QUICK, Said, Wishes, Work},
     http::{self, Body, write_field},
     known::{Known, clean, encode},
     list::Reach,
@@ -57,6 +57,9 @@ pub async fn answer<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, drive: &'s
             return Ok(Some(Next::Refuse(status)));
         }
     };
+    if !plan.share.grows(said.text.len()) {
+        return Ok(Some(Next::Refuse(503)));
+    }
     let mut head = Text::new();
     http::write_start(said.status, said.text.len(), &mut head);
     head.extend_from_slice(&said.head);
@@ -128,7 +131,7 @@ fn work(known: &Known, drive: &Drive, method: Method) -> Done<Work> {
         return Err(No(403, Some(line.to_owned())));
     }
     let folder = area.settings.root.as_ref().ok_or(404)?;
-    let top = Work::on_disk(&known.inside(area, b"").ok_or(404)?, 0, b"");
+    let top = Work::on_disk(&known.inside(area, b"").ok_or(404)?, 0, b"").ok_or(404)?;
     let asked = known.asked_path();
     let mut href = Vec::new();
     encode(clean(asked).ok_or(400)?.as_deref().unwrap_or(asked), &mut href);
@@ -147,7 +150,7 @@ fn work(known: &Known, drive: &Drive, method: Method) -> Done<Work> {
         reach: Reach::of(known).ok_or(500)?,
         settings: area.settings.clone(),
         drive: *drive,
-        here: Place { path: known.path().to_vec(), on_disk: Work::on_disk(&top, folder.skip, known.path()) },
+        here: Place { path: known.path().to_vec(), on_disk: Work::on_disk(&top, folder.skip, known.path()).ok_or(404)? },
         skip: folder.skip,
         top,
         links_from: known.links_from(area),
@@ -221,7 +224,7 @@ async fn put(client: &mut Client<'_>, plan: &mut Plan<'_>, work: Arc<Work>) -> i
     if length.is_some_and(|length| length != size) {
         return Ok(Err(400.into()));
     }
-    let done = LONG.run(None, move || work.finish(coming, changed)).await.unwrap_or(Err(503.into()));
+    let done = FILES.run(None, move || work.finish(coming, changed)).await.unwrap_or(Err(503.into()));
     Ok(done.map(|mut said| {
         if is_told {
             write_field(b"x-oc-mtime", b"accepted", &mut said.head);
