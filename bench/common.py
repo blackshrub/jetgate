@@ -298,8 +298,8 @@ def place(threads, count, heavy=0):
     `threads` is what topology() returns, with the preferred ones first. The server stays on one socket. The other two go to the
     other socket as far as they fit, wrk first, and the application is never on both if one has enough for it. Each gets twice
     the cores of the server and at least eight. When the machine has fewer, they share what is left. A core of the fastest
-    server kept 0.56 cores of the application and 0.73 of wrk busy, measured with four of them. So 0.6 and 0.75 are the least,
-    and wrk gets more of a small rest. Each sample says how busy both were. When the load is `heavy`, wrk gets that many cores
+    server kept 0.56 cores of the application and 0.73 of wrk busy, measured with four of them. So 0.6 and 0.75 are the least.
+    With 32 of the 96 cores of a Xeon 6731E it was 0.84 and 0.79, so the application gets a little more of a small rest. Each sample says how busy both were. When the load is `heavy`, wrk gets that many cores
     for each one of the server, and the application at least eight.
     """
     cores, sockets = {}, {}
@@ -312,7 +312,7 @@ def place(threads, count, heavy=0):
     left = len(cores) - count
     load = application = min(max(8, 2 * count), left // 2)
     if left < 3 * count:
-        load = max(least[0], min(round(left * 0.56), left - least[1]))
+        load = max(least[0], min(round(left * 0.47), left - least[1]))
         application = left - load
     if heavy:
         load, least = heavy * count, [heavy * count, 8]

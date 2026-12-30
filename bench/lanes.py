@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Runs the tests of field.sh, several at the same time where the machine has room for them, each on cores of its own.
+"""Runs the tests of field.sh one after the other, each on cores of its own.
 
 usage: bench/lanes.py JETGATE FIRST_ROUND LAST_ROUND CORES...
 
-A server with two cores needs 18 of them with its application and its load. On 96 cores four such tests run side by side, in
-networks of their own. Cores that share a cache stay together, and the server shares its cache with nobody. LANES=1 runs one
-test after the other on the same cores: that shows whether the neighbours change a result. ONLY="without files" takes these tests.
+Cores that share a cache stay together, and the server shares its cache with nobody. LANES=4 runs up to four tests side by side
+where the machine has room. That is for a quick look only: on 96 cores the neighbours took up to 18% from some servers and nothing
+from others, although no core and no cache of the second level was shared. ONLY="without files" takes these tests.
 """
 
 import math
@@ -55,7 +55,7 @@ def main():
         sys.exit(__doc__)
     jetgate, first, last, *order = sys.argv[1], *map(int, sys.argv[2:])
     (groups, spare), only = shared(), os.getenv("ONLY", "").split() or [*TESTS]
-    size, most = len(groups[0]), int(os.getenv("LANES", "0")) or len(groups)
+    size, most = len(groups[0]), int(os.getenv("LANES", "1"))
 
     def room(test, cores):
         """How many groups of cores a test takes: for the server, and for the application and the load."""

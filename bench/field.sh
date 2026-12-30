@@ -1,5 +1,5 @@
 #!/bin/bash
-# The whole test: every server, 2 to 40 cores, 1 to 10,240 connections, without and with a firewall, files, cache, HTTPS, HTTP/2,
+# The whole test: every server, 2 to 32 cores, 1 to 10,240 connections, without and with a firewall, files, cache, HTTPS, HTTP/2,
 # HTTP/3 and a steady load. It is what the numbers in docs/numbers.md come from.
 #
 # usage: IMAGES=FOLDER bench/calm.sh bench/field.sh JETGATE        (as root, on a machine that has nothing else to do)
@@ -12,7 +12,7 @@ bench=$(dirname "$(realpath "$0")")
 started=$SECONDS
 rounds=${ROUNDS:-5}
 export BENCH_ROUNDS=1
-read -ra order <<<"${CORES:-32 2 16 4 8 40}"
+read -ra order <<<"${CORES:-32 2 16 4 8}"
 export JETGATE_WITHOUT_IO_URING=${JETGATE_WITHOUT_IO_URING-1}
 [ -n "$JETGATE_WITHOUT_IO_URING" ] || unset JETGATE_WITHOUT_IO_URING
 export LC_ALL=C.UTF-8 PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
