@@ -7,6 +7,7 @@
 #   KEYS     the folder of packaging/key.sh
 # The programs are the fastest ones: the compiler learns from a run of this version (bench/learn.py), as for the published benchmark.
 #   LEARNED  the folder that bench/learn.py left, if it has run already. packaging/build.sh says what that needs.
+#   PROGRAMS the folder with the four programs, if packaging/build.sh has made them on another machine from LEARNED
 #   PROFILE  only counts.profdata of it, if the programs are to use the C library of the system
 #   OUT      the folder for the results
 #   WEB      the folder behind https://jetgate.io/packages/. The versions in it stay.
@@ -37,15 +38,26 @@ if [ "${1:-}" = publish ]; then
 fi
 find "$OUT/files" -type f -delete 2>/dev/null || true
 
-if [ -z "${LEARNED:-}${PROFILE:-}" ]; then
+if [ -z "${LEARNED:-}${PROFILE:-}${PROGRAMS:-}" ]; then
   say "A run of the server, from which the compiler learns"
   export LEARNED="$root/target/learned"
   CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS=-Ctarget-feature=+crt-static python3 bench/learn.py "$LEARNED"
 fi
 
-say "The programs of $version, all four at the same time"
-together "packaging/build.sh programs x86_64-gnu" "packaging/build.sh programs aarch64-gnu" \
-  "packaging/build.sh programs x86_64-musl" "packaging/build.sh programs aarch64-musl"
+if [ -n "${PROGRAMS:-}" ]; then
+  for one in x86_64-gnu aarch64-gnu x86_64-musl aarch64-musl; do
+    [ -x "$PROGRAMS/$one/jetgate" ] || stop "$PROGRAMS/$one/jetgate is not there."
+    grep -aqF "$version" "$PROGRAMS/$one/jetgate" || stop "$PROGRAMS/$one/jetgate is not of version $version."
+  done
+  said=$("$PROGRAMS/x86_64-gnu/jetgate" --version)
+  [ "${said##* }" = "$version" ] || stop "$PROGRAMS/x86_64-gnu/jetgate is \"$said\", and Cargo.toml says $version."
+  mkdir -p "$OUT/programs"
+  [ "$PROGRAMS" -ef "$OUT/programs" ] || cp -a "$PROGRAMS/." "$OUT/programs/"
+else
+  say "The programs of $version, all four at the same time"
+  together "packaging/build.sh programs x86_64-gnu" "packaging/build.sh programs aarch64-gnu" \
+    "packaging/build.sh programs x86_64-musl" "packaging/build.sh programs aarch64-musl"
+fi
 
 say "The packages, and what is in them"
 packaging/build.sh packages

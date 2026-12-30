@@ -5,8 +5,6 @@ within version 1.
 
 ## 1.0.0
 
-In preparation. The packages, the container image and `install.sh` appear with this version.
-
 The first stable version: web server, load balancer, cache, firewall and certificate manager in one program. From now on, an update never
 requires a change to your configuration, as [Versions and compatibility](docs/compatibility.md) describes.
 

@@ -100,7 +100,7 @@ fn every_request_is_counted_once() {
     check(
         &all,
         &[
-            ("jetgate_info{version=\"0.0.1\"}", 1.0),
+            (concat!("jetgate_info{version=\"", env!("CARGO_PKG_VERSION"), "\"}"), 1.0),
             ("jetgate_workers", 2.0),
             ("jetgate_configuration_accepted", 1.0),
             (&format!("jetgate_requests_total{{{site},protocol=\"HTTP/1.1\",code=\"403\"}}"), 1.0),

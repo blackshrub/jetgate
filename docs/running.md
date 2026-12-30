@@ -124,8 +124,8 @@ systemctl enable --now jetgate
 
 ## Operation in a container
 
-The image `ghcr.io/blackshrub/jetgate` comes with release 1.0.0, for `amd64` and `arm64`. One command starts it, and `http://localhost` then
-shows the start page:
+The image `ghcr.io/blackshrub/jetgate` is there for `amd64` and `arm64`. One command starts it, and `http://localhost` then shows the start
+page:
 
 ```sh
 docker run --detach --name jetgate --publish 80:80 --publish 443:443 --publish 443:443/udp \

@@ -406,7 +406,7 @@ fn it_explains_itself() {
         // A command that is longer than its column has the explanation below it.
         (&["help"], &["[--force]\n                                  Sends no new requests"]),
         (&["check", "-h"], &["jetgate check [PATH]", "--json"]),
-        (&["version"], &["jetgate 0."]),
+        (&["version"], &[concat!("jetgate ", env!("CARGO_PKG_VERSION"))]),
         (&["words", "certificate"], &["certificate"]),
         (&["values", "{host}"], &["The name that the visitor asked for, in small letters.\n    {host}\n"]),
         (&["values", "header"], &["{header.user-agent}"]),

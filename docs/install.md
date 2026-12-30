@@ -1,8 +1,5 @@
 # Installation
 
-The packages, the container image and `install.sh` appear with version 1.0.0, which is in preparation. Until then, build jetgate
-[from source](../README.md#getting-started).
-
 One command leads from an empty server to a finished HTTPS site:
 
 ```sh

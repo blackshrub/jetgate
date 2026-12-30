@@ -94,6 +94,25 @@ The same map for [99% of the responses](docs/pictures/every-p99.svg), [99.9%](do
 Enterprise and LiteSpeed Enterprise have not been tested.
 [All results, the test method and its limits](docs/numbers.md)
 
+### 4.19 million requests per second, to repeat yourself
+
+A file of 1 KB on 32 cores, with the firewall off, built from a fresh copy of this repository (revision 08feda5):
+
+| Requests per second | Median of three runs | Lowest and highest |
+| --- | ---: | ---: |
+| jetgate, built with `bench/learn.py` | **4,190,741** | 4,164,826 to 4,192,725 |
+| jetgate, built with `cargo build --release` | 3,467,198 | 3,452,643 to 3,476,888 |
+| nginx 1.31.11 | 2,081,784 | 2,076,625 to 2,093,689 |
+
+That is 131,000 requests per second for each core. The load comes from the `wrk` of Ubuntu, on 60 other cores of the same machine:
+
+```sh
+git clone https://github.com/blackshrub/jetgate && cd jetgate
+rustup component add llvm-tools
+python3 bench/learn.py
+bench/highest.sh target/learned/jetgate
+```
+
 ## The One-Pass Engine replaces up to five programs
 
 <p>
@@ -143,35 +162,44 @@ There are no limits on sites, processor cores or memory. Security fixes reach ev
 
 ## Getting started
 
-jetgate is built from source on Linux with [`cargo`](https://rustup.rs) 1.88 or later. The build takes about five minutes.
+One command leads from an empty server to a finished HTTPS site:
 
 ```sh
-git clone https://github.com/blackshrub/jetgate && cd jetgate
-cargo build --release
-mkdir -p /tmp/www && echo '<h1>It works</h1>' > /tmp/www/index.html
-target/release/jetgate /tmp/www
+curl -fsSL https://jetgate.io/install.sh | sudo sh
 ```
 
-The last command serves the folder on http://localhost:8080. The firewall is active from the first request. This one is answered with
-`403 Forbidden`, and the server logs the rule that matched:
+It installs the package for your Linux distribution and opens a guided setup, which asks for the domain, finds the applications on the machine
+by itself and shows the configuration before it writes it. Then it starts jetgate and reports when the certificate is there.
+
+Without questions, for a domain and the port of its application:
 
 ```sh
-curl -i 'http://localhost:8080/?file=../../etc/passwd'
+curl -fsSL https://jetgate.io/install.sh | sudo sh -s shop.example.com 3000
 ```
 
-The following configuration is complete. It serves files, passes `/api/` on to an application and redirects old addresses:
+[Installation](docs/install.md) shows the setup and describes every other way: PHP, the sites of an existing nginx, Apache, HAProxy or Caddy,
+containers and the build from source.
+
+A configuration is short. This one is complete: it serves files, passes `/api/` on to an application and redirects old addresses.
 
 ```jetgate
-example.com {
-  files /var/www/example
+shop.example.com {
+  files /var/www/shop
   /api/* app 127.0.0.1:3000
   /old/* redirect /new/
 }
 ```
 
 It includes a certificate from Let's Encrypt and its renewal, HTTP/1.1, HTTP/2 and HTTP/3, the redirect to HTTPS, compression, the headers
-that tell the application who is asking, and the firewall. `jetgate words` lists every directive with an example,
-and [Configuration language](docs/configuration.md) explains how a configuration is built.
+that tell the application who is asking, and the firewall. This request is answered with `403 Forbidden`, and the server logs the rule that
+matched:
+
+```sh
+curl -i 'https://shop.example.com/?file=../../etc/passwd'
+```
+
+`jetgate words` lists every directive with an example, and [Configuration language](docs/configuration.md) explains how a configuration is
+built.
 
 ## Functions
 
@@ -259,7 +287,7 @@ and nothing on the server changes.
 
 | | |
 | --- | --- |
-| Version | Available from source. Version 1.0.0 is in preparation. |
+| Version | 1.0.0, with all changes in the [changelog](CHANGELOG.md#100) |
 | Internal tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,500 tests of its own |
 | Security testing | [What is tested, how, and with which result](docs/security-testing.md) |
 | Independent audit | Not carried out yet |
@@ -270,10 +298,6 @@ and nothing on the server changes.
 | Security reports | [security@jetgate.io](mailto:security@jetgate.io), confidential, as the [security policy](SECURITY.md) describes |
 | Partnerships and commercial agreements | [partners@jetgate.io](mailto:partners@jetgate.io) |
 | Contributing | [How to take part](CONTRIBUTING.md), and [issues for a first contribution](https://github.com/blackshrub/jetgate/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) |
-
-In development:
-
-- Stable release with binary packages
 
 [`PRODUCT.md`](PRODUCT.md) has the plan and the decisions behind it.
 
