@@ -36,6 +36,15 @@ follow is reported as a mistake and is never skipped, so a site cannot lose a ru
 
 ## Change over
 
+The guided setup does the change in one step, with your consent. If jetgate does not start, the previous server comes back:
+
+```sh
+sudo jetgate setup /etc/nginx/nginx.conf
+```
+
+It writes the sites as one file in the language of jetgate, `/etc/jetgate/sites/nginx.conf`. To keep the file of the previous server in use
+instead:
+
 1. Correct the lines that `jetgate check` reports as mistakes.
 2. Stop the previous server. Both use ports 80 and 443, so only one of them can run.
 3. Start jetgate with the same file: `jetgate /etc/nginx/nginx.conf`.

@@ -9,5 +9,5 @@ if [ -d /run/systemd/system ]; then
   systemctl preset jetgate >/dev/null 2>&1 || true
   echo "Start jetgate now and at every boot: systemctl enable --now jetgate"
 fi
-echo "Your sites belong in /etc/jetgate/sites. Documentation: https://jetgate.io/docs/"
+echo "Or have it set up your first site, step by step: jetgate setup"
 exit 0

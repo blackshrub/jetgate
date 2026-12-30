@@ -1,6 +1,8 @@
 #!/bin/sh
 # Installs jetgate with the package manager of this system, so that its updates come with those of the system.
 #   curl -fsSL https://jetgate.io/install.sh | sudo sh
+# Then it asks what the first site is. With a domain and what it shows, it asks nothing:
+#   curl -fsSL https://jetgate.io/install.sh | sudo sh -s shop.example.com 3000
 # It adds the repository of jetgate and the key that signs it, and installs the package "jetgate". Nothing else is changed. To do the
 # same by hand: https://jetgate.io/docs/install/
 set -eu
@@ -23,7 +25,14 @@ main() {
 
   echo
   jetgate version
-  echo "Your sites belong in /etc/jetgate/sites. The first steps: https://jetgate.io/docs/"
+  if [ $# -gt 0 ]; then
+    jetgate setup "$@"
+  elif [ -t 1 ] && (: </dev/tty) 2>/dev/null; then
+    # Whoever does not want to go on has jetgate all the same.
+    jetgate setup </dev/tty || true
+  else
+    echo "Set up the first site with: jetgate setup"
+  fi
 }
 
 stop() { echo "$*" >&2; exit 1; }
@@ -96,4 +105,4 @@ with_pacman() {
 }
 
 # The last line, so that a download that was cut off does nothing.
-main
+main "$@"

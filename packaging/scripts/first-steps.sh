@@ -6,5 +6,5 @@ if [ -d /run/systemd/system ]; then
 elif command -v rc-update >/dev/null 2>&1; then
   echo "Start jetgate now and at every boot: rc-update add jetgate && rc-service jetgate start"
 fi
-echo "Your sites belong in /etc/jetgate/sites. Documentation: https://jetgate.io/docs/"
+echo "Or have it set up your first site, step by step: jetgate setup"
 exit 0

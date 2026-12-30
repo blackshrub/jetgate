@@ -211,6 +211,35 @@ fn what_stays_out_is_said_once_for_each_name() {
     }
 }
 
+/// Everybody who installs Apache with a package has these lines, on Debian and on Red Hat.
+#[test]
+fn what_every_system_brings_does_not_stop_a_site() {
+    let usual = "IndexOptions FancyIndexing VersionSort HTMLTable NameWidth=* Charset=UTF-8\nAddIconByType (TXT,/icons/text.gif) text/*\n\
+        AddIcon /icons/back.gif ..\nDefaultIcon /icons/unknown.gif\nReadmeName README.html\nHeaderName HEADER.html\n\
+        IndexIgnore .??* *~ *# HEADER* README* RCS CVS *,v *,t\nAddLanguage pt-BR .pt-br\nLanguagePriority en ca\n\
+        ForceLanguagePriority Prefer Fallback\nAddCharset us-ascii .ascii .us-ascii\nRemoveType es\nAddHandler type-map var\n\
+        ScriptAlias /cgi-bin/ /nowhere/cgi-bin/\nProxyStatus On\n\
+        <Location /server-status>\n    SetHandler server-status\n    Require host .example.com\n</Location>\n\
+        <Directory /home/*/public_html>\n    AllowOverride None\n    Require method GET POST OPTIONS\n</Directory>\n";
+    let site = "<VirtualHost *:80>\n    ServerName example.com\n    DocumentRoot /var/www/example\n    \
+        <FilesMatch \"\\.(cgi|shtml|phtml|php)$\">\n        SSLOptions +StdEnvVars\n    </FilesMatch>\n</VirtualHost>\n";
+    let (text, notes) = said("usual", &format!("{usual}{site}"));
+    assert!(notes.len() > 8 && notes.iter().any(|note| note.contains("icons and columns")), "{notes:?}");
+    assert!(text.contains("/server-status {\n        deny all"), "{text}");
+    // What does more than usual is still said.
+    for (line, wanted) in [
+        ("IndexIgnore *~ secret*", "would show what this line hides: secret*"),
+        ("AddCharset ISO-8859-1 .html", "does not know \"AddCharset"),
+        ("SSLOptions +StdEnvVars +FakeBasicAuth", "cannot translate \"SSLOptions"),
+        ("AddHandler cgi-script .cgi", "cannot translate \"AddHandler"),
+        ("ScriptAlias /cgi-bin/ /etc/", "cannot translate \"ScriptAlias"),
+    ] {
+        let (folder, checked) = folder("unusual", &[("httpd.conf", &format!("{line}\n{site}"))]);
+        let shown = checked.report(&folder, true);
+        assert!(shown.contains(wanted), "{shown}");
+    }
+}
+
 #[test]
 fn redirects_aliases_and_pages_keep_the_order_of_apache() {
     let (lines, notes) = said(

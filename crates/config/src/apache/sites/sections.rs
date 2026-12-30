@@ -11,7 +11,7 @@ use super::{
     parts::{self, About},
     paths::block,
     php::{self, Says},
-    word,
+    usual, word,
 };
 use crate::apache::htaccess;
 use std::{
@@ -643,6 +643,10 @@ impl<'a> Sites<'a> {
             let is_pattern = line.name().ends_with("match") || line.words.get(1).is_some_and(|word| word.text == "~");
             let Some(about) = line.words.last().filter(|_| line.words.len() > 1) else { continue };
             let is_wild = !is_pattern && !is_access && about.text.contains(['*', '?', '[']);
+            if is_folder && is_wild && self.is_apart(&about.text) {
+                self.once(line.at(), format!("no address leads to <{}>, so it is left out", self.shown(line)), None);
+                continue;
+            }
             let place = if is_file {
                 let glob = || {
                     let sign = |sign: char| match sign {
@@ -665,8 +669,12 @@ impl<'a> Sites<'a> {
                 // For names of files inside, both patterns would have to fit.
                 let has_names = line.block.iter().flatten().any(|line| is_in(" files filesmatch ", line.name()));
                 Folders::of(&about.text).filter(|_| !has_names).map(Place::Folders)
+            } else if is_folder && is_wild {
+                let has_names = line.block.iter().flatten().any(|line| is_in(" files filesmatch ", line.name()));
+                let pattern = usual::as_pattern(&about.text).filter(|_| !has_names);
+                pattern.and_then(|pattern| Folders::of(&pattern)).map(Place::Folders)
             } else if is_folder {
-                (!is_wild).then(|| Place::Folder(about.text.trim_end_matches('/').to_owned()))
+                Some(Place::Folder(about.text.trim_end_matches('/').to_owned()))
             } else if is_pattern {
                 Some(Place::Pattern(vec![word(about, "~"), word(about, &*about.text)], None))
             } else {
@@ -688,6 +696,14 @@ impl<'a> Sites<'a> {
                 _ => (3, 0),
             };
             let mut section = Section::new(line, place, rank);
+            if usual::is_own_page(line) {
+                let text = "the page of Apache about itself is not there, so nobody gets in here. \"jetgate status\" shows how the server is, \
+                    and in our own language the line \"metrics\"";
+                self.once(line.at(), text.to_owned(), None);
+                section.new = Some(Who::nobody());
+                all.push(section);
+                continue;
+            }
             let inner = line.block.as_deref().unwrap_or_default();
             let around: Vec<_> = around.iter().copied().chain([line]).collect();
             let asker = Asker { what: "who gets in", site, around: &around, is_early: true };

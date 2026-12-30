@@ -2,7 +2,7 @@
 use crate::{
     USUAL,
     control::{self, Server},
-    epoll, fail,
+    epoll, fail, guide,
     handover::{Line, Program},
     keeper, knock, log, login, mates, net,
     rights::Rights,
@@ -32,6 +32,19 @@ type Run = fn(&mut Asked) -> bool;
 /// The words behind `jetgate`: what may follow, what `help` says, and what happens.
 /// The first line is for the list of all commands.
 const COMMANDS: &[(&str, &str, &str, Run)] = &[
+    (
+        "setup",
+        "[DOMAIN] [WHAT] [--yes]",
+        "Sets up a site, step by step, and starts the server.
+It finds the applications of this machine by itself, shows what it is about to do, and changes nothing before somebody agrees.
+WHAT is a port, an address or a folder. With both, it asks nothing: jetgate setup shop.example.com 3000
+With the configuration of another server, it moves all sites of that one here: jetgate setup /etc/nginx/nginx.conf
+--yes agrees to everything, for scripts.",
+        |asked| {
+            let words: Vec<_> = asked.free.iter().map(|word| word.to_string_lossy().into_owned()).collect();
+            guide::run(&words, asked.yes)
+        },
+    ),
     (
         "check",
         "[PATH] [--all] [--json]",
@@ -204,12 +217,13 @@ struct Asked {
     json: bool,
     force: bool,
     end: bool,
+    yes: bool,
     /// Whether to wait until something is over, and for how long at most.
     wait: Option<Option<Duration>>,
 }
 
 /// The options with a name. The command that takes one says so.
-const NAMED: [&str; 7] = ["--all", "--json", "--wait", "--force", "--end", "--help", "--version"];
+const NAMED: [&str; 8] = ["--all", "--json", "--wait", "--force", "--end", "--yes", "--help", "--version"];
 
 /// Where a configuration is, and what the command line says about it.
 pub struct Place {
@@ -249,8 +263,14 @@ pub struct Start {
 /// Does what the command line asks for. Only a start comes back from here.
 pub fn run() -> Start {
     let mut asked = Asked::read(std::env::args_os());
-    let given =
-        [(asked.all, "--all"), (asked.json, "--json"), (asked.wait.is_some(), "--wait"), (asked.force, "--force"), (asked.end, "--end")];
+    let given = [
+        (asked.all, "--all"),
+        (asked.json, "--json"),
+        (asked.wait.is_some(), "--wait"),
+        (asked.force, "--force"),
+        (asked.end, "--end"),
+        (asked.yes, "--yes"),
+    ];
     let mut given = given.iter().filter(|(is_there, _)| *is_there).map(|(_, option)| *option);
     let who = |option: &str| {
         let all = COMMANDS.iter().filter(|(_, takes, ..)| takes.contains(option)).map(|(name, ..)| format!("\"jetgate {name}\""));
@@ -309,6 +329,7 @@ impl Asked {
                 "--json" => asked.json = true,
                 "--force" => asked.force = true,
                 "--end" => asked.end = true,
+                "--yes" => asked.yes = true,
                 "--wait" => {
                     let next = args.peek().and_then(|next| next.to_str()).unwrap_or_default();
                     if next.parse::<u32>().is_ok() {
@@ -507,6 +528,16 @@ impl Asked {
 }
 
 impl Place {
+    /// The configuration with this path.
+    pub fn of(path: &Path) -> Self {
+        Self { path: path.to_owned(), folder: None, given: String::new() }
+    }
+
+    /// The one that a start without a word takes.
+    pub fn usual() -> Self {
+        Self::of(Path::new(USUAL))
+    }
+
     /// Reads the configuration as it is now. A folder that has none is shown as it is.
     pub fn read(&self) -> Found {
         let path = &self.path;

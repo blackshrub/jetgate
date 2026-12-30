@@ -23,6 +23,7 @@ mod proxy;
 mod rewrite;
 mod sections;
 mod smaller;
+mod usual;
 
 use marks::Asker;
 
@@ -56,7 +57,7 @@ const BY_ITSELF: &str = " secdatadir sectmpdir secauditengine secauditlog secaud
     serverlimit maxrequestworkers maxclients maxconnectionsperchild maxrequestsperchild maxmemfree asyncrequestworkerfactor \
     keepalive maxkeepaliverequests user group mutex pidfile scoreboardfile defaultruntimedir coredumpdirectory \
     listenbacklog acceptfilter enablesendfile enablemmap loadmodule loadfile serveradmin serversignature servertokens \
-    usecanonicalname usecanonicalphysicalport hostnamelookups traceenable extendedstatus \
+    usecanonicalname usecanonicalphysicalport hostnamelookups traceenable extendedstatus proxystatus \
     typesconfig mimemagicfile requestreadtimeout protocols protocolshonororder contentdigest fileetag \
     deflatecompressionlevel deflatebuffersize deflatememlevel deflatewindowsize deflatefilternote \
     deflatealteretag deflateinflatelimitrequestbody deflateinflateratiolimit deflateinflateratioburst brotlicompressionquality \
@@ -407,6 +408,9 @@ impl<'a> Sites<'a> {
         }
         if php::is_worker(line) {
             return self.worker(line);
+        }
+        if self.usual(line) {
+            return;
         }
         if name == "xbithack" {
             if !values(line).eq_ignore_ascii_case("off") {

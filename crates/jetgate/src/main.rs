@@ -23,6 +23,7 @@ mod exchange;
 mod faults;
 mod files;
 mod grpc;
+mod guide;
 mod handover;
 mod http;
 mod http1;

@@ -1,0 +1,102 @@
+//! What the files say that Apache comes with on Debian, Ubuntu, Red Hat, Fedora and Alpine. Nearly everybody has these lines and has never
+//! thought about them, so a site does not wait for them. What is different without them is said once.
+use super::{Sites, is_in, values};
+use crate::tree::Line;
+
+/// How the lists of folders look.
+const LOOKS: &str = " indexoptions addicon addiconbytype addiconbyencoding defaulticon adddescription indexstylesheet indexorderdefault \
+    indexheadinsert indexignorereset ";
+const LANGUAGES: &str = " addlanguage languagepriority forcelanguagepriority defaultlanguage removelanguage ";
+/// Names that the systems leave out of these lists: copies of editors, folders of old version controls, and the texts around a list.
+const LEFT_OUT: &str = " .??* *~ *# header* readme* header.html readme.html rcs cvs *,v *,t . .. ";
+/// Values of `SSLOptions` that only give something to a script, or save time.
+const FOR_SCRIPTS: &str = " stdenvvars exportcertdata legacydnstringformat optrenegotiate ";
+const TEXTS: &str = " html htm txt text css js mjs json xml svg csv md php shtml xhtml rss atom ";
+
+/// Whether this is the page of Apache about itself.
+pub(super) fn is_own_page(section: &Line) -> bool {
+    let is_one = |line: &Line| line.name() == "sethandler" && is_in(" server-status server-info ", &values(line).to_ascii_lowercase());
+    section.block.iter().flatten().any(is_one)
+}
+
+/// The name of a folder with `*` and `?` as a pattern for its path.
+pub(super) fn as_pattern(wild: &str) -> Option<String> {
+    let mut out = "^".to_owned();
+    for sign in wild.trim_end_matches('/').chars() {
+        match sign {
+            '*' => out.push_str("[^/]*"),
+            '?' => out.push_str("[^/]"),
+            '[' => return None,
+            '.' | '+' | '(' | ')' | '{' | '}' | '|' | '^' | '$' | '\\' => out.extend(['\\', sign]),
+            _ => out.push(sign),
+        }
+    }
+    Some(out + "/")
+}
+
+/// Whether a line in here names a folder that begins like this.
+fn names(lines: &[Line], start: &str) -> bool {
+    lines.iter().any(|line| {
+        let is_one =
+            is_in(" serverroot documentroot virtualdocumentroot virtualscriptalias alias aliasmatch scriptalias userdir ", line.name());
+        is_one && line.words[1..].iter().any(|word| word.text.contains(start)) || names(line.block.as_deref().unwrap_or_default(), start)
+    })
+}
+
+impl<'a> Sites<'a> {
+    /// Whether no site has its files below a folder like `/home/*/public_html`, which Red Hat brings for the pages of its users.
+    pub(super) fn is_apart(&self, wild: &str) -> bool {
+        wild.find(['*', '?', '[']).is_some_and(|end| !names(self.main, &wild[..end]))
+    }
+
+    /// Says what a line of these does here. `false` if it is none, or if it does more than usual.
+    pub(super) fn usual(&mut self, line: &'a Line) -> bool {
+        let words = || line.words[1..].iter().map(|word| word.text.to_ascii_lowercase());
+        let text = match line.name() {
+            name if is_in(LOOKS, name) => {
+                "jetgate draws the lists of folders in its own way, without the lines about their icons and columns".to_owned()
+            }
+            "headername" | "readmename" => "a list of a folder comes without the texts from HEADER and README around it".to_owned(),
+            "indexignore" => {
+                let more: Vec<_> = words().filter(|name| !is_in(LEFT_OUT, name)).collect();
+                if !more.is_empty() {
+                    let text = format!("the lists of folders would show what this line hides: {}", more.join(" "));
+                    let fix = "Refuse these files, then no list shows them: <Files \"NAME\"> with Require all denied. Take the names out of this line";
+                    self.once(line.at(), text, Some(fix));
+                    return true;
+                }
+                "a list of a folder shows every file that visitors may open, apart from those that begin with a dot".to_owned()
+            }
+            name if is_in(LANGUAGES, name) => {
+                "jetgate does not say in which language a file is, and does not choose one by the language of the visitor".to_owned()
+            }
+            // The first word is the charset. One that is missing is a slip in the files of Alpine.
+            "addcharset" if !words().skip(1).any(|ending| is_in(TEXTS, ending.trim_start_matches('.'))) => {
+                "jetgate says the charset of a whole site or folder (AddDefaultCharset), and not that of single endings".to_owned()
+            }
+            "removetype" => {
+                format!("files that end in {} keep the type that jetgate knows for them", words().collect::<Vec<_>>().join(" "))
+            }
+            "addhandler" if words().next().as_deref() == Some("type-map") => {
+                "a file with a list of languages (.var) is sent as it is, and chooses no other file".to_owned()
+            }
+            "scriptalias" => {
+                let Some(folder) = line.words.get(2) else { return false };
+                let is_empty = std::fs::read_dir(&folder.text)
+                    .map_or_else(|e| e.kind() == std::io::ErrorKind::NotFound, |mut all| all.next().is_none());
+                if !is_empty {
+                    return false;
+                }
+                format!("there is no program in {}, so nothing is missing without this line", folder.text)
+            }
+            "ssloptions" if words().all(|word| is_in(FOR_SCRIPTS, word.trim_start_matches(['+', '-']))) => {
+                "scripts get HTTPS, and none of the other values about TLS that begin with SSL_".to_owned()
+            }
+            _ => return false,
+        };
+        if self.is_new(&text) {
+            self.note(line.at(), text);
+        }
+        true
+    }
+}

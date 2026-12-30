@@ -37,7 +37,7 @@ A new version takes over while requests run, and none of them is lost. Install i
 jetgate restart
 ```
 
-The packages do this by themselves. After `apt upgrade`, `dnf upgrade`, `pacman -Syu` or `apk upgrade`, the new version takes over from
+The [packages](install.md) do this by themselves. After `apt upgrade`, `dnf upgrade`, `pacman -Syu` or `apk upgrade`, the new version takes over from
 every jetgate that was started from `/usr/bin/jetgate`, whatever its configuration is. If one of them cannot be restarted, the version before
 goes on, and the package shows its process, the reason and the command to type. A jetgate in a container is left alone, because the
 container has a program of its own.
@@ -88,10 +88,22 @@ Restart=on-failure
 LimitNOFILE=1048576
 StateDirectory=jetgate
 LogsDirectory=jetgate
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_SETGID CAP_SETUID CAP_NET_BIND_SERVICE CAP_IPC_LOCK
 NoNewPrivileges=yes
 ProtectSystem=full
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 
 [Install]
 WantedBy=multi-user.target
@@ -106,8 +118,8 @@ systemctl enable --now jetgate
 - **Reload:** `systemctl reload jetgate` fails with a message if the configuration contains an error.
 - **Monitoring:** with `WatchdogSec`, systemd starts the server again if one of its workers has not responded for half a minute.
 - **Folders:** systemd creates `/var/lib/jetgate` and `/var/log/jetgate` if they do not exist.
-- **Restrictions:** the last four lines of `[Service]` keep the server from changing `/usr`, `/boot` and `/etc`, from loading kernel modules
-  and from changing kernel settings.
+- **Restrictions:** the lines from `CapabilityBoundingSet` on limit what an attacker could do with a fault in the server. It cannot change
+  `/usr`, `/boot` or `/etc`, load kernel modules, change kernel settings, open devices or create programs with more permissions.
 - **New versions:** use `jetgate restart`, because `systemctl restart` ends the old process first.
 
 ## Operation in a container
@@ -249,8 +261,12 @@ Ports below 1024 require root, or this command once for each version:
 sudo setcap cap_net_bind_service=+ep /usr/bin/jetgate
 ```
 
-If root starts jetgate, the threads that open ports and log files and renew certificates keep the root permissions. None of them communicates
-with clients. All other threads change to the user `jetgate` if it exists, otherwise to `www-data`, or to the user that you name:
+If root starts jetgate, it gives up the permissions of root that a web server never needs, before it opens the first port. Neither the server
+nor a program that it starts can get them back. It keeps eight of 41: ports below 1024, the change to another user, and access to files of
+other users. This also applies without systemd and in a container.
+
+The threads that open ports and log files and renew certificates keep these eight. None of them communicates with clients. All other threads
+have none of them and change to the user `jetgate` if it exists, otherwise to `www-data`, or to the user that you name:
 
 ```jetgate
 user jetgate
@@ -282,7 +298,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 Save both folders, and store the backup in a safe place, because it contains private keys. The subfolder `cache` is not required. The files
 of the sites and the applications need a backup of their own.
 
-To move to another machine, install jetgate there and copy both folders as `root`:
+To move to another machine, [install jetgate](install.md) there and copy both folders as `root`:
 
 ```sh
 systemctl stop jetgate

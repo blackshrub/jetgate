@@ -466,21 +466,30 @@ fn a_page_of_ones_own_tells_about_a_fault() {
 }
 
 #[test]
-#[ignore = "takes two minutes, because a connection has to be silent for so long"]
-fn silent_connections_are_watched_and_closed() {
+#[ignore = "takes a minute, because a connection has to be silent for so long"]
+fn silent_connections_are_watched() {
     let (calls, server) = start(None);
     let mut caller = Caller::new(&server);
-    let call = caller.call("/talk", &[]);
+    let (call, quiet) = (caller.call("/talk", &[]), caller.call("/silent", &[]));
+    caller.send(quiet, b"", true);
     std::thread::sleep(std::time::Duration::from_secs(25));
     assert_eq!(calls.count("a ping"), 1);
     // More than the 60 seconds that others have for an answer.
-    let quiet = caller.call("/silent", &[]);
-    caller.send(quiet, b"", true);
-    std::thread::sleep(std::time::Duration::from_secs(65));
+    std::thread::sleep(std::time::Duration::from_secs(40));
     caller.send(call, b"hello", true);
     assert!(has(&caller.end(call), 0));
     caller.leave(quiet);
     assert!(calls.saw("gone /silent") && calls.count("the end of a connection") == 0);
+}
+
+#[test]
+#[ignore = "takes a minute, because a connection has to be without a call for so long"]
+fn connections_without_a_call_are_closed() {
+    let (calls, server) = start(None);
+    let mut caller = Caller::new(&server);
+    let call = caller.call("/talk", &[]);
+    caller.send(call, b"hello", true);
+    assert!(has(&caller.end(call), 0) && calls.count("the end of a connection") == 0);
     std::thread::sleep(std::time::Duration::from_secs(63));
     assert_eq!(calls.count("the end of a connection"), 1);
 }

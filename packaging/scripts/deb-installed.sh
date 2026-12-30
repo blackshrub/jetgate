@@ -15,7 +15,7 @@ if [ -z "$2" ] || [ -e /run/jetgate.returns ]; then
   rm -f /run/jetgate.returns
   if [ -d /run/systemd/system ]; then
     if deb-systemd-helper --quiet was-enabled jetgate.service; then deb-systemd-helper enable jetgate.service >/dev/null || true; fi
-    deb-systemd-invoke start jetgate.service || echo "jetgate has not started, for example because another server uses port 80: journalctl -u jetgate" >&2
+    deb-systemd-invoke start jetgate.service || echo "jetgate has not started yet, for example because another server uses port 80. Go on with: jetgate setup" >&2
   fi
 fi
 exit 0
