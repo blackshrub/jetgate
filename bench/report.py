@@ -373,7 +373,9 @@ def field_samples(root):
             files[int(path.parent.name), field][int(number)] = path
         if not files:
             raise ValueError("no numbered field runs")
-        passes = max(max(paths) for paths in files.values())
+        # One test may be ahead of the others, then on every number of cores.
+        most = {test: max(max(paths) for (_, field), paths in files.items() if field == test) for _, test in files}
+        passes = min(most.values())
         measured = {}
         # A run may be of some tests only (ONLY of lanes.py). publish.py wants all of them.
         tests = [field for field in FIELDS if any(field == test for _, test in files)]
@@ -383,7 +385,7 @@ def field_samples(root):
                     continue
                 path = root / str(cores)
                 paths = files[cores, field]
-                if len(paths) != passes:
+                if len(paths) != most[field]:
                     raise ValueError(f"check the pass numbers for {field} on {cores} cores")
                 samples, overloaded, tested = defaultdict(list), Counter(), None
                 for _, path in sorted(paths.items()):

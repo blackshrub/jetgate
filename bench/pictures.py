@@ -109,7 +109,7 @@ def hero(w, servers):
     rate, bare, second = ours["with"]["rate"], ours["without"]["rate"], max(one["with"]["rate"] for one in others if one["with"])
     if bare <= max(one["without"]["rate"] for one in others) or rate <= second:
         raise SystemExit("The first picture says that jetgate is first with the firewall off and on. These results do not show that.")
-    times = int(rate / second)
+    times = round(rate / second)
     facts = (
         ("1st", f"of {len(servers)} web servers", "in throughput"),
         (f"{bare:,}", "requests per second", "with the firewall off"),

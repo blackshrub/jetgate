@@ -1,0 +1,110 @@
+Angie answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Angie                              1,553     101.10 ms     2514.1 us      98.1 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Angie                               1,601      19.68 ms     2445.1 us      98.1 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Angie                              1,485     123.17 ms     2612.7 us     100.2 MB
+nginx answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+nginx                              1,526      99.58 ms     2554.1 us      95.3 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+nginx                               1,565      17.49 ms     2495.3 us      95.3 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+nginx                              1,439     116.64 ms     2709.2 us      95.9 MB
+OpenResty answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+OpenResty                          1,573     110.24 ms     2473.0 us      97.0 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+OpenResty                           1,644      14.47 ms     2380.4 us      97.0 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+OpenResty                          1,500     108.89 ms     2595.5 us      97.7 MB
+OpenLiteSpeed answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      1,381     140.52 ms     2821.0 us      58.1 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                       1,399      19.90 ms     2791.8 us      58.1 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                      1,330     169.58 ms     2939.7 us      70.1 MB
+Apache answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Apache                               840     799.63 ms     4740.2 us     107.2 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Apache                                944      81.50 ms     4025.9 us     122.7 MB  not the limit, used 95% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Apache                               806     762.72 ms     4921.6 us     144.5 MB
+HAProxy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+HAProxy                            1,197     238.70 ms     3210.7 us     131.6 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+HAProxy                             1,204      32.42 ms     3210.2 us     134.4 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+HAProxy                            1,156     264.03 ms     3336.1 us     149.8 MB
+Envoy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Envoy                              1,515     147.11 ms     2490.4 us     182.2 MB  not the limit, used 94% of its cores
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Envoy                               1,586      22.84 ms     2381.4 us     163.9 MB  not the limit, used 94% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Envoy                              1,447     129.52 ms     2618.7 us     191.3 MB  not the limit, used 95% of its cores
+Zentinel answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Zentinel                           6,573      32.47 ms      584.0 us      85.5 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Zentinel                            5,529       5.17 ms      663.8 us      86.4 MB  not the limit, used 92% of its cores
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Zentinel                           5,420      37.19 ms      714.3 us     112.4 MB
+Caddy answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Caddy                              1,149     179.66 ms     3381.1 us     156.8 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Caddy                               1,249      34.35 ms     3135.3 us     136.7 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Caddy                              1,082     333.82 ms     3610.2 us     169.2 MB
+Traefik answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+Traefik                              584      68.87 ms     6716.9 us    4953.0 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+Traefik                               581      65.19 ms     6742.4 us    4954.4 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+Traefik                              552      80.93 ms     6908.8 us    4992.4 MB
+jetgate answered 403 to the 4 attacks
+
+HTTPS, 1 KB                   requests/s    99% within   CPU/request       memory
+jetgate                           62,232       2.37 ms       62.4 us      29.2 MB
+
+HTTPS, 1 KB, 16 connections    requests/s    99% within   CPU/request       memory
+jetgate                            62,539       0.27 ms       62.6 us      29.2 MB
+
+HTTPS, 64 KB                  requests/s    99% within   CPU/request       memory
+jetgate                           26,069       5.09 ms      149.6 us      33.6 MB

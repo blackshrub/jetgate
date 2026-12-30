@@ -1,7 +1,7 @@
 # Always-On Firewall
 
 The web application firewall of jetgate evaluates every request against the [OWASP Core Rule Set](https://coreruleset.org), at
-[12 times the throughput](numbers.md#with-a-web-application-firewall) of the second fastest server with these rules. It is active for all
+[11 times the throughput](numbers.md#with-a-web-application-firewall) of the second fastest server with these rules. It is active for all
 sites without configuration and reads rules in SecRule, the language of the rule set.
 
 ## Configuration

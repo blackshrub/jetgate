@@ -1,0 +1,11 @@
+cores for everything else: 0,1
+0::/bench.slice/run-u1673.service
+system.slice 0-1
+user.slice 0-1
+init.scope 0-1
+clock: 96 2400000 kHz
+deep sleep: C1 on 96 threads: on, C1E on 96 threads: on, C6S on 96 threads: off, C6SP on 96 threads: off, POLL on 96 threads: on
+timers: 0
+kernel work: 00000000,00000000,00000003
+too hot, times: 0
+too hot, times: 0
