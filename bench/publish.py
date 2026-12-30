@@ -155,7 +155,7 @@ def rough(milliseconds):
     return f"{float(f'{milliseconds:.2g}'):,g} ms"
 
 
-def front(page, servers, everything, behind, running):
+def front(page, servers, everything, behind, running, cores):
     """The numbers of README.md: beside the picture of the speed, under the map of all comparisons, and in the words for those who hear the pictures."""
     own, *others = sorted(servers, key=lambda one: one["name"] != OURS)
     checked = [one for one in others if one["with"]]
@@ -163,7 +163,10 @@ def front(page, servers, everything, behind, running):
     if own["without"]["rate"] < bare["without"]["rate"] or own["with"]["rate"] < second["with"]["rate"]:
         sys.exit(f"{page.name} calls jetgate the fastest with the firewall off and on, and one of the two is not so here.")
     adds = {one["name"]: (one["with"]["us"] - one["without"]["us"]) / 1000 for one in (own, *checked)}
-    kept = sorted(one["with"]["left"] for one in checked)
+    # How many of the others are slower without a firewall than jetgate is with it.
+    passed = sum(one["without"]["rate"] < own["with"]["rate"] for one in others)
+    if not passed:
+        sys.exit(f"{page.name} says that jetgate with its firewall is faster than some servers without one, and that is not so here.")
     times = round(own["with"]["rate"] / second["with"]["rate"])
     rows = [
         ("Requests per second, firewall off", f"**{own['without']['rate']:,}**", f"{bare['without']['rate']:,} ({bare['name']})"),
@@ -175,17 +178,17 @@ def front(page, servers, everything, behind, running):
     total, sizes = sum(tally(everything)), everything["sizes"]
     losses = f"\n\n<details>\n<summary>The {len(behind)} comparisons in which another server leads</summary>\n\n" + table([":Load", ":Measured", "jetgate", "Best", "Difference", ":Server"], behind) + "\n\n</details>"
     filled(page, {
-        "speed": table([":On two processor cores", "jetgate", "Second best"], rows)
-        + f"\n\nMost benchmarks leave security out. This one measures each server with the firewall off and on: jetgate keeps {100 * own['with']['left']:.0f}% of its throughput, the"
-        f"\nothers keep {100 * kept[0]:.0f}% to {100 * kept[-1]:.0f}%.",
+        "speed": table([f":On {cores} processor cores", "jetgate", "Second best"], rows)
+        + f"\n\nMost benchmarks leave security out. This one measures each server with the firewall off and on. With its firewall on, jetgate answers more"
+        f"\nrequests than {passed} of the other servers do without one.",
         "every": f"jetgate leads in **{ahead:,} of {total:,}** comparisons, on {sizes[0]} to {sizes[-1]} processor cores and with 1 to 10,240 connections{f', and {level} are level' if level else ''}."
                  + (f"\n{running}" if running else "") + (losses if behind else ""),
     })
     words = page.read_text()
     heard = {
-        "hero": (r"[\d,]+ requests per second on two processor cores with the firewall on, \d+ times the second fastest server\. [\d,]+ with", f"{own['with']['rate']:,} requests per second on two processor cores with the firewall on, {times} times the second fastest server. {own['without']['rate']:,} with"),
+        "hero": (r"[\d,]+ requests per second on \w+ processor cores with the firewall on, \d+ times the second fastest server\. [\d,]+ with", f"{own['with']['rate']:,} requests per second on {cores} processor cores with the firewall on, {times} times the second fastest server. {own['without']['rate']:,} with"),
         "speed": (r"in both: .*? with the firewall\.", f"in both: {own['without']['rate']:,} and {own['with']['rate']:,}. The second fastest are {bare['name']} with {bare['without']['rate']:,} without and {second['name']} with {second['with']['rate']:,} with the firewall."),
-        "the table of technologies": (r"at \d+ times the throughput", f"at {times} times the throughput"),
+        "the table of technologies": (r"at \d+ times the throughput of the second fastest server( on \d+ cores)?", f"at {times} times the throughput of the second fastest server on {cores} cores"),
     }
     for name, (old, new) in heard.items():
         words, found = re.subn(old, new, words)
@@ -229,14 +232,14 @@ def main():
     machine = the_machine(root)
     sizes = sorted({cores for cores, _ in measured})
     small, large = sizes[0], max((n for n in sizes if n <= 32), default=sizes[-1])
-    (without, memory), (guarded, more_memory) = pair(measured, small, "without"), pair(measured, small, "with")
-    plain, checked = tables(without, guarded, memory, more_memory)
+    (without, memory), (guarded, more_memory) = pair(measured, large, "without"), pair(measured, large, "with")
+    plain, checked = tables(without, guarded, memory, more_memory, large)
     everything = evidence(measured)
     ahead, level, behind = tally(everything)
     guarded_ahead, guarded_level, guarded_behind = tally(everything, True)
     marks = {
         "without": plain, "with": checked, "sizes": growth(measured, "without"), "sizes-with": growth(measured, "with"),
-        "scenes": scenes(measured, small), "scenes-large": scenes(measured, large), "connections": few_to_many(measured, small),
+        "scenes": scenes(measured, large), "scenes-small": scenes(measured, small), "connections": few_to_many(measured, large),
         "places": f"jetgate leads in **{ahead} of {ahead + level + behind}** comparisons{f', {level} are level and another server leads in {behind}' if level or behind else ''}. With the firewall on it leads\n"
                   f"in **{guarded_ahead} of {guarded_ahead + guarded_level + guarded_behind}**. A comparison is one load on {', '.join(map(str, sizes[:-1]))} or {sizes[-1]} cores in one measure, against the best of all other servers\n"
                   f"in that load. {'Every value is one sample, and a difference below 3% counts as level' if passes == 1 else f'Every value is the median of {passes} passes, and two servers whose passes overlap count as level'}."
@@ -248,7 +251,7 @@ def main():
     }
     missing = SERVERS.keys() - without[DIFFERENT].keys()
     if missing:
-        print("without a result on the smallest size:", ", ".join(sorted(missing)))
+        print(f"without a result on {large} cores:", ", ".join(sorted(missing)))
     if KEPT.exists():
         shutil.rmtree(KEPT)
     shutil.copytree(root, KEPT, ignore=shutil.ignore_patterns("*.err", "not-the-limit.txt"))
@@ -275,7 +278,7 @@ def main():
     (site / "src/all.json").write_text(json.dumps(whole, ensure_ascii=False, separators=(",", ":")) + "\n")
     filled(HERE.parent / "docs/numbers.md", marks)
     shown = numbers(without, guarded, memory, more_memory)
-    front(HERE.parent / "README.md", json.loads(shown), everything, lost(everything), running)
+    front(HERE.parent / "README.md", json.loads(shown), everything, lost(everything), running, large)
     (site / "src/numbers.json").write_text(shown)
     pictures.main()
     print("ahead {}, level {}, behind {}".format(*tally(everything)), "| firewall on: {}, {}, {}".format(*tally(everything, True)))

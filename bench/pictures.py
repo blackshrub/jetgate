@@ -16,6 +16,8 @@ from evidence import verdict
 
 ROOT = Path(__file__).resolve().parent.parent
 OURS = "jetgate"
+#: The numbers of the pictures are those of the largest server.
+CORES = max(int(one.name) for one in (ROOT / "bench/results/field").iterdir() if one.is_dir())
 WIDE, PHONE = 1000, 480
 YELLOW, PAPER, PANEL, LINE, QUIET, BAR, RED = "#ffc800", "#0b0c0e", "#16181c", "#33373e", "#a8afba", "#8f98a6", "#ff5a47"
 BASE = f"""text{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;fill:#f5f6f8}}
@@ -121,7 +123,7 @@ def hero(w, servers):
         scene, style = runway(w, left, wide, top, foot, end, 990)
         words = f'<svg x="40" y="36" width="36" height="36" viewBox="0 0 64 64">{LOGO}</svg>' + text(87, 63, "jetgate", 27, "b")
         words += text(40, 134, "The fastest web server,", 52, "b") + text(40, 192, "complete in one program", 52, "b")
-        words += text(188, sign + 77, f"{rate:,}", 80, "b y", more=' letter-spacing="-3"') + text(464, sign + 47, "requests per second, firewall on", 27, "b") + text(464, sign + 76, f"{times} times the second fastest server, on two cores", 17, "q")
+        words += text(142, sign + 77, f"{rate:,}", 80, "b y", more=' letter-spacing="-3"') + text(478, sign + 47, "requests per second, firewall on", 26, "b") + text(478, sign + 76, f"{times} times the second fastest server, on {CORES} cores", 17, "q")
         rows, high, size = ((0, 1, 2, 3, 4),), 46, 20
     else:
         left, wide, sign, top, foot, end = 22, 436, 246, 446, 536, 616
@@ -129,7 +131,7 @@ def hero(w, servers):
         words = f'<svg x="22" y="26" width="38" height="38" viewBox="0 0 64 64">{LOGO}</svg>' + text(72, 54, "jetgate", 28, "b")
         for i, line in enumerate(("The fastest", "web server, complete", "in one program")):
             words += text(22, 118 + i * 47, line, 42, "b")
-        words += text(44, sign + 69, f"{rate:,}", 62, "b y", more=' letter-spacing="-2"') + text(246, sign + 38, "requests per second", 19, "b") + text(246, sign + 62, "with the firewall on:", 17, "q") + text(246, sign + 84, f"{times}× the second fastest", 17, "q")
+        words += text(40, sign + 67, f"{rate:,}", 56, "b y", more=' letter-spacing="-2"') + text(262, sign + 38, "requests per second", 18, "b") + text(262, sign + 62, f"firewall on, {CORES} cores:", 17, "q") + text(262, sign + 84, f"{times}× the second fastest", 17, "q")
         rows, high, size = ((0, 1, 2), (3, 4)), 48, 19
     under = top - high * len(rows)
     board = f'<rect x="{left + 1.5}" y="{sign}" width="{wide - 3}" height="{under - sign + 8}" rx="7" fill="#131519" stroke="{YELLOW}" stroke-width="3"/><rect x="{left}" y="{under}" width="{wide}" height="{top - under}" fill="{YELLOW}"/>'
@@ -142,7 +144,7 @@ def hero(w, servers):
         below += f'<path d="M{x + 1.5} {y}v96" stroke="{YELLOW}" stroke-width="3"/>' + text(x + 17, y + 33, figure, 42, "b y")
         below += "".join(text(x + 17, y + 64 + at * 25, line, 19, "") for at, line in enumerate(lines))
     title = (
-        f"The fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. {rate:,} requests per second on two processor cores with the firewall on, "
+        f"The fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. {rate:,} requests per second on {CORES} processor cores with the firewall on, "
         f"{times} times the second fastest server. {bare:,} with the firewall off, the highest rate of {len(servers)} web servers. No request lost during upgrades. Free, with the functions that others sell."
     )
     return card(w, end + (140 if w == WIDE else 266), title, scene + board + words + below, style)
@@ -336,7 +338,7 @@ def speed(w, servers):
             lines += text(end, base + 21, f"{one['with']['left'] * 100:.0f}% remains", 15, "q n", True)
         y += high + ((28 if own else 24) if wide else 50)
     defs = f'<defs><pattern id="h" width="9" height="9" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="9" height="9" fill="#111317"/><path d="M0 0V9" stroke="{LINE}" stroke-width="3"/></pattern></defs>'
-    head = text(24, 44, "Requests per second", 21, "b") + text(24, 68, "Reverse proxy on two processor cores", 16, "q")
+    head = text(24, 44, "Requests per second", 21, "b") + text(24, 68, f"Reverse proxy on {CORES} processor cores", 16, "q")
     at = (end, 44, True) if wide else (24, 98, False)
     for kind, words in (("o", "Without inspection"), ("n", "With the OWASP Core Rule Set")):
         head += text(at[0], at[1], words, 19, f"b y {kind}", at[2])

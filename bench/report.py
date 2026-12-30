@@ -162,7 +162,7 @@ def table(head, rows):
     return "\n".join(lines)
 
 
-def tables(without, guarded, memory, more_memory):
+def tables(without, guarded, memory, more_memory, cores=2):
     first, second = [], []
     for n in sorted(without[DIFFERENT], key=lambda n: -without[DIFFERENT][n][0]):
         rate, slowest, cost = without[DIFFERENT][n]
@@ -175,7 +175,7 @@ def tables(without, guarded, memory, more_memory):
         second.append((n, *some, f"{cost:,.0f}&nbsp;µs", f"{more_memory[n]:,.0f}&nbsp;MB", firewall))
     end = ["99% within", "Processor time", "Memory"]
     return (
-        table(["", "Every request different", "Same request", "8 connections", "64 KB answer", *end], first),
+        table(["", "Every request different", "Same request", f"{4 * cores} connections", "64 KB answer", *end], first),
         table(["", "Every request different", "Remaining throughput", "Same request", *end, ":Firewall"], second),
     )
 

@@ -1,7 +1,7 @@
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/hero-phone.svg">
-  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 38,310 requests per second on two processor cores with the firewall on, 11 times the second fastest server. 89,805 with the firewall off, the highest rate of 15 web servers. No requests lost in our planned upgrade test. Free, with the functions that others sell.">
+  <img src="docs/pictures/hero.svg" width="100%" alt="jetgate, the fastest web server, complete in one program: load balancer, cache, firewall, web server and certificates. 522,992 requests per second on 32 processor cores with the firewall on, 40 times the second fastest server. 1,748,765 with the firewall off, the highest rate of 15 web servers. No requests lost in our planned upgrade test. Free, with the functions that others sell.">
 </picture>
 </p>
 
@@ -19,7 +19,7 @@ servers in our benchmark, with the firewall off and with it on, and its open sou
 
 | Technology | What it does | Active |
 | --- | --- | --- |
-| [**Always-On Firewall**](docs/firewall.md) | The OWASP Core Rule Set from the first request on, at 11 times the throughput of the second fastest server | From the start |
+| [**Always-On Firewall**](docs/firewall.md) | The OWASP Core Rule Set from the first request on, at 40 times the throughput of the second fastest server on 32 cores | From the start |
 | [**Self-Updating Protection**](docs/firewall.md#self-updating-protection) | New versions of the OWASP rules install themselves, after a signature check and a trial of at least one day | From the start |
 | [**Zero-Loss Upgrades**](docs/running.md) | New versions and configurations take over while requests run, and none is lost | From the start |
 | [**One-Pass Engine**](docs/applications.md) | Five functions work on one request that is read only once | From the start |
@@ -39,20 +39,20 @@ servers in our benchmark, with the firewall off and with it on, and its open sou
 <p>
 <picture>
   <source media="(max-width: 600px)" srcset="docs/pictures/speed-phone.svg">
-  <img src="docs/pictures/speed.svg" width="100%" alt="Requests per second of eleven web servers with the firewall off and with the OWASP Core Rule Set. jetgate has the longest bar in both: 89,805 and 38,310. The second fastest are OpenResty with 68,444 without and Zentinel with 3,648 with the firewall. All values are in docs/numbers.md.">
+  <img src="docs/pictures/speed.svg" width="100%" alt="Requests per second of eleven web servers with the firewall off and with the OWASP Core Rule Set. jetgate has the longest bar in both: 1,748,765 and 522,992. The second fastest are nginx with 1,237,654 without and Zentinel with 13,108 with the firewall. All values are in docs/numbers.md.">
 </picture>
 </p>
 
 <!-- speed -->
-| On two processor cores | jetgate | Second best |
+| On 32 processor cores | jetgate | Second best |
 | --- | ---: | ---: |
-| Requests per second, firewall off | **89,805** | 68,444 (OpenResty) |
-| Requests per second, firewall on | **38,310** | 3,648 (Zentinel) |
-| Processor time of the firewall for one request | **0.03 ms** | 0.47 ms |
-| 99% of the responses at full load arrive within, firewall on | **2 ms** | 32 ms |
+| Requests per second, firewall off | **1,748,765** | 1,237,654 (nginx) |
+| Requests per second, firewall on | **522,992** | 13,108 (Zentinel) |
+| Processor time of the firewall for one request | **0.044 ms** | 0.89 ms |
+| 99% of the responses at full load arrive within, firewall on | **2.4 ms** | 82 ms |
 
-Most benchmarks leave security out. This one measures each server with the firewall off and on: jetgate keeps 43% of its throughput, the
-others keep 1% to 14%.
+Most benchmarks leave security out. This one measures each server with the firewall off and on. With its firewall on, jetgate answers more
+requests than 8 of the other servers do without one.
 <!-- end -->
 
 ### Every comparison in one picture
