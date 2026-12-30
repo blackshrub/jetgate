@@ -68,8 +68,8 @@ def main():
         begun = time.monotonic()
         # A larger server would wait for the client that opens the connections.
         jobs = [(test, cores) for cores in order for test in only if test != "handshakes" or cores <= 8]
-        # The large ones first and alone. The next round uses the cores the other way round, so nobody always has the same neighbour.
-        jobs.sort(key=lambda job: (-sum(room(*job)), -TESTS[job[0]][2]))
+        # First the tests with a firewall, which matter most. Of the rest the large ones first and alone. The next round uses the cores the other way round, so nobody always has the same neighbour.
+        jobs.sort(key=lambda job: (job[0] not in ("with", "guardedcurve"), -sum(room(*job)), -TESTS[job[0]][2]))
         free, running = [*groups][:: 1 if number % 2 else -1], []
         while jobs or running:
             for job in [*jobs]:

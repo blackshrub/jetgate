@@ -230,10 +230,14 @@ def envoy(command, s):
 
 
 def varnish(command, s):
-    """Varnish keeps every answer in its cache, which is what it is for. Its threads and its cache grow with the cores."""
+    """Varnish answers from its cache only where all the others do as well. Elsewhere it asks the application for each request, as they do.
+
+    Its threads and its cache grow with the cores.
+    """
+    how = "sub vcl_backend_response { set beresp.ttl = 1h; }" if s.cache else "sub vcl_recv { return (pass); }"
     (s.folder / "default.vcl").write_text(
         f'vcl 4.1; backend default {{ .host = "127.0.0.1"; .port = "{s.application}"; }}\n'
-        "sub vcl_backend_response { set beresp.ttl = 1h; }\n"
+        f"{how}\n"
     )
     listen = ["-a", f"127.0.0.1:{s.port}"]
     if s.tls:
