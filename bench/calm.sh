@@ -37,7 +37,7 @@ for folder in "$cpus"/cpu*/cpufreq; do
 done
 
 pass=()
-wanted='^(BENCH_|JETGATE_|PYTHON|LC_|IMAGES$|PATH$|HOME$|H2O$|LIGHTTPD$)'
+wanted='^(BENCH_|JETGATE_|PYTHON|LC_|IMAGES$|PATH$|HOME$|H2O$|LIGHTTPD$|CORES$|ROUNDS$|FROM$|LANES$|ONLY$)'
 while IFS= read -r name; do pass+=("--setenv=$name"); done < <(compgen -e | grep -E "$wanted")
 exec systemd-run --quiet --wait --pipe --collect --slice=bench.slice --property=TasksMax=infinity \
     --working-directory="$PWD" "${pass[@]}" "$@"

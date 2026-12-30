@@ -81,7 +81,7 @@ def main():
                     continue
                 mine, free = free[: server + helpers], free[server + helpers :]
                 own = [core for group in mine[:server] for core in group]
-                lane = own[:cores] + [core for group in mine[server:] for core in group] + own[cores:]
+                lane = own[:cores] + [core for group in mine[server:] for core in group]
                 if len(mine) == len(groups):
                     lane += spare
                 script, seconds, _ = TESTS[test]
