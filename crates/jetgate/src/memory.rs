@@ -2,6 +2,11 @@
 //!
 //! The library of the system would keep nearly all that was ever in use at the same time, up to 64 MB for each thread.
 use crate::net;
+#[cfg(target_env = "gnu")]
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    ptr,
+};
 use std::{
     fs,
     path::Path,
@@ -87,3 +92,70 @@ pub fn trim() {
 #[cfg(target_env = "musl")]
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(target_env = "gnu")]
+#[global_allocator]
+static ALLOCATOR: Allocator = Allocator;
+
+/// Up to this size a thread keeps some of the pieces that it frees, and takes them again without a lock.
+#[cfg(target_env = "gnu")]
+const SMALL: usize = 1024;
+
+/// The memory of the system. Only a small piece that gets another size moves in a way of its own: the library would lock the place where
+/// the piece was made, and take the new one from there too. So all workers would wait for each other at the place of the first thread, whose
+/// pieces they have used since the start.
+#[cfg(target_env = "gnu")]
+struct Allocator;
+
+// SAFETY: everything goes to the allocator of the system, with the layouts that it gets.
+#[cfg(target_env = "gnu")]
+unsafe impl GlobalAlloc for Allocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: as the caller has promised.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: as the caller has promised.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, piece: *mut u8, layout: Layout) {
+        // SAFETY: as the caller has promised.
+        unsafe { System.dealloc(piece, layout) }
+    }
+
+    unsafe fn realloc(&self, piece: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        // SAFETY: as the caller has promised, and the new piece is another one, with room for what both can hold.
+        unsafe {
+            if layout.size() > SMALL {
+                return System.realloc(piece, layout, size);
+            }
+            let new = System.alloc(Layout::from_size_align_unchecked(size, layout.align()));
+            if !new.is_null() {
+                ptr::copy_nonoverlapping(piece, new, layout.size().min(size));
+                System.dealloc(piece, layout);
+            }
+            new
+        }
+    }
+}
+
+#[test]
+fn a_piece_that_changes_its_size_keeps_what_is_in_it() {
+    #[repr(align(256))]
+    #[derive(Clone, Copy)]
+    struct Wide(u8);
+    let (mut bytes, mut wide) = (Vec::new(), Vec::new());
+    for n in 0..5000 {
+        bytes.push(n as u8);
+        wide.push(Wide(n as u8));
+        assert_eq!(wide.as_ptr() as usize % 256, 0);
+    }
+    for length in [5000, 1500, 1024, 700, 3, 0] {
+        bytes.truncate(length);
+        bytes.shrink_to_fit();
+        assert!(bytes.iter().enumerate().all(|(n, &byte)| byte == n as u8), "{length}");
+    }
+    assert!(wide.iter().enumerate().all(|(n, one)| one.0 == n as u8));
+}
