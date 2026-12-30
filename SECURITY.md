@@ -3,7 +3,8 @@
 ## Reporting a vulnerability
 
 Please report vulnerabilities confidentially through
-[GitHub Security Advisories](https://github.com/blackshrub/jetgate/security/advisories/new), and not in a public issue. A report should
+[GitHub Security Advisories](https://github.com/blackshrub/jetgate/security/advisories/new) or by e-mail to
+[security@jetgate.io](mailto:security@jetgate.io), and not in a public issue. A report should
 contain the affected version or commit, the configuration, and the steps or the request that show the problem.
 
 The report is visible only to you and to the maintainers. You are informed when it has been confirmed, and when a fix is available. If you
