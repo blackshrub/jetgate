@@ -107,6 +107,11 @@ def filled(page, marks):
     page.write_text(words)
 
 
+def rough(milliseconds):
+    """Two digits say enough at the top of a page: 0.024 ms, 270 ms."""
+    return f"{float(f'{milliseconds:.2g}'):,g} ms"
+
+
 def front(page, servers, everything, behind):
     """The numbers of README.md: beside the picture of the speed, under the map of all comparisons, and in the words for those who hear the pictures."""
     own, *others = sorted(servers, key=lambda one: one["name"] != OURS)
@@ -120,8 +125,8 @@ def front(page, servers, everything, behind):
     rows = [
         ("Requests per second, firewall off", f"**{own['without']['rate']:,}**", f"{bare['without']['rate']:,} ({bare['name']})"),
         ("Requests per second, firewall on", f"**{own['with']['rate']:,}**", f"{second['with']['rate']:,} ({second['name']})"),
-        ("Processor time of the firewall for one request", f"**{adds[OURS]:.2g} ms**", f"{min(adds[one['name']] for one in checked):.2g} ms"),
-        ("99% of the responses at full load arrive within, firewall on", f"**{own['with']['ms']:.2g} ms**", f"{min(one['with']['ms'] for one in checked):.2g} ms"),
+        ("Processor time of the firewall for one request", f"**{rough(adds[OURS])}**", f"{rough(min(adds[one['name']] for one in checked))}"),
+        ("99% of the responses at full load arrive within, firewall on", f"**{rough(own['with']['ms'])}**", f"{rough(min(one['with']['ms'] for one in checked))}"),
     ]
     ahead, level, _ = tally(everything)
     total, sizes = sum(tally(everything)), everything["sizes"]

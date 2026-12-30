@@ -168,7 +168,7 @@ def every_sample(measured, out):
 def shown(value, measure):
     """A value with its unit and enough digits to see a difference: 526,476, 0.151 ms, 61.4 µs."""
     unit = next(one[3] for one in MEASURES if one[0] == measure)
-    return f"{value:,.0f}" if measure == "rate" or value >= 1000 else f"{value:.3g} {unit}" if value < 100 else f"{value:.0f} {unit}"
+    return f"{value:.3g} {unit}" if value < 100 and unit else f"{value:,.0f} {unit}".rstrip()
 
 
 def lost(all_of_it):
