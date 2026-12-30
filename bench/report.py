@@ -223,7 +223,7 @@ def field_round(path, cores, field, clock, topology, reserved):
             row = json.loads(line)
             if "failed" in row:
                 # A server that starts but cannot carry the load even with more time has a result too. Ours may not have this one.
-                if row["failed"] == OURS or row.get("no_responses") is not True or "seconds" not in row:
+                if row["failed"] == OURS or True not in (row.get("no_responses"), row.get("refused")) or "seconds" not in row:
                     raise ValueError(f'{row["failed"]} failed on {row["case"]}. Review the run log.')
                 overloaded.add((row["case"], row["failed"]))
                 continue
@@ -325,7 +325,7 @@ def field_tables(cores, field, samples, overloaded):
             body.append([name, *(f"{x:,.3f}" for x in cells), f"{usage:.1%}", f"{helper:.1%}"])
         out.append(table([":Server", *metrics.values(), "Min server CPU", "Max helper CPU"], body))
         if silent:
-            out.append("No usable answer in two attempts, the second four times as long: "
+            out.append("No answer, or connections closed and errors, in two attempts, the second four times as long: "
                        + ", ".join(f"{name} (in {n} of {n + len(entries.get(name, []))} passes)" for name, n in sorted(silent.items())) + ".")
         if slow:
             out.append("Measured four times as long, after an attempt without a usable answer: " + ", ".join(slow) + ".")

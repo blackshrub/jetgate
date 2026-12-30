@@ -409,6 +409,10 @@ class NoResponses(SystemExit):
     """The client finished without errors but completed no requests."""
 
 
+class Refused(SystemExit):
+    """The server closed connections or answered with an error while it had this load."""
+
+
 def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, checked=False, scheme="http", program="wrk"):
     """Loads one server, whose answers have to be at least `size` bytes. Returns requests per second, the time 99% stayed within in ms, and the number of requests."""
     threads, connections = split(len(cores), connections)
@@ -419,7 +423,7 @@ def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, chec
     if run.returncode:
         sys.exit(f"load test on port {port} failed with exit status {run.returncode}. Check the client output below.\n{out}{run.stderr}")
     if "Non-2xx" in out or "Socket errors" in out:
-        sys.exit(f"port {port} did not answer every request. Check the load and the server log.\n{out}{run.stderr}")
+        raise Refused(f"port {port} did not answer every request. Check the load and the server log.\n{out}{run.stderr}")
     # Under heavy load the run can end before the first answer.
     totals = re.search(r"(\d+) requests in \S+, (\d+(?:\.\d+)?)([KMG]?)B read", out)
     slowest = re.search(r"^\s*99(?:\.0+)?%\s+(\d+(?:\.\d+)?)(us|ms|s)", out, re.M)
@@ -487,19 +491,25 @@ def tried(title, name, port, pids, load, seconds, cores):
     """compare() for a server that runs alone. Without a completed request it gets a second chance, with four times the time.
 
     If that fails too, the samples say so. A server that has more to do than it can may need longer than others for its first answers.
+    One that carried a smaller load in this test and then refuses requests twice has a result as well: how many it refused. Ours may not.
     """
+    carried = False
+    with contextlib.suppress(OSError, IndexError), open(os.environ.get("BENCH_SAMPLES", "")) as samples:
+        carried = any(row.get("server") == name and "requests" in row for row in map(json.loads, samples))
     for given in (seconds, 4 * seconds):
         if given > seconds:
             OPENED["second_try_s"] = given
             time.sleep(3)
         try:
             return compare(title, {port: name}, pids, functools.partial(load, seconds=given), rounds=1, cores=cores)
-        except NoResponses as reason:
+        except (NoResponses, Refused) as reason:
+            if isinstance(reason, Refused) and (name == "jetgate" or not carried):
+                raise
             print(f"{name} fails with {title} in {given} seconds: {reason}", flush=True)
-            why = str(reason)
+            why, silent = str(reason), isinstance(reason, NoResponses)
         finally:
             OPENED.pop("second_try_s", None)
-    save_samples([{"case": title, "failed": name, "no_responses": True, "seconds": [seconds, 4 * seconds], "reason": why}])
+    save_samples([{"case": title, "failed": name, "no_responses" if silent else "refused": True, "seconds": [seconds, 4 * seconds], "reason": why}])
 
 
 def compare(title, names, pids, load, rounds, notes=None, cores=()):

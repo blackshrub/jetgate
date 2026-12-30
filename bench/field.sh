@@ -69,7 +69,7 @@ for file in sorted(Path("results").glob("*/*.jsonl")):
     for row in map(json.loads, file.read_text().splitlines()):
         if "failed" in row:
             # A competitor that cannot carry a load, even with more time, is a result. Everything else has to be repaired.
-            kind = "overloaded" if row["failed"] != "jetgate" and row.get("no_responses") is True and "seconds" in row else "failed"
+            kind = "overloaded" if row["failed"] != "jetgate" and True in (row.get("no_responses"), row.get("refused")) and "seconds" in row else "failed"
             with Path(f"results/{kind}.txt").open("a") as log:
                 print(f"{file}: {row['failed']}, {row['case']}: {row['reason'].splitlines()[0]}", file=log)
             continue
