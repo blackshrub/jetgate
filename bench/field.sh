@@ -4,14 +4,14 @@
 #
 # usage: IMAGES=FOLDER bench/calm.sh bench/field.sh JETGATE        (as root, on a machine that has nothing else to do)
 # FOLDER is what images.sh, firewalls.sh, sources.sh and loads.sh made. JETGATE is the binary to test. The results go to ./results.
-# Every server starts afresh in each round, a sample takes five seconds, and the median of the rounds counts. CORES="2 16" and
+# Every server starts afresh in each round, a sample takes one second or more (lanes.py), and the median of the rounds counts. CORES="2 16" and
 # ROUNDS=3 make it shorter, FROM=4 adds rounds to those that are there. A machine with 96 cores is enough for a server with 32.
 set -euo pipefail
 jetgate=$(realpath "${1:?the binary of jetgate}")
 bench=$(dirname "$(realpath "$0")")
 started=$SECONDS
 rounds=${ROUNDS:-5}
-export BENCH_SECONDS=${BENCH_SECONDS:-5} BENCH_ROUNDS=1
+export BENCH_ROUNDS=1
 read -ra order <<<"${CORES:-32 2 16 4 8 40}"
 export JETGATE_WITHOUT_IO_URING=${JETGATE_WITHOUT_IO_URING-1}
 [ -n "$JETGATE_WITHOUT_IO_URING" ] || unset JETGATE_WITHOUT_IO_URING
@@ -48,16 +48,6 @@ for field in SERVERS, FIREWALLS:
             raise SystemExit(f"Missing {name}")
 PY
 
-one() { # script, name of the result, number of cores, round, options
-    local to=results/$3
-    mkdir -p "$to"
-    rm -f "$to/$2-$4.jsonl"
-    # One failure must not end the rented time of all others.
-    if ! BENCH_CORES=$3 BENCH_SAMPLES="$to/$2-$4.jsonl" python3 "$bench/$1" "${@:5}" "$jetgate" > "$to/$2-$4.txt" 2> "$to/$2-$4.err"; then
-        echo "FAILED: $1, $3 cores, round $4: $(tail -n 1 "$to/$2-$4.err")" | tee -a results/failed.txt
-    fi
-}
-
 # How calm the machine is. Each sample says too how fast the cores were and what others did on them.
 [ -n "${BENCH_APART:-}" ] || { echo "start this with bench/calm.sh"; exit 1; }
 { echo "cores for everything else: $BENCH_APART"; cat /proc/self/cgroup
@@ -66,21 +56,7 @@ one() { # script, name of the result, number of cores, round, options
   echo "timers: $(systemctl list-timers --no-legend | wc -l)"; echo "kernel work: $(cat /sys/devices/virtual/workqueue/cpumask)"
   echo "too hot, times: $(cat /sys/devices/system/cpu/cpu*/thermal_throttle/package_throttle_count | sort -n | tail -1)"; } > results/calm.txt
 rm -f results/failed.txt results/overloaded.txt
-for ((round = ${FROM:-1}; round <= rounds; round++)); do
-    for cores in "${order[@]}"; do
-        begun=$SECONDS
-        one proxy.py without "$cores" "$round"
-        one firewall.py with "$cores" "$round"
-        one connections.py curve "$cores" "$round"
-        one connections.py guardedcurve "$cores" "$round" --firewall
-        for scene in files cache https http2 http3 steady; do one scenarios.py "$scene" "$cores" "$round" "$scene"; done
-        # The client has six times the work of the server here, so a larger server would wait for it.
-        [ "$cores" -gt 8 ] || one scenarios.py handshakes "$cores" "$round" handshakes
-        echo "round $round, $cores cores: $((SECONDS - begun)) seconds"
-    done
-    # The next round goes the other way, so that a machine that slows down does not always hit the same number of cores.
-    mapfile -t order < <(printf '%s\n' "${order[@]}" | tac)
-done
+python3 "$bench/lanes.py" "$jetgate" "${FROM:-1}" "$rounds" "${order[@]}"
 
 # Every sample in which the server did not use at least 95% of its cores.
 python3 - <<'PY' | tee results/not-the-limit.txt

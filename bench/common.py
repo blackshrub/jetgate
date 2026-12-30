@@ -19,6 +19,8 @@ from servers import FIREWALLS, IMAGES, SERVERS, TEMPORARY, program
 
 TICKS = os.sysconf("SC_CLK_TCK")
 UNITS = {"us": 1e-3, "ms": 1, "s": 1e3}
+#: How the response times are spread: what each sample keeps beside the time in which 99% are answered, and for how many percent it stands.
+SPREAD = {"p50_ms": 50, "p90_ms": 90, "p999_ms": 99.9}
 #: How many cores the server under test gets in bench/proxy.py and bench/firewall.py.
 CORES = int(os.getenv("BENCH_CORES", "2"))
 #: With more than two, every part of the test gets whole cores, chosen by socket. BENCH_PLACED=1 does that with two cores as well.
@@ -257,6 +259,9 @@ def quietest():
         lines = [line.split() for line in Path("/proc/stat").read_text().splitlines() if re.match(r"cpu\d", line)]
         return {f[0][3:]: (int(f[4]) + int(f[5]), sum(map(int, f[1:9]))) for f in lines}
 
+    if lane := os.getenv("BENCH_LANE"):
+        # lanes.py has chosen them, the ones for the server first.
+        return lane.split(",")
     before = read()
     time.sleep(2)
     after = read()
@@ -428,13 +433,11 @@ def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, chec
         sys.exit(f"port {port} did not return the expected status and body for every request:\n{out}")
     if float(amount) * 1024 ** " KMG".index(unit or " ") < 0.98 * size * int(count):
         sys.exit(f"port {port} sent less than {size} bytes for each request:\n{out}")
-    if program == "wrk2":
-        # wrk2 also prints 99.990% and 99.999%. Match the complete percentile label.
-        tail = re.search(r"^\s*99\.90*%\s+(\d+(?:\.\d+)?)(us|ms|s)", out, re.M)
-        if not tail or float(tail[1]) * UNITS[tail[2]] < float(slowest[1]) * UNITS[slowest[2]]:
-            sys.exit(f"port {port} has no usable 99.9th percentile. Check the wrk2 output below.\n{out}")
-        OPENED["p999_ms"] = float(tail[1]) * UNITS[tail[2]]
-    return float(rate[1]), float(slowest[1]) * UNITS[slowest[2]], int(count)
+    times = {float(part): float(time) * UNITS[unit] for part, time, unit in re.findall(r"^\s*(\d+(?:\.\d+)?)%\s+(\d+(?:\.\d+)?)(us|ms|s)\b", out, re.M)}
+    if not times.keys() >= {*SPREAD.values()} or [times[part] for part in sorted(times)] != sorted(times.values()):
+        sys.exit(f"port {port} has no usable spread of response times. bench/loads.sh builds the {program} that prints it.\n{out}")
+    OPENED.update({name: times[part] for name, part in SPREAD.items()})
+    return float(rate[1]), times[99], int(count)
 
 
 def others(pids, cores):

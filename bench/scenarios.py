@@ -27,6 +27,7 @@ from common import (
     HELPERS,
     MANY,
     OPENED,
+    SPREAD,
     SAME,
     SECONDS,
     application,
@@ -81,7 +82,7 @@ def h2load(cores, port, seconds, connections, more=(), path="/1k", size=1024):
         ["sort", "-n", "-S1G", "--parallel=8"], stdin=subprocess.Popen(["cut", "-f3", log], stdout=subprocess.PIPE).stdout, capture_output=True, text=True
     )
     times = times.stdout.split()
-    OPENED["p999_ms"] = int(times[int(len(times) * 0.999)]) / 1000
+    OPENED.update({name: int(times[int(len(times) * part / 100)]) / 1000 for name, part in SPREAD.items()})
     return float(rate[1]), int(times[int(len(times) * 0.99)]) / 1000, count
 
 
@@ -150,8 +151,8 @@ def main():
             for rate in STEADY
         ],
     }[scene]
-    # wrk2 looks for its pace for ten seconds before it counts.
-    seconds = 20 if scene == "steady" else SECONDS or 5
+    # wrk2 looks for its pace for two seconds before it counts.
+    seconds = (SECONDS or 5) + 2 * (scene == "steady")
     head = 'add_header Cache-Control "public, max-age=3600";' if scene == "cache" else ""
     behind = (backend, application(APPLICATION, www, len(backend), head=head))
     os.environ["OPENSSL_CONF"] = str(FOLDER / "openssl.cnf")

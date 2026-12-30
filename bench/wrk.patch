@@ -49,3 +49,22 @@ index fb191d5..f3b3d88 100644
      return OK;
  }
  
+diff --git a/src/wrk.c b/src/wrk.c
+index 51f46f7..687555e 100644
+--- a/src/wrk.c
++++ b/src/wrk.c
+@@ -573,12 +573,12 @@ static void print_stats(char *name, stats *stats, char *(*fmt)(long double)) {
+ }
+ 
+ static void print_stats_latency(stats *stats) {
+-    long double percentiles[] = { 50.0, 75.0, 90.0, 99.0 };
++    long double percentiles[] = { 50.0, 75.0, 90.0, 99.0, 99.9 };
+     printf("  Latency Distribution\n");
+     for (size_t i = 0; i < sizeof(percentiles) / sizeof(long double); i++) {
+         long double p = percentiles[i];
+         uint64_t n = stats_percentile(stats, p);
+-        printf("%7.0Lf%%", p);
++        printf("%7.4Lg%%", p);
+         print_units(n, format_time_us, 10);
+         printf("\n");
+     }

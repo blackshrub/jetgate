@@ -95,7 +95,8 @@ def main():
                 for connections in (n for n in steps if n <= most):
                     title = f"{connections} connections"
                     load = functools.partial(wrk, load_cores, connections=connections, more=more, path="/1k")
-                    tried(title, name, PORT, pids, load, SECONDS or 5, server)
+                    # Thousands of connections need some time until all of them are open.
+                    tried(title, name, PORT, pids, load, (SECONDS or 5) + 2 * (connections >= 1024), server)
 
 
 main()

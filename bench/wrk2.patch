@@ -166,3 +166,16 @@ index 1049f0b..f2761f0 100644
              return;
          }
          c->latest_write = time_us();
+diff --git a/src/wrk.h b/src/wrk.h
+index 202a4c3..73395b5 100644
+--- a/src/wrk.h
++++ b/src/wrk.h
+@@ -22,7 +22,7 @@
+ #define SAMPLES  100000000
+ 
+ #define SOCKET_TIMEOUT_MS   2000
+-#define CALIBRATE_DELAY_MS  10000
++#define CALIBRATE_DELAY_MS  2000
+ #define TIMEOUT_INTERVAL_MS 2000
+ 
+ typedef struct {

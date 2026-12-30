@@ -247,8 +247,9 @@ def field_round(path, cores, field, clock, topology, reserved):
             check_load(row, cores, field, sum(place in loaders for place in topology.values()) if field == "handshakes" else len(cpus["wrk"]))
             metrics = [row[k] for k in ("requests_s", "p99_ms", "cpu_us", "pss_mb", "mhz")]
             if field in ("http2", "http3") or "p999_ms" in row:
-                metrics.append(row["p999_ms"])
-                if row["p999_ms"] < row["p99_ms"]:
+                times = [row[k] for k in ("p50_ms", "p90_ms", "p99_ms", "p999_ms") if k in row]
+                metrics += times
+                if times != sorted(times):
                     raise ValueError(f"inconsistent latency for {key}")
             if ((field in ("http2", "http3")) != ("streams" in row)
                     or not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in metrics)):
@@ -312,9 +313,9 @@ def field_tables(cores, field, samples, overloaded):
         out.append(f"### {case} · {load}")
         metrics = {"requests_s": "Requests/s"}
         if field != "handshakes":
-            metrics["p99_ms"] = "p99 (ms)"
-            if any("p999_ms" in rows[0] for rows in entries.values()):
-                metrics["p999_ms"] = "p99.9 (ms)"
+            for name, words in (("p50_ms", "p50 (ms)"), ("p90_ms", "p90 (ms)"), ("p99_ms", "p99 (ms)"), ("p999_ms", "p99.9 (ms)")):
+                if all(name in row for rows in entries.values() for row in rows):
+                    metrics[name] = words
         metrics.update(cpu_us="CPU (µs/request)", pss_mb="Peak PSS (MB)")
         body = []
         for name, rows in sorted(entries.items(), key=lambda pair: -median(r["requests_s"] for r in pair[1])):
@@ -333,8 +334,8 @@ def field_tables(cores, field, samples, overloaded):
     return "\n\n".join(out)
 
 
-def field_results(root):
-    """Print tables for the supplied passes without changing the published comparison."""
+def field_samples(root):
+    """The checked passes of a field run: how many, the clock in MHz, and the samples and the servers without an answer by cores and workload."""
     path = root / "failed.txt"
     try:
         if path.exists():
@@ -367,18 +368,10 @@ def field_results(root):
         if not files:
             raise ValueError("no numbered field runs")
         passes = max(max(paths) for paths in files.values())
-        result = [
-            "# Field measurements",
-            f"Passes per workload {passes} · CPU frequency limit {clock:g} MHz",
-            "Each table shows medians across clean passes and peak proportional set size (PSS). "
-            "Helpers are the load generator and the application. Server CPU below 95% or helper CPU above 90% "
-            "can indicate a limit outside the server. The client timer excludes the TLS handshake, so new connections "
-            "have no latency column.",
-        ]
+        measured = {}
         for cores in sorted({n for n, _ in files}):
             for field in FIELDS:
                 if field == "handshakes" and cores > 8 and (cores, field) not in files:
-                    result.append(f"## {cores} cores · New TLS connections · firewall off\n\nNo handshake measurements at this core count.")
                     continue
                 path = root / str(cores)
                 paths = files[cores, field]
@@ -393,10 +386,33 @@ def field_results(root):
                     overloaded.update(silent)
                     for key, row in current.items():
                         samples[key].append(row)
-                result.append(field_tables(cores, field, samples, overloaded))
-        return "\n\n".join(result)
+                measured[cores, field] = samples, overloaded
+        return passes, clock, measured
     except (OSError, KeyError, TypeError, ValueError, StopIteration, OverflowError) as error:
         raise SystemExit(f"Check the field results in {path}. {error}") from error
+
+
+def field_results(root, only=None):
+    """All tables of a field run, or those for one number of cores. It leaves the published comparison as it is."""
+    passes, clock, measured = field_samples(root)
+    result = [
+        "# Field measurements" + (f" on {only} cores" if only else ""),
+        f"Passes per workload {passes} · CPU frequency limit {clock:g} MHz",
+        "Each table shows medians across clean passes and peak proportional set size (PSS). "
+        "Helpers are the load generator and the application. Server CPU below 95% or helper CPU above 90% "
+        "can indicate a limit outside the server. The client timer excludes the TLS handshake, so new connections "
+        "have no latency column.",
+    ]
+    try:
+        for cores in sorted({n for n, _ in measured} & ({only} if only else {n for n, _ in measured})):
+            for field in FIELDS:
+                if (cores, field) in measured:
+                    result.append(field_tables(cores, field, *measured[cores, field]))
+                else:
+                    result.append(f"## {cores} cores · New TLS connections · firewall off\n\nNo handshake measurements at this core count.")
+    except (KeyError, TypeError, ValueError) as error:
+        raise SystemExit(f"Check the field results in {root}. {error}") from error
+    return "\n\n".join(result)
 
 
 def main():

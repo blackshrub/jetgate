@@ -290,6 +290,8 @@ def side_by_side(folder, alone, visitor, tool, names):
     before = folder / "before.txt"
     before.write_text("\n".join(names))
     changed = [relative.change(one) for one in (folder / "kept").glob("*-jetgate-*.o")]
+    if not sum(few for few, _ in changed):
+        sys.exit("No place of a possible fault could be shortened: the reports in relative.py have other names now, or this folder was used before.")
     do(*alone, sys.executable, __file__, "--gather", folder, visitor, tool.with_name("llvm-nm"))
     given = (folder / "kept/given").read_text().split("\n")
     more = [f"-Wl,--symbol-ordering-file={folder}/order.txt", "-Wl,--no-warn-symbol-ordering", f"-Wl,-T,{folder}/constants.ld"]
