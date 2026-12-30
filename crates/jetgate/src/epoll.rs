@@ -30,8 +30,11 @@ const LATER: i32 = -libc::EAGAIN;
 const AT_ONCE: usize = 8;
 /// While there is other work, epoll is only asked after so many turns.
 const TURNS: u32 = 4;
-/// How many descriptors epoll names at once.
-const NAMED: usize = 256;
+/// How many descriptors epoll names at once. Whoever has waited longest comes first among these, so with thousands of connections all that
+/// have something to say should be there.
+const NAMED: usize = 4096;
+/// With more named at once than this, not all of them can be read before the first ones have their answers: a worker has 512 short buffers.
+const CROWD: usize = 384;
 /// So many at first. A list that is full gets twice as long, and the rest comes into it at once.
 const NAMED_FIRST: usize = 32;
 /// With so many of them the worker goes on before it looks at the next ones. All at once would hold a buffer for each.
@@ -126,6 +129,8 @@ struct Watch {
     waiting: Waiting,
     /// When something was sent to it last, counted in sends.
     sent: u64,
+    /// Where epoll has named it, if it did.
+    place: u16,
     /// Whether it leads to an application.
     is_made: bool,
 }
@@ -145,6 +150,8 @@ pub struct Epoll {
     /// Their places in there with what decides whose turn it is, and those of them that nobody has looked at yet.
     order: Vec<u64>,
     named: Range<usize>,
+    /// Whether there are more than `CROWD`.
+    is_crowded: bool,
     sends: u64,
     /// Turns since epoll was asked.
     turns: u32,
@@ -385,6 +392,7 @@ impl Epoll {
             events: vec![NOTHING; NAMED_FIRST],
             order: Vec::new(),
             named: 0..0,
+            is_crowded: false,
             sends: 0,
             turns: 0,
         })
@@ -429,14 +437,30 @@ impl Epoll {
             named += net::events(self.epoll.as_raw_fd(), &mut self.events[named..], 0).max(0) as usize;
         }
         // Epoll names a descriptor at its old place as long as something comes from it, so some would wait much longer than others. First
-        // comes whoever has waited longest since something was sent to it.
+        // comes whoever has waited longest since something was sent to it. In a crowd the applications come before all others.
+        self.is_crowded = named > CROWD;
         self.order.clear();
-        for (place, event) in self.events[..named].iter().enumerate() {
-            self.order.push(self.watches.get(&(event.u64 as RawFd)).map_or(0, |watch| watch.sent) * NAMED as u64 + place as u64);
+        for place in 0..named {
+            let name = self.events[place].u64;
+            let sent = self.watches.get_mut(&(name as RawFd)).map_or(0, |watch| {
+                // While the list grows, epoll names some of them again. Each has one place, so that `leave` finds it.
+                let before = mem::replace(&mut watch.place, place as u16) as usize;
+                if before < place && self.events[before].u64 == name {
+                    self.events[before].u64 = GONE;
+                }
+                if watch.is_made && self.is_crowded { 0 } else { watch.sent.max(1) }
+            });
+            self.order.push(sent * NAMED as u64 + place as u64);
         }
         self.order.sort_unstable();
         self.named = 0..named;
         Ok(())
+    }
+
+    /// Gives back the room for the names of many descriptors. Nothing may be left of them.
+    pub fn rest(&mut self) {
+        self.events = vec![NOTHING; NAMED_FIRST];
+        self.order = Vec::new();
     }
 
     /// How many descriptors epoll has named that nobody has looked at yet.
@@ -444,12 +468,17 @@ impl Epoll {
         self.named.len()
     }
 
-    /// Goes on with what waits for the next few descriptors that epoll has named. Returns whether there are more of them.
-    pub fn hear(&mut self, buffers: &mut Buffers, done: &mut Vec<Done>) -> bool {
-        let next = self.named.start..self.named.end.min(self.named.start + TOGETHER);
-        self.named.start = next.end;
-        for turn in next {
-            let event = self.events[self.order[turn] as usize % NAMED];
+    /// Goes on with what waits for the next few descriptors that epoll has named. Returns whether there are more of them. In a crowd,
+    /// each that is no application takes one place of the `room`. When there is none left, they wait until epoll names them again.
+    pub fn hear(&mut self, room: &mut usize, buffers: &mut Buffers, done: &mut Vec<Done>) -> bool {
+        for turn in self.named.start..self.named.end.min(self.named.start + TOGETHER) {
+            let turn = self.order[turn];
+            let event = self.events[turn as usize % NAMED];
+            if self.is_crowded && turn >= NAMED as u64 && event.u64 != GONE {
+                let Some(left) = room.checked_sub(1) else { return false };
+                *room = left;
+            }
+            self.named.start += 1;
             match event.u64 {
                 MAIL => {
                     let letters = mem::take(&mut *self.mailbox.letters());
@@ -523,12 +552,6 @@ impl Epoll {
                 }
                 // Closing it is not enough: a program that is being started has it too for a moment, and so long epoll would go on.
                 self.leave(descriptor);
-                for &turn in &self.order[self.named.clone()] {
-                    let event = &mut self.events[turn as usize % NAMED];
-                    if event.u64 == descriptor as u64 {
-                        event.u64 = GONE;
-                    }
-                }
                 // SAFETY: whoever asked for this has given it up.
                 unsafe { libc::close(descriptor) };
             }
@@ -616,7 +639,8 @@ impl Epoll {
     fn leave(&mut self, descriptor: RawFd) {
         if self.watches.get(&descriptor).is_some_and(|watch| watch.waiting.is_empty()) {
             let _ = self.look_for(descriptor, 0);
-            self.watches.remove(&descriptor);
+            let place = self.watches.remove(&descriptor).map_or(0, |watch| watch.place as usize);
+            self.events.get_mut(place).filter(|event| event.u64 == descriptor as u64).into_iter().for_each(|event| event.u64 = GONE);
         }
     }
 
@@ -665,13 +689,14 @@ fn a_ring_that_reports_the_operations_but_refuses_buffers_needs_epoll() {
 #[test]
 fn whoever_has_waited_longest_comes_first() {
     use std::{io::Write, os::unix::net::UnixStream};
+    const COUNT: u64 = 280;
     let (mut epoll, mut buffers) = (Epoll::new().unwrap(), Buffers::new(None).unwrap());
-    let mut pairs: Vec<_> = (0..40).map(|_| UnixStream::pair().unwrap()).collect();
+    let mut pairs: Vec<_> = (0..COUNT).map(|_| UnixStream::pair().unwrap()).collect();
     let own: Vec<_> = pairs.iter().map(|(own, _)| own.as_raw_fd()).collect();
     // They get their answers from the last to the first, and ask again from the first to the last. Every other answer is a file, which
     // goes out in another way.
     let sends = own.iter().rev().enumerate().map(|(place, &to)| match place % 2 {
-        0 => Job::Start(100, Ask::Send { to, bytes: b"One".as_ptr(), length: 3, more: false }),
+        0 => Job::Start(COUNT, Ask::Send { to, bytes: b"One".as_ptr(), length: 3, more: false }),
         _ => Job::Sent(to),
     });
     let receive = |&from| Ask::Receive { from, kind: Kind::Short, always: false, later: true };
@@ -681,6 +706,68 @@ fn whoever_has_waited_longest_comes_first() {
     pairs.iter_mut().for_each(|(_, other)| other.write_all(b"Two").unwrap());
     done.clear();
     epoll.look(true, false).unwrap();
-    while epoll.hear(&mut buffers, &mut done) {}
-    assert!(done.iter().map(|&(tag, ..)| tag).eq((0..40).rev()), "{done:?}");
+    let mut room = usize::MAX;
+    while epoll.hear(&mut room, &mut buffers, &mut done) {}
+    assert!(done.iter().map(|&(tag, ..)| tag).eq((0..COUNT).rev()), "{done:?}");
+}
+
+#[test]
+fn what_epoll_said_about_a_closed_descriptor_does_not_reach_the_next_one_with_its_number() {
+    use std::{io::Write, os::unix::net::UnixStream};
+    // With so many the list has to grow, and then epoll names some of them more than once.
+    const COUNT: u64 = 40;
+    let (mut epoll, mut buffers, mut done) = (Epoll::new().unwrap(), Buffers::new(None).unwrap(), Vec::new());
+    let mut pairs: Vec<_> = (0..=COUNT).map(|_| UnixStream::pair().unwrap()).collect();
+    // The kernel gives everybody the lowest free number, so no other test takes this one in between.
+    // SAFETY: this only makes a new descriptor.
+    let high = unsafe { libc::fcntl(pairs[COUNT as usize].0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 900) };
+    assert!(high >= 900);
+    let ready = |tag, descriptor| Job::Start(tag, Ask::Ready { descriptor, events: libc::POLLIN });
+    let mut jobs = vec![ready(COUNT, high)];
+    jobs.extend((0..COUNT).map(|tag| ready(tag, pairs[tag as usize].0.as_raw_fd())));
+    epoll.work(&mut jobs, &mut buffers, &mut done);
+    pairs.iter_mut().for_each(|(_, other)| other.write_all(b"One").unwrap());
+    epoll.look(true, false).unwrap();
+    epoll.work(&mut vec![Job::Close(high)], &mut buffers, &mut done);
+    let (next, _quiet) = UnixStream::pair().unwrap();
+    // SAFETY: the number is free, as said above.
+    assert_eq!(unsafe { libc::dup2(next.as_raw_fd(), high) }, high);
+    epoll.work(&mut vec![ready(COUNT + 1, high)], &mut buffers, &mut done);
+    let mut room = usize::MAX;
+    while epoll.hear(&mut room, &mut buffers, &mut done) {}
+    // The place it had is no longer there after a rest.
+    epoll.rest();
+    epoll.work(&mut vec![Job::Close(high)], &mut buffers, &mut done);
+    done.sort_unstable();
+    let expected = (0..COUNT + 2).map(|tag| (tag, if tag < COUNT { libc::POLLIN.into() } else { -libc::ECANCELED }, 0));
+    assert_eq!(done, expected.collect::<Vec<_>>());
+}
+
+#[test]
+fn in_a_crowd_only_as_many_are_read_as_there_is_room_for() {
+    use std::{io::Write, os::unix::net::UnixStream};
+    const COUNT: usize = CROWD + 40;
+    crate::net::expect_connections(3 * COUNT);
+    let (mut epoll, mut buffers, mut done) = (Epoll::new().unwrap(), Buffers::new(None).unwrap(), Vec::new());
+    let mut pairs: Vec<_> = (0..COUNT).map(|_| UnixStream::pair().unwrap()).collect();
+    // The last one leads to an application, and something was sent to it last.
+    let to = pairs[COUNT - 1].0.as_raw_fd();
+    epoll.watch(to).is_made = true;
+    let ready =
+        |(tag, (own, _)): (u64, &(UnixStream, _))| Job::Start(tag, Ask::Ready { descriptor: own.as_raw_fd(), events: libc::POLLIN });
+    let mut jobs: Vec<_> = (0..).zip(&pairs).map(ready).chain([Job::Sent(to)]).collect();
+    epoll.work(&mut jobs, &mut buffers, &mut done);
+    pairs.iter_mut().for_each(|(_, other)| other.write_all(b"One").unwrap());
+    epoll.look(true, false).unwrap();
+    let mut room = 100;
+    while epoll.hear(&mut room, &mut buffers, &mut done) && room > 0 {}
+    assert_eq!((done.len(), done[0].0, room), (101, COUNT as u64 - 1, 0));
+    // The others are named again, and none of them gets lost.
+    while done.len() < COUNT {
+        epoll.look(true, false).unwrap();
+        room = COUNT;
+        while epoll.hear(&mut room, &mut buffers, &mut done) {}
+    }
+    done.sort_unstable();
+    assert!(done.iter().map(|&(tag, ..)| tag).eq(0..COUNT as u64), "{done:?}");
 }

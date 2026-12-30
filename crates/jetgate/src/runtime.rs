@@ -467,7 +467,9 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
         runtime.much.set(if epoll.waiting() > FEW { MUCH } else { LITTLE });
         runtime.resume();
         runtime.look_at_clocks();
-        while epoll.hear(&mut runtime.buffers.borrow_mut(), &mut done) {
+        // Whoever has been read holds a buffer until it is his turn. Without this, some would find none and be overtaken by others.
+        let mut room = (NEW as usize).saturating_sub(runtime.newcomers.borrow().len());
+        while epoll.hear(&mut room, &mut runtime.buffers.borrow_mut(), &mut done) {
             // First what has come, then what became of the answers, which frees their buffers.
             for _ in 0..2 {
                 runtime.deal_with(&mut epoll, jobs, &mut done);
@@ -479,7 +481,9 @@ fn run_with_epoll(listen: Listen, start: impl FnOnce() -> io::Result<()>) -> io:
         }
         epoll.call(&mut runtime.buffers.borrow_mut(), &mut done);
         runtime.deal_with(&mut epoll, jobs, &mut done);
-        runtime.rest();
+        if runtime.rest() {
+            epoll.rest();
+        }
     }
 }
 
@@ -528,10 +532,11 @@ impl Runtime {
         self.has_to_rest.set(true);
     }
 
-    /// Does that. It has to come when everything that the kernel has said is dealt with, so that no buffer holds anything.
-    fn rest(&self) {
+    /// Does that, and returns whether. It has to come when everything that the kernel has said is dealt with, so that no buffer holds
+    /// anything.
+    fn rest(&self) -> bool {
         if !self.has_to_rest.replace(false) {
-            return;
+            return false;
         }
         self.texts.take();
         self.kept.set(0);
@@ -547,6 +552,7 @@ impl Runtime {
         own::rest();
         net::forget_stack();
         memory::rest();
+        true
     }
 
     // Tasks.
