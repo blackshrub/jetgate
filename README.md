@@ -143,44 +143,35 @@ There are no limits on sites, processor cores or memory. Security fixes reach ev
 
 ## Getting started
 
-One command leads from an empty server to a finished HTTPS site:
+jetgate is built from source on Linux with [`cargo`](https://rustup.rs) 1.88 or later. The build takes about five minutes.
 
 ```sh
-curl -fsSL https://jetgate.io/install.sh | sudo sh
+git clone https://github.com/blackshrub/jetgate && cd jetgate
+cargo build --release
+mkdir -p /tmp/www && echo '<h1>It works</h1>' > /tmp/www/index.html
+target/release/jetgate /tmp/www
 ```
 
-It installs the package for your Linux distribution and opens a guided setup, which asks for the domain, finds the applications on the machine
-by itself and shows the configuration before it writes it. Then it starts jetgate and reports when the certificate is there.
-
-Without questions, for a domain and the port of its application:
+The last command serves the folder on http://localhost:8080. The firewall is active from the first request. This one is answered with
+`403 Forbidden`, and the server logs the rule that matched:
 
 ```sh
-curl -fsSL https://jetgate.io/install.sh | sudo sh -s shop.example.com 3000
+curl -i 'http://localhost:8080/?file=../../etc/passwd'
 ```
 
-[Installation](docs/install.md) shows the setup and describes every other way: PHP, the sites of an existing nginx, Apache, HAProxy or Caddy,
-containers and the build from source.
-
-A configuration is short. This one is complete: it serves files, passes `/api/` on to an application and redirects old addresses.
+The following configuration is complete. It serves files, passes `/api/` on to an application and redirects old addresses:
 
 ```jetgate
-shop.example.com {
-  files /var/www/shop
+example.com {
+  files /var/www/example
   /api/* app 127.0.0.1:3000
   /old/* redirect /new/
 }
 ```
 
 It includes a certificate from Let's Encrypt and its renewal, HTTP/1.1, HTTP/2 and HTTP/3, the redirect to HTTPS, compression, the headers
-that tell the application who is asking, and the firewall. This request is answered with `403 Forbidden`, and the server logs the rule that
-matched:
-
-```sh
-curl -i 'https://shop.example.com/?file=../../etc/passwd'
-```
-
-`jetgate words` lists every directive with an example, and [Configuration language](docs/configuration.md) explains how a configuration is
-built.
+that tell the application who is asking, and the firewall. `jetgate words` lists every directive with an example,
+and [Configuration language](docs/configuration.md) explains how a configuration is built.
 
 ## Functions
 
@@ -268,7 +259,7 @@ and nothing on the server changes.
 
 | | |
 | --- | --- |
-| Version | 1.0.0, with all changes in the [changelog](CHANGELOG.md#100) |
+| Version | Available from source. Version 1.0.0 is in preparation. |
 | Internal tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,500 tests of its own |
 | Security testing | [What is tested, how, and with which result](docs/security-testing.md) |
 | Independent audit | Not carried out yet |
@@ -279,6 +270,10 @@ and nothing on the server changes.
 | Security reports | [security@jetgate.io](mailto:security@jetgate.io), confidential, as the [security policy](SECURITY.md) describes |
 | Partnerships and commercial agreements | [partners@jetgate.io](mailto:partners@jetgate.io) |
 | Contributing | [How to take part](CONTRIBUTING.md), and [issues for a first contribution](https://github.com/blackshrub/jetgate/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) |
+
+In development:
+
+- Stable release with binary packages
 
 [`PRODUCT.md`](PRODUCT.md) has the plan and the decisions behind it.
 
