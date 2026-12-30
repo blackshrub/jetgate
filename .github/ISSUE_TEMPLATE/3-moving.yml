@@ -1,0 +1,41 @@
+name: A configuration of another server is read differently
+description: A file of nginx, Angie, OpenResty, Apache, HAProxy or Caddy is refused, or a site answers differently from before.
+labels: [bug]
+body:
+  - type: dropdown
+    id: server
+    attributes:
+      label: Which server is the configuration from?
+      options:
+        - nginx
+        - Nginx Proxy Manager
+        - Angie
+        - OpenResty
+        - Apache
+        - HAProxy
+        - Caddy
+        - Another one
+    validations:
+      required: true
+  - type: textarea
+    id: lines
+    attributes:
+      label: The lines in question
+      description: The lines alone are enough. Remove passwords, tokens and names that nobody should see.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: says
+    attributes:
+      label: What does `jetgate check` say, or how does the answer differ?
+      placeholder: "The old server answers /blog with a redirect to /blog/, jetgate answers with 404."
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: The output of `jetgate -V`
+      render: text
+    validations:
+      required: true

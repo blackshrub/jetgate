@@ -1,0 +1,41 @@
+name: Something does not work
+description: jetgate does something else than the documentation says, or it stops.
+labels: [bug]
+body:
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+      placeholder: The page /shop/ answers with 502 after a reload. Before the reload it answered with 200.
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: The configuration
+      description: The shortest one that shows the fault. Remove passwords, tokens and names that nobody should see.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: version
+    attributes:
+      label: The output of `jetgate -V`
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: runs
+    attributes:
+      label: How does jetgate run?
+      options:
+        - From the package, as a service
+        - In a container
+        - Built from the source
+        - In another way
+  - type: textarea
+    id: log
+    attributes:
+      label: Lines of the log
+      description: "With the package: `journalctl -u jetgate -n 50`. In a container: `docker logs --tail 50 NAME`."
+      render: text

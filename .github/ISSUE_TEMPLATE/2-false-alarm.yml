@@ -1,0 +1,42 @@
+name: The firewall refuses a harmless request
+description: A visitor or an application gets the answer 403, although the request is in order.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        If your site is affected now, write `rules watch` into it. The firewall then permits every request and logs what it would have refused.
+  - type: input
+    id: application
+    attributes:
+      label: Which application is it, and which version?
+      placeholder: WordPress 6.9 with WooCommerce
+    validations:
+      required: true
+  - type: textarea
+    id: did
+    attributes:
+      label: What did the person do when the request was refused?
+      placeholder: They saved a product with a table in its description.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: The lines of the log that begin with "firewall:"
+      description: They can contain what the visitor typed. Remove passwords, cookies and personal data.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: configuration
+    attributes:
+      label: The lines of the site
+      render: text
+  - type: textarea
+    id: version
+    attributes:
+      label: The output of `jetgate -V`
+      render: text
+    validations:
+      required: true

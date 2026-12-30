@@ -1,0 +1,20 @@
+name: An idea
+description: Something that jetgate cannot do yet, or that could be easier.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What do you want to achieve?
+      description: Describe the situation, not only the function. Often there is a shorter way.
+    validations:
+      required: true
+  - type: textarea
+    id: today
+    attributes:
+      label: How do you do it today?
+  - type: textarea
+    id: example
+    attributes:
+      label: How could it look?
+      description: For example the line that you would like to write, or the command.

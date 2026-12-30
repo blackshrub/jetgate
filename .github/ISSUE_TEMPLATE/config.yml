@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A question, or help with a configuration
+    url: https://github.com/blackshrub/jetgate/discussions/categories/q-a
+    about: Ask here if you are not sure whether it is a fault. No question is too small.
+  - name: A vulnerability
+    url: https://github.com/blackshrub/jetgate/security/advisories/new
+    about: Please report it confidentially. Only you and the maintainers can read it.

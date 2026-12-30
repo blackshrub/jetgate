@@ -293,7 +293,8 @@ and nothing on the server changes.
 | Independent audit | Not carried out yet |
 | Compatibility | [What stays the same within version 1](docs/compatibility.md) and which versions receive fixes |
 | Known limits | [What version 1 does not do](docs/limits.md), and what to use instead |
-| Support | [Issue tracker](https://github.com/blackshrub/jetgate/issues) |
+| Questions | [Discussions](https://github.com/blackshrub/jetgate/discussions) |
+| Faults and ideas | [Issue tracker](https://github.com/blackshrub/jetgate/issues/new/choose), with a form for each kind |
 | Technical discussion | [engineering@jetgate.io](mailto:engineering@jetgate.io) |
 | Security reports | [security@jetgate.io](mailto:security@jetgate.io), confidential, as the [security policy](SECURITY.md) describes |
 | Partnerships and commercial agreements | [partners@jetgate.io](mailto:partners@jetgate.io) |

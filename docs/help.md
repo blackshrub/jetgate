@@ -152,6 +152,10 @@ If a new version of the OWASP rules refuses legitimate requests, `jetgate rules 
 
 ## Report a problem
 
-The [issue tracker](https://github.com/blackshrub/jetgate/issues) needs three things: the output of `jetgate -V`, the shortest
+Questions are welcome in the [discussions](https://github.com/blackshrub/jetgate/discussions), also if it is not clear whether there is a
+fault.
+
+The [issue tracker](https://github.com/blackshrub/jetgate/issues/new/choose) has a form for each kind of problem: a fault, a harmless request
+that the firewall refuses, and a configuration of another server that is read differently. It asks for the output of `jetgate -V`, the shortest
 configuration that shows the problem, and the message. Remove names, addresses and passwords that are nobody's business. A vulnerability is
 [reported confidentially](../SECURITY.md) instead.
