@@ -33,8 +33,9 @@ const TURNS: u32 = 4;
 /// How many descriptors epoll names at once. Whoever has waited longest comes first among these, so with thousands of connections all that
 /// have something to say should be there.
 const NAMED: usize = 4096;
-/// With more named at once than this, not all of them can be read before the first ones have their answers: a worker has 512 short buffers.
-const CROWD: usize = 384;
+/// With more named at once than this, not all of them can be read before the first ones have their answers. A worker has 1,024 short
+/// buffers.
+const CROWD: usize = 768;
 /// So many at first. A list that is full gets twice as long, and the rest comes into it at once.
 const NAMED_FIRST: usize = 32;
 /// With so many of them the worker goes on before it looks at the next ones. All at once would hold a buffer for each.

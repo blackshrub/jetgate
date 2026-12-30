@@ -10,9 +10,9 @@ use std::{
 
 /// The most there can be of any kind. They are used in turn, so all of them should fit into the cache of the processor. If more
 /// connections than this have something at once, the kernel keeps it until it is their turn.
-const MOST: usize = 128;
+const MOST: usize = 256;
 /// The numbers that each kind has for its buffers.
-const PLACES: usize = 512;
+const PLACES: usize = 1024;
 /// How many there are of each kind at first.
 const FIRST: usize = 8;
 /// Bytes left free before those that arrive. The new head of an answer is written there.
