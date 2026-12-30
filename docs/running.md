@@ -177,8 +177,19 @@ example.com {
 - **New versions:** `docker compose pull` and `docker compose up --detach` replace the container. The old one has five seconds for the
   remaining responses before the new one starts. [Zero-Loss Upgrades](#zero-loss-upgrades) require an installation on the system itself.
 - **Permissions:** `--privileged` is not necessary. The threads that communicate with clients change to the user `jetgate`, which has the
-  number 10001. If you mount files of a site, this user must be able to read them. If the container is not permitted to use `io_uring`,
-  jetgate uses `epoll`.
+  number 10001. If you mount files of a site, this user must be able to read them. Docker does not permit `io_uring` by default,
+  and jetgate then uses `epoll`, as in all [published measurements](numbers.md).
+- **Speed:** the network of Docker takes part of the speed. The table shows how many fewer requests per second jetgate answered than
+  the same program directly on the system. For a server with heavy traffic, install the [package](install.md) or use `--network host`. jetgate then opens its ports on
+  the host itself, and an application is reached at a port of the host instead of the name of its service.
+
+  | 16 cores, two runs | `--publish` | `--network host` |
+  | --- | --- | --- |
+  | File of 1 KB, firewall on | 7% | 3% |
+  | File of 1 KB, firewall off | 8 to 18% | 6 to 14% |
+  | File of 64 KB, firewall off | 26 to 34% | 12 to 27% |
+
+  The load came from other cores of the same machine, with version 1.0.0 and Docker 29.10.2. The row with the firewall on is from one run.
 - **Your own image:** `COPY --from=ghcr.io/blackshrub/jetgate:1 /usr/bin/jetgate /usr/bin/` adds the program to it. jetgate can be the first
   process there as well.
 
