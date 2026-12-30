@@ -12,7 +12,7 @@ servers in our benchmark, with the firewall off and with it on, and its open sou
 
 [Website](https://jetgate.io) | [Documentation](https://jetgate.io/docs/) | [Test results](docs/numbers.md) | [Getting started](#getting-started)
 
-**Battle-tested under controlled load.** All **1 billion responses** passed verification with the firewall enabled and no client retries.
+**Battle-tested under controlled load.** All **1 billion responses** passed verification in a single two-hour test, with the firewall enabled and no client retries.
 [How we tested](docs/security-testing.md#reliability-under-load) · [Run log](bench/results/reliability.txt) · [Project status](#project-status)
 
 ## Fourteen technologies, ten of them active from the first start

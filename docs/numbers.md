@@ -250,6 +250,14 @@ server is in [`bench/servers.py`](../bench/servers.py).
   the official images, or were built by `bench/sources.sh` and `bench/firewalls.sh`, where the options of each build can be read.
 - **Kernel interface.** jetgate ran over epoll in all tests (`JETGATE_WITHOUT_IO_URING=1`), as it does in containers, where io_uring is
   usually blocked. Without this setting it uses io_uring wherever the system permits it.
+- **Servers that wait.** Three servers leave much of their processor time unused in some tests, because their requests wait for something else.
+  - HAProxy sends 64 KB from its cache with pauses of up to 200 ms, because the response and its header do not fit into one buffer of our
+    configuration (`tune.bufsize 65536`). In a trial with 128 KB the pauses were gone. Its results in this test are therefore too low, and we
+    are measuring the cache tests of all servers again.
+  - Zentinel is fastest on 4 cores with the firewall off and uses 11% of 32 cores. It runs with one thread for each core, as in the example of
+    its makers. After each response, all threads update the state of the application behind one shared lock.
+  - H2O uses 32% to 51% of its cores over HTTP/3 with 32 connections for each core. Half of its responses take 25 ms or longer. Five other
+    settings of its QUIC options did not change that in a trial.
 - **Requests.** Where every request is different, each one has an address, a cookie, a browser and a referrer that did not occur before.
   Elsewhere the same request is repeated, which favours servers that store something about it, as jetgate does. All requests are GET requests
   without a body. The size of every response is verified. HTTP/1.1 and HTTPS come from [wrk](https://github.com/wg/wrk), the steady load from
