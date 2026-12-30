@@ -248,6 +248,8 @@ server is in [`bench/servers.py`](../bench/servers.py).
 - **The tested program.** jetgate was built with [`bench/learn.py`](../bench/learn.py), which builds it twice and lets the compiler learn from
   a run of the server in between (profile-guided optimization). A plain `cargo build --release` gives a slower program. The other servers are
   the official images, or were built by `bench/sources.sh` and `bench/firewalls.sh`, where the options of each build can be read.
+- **Kernel interface.** jetgate ran over epoll in all tests (`JETGATE_WITHOUT_IO_URING=1`), as it does in containers, where io_uring is
+  usually blocked. Without this setting it uses io_uring wherever the system permits it.
 - **Requests.** Where every request is different, each one has an address, a cookie, a browser and a referrer that did not occur before.
   Elsewhere the same request is repeated, which favours servers that store something about it, as jetgate does. All requests are GET requests
   without a body. The size of every response is verified. HTTP/1.1 and HTTPS come from [wrk](https://github.com/wg/wrk), the steady load from

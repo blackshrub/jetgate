@@ -5,7 +5,8 @@
 #   packaging/release.sh publish    then puts it online and tries it again from there
 # Needs what packaging/build.sh needs, and Docker, gpg, zstd and trivy. For publishing also gh and rsync.
 #   KEYS     the folder of packaging/key.sh
-#   LEARNED  the folder that bench/learn.py left, for the fastest programs. packaging/build.sh says what that needs.
+# The programs are the fastest ones: the compiler learns from a run of this version (bench/learn.py), as for the published benchmark.
+#   LEARNED  the folder that bench/learn.py left, if it has run already. packaging/build.sh says what that needs.
 #   PROFILE  only counts.profdata of it, if the programs are to use the C library of the system
 #   OUT      the folder for the results
 #   WEB      the folder behind https://jetgate.io/packages/. The versions in it stay.
@@ -35,6 +36,12 @@ if [ "${1:-}" = publish ]; then
   ! gh release view "v$version" --repo blackshrub/jetgate >/dev/null 2>&1 || stop "The release v$version is there already."
 fi
 find "$OUT/files" -type f -delete 2>/dev/null || true
+
+if [ -z "${LEARNED:-}${PROFILE:-}" ]; then
+  say "A run of the server, from which the compiler learns"
+  export LEARNED="$root/target/learned"
+  CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTFLAGS=-Ctarget-feature=+crt-static python3 bench/learn.py "$LEARNED"
+fi
 
 say "The programs of $version, all four at the same time"
 together "packaging/build.sh programs x86_64-gnu" "packaging/build.sh programs aarch64-gnu" \
