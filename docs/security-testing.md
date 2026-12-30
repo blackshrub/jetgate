@@ -94,6 +94,7 @@ Read the [custom rule limits](firewall.md#custom-rule-limits) before moving an e
 | A conditional response requires a login | HTTP/1.1, HTTP/2 and HTTP/3 returned 401 without credentials and 204 with valid credentials. |
 | One request per hour with no burst | The first authenticated request counted toward the limit. The second returned 429 with either the client address or the account as the key. |
 | A restricted path has a custom error page | The page kept status 403. An explicit `as page` used the page's own status. |
+| HTTP/2 conformance, [h2spec](https://github.com/summerwind/h2spec) 2.6.0 in strict mode over TLS | All 147 checks passed on 30 December 2026. To repeat it: `h2spec --strict -t -k -h HOST -p 443` |
 | 128 application responses over HTTP/1.1 | Status, order, length and content matched for 64 responses each under default settings and with io_uring disabled. |
 | 800 ordinary and 800 malformed clients in the protocol test | Ordinary clients received the expected replies. The server reported no internal faults. This test ran with firewall rules off. |
 | A primary application closed after receiving a POST | The client received 502. The backup received the next status request and no copy of the order. |

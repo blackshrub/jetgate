@@ -260,7 +260,7 @@ and nothing on the server changes.
 | | |
 | --- | --- |
 | Version | Available from source. Version 1.0.0 is in preparation. |
-| Internal tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,000 tests of its own |
+| Internal tests | The official suites of the OWASP Core Rule Set and of ModSecurity, all 147 HTTP/2 checks of [h2spec](https://github.com/summerwind/h2spec), and more than 1,500 tests of its own |
 | Security testing | [What is tested, how, and with which result](docs/security-testing.md) |
 | Independent audit | Not carried out yet |
 | Compatibility | [What stays the same within version 1](docs/compatibility.md) and which versions receive fixes |
