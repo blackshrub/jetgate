@@ -1,0 +1,90 @@
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Angie                                          79,508       0.13 ms       35.5 us      62.7 MB  not the limit, used 35% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Angie                                         230,115    1260.00 ms       29.2 us      63.2 MB  not the limit, used 84% of its cores
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+nginx                                          79,508       0.14 ms       35.2 us      67.3 MB  not the limit, used 35% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+nginx                                         234,683     640.51 ms       29.2 us      67.5 MB  not the limit, used 86% of its cores
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+OpenResty                                      79,506       0.13 ms       36.5 us      69.8 MB  not the limit, used 36% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+OpenResty                                     238,499       0.25 ms       29.6 us      70.1 MB  not the limit, used 88% of its cores
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+H2O                                            79,495       0.20 ms       42.6 us       8.0 MB  not the limit, used 42% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+H2O                                           232,600     923.14 ms       32.8 us       9.8 MB
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+HAProxy                                        79,503       0.19 ms       49.4 us      32.5 MB  not the limit, used 49% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+HAProxy                                       183,919    1700.00 ms       43.1 us      33.7 MB
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Envoy                                          71,054    1330.00 ms      109.9 us      70.2 MB
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Envoy                                          75,392    4980.00 ms      105.5 us      70.7 MB
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Pingora                                        79,494       0.25 ms       86.9 us      28.7 MB  not the limit, used 86% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Pingora                                       103,400    3920.00 ms       74.9 us      40.0 MB
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Zentinel                                       25,943    4650.00 ms      136.0 us      51.6 MB  not the limit, used 44% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Zentinel                                       26,035    6150.00 ms      135.9 us      65.3 MB  not the limit, used 44% of its cores
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Caddy                                          50,152    2590.00 ms      155.3 us      88.4 MB
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Caddy                                          50,650    5440.00 ms      154.6 us      87.3 MB
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Traefik                                        79,493       6.84 ms       91.1 us     153.2 MB  not the limit, used 90% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Traefik                                        96,716    4110.00 ms       81.9 us     156.5 MB
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Apache                                         79,491       0.36 ms       86.6 us      49.3 MB  not the limit, used 86% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Apache                                        117,076    4760.00 ms       67.8 us      59.3 MB
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+lighttpd                                       79,489       0.67 ms       71.3 us       5.1 MB  not the limit, used 71% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+lighttpd                                      134,843    3670.00 ms       58.5 us       5.3 MB
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                                  79,497       0.14 ms       39.4 us      15.1 MB  not the limit, used 39% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+OpenLiteSpeed                                 231,958    1170.00 ms       32.5 us      15.8 MB  not the limit, used 94% of its cores
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Varnish                                        48,241    2780.00 ms      152.7 us     202.4 MB  not the limit, used 92% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+Varnish                                        49,811    5470.00 ms      148.6 us     230.5 MB  not the limit, used 93% of its cores
+
+steady, 10,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+jetgate                                        79,506       0.10 ms       31.5 us       3.4 MB  not the limit, used 31% of its cores
+
+steady, 30,000 requests/s for each core    requests/s    99% within   CPU/request       memory
+jetgate                                       238,464       0.21 ms       24.6 us       3.5 MB  not the limit, used 73% of its cores

@@ -65,9 +65,8 @@ others keep 1% to 14%.
 </p>
 
 <!-- every -->
-jetgate leads in **788 of 793** comparisons, on 2 to 32 processor cores and with 1 to 10,240 connections, and 5 are level.
-The tests with the firewall off are not complete yet. Still being measured: 1 to 10,240 connections, the steady load. The results
-follow here.
+jetgate leads in **827 of 833** comparisons, on 2 to 32 processor cores and with 1 to 10,240 connections, and 6 are level.
+The tests with the firewall off are not complete yet. Still being measured: 1 to 10,240 connections. The results follow here.
 <!-- end -->
 
 The same map for [99% of the responses](docs/pictures/every-p99.svg), [99.9%](docs/pictures/every-p999.svg),

@@ -6,13 +6,12 @@ one of the servers, or a server that is missing here, please open an [issue](htt
 and the result published here.
 
 <!-- places -->
-jetgate leads in **788 of 793** comparisons, 5 are level and another server leads in 0. With the firewall on it leads
+jetgate leads in **827 of 833** comparisons, 6 are level and another server leads in 0. With the firewall on it leads
 in **334 of 334**. A comparison is one load on 2, 4, 8, 16 or 32 cores in one measure, against the best of all other servers
 in that load. Every value is one sample, and a difference below 3% counts as level.
 With the firewall off, the values of the reverse proxy are the median of 3 passes, and two servers whose passes overlap count as level.
 
-The tests with the firewall off are not complete yet. Still being measured: 1 to 10,240 connections, the steady load. The results
-follow here.
+The tests with the firewall off are not complete yet. Still being measured: 1 to 10,240 connections. The results follow here.
 <!-- end -->
 
 - Columns without a unit are requests per second: higher is better.
