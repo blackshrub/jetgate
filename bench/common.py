@@ -103,9 +103,10 @@ def isolate():
     # A port stays taken for a minute after its connection. With a new connection for each request wrk would soon have none left and wait
     # for the ports, not for the server, and the servers that come later would have fewer than the first one.
     Path("/proc/sys/net/ipv4/tcp_max_tw_buckets").write_text("1000")
+    # A connection must not take the port of a server or of the application, which could not start for a minute then.
+    Path("/proc/sys/net/ipv4/ip_local_reserved_ports").write_text("38080-38180,39080-39180")
     if CORES > 2:
-        # lighttpd opens a new connection to the application for each request. The ports of the servers stay reserved.
-        Path("/proc/sys/net/ipv4/ip_local_reserved_ports").write_text("38080-38180,39080-39180")
+        # lighttpd opens a new connection to the application for each request.
         Path("/proc/sys/net/ipv4/ip_local_port_range").write_text("10000 65535")
     # Inside the images only the usual folder for temporary files exists.
     os.environ.pop("TMPDIR", None)
@@ -464,6 +465,9 @@ def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, chec
     """
     threads, connections = split(len(cores), connections)
     OPENED.update(threads=threads, connections=connections)
+    # A sample keeps nothing of the warm-up of the one before.
+    for one in ("warm_s", "warm_requests"):
+        OPENED.pop(one, None)
     first = [f"--warmup={opening}s"] if opening else []
     command = ["taskset", "-c", ",".join(cores), program, f"-t{threads}", f"-c{connections}", f"-d{seconds}s", "--timeout", "20s", "--latency", *first, *more]
     run = subprocess.run([*command, f"{scheme}://127.0.0.1:{port}{path}"], capture_output=True, text=True)

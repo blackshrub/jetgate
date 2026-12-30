@@ -9,7 +9,9 @@ tables, one file for each number of cores, and the raw samples go to bench/resul
 import json
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 from collections import defaultdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -29,10 +31,16 @@ SCENES = (
 )
 
 
+def day_of(root):
+    """The day of the last sample. A checkout gives the files a new time, so main() writes the day beside the samples that it publishes."""
+    kept = root / "day.txt"
+    return datetime.fromisoformat(kept.read_text().strip()) if kept.exists() else datetime.fromtimestamp(max(path.stat().st_mtime for path in root.glob("*/*.jsonl")), UTC)
+
+
 def the_machine(root):
     """The processor, how many cores it has, the kernel and the day of the last sample, as field.sh has kept them."""
     facts = dict(re.findall(r"^(Model name|Core\(s\) per socket|Socket\(s\)): +(.+)$", (root / "lscpu.txt").read_text(), re.M))
-    day = datetime.fromtimestamp(max(path.stat().st_mtime for path in root.glob("*/*.jsonl")), UTC)
+    day = day_of(root)
     return {"processor": re.sub(r"\(R\)|\(TM\)| CPU| @.*", "", facts["Model name"]).strip(), "cores": int(facts["Core(s) per socket"]) * int(facts["Socket(s)"]),
             "kernel": (root / "kernel.txt").read_text().split()[2].split("-")[0], "day": f"{day.day} {day:%B %Y}"}
 
@@ -130,7 +138,7 @@ def front(page, servers, everything, behind):
     ]
     ahead, level, _ = tally(everything)
     total, sizes = sum(tally(everything)), everything["sizes"]
-    losses = f"\n\n<details>\n<summary>The {len(behind)} comparisons in which another server leads</summary>\n\n" + table([":Load", ":Measured", "jetgate", "Best", "Behind by", ":Server"], behind) + "\n\n</details>"
+    losses = f"\n\n<details>\n<summary>The {len(behind)} comparisons in which another server leads</summary>\n\n" + table([":Load", ":Measured", "jetgate", "Best", "Difference", ":Server"], behind) + "\n\n</details>"
     filled(page, {
         "speed": table([":On two processor cores", "jetgate", "Second best"], rows)
         + f"\n\nMost benchmarks leave security out. This one measures each server with the firewall off and on: jetgate keeps {100 * own['with']['left']:.0f}% of its throughput, the"
@@ -139,7 +147,7 @@ def front(page, servers, everything, behind):
     })
     words = page.read_text()
     heard = {
-        "hero": (r"[\d,]+ requests per second on two processor cores with the firewall off, the highest rate of 15 web servers\. \d+ times", f"{own['without']['rate']:,} requests per second on two processor cores with the firewall off, the highest rate of 15 web servers. {times} times"),
+        "hero": (r"[\d,]+ requests per second on two processor cores with the firewall on, \d+ times the second fastest server\. [\d,]+ with", f"{own['with']['rate']:,} requests per second on two processor cores with the firewall on, {times} times the second fastest server. {own['without']['rate']:,} with"),
         "speed": (r"in both: .*? with the firewall\.", f"in both: {own['without']['rate']:,} and {own['with']['rate']:,}. The second fastest are {bare['name']} with {bare['without']['rate']:,} without and {second['name']} with {second['with']['rate']:,} with the firewall."),
         "the table of technologies": (r"at \d+ times the throughput", f"at {times} times the throughput"),
     }
@@ -148,6 +156,31 @@ def front(page, servers, everything, behind):
         if found != 1:
             sys.exit(f"{page.name} needs one place with the numbers of {name}")
     page.write_text(words)
+    # The page of the firewall names the same lead.
+    page = HERE.parent / "docs/firewall.md"
+    words, found = re.subn(r"\[\d+ times the throughput\]", f"[{times} times the throughput]", page.read_text())
+    if found != 1:
+        sys.exit("docs/firewall.md needs one place with the lead over the second fastest server")
+    page.write_text(words)
+
+
+def check():
+    """Writes everything once more, in a copy, from the samples that are published. Ends with an error when a file differs."""
+    tree = HERE.parent
+    written = ["README.md", "docs", "bench/results/field", "site/src/numbers.json"]
+    with tempfile.TemporaryDirectory() as folder:
+        copy = Path(folder)
+        for name in ("README.md", "docs", "bench", "site/src/numbers.json"):
+            (copy / name).parent.mkdir(parents=True, exist_ok=True)
+            (shutil.copytree if (tree / name).is_dir() else shutil.copy2)(tree / name, copy / name)
+        run = subprocess.run([sys.executable, "-B", copy / "bench/publish.py", KEPT], capture_output=True, text=True)
+        if run.returncode:
+            sys.exit(run.stdout + run.stderr)
+        for path in (one for name in written for one in ([copy / name] if (copy / name).is_file() else sorted((copy / name).rglob("*")))):
+            own = tree / path.relative_to(copy)
+            if path.is_file() and (not own.is_file() or own.read_bytes() != path.read_bytes()):
+                sys.exit(f"{own} differs from the raw results. Run bench/publish.py bench/results/field.")
+    print(f"README.md, docs and the pictures agree with the samples in {KEPT.relative_to(tree)}.")
 
 
 def main():
@@ -171,7 +204,7 @@ def main():
         "places": f"jetgate leads in **{ahead} of {ahead + level + behind}** comparisons, {level} are level and another server leads in {behind}. With the firewall on it leads\n"
                   f"in **{guarded_ahead} of {guarded_ahead + guarded_level + guarded_behind}**. A comparison is one load on {', '.join(map(str, sizes[:-1]))} or {sizes[-1]} cores in one measure, against the best of all other servers\n"
                   f"in that load. {'Every value is one sample, and a difference below 3% counts as level' if passes == 1 else f'Every value is the median of {passes} passes, and two servers whose passes overlap count as level'}.",
-        "behind": table(["", ":Measured", "jetgate", "Best", "Behind by", ":Server"], lost(everything)) if behind else "None.",
+        "behind": table(["", ":Measured", "jetgate", "Best", "Difference", ":Server"], lost(everything)) if behind else "None.",
         "machine": f"- **Machine.** {machine['processor']} with {machine['cores']} cores at {clock / 1000:.1f} GHz, Linux {machine['kernel']}, rented for these tests, with nothing else running. The last\n"
                    f"  sample is of {machine['day']}.",
     }
@@ -181,6 +214,10 @@ def main():
     if KEPT.exists():
         shutil.rmtree(KEPT)
     shutil.copytree(root, KEPT, ignore=shutil.ignore_patterns("*.err", "not-the-limit.txt"))
+    (KEPT / "day.txt").write_text(f"{day_of(root):%Y-%m-%d}\n")
+    # The runs before the field had two workloads on two cores, in files of their own.
+    for old in (HERE / "results").glob("with*-*.txt"):
+        old.unlink()
     for w, end in ((pictures.WIDE, ""), (pictures.PHONE, "-phone")):
         for measure, *_ in MEASURES:
             (HERE.parent / f"docs/pictures/every-{measure}{end}.svg").write_text(pictures.every(w, everything, measure))

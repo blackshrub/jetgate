@@ -423,6 +423,11 @@ fn files_have_no_names_and_are_gone_with_their_visitors() {
     // The disk can cross its reserve while the application is sending. Check the outcome of this request instead of
     // sampling free space before the first write. The warning may only reach the log once the visitor reads again.
     notes.wait_until_stuck("/chunks");
+    // A slow disk holds up the application as well, but not for long.
+    let start = std::time::Instant::now();
+    while !notes.has("/chunks is done") && start.elapsed() < Duration::from_secs(10) {
+        thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 1, "only the file that was there");
     let files = open();
     assert!(files.iter().all(|size| *size > 0), "an empty file is still open on the full disk");

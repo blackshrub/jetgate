@@ -253,6 +253,9 @@ def field_round(path, cores, field, clock, topology, reserved):
             if ((field in ("http2", "http3")) != ("streams" in row)
                     or not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in metrics)):
                 raise ValueError(f"invalid measurement for {key}")
+            # Only thousands of connections are opened before the count starts, see connections.py.
+            if ("warm_s" in row) != ("warm_requests" in row) or ("warm_s" in row) != (field.endswith("curve") and int(case.split()[0]) >= 1024):
+                raise ValueError(f"a warm-up that does not belong to {key}")
             # A warm-up costs processor time too, and its requests count for that alone.
             spent, took = row["cpu_after_s"] - row["cpu_before_s"], row["requests"] / row["requests_s"] + row.get("warm_s", 0)
             cost = spent * 1e6 / (row["requests"] + row.get("warm_requests", 0))
@@ -430,6 +433,11 @@ def main():
         print(field_results(args.field))
         return
     check = args.check
+    if check and (HERE / "results/field").is_dir():
+        import publish
+
+        publish.check()
+        return
     (without, memory), (guarded, more_memory) = read("without", check), read("with", check)
     raw = any((HERE / "results").glob("with*-*.jsonl"))
     # The banner assumes a unique leader. Include even the servers that have no bar in the paired chart.

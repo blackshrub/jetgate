@@ -178,5 +178,5 @@ def lost(all_of_it):
         if how == "behind":
             servers, at = load["cells"][cores]["servers"], [one[0] for one in MEASURES].index(measure)
             words = next(one[2] for one in MEASURES if one[0] == measure)
-            found.append((times, [f"{group['title']}, {load['title']}, {cores} cores", words, *(shown(middle(servers[name][at], measure), measure) for name in (OURS, best)), f"{100 * (1 - times):.1f}%", best]))
+            found.append((times, [f"{group['title']}, {load['title']}, {cores} cores", words, *(shown(middle(servers[name][at], measure), measure) for name in (OURS, best)), f"{OURS if measure == 'rate' else best} {100 * (1 - times):.1f}% {'fewer' if measure == 'rate' else 'less'}", best]))
     return [row for _, row in sorted(found, key=lambda pair: pair[0])]
