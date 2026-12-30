@@ -37,6 +37,54 @@ pub fn settle_names() {
     }
 }
 
+/// What a server that starts as root needs of that: ports below 1024, its workers with another user, and files that belong to somebody else.
+/// The memory for io_uring counts against a small limit without the last one.
+const NEEDED: [u32; 8] = [
+    0,  // CHOWN
+    1,  // DAC_OVERRIDE
+    2,  // DAC_READ_SEARCH
+    3,  // FOWNER
+    6,  // SETGID
+    7,  // SETUID
+    10, // NET_BIND_SERVICE
+    14, // IPC_LOCK
+];
+
+/// Gives up for good what root may do and a web server never does: load modules, look into other programs, mount, change the network or the
+/// clock. Neither this process nor one that it starts gets it back. To be called before there are other threads, which each have rights of
+/// their own.
+pub fn give_up_the_rest() {
+    /// As the kernel wants it, in version 3 with room for 64 of them.
+    #[repr(C)]
+    struct Head(u32, libc::c_int);
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Half {
+        effective: u32,
+        permitted: u32,
+        inheritable: u32,
+    }
+    // SAFETY: this call only reads.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let needed = NEEDED.iter().fold(0, |all, one| all | 1 << one);
+    let (mut head, mut halves) = (Head(0x2008_0522, 0), [Half::default(); 2]);
+    // SAFETY: the calls get numbers, and what the kernel reads and writes is ours and as long as version 3 says. If one fails, for example
+    // because a container has left little to give up, everything stays as it was.
+    unsafe {
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        for one in (0..64).filter(|one| !NEEDED.contains(one)) {
+            libc::prctl(libc::PR_CAPBSET_DROP, one, 0, 0, 0);
+        }
+        if libc::syscall(libc::SYS_capget, &raw mut head, halves.as_mut_ptr()) == 0 {
+            let permitted = halves[0].permitted & needed;
+            halves = [Half { effective: permitted, permitted, inheritable: 0 }, Half::default()];
+            libc::syscall(libc::SYS_capset, &raw const head, halves.as_ptr());
+        }
+    }
+}
+
 fn checked(result: libc::c_long) -> io::Result<()> {
     if result < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
 }
@@ -145,9 +193,9 @@ impl Rights {
         found.iter().map(say).collect()
     }
 
-    /// This file or folder belongs to that user from now on.
+    /// This file or folder belongs to that user from now on. If somebody has put a link there meanwhile, only the link does.
     pub fn give(&self, path: &Path) -> io::Result<()> {
-        std::os::unix::fs::chown(path, Some(self.user), self.groups.first().copied())
+        std::os::unix::fs::lchown(path, Some(self.user), self.groups.first().copied())
     }
 
     /// Makes this thread that user, with all that it asks the kernel for from now on. The others stay who they are, so this goes past the

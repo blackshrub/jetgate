@@ -182,6 +182,8 @@ pub struct Connection<V> {
     unsent: Vec<u8>,
     /// Requests that were given up, less those that were answered.
     cancelled: u32,
+    /// Whose it was when it began.
+    pub block: IpAddr,
     /// The one after the last request that came.
     next: u64,
     leaving: Leaving,
@@ -195,7 +197,7 @@ pub struct Connection<V> {
 }
 
 impl<V> Connection<V> {
-    pub fn new(quic: quinn_proto::Connection, number: u32, serial: u32, limits: &Limits) -> Self {
+    pub fn new(quic: quinn_proto::Connection, block: IpAddr, number: u32, serial: u32, limits: &Limits) -> Self {
         Self {
             quic,
             visitor: None,
@@ -212,6 +214,7 @@ impl<V> Connection<V> {
             control: None,
             unsent: Vec::new(),
             cancelled: 0,
+            block,
             next: 0,
             leaving: Leaving::No,
             heads: None,
@@ -369,6 +372,7 @@ impl<V> Connection<V> {
             Err(Fault::Stream(Code::ExcessiveLoad)) => _ = self.answer(id, Some(431), std::iter::empty(), true),
             Err(Fault::Stream(code)) => {
                 self.abort(id, code);
+                return self.count_cancelled(limits);
             }
             Err(Fault::Connection(code)) => return Err(code),
         }
@@ -382,10 +386,16 @@ impl<V> Connection<V> {
 
     /// The client gave up a request. One that does little else only wants to make work.
     fn cancel(&mut self, id: StreamId, limits: &Limits, handler: &mut impl Handler<Visitor = V>) -> Result<(), Code> {
-        self.cancelled += u32::from(self.requests.contains_key(&id));
+        let is_open = self.requests.contains_key(&id);
         if self.abort(id, Code::RequestCancelled) {
             handler.reset(self.stream(id));
         }
+        if is_open { self.count_cancelled(limits) } else { Ok(()) }
+    }
+
+    /// The same whether the client gives up a request or has the server give it up.
+    pub fn count_cancelled(&mut self, limits: &Limits) -> Result<(), Code> {
+        self.cancelled += 1;
         if self.cancelled > 2 * limits.streams { Err(Code::ExcessiveLoad) } else { Ok(()) }
     }
 

@@ -132,8 +132,7 @@ pub async fn hold_body(client: &mut Client<'_>, plan: &mut Plan<'_>, mut hold: H
     let mut size = plan.has_come();
     let mut is_whole = length == Some(size);
     while !is_whole && size <= hold.most {
-        here().limit(settings.times.body);
-        let part = match client.body().await {
+        let part = match plan.crawl.next(client, settings.times.body).await {
             Ok(part) => part,
             Err(e) => return fault_of_client(e).map(Err),
         };
@@ -272,6 +271,7 @@ pub async fn send_body(client: &mut Client<'_>, plan: &mut Plan<'_>, link: &Sock
     }
     loop {
         here().limit(times.body);
+        let from = here().now();
         let part = match first_of(pin!(link.receive()), pin!(client.body())).await {
             // Nobody waits for the application as long as the body is not here.
             Either::First(Err(e)) if e.kind() == ErrorKind::TimedOut => return Ok(Err(Fault::of_client(408))),
@@ -279,6 +279,10 @@ pub async fn send_body(client: &mut Client<'_>, plan: &mut Plan<'_>, link: &Sock
             Either::Second(Ok(part)) => part,
             Either::Second(Err(e)) => return Ok(Err(Fault::of_client(fault_of_client(e)?))),
         };
+        // A site that holds nothing may have a body that is never meant to end.
+        if settings.hold_requests != Some(0) && plan.crawl.note(from, part.len(), times.body).is_err() {
+            return Ok(Err(Fault::of_client(408)));
+        }
         plan.known.body += part.len() as u64;
         // A slow visitor says nothing about how fast the application is.
         plan.known.reply.restart();

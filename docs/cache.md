@@ -30,7 +30,7 @@ The `cache` line enables the following functions:
   application server sends the whole video once, and each client receives the requested part. Requests for content that must not be shared
   are forwarded exactly as the client sent them.
 - **Protection against cache poisoning:** headers that cause an application to return a page other than the one in the address, such as
-  `X-Original-URL`, `X-Rewrite-Url` or `Forwarded`, are not forwarded if the response is intended for all clients. The OWASP rules evaluate
+  `X-Original-URL`, `X-Forwarded-Prefix` or `Forwarded`, are not forwarded if the response is intended for all clients. The OWASP rules evaluate
   a request before the cache is consulted, and a response before it is stored.
 
 ## Time to live

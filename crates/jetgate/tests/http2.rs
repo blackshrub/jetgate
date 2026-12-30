@@ -9,7 +9,7 @@ use common::{
 use protocols::http2::hpack::{Decoder, Encoder};
 use std::{
     collections::HashMap,
-    io::{BufReader, Read, Write},
+    io::{BufReader, ErrorKind, Read, Write},
     net::TcpStream,
     thread,
     time::{Duration, Instant},
@@ -316,6 +316,41 @@ fn a_slow_visitor_learns_that_the_answer_is_over() {
     client.stream.get_ref().set_read_timeout(Some(PATIENCE)).unwrap();
     assert!(client.answer(large).body == body(LARGE));
     assert_eq!(client.answer(small).body, b"hello");
+}
+
+/// Each request adds to what waits for it, so it could fill the memory with answers that it never takes.
+#[test]
+fn a_client_that_never_reads_is_not_listened_to_for_ever() {
+    let long = "a".repeat(5000);
+    let lines = format!("listen 127.0.0.1:0\nrules off\ntimeout send 1s\nheader X-Long {long}\nrespond 200");
+    let server = Server::with(&format!("example.org {{\n{lines}\n}}"), &[]);
+    let mut client = Client::new(&server);
+    hold_little(client.stream.get_ref(), libc::SO_RCVBUF);
+    client.stream.get_ref().set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut block = Vec::new();
+    client.encoder.start(&mut block);
+    for (name, value) in [(":method", "HEAD"), (":scheme", "http"), (":authority", "example.org"), (":path", "/")] {
+        client.encoder.field(name.as_bytes(), value.as_bytes(), &mut block);
+    }
+    let mut ask = |number: u32| {
+        let mut frame = vec![0, 0, block.len() as u8, HEADERS, 5];
+        frame.extend_from_slice(&(2 * number + 1).to_be_bytes());
+        frame.extend_from_slice(&block);
+        client.stream.get_mut().write_all(&frame).err()
+    };
+    let end = (0..30_000).find_map(&mut ask);
+    // What it has sent last waits in the kernel, so the end comes to light later.
+    let later = || {
+        (30_000..30_200).find_map(|number| {
+            thread::sleep(Duration::from_millis(50));
+            ask(number)
+        })
+    };
+    let end = end.or_else(later).expect("the server went on");
+    assert!(matches!(end.kind(), ErrorKind::BrokenPipe | ErrorKind::ConnectionReset), "{end}");
+    let mut other = Client::new(&server);
+    let asked = other.get("/");
+    assert_eq!(other.answer(asked).status(), "200");
 }
 
 #[test]

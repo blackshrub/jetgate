@@ -119,7 +119,7 @@ fn folder(known: &Known, root: &Text, out: &mut Vec<u8>) {
 pub fn request(plan: &Plan<'_>, app: &App, fcgi: &Fcgi, whole: bool) -> Result<Bytes, u16> {
     let known = &plan.known;
     let ready = known.setup.ready(known.area);
-    let replaced = if plan.asks_page { &ready.replaced_for_all } else { &ready.replaced };
+    let replaced = known.replaced(plan.asks_page);
     let length = match plan.body {
         _ if known.gets => None,
         http::Body::NONE if known.is_safe() => None,

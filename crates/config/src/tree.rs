@@ -1,5 +1,6 @@
 //! The form of a configuration before anybody knows what it means: lines of words, and blocks of lines. Files of other servers are
 //! turned into the same form, so there is one place where a line gets its meaning.
+use crate::secret;
 use std::{
     collections::HashMap,
     fmt::{self, Write},
@@ -135,15 +136,25 @@ impl Sources {
         format!("{}:{}", self.path(at.file).display(), at.line)
     }
 
-    /// What to do about a problem, and how the line looks then.
+    fn line(&self, at: At) -> &str {
+        self.text(at.file).lines().nth((at.line as usize).wrapping_sub(1)).unwrap_or("")
+    }
+
+    /// A text about the line at this place, without the passwords and keys that stand there.
+    pub fn hide(&self, at: At, text: &str) -> String {
+        secret::hide_in(text, self.line(at))
+    }
+
+    /// What to do about a problem, and how the line looks then. Secrets are hidden in both.
     pub fn advice(&self, problem: &Problem) -> (String, String) {
         let at = problem.at;
-        let line = self.text(at.file).lines().nth((at.line as usize).wrapping_sub(1)).unwrap_or("");
+        let (line, start, end) = secret::mark(self.line(at), at.column as usize, (at.column + at.length) as usize);
+        let hide = |text: &str| self.hide(at, text);
         match &problem.fix {
             Fix::Nothing => <_>::default(),
-            Fix::Do(text) => (text.clone(), String::new()),
-            Fix::Add(place, text) => (format!("Add this {place}:"), text.clone()),
-            Fix::Line(text) => ("Write this instead:".to_owned(), text.trim().to_owned()),
+            Fix::Do(text) => (hide(text), String::new()),
+            Fix::Add(place, text) => (format!("Add this {place}:"), hide(text)),
+            Fix::Line(text) => ("Write this instead:".to_owned(), hide(text.trim())),
             Fix::Skip => {
                 // Behind a "{" the remark would count for the first line of the block.
                 let whole =
@@ -151,12 +162,12 @@ impl Sources {
                 ("If you can do without it, write this instead. nginx can still read it:".to_owned(), whole)
             }
             Fix::Here(text) => {
-                let start = at.column as usize;
-                let (Some(before), Some(after)) = (line.get(..start), line.get(start + at.length as usize..)) else {
-                    return ("Write this instead:".to_owned(), text.clone());
+                let text = hide(text);
+                let (Some(before), Some(after)) = (line.get(..start), line.get(end..)) else {
+                    return ("Write this instead:".to_owned(), text);
                 };
                 if line.len() > 160 {
-                    return ("Write this instead of the marked text:".to_owned(), text.clone());
+                    return ("Write this instead of the marked text:".to_owned(), text);
                 }
                 // The space before a word goes with it.
                 let before = if text.is_empty() { before.trim_end() } else { before };
@@ -165,7 +176,7 @@ impl Sources {
         }
     }
 
-    /// Shows a problem with the line it lies in, points at the word, and says what to do.
+    /// Shows a problem with the line it lies in, points at the word, and says what to do. Secrets in the line are hidden.
     pub fn show(&self, problem: &Problem) -> impl fmt::Display + use<> {
         let at = problem.at;
         let mut out = String::new();
@@ -175,13 +186,14 @@ impl Sources {
         if self.0.is_empty() || at.line == 0 {
             out.push_str(&problem.text);
         } else {
-            let _ = write!(out, "{}:{}: {}", self.place(at), at.column + 1, problem.text);
+            let _ = write!(out, "{}:{}: {}", self.place(at), at.column + 1, self.hide(at, &problem.text));
             if let Some(line) = self.text(at.file).lines().nth(at.line as usize - 1) {
                 let start = (at.column as usize).min(line.len());
                 let end = (start + at.length.max(1) as usize).min(line.len().max(start + 1));
+                let (line, start, end) = secret::mark(line, start, end);
                 // A long line is shown around the word.
-                let from = floor(line, if start > 100 { start - 40 } else { 0 });
-                let to = floor(line, (from + 160).min(line.len()));
+                let from = floor(&line, if start > 100 { start - 40 } else { 0 });
+                let to = floor(&line, (from + 160).min(line.len()));
                 let shown = line[from..to].replace('\t', " ");
                 let before = line.get(from..start).map_or(0, |text| text.chars().count());
                 let marks = line.get(start..end.min(to)).map_or(1, |text| text.chars().count().max(1));

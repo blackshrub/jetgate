@@ -108,6 +108,8 @@ pub struct Plan<'s> {
     more: Pieces,
     filed: Option<Box<Filed>>,
     weight: Weight,
+    /// How fast the body comes.
+    crawl: Crawl,
     /// Some of the body has left, so nobody else can have it.
     is_spent: bool,
     /// All of the request has left.
@@ -188,6 +190,7 @@ impl<'s> Plan<'s> {
             filed: None,
             weight: Weight::default(),
             is_spent: false,
+            crawl: Crawl::default(),
             is_sent: false,
             is_told: false,
             hint: None,
@@ -518,7 +521,7 @@ fn say_found(known: &Known, is_refused: bool, what: &[u8]) {
 /// Writes a request as the application gets it, up to the lines about its body.
 fn request_for(known: &Known, r: &http::Request, app: &App, asks_page: bool) -> Text {
     let ready = known.setup.ready(known.area);
-    let replaced = if asks_page { &ready.replaced_for_all } else { &ready.replaced };
+    let replaced = known.replaced(asks_page);
     let mut out = Text::new();
     out.extend_from_slice(if asks_page { b"GET" } else { known.method() });
     out.push(b' ');
@@ -668,7 +671,7 @@ impl Client<'_> {
     fn hold(&mut self, is_held: bool) {
         match self {
             Self::One(client) => client.is_held = is_held,
-            Self::Many(client) => client.stream().hold(is_held),
+            Self::Many(client) => client.stream().hold(is_held && client.may_stay.get()),
             Self::Nobody | Self::Aside(_) => {}
         }
     }
@@ -1137,8 +1140,7 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
         let limit = firewall.program.settings.request_limit;
         let mut whole = Vec::new();
         while limit == 0 || whole.len() <= limit {
-            here().limit(settings.times.body);
-            let part = match client.body().await {
+            let part = match plan.crawl.next(client, settings.times.body).await {
                 Ok(part) if part.is_empty() => {
                     plan.body = Body::Length(whole.len() as u64);
                     break;
@@ -1164,6 +1166,36 @@ async fn inspect_body(client: &mut Client<'_>, plan: &mut Plan<'_>) -> io::Resul
         plan.next = next;
     }
     Ok(())
+}
+
+/// So many bytes of a body have to come in each second, on average.
+const CRAWLS: u64 = 100;
+
+/// Notices somebody who sends a byte now and then, only to keep the connection and whoever waits for the body.
+#[derive(Default)]
+pub struct Crawl {
+    /// How many thousandths of a second somebody has waited for the body, and what came.
+    waited: u64,
+    came: u64,
+}
+
+impl Crawl {
+    /// The next part of a body, which may be silent for so long. Whoever only crawls has no more time than that for all of it.
+    async fn next(&mut self, client: &mut Client<'_>, time: Duration) -> io::Result<Part> {
+        here().limit(time);
+        let from = here().now();
+        let part = client.body().await?;
+        self.note(from, part.len(), time)?;
+        Ok(part)
+    }
+
+    /// Something has come for which somebody has waited since then.
+    fn note(&mut self, from: u64, size: usize, time: Duration) -> io::Result<()> {
+        self.waited += here().now().saturating_sub(from);
+        self.came += size as u64;
+        let is_crawling = size > 0 && u128::from(self.waited) > time.as_millis() && self.came < self.waited * CRAWLS / 1000;
+        if is_crawling { Err(ErrorKind::TimedOut.into()) } else { Ok(()) }
+    }
 }
 
 /// The status for a body that did not come as it should, if there is still somebody to tell it.

@@ -1,14 +1,19 @@
 //! Opens what lies at a path, where not every link may be followed. Each part of the path is opened in the one before it, so nobody can
 //! put a link there after somebody has looked.
+use crate::rights;
 use config::model::Links;
 use std::{
-    ffi::CString,
-    fs::{File, Metadata},
+    ffi::{CString, OsStr},
+    fs::{self, File, Metadata, OpenOptions},
     io::{self, ErrorKind},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::MetadataExt,
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
     },
+    path::Path,
 };
 
 /// Which links may be followed on the way to a file.
@@ -88,6 +93,39 @@ fn reach(path: &[u8], rule: Rule) -> io::Result<(Metadata, File, bool)> {
     Ok((about, place, false))
 }
 
+/// Opens a file to write there. A link in its place counts only if root or the user of this process has made it: where others may write
+/// to the folder, one of them could lead a server that runs as root into any file.
+pub fn open_to_write(path: &Path, how: &OpenOptions, flags: i32) -> io::Result<File> {
+    let mut path = path.to_owned();
+    // SAFETY: this call only reads.
+    let own = unsafe { libc::geteuid() };
+    // As many links as the kernel follows.
+    for _ in 0..40 {
+        match how.clone().custom_flags(flags | libc::O_NOFOLLOW).open(&path) {
+            Err(e) if e.raw_os_error() == Some(REFUSED) => {}
+            done => return done,
+        }
+        let (link, about) = found(open_at(None, path.as_os_str().as_bytes(), libc::O_PATH | libc::O_NOFOLLOW)?)?;
+        if !about.file_type().is_symlink() {
+            continue;
+        }
+        if ![0, own].contains(&about.uid()) {
+            let why = format!("it is a link that the user {} has made, and only one of root is followed", rights::user_name(about.uid()));
+            return Err(io::Error::new(ErrorKind::PermissionDenied, why));
+        }
+        // A link to what this process has open, like /dev/stdout, leads to something without a path.
+        if fs::symlink_metadata("/proc/self").is_ok_and(|proc| proc.dev() == about.dev()) {
+            return how.clone().custom_flags(flags).open(&path);
+        }
+        let mut target = [0; libc::PATH_MAX as usize];
+        // SAFETY: the kernel writes no more than fits, and an empty name stands for the link itself.
+        let length = unsafe { libc::readlinkat(link.as_raw_fd(), c"".as_ptr(), target.as_mut_ptr().cast(), target.len()) };
+        let length = usize::try_from(length).map_err(|_| io::Error::last_os_error())?;
+        path = path.parent().unwrap_or(Path::new("/")).join(OsStr::from_bytes(&target[..length]));
+    }
+    Err(refused())
+}
+
 fn found(file: File) -> io::Result<(File, Metadata)> {
     let about = file.metadata()?;
     Ok((file, about))
@@ -101,5 +139,47 @@ pub fn open_at(folder: Option<&File>, name: &[u8], how: i32) -> io::Result<File>
     unsafe {
         let opened = libc::openat(folder, name.as_ptr(), how | libc::O_CLOEXEC);
         if opened < 0 { Err(io::Error::last_os_error()) } else { Ok(File::from_raw_fd(opened)) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::Write,
+        os::unix::fs::{lchown, symlink},
+    };
+
+    #[test]
+    fn a_link_of_somebody_else_leads_nowhere() {
+        let folder = std::env::temp_dir().join(format!("jetgate-links-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (file, link, further) = (folder.join("file"), folder.join("link"), folder.join("further"));
+        fs::write(&file, "old\n").unwrap();
+        symlink("file", &link).unwrap();
+        symlink(&link, &further).unwrap();
+        let mut how = OpenOptions::new();
+        how.append(true).create(true);
+        writeln!(open_to_write(&further, &how, 0).unwrap(), "new").unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old\nnew\n");
+        // SAFETY: this call only reads.
+        if unsafe { libc::geteuid() } == 0 {
+            lchown(&link, Some(4321), Some(4321)).unwrap();
+            for path in [&link, &further] {
+                let error = open_to_write(path, &how, 0).unwrap_err().to_string();
+                assert!(error.contains("a link that the user 4321 has made"), "{error}");
+            }
+        }
+        // Where the messages of a container go.
+        symlink("/dev/stderr", folder.join("messages")).unwrap();
+        open_to_write(&folder.join("messages"), &how, 0).unwrap();
+        // A log that is not there yet, behind a link.
+        symlink("later", folder.join("log")).unwrap();
+        open_to_write(&folder.join("log"), &how, 0).unwrap();
+        assert!(folder.join("later").is_file());
+        // A link to itself.
+        symlink("circle", folder.join("circle")).unwrap();
+        assert_eq!(open_to_write(&folder.join("circle"), &how, 0).unwrap_err().raw_os_error(), Some(REFUSED));
+        fs::remove_dir_all(folder).unwrap();
     }
 }

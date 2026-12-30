@@ -71,7 +71,14 @@ example.com {
 ## What the application learns
 
 Every application receives `X-Forwarded-For`, `X-Forwarded-Proto` and `X-Forwarded-Host` without configuration. The address and
-the protocol in them are those of the client. An application that expects the PROXY protocol receives it with
+the protocol in them are those of the client.
+
+Applications believe other headers of this kind too, for example `X-Real-IP`, `Forwarded`, `X-Original-URL`, `X-Forwarded-Port`,
+`X-Forwarded-User` or `Remote-User`. jetgate removes them when a client sends them, and forwards them only from the servers in
+`trust ... from` with a header. An `app-header` line sets one of them itself: `app-header X-Real-IP {client}`. A configuration of nginx
+forwards them as nginx does, unless the response is stored for all clients.
+
+An application that expects the PROXY protocol receives it with
 [`app-proxy`](applications.md#source-address-and-proxy-protocol), also [without HTTP](tcp.md#client-address-for-the-application).
 
 The following values can be used in every line, including those for logs:

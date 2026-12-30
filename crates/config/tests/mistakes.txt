@@ -921,8 +921,8 @@ example.com {
 }
 ---
 jetgate.conf:3:39: this is not the hash of a password
-  3 |     login "Members only" { user alice secret }
-    |                                       ^^^^^^
+  3 |     login "Members only" { user alice **** }
+    |                                       ^^^^
   Write the hash that this command prints after the colon: htpasswd -nB alice
 
 1 mistake in 1 file. jetgate does not start like this. If it is running, it goes on as before.
@@ -3791,7 +3791,7 @@ jetgate.conf:3:5: "ask" stands in this block twice, and only the last one would 
   Keep the line that decides who gets in here, and take out the other one.
 
 jetgate.conf:11:9: "login" stands in this block twice, and only the last one would count
-  11 |         login { user bob $2y$10$5/hQQKJsL3Gkz1BfJ8lH6eJqzB1o2dW3k9uT7cXvY0aZrE4sNmPiW }
+  11 |         login { user bob **** }
      |         ^^^^^
   Keep the line that decides who gets in here, and take out the other one.
 

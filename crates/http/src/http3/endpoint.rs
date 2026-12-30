@@ -12,8 +12,8 @@ use quinn_proto::{
     InvalidCid, ServerConfig, TransportConfig, VarInt, crypto::rustls::NoInitialCipherSuite,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
-    net::{IpAddr, SocketAddr},
+    collections::{BTreeSet, HashMap, VecDeque, hash_map::Entry},
+    net::{IpAddr, Ipv6Addr, SocketAddr},
     panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
     time::{Duration, Instant},
@@ -105,6 +105,8 @@ pub struct Endpoint<V> {
     connections: Vec<Option<Box<Connection<V>>>>,
     serial: u32,
     open: usize,
+    /// How many of them each address has. With IPv6, everybody has a whole network of them.
+    blocks: HashMap<IpAddr, usize>,
     handshakes: usize,
     /// Those that may have something to send.
     queued: VecDeque<usize>,
@@ -118,6 +120,23 @@ pub struct Endpoint<V> {
     /// The last time that the server gave.
     now: Instant,
     leaving: bool,
+}
+
+/// The addresses that one client can have as it likes.
+fn block(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
+        address => address,
+    }
+}
+
+fn leave(blocks: &mut HashMap<IpAddr, usize>, block: IpAddr) {
+    if let Entry::Occupied(mut open) = blocks.entry(block) {
+        *open.get_mut() -= 1;
+        if *open.get() == 0 {
+            open.remove();
+        }
+    }
 }
 
 impl<V> Endpoint<V> {
@@ -136,6 +155,7 @@ impl<V> Endpoint<V> {
             connections: Vec::new(),
             serial: 0,
             open: 0,
+            blocks: HashMap::new(),
             handshakes: 0,
             queued: VecDeque::new(),
             due: BTreeSet::new(),
@@ -183,7 +203,11 @@ impl<V> Endpoint<V> {
 
     fn admit(&mut self, incoming: Incoming, handler: &mut impl Handler<Visitor = V>) {
         let mut reply = Vec::new();
-        if self.leaving || self.open >= self.limits.connections {
+        let block = block(incoming.remote_address().ip());
+        // Nobody takes the places of all others. Whoever gets none comes with TCP.
+        let share = (self.limits.connections / 8).max(16);
+        let has_enough = self.blocks.get(&block).is_some_and(|&open| open >= share);
+        if self.leaving || self.open >= self.limits.connections || has_enough {
             let transmit = self.quic.refuse(incoming, &mut reply);
             return self.reply(transmit, reply);
         }
@@ -198,11 +222,12 @@ impl<V> Endpoint<V> {
             Ok((ConnectionHandle(number), quic)) => {
                 self.serial = self.serial.wrapping_add(1);
                 self.open += 1;
+                *self.blocks.entry(block).or_default() += 1;
                 self.handshakes += 1;
                 if number >= self.connections.len() {
                     self.connections.resize_with(number + 1, || None);
                 }
-                self.connections[number] = Some(Box::new(Connection::new(quic, number as u32, self.serial, &self.limits)));
+                self.connections[number] = Some(Box::new(Connection::new(quic, block, number as u32, self.serial, &self.limits)));
                 self.guard(number, |endpoint| endpoint.settle(number, handler));
             }
             Err(error) => {
@@ -238,7 +263,9 @@ impl<V> Endpoint<V> {
         // What happened just before the fault may not have been counted.
         let left = || self.connections.iter().flatten();
         let (open, handshakes) = (left().filter(|one| !one.closed).count(), left().filter(|one| one.handshaking).count());
-        (self.open, self.handshakes) = (open, handshakes);
+        let mut blocks = HashMap::new();
+        left().filter(|one| !one.closed).for_each(|one| *blocks.entry(one.block).or_default() += 1);
+        (self.open, self.handshakes, self.blocks) = (open, handshakes, blocks);
         self.quic.handle_event(ConnectionHandle(number), EndpointEvent::drained());
     }
 
@@ -253,7 +280,10 @@ impl<V> Endpoint<V> {
             connection.quic.close(self.now, Code::NoError.into(), Bytes::new());
             connection.closed = true;
         }
-        self.open -= usize::from(connection.closed && !was_closed);
+        if connection.closed && !was_closed {
+            self.open -= 1;
+            leave(&mut self.blocks, connection.block);
+        }
         connection.handshaking &= !connection.closed;
         self.handshakes -= usize::from(was_handshaking && !connection.handshaking);
         self.queue(number);
@@ -313,7 +343,9 @@ impl<V> Endpoint<V> {
                 {
                     connection.quic.close(now, code.into(), Bytes::new());
                     connection.close(handler);
+                    let block = connection.block;
                     endpoint.open -= 1;
+                    leave(&mut endpoint.blocks, block);
                     endpoint.settle(stream.connection as usize, handler);
                 }
             });
@@ -390,6 +422,9 @@ impl<V> Endpoint<V> {
             Ok(Item::Head(..)) => Body::Reset,
             Err(Fault::Stream(code)) => {
                 connection.abort(stream.id, code);
+                if let Err(code) = connection.count_cancelled(&self.limits) {
+                    self.broken.push((stream, code));
+                }
                 Body::Reset
             }
             Err(Fault::Connection(code)) => {
@@ -474,6 +509,7 @@ impl<V> Endpoint<V> {
         self.due.clear();
         self.faulty.clear();
         (self.open, self.handshakes) = (0, 0);
+        self.blocks.clear();
     }
 }
 

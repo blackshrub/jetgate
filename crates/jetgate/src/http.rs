@@ -616,6 +616,22 @@ impl<'a> Lines<'a> {
     }
 }
 
+/// Whether this is a name or an address, perhaps with a port. An application may write it into a link as it is, so nothing else may
+/// stand there, also not behind the colon.
+fn is_host(host: &[u8]) -> bool {
+    let is_of_name = |&c: &u8| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_');
+    let (is_fine, rest) = if let Some(inside) = host.strip_prefix(b"[") {
+        let end = inside.iter().position(|&c| c == b']').unwrap_or(0);
+        let is_of_address = |&c: &u8| c.is_ascii_hexdigit() || matches!(c, b':' | b'.');
+        (end > 0 && inside[..end].iter().all(is_of_address), inside.get(end + 1..).unwrap_or_default())
+    } else {
+        let (name, rest) = host.split_at(host.iter().position(|&c| c == b':').unwrap_or(host.len()));
+        (name.iter().all(is_of_name), rest)
+    };
+    let is_port = |digits: &[u8]| digits.is_empty() || number(digits).is_some_and(|port| port <= 65_535);
+    is_fine && (rest.is_empty() || rest.strip_prefix(b":").is_some_and(is_port))
+}
+
 /// Reads one request head.
 pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>> {
     let lines = match Lines::read(b, fields) {
@@ -636,6 +652,7 @@ pub fn request<'a>(b: &'a [u8], fields: &'a mut Fields<'a>) -> Head<Request<'a>>
         || lines.hosts > 1
         || lines.lengths > 1
         || (http11 && lines.hosts == 0)
+        || !is_host(lines.host)
     {
         return Head::Bad;
     }
@@ -699,7 +716,11 @@ pub fn request_of<'a>(
     // What follows belongs to the WebSocket, not to the request.
     let body = if upgrade.is_some() { Body::NONE } else { body };
     let is_fine = target.first() == Some(&b'/') || target == b"*" && method == b"OPTIONS";
-    if !is_fine || !target.iter().all(|&c| c > 0x20 && c < 0x7f && c != b'#') || !method.iter().all(|&c| TOKEN[usize::from(c)]) {
+    if !is_fine
+        || !is_host(lines.host)
+        || !target.iter().all(|&c| c > 0x20 && c < 0x7f && c != b'#')
+        || !method.iter().all(|&c| TOKEN[usize::from(c)])
+    {
         return Err(400);
     }
     let expects = lines.expects;
@@ -1028,6 +1049,25 @@ mod tests {
         out.clear();
         write_start(304, 12, &mut out);
         assert_eq!(out, b"HTTP/1.1 304 Not Modified\r\n");
+    }
+
+    #[test]
+    fn a_host_is_a_name_and_a_port() {
+        for host in ["", "a.example", "a_b.example.", "a.example:80", "a.example:", "192.0.2.1:65535", "[2001:db8::1]", "[::1]:8080"] {
+            assert!(is_host(host.as_bytes()), "{host}");
+        }
+        let wrong =
+            ["a:80@evil.com", "a:80/evil", "a:80 evil.com", "a:80, evil.com", "a:99999", "a:+80", "evil.com@a", "a/b", "a\\b", "a,b"];
+        for host in
+            wrong.into_iter().chain(["a\"b", "a<b", "[::1", "[]", "[::1]x", "[::1]:80@evil.com", "[a@b]", "a:80:80", "\u{e9}.example"])
+        {
+            assert!(!is_host(host.as_bytes()), "{host}");
+            assert_eq!(req(&format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n")), None, "{host}");
+            let all: [Field; 3] = [(b":method", b"GET"), (b":path", b"/"), (b":authority", host.as_bytes())];
+            let mut fields = Fields::new();
+            let answer = request_of(all.into_iter(), false, b"HTTP/2", Body::NONE, || panic!("no upgrade"), &mut fields);
+            assert_eq!(answer.err(), Some(400), "{host}");
+        }
     }
 
     #[test]

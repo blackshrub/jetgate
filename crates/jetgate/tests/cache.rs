@@ -403,13 +403,16 @@ fn nobody_can_change_a_page_for_all_others() {
     let origin = Origin::new(|head, _, stream| reply(stream, 200, LONG, head.to_ascii_lowercase().as_bytes()));
     let server = server(&origin, "", true);
     let tricks = "X-Original-URL: /evil\r\nX-Rewrite-URL: /evil\r\nX-HTTP-Method-Override: evil\r\nX-Forwarded-Host: evil\r\n\
-                  X-Forwarded-Scheme: evil\r\nX-Host: evil\r\nForwarded: host=evil\r\nX-Good: yes\r\n";
+                  X-Forwarded-Scheme: evil\r\nX-Host: evil\r\nForwarded: host=evil\r\nX-Forwarded-Port: evil\r\n\
+                  X-Forwarded-Prefix: //evil\r\nX-Forwarded-Ssl: evil\r\nX-Good: yes\r\n";
     let first = ask(&server, "/", tricks);
     assert!(!first.contains("evil") && first.contains("x-good: yes") && how(&first) == "MISS", "{first}");
     assert_eq!(how(&ask(&server, "/", "")), "HIT");
-    // An answer that is not kept for others gets them as they were written.
+    // Which method is meant is up to the visitor if nobody else gets the answer.
     let post = format!("POST / HTTP/1.1\r\nHost: example.org\r\n{tricks}Content-Length: 0\r\nConnection: close\r\n\r\n");
-    has(&String::from_utf8(server.send(&post)).unwrap(), &["x-original-url: /evil\r\n"]);
+    let answer = String::from_utf8(server.send(&post)).unwrap();
+    has(&answer, &["x-http-method-override: evil\r\n"]);
+    assert_eq!(answer.matches("evil").count(), 1, "{answer}");
 }
 
 #[test]

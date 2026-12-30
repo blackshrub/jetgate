@@ -1,5 +1,5 @@
 //! Writes down who has asked for what.
-use crate::{known::Known, say};
+use crate::{known::Known, links, say};
 use config::value::{Piece, Text};
 use std::{
     cell::RefCell,
@@ -86,12 +86,12 @@ impl Log {
 }
 
 pub fn open(path: &Path, mode: u32) -> io::Result<File> {
-    File::options().append(true).create(true).mode(mode).open(path)
+    links::open_to_write(path, File::options().append(true).create(true).mode(mode), 0)
 }
 
 /// Whether a file can be written, without creating it.
 pub fn can_write(path: &Path) -> io::Result<()> {
-    match File::options().append(true).open(path) {
+    match links::open_to_write(path, File::options().append(true), 0) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => can_create(path),
         other => other.map(|_| ()),
     }

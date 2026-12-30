@@ -438,6 +438,26 @@ fn cookies_of_an_application_fit_the_names_that_visitors_use() {
     has(&ask(&server, "/asked/none", ""), &["404 ", "Set-Cookie: asked=1; Path=/\r\n"]);
 }
 
+/// An application believes whoever stands in front of it, and that is not the visitor.
+#[test]
+fn only_a_server_in_front_says_who_asks_for_what() {
+    let origin = Origin::new(|head, _, stream| reply(stream, 200, "", head.to_ascii_lowercase().as_bytes()));
+    let tricks = "X-Real-IP: evil\r\nForwarded: for=evil\r\nX-Original-URL: /evil\r\nX-Rewrite-URL: /evil\r\nRemote-User: evil\r\n\
+                  X-Forwarded-User: evil\r\nX-Forwarded-Port: evil\r\nTrue-Client-IP: evil\r\nX-Good: yes\r\n";
+    for (lines, count) in [
+        ("", 0),
+        ("trust 192.0.2.0/24 from X-Forwarded-For", 0),
+        ("trust 127.0.0.0/8 from X-Forwarded-For", 8),
+        ("app-header X-Real-IP {header.x-real-ip}", 1),
+    ] {
+        let app = origin.address;
+        let server = Server::with(&format!("example.org {{\nlisten 127.0.0.1:0\nrules off\napp {app}\n{lines}\n}}"), &[]);
+        let answer = ask(&server, "/", tricks);
+        has(&answer, &["x-good: yes"]);
+        assert_eq!(answer.matches("evil").count(), count, "{lines}: {answer}");
+    }
+}
+
 #[test]
 fn headers_and_paths_are_translated() {
     let application = Application::start();

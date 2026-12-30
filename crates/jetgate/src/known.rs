@@ -164,6 +164,8 @@ pub struct Known<'s> {
     pub client: SocketAddr,
     /// Whether they have TLS up to the server in front, if that one is trusted and says it.
     pub front_tls: Option<bool>,
+    /// The request is one of this server, beside that of a visitor, and what it says is true.
+    pub is_own: bool,
     /// What the last pattern has found.
     groups: RefCell<Groups>,
     slots: Vec<Option<Slot>>,
@@ -372,6 +374,23 @@ pub struct Carried {
 }
 
 impl<'s> Known<'s> {
+    /// The headers of the visitor that the application does not get. `is_for_all`: it is asked for a page that others may get too.
+    pub fn replaced(&self, is_for_all: bool) -> &'s http::Names {
+        let ready = self.setup.ready(self.area);
+        match is_for_all {
+            true => &ready.replaced_for_all,
+            false if self.is_own || self.is_from_front() => &ready.replaced_from_front,
+            false => &ready.replaced,
+        }
+    }
+
+    /// Whether a server in front that is trusted has sent this request.
+    pub fn is_from_front(&self) -> bool {
+        let settings = &self.area.settings;
+        let holds = |address| settings.trust.iter().any(|net| net.holds(address));
+        settings.trust_header.is_some() && holds(self.visitor.origin(settings).ip())
+    }
+
     /// What a request beside this one has to know.
     pub fn carried(&self) -> Carried {
         Carried {
@@ -436,6 +455,7 @@ impl<'s> Known<'s> {
             page_status: None,
             client: visitor.origin(&site.area.settings),
             front_tls: None,
+            is_own: false,
             groups: RefCell::default(),
             by_maps: RefCell::default(),
             slots: if setup.config().slots.is_empty() { Vec::new() } else { vec![None; setup.config().slots.len()] },

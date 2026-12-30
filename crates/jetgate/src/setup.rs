@@ -173,6 +173,8 @@ pub struct Lines {
     pub cache: Option<(usize, Arc<cache::Settings>)>,
     /// Larger files than this are kept in parts of so many bytes, and how the parts are kept.
     pub parts: Option<(u64, Arc<cache::Settings>)>,
+    /// The same if the request comes from a server in front that is trusted.
+    pub replaced_from_front: Names,
     /// Headers that the application does not get when it is asked for a page that others may get too.
     pub replaced_for_all: Names,
     /// One of these says before anybody is asked that the answer will not be kept.
@@ -193,19 +195,41 @@ const CODINGS: &str = "accept-encoding";
 /// After so many seconds in which nothing came in, a worker gives back the memory that it keeps for the next requests.
 const QUIET: u32 = 10;
 
-/// With these a visitor can have an application answer for another path, method or address than the one it was asked for. If such an
-/// answer were kept, everybody would get it.
-const MISLEADING: [&str; 9] = [
+/// What a server in front of an application says: who asks, for what, and who has logged in. An application believes it, so nobody else
+/// brings it along. An answer that everybody gets is never asked for with it.
+pub const OF_PROXIES: [&str; 28] = [
+    "cf-connecting-ip",
+    "fastly-client-ip",
     "forwarded",
-    "x-original-url",
-    "x-rewrite-url",
-    "x-http-method-override",
-    "x-http-method",
-    "x-method-override",
+    "front-end-https",
+    "remote-user",
+    "true-client-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "x-forwarded-email",
+    "x-forwarded-groups",
+    "x-forwarded-method",
+    "x-forwarded-path",
+    "x-forwarded-port",
+    "x-forwarded-prefix",
+    "x-forwarded-protocol",
     "x-forwarded-scheme",
     "x-forwarded-server",
+    "x-forwarded-ssl",
+    "x-forwarded-uri",
+    "x-forwarded-user",
     "x-host",
+    "x-original-host",
+    "x-original-uri",
+    "x-original-url",
+    "x-real-ip",
+    "x-remote-user",
+    "x-rewrite-url",
+    "x-url-scheme",
 ];
+
+/// With these a visitor chooses the method that the application sees, which is fine as long as nobody else gets the answer.
+const OTHER_METHODS: [&str; 3] = ["x-http-method-override", "x-http-method", "x-method-override"];
 
 /// Whether nobody knows a value before the application has answered.
 fn comes_later(value: &Value) -> bool {
@@ -366,8 +390,12 @@ impl Lines {
         ready.wants_reply = later.into_iter().any(|value| matches!(value, Value::AppHeader(_) | Value::Map(_)));
         ready.left_out = left_out.iter().filter(|text| !text.values().any(comes_later)).cloned().collect();
         ready.params = area.fcgi().map_or_else(Vec::new, |fcgi| params(fcgi, &mut ready.replaced));
+        ready.replaced_from_front = ready.replaced.clone();
+        if !settings.like_nginx {
+            OF_PROXIES.iter().for_each(|name| ready.replaced.add(name));
+        }
         ready.replaced_for_all = ready.replaced.clone();
-        CONDITIONS.iter().chain(&MISLEADING).for_each(|name| ready.replaced_for_all.add(name));
+        CONDITIONS.iter().chain(&OF_PROXIES).chain(&OTHER_METHODS).for_each(|name| ready.replaced_for_all.add(name));
         ready
     }
 }

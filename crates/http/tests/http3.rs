@@ -1059,6 +1059,44 @@ fn one_client_too_many() {
 }
 
 #[test]
+fn nobody_takes_the_places_of_all_others() {
+    let limits = Limits { connections: 64, ..Limits::default() };
+    let mut first = Pair::new(limits.clone(), 0);
+    let mut more: Vec<_> = (0..16).map(|_| Pair::connect(limits.clone(), 0)).collect();
+    more.iter_mut().for_each(|one| one.visit(&mut first));
+    assert!(more[..15].iter().all(Pair::is_connected) && more[15].is_refused());
+    // When one leaves, there is room again.
+    let one = &mut more[0];
+    one.ask(GET, true);
+    one.visit(&mut first);
+    one.quic.close(one.now, VarInt::from_u32(0x100), Bytes::new());
+    one.visit(&mut first);
+    let mut last = Pair::connect(limits, 0);
+    last.visit(&mut first);
+    assert!(last.is_connected(), "{:?}", last.lost);
+}
+
+/// The server gives up these requests, but it is the client that has it do so.
+#[test]
+fn bodies_that_are_too_long_count_as_resets() {
+    let mut pair = Pair::new(Limits::default(), 0);
+    for _ in 0..250 {
+        if pair.lost.is_none() {
+            let id = pair.ask(POST, false);
+            let stream = pair.request().0;
+            // It has said that there are nine bytes.
+            pair.say(id, b"\x00\x0a0123456789", false);
+            pair.run();
+            while pair.lost.is_none() && matches!(pair.server.body(stream), Body::Data(_)) {}
+            pair.run();
+            let _ = pair.quic.send_stream(id).reset(VarInt::from_u32(0x10c));
+            pair.run();
+        }
+    }
+    assert_eq!(pair.code(), Some(0x107));
+}
+
+#[test]
 fn shutdown() {
     let mut pair = Pair::new(Limits::default(), 0);
     let id = pair.ask(GET, true);

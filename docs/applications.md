@@ -221,6 +221,8 @@ Most application servers process a limited number of requests at a time: PHP one
 requests and responses, so that a client on a slow connection does not occupy one of them.
 
 - **Requests** are forwarded once they have been received completely, up to 1 MB. PHP always receives complete requests.
+- **Bodies that hardly move** are ended with status 408: after `timeout body`, at least 100 bytes have to arrive in each second on average.
+  This does not apply to gRPC, and with `buffer requests off` only the time between two pieces counts.
 - **Responses** are buffered, up to 1 MB, when a client reads more slowly than the application server sends. The application server is
   released within 250 milliseconds. A fast client receives the response directly.
 

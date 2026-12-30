@@ -8,7 +8,10 @@ use std::{
     net::{SocketAddr, TcpStream},
     os::{
         linux::net::SocketAddrExt,
-        unix::net::{SocketAddr as Local, UnixDatagram},
+        unix::{
+            fs::{lchown, symlink},
+            net::{SocketAddr as Local, UnixDatagram},
+        },
     },
     process::Command,
     ptr,
@@ -114,6 +117,30 @@ fn a_mistake_changes_nothing() {
     assert!(server.change(&site("three", &application)).0);
     assert_eq!(server.get("/"), (200, b"three".to_vec()));
     assert!(!server.say("status").1.contains("not taken over"));
+}
+
+#[test]
+fn its_number_never_goes_into_the_file_of_somebody_else() {
+    let application = Application::start();
+    let server = Server::with(&site("one", &application), &[]);
+    let (number, other) = (server.folder.join("number"), server.folder.join("other"));
+    fs::write(&other, "precious\n").unwrap();
+    let config = format!("pid-file number\n{}", site("two", &application));
+    // A link that somebody else has made there, and a second name of a file.
+    symlink("other", &number).unwrap();
+    lchown(&number, Some(4321), Some(4321)).unwrap();
+    has(&server.change(&config).1, &["a link that the user 4321 has made", "Remove what is there"]);
+    assert_eq!(fs::read_to_string(&other).unwrap(), "precious\n");
+    fs::remove_file(&number).unwrap();
+    fs::hard_link(&other, &number).unwrap();
+    has(&server.change(&config).1, &["it is not a file of its own"]);
+    assert_eq!(fs::read_to_string(&other).unwrap(), "precious\n");
+    fs::remove_file(&number).unwrap();
+    // What an old server has left there is replaced, however long it is.
+    fs::write(&number, "123456789012\n").unwrap();
+    assert!(server.change(&config).0);
+    assert_eq!(fs::read_to_string(&number).unwrap(), format!("{}\n", server.number));
+    assert!(server.change(&site("three", &application)).0 && !number.exists());
 }
 
 /// An address that nobody else uses.
@@ -882,5 +909,38 @@ fn the_end_waits_for_the_servers_before_too() {
             // This word gives everybody five seconds, whatever the configuration says.
             assert!(start.elapsed() < Duration::from_secs(30), "{:?}", start.elapsed());
         }
+    }
+}
+
+/// If something ever goes wrong inside of the server, this decides how far it reaches.
+#[test]
+fn it_keeps_only_the_rights_that_it_needs() {
+    // SAFETY: this call only reads.
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let application = Application::start();
+    let mut server = Server::with(&("user nobody\n".to_owned() + &site("one", &application)), &[]);
+    for is_new in [false, true] {
+        // The version that takes over has no more than the one before.
+        assert!(!is_new || server.restart().0);
+        let (mut workers, mut others) = (0, 0);
+        for task in fs::read_dir(format!("/proc/{}/task", server.number)).unwrap() {
+            let status = fs::read_to_string(task.unwrap().path().join("status")).unwrap();
+            let value = |name: &str| status.lines().find_map(|line| line.strip_prefix(name)).unwrap().trim().to_owned();
+            assert_eq!(value("NoNewPrivs:"), "1");
+            // CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, SETGID, SETUID, NET_BIND_SERVICE and IPC_LOCK.
+            assert_eq!(u64::from_str_radix(&value("CapBnd:"), 16).unwrap() & !0x44cf, 0, "{status}");
+            let own = u64::from_str_radix(&value("CapPrm:"), 16).unwrap() | u64::from_str_radix(&value("CapEff:"), 16).unwrap();
+            if value("Uid:").starts_with("0\t") {
+                assert_eq!(own & !0x44cf, 0, "{status}");
+                others += 1;
+            } else {
+                assert_eq!(own, 0, "{status}");
+                workers += 1;
+            }
+        }
+        assert!(workers > 0 && others > 0, "{workers} workers, {others} others");
+        assert_eq!(server.get("/"), (200, b"one".to_vec()));
     }
 }

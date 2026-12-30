@@ -123,6 +123,28 @@ fn a_mistake_is_shown_with_its_line_and_the_cure() {
 }
 
 #[test]
+fn no_message_repeats_a_password() {
+    let hash = "$2y$10$5/hQQKJsL3Gkz1BfJ8lH6eJqzB1o2dW3k9uT7cXvY0aZrE4sNmPiW";
+    for (line, secrets) in [
+        (format!("login \"Members\" {{ usr alice {hash} }}"), vec![hash]),
+        ("login \"Members\" { user alice hunter2 }".to_owned(), vec!["hunter2"]),
+        ("app-headr Authorization \"Basic YWxhZGRpbjpvcGVu\"".to_owned(), vec!["YWxhZGRpbjpvcGVu"]),
+        ("tokn a-key-of-somebody".to_owned(), vec!["a-key-of-somebody"]),
+        ("app http://shop:hunter2@127.0.0.1:x".to_owned(), vec!["hunter2"]),
+    ] {
+        let folder = Folder::with(&[("jetgate.conf", &format!("http://example.org {{\n    {line}\n}}\n"))]);
+        for args in [&["check", "."][..], &["check", "--json", "."], &["."], &["-t", "."]] {
+            let (end, out, errors) = folder.run(args);
+            assert_eq!(end, 1, "{line}: {out}{errors}");
+            let said = out + &errors;
+            assert!(secrets.iter().all(|secret| !said.contains(secret)), "{args:?} repeats it: {said}");
+            has(&said, &["jetgate.conf"]);
+        }
+        has(&folder.run(&["check", "."]).1, &["jetgate.conf:2:", "2 | ", "****"]);
+    }
+}
+
+#[test]
 fn a_check_finds_what_only_the_start_would() {
     let site = "http://example.org https://example.org {\n    rules off\n    certificate no.pem no.key\n    respond 200\n}\n";
     let folder = Folder::with(&[("jetgate.conf", site)]);

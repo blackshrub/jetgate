@@ -7,7 +7,7 @@ use crate::{
     reuse::Reused,
     route::{self, Next},
     runtime::here,
-    setup::Setup,
+    setup::{OF_PROXIES, Setup},
 };
 use config::{
     model::{Answer, App, Area, Ask, Beside, CopyTo, To},
@@ -100,7 +100,10 @@ impl Aside {
 pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s Ask) -> io::Result<Option<Next<'s>>> {
     let known = &plan.known;
     let own = if question.is_short { &[][..] } else { &ABOUT_REQUESTS };
-    let mut head = like(known, b"GET", |name| has(&ABOUT_BODIES, name) || has(&CONDITIONS, name) || has(own, name));
+    // What the application does not believe from a visitor is not to be believed here either.
+    let of_proxies = if known.area.settings.like_nginx || known.is_from_front() { &[][..] } else { &OF_PROXIES };
+    let mut head =
+        like(known, b"GET", |name| has(&ABOUT_BODIES, name) || has(&CONDITIONS, name) || has(own, name) || has(of_proxies, name));
     if !question.is_short {
         let mut url = Vec::new();
         known.value(&Value::Scheme, &mut url);
@@ -119,6 +122,7 @@ pub async fn ask<'s>(client: &mut Client<'_>, plan: &mut Plan<'s>, question: &'s
         None => return Ok(Some(Next::Refuse(431))),
     };
     asked.known.carry_on(known.carried());
+    asked.known.is_own = true;
     asked.next = match &question.who {
         Beside::Path(path) => {
             // What the visitor has asked for stands elsewhere, so the old query is of no use here.

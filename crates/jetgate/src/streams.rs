@@ -110,6 +110,8 @@ pub struct Client {
     /// It waits for permission before it sends the body.
     expects: Cell<bool>,
     is_answered: Cell<bool>,
+    /// The answer may be finished for nobody.
+    pub may_stay: Cell<bool>,
     /// How long it may take to accept a part of the answer.
     patience: Cell<Duration>,
     /// The answer gets only so many bytes in a second.
@@ -117,6 +119,10 @@ pub struct Client {
     /// The bytes of the answer, and those of its head.
     pub sent: Cell<(u64, u64)>,
 }
+
+/// More requests than one connection can have open, and some that go on although nobody waits for them. One that has given up so many gets no
+/// more work done for nobody.
+const MOST_RUNNING: usize = 256;
 
 /// Has a request answered.
 pub fn start(carrier: Rc<dyn Carrier>, visitor: Rc<Visitor>, number: u128, request: Incoming) -> Rc<Stream> {
@@ -133,6 +139,8 @@ fn answer(client: Client, visitor: Rc<Visitor>, request: Incoming) -> impl Futur
     async move {
         Turn::to_begin().await;
         let Some(setup) = server::current() else { return };
+        // Every request of a connection that is not done yet has the visitor.
+        client.may_stay.set(Rc::strong_count(&visitor) <= MOST_RUNNING);
         let plan = {
             visitor.requests.set(visitor.requests.get() + 1);
             let body = match request.length {
@@ -178,6 +186,7 @@ impl Client {
             stream,
             expects: Cell::new(false),
             is_answered: Cell::new(false),
+            may_stay: Cell::new(true),
             patience: Cell::default(),
             pace: Cell::default(),
             sent: Cell::default(),

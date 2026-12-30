@@ -15,7 +15,7 @@ use crate::{
     exchange::purge,
     fail, faults,
     handover::{self, Gift, Line, Older, Program},
-    issuers,
+    issuers, links,
     log::{self, Log},
     mates, memory, net, numbers, records,
     rights::Rights,
@@ -31,9 +31,12 @@ use pages::{Coming, Kept, Moving};
 use std::{
     fmt::Write as _,
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write as _},
     mem,
-    os::fd::{AsRawFd, FromRawFd, RawFd},
+    os::{
+        fd::{AsRawFd, FromRawFd, RawFd},
+        unix::fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
     process, ptr,
     sync::{Arc, mpsc},
@@ -180,6 +183,7 @@ struct Keeper {
 
 /// Starts the server, and comes back never. With a line, it takes the place of the server at the other end.
 pub fn run(start: Start, line: Option<Line>) -> ! {
+    crate::rights::give_up_the_rest();
     faults::serve();
     let Start { place, base, mut live, shown, program, messages, caller, .. } = start;
     say::as_json(live.config.messages_json);
@@ -840,7 +844,7 @@ impl Keeper {
         }
         self.remove_number();
         if let Some(path) = &wanted {
-            fs::write(path, format!("{}\n", process::id())).map_err(|e| trouble(path, &e))?;
+            write_number(path).map_err(|e| trouble(path, &e))?;
         }
         self.pid_file = wanted;
         Ok(())
@@ -848,8 +852,9 @@ impl Keeper {
 
     fn remove_number(&mut self) {
         let Some(path) = self.pid_file.take() else { return };
-        // Another one may have started since then.
-        if fs::read_to_string(&path).is_ok_and(|text| text.trim() == process::id().to_string()) {
+        // Another one may have started since then, or put something else there that keeps a reader waiting.
+        let text = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path).and_then(io::read_to_string);
+        if text.is_ok_and(|text| text.trim() == process::id().to_string()) {
             let _ = fs::remove_file(path);
         }
     }
@@ -947,8 +952,20 @@ impl Keeper {
 /// What to say if the program is not the one that runs.
 const NEWER: &str = "The program was changed since then. Have the new one take over with: jetgate restart";
 
+/// Writes the number of this process into a file. Whatever else has this name stays as it is.
+fn write_number(path: &Path) -> io::Result<()> {
+    let mut file = links::open_to_write(path, File::options().write(true).create(true).mode(0o644), libc::O_NONBLOCK)?;
+    let about = file.metadata()?;
+    if !about.is_file() || about.nlink() > 1 {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "it is not a file of its own"));
+    }
+    file.set_len(0)?;
+    writeln!(file, "{}", process::id())
+}
+
 /// What to say about a file for the number of the process that cannot be written.
 pub fn trouble(path: &std::path::Path, error: &io::Error) -> String {
-    let cure = "Start jetgate as root, or write another path behind \"pid-file\"";
-    format!("the number of the process cannot be written to {}: {error}. {cure}", path.display())
+    // Only a refusal of the system comes with a number.
+    let cure = if error.raw_os_error().is_some() { "Start jetgate as root" } else { "Remove what is there" };
+    format!("the number of the process cannot be written to {}: {error}. {cure}, or write another path behind \"pid-file\"", path.display())
 }

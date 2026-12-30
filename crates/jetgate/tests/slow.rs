@@ -506,3 +506,41 @@ fn files_arrive_whole_at_a_slow_visitor() {
         assert!(came == *wanted, "answer {number}: {} with {} bytes instead of {} with {}", came.0, came.1.len(), wanted.0, wanted.1.len());
     }
 }
+
+/// It could go on for a day like this, and keep a connection and a place in memory for all that time.
+#[test]
+fn a_body_that_only_crawls_is_cut_off() {
+    // It answers once it has the whole body.
+    let origin = Origin::new(|_, _, stream| reply(stream, 200, "", b"it is here"));
+    for (rules, hold) in [("watch", ""), ("off", ""), ("off", "buffer requests 1")] {
+        let app = origin.address;
+        let lines = format!("listen 127.0.0.1:0\nrules {rules}\ntimeout body 1s\napp {app}\n{hold}");
+        let server = Server::with(&format!("example.org {{\n{lines}\n}}"), &[]);
+        let send = |part: &'static [u8], pause| {
+            let mut stream = server.connect();
+            let head =
+                "POST / HTTP/1.1\r\nHost: example.org\r\nContent-Type: text/plain\r\nContent-Length: 4000\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let sender = thread::spawn(move || {
+                for _ in 0..4000 / part.len() {
+                    if writer.write_all(part).is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(pause));
+                }
+            });
+            let mut answer = Vec::new();
+            _ = stream.read_to_end(&mut answer);
+            drop(stream);
+            sender.join().unwrap();
+            String::from_utf8(answer).unwrap()
+        };
+        // Never silent for a second, and far from done after it.
+        let answer = send(b"aaaaaaaaaa", 200);
+        assert!(answer.starts_with("HTTP/1.1 408 "), "rules {rules}, {hold}: {answer}");
+        // This takes longer than a second too, but it comes to an end.
+        let answer = send(&[b'a'; 1000], 400);
+        assert!(answer.ends_with("it is here"), "rules {rules}, {hold}: {answer}");
+    }
+}

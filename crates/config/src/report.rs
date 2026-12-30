@@ -2,7 +2,7 @@
 use crate::{
     apache, caddy, haproxy, load,
     model::{Answer, App, Area, Config, Dialect, Messages, Site, Speaks, Step, To},
-    nginx,
+    nginx, secret,
     tree::{self, At, Fix, Line, Problem, Sources},
     value::{self, NAMED_VALUES},
 };
@@ -21,6 +21,19 @@ pub enum Kind {
     Apache,
     Haproxy,
     Caddy,
+}
+
+impl Kind {
+    /// The server whose files these are, if it is another one.
+    pub fn name(&self) -> Option<&'static str> {
+        match self {
+            Self::Own => None,
+            Self::Nginx => Some("nginx"),
+            Self::Apache => Some("apache"),
+            Self::Haproxy => Some("haproxy"),
+            Self::Caddy => Some("caddy"),
+        }
+    }
 }
 
 /// A configuration that was read, and everything there is to say about it.
@@ -384,7 +397,7 @@ impl Checked {
             for note in others.iter().take(shown) {
                 // One that is about no line in particular says itself what it means.
                 let place = if note.at.line == 0 { String::new() } else { self.sources.place(note.at) + ": " };
-                let _ = writeln!(out, "  {place}{}", note.text);
+                let _ = writeln!(out, "  {place}{}", self.sources.hide(note.at, &note.text));
             }
         }
         if !names.is_empty() {
@@ -403,7 +416,7 @@ impl Checked {
             let (line, column, length) = (at.line, at.column + 1, at.length);
             format!(
                 "{{\"file\":{file},\"line\":{line},\"column\":{column},\"length\":{length},\"text\":{},\"todo\":{},\"right\":{}}}",
-                quoted(&problem.text),
+                quoted(&self.sources.hide(at, &problem.text)),
                 quoted(&todo),
                 quoted(&right)
             )
@@ -627,7 +640,7 @@ fn condition(sources: &Sources, at: At) -> (&'static str, String) {
     let line = sources.text(at.file).lines().nth((at.line as usize).saturating_sub(1)).unwrap_or_default();
     let line = line.trim().trim_start_matches(['}', ' ']).trim_end_matches(['{', ' ']);
     let (word, rest) = ["if", "else"].iter().find_map(|word| Some((*word, line.strip_prefix(word)?))).unwrap_or(("if", line));
-    let text: String = rest.trim().chars().take(100).collect();
+    let text: String = secret::hide(rest.trim()).chars().take(100).collect();
     (word, format!("{text}  ({})", sources.place(at)).trim_start().to_owned())
 }
 

@@ -10,7 +10,7 @@ use crate::{
     socket::{MUCH, Socket},
     streams::{self, Carrier, Incoming, Stream},
 };
-use config::model::REQUEST_HEAD;
+use config::model::{REQUEST_HEAD, Times};
 use protocols::{
     Fields, Priority, Row,
     http2::{Code, Connection, Handler, Limits},
@@ -35,6 +35,9 @@ const LIMITS: Limits = Limits {
 };
 /// Once so much waits for the piece before it to leave, no answer adds more.
 const AHEAD: usize = 64 * 1024;
+/// Nothing more is read while so much waits, because each request and each question would add to it: whoever never takes an answer could
+/// fill the memory with them.
+const FULL: usize = 256 * 1024;
 /// More than this waits until it is known who else has something to send, if the client says what it needs first.
 const LITTLE: usize = 4096;
 
@@ -50,6 +53,7 @@ struct Shared {
     row: Cell<Row>,
     /// No request is open.
     is_idle: Cell<bool>,
+    is_full: Cell<bool>,
     /// The client was asked to leave.
     is_leaving: Cell<bool>,
     /// A long body is about to come.
@@ -64,7 +68,7 @@ pub async fn serve(socket: Socket, visitor: Visitor, came: Part, _counted: Count
     let shared = Rc::new(Shared::new());
     shared.unwatched.set(Some(socket.as_raw_fd()));
     here().limit(times.idle.max(times.head));
-    let result = shared.serve(&socket, &Rc::new(visitor), came, times.idle).await;
+    let result = shared.serve(&socket, &Rc::new(visitor), came, &times).await;
     shared.unwatched.take();
     // The others end by themselves, and write down that nobody has waited for them.
     shared.streams.take().iter().for_each(|(_, stream)| stream.give_up());
@@ -83,19 +87,20 @@ impl Shared {
             called: Cell::new(0),
             row: Cell::default(),
             is_idle: Cell::new(true),
+            is_full: Cell::new(false),
             is_leaving: Cell::new(false),
             has_much: Cell::new(false),
             unwatched: Cell::default(),
         }
     }
 
-    async fn serve(self: &Rc<Self>, socket: &Socket, visitor: &Rc<Visitor>, mut came: Part, idle: Duration) -> io::Result<()> {
+    async fn serve(self: &Rc<Self>, socket: &Socket, visitor: &Rc<Visitor>, mut came: Part, times: &Times) -> io::Result<()> {
         loop {
             if !came.is_empty() {
                 let result = self.http.borrow_mut().receive(&came, &mut News { shared: self, visitor });
                 result.map_err(|_| ErrorKind::InvalidData)?;
             }
-            came = poll_fn(|_| self.look(socket, visitor, idle)).await?;
+            came = poll_fn(|_| self.look(socket, visitor, times)).await?;
             if came.is_empty() {
                 return Ok(());
             }
@@ -103,7 +108,7 @@ impl Shared {
     }
 
     /// Sends what waits, and returns what has come. Nothing is the end.
-    fn look(&self, socket: &Socket, visitor: &Visitor, idle: Duration) -> Poll<io::Result<Part>> {
+    fn look(&self, socket: &Socket, visitor: &Visitor, times: &Times) -> Poll<io::Result<Part>> {
         self.bell.listen();
         let is_idle = self.streams.borrow().is_empty();
         let has_to_leave = !self.is_leaving.get() && server::is_last(visitor);
@@ -126,13 +131,18 @@ impl Shared {
             // Whoever has said everything holds no memory, and the next one finds it in the cache of the processor.
             keep_text(mem::take(http.output()));
         }
-        if is_idle != self.is_idle.replace(is_idle) || has_to_leave {
+        let is_full = self.http.borrow_mut().output().len() >= FULL;
+        if is_full != self.is_full.replace(is_full) || is_idle != self.is_idle.replace(is_idle) || has_to_leave {
             // The requests have limits of their own.
-            match (is_idle, self.is_leaving.get()) {
-                (true, false) => here().limit(idle),
-                (true, true) => here().limit(LINGER),
-                (false, _) => here().unlimited(),
+            match (is_full, is_idle, self.is_leaving.get()) {
+                (true, ..) => here().limit(times.send),
+                (_, true, false) => here().limit(times.idle),
+                (_, true, true) => here().limit(LINGER),
+                (_, false, _) => here().unlimited(),
             }
+        }
+        if is_full {
+            return Poll::Pending;
         }
         if self.has_much.take() {
             socket.expect_much();

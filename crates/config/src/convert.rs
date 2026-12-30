@@ -1,6 +1,7 @@
 //! A configuration of another server, written in our own words.
 use crate::{
     report::{Checked, check_text},
+    secret,
     tree::{self, At, Fix, Line, Problem, Word},
 };
 use std::{collections::HashSet, path::Path};
@@ -26,8 +27,10 @@ impl Checked {
             None if is_same(&lines, &new.lines) => return Ok(text),
             None => None,
         };
-        let what =
-            format!("jetgate cannot write this configuration in its own language: {}", place.unwrap_or("a line changes its meaning"));
+        let what = format!(
+            "jetgate cannot write this configuration in its own language: {}",
+            secret::hide(place.unwrap_or("a line changes its meaning"))
+        );
         let fix = "jetgate can use the files as they are. Please report this: https://github.com/blackshrub/jetgate/issues";
         Err(vec![Problem::new(At::default(), what, Fix::Do(fix.to_owned()))])
     }

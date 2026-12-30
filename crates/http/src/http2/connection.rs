@@ -251,6 +251,8 @@ pub struct Connection {
     /// How many more streams may end by a reset that the client sent or caused.
     resets: u32,
     closing: Closing,
+    /// So many streams were opened since the client was asked to open no more.
+    late: u32,
     /// The client is going to close the connection.
     leaving: bool,
     failed: Option<Error>,
@@ -290,6 +292,7 @@ impl Connection {
             patience: PATIENCE,
             resets: limits.streams.saturating_mul(4),
             closing: Closing::No,
+            late: 0,
             leaving: false,
             failed: None,
             limits,
@@ -643,6 +646,14 @@ impl Connection {
         }
 
         self.last = id;
+        if self.closing == Closing::Asked {
+            // It may not know yet that it was asked to leave, but not for ever.
+            self.late += 1;
+            if self.late > self.limits.streams {
+                self.closing = Closing::Last;
+                write_goaway(&mut self.output, id, Code::NoError);
+            }
+        }
         if self.streams.len() >= self.limits.streams as usize {
             return self.refuse(id, end, Code::Refused);
         }
@@ -1459,6 +1470,20 @@ pub(super) mod tests {
         let mut client = Client::new(LIMITS);
         let failed = (1..999).step_by(2).find(|&stream| client.receive(&frame(HEADERS, 5, stream, &[0x82])).is_err());
         assert_eq!(failed, Some(81));
+    }
+
+    #[test]
+    fn a_client_that_does_not_leave_is_not_heard() {
+        let mut client = Client::new(Limits { streams: 3, ..LIMITS });
+        client.server.shutdown();
+        client.output();
+        let mut heard = |stream| {
+            client.open(stream, "GET", &[]);
+            client.server.respond(stream, 200, NONE, true);
+            client.events().len()
+        };
+        assert_eq!([1, 3, 5, 7, 9, 11].map(|stream| heard(stream) > 0), [true, true, true, true, false, false]);
+        assert!(client.server.is_finished());
     }
 
     #[test]

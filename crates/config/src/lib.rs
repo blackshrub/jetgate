@@ -14,6 +14,7 @@ pub mod nginx;
 pub mod pattern;
 pub mod quick;
 pub mod report;
+pub mod secret;
 mod texts;
 pub mod tree;
 pub mod types;
