@@ -457,11 +457,15 @@ class Refused(SystemExit):
     """The server closed connections or answered with an error while it had this load."""
 
 
-def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, checked=False, scheme="http", program="wrk"):
-    """Loads one server, whose answers have to be at least `size` bytes. Returns requests per second, the time 99% stayed within in ms, and the number of requests."""
+def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, checked=False, scheme="http", program="wrk", opening=0):
+    """Loads one server, whose answers have to be at least `size` bytes. Returns requests per second, the time 99% stayed within in ms, and the number of requests.
+
+    What is asked in the first `opening` seconds, while thousands of connections open, does not count.
+    """
     threads, connections = split(len(cores), connections)
     OPENED.update(threads=threads, connections=connections)
-    command = ["taskset", "-c", ",".join(cores), program, f"-t{threads}", f"-c{connections}", f"-d{seconds}s", "--timeout", "20s", "--latency", *more]
+    first = [f"--warmup={opening}s"] if opening else []
+    command = ["taskset", "-c", ",".join(cores), program, f"-t{threads}", f"-c{connections}", f"-d{seconds}s", "--timeout", "20s", "--latency", *first, *more]
     run = subprocess.run([*command, f"{scheme}://127.0.0.1:{port}{path}"], capture_output=True, text=True)
     out = run.stdout
     if run.returncode:
@@ -485,6 +489,8 @@ def wrk(cores, port, seconds, connections, more=(), path="/", size=1024, *, chec
     if not times.keys() >= {*SPREAD.values()} or [times[part] for part in sorted(times)] != sorted(times.values()):
         sys.exit(f"port {port} has no usable spread of response times. bench/loads.sh builds the {program} that prints it.\n{out}")
     OPENED.update({name: times[part] for name, part in SPREAD.items()})
+    if opening:
+        OPENED.update(warm_s=opening, warm_requests=int(re.search(r"Warm-up: (\d+) requests", out)[1]))
     return float(rate[1]), times[99], int(count)
 
 
@@ -606,10 +612,12 @@ def compare(title, names, pids, load, rounds, notes=None, cores=()):
                 after = cpu(pids[port])
                 # A client with fewer threads than cores is at its limit when all of its threads are.
                 able = {name: min(len(own), OPENED.get("threads", len(own))) if name == "wrk" else len(own) for name, own in HELPERS.items()}
-                helped = {name: (spent(own) - helped[name]) / (count / rate) / able[name] for name, own in HELPERS.items()}
-                cost, peak = (after - before) / count * 1e6, max(amounts)
+                # The processor time is that of the warm-up too.
+                took, answered = count / rate + OPENED.get("warm_s", 0), count + OPENED.get("warm_requests", 0)
+                helped = {name: (spent(own) - helped[name]) / took / able[name] for name, own in HELPERS.items()}
+                cost, peak = (after - before) / answered * 1e6, max(amounts)
                 # The time that wrk measured, without its start and its end.
-                busy = (after - before) / (count / rate) / len(cores) if cores else 1
+                busy = (after - before) / took / len(cores) if cores else 1
                 sample = {"case": title, "round": n + 1, "position": position, "port": port, "server": names[port],
                           "requests": count, "requests_s": rate, "p99_ms": slowest, "cpu_us": cost, "pss_mb": peak,
                           "cpu_before_s": before, "cpu_after_s": after, **OPENED, **({"busy": round(busy, 4), **where} if cores else {}),
@@ -620,7 +628,7 @@ def compare(title, names, pids, load, rounds, notes=None, cores=()):
                 sample["mhz"] = round(sum(clocks) / len(clocks), 1)
                 # In percent of what the cores of the server can do in this time.
                 used = sum(now - stray.get(pid, 0) for pid, now in others(pids[port], near).items())
-                sample["others"] = round(100 * used / (count / rate) / len(cores), 3)
+                sample["others"] = round(100 * used / took / len(cores), 3)
                 # A core that waits reports less than it would give.
                 if sample["others"] <= 1 and (busy < BUSY or sample["mhz"] >= 0.97 * limit):
                     break

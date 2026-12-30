@@ -7,6 +7,7 @@ that images.sh and firewalls.sh made. Each server starts afresh and runs alone, 
 what these connections need. BENCH_SAMPLES gets one line for each number of connections. Run it several times and take the median.
 Up to 256 connections a server has the limits of bench/proxy.py. For more it starts again, with room for all of them.
 BENCH_ROOM=N sets that room, to find the better limits for a server. A sample takes five seconds, or BENCH_SECONDS.
+With 1,024 connections or more it takes one second longer, and the same load runs for three seconds before it, until all of them are open.
 """
 
 import functools
@@ -96,9 +97,10 @@ def main():
                 with running(commands, {PORT: name}) as pids:
                     for connections in (n for n in steps if n <= most):
                         title = f"{connections} connections"
-                        load = functools.partial(wrk, load_cores, connections=connections, more=more, path="/1k")
-                        # Thousands of connections need some time until all of them are open.
-                        tried(title, name, PORT, pids, load, (SECONDS or 5) + 2 * (connections >= 1024), server, WARM * (guarded and name == FEWER))
+                        # How fast a server takes thousands of new connections is not what this test compares.
+                        opening = 3 * (connections >= 1024)
+                        load = functools.partial(wrk, load_cores, connections=connections, more=more, path="/1k", opening=opening)
+                        tried(title, name, PORT, pids, load, (SECONDS or 5) + (connections >= 1024), server, WARM * (guarded and name == FEWER))
             except SystemExit as reason:
                 print(f"{name} fails: {reason}", flush=True)
                 save_samples([{"case": f"up to {max(steps)} connections", "failed": name, "reason": str(reason)}])

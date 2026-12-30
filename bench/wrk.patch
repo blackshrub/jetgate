@@ -50,10 +50,135 @@ index fb191d5..f3b3d88 100644
  }
  
 diff --git a/src/wrk.c b/src/wrk.c
-index 51f46f7..687555e 100644
+index 51f46f7..2e462ed 100644
 --- a/src/wrk.c
 +++ b/src/wrk.c
-@@ -573,12 +573,12 @@ static void print_stats(char *name, stats *stats, char *(*fmt)(long double)) {
+@@ -7,6 +7,7 @@
+ static struct config {
+     uint64_t connections;
+     uint64_t duration;
++    uint64_t warmup;
+     uint64_t threads;
+     uint64_t timeout;
+     uint64_t pipeline;
+@@ -36,6 +37,8 @@ static struct http_parser_settings parser_settings = {
+ };
+ 
+ static volatile sig_atomic_t stop = 0;
++// Until all connections are open, nothing counts.
++static volatile sig_atomic_t warming = 0;
+ 
+ static void handler(int sig) {
+     stop = 1;
+@@ -52,6 +55,7 @@ static void usage() {
+            "    -H, --header      <H>  Add header to request      \n"
+            "        --latency          Print latency statistics   \n"
+            "        --timeout     <T>  Socket/request timeout     \n"
++           "        --warmup      <T>  Same load before the test  \n"
+            "    -v, --version          Print version details      \n"
+            "                                                      \n"
+            "  Numeric arguments may include a SI unit (1k, 1M, 1G)\n"
+@@ -101,6 +105,7 @@ int main(int argc, char **argv) {
+ 
+     cfg.host = host;
+ 
++    warming = cfg.warmup > 0;
+     for (uint64_t i = 0; i < cfg.threads; i++) {
+         thread *t      = &threads[i];
+         t->loop        = aeCreateEventLoop(10 + cfg.connections * 3);
+@@ -138,8 +143,14 @@ int main(int argc, char **argv) {
+     printf("Running %s test @ %s\n", time, url);
+     printf("  %"PRIu64" threads and %"PRIu64" connections\n", cfg.threads, cfg.connections);
+ 
++    if (warming) {
++        sleep(cfg.warmup);
++        warming = 0;
++    }
++
+     uint64_t start    = time_us();
+     uint64_t complete = 0;
++    uint64_t early    = 0;
+     uint64_t bytes    = 0;
+     errors errors     = { 0 };
+ 
+@@ -151,6 +162,7 @@ int main(int argc, char **argv) {
+         pthread_join(t->thread, NULL);
+ 
+         complete += t->complete;
++        early    += t->early;
+         bytes    += t->bytes;
+ 
+         errors.connect += t->errors.connect;
+@@ -175,6 +187,8 @@ int main(int argc, char **argv) {
+     print_stats("Req/Sec", statistics.requests, format_metric);
+     if (cfg.latency) print_stats_latency(statistics.latency);
+ 
++    if (cfg.warmup) printf("  Warm-up: %"PRIu64" requests\n", early);
++
+     char *runtime_msg = format_time_us(runtime_us);
+ 
+     printf("  %"PRIu64" requests in %s, %sB read\n", complete, runtime_msg, format_binary(bytes));
+@@ -283,6 +297,7 @@ static int record_rate(aeEventLoop *loop, long long id, void *data) {
+         thread->start    = time_us();
+     }
+ 
++    if (warming) thread->start = time_us();
+     if (stop) aeStop(loop);
+ 
+     return RECORD_INTERVAL_MS;
+@@ -327,8 +342,13 @@ static int response_complete(http_parser *parser) {
+     uint64_t now = time_us();
+     int status = parser->status_code;
+ 
+-    thread->complete++;
+-    thread->requests++;
++    bool counts = !warming;
++    if (counts) {
++        thread->complete++;
++        thread->requests++;
++    } else {
++        thread->early++;
++    }
+ 
+     if (status > 399) {
+         thread->errors.status++;
+@@ -341,7 +361,7 @@ static int response_complete(http_parser *parser) {
+     }
+ 
+     if (--c->pending == 0) {
+-        if (!stats_record(statistics.latency, now - c->start)) {
++        if (counts && !stats_record(statistics.latency, now - c->start)) {
+             thread->errors.timeout++;
+         }
+         c->delayed = cfg.delay;
+@@ -437,7 +457,7 @@ static void socket_readable(aeEventLoop *loop, int fd, void *data, int mask) {
+         if (http_parser_execute(&c->parser, &parser_settings, c->buf, n) != n) goto error;
+         if (n == 0 && !http_body_is_final(&c->parser)) goto error;
+ 
+-        c->thread->bytes += n;
++        if (!warming) c->thread->bytes += n;
+     } while (n == RECVBUF && sock.readable(c) > 0);
+ 
+     return;
+@@ -474,6 +494,7 @@ static struct option longopts[] = {
+     { "header",      required_argument, NULL, 'H' },
+     { "latency",     no_argument,       NULL, 'L' },
+     { "timeout",     required_argument, NULL, 'T' },
++    { "warmup",      required_argument, NULL, 'W' },
+     { "help",        no_argument,       NULL, 'h' },
+     { "version",     no_argument,       NULL, 'v' },
+     { NULL,          0,                 NULL,  0  }
+@@ -513,6 +534,9 @@ static int parse_args(struct config *cfg, char **url, struct http_parser_url *pa
+                 if (scan_time(optarg, &cfg->timeout)) return -1;
+                 cfg->timeout *= 1000;
+                 break;
++            case 'W':
++                if (scan_time(optarg, &cfg->warmup)) return -1;
++                break;
+             case 'v':
+                 printf("wrk %s [%s] ", VERSION, aeGetApiName());
+                 printf("Copyright (C) 2012 Will Glozer\n");
+@@ -573,12 +597,12 @@ static void print_stats(char *name, stats *stats, char *(*fmt)(long double)) {
  }
  
  static void print_stats_latency(stats *stats) {
@@ -68,3 +193,15 @@ index 51f46f7..687555e 100644
          print_units(n, format_time_us, 10);
          printf("\n");
      }
+diff --git a/src/wrk.h b/src/wrk.h
+index 2d0ac84..07a631c 100644
+--- a/src/wrk.h
++++ b/src/wrk.h
+@@ -30,6 +30,7 @@ typedef struct {
+     struct addrinfo *addr;
+     uint64_t connections;
+     uint64_t complete;
++    uint64_t early;
+     uint64_t requests;
+     uint64_t bytes;
+     uint64_t start;

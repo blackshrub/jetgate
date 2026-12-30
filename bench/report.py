@@ -253,8 +253,10 @@ def field_round(path, cores, field, clock, topology, reserved):
             if ((field in ("http2", "http3")) != ("streams" in row)
                     or not all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in metrics)):
                 raise ValueError(f"invalid measurement for {key}")
-            cost = (row["cpu_after_s"] - row["cpu_before_s"]) * 1e6 / row["requests"]
-            if not math.isclose(cost, row["cpu_us"]) or not math.isclose(cost * row["requests_s"] / (cores * 1e6), row["busy"], abs_tol=0.000051):
+            # A warm-up costs processor time too, and its requests count for that alone.
+            spent, took = row["cpu_after_s"] - row["cpu_before_s"], row["requests"] / row["requests_s"] + row.get("warm_s", 0)
+            cost = spent * 1e6 / (row["requests"] + row.get("warm_requests", 0))
+            if not math.isclose(cost, row["cpu_us"]) or not math.isclose(spent / took / cores, row["busy"], abs_tol=0.000051):
                 raise ValueError(f"the CPU counters disagree for {key}")
             usage = (row["busy"], row["application_busy"], row["wrk_busy"])
             if (not all(math.isfinite(x) and x >= 0 for x in usage) or not 0 <= row["others"] <= 1

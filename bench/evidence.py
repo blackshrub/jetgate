@@ -156,7 +156,7 @@ def tally(all_of_it, firewall=None):
 
 def every_sample(measured, out):
     """All samples as one table, a line for each server, load and pass."""
-    keys = ("requests_s", "p50_ms", "p90_ms", "p99_ms", "p999_ms", "cpu_us", "pss_mb", "requests", "connections", "streams", "threads", "busy", "application_busy", "wrk_busy", "mhz", "others")
+    keys = ("requests_s", "p50_ms", "p90_ms", "p99_ms", "p999_ms", "cpu_us", "pss_mb", "requests", "connections", "streams", "threads", "busy", "application_busy", "wrk_busy", "mhz", "others", "warm_s", "warm_requests")
     lines = csv.writer(out, lineterminator="\n")
     lines.writerow(["cores", "firewall", "workload", "load", "server", "pass", *keys])
     for (cores, field), (samples, _) in sorted(measured.items()):
