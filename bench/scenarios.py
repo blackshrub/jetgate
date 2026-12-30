@@ -2,12 +2,13 @@
 """What a web server does besides forwarding: files, answers from its cache, HTTPS, HTTP/2, HTTP/3 and a steady load.
 
 usage: bench/scenarios.py [--check] SCENARIO JETGATE [NAME...]
-SCENARIO is files, cache, https, handshakes, http2, http3 or steady. JETGATE is the binary to test. NAME limits the test to some of the other
+SCENARIO is files, cache, https, handshakes, http2, http3 or steady, and with the OWASP rules guardedhttps or guardedhandshakes. JETGATE is the binary to test. NAME limits the test to some of the other
 servers. With --check it only looks whether each server does what the scenario asks of it, in a few seconds. It needs root, wrk,
 curl and openssl, and for the last three the programs that loads.sh builds. IMAGES is the folder that images.sh made. Each server
 starts afresh and runs alone, on two cores or on BENCH_CORES, with 32 and with 4 connections for each core. A sample takes five
 seconds, or BENCH_SECONDS. BENCH_SAMPLES gets one line for each. Run it several times and take the median.
 Handshakes are more work for the client than for the server, so wrk gets six cores for each one of the server.
+With the rules every request is different, and a server that lets an attack through is not measured.
 """
 
 import contextlib
@@ -21,6 +22,7 @@ import sys
 import time
 
 from common import (
+    ATTACKS,
     CORES,
     FEW,
     FOLDER,
@@ -34,22 +36,26 @@ from common import (
     beside,
     certificate,
     content,
+    different,
     isolate,
     ours,
     parts,
+    rules,
     running,
     save_samples,
     setup,
     split,
     status,
+    stops_attacks,
     tried,
     wrk,
 )
-from servers import CACHES, QUIC, SERVERS, program
+from servers import CACHES, FEWER, FIREWALLS, QUIC, SERVERS, WARM, program
 
 APPLICATION, PORT = 38080, 38081
 #: Streams on one connection at the same time, for HTTP/2 and HTTP/3.
 STREAMS = 10
+SCENES = ("files", "cache", "https", "handshakes", "http2", "http3", "steady", "guardedhttps", "guardedhandshakes")
 #: Requests per second for each core of the server.
 STEADY = (10000, 30000)
 #: A thousand pages, one after the other.
@@ -99,10 +105,13 @@ def speaks(port, scheme, version, path):
 def main():
     check = "--check" in sys.argv
     rest = [word for word in sys.argv[1:] if word != "--check"]
-    if len(rest) < 2 or rest[0] not in ("files", "cache", "https", "handshakes", "http2", "http3", "steady"):
+    if len(rest) < 2 or rest[0] not in SCENES:
         sys.exit(__doc__)
     isolate()
     scene, jetgate, *chosen = rest
+    guarded, scene = scene.startswith("guarded"), scene.removeprefix("guarded")
+    field = FIREWALLS if guarded else SERVERS
+    setups = {base: rules(base) for base in {base for *_, base, _ in FIREWALLS.values()}} if guarded else {}
     server, backend, load_cores = parts(heavy=6 if scene == "handshakes" else 0)
     www = content({"1k": 1024, "64k": 65536})
     # The same work for every server: TLS 1.3 with the cipher and the key exchange that most browsers use on a server.
@@ -116,12 +125,16 @@ def main():
     scheme = "https" if tls else "http"
     pull = functools.partial(wrk, load_cores, scheme=scheme)
     push = functools.partial(h2load, load_cores, more=["--alpn-list=h3" if scene == "http3" else "--alpn-list=h2"])
-    again = [*SAME, "-H", "Connection: close"]
+    again = different(close=True) if guarded else [*SAME, "-H", "Connection: close"]
+    small, big = (different(), different("/64k")) if guarded else (SAME, SAME)
     # A handshake costs wrk more than the server. So it also gets the second thread of its cores, and each thread the same connections.
     every = sorted(beside(load_cores), key=int)
     if scene == "handshakes" and "wrk" in HELPERS:
         HELPERS["wrk"] = every
-    all_busy = max(1, round(MANY / len(every))) * len(every)
+
+    def all_busy(connections):
+        return max(1, round(connections / len(every))) * len(every)
+
     # The name of each case, how the load is made, its connections, its options, the path and the size of the answer.
     cases = {
         "files": [
@@ -136,13 +149,13 @@ def main():
             ("from the cache, 64 KB", pull, MANY, SAME, "/64k", 65536),
         ],
         "https": [
-            ("HTTPS, 1 KB", pull, MANY, SAME, "/1k", 1024),
-            (f"HTTPS, 1 KB, {FEW} connections", pull, FEW, SAME, "/1k", 1024),
-            ("HTTPS, 64 KB", pull, MANY, SAME, "/64k", 65536),
+            ("HTTPS, 1 KB", pull, MANY, small, "/1k", 1024),
+            (f"HTTPS, 1 KB, {FEW} connections", pull, FEW, small, "/1k", 1024),
+            ("HTTPS, 64 KB", pull, MANY, big, "/64k", 65536),
         ],
         # The time wrk gives begins after the handshake, so only the number, the processor time and the memory count here.
         "handshakes": [
-            ("HTTPS, a new connection each time", functools.partial(wrk, every, scheme=scheme), all_busy, again, "/1k", 1024)
+            ("HTTPS, a new connection each time", functools.partial(wrk, every, scheme=scheme), MANY, again, "/1k", 1024)
         ],
         "http2": [("HTTP/2, 1 KB", push, MANY, None, "/1k", 1024), (f"HTTP/2, 1 KB, {FEW} connections", push, FEW, None, "/1k", 1024)],
         "http3": [("HTTP/3, 1 KB", push, MANY, None, "/1k", 1024), (f"HTTP/3, 1 KB, {FEW} connections", push, FEW, None, "/1k", 1024)],
@@ -162,13 +175,15 @@ def main():
         shutil.rmtree(FOLDER / name, ignore_errors=True)
         options = {"tls": tls, "cache": scene == "cache"}
         if name == "jetgate":
-            return ours(jetgate, PORT, APPLICATION, workers=CORES, files=www if scene == "files" else None, **options)
-        image, path, configure, files = SERVERS[name]
+            return ours(jetgate, PORT, APPLICATION, workers=CORES, rules=setups.get("modsecurity"), files=www if scene == "files" else None, **options)
+        image, path, configure, files, *firewall = field[name]
+        if firewall:
+            options.update(rules=setups[firewall[0]], module=firewall[1])
         able = {"files": files, "cache": name in CACHES, "http3": name in QUIC}.get(scene, True)
         found = able and program(image, path)
         return configure(found, setup(name, PORT, APPLICATION, www, CORES, quic=scene == "http3", **options)) if found else None
 
-    for name in [*(chosen or SERVERS), "jetgate"]:
+    for name in [*(chosen or field), "jetgate"]:
         if not (start := command(name)):
             continue
         # The settings of the load are not for the servers.
@@ -179,13 +194,21 @@ def main():
                 if scene == "cache":
                     for page in ["/1k", "/64k", *(f"/1k?page={n}" for n in range(1000))] if not check else ["/1k", "/1k"]:
                         status(PORT, page)
+                if guarded:
+                    stops_attacks(name, PORT, scheme)
+                    print(f"{name} answered 403 to the {len(ATTACKS)} attacks", flush=True)
                 if check:
                     print(f"{name}: {looks(scene, scheme, cases, pids)}", flush=True)
                     continue
                 for title, load, connections, more, path, size in cases:
                     OPENED.clear()
+                    few = guarded and name == FEWER
+                    if few:
+                        connections = min(connections, FEW)
+                    if scene == "handshakes":
+                        connections = all_busy(connections)
                     what = {"more": more} if more is not None else {}
-                    tried(title, name, PORT, pids, functools.partial(load, connections=connections, path=path, size=size, **what), seconds, server)
+                    tried(title, name, PORT, pids, functools.partial(load, connections=connections, path=path, size=size, **what), seconds, server, WARM * few)
         except SystemExit as reason:
             print(f"{name} fails: {reason}", flush=True)
             save_samples([{"case": scene, "failed": name, "reason": str(reason)}])

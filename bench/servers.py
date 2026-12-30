@@ -36,12 +36,14 @@ TEMPORARY = " ".join(f"{kind}_temp_path {kind};" for kind in ("client_body", "pr
 
 def nginx_family(command, s):
     forward = 'proxy_pass http://application; proxy_http_version 1.1; proxy_set_header Connection "";'
+    # Room for a whole answer of 64 KB, which otherwise goes through a file or in pieces of 8 KB.
+    large = "proxy_buffer_size 16k; proxy_buffers 8 32k; proxy_busy_buffers_size 64k;"
     load = f"load_module {s.module};" if s.rules else ""
     guard = f"modsecurity on; modsecurity_rules_file {s.rules};" if s.rules else ""
     listen, store = f"listen 127.0.0.1:{s.port} reuseport backlog=4096;", ""
     if s.tls:
         listen = f"listen 127.0.0.1:{s.port} ssl reuseport backlog=4096; http2 on; ssl_certificate {s.tls.cert}; ssl_certificate_key {s.tls.key};"
-        listen += f" listen 127.0.0.1:{s.port} quic reuseport; http3 on;" if s.quic else ""
+        listen += f" listen 127.0.0.1:{s.port} quic reuseport; http3 on; quic_gso on;" if s.quic else ""
     if s.cache:
         store = f"proxy_cache_path {s.folder}/cache levels=1:2 keys_zone=answers:32m max_size=256m inactive=1h use_temp_path=off;\n"
         forward += " proxy_cache answers; proxy_cache_lock on;"
@@ -52,7 +54,7 @@ def nginx_family(command, s):
         "open_file_cache max=1000 inactive=60s;\n"
         f"{store}upstream application {{ server 127.0.0.1:{s.application}; keepalive {max(256, s.connections)}; keepalive_requests 1000000000; }}\n"
         # What each size is fastest with. With sendfile and tcp_nopush, one in a hundred answers of 64 KB would come 40 ms late.
-        f"server {{ {listen} {guard} location / {{ {forward} }} location /64k {{ sendfile on; {forward} }}\n"
+        f"server {{ {listen} {guard} location / {{ {forward} }} location /64k {{ sendfile on; {large} {forward} }}\n"
         f"location /files/ {{ alias {s.www}/; }} location /files/64k {{ sendfile on; alias {s.www}/64k; }} }} }}\n"
     )
     return [*command, "-p", f"{s.folder}/", "-c", f"{s.folder}/nginx.conf", "-e", f"{s.folder}/error.log"]
@@ -115,8 +117,10 @@ def haproxy(command, s):
     if s.cache:
         store = "cache answers\n total-max-size 256\n max-object-size 1000000\n max-age 3600\n"
         check += " http-request cache-use answers\n http-response cache-store answers\n"
+    # Its manual says so for networks that are as fast as this one.
+    pacing = " tune.quic.fe.tx.pacing off\n" if s.quic else ""
     (s.folder / "haproxy.cfg").write_text(
-        f"global\n nbthread {s.workers}\n tune.bufsize 65536\n maxconn 20000\n"
+        f"global\n nbthread {s.workers}\n tune.bufsize 65536\n maxconn 20000\n{pacing}"
         "defaults\n mode http\n timeout connect 1s\n timeout client 60s\n timeout server 60s\n http-reuse always\n"
         f"{store}frontend f\n{bind}{check} default_backend b\n"
         f"backend b\n server s 127.0.0.1:{s.application}\n{agent}"
@@ -245,7 +249,7 @@ def varnish(command, s):
             f'frontend = {{\n host = "127.0.0.1"\n port = "{s.port}"\n}}\npem-file = "{s.tls.both}"\n'
         )
         listen = ["-A", f"{s.folder}/tls.cfg", "-p", "feature=+http2"]
-    options = ["-p", f"thread_pools={s.workers}", "-p", "thread_pool_min=200", "-s", f"malloc,{128 * s.workers}m"]
+    options = ["-p", f"thread_pools={s.workers}", "-p", "thread_pool_min=200", "-p", f"thread_pool_max={max(5000, 2 * s.connections // s.workers)}", "-s", f"malloc,{128 * s.workers}m"]
     return [*command, "-F", *listen, "-f", f"{s.folder}/default.vcl", "-n", f"{s.folder}/run", "-T", "none", *options]
 
 
@@ -268,7 +272,7 @@ def apache(command, s):
         # The fastest of six ways to split it up. With fewer threads in a process it drops a connection now and then.
         f"ServerLimit {processes}\nStartServers {processes}\nMaxRequestWorkers {64 * processes}\n"
         f"ThreadLimit 64\nThreadsPerChild 64\nMinSpareThreads 1\nMaxSpareThreads {64 * processes}\n"
-        "AsyncRequestWorkerFactor 32\nMaxKeepAliveRequests 0\nKeepAliveTimeout 60\nEnableSendfile On\n"
+        "AsyncRequestWorkerFactor 32\nMaxKeepAliveRequests 0\nKeepAliveTimeout 60\nEnableSendfile On\nProxyIOBufferSize 65536\n"
         f'ProxyPass "/files" "!"\nProxyPass "/" "http://127.0.0.1:{s.application}/" enablereuse=on keepalive=On\n'
         f'Alias "/files" "{s.www}"\n<Directory "{s.www}">\nRequire all granted\n</Directory>\n'
         + extra
@@ -285,7 +289,7 @@ def lighttpd(command, s):
         f'server.modules = ("mod_alias", "mod_proxy"{tls[0]})\n{tls[1]}'
         f'server.port = {s.port}\nserver.bind = "127.0.0.1"\nserver.document-root = "{s.www}"\n'
         f"server.max-worker = {s.workers}\nserver.max-connections = 16384\nserver.max-fds = 40000\n"
-        f'server.max-keep-alive-requests = 0\nserver.errorlog = "{s.folder}/error.log"\n'
+        f'server.max-keep-alive-requests = 65535\nserver.errorlog = "{s.folder}/error.log"\n'
         f'$HTTP["url"] =~ "^/files/" {{ alias.url = ("/files/" => "{s.www}/") }}\n'
         f'else {{ proxy.server = ("" => (("host" => "127.0.0.1", "port" => {s.application}))) }}\n'
     )
@@ -308,12 +312,13 @@ def litespeed(command, s):
         )
     (conf / "httpd_config.conf").write_text(
         "serverName bench\nuser nobody\ngroup nogroup\npriority 0\n"
-        f"httpdWorkers {s.workers}\nenableChroot 0\ninMemBufSize 60M\nswappingDir /tmp/swap\nmime conf/mime.properties\n"
+        # It takes at most 16, and with a larger number it falls back to 8.
+        f"httpdWorkers {min(16, s.workers)}\nenableChroot 0\ninMemBufSize 60M\nswappingDir /tmp/swap\nmime conf/mime.properties\n"
         f"errorlog {s.folder}/error.log {{\n logLevel ERROR\n debugLevel 0\n rollingSize 10M\n}}\n"
-        f"tuning {{\n quicEnable {int(s.quic)}\n maxConnections 16384\n connTimeout 300\n maxKeepAliveReq 1000000000\n keepAliveTimeout 60\n"
-        " maxCachedFileSize 65536\n totalInMemCacheSize 64M\n maxMMapFileSize 1M\n totalMMapCacheSize 64M\n useSendfile 1\n"
+        f"tuning {{\n quicEnable {int(s.quic)}\n maxConnections 16384\n connTimeout 300\n maxKeepAliveReq 32767\n keepAliveTimeout 60\n"
+        " maxCachedFileSize 16384\n totalInMemCacheSize 64M\n maxMMapFileSize 1M\n totalMMapCacheSize 64M\n useSendfile 1\n"
         " enableGzipCompress 0\n enableBrCompress 0\n}\n"
-        f"extprocessor application {{\n type proxy\n address http://127.0.0.1:{s.application}\n maxConns {max(256, s.connections)}\n pcKeepAliveTimeout 60\n"
+        f"extprocessor application {{\n type proxy\n address http://127.0.0.1:{s.application}\n maxConns {min(10000, max(256, s.connections))}\n pcKeepAliveTimeout 60\n"
         " initTimeout 60\n retryTimeout 0\n respBuffer 0\n}\n"
         f"virtualhost bench {{\n vhRoot {s.folder}/\n configFile {s.folder}/vhost.conf\n allowSymbolLink 1\n enableScript 0\n restrained 0\n}}\n"
         f"listener web {{\n address 127.0.0.1:{s.port}\n reusePort 1\n {secure}\n map bench *\n}}\n{guard}"
@@ -333,7 +338,11 @@ def pingora(command, s):
 
 
 def zentinel(command, s):
-    """Zentinel is built on Pingora. Its firewall is a separate program that it asks about every request, as its makers show it."""
+    """Zentinel is built on Pingora. Its firewall is a separate program that it asks about every request, as its makers show it.
+
+    It leaves a quarter of 16 cores idle and more than half of 32. Neither more connections to that program (4 to 64) nor more calls at the
+    same time (100 to 1,024) changes that, so both stay as they are.
+    """
     command = ["chroot", "--userspec=65534:65534", *command[1:]]
     agent = asks = ""
     if s.rules:
@@ -397,3 +406,7 @@ FIREWALLS = {
     "Caddy": ("caddy-coraza", "/usr/bin/caddy", caddy, "Coraza", "coraza", ""),
     "Traefik": ("traefik", "/usr/local/bin/traefik", traefik, "Coraza, as WebAssembly", "coraza-old", ""),
 }
+#: Its firewall needs about 150 MB for every request that runs at the same time, so it gets four connections for each core. It makes
+#: them when they are needed first and drops them when it is idle, so it gets some seconds of each load before that is measured. With 2 cores
+#: it is at its full rate after 2 seconds, with 16 after 12.
+FEWER, WARM = "Traefik", 4 + int(os.getenv("BENCH_CORES", "2"))

@@ -73,6 +73,14 @@ function request()
 end
 """
 
+#: What every firewall has to stop before it is measured.
+ATTACKS = [
+    "/1k?id=1%27%20UNION%20SELECT%20username,password%20FROM%20users--%20-",
+    "/1k?q=%3Cscript%3Ealert(document.cookie)%3C/script%3E",
+    "/1k?file=../../../../etc/passwd",
+    "/1k?cmd=;cat%20/etc/passwd",
+]
+
 
 def isolate():
     """Starts the script again in a network and a file system view of its own.
@@ -157,11 +165,23 @@ def content(sizes):
     return folder
 
 
-def different():
-    """The options for wrk that send a different request each time."""
-    script = FOLDER / "different.lua"
-    script.write_text(DIFFERENT)
+def guarded(test):
+    """Whether this test of lanes.py runs the servers with the OWASP rules."""
+    return test == "with" or test.startswith("guarded")
+
+
+def different(path="/1k", close=False):
+    """The options for wrk that send a different request each time, with `close` over a new connection each."""
+    script = FOLDER / f"different-{path.strip('/')}{'-close' * close}.lua"
+    script.write_text(DIFFERENT.replace('"/1k?', f'"{path}?').replace("  })", '    ["Connection"] = "close",\n  })' if close else "  })"))
     return ["-s", str(script)]
+
+
+def stops_attacks(name, port, scheme="http"):
+    """Ends the test when the firewall lets one of the attacks through."""
+    answers = [status(port, attack, scheme=scheme) for attack in ATTACKS]
+    if answers != ["403"] * len(ATTACKS):
+        sys.exit(f"{name} did not stop every attack: {' '.join(answers)}")
 
 
 def certificate():
@@ -371,26 +391,44 @@ def status(port, target, wanted="%{http_code}", scheme="http"):
 
 @contextlib.contextmanager
 def running(commands, names, secure=()):
-    """Starts `{port: (cores, command)}`, waits until all of them answer, and stops them at the end. The ports in `secure` speak HTTPS."""
+    """Starts `{port: (cores, command)}` and stops them at the end. The ports in `secure` speak HTTPS.
+
+    The application comes first, and each server starts when the one before answers, because those with a firewall read thousands of rules
+    on the same cores. Among several, one that does not start leaves `names` and the samples say so. The test of the others goes on.
+    """
     processes = {}
+
+    def stop(*ended):
+        for how in (signal.SIGTERM, signal.SIGKILL):
+            for process in ended:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(process.pid, how)
+            for process in ended:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(3)
+
     try:
-        for port, (cores, command) in commands.items():
-            processes[port] = subprocess.Popen(["taskset", "-c", ",".join(cores), *command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        for port, process in processes.items():
-            deadline = time.time() + 20
-            while status(port, "/1k?page=1", "%{http_code} %{size_download}", "https" if port in secure else "http") != "200 1024":
+        for port in sorted(commands, key=lambda port: port in names):
+            cores, command = commands[port]
+            process = processes[port] = subprocess.Popen(
+                ["taskset", "-c", ",".join(cores), *command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True
+            )
+            answer = ("/1k?page=1", "%{http_code} %{size_download}", "https" if port in secure else "http")
+            deadline = time.time() + 30
+            while (found := status(port, *answer)) != "200 1024":
                 if time.time() > deadline or process.poll() is not None:
-                    sys.exit(f"{names.get(port, 'the backend')} does not answer")
+                    ended = f"ended with status {process.returncode}" if process.returncode is not None else f"answers {found!r} after 30 seconds"
+                    reason = f"{names.get(port, 'the application')} does not start, it {ended}"
+                    if port not in names or names[port] == "jetgate" or len(names) == 1:
+                        sys.exit(reason)
+                    print(reason, flush=True)
+                    save_samples([{"case": "the start", "failed": names.pop(port), "reason": reason}])
+                    stop(processes.pop(port))
+                    break
                 time.sleep(0.1)
         yield {port: tree(process.pid) for port, process in processes.items()}
     finally:
-        for how in (signal.SIGTERM, signal.SIGKILL):
-            for process in processes.values():
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, how)
-            for process in processes.values():
-                with contextlib.suppress(subprocess.TimeoutExpired):
-                    process.wait(3)
+        stop(*processes.values())
 
 
 def split(cores, connections):
@@ -487,12 +525,16 @@ def watched(pids, cores=(), clocks=None):
         watcher.join()
 
 
-def tried(title, name, port, pids, load, seconds, cores):
-    """compare() for a server that runs alone. Without a completed request it gets a second chance, with four times the time.
+def tried(title, name, port, pids, load, seconds, cores, warm=0):
+    """compare() for one server. If it gives no answer or closes connections, it gets a second chance, with four times the time.
 
     If that fails too, the samples say so. A server that has more to do than it can may need longer than others for its first answers.
     One that carried a smaller load in this test and then refuses requests twice has a result as well: how many it refused. Ours may not.
+    Before it is measured, it gets `warm` seconds of the same load.
     """
+    if warm:
+        with contextlib.suppress(NoResponses, Refused):
+            load(port, seconds=warm)
     carried = False
     with contextlib.suppress(OSError, IndexError), open(os.environ.get("BENCH_SAMPLES", "")) as samples:
         carried = any(row.get("server") == name and "requests" in row for row in map(json.loads, samples))
@@ -503,13 +545,30 @@ def tried(title, name, port, pids, load, seconds, cores):
         try:
             return compare(title, {port: name}, pids, functools.partial(load, seconds=given), rounds=1, cores=cores)
         except (NoResponses, Refused) as reason:
-            if isinstance(reason, Refused) and (name == "jetgate" or not carried):
+            if isinstance(reason, Refused) and (name == "jetgate" or given > seconds and not carried):
                 raise
             print(f"{name} fails with {title} in {given} seconds: {reason}", flush=True)
             why, silent = str(reason), isinstance(reason, NoResponses)
         finally:
             OPENED.pop("second_try_s", None)
     save_samples([{"case": title, "failed": name, "no_responses" if silent else "refused": True, "seconds": [seconds, 4 * seconds], "reason": why}])
+
+
+def in_turn(title, names, pids, load, rounds, seconds, cores, warm=0):
+    """compare() for many servers. In the field, which has one round, a server that fails does not end the test of the others.
+
+    All of them get `warm` seconds of the same load before they are measured.
+    """
+    if rounds > 1:
+        for port in names if warm else ():
+            load(port, seconds=warm)
+        return compare(title, names, pids, functools.partial(load, seconds=seconds), rounds, cores=cores)
+    for port, name in names.items():
+        try:
+            tried(title, name, port, pids, load, seconds, cores, warm=warm)
+        except SystemExit as reason:
+            print(f"{name} fails: {reason}", flush=True)
+            save_samples([{"case": title, "failed": name, "reason": str(reason)}])
 
 
 def compare(title, names, pids, load, rounds, notes=None, cores=()):

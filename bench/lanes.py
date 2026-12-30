@@ -15,7 +15,7 @@ import sys
 import time
 from pathlib import Path
 
-from common import APART, all_of, topology
+from common import APART, all_of, guarded, topology
 
 BENCH = Path(__file__).resolve().parent
 #: Each test: its script, the seconds of a sample, and about how long it takes, because the longest one starts first.
@@ -24,6 +24,8 @@ TESTS = {
     "steady": (["scenarios.py", "steady"], 5, 230),
     "guardedcurve": (["connections.py", "--firewall"], 2, 200),
     "with": (["firewall.py"], 2, 150),
+    "guardedhttps": (["scenarios.py", "guardedhttps"], 2, 150),
+    "guardedhandshakes": (["scenarios.py", "guardedhandshakes"], 2, 80),
     "without": (["proxy.py"], 1, 100),
     "files": (["scenarios.py", "files"], 1, 95),
     "https": (["scenarios.py", "https"], 1, 95),
@@ -60,16 +62,16 @@ def main():
     def room(test, cores):
         """How many groups of cores a test takes: for the server, and for the application and the load."""
         # The client has six times the work of the server when every request needs a new connection.
-        helpers = 6 * cores + 8 if test == "handshakes" else max(16, math.ceil(1.75 * cores))
+        helpers = 6 * cores + 8 if test.endswith("handshakes") else max(16, math.ceil(1.75 * cores))
         server = math.ceil(cores / size)
         return server, min(math.ceil(helpers / size), len(groups) - server)
 
     for number in range(first, last + 1):
         begun = time.monotonic()
         # A larger server would wait for the client that opens the connections.
-        jobs = [(test, cores) for cores in order for test in only if test != "handshakes" or cores <= 8]
+        jobs = [(test, cores) for cores in order for test in only if not test.endswith("handshakes") or cores <= 8]
         # First the tests with a firewall, which matter most. Of the rest the large ones first and alone. The next round uses the cores the other way round, so nobody always has the same neighbour.
-        jobs.sort(key=lambda job: (job[0] not in ("with", "guardedcurve"), -sum(room(*job)), -TESTS[job[0]][2]))
+        jobs.sort(key=lambda job: (not guarded(job[0]), -sum(room(*job)), -TESTS[job[0]][2]))
         free, running = [*groups][:: 1 if number % 2 else -1], []
         while jobs or running:
             for job in [*jobs]:

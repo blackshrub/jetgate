@@ -53,6 +53,7 @@ PY
 { echo "cores for everything else: $BENCH_APART"; cat /proc/self/cgroup
   for part in system.slice user.slice init.scope; do echo "$part $(cat /sys/fs/cgroup/$part/cpuset.cpus.effective)"; done
   echo "clock: $(cat /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq | sort | uniq -c | xargs) kHz"
+  echo "deep sleep: $(for state in /sys/devices/system/cpu/cpu*/cpuidle/state*; do echo "$(cat "$state/name") $(cat "$state/disable")"; done | sort | uniq -c | awk '{ printf "%s%s on %d threads: %s", sep, $2, $1, $3 ? "off" : "on"; sep = ", " }')"
   echo "timers: $(systemctl list-timers --no-legend | wc -l)"; echo "kernel work: $(cat /sys/devices/virtual/workqueue/cpumask)"
   echo "too hot, times: $(cat /sys/devices/system/cpu/cpu*/thermal_throttle/package_throttle_count | sort -n | tail -1)"; } > results/calm.txt
 rm -f results/failed.txt results/overloaded.txt

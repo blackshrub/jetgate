@@ -27,16 +27,17 @@ from common import (
     parts,
     rules,
     running,
+    save_samples,
     setup,
     tried,
     wrk,
 )
-from servers import FIREWALLS, SERVERS, program
+from servers import FEWER, FIREWALLS, SERVERS, WARM, program
 
 APPLICATION, PORT = 38080, 38081
 STEPS = {0: (1, 4, 16, 64, 256), 10240: (1024, 4096, 10240)}
 #: The firewall of Traefik needs about 150 MB for every request that runs at the same time.
-MOST = {"Traefik": 64}
+MOST = {FEWER: 64}
 
 
 def main():
@@ -91,12 +92,16 @@ def main():
                 APPLICATION: behind,
                 PORT: (server, start),
             }
-            with running(commands, {PORT: name}) as pids:
-                for connections in (n for n in steps if n <= most):
-                    title = f"{connections} connections"
-                    load = functools.partial(wrk, load_cores, connections=connections, more=more, path="/1k")
-                    # Thousands of connections need some time until all of them are open.
-                    tried(title, name, PORT, pids, load, (SECONDS or 5) + 2 * (connections >= 1024), server)
+            try:
+                with running(commands, {PORT: name}) as pids:
+                    for connections in (n for n in steps if n <= most):
+                        title = f"{connections} connections"
+                        load = functools.partial(wrk, load_cores, connections=connections, more=more, path="/1k")
+                        # Thousands of connections need some time until all of them are open.
+                        tried(title, name, PORT, pids, load, (SECONDS or 5) + 2 * (connections >= 1024), server, WARM * (guarded and name == FEWER))
+            except SystemExit as reason:
+                print(f"{name} fails: {reason}", flush=True)
+                save_samples([{"case": f"up to {max(steps)} connections", "failed": name, "reason": str(reason)}])
 
 
 main()

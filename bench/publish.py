@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Puts the results of field.sh into docs/numbers.md, the pictures of the README and the website.
+"""Puts the results of field.sh into docs/numbers.md, README.md, its pictures and the website.
 
 usage: bench/publish.py RESULTS
-RESULTS is the folder that field.sh has filled. Each table of docs/numbers.md that stands between two marks is written anew. All tables, one file
-for each number of cores, and the raw samples go to bench/results/field.
+RESULTS is the folder that field.sh has filled. Everything in docs/numbers.md and README.md that stands between two marks is written anew. All
+tables, one file for each number of cores, and the raw samples go to bench/results/field.
 """
 
 import json
@@ -16,7 +16,8 @@ from pathlib import Path
 from statistics import median
 
 import pictures
-from report import DIFFERENT, OURS, field_results, field_samples, numbers, table, tables
+from evidence import MEASURES, every_sample, evidence, lost, tally
+from report import DIFFERENT, FIELDS, OURS, field_results, field_samples, numbers, table, tables
 from servers import SERVERS
 
 HERE = Path(__file__).resolve().parent
@@ -26,8 +27,6 @@ SCENES = (
     ("files", "file, 1 KB", "File"), ("cache", "from the cache, 1 KB", "Cache"), ("https", "HTTPS, 1 KB", "HTTPS"),
     ("handshakes", "HTTPS, a new connection each time", "New HTTPS connections"), ("http2", "HTTP/2, 1 KB", "HTTP/2"), ("http3", "HTTP/3, 1 KB", "HTTP/3"),
 )
-#: What is compared: its name in the samples, in words, and whether more is better.
-METRICS = (("requests_s", "requests per second", True), ("p99_ms", "99% within", False), ("cpu_us", "processor time", False), ("pss_mb", "memory", False))
 
 
 def the_machine(root):
@@ -36,6 +35,16 @@ def the_machine(root):
     day = datetime.fromtimestamp(max(path.stat().st_mtime for path in root.glob("*/*.jsonl")), UTC)
     return {"processor": re.sub(r"\(R\)|\(TM\)| CPU| @.*", "", facts["Model name"]).strip(), "cores": int(facts["Core(s) per socket"]) * int(facts["Socket(s)"]),
             "kernel": (root / "kernel.txt").read_text().split()[2].split("-")[0], "day": f"{day.day} {day:%B %Y}"}
+
+
+def placed(root, sizes):
+    """How many cores the server, the application and the load had, for each size: the first line of the samples of one test."""
+    found = {}
+    for cores in sizes:
+        with next((root / str(cores)).glob("with-*.jsonl")).open() as samples:
+            cpus = json.loads(next(samples))["cpus"]
+        found[cores] = {"server": len(cpus["server"]), "application": len(cpus["application"]), "load": len(cpus["wrk"])}
+    return found
 
 
 def middle(rows, metric):
@@ -88,47 +97,52 @@ def few_to_many(measured, cores):
     return table(["Connections", "Requests per second", "99% within", "Memory", "Next best server"], lines)
 
 
-def places(measured):
-    """In how many comparisons jetgate is first, and all those in which it is not."""
-    first, behind = 0, []
-    for (cores, field), (samples, _) in sorted(measured.items()):
-        for case, servers in by_case(samples).items():
-            for metric, words, more in METRICS:
-                values = {name: middle(rows, metric) for name, rows in servers.items()}
-                own = values.pop(OURS)
-                # The clock of a new connection stops before the handshake, and a steady load sets the rate for all who can keep up with it.
-                kept = field == "steady" and metric == "requests_s" and own > 0.99 * cores * int(re.sub(r"\D", "", case.split()[1]))
-                if (field, metric) == ("handshakes", "p99_ms") or kept or not values:
-                    continue
-                rival, best = (max if more else min)(values.items(), key=lambda pair: pair[1])
-                if own > best if more else own < best:
-                    first += 1
-                else:
-                    title = f"{cores} cores, {'1 connection' if case == '1 connections' else case}{', firewall on' if field in ('with', 'guardedcurve') else ''}"
-                    behind.append((title, words, *(f"{x:,.0f}" if x >= 1000 else f"{x:.3g}" for x in (own, best)), rival))
-    return first, behind
+def filled(page, marks):
+    """Writes everything between the marks of this page anew. Each mark has to be there once."""
+    words = page.read_text()
+    for name, new in marks.items():
+        words, found = re.subn(rf"(<!-- {name} -->\n).*?(<!-- end -->)", lambda m, new=new: f"{m[1]}{new}\n{m[2]}", words, flags=re.S)
+        if found != 1:
+            sys.exit(f"{page.name} needs one place marked {name}")
+    page.write_text(words)
 
 
-def for_the_website(measured, passes, clock, machine, first, behind):
-    """What the page with the results draws: rates by cores and by connections, the other scenes, and where another server leads."""
-    sizes = sorted({cores for cores, _ in measured})
-    large = max((n for n in sizes if n <= 32), default=sizes[-1])
-
-    def line(columns):
-        """{server: [rate or None, one for each column]}"""
-        return {name: [round(middle(c[name], "requests_s")) if name in c else None for c in columns] for name in sorted({name for c in columns for name in c})}
-
-    def curve(cores, field):
-        found = by_case(measured[cores, field][0])
-        return {"at": [int(case.split()[0]) for case in found], "rates": line(list(found.values()))}
-
-    return {
-        "passes": passes, "mhz": clock, "machine": machine, "first": first, "of": first + len(behind), "behind": behind,
-        "cores": {"at": sizes, **{field: line([by_case(measured[n, field][0])[DIFFERENT] for n in sizes]) for field in ("without", "with")}},
-        "connections": {str(n): {field: curve(n, field) for field in ("curve", "guardedcurve")} for n in (sizes[0], large)},
-        "scenes": {str(n): {title: {name: round(middle(rows, "requests_s")) for name, rows in by_case(measured[n, field][0])[case].items()}
-                            for field, case, title in SCENES if (n, field) in measured} for n in (sizes[0], large)},
+def front(page, servers, everything, behind):
+    """The numbers of README.md: beside the picture of the speed, under the map of all comparisons, and in the words for those who hear the pictures."""
+    own, *others = sorted(servers, key=lambda one: one["name"] != OURS)
+    checked = [one for one in others if one["with"]]
+    bare, second = (max(some, key=lambda one: one[way]["rate"]) for some, way in ((others, "without"), (checked, "with")))
+    if own["without"]["rate"] < bare["without"]["rate"] or own["with"]["rate"] < second["with"]["rate"]:
+        sys.exit(f"{page.name} calls jetgate the fastest with the firewall off and on, and one of the two is not so here.")
+    adds = {one["name"]: (one["with"]["us"] - one["without"]["us"]) / 1000 for one in (own, *checked)}
+    kept = sorted(one["with"]["left"] for one in checked)
+    times = int(own["with"]["rate"] / second["with"]["rate"])
+    rows = [
+        ("Requests per second, firewall off", f"**{own['without']['rate']:,}**", f"{bare['without']['rate']:,} ({bare['name']})"),
+        ("Requests per second, firewall on", f"**{own['with']['rate']:,}**", f"{second['with']['rate']:,} ({second['name']})"),
+        ("Processor time of the firewall for one request", f"**{adds[OURS]:.2g} ms**", f"{min(adds[one['name']] for one in checked):.2g} ms"),
+        ("99% of the responses at full load arrive within, firewall on", f"**{own['with']['ms']:.2g} ms**", f"{min(one['with']['ms'] for one in checked):.2g} ms"),
+    ]
+    ahead, level, _ = tally(everything)
+    total, sizes = sum(tally(everything)), everything["sizes"]
+    losses = f"\n\n<details>\n<summary>The {len(behind)} comparisons in which another server leads</summary>\n\n" + table([":Load", ":Measured", "jetgate", "Best", "Behind by", ":Server"], behind) + "\n\n</details>"
+    filled(page, {
+        "speed": table([":On two processor cores", "jetgate", "Second best"], rows)
+        + f"\n\nMost benchmarks leave security out. This one measures each server with the firewall off and on: jetgate keeps {100 * own['with']['left']:.0f}% of its throughput, the"
+        f"\nothers keep {100 * kept[0]:.0f}% to {100 * kept[-1]:.0f}%.",
+        "every": f"jetgate leads in **{ahead:,} of {total:,}** comparisons, on {sizes[0]} to {sizes[-1]} processor cores and with 1 to 10,240 connections, and {level} are level.{losses if behind else ''}",
+    })
+    words = page.read_text()
+    heard = {
+        "hero": (r"[\d,]+ requests per second on two processor cores with the firewall off, the highest rate of 15 web servers\. \d+ times", f"{own['without']['rate']:,} requests per second on two processor cores with the firewall off, the highest rate of 15 web servers. {times} times"),
+        "speed": (r"in both: .*? with the firewall\.", f"in both: {own['without']['rate']:,} and {own['with']['rate']:,}. The second fastest are {bare['name']} with {bare['without']['rate']:,} without and {second['name']} with {second['with']['rate']:,} with the firewall."),
+        "the table of technologies": (r"at \d+ times the throughput", f"at {times} times the throughput"),
     }
+    for name, (old, new) in heard.items():
+        words, found = re.subn(old, new, words)
+        if found != 1:
+            sys.exit(f"{page.name} needs one place with the numbers of {name}")
+    page.write_text(words)
 
 
 def main():
@@ -136,35 +150,35 @@ def main():
         sys.exit(__doc__)
     root = Path(sys.argv[1])
     passes, clock, measured = field_samples(root)
+    if untested := FIELDS.keys() - {field for _, field in measured}:
+        sys.exit(f"{root} has no samples of {', '.join(sorted(untested))}")
     machine = the_machine(root)
     sizes = sorted({cores for cores, _ in measured})
     small, large = sizes[0], max((n for n in sizes if n <= 32), default=sizes[-1])
     (without, memory), (guarded, more_memory) = pair(measured, small, "without"), pair(measured, small, "with")
     plain, checked = tables(without, guarded, memory, more_memory)
-    first, behind = places(measured)
-    total = first + len(behind)
-    lost = "None." if not behind else table(["", ":Measured", "jetgate", "Best", ":Server"], behind)
+    everything = evidence(measured)
+    ahead, level, behind = tally(everything)
+    guarded_ahead, guarded_level, guarded_behind = tally(everything, True)
     marks = {
         "without": plain, "with": checked, "sizes": growth(measured, "without"), "sizes-with": growth(measured, "with"),
         "scenes": scenes(measured, small), "scenes-large": scenes(measured, large), "connections": few_to_many(measured, small),
-        "places": f"jetgate is first in **{first} of {total}** comparisons: every load, with {', '.join(map(str, sizes[:-1]))} and {sizes[-1]} cores, by requests per\n"
-                  f"second, by the time in which 99% are answered, by processor time and by memory. Every value is the median of {passes} passes.".replace(" of 1 passes", " of one pass"),
-        "behind": lost,
+        "places": f"jetgate leads in **{ahead} of {ahead + level + behind}** comparisons, {level} are level and another server leads in {behind}. With the firewall on it leads\n"
+                  f"in **{guarded_ahead} of {guarded_ahead + guarded_level + guarded_behind}**. A comparison is one load on {', '.join(map(str, sizes[:-1]))} or {sizes[-1]} cores in one measure, against the best of all other servers\n"
+                  f"in that load. {'Every value is one sample, and a difference below 3% counts as level' if passes == 1 else f'Every value is the median of {passes} passes, and two servers whose passes overlap count as level'}.",
+        "behind": table(["", ":Measured", "jetgate", "Best", "Behind by", ":Server"], lost(everything)) if behind else "None.",
         "machine": f"- **Machine.** {machine['processor']} with {machine['cores']} cores at {clock / 1000:.1f} GHz, Linux {machine['kernel']}, rented for these tests, with nothing else running. The last\n"
                    f"  sample is of {machine['day']}.",
     }
-    page = HERE.parent / "docs/numbers.md"
-    words = page.read_text()
-    for name, new in marks.items():
-        words, found = re.subn(rf"(<!-- {name} -->\n).*?(<!-- end -->)", lambda m, new=new: f"{m[1]}{new}\n{m[2]}", words, flags=re.S)
-        if found != 1:
-            sys.exit(f"docs/numbers.md needs one place marked {name}")
     missing = SERVERS.keys() - without[DIFFERENT].keys()
     if missing:
         print("without a result on the smallest size:", ", ".join(sorted(missing)))
     if KEPT.exists():
         shutil.rmtree(KEPT)
     shutil.copytree(root, KEPT, ignore=shutil.ignore_patterns("*.err", "not-the-limit.txt"))
+    for w, end in ((pictures.WIDE, ""), (pictures.PHONE, "-phone")):
+        for measure, *_ in MEASURES:
+            (HERE.parent / f"docs/pictures/every-{measure}{end}.svg").write_text(pictures.every(w, everything, measure))
     site = HERE.parent / "site"
     raw = site / "public/results"
     if raw.exists():
@@ -174,11 +188,17 @@ def main():
         words_of = field_results(root, cores) + "\n"
         (KEPT / f"{cores}-cores.md").write_text(words_of)
         (raw / f"{cores}-cores.txt").write_text(words_of)
-    page.write_text(words)
-    (site / "src/numbers.json").write_text(numbers(without, guarded, memory, more_memory))
-    (site / "src/field.json").write_text(json.dumps(for_the_website(measured, passes, clock, machine, first, behind), ensure_ascii=False) + "\n")
+    with (raw / "all.csv").open("w") as out:
+        every_sample(measured, out)
+    # The website draws its map from this while it is built, and a reader who opens a comparison loads the same file.
+    whole = {"passes": passes, "mhz": clock, "machine": machine, "places": placed(root, sizes), "measures": [[short, words_of, unit, more] for short, _, words_of, unit, more in MEASURES], **everything}
+    (site / "src/all.json").write_text(json.dumps(whole, ensure_ascii=False, separators=(",", ":")) + "\n")
+    filled(HERE.parent / "docs/numbers.md", marks)
+    shown = numbers(without, guarded, memory, more_memory)
+    front(HERE.parent / "README.md", json.loads(shown), everything, lost(everything))
+    (site / "src/numbers.json").write_text(shown)
     pictures.main()
-    print(f"first in {first} of {total}, {len(behind)} behind")
+    print("ahead {}, level {}, behind {}".format(*tally(everything)), "| firewall on: {}, {}, {}".format(*tally(everything, True)))
 
 
 if __name__ == "__main__":

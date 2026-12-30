@@ -17,14 +17,12 @@ from pathlib import Path
 from statistics import median
 
 import pictures
-from common import split
-from servers import FIREWALLS, SERVERS
+from common import ATTACKS, guarded, split
+from servers import FEWER, FIREWALLS, SERVERS
 
 HERE = Path(__file__).resolve().parent
 DIFFERENT, SAME, FEW, LARGE = "every request different", "same request", "same request, 8 connections", "same request, 64 KB answer"
 OURS = "jetgate"
-#: Tested with 8 connections in the second benchmark, so it is compared with its speed at 8 connections in the first one.
-FEWER = "Traefik"
 #: Why a server has no number with a firewall.
 WITHOUT_ONE = {"H2O": "no free firewall found", "lighttpd": "no free firewall found", "Varnish": "not tested", "Pingora": "a library"}
 
@@ -40,13 +38,13 @@ def check_load(row, cores, field, available):
         requested = 4 * cores
         if not case.endswith(f", {requested} connections"):
             raise ValueError(f"check the case name {case}. Expected {requested} connections.")
-    elif field == "with" and name == FEWER:
+    elif guarded(field) and name == FEWER:
         requested = 4 * cores
     else:
         requested = 32 * cores
     if not available:
         raise ValueError("check the CPU list for the load generator")
-    if field == "handshakes":
+    if field.endswith("handshakes"):
         # As scenarios.py does it: every thread of the load has work, and all of them have the same number of connections.
         requested = max(1, round(requested / available)) * available
     threads, connections = split(available, requested)
@@ -203,6 +201,7 @@ FIELDS = {
     "without": "Reverse proxy", "with": "Reverse proxy", "curve": "Identical requests", "guardedcurve": "Varied requests",
     "files": "Static files", "cache": "Cache", "https": "HTTPS", "handshakes": "New TLS connections",
     "http2": "HTTP/2", "http3": "HTTP/3", "steady": "Steady load",
+    "guardedhttps": "HTTPS", "guardedhandshakes": "New TLS connections",
 }
 
 
@@ -228,7 +227,7 @@ def field_round(path, cores, field, clock, topology, reserved):
                 overloaded.add((row["case"], row["failed"]))
                 continue
             key = case, name = row["case"], row["server"]
-            if name not in (FIREWALLS if field in ("with", "guardedcurve") else SERVERS) and name != OURS:
+            if name not in (FIREWALLS if guarded(field) else SERVERS) and name != OURS:
                 raise ValueError(f"unexpected server {name}")
             if not re.fullmatch(r"[\w ,/.-]+", case):
                 raise ValueError("check the case name")
@@ -244,7 +243,7 @@ def field_round(path, cores, field, clock, topology, reserved):
                 raise ValueError(f"invalid count for {key}")
             # A new connection each time costs the client so much that it uses the second thread of its cores too.
             loaders = {topology[c] for c in cpus["wrk"]}
-            check_load(row, cores, field, sum(place in loaders for place in topology.values()) if field == "handshakes" else len(cpus["wrk"]))
+            check_load(row, cores, field, sum(place in loaders for place in topology.values()) if field.endswith("handshakes") else len(cpus["wrk"]))
             metrics = [row[k] for k in ("requests_s", "p99_ms", "cpu_us", "pss_mb", "mhz")]
             if field in ("http2", "http3") or "p999_ms" in row:
                 times = [row[k] for k in ("p50_ms", "p90_ms", "p99_ms", "p999_ms") if k in row]
@@ -264,25 +263,27 @@ def field_round(path, cores, field, clock, topology, reserved):
             samples[key] = row
     if pending or not samples:
         raise ValueError(f"no clean measurement for {sorted(pending) or path.name}")
-    proof = f"all {len(FIREWALLS) + 1} servers answered 403 to the 4 attacks"
-    if field == "with" and proof not in path.with_suffix(".txt").read_text().splitlines():
-        raise ValueError("missing firewall check")
+    if guarded(field) and field != "guardedcurve":
+        said = path.with_suffix(".txt").read_text().splitlines()
+        who = [f"all {len(FIREWALLS) + 1} servers"] if field == "with" else {name for _, name in samples}
+        if not all(f"{name} answered 403 to the {len(ATTACKS)} attacks" in said for name in who):
+            raise ValueError("missing firewall check")
     return samples, overloaded
 
 
 def field_tables(cores, field, samples, overloaded):
     """Keep the actual load separate from the requested number of connections. `overloaded` counts the passes without an answer."""
-    guarded = field in ("with", "guardedcurve")
-    names = (FIREWALLS if guarded else SERVERS).keys() | {OURS}
+    names = (FIREWALLS if guarded(field) else SERVERS).keys() | {OURS}
     cases = {case for case, _ in samples}
     if field in ("curve", "guardedcurve"):
         expected = {f"{n} connections" for n in (1, 4, 16, 64, 256, 1024, 4096, 10240)}
     elif field in ("without", "with"):
-        expected = {DIFFERENT, SAME} if guarded else {DIFFERENT, SAME, LARGE, f"same request, {4 * cores} connections"}
+        expected = {DIFFERENT, SAME} if guarded(field) else {DIFFERENT, SAME, LARGE, f"same request, {4 * cores} connections"}
     else:
         prefix, count = {
             "files": ("file,", 3), "cache": ("from the cache,", 4), "https": ("HTTPS,", 3),
             "http2": ("HTTP/2,", 2), "http3": ("HTTP/3,", 2), "handshakes": ("HTTPS, a new connection", 1),
+            "guardedhttps": ("HTTPS,", 3), "guardedhandshakes": ("HTTPS, a new connection", 1),
             "steady": ("steady,", 2),
         }[field]
         if len(cases) != count or not all(case.startswith(prefix) for case in cases):
@@ -300,7 +301,7 @@ def field_tables(cores, field, samples, overloaded):
             raise ValueError(f"inconsistent load or latency measurements for {case}, {name}")
         connections, streams, threads, _ = settings.pop()
         tables[case, connections, streams, threads][name] = rows
-    title = f"## {cores} cores · {FIELDS[field]} · firewall {'on' if guarded else 'off'}"
+    title = f"## {cores} cores · {FIELDS[field]} · firewall {'on' if guarded(field) else 'off'}"
     out = [title]
     for (case, connections, streams, threads), entries in sorted(tables.items(), key=lambda pair: pair[0][1:]):
         load = f"Connections used {connections:,} · Load threads {threads}"
@@ -312,7 +313,7 @@ def field_tables(cores, field, samples, overloaded):
             case = f"Connections requested {int(case.split()[0]):,}"
         out.append(f"### {case} · {load}")
         metrics = {"requests_s": "Requests/s"}
-        if field != "handshakes":
+        if not field.endswith("handshakes"):
             for name, words in (("p50_ms", "p50 (ms)"), ("p90_ms", "p90 (ms)"), ("p99_ms", "p99 (ms)"), ("p999_ms", "p99.9 (ms)")):
                 if all(name in row for rows in entries.values() for row in rows):
                     metrics[name] = words
@@ -369,9 +370,11 @@ def field_samples(root):
             raise ValueError("no numbered field runs")
         passes = max(max(paths) for paths in files.values())
         measured = {}
+        # A run may be of some tests only (ONLY of lanes.py). publish.py wants all of them.
+        tests = [field for field in FIELDS if any(field == test for _, test in files)]
         for cores in sorted({n for n, _ in files}):
-            for field in FIELDS:
-                if field == "handshakes" and cores > 8 and (cores, field) not in files:
+            for field in tests:
+                if field.endswith("handshakes") and cores > 8 and (cores, field) not in files:
                     continue
                 path = root / str(cores)
                 paths = files[cores, field]
@@ -408,8 +411,8 @@ def field_results(root, only=None):
             for field in FIELDS:
                 if (cores, field) in measured:
                     result.append(field_tables(cores, field, *measured[cores, field]))
-                else:
-                    result.append(f"## {cores} cores · New TLS connections · firewall off\n\nNo handshake measurements at this core count.")
+                elif field.endswith("handshakes"):
+                    result.append(f"## {cores} cores · {FIELDS[field]} · firewall {'on' if guarded(field) else 'off'}\n\nNo handshake measurements at this core count.")
     except (KeyError, TypeError, ValueError) as error:
         raise SystemExit(f"Check the field results in {root}. {error}") from error
     return "\n\n".join(result)

@@ -35,6 +35,11 @@ for folder in "$cpus"/cpu*/cpufreq; do
     echo "$khz" > "$folder/scaling_max_freq"
     echo "$khz" > "$folder/scaling_min_freq"
 done
+# No core falls into its deepest sleep, C6, from which it needs up to a fifth of a millisecond to come back. With one connection the same
+# server gave 3,300 or 9,400 requests a second, by chance, and 10,400 each time without that sleep.
+for state in "$cpus"/cpu*/cpuidle/state*; do
+    [[ $(cat "$state/name" 2>/dev/null) != C6* ]] || echo 1 > "$state/disable"
+done
 
 pass=()
 wanted='^(BENCH_|JETGATE_|PYTHON|LC_|IMAGES$|PATH$|HOME$|H2O$|LIGHTTPD$|CORES$|ROUNDS$|FROM$|LANES$|ONLY$)'

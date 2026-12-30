@@ -9,7 +9,7 @@ firewall in every server, and its two loads are the first two here.
 import functools
 import sys
 
-from common import CORES, FEW, MANY, ROUNDS, SAME, SECONDS, application, compare, content, different, isolate, ours, parts, running, setup, wrk
+from common import CORES, FEW, MANY, ROUNDS, SAME, SECONDS, application, content, different, in_turn, isolate, ours, parts, running, setup, wrk
 from servers import SERVERS, program
 
 APPLICATION, FIRST, OURS = 38080, 38081, 38180
@@ -38,9 +38,9 @@ def main():
     commands[APPLICATION] = (backend, application(APPLICATION, www, len(backend)))
     with running(commands, names) as pids:
         for title, (connections, more, path, size) in loads.items():
-            load = functools.partial(wrk, load_cores, seconds=SECONDS or 1, connections=connections, more=more, path=path, size=size)
+            load = functools.partial(wrk, load_cores, connections=connections, more=more, path=path, size=size)
             # With few connections one interruption by other work on the machine decides the 99%, so they get more rounds.
-            compare(title, names, pids, load, rounds=ROUNDS or (6 if connections == FEW else 3), cores=server)
+            in_turn(title, names, pids, load, ROUNDS or (6 if connections == FEW else 3), SECONDS or 1, server)
 
 
 main()
